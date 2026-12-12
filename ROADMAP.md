@@ -71,6 +71,8 @@ not a claim Nova makes today.
 - [x] Timestamp-ordered in-memory range reads
 - [x] TCP server, line protocol, interactive CLI, `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`
 - [x] Recovery test proving write → close → reopen → read
+- [x] Automated crash matrix: servers killed under concurrent writes, and logs truncated or damaged
+  at every byte
 
 ### Required to complete the slice
 

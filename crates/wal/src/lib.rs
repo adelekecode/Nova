@@ -16,7 +16,7 @@ pub const MAX_PAYLOAD_BYTES: u32 = 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
-    file: File,
+    log: FrameLog<File>,
 }
 
 /// A recovered WAL entry.
@@ -37,6 +37,12 @@ pub enum WalError {
     /// A frame failed validation.
     #[error("corrupt WAL frame: {0}")]
     Corrupt(&'static str),
+    /// A batch does not fit in one frame. Nothing was written.
+    #[error(
+        "batch exceeds the maximum of {} encoded bytes; split it into smaller batches",
+        MAX_PAYLOAD_BYTES
+    )]
+    BatchTooLarge,
     /// A recovered metric was invalid.
     #[error("corrupt WAL frame: invalid metric name")]
     InvalidMetric,
@@ -51,6 +57,7 @@ impl WalError {
         match self {
             Self::Io(_) => "IO",
             Self::Corrupt(_) => "CORRUPT",
+            Self::BatchTooLarge => "BATCH_TOO_LARGE",
             Self::InvalidMetric => "INVALID_METRIC",
         }
     }
@@ -72,10 +79,15 @@ impl Wal {
             .append(true)
             .read(true)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            log: FrameLog::new(file),
+        })
     }
 
     /// Appends and flushes one point before returning.
+    ///
+    /// A failed append is rolled back, so it never leaves a partial frame ahead of later writes.
+    /// If the rollback also fails, every later append retries it and fails until it succeeds.
     ///
     /// # Errors
     ///
@@ -87,27 +99,30 @@ impl Wal {
 
     /// Appends and flushes multiple points in one WAL frame.
     ///
+    /// Failed appends are rolled back as described on [`Wal::append`].
+    ///
     /// # Errors
     ///
-    /// Returns an error if the records cannot be encoded, written, or synchronized.
+    /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame, or another
+    /// error if the records cannot be encoded, written, or synchronized.
     pub fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), WalError> {
         let payload = encode_batch(records)?;
         self.append_payload(&payload)
     }
 
     fn append_payload(&mut self, payload: &[u8]) -> Result<(), WalError> {
-        let payload_len =
-            u32::try_from(payload.len()).map_err(|_| WalError::Corrupt("frame too large"))?;
-        if payload_len > MAX_PAYLOAD_BYTES {
-            return Err(WalError::Corrupt("payload exceeds limit"));
-        }
-        let checksum = crc32fast::hash(payload);
+        // A single record always fits, so only a batch can exceed the limit.
+        let payload_len = u32::try_from(payload.len())
+            .ok()
+            .filter(|&len| len <= MAX_PAYLOAD_BYTES)
+            .ok_or(WalError::BatchTooLarge)?;
 
-        self.file.write_all(&MAGIC)?;
-        self.file.write_all(&payload_len.to_le_bytes())?;
-        self.file.write_all(&checksum.to_le_bytes())?;
-        self.file.write_all(payload)?;
-        self.flush()?;
+        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
+        frame.extend_from_slice(&MAGIC);
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.log.append_frame(&frame)?;
         Ok(())
     }
 
@@ -117,12 +132,14 @@ impl Wal {
     ///
     /// Returns an error if buffered data cannot be flushed or synchronized.
     pub fn flush(&mut self) -> Result<(), WalError> {
-        self.file.flush()?;
-        self.file.sync_data()?;
+        self.log.sync()?;
         Ok(())
     }
 
     /// Replays every complete, valid record in a WAL file.
+    ///
+    /// An incomplete final frame is the trace of an interrupted append, so it is truncated away. A
+    /// complete frame that fails validation is reported as corruption and the file is not changed.
     ///
     /// # Errors
     ///
@@ -139,7 +156,12 @@ impl Wal {
 
         loop {
             let mut header = [0_u8; HEADER_BYTES];
-            if !read_exact_or_repair_tail(&mut reader, &mut header, path, valid_len, true)? {
+            let header_read = read_available(&mut reader, &mut header)?;
+            if header_read == 0 {
+                break;
+            }
+            if header_read < HEADER_BYTES {
+                repair_tail(path, valid_len)?;
                 break;
             }
 
@@ -153,7 +175,12 @@ impl Wal {
             let expected_checksum =
                 u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
             let mut payload = vec![0_u8; payload_len as usize];
-            if !read_exact_or_repair_tail(&mut reader, &mut payload, path, valid_len, false)? {
+            let payload_read = read_available(&mut reader, &mut payload)?;
+            if payload_read < payload.len() {
+                if contains_complete_payload(&payload[..payload_read], expected_checksum) {
+                    return Err(WalError::Corrupt("invalid payload length"));
+                }
+                repair_tail(path, valid_len)?;
                 break;
             }
 
@@ -170,6 +197,81 @@ impl Wal {
     }
 }
 
+/// File operations the append path depends on, separated so tests can inject failures.
+trait LogFile: Write {
+    fn len(&self) -> io::Result<u64>;
+    fn truncate(&mut self, len: u64) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl LogFile for File {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+/// Appends whole frames, guaranteeing that nothing follows a frame that failed to persist.
+struct FrameLog<F> {
+    file: F,
+    /// Length to restore before the next append, set while a failed frame may still be on disk.
+    rollback_to: Option<u64>,
+}
+
+impl<F: LogFile> FrameLog<F> {
+    fn new(file: F) -> Self {
+        Self {
+            file,
+            rollback_to: None,
+        }
+    }
+
+    fn append_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.roll_back_failed_frame()?;
+        self.rollback_to = Some(self.file.len()?);
+        match self.write_and_sync(frame) {
+            Ok(()) => {
+                self.rollback_to = None;
+                Ok(())
+            }
+            Err(error) => {
+                // The original error explains the failure. If rollback fails too, `rollback_to`
+                // stays set and blocks later appends until the failed frame is gone.
+                let _ = self.roll_back_failed_frame();
+                Err(error)
+            }
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.roll_back_failed_frame()?;
+        self.file.flush()?;
+        self.file.sync()
+    }
+
+    fn write_and_sync(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.file.write_all(frame)?;
+        self.file.flush()?;
+        self.file.sync()
+    }
+
+    fn roll_back_failed_frame(&mut self) -> io::Result<()> {
+        if let Some(len) = self.rollback_to {
+            self.file.truncate(len)?;
+            self.file.sync()?;
+            self.rollback_to = None;
+        }
+        Ok(())
+    }
+}
+
 fn encode_record(metric: &MetricName, point: &Point) -> Result<Vec<u8>, WalError> {
     let metric_bytes = metric.as_str().as_bytes();
     let metric_len =
@@ -181,7 +283,7 @@ fn encode_record(metric: &MetricName, point: &Point) -> Result<Vec<u8>, WalError
 }
 
 fn encode_batch(records: &[WalRecord]) -> Result<Vec<u8>, WalError> {
-    let count = u16::try_from(records.len()).map_err(|_| WalError::Corrupt("batch too large"))?;
+    let count = u16::try_from(records.len()).map_err(|_| WalError::BatchTooLarge)?;
     let mut payload = Vec::with_capacity(4 + records.len() * 18);
     payload.extend_from_slice(&BATCH_MARKER);
     payload.extend_from_slice(&count.to_le_bytes());
@@ -203,27 +305,31 @@ fn encode_record_into(payload: &mut Vec<u8>, metric_len: u16, metric_bytes: &[u8
     payload.extend_from_slice(&point.value.to_bits().to_le_bytes());
 }
 
-fn read_exact_or_repair_tail(
-    reader: &mut impl Read,
-    buffer: &mut [u8],
-    path: &Path,
-    valid_len: u64,
-    clean_eof_at_boundary: bool,
-) -> Result<bool, WalError> {
+/// Reads until the buffer is full or the input ends, returning the number of bytes read.
+fn read_available(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut read = 0;
     while read < buffer.len() {
         match reader.read(&mut buffer[read..]) {
-            Ok(0) if read == 0 && clean_eof_at_boundary => return Ok(false),
-            Ok(0) => {
-                repair_tail(path, valid_len)?;
-                return Ok(false);
-            }
+            Ok(0) => break,
             Ok(bytes) => read += bytes,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
-    Ok(true)
+    Ok(read)
+}
+
+/// Returns whether data that ends before its declared length starts with a complete payload.
+///
+/// The checksum does not cover the length field. If a shorter prefix matches the checksum, the
+/// frame was fully written and its length was damaged later, so treating it as an interrupted
+/// append would discard durable data.
+fn contains_complete_payload(available: &[u8], expected_checksum: u32) -> bool {
+    let mut hasher = Hasher::new();
+    available.iter().any(|byte| {
+        hasher.update(std::slice::from_ref(byte));
+        hasher.clone().finalize() == expected_checksum
+    })
 }
 
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
@@ -310,17 +416,155 @@ fn decode_record_payload(payload: &[u8]) -> Result<WalRecord, WalError> {
 mod tests {
     use std::{
         fs::{self, File, OpenOptions},
-        io::{Seek, SeekFrom, Write},
+        io::{self, Seek, SeekFrom, Write},
+        path::Path,
     };
 
     use nova_types::{MetricName, Point};
     use tempfile::tempdir;
 
-    use super::{HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalRecord};
+    use super::{
+        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalRecord,
+    };
+
+    /// A real file whose writes, syncs, and truncations can be made to fail.
+    struct FaultyFile {
+        file: File,
+        /// Bytes accepted before writes fail as if the disk were full.
+        space: usize,
+        fail_syncs: usize,
+        fail_truncates: usize,
+    }
+
+    impl FaultyFile {
+        fn open(path: &Path) -> Self {
+            Self {
+                file: OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .read(true)
+                    .open(path)
+                    .unwrap(),
+                space: usize::MAX,
+                fail_syncs: 0,
+                fail_truncates: 0,
+            }
+        }
+    }
+
+    fn take_failure(remaining: &mut usize) -> io::Result<()> {
+        if *remaining == 0 {
+            return Ok(());
+        }
+        *remaining -= 1;
+        Err(io::Error::other("injected failure"))
+    }
+
+    impl Write for FaultyFile {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.space == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let written = self.file.write(&buffer[..buffer.len().min(self.space)])?;
+            self.space -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl LogFile for FaultyFile {
+        fn len(&self) -> io::Result<u64> {
+            LogFile::len(&self.file)
+        }
+
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            take_failure(&mut self.fail_truncates)?;
+            self.file.truncate(len)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            take_failure(&mut self.fail_syncs)?;
+            self.file.sync()
+        }
+    }
+
+    /// Returns a complete, valid frame holding one point at `timestamp`.
+    fn frame(timestamp: i64) -> Vec<u8> {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        Wal::open(&path)
+            .unwrap()
+            .append(
+                &MetricName::new("cpu.usage").unwrap(),
+                &Point::new(timestamp, 1.5),
+            )
+            .unwrap();
+        fs::read(path).unwrap()
+    }
+
+    fn replayed_timestamps(path: &Path) -> Vec<i64> {
+        Wal::replay(path)
+            .unwrap()
+            .iter()
+            .map(|record| record.point.timestamp)
+            .collect()
+    }
+
+    #[test]
+    fn partial_append_is_rolled_back_at_every_cut_point() {
+        for space in 0..frame(200).len() {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("nova.wal");
+            let mut log = FrameLog::new(FaultyFile::open(&path));
+            log.append_frame(&frame(100)).unwrap();
+
+            log.file.space = space;
+            let error = log.append_frame(&frame(200)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+
+            log.file.space = usize::MAX;
+            log.append_frame(&frame(300)).unwrap();
+            assert_eq!(replayed_timestamps(&path), vec![100, 300], "cut at {space}");
+        }
+    }
+
+    #[test]
+    fn append_that_fails_to_sync_is_not_replayed() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        log.append_frame(&frame(100)).unwrap();
+
+        log.file.fail_syncs = 1;
+        log.append_frame(&frame(200)).unwrap_err();
+
+        assert_eq!(replayed_timestamps(&path), vec![100]);
+    }
+
+    #[test]
+    fn appends_are_refused_until_a_failed_rollback_succeeds() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        log.append_frame(&frame(100)).unwrap();
+
+        log.file.space = 5;
+        log.file.fail_truncates = 2;
+        log.append_frame(&frame(200)).unwrap_err();
+        log.file.space = usize::MAX;
+        log.append_frame(&frame(300)).unwrap_err();
+
+        log.append_frame(&frame(400)).unwrap();
+        assert_eq!(replayed_timestamps(&path), vec![100, 400]);
+    }
 
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(WalError::Corrupt("bad frame").code(), "CORRUPT");
+        assert_eq!(WalError::BatchTooLarge.code(), "BATCH_TOO_LARGE");
         assert_eq!(WalError::InvalidMetric.code(), "INVALID_METRIC");
         let io_error = std::io::Error::other("disk full");
         assert_eq!(WalError::Io(io_error).code(), "IO");
@@ -362,6 +606,25 @@ mod tests {
 
         let records = Wal::replay(path).unwrap();
         assert_eq!(records, vec![first, second]);
+    }
+
+    #[test]
+    fn oversized_batch_is_rejected_without_writing() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let record = WalRecord {
+            metric: MetricName::new("cpu.usage").unwrap(),
+            point: Point::new(100, 1.5),
+        };
+        let mut wal = Wal::open(&path).unwrap();
+
+        // Each record takes 27 bytes after a 4-byte batch header, so 37 fit in 1,024 bytes.
+        let error = wal.append_batch(&vec![record.clone(); 38]).unwrap_err();
+        assert!(matches!(error, WalError::BatchTooLarge));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        wal.append_batch(&vec![record; 37]).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 37);
     }
 
     #[test]
