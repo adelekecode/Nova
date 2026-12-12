@@ -63,11 +63,14 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("failed to bind {}", config.listen))?;
+    let address = listener
+        .local_addr()
+        .context("failed to read the listening address")?;
 
     if !config.no_banner {
         print_banner(&config.listen, &config.data_dir);
     }
-    info!(address = %config.listen, data_dir = %config.data_dir.display(), "Nova is ready");
+    info!(%address, data_dir = %config.data_dir.display(), "Nova is ready");
 
     serve_with_limits_until_shutdown(listener, engine, config.limits, shutdown).await
 }

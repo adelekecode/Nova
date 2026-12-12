@@ -1,0 +1,246 @@
+//! Repeatedly kills a real server under concurrent writes and checks what survives each restart.
+//!
+//! This covers process crashes. Writes cut short by power loss or a full disk are covered byte by
+//! byte in the engine's `crash_matrix` tests and the WAL's fault-injection tests.
+
+mod support;
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpStream},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use support::ServerProcess;
+use tempfile::tempdir;
+
+const ROUNDS: u32 = 24;
+const CLIENTS: usize = 4;
+const BATCH_POINTS: i64 = 8;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Connection {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Connection {
+    fn open(address: SocketAddr) -> std::io::Result<Self> {
+        let writer = TcpStream::connect(address)?;
+        writer.set_read_timeout(Some(TIMEOUT))?;
+        let reader = BufReader::new(writer.try_clone()?);
+        Ok(Self { writer, reader })
+    }
+
+    /// Returns `None` when the server went away before sending a complete response.
+    fn request(&mut self, command: &str) -> Option<String> {
+        self.writer
+            .write_all(format!("{command}\n").as_bytes())
+            .ok()?;
+        let mut response = String::new();
+        self.reader.read_line(&mut response).ok()?;
+        response.strip_suffix('\n').map(str::to_owned)
+    }
+}
+
+/// One `WRITE` or `BATCH`, covering consecutive timestamps.
+struct Operation {
+    first: i64,
+    points: i64,
+    /// Whether the points must be present from now on.
+    durable: bool,
+}
+
+impl Operation {
+    fn timestamps(&self) -> std::ops::Range<i64> {
+        self.first..self.first + self.points
+    }
+}
+
+/// A client that owns one metric and remembers everything it sent.
+struct Client {
+    metric: String,
+    next_timestamp: i64,
+    operations: Vec<Operation>,
+}
+
+#[allow(clippy::cast_precision_loss, reason = "test timestamps are small")]
+fn value_at(timestamp: i64) -> f64 {
+    timestamp as f64 + 0.5
+}
+
+impl Client {
+    fn new(index: usize) -> Self {
+        Self {
+            metric: format!("client.{index}"),
+            next_timestamp: 0,
+            operations: Vec::new(),
+        }
+    }
+
+    /// Alternates single writes and batches until the server goes away.
+    fn write_until_crash(&mut self, address: SocketAddr, acknowledged: &AtomicUsize) {
+        let Ok(mut connection) = Connection::open(address) else {
+            return;
+        };
+        loop {
+            let points = if self.operations.len().is_multiple_of(2) {
+                1
+            } else {
+                BATCH_POINTS
+            };
+            let mut operation = Operation {
+                first: self.next_timestamp,
+                points,
+                durable: false,
+            };
+            self.next_timestamp += points;
+            let name = if points == 1 { "WRITE" } else { "BATCH" };
+            let command = operation
+                .timestamps()
+                .fold(name.to_owned(), |command, timestamp| {
+                    format!(
+                        "{command} {} {timestamp} {}",
+                        self.metric,
+                        value_at(timestamp)
+                    )
+                });
+
+            let response = connection.request(&command);
+            operation.durable = response.is_some();
+            self.operations.push(operation);
+            match response.as_deref() {
+                Some("OK") => acknowledged.fetch_add(1, Ordering::Relaxed),
+                Some(error) => panic!("write refused: {error}"),
+                None => return,
+            };
+        }
+    }
+
+    /// Checks the recovered points against every operation sent so far. Returns how many
+    /// unacknowledged operations turned out to have been stored.
+    fn verify(&mut self, connection: &mut Connection, round: u32) -> usize {
+        let metric = &self.metric;
+        let response = connection
+            .request(&format!("RANGE {metric} {} {}", i64::MIN, i64::MAX))
+            .expect("range response");
+        let mut recovered = parse_points(&response);
+        let mut unacknowledged = 0;
+
+        self.operations.retain_mut(|operation| {
+            let found: Vec<_> = operation
+                .timestamps()
+                .filter_map(|timestamp| {
+                    recovered.remove(&timestamp).map(|value| (timestamp, value))
+                })
+                .collect();
+            for (timestamp, value) in &found {
+                assert_eq!(
+                    value.to_bits(),
+                    value_at(*timestamp).to_bits(),
+                    "round {round}: wrong value for {metric} at {timestamp}"
+                );
+            }
+
+            let complete = found.len() == operation.timestamps().count();
+            if operation.durable {
+                assert!(
+                    complete,
+                    "round {round}: lost durable points of {metric} from {}",
+                    operation.first
+                );
+            } else {
+                assert!(
+                    complete || found.is_empty(),
+                    "round {round}: partial batch of {metric} from {}",
+                    operation.first
+                );
+                unacknowledged += usize::from(complete);
+            }
+            // A stored operation must stay stored. One that was not must never reappear.
+            operation.durable = complete;
+            complete
+        });
+
+        assert!(
+            recovered.is_empty(),
+            "round {round}: unexpected points in {metric}: {recovered:?}"
+        );
+        unacknowledged
+    }
+}
+
+fn parse_points(response: &str) -> BTreeMap<i64, f64> {
+    let body = response
+        .strip_prefix("POINTS ")
+        .and_then(|rest| rest.split_once(' '))
+        .unwrap_or_else(|| panic!("unexpected response: {response}"))
+        .1;
+    body.split(';')
+        .filter(|point| !point.is_empty())
+        .map(|point| {
+            let (timestamp, value) = point.split_once(' ').expect("timestamp and value");
+            (timestamp.parse().unwrap(), value.parse().unwrap())
+        })
+        .collect()
+}
+
+fn verify_all(clients: &mut [Client], address: SocketAddr, round: u32) -> usize {
+    let mut connection = Connection::open(address).expect("connect to restarted server");
+    clients
+        .iter_mut()
+        .map(|client| client.verify(&mut connection, round))
+        .sum()
+}
+
+#[test]
+fn acknowledged_writes_survive_repeated_kills() {
+    let directory = tempdir().unwrap();
+    let mut clients: Vec<_> = (0..CLIENTS).map(Client::new).collect();
+    let mut total_acknowledged = 0;
+    let mut total_unacknowledged = 0;
+
+    for round in 0..ROUNDS {
+        // Sometimes crash during startup too, so recovery itself gets interrupted.
+        if round % 3 == 2 {
+            let mut interrupted = ServerProcess::spawn(directory.path());
+            thread::sleep(Duration::from_millis(u64::from(round)));
+            interrupted.kill();
+        }
+
+        let mut server = ServerProcess::spawn(directory.path());
+        let address = server.wait_until_ready();
+        total_unacknowledged += verify_all(&mut clients, address, round);
+
+        let acknowledged = AtomicUsize::new(0);
+        // Vary the progress made before the crash, and where it lands within a write.
+        let target = round as usize % 8;
+        let extra_delay = Duration::from_micros(u64::from(round) * 350 % 6_000);
+        thread::scope(|scope| {
+            for client in &mut clients {
+                let acknowledged = &acknowledged;
+                scope.spawn(move || client.write_until_crash(address, acknowledged));
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while acknowledged.load(Ordering::Relaxed) < target && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(100));
+            }
+            thread::sleep(extra_delay);
+            server.kill();
+        });
+        let acknowledged = acknowledged.into_inner();
+        assert!(acknowledged >= target, "round {round}: writes stalled");
+        total_acknowledged += acknowledged;
+    }
+
+    let mut server = ServerProcess::spawn(directory.path());
+    let address = server.wait_until_ready();
+    total_unacknowledged += verify_all(&mut clients, address, ROUNDS);
+    println!(
+        "{ROUNDS} crashes: {total_acknowledged} writes acknowledged, {total_unacknowledged} stored \
+         without an acknowledgment"
+    );
+}

@@ -147,6 +147,7 @@ is focused on API shape and operational behavior before the project moves into s
 | Real TCP integration tests | Complete |
 | Clean shutdown and final durability flush | Complete |
 | Torn/truncated WAL-tail repair | Complete |
+| Automated crash and corruption matrix | Complete |
 | Metric, WAL-frame, request, and connection limits | Complete |
 | Duplicate timestamp and out-of-order write semantics | Complete |
 | Batch write command with atomicity rules | Complete |
