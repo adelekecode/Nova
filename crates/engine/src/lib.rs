@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
 };
 
@@ -9,11 +10,17 @@ use nova_storage::{Wal, WalError, WalRecord};
 use nova_types::{MetricName, Point};
 use thiserror::Error;
 
+const LOCK_FILE_NAME: &str = "nova.lock";
+
 /// Durable, in-memory-first time-series engine.
+///
+/// An open engine holds an exclusive lock on its data directory until it is dropped.
 pub struct Engine {
     series: HashMap<MetricName, BTreeMap<i64, f64>>,
     wal: Wal,
     wal_path: PathBuf,
+    /// Held for its lock, and declared last so the WAL closes before the lock is released.
+    _directory_lock: File,
 }
 
 /// Engine errors.
@@ -25,6 +32,9 @@ pub enum EngineError {
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
+    /// Another engine already has the data directory open.
+    #[error("data directory {} is already in use by another Nova instance", .0.display())]
+    DataDirectoryLocked(PathBuf),
 }
 
 impl EngineError {
@@ -36,6 +46,7 @@ impl EngineError {
         match self {
             Self::Wal(error) => error.code(),
             Self::InvalidRange => "INVALID_RANGE",
+            Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
     }
 }
@@ -45,9 +56,13 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if durable storage cannot be opened or recovered.
+    /// Returns [`EngineError::DataDirectoryLocked`] when another engine has the directory open, or
+    /// another error if durable storage cannot be opened or recovered.
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, EngineError> {
-        let wal_path = data_directory.as_ref().join("nova.wal");
+        let data_directory = data_directory.as_ref();
+        // Replay can truncate the WAL, so the lock must be held before recovery starts.
+        let directory_lock = lock_data_directory(data_directory)?;
+        let wal_path = data_directory.join("nova.wal");
         let records = Wal::replay(&wal_path)?;
         let mut series: HashMap<MetricName, BTreeMap<i64, f64>> = HashMap::new();
         for record in records {
@@ -61,6 +76,7 @@ impl Engine {
             series,
             wal,
             wal_path,
+            _directory_lock: directory_lock,
         })
     }
 
@@ -163,6 +179,27 @@ impl Engine {
     }
 }
 
+/// Takes an exclusive lock on a data directory, creating the directory if needed.
+///
+/// The operating system releases the lock when the returned file closes, including after a crash,
+/// so a leftover lock file never blocks a restart.
+fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
+    fs::create_dir_all(directory).map_err(WalError::from)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(LOCK_FILE_NAME))
+        .map_err(WalError::from)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(EngineError::DataDirectoryLocked(directory.to_path_buf()))
+        }
+        Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -182,6 +219,39 @@ mod tests {
         assert_eq!(
             EngineError::from(WalError::InvalidMetric).code(),
             "INVALID_METRIC"
+        );
+        assert_eq!(
+            EngineError::DataDirectoryLocked("data".into()).code(),
+            "DATA_DIRECTORY_LOCKED"
+        );
+    }
+
+    #[test]
+    fn second_engine_is_refused_until_the_first_closes() {
+        let directory = tempdir().unwrap();
+        let metric = MetricName::new("temperature").unwrap();
+        let mut first = Engine::open(directory.path()).unwrap();
+        first.write(metric.clone(), &Point::new(100, 1.0)).unwrap();
+
+        // An unfinished frame, as another engine would see it partway through a write. Opening
+        // must be refused before recovery can truncate it.
+        OpenOptions::new()
+            .append(true)
+            .open(first.wal_path())
+            .unwrap()
+            .write_all(b"NV")
+            .unwrap();
+        let wal_len = fs::metadata(first.wal_path()).unwrap().len();
+
+        let error = Engine::open(directory.path()).err().unwrap();
+        assert!(matches!(error, EngineError::DataDirectoryLocked(_)));
+        assert_eq!(fs::metadata(first.wal_path()).unwrap().len(), wal_len);
+
+        drop(first);
+        let reopened = Engine::open(directory.path()).unwrap();
+        assert_eq!(
+            reopened.range(&metric, 0, 200).unwrap(),
+            vec![Point::new(100, 1.0)]
         );
     }
 

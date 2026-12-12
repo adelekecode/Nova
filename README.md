@@ -220,6 +220,10 @@ Nova listens on `127.0.0.1:7422` and stores data under `./nova-data` by default.
 and `--data-dir` to change those server values. Pass `--no-banner` to `nova-server` to suppress
 the startup banner.
 
+Only one server can use a data directory at a time. Nova locks it through a `nova.lock` file, and a
+second server pointed at the same directory exits with an error. The lock is released when the
+process ends, even after a crash, so a leftover `nova.lock` is harmless and never needs deleting.
+
 `nova-server` can also read a TOML config file:
 
 ```toml
