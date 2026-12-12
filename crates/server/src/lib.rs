@@ -1,5 +1,7 @@
 //! TCP server runtime for Nova.
 
+mod writer;
+
 use std::{
     future::Future,
     io::{self, ErrorKind, IsTerminal},
@@ -9,18 +11,19 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use nova_engine::Engine;
+use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{Command, parse};
 use nova_types::Point;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, watch},
+    sync::watch,
     task::JoinSet,
     time::timeout,
 };
 use tracing::{info, warn};
+use writer::WriteQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short git commit hash captured by `build.rs`, or `"unknown"` outside a git checkout.
@@ -35,7 +38,7 @@ const PROFILE: &str = if cfg!(debug_assertions) {
 };
 
 /// Shared engine handle used by the server's connection tasks.
-pub type SharedEngine = Arc<Mutex<Engine>>;
+pub type SharedEngine = Arc<Engine>;
 
 /// Maximum accepted request line length, in bytes.
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
@@ -329,6 +332,7 @@ pub async fn serve_with_limits_until_shutdown(
     tokio::pin!(shutdown);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
+    let (queue, write_task) = WriteQueue::start(Arc::clone(&engine));
 
     loop {
         tokio::select! {
@@ -342,6 +346,7 @@ pub async fn serve_with_limits_until_shutdown(
                     continue;
                 }
                 let engine = Arc::clone(&engine);
+                let queue = queue.clone();
                 let shutdown_receiver = shutdown_receiver.clone();
                 let max_request_bytes = limits.max_request_bytes;
                 let client_idle_timeout = limits.client_idle_timeout;
@@ -351,6 +356,7 @@ pub async fn serve_with_limits_until_shutdown(
                         handle_connection(
                             stream,
                             engine,
+                            queue,
                             shutdown_receiver,
                             max_request_bytes,
                             client_idle_timeout,
@@ -384,9 +390,10 @@ pub async fn serve_with_limits_until_shutdown(
         connections.shutdown().await;
     }
 
+    // With every connection gone, dropping the last queue handle lets the writer finish and stop.
+    drop(queue);
+    write_task.await.context("write task failed")?;
     engine
-        .lock()
-        .await
         .flush()
         .context("failed to flush Nova engine during shutdown")?;
     info!("Nova shutdown complete");
@@ -422,6 +429,7 @@ fn log_connection_result(
 async fn handle_connection(
     stream: TcpStream,
     engine: SharedEngine,
+    queue: WriteQueue,
     mut shutdown: watch::Receiver<bool>,
     max_request_bytes: usize,
     client_idle_timeout: Duration,
@@ -434,7 +442,7 @@ async fn handle_connection(
             line = timeout(client_idle_timeout, read_line_limited(&mut reader, max_request_bytes)) => {
                 match line {
                     Ok(Ok(ReadLine::Line(line))) => {
-                        let mut response = execute(&line, &engine).await;
+                        let mut response = execute(&line, &engine, &queue).await;
                         response.push('\n');
                         write_response(&mut writer, response.as_bytes(), client_idle_timeout)
                             .await?;
@@ -563,7 +571,7 @@ fn err(code: &str, message: impl std::fmt::Display) -> String {
     format!("ERR {code} {message}")
 }
 
-async fn execute(input: &str, engine: &Mutex<Engine>) -> String {
+async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
     let command = match parse(input) {
         Ok(command) => command,
         Err(error) => return err(error.code(), error),
@@ -575,44 +583,47 @@ async fn execute(input: &str, engine: &Mutex<Engine>) -> String {
             metric,
             timestamp,
             value,
-        } => match engine
-            .lock()
-            .await
-            .write(metric, &Point::new(timestamp, value))
-        {
-            Ok(()) => "OK".to_owned(),
+        } => {
+            let write = PreparedWrite::point(metric, Point::new(timestamp, value));
+            commit(write, queue).await
+        }
+        Command::Batch { writes } => {
+            let write = PreparedWrite::batch(
+                writes
+                    .into_iter()
+                    .map(|write| (write.metric, Point::new(write.timestamp, write.value))),
+            );
+            commit(write, queue).await
+        }
+        Command::Range { metric, start, end } => match engine.range(&metric, start, end) {
+            Ok(points) => {
+                let body = points
+                    .iter()
+                    .map(|point| format!("{} {}", point.timestamp, point.value))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!("POINTS {} {body}", points.len())
+            }
             Err(error) => err(error.code(), error),
         },
-        Command::Batch { writes } => {
-            let records = writes
-                .into_iter()
-                .map(|write| (write.metric, Point::new(write.timestamp, write.value)));
-            match engine.lock().await.write_batch(records) {
-                Ok(()) => "OK".to_owned(),
-                Err(error) => err(error.code(), error),
-            }
-        }
-        Command::Range { metric, start, end } => {
-            match engine.lock().await.range(&metric, start, end) {
-                Ok(points) => {
-                    let body = points
-                        .iter()
-                        .map(|point| format!("{} {}", point.timestamp, point.value))
-                        .collect::<Vec<_>>()
-                        .join(";");
-                    format!("POINTS {} {body}", points.len())
-                }
-                Err(error) => err(error.code(), error),
-            }
-        }
-        Command::Info => {
-            let engine = engine.lock().await;
-            format!(
-                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} points={}",
-                engine.metric_count(),
-                engine.point_count()
-            )
-        }
+        Command::Info => format!(
+            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} points={}",
+            engine.metric_count(),
+            engine.point_count()
+        ),
+    }
+}
+
+/// Waits until a write is durable. A write that could not be prepared is refused on its own, so it
+/// never affects the other writes it would have been grouped with.
+async fn commit(write: Result<PreparedWrite, EngineError>, queue: &WriteQueue) -> String {
+    let write = match write {
+        Ok(write) => write,
+        Err(error) => return err(error.code(), error),
+    };
+    match queue.commit(write).await {
+        Ok(()) => "OK".to_owned(),
+        Err(error) => err(error.code(), error),
     }
 }
 

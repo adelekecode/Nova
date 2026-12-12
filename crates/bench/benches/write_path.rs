@@ -1,0 +1,139 @@
+//! Times each stage of a durable write separately, to show which one limits throughput.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs::{File, OpenOptions},
+    hint::black_box,
+    io::Write as _,
+    path::Path,
+    time::Duration,
+};
+
+use criterion::{
+    BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+};
+use nova_engine::Engine;
+use nova_protocol::parse;
+use nova_types::{MetricName, Point};
+use tempfile::TempDir;
+
+/// Cargo's scratch directory inside `target`, so files are on the same device as the checkout.
+/// The system temporary directory can be memory-backed, which would hide the cost of syncing.
+fn scratch_directory() -> TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+fn open_log(directory: &Path) -> File {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("raw.log"))
+        .unwrap()
+}
+
+fn metric() -> MetricName {
+    MetricName::new("bench.000").unwrap()
+}
+
+/// Stages that only use the CPU.
+fn cpu_stages(criterion: &mut Criterion) {
+    let single = "WRITE bench.000 1700000000000 42.5";
+    let batch = (0..37).fold("BATCH".to_owned(), |mut command, index| {
+        write!(command, " bench.000 {} 42.5", 1_700_000_000_000_i64 + index).unwrap();
+        command
+    });
+    criterion.bench_function("parse/1_point", |bencher| {
+        bencher.iter(|| parse(black_box(single)).unwrap());
+    });
+    criterion.bench_function("parse/37_points", |bencher| {
+        bencher.iter(|| parse(black_box(&batch)).unwrap());
+    });
+    criterion.bench_function("checksum/1024_bytes", |bencher| {
+        let payload = [7_u8; 1024];
+        bencher.iter(|| crc32fast::hash(black_box(&payload)));
+    });
+    // The same per-metric structure the engine keeps in memory.
+    criterion.bench_function("memory_insert/ordered", |bencher| {
+        let mut series = BTreeMap::new();
+        let mut timestamp = 0_i64;
+        bencher.iter(|| {
+            series.insert(timestamp, black_box(42.5_f64));
+            timestamp += 1;
+        });
+    });
+}
+
+/// Appends of one 39-byte single-point record, or the bytes of many records combined.
+fn log_stages(criterion: &mut Criterion) {
+    let directory = scratch_directory();
+    let mut file = open_log(directory.path());
+    criterion.bench_function("log/append_without_sync", |bencher| {
+        let record = [7_u8; 39];
+        bencher.iter(|| file.write_all(black_box(&record)).unwrap());
+    });
+
+    let mut group = criterion.benchmark_group("log/append_and_sync");
+    group.sampling_mode(SamplingMode::Flat);
+    for records in [1_usize, 10, 100, 1_000, 10_000] {
+        let bytes = vec![7_u8; records * 39];
+        group.throughput(Throughput::Elements(records as u64));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(format!("{records}_records")),
+            &bytes,
+            |bencher, bytes| {
+                let directory = scratch_directory();
+                let mut file = open_log(directory.path());
+                bencher.iter(|| {
+                    file.write_all(bytes).unwrap();
+                    file.sync_data().unwrap();
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+/// Complete durable writes through the engine, without networking.
+fn engine_writes(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("engine/durable_write");
+    group.sampling_mode(SamplingMode::Flat);
+    for points in [1_i64, 37] {
+        group.throughput(Throughput::Elements(points.unsigned_abs()));
+        group.bench_function(
+            BenchmarkId::from_parameter(format!("{points}_points")),
+            |bencher| {
+                let directory = scratch_directory();
+                let engine = Engine::open(directory.path()).unwrap();
+                let metric = metric();
+                let mut timestamp = 0;
+                bencher.iter(|| {
+                    if points == 1 {
+                        engine
+                            .write(metric.clone(), &Point::new(timestamp, 42.5))
+                            .unwrap();
+                    } else {
+                        engine
+                            .write_batch(
+                                (timestamp..timestamp + points)
+                                    .map(|timestamp| (metric.clone(), Point::new(timestamp, 42.5))),
+                            )
+                            .unwrap();
+                    }
+                    timestamp += points;
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+criterion_group! {
+    name = write_path;
+    config = Criterion::default()
+        .sample_size(50)
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(5));
+    targets = cpu_stages, log_stages, engine_writes
+}
+criterion_main!(write_path);

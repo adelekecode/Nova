@@ -1,11 +1,14 @@
 //! Runs the real server binary for tests that need a separate process.
 
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     net::SocketAddr,
     path::Path,
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
 };
+
+#[cfg(unix)]
+use std::{io::Read, process::ExitStatus};
 
 /// A running server process, killed when dropped so a failed test leaves nothing behind.
 pub struct ServerProcess {
@@ -46,12 +49,14 @@ impl ServerProcess {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "each test binary uses a different subset of this module"
-    )]
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// Sends a signal such as `-TERM`.
+    #[cfg(unix)]
+    pub fn signal(&self, signal: &str) {
+        let sent = Command::new("kill")
+            .args([signal, &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success());
     }
 
     /// Ends the process with `SIGKILL`, which it cannot observe or clean up after.
@@ -61,10 +66,7 @@ impl ServerProcess {
     }
 
     /// Waits for the server to exit and returns its status and remaining output.
-    #[allow(
-        dead_code,
-        reason = "each test binary uses a different subset of this module"
-    )]
+    #[cfg(unix)]
     pub fn wait_for_exit(&mut self) -> (ExitStatus, String) {
         let mut output = String::new();
         self.output

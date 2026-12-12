@@ -23,16 +23,21 @@ This document separates what Nova does **today** from the architecture it is **w
 client
   |
   v
-TCP line protocol -> parser -> serialized engine access
+TCP line protocol -> parser -> engine with a single writer
                                   |
                                   +-> append + sync checksummed WAL
                                   |
                                   +-> ordered in-memory series
 ```
 
-The TCP server accepts connections concurrently, while a mutex serializes access to the engine.
-Writes append and synchronize a WAL frame before updating the visible in-memory index. Startup
-replays valid WAL frames to rebuild the index. Range reads come from per-metric ordered maps.
+The TCP server accepts connections concurrently and passes their writes to a single writer. The
+writer appends every waiting write to the WAL, synchronizes once, updates the visible in-memory
+index, and then acknowledges them all. This is group commit: writes that arrive during one
+synchronization share the next. The writer never waits for more writes, so grouping adds no delay
+of its own. If a group fails, all of it is rolled back and every write in it is refused.
+
+Startup replays valid WAL frames to rebuild the index. Range reads come from per-metric ordered maps
+and do not wait for a synchronization in progress.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
 best scheduling model.
@@ -156,6 +161,10 @@ frame that fails validation stops startup with the file unchanged. The checksum 
 length field, so a frame that appears cut short is also checked for a complete payload with a
 damaged length before anything is truncated.
 
+Power loss during a synchronization can persist parts of an unacknowledged group out of order. That
+can look the same as a damaged frame, so Nova stops rather than guess, and the log needs manual
+repair even though no acknowledged write was lost.
+
 The target recovery chain is:
 
 ```text
@@ -193,7 +202,8 @@ crates/
 ├── compression   Timestamp, value, and metadata codecs
 ├── replication   Log streaming, replica state, snapshots, and failover primitives
 ├── types         Shared domain types and validation
-└── cli           User and operator command-line client
+├── cli           User and operator command-line client
+└── bench         Write-load generator and microbenchmarks
 ```
 
 Future query, index, metrics, and client crates should be introduced when real implementations

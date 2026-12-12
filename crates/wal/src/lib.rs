@@ -28,6 +28,45 @@ pub struct WalRecord {
     pub point: Point,
 }
 
+/// An encoded, checksummed unit of the log that is recovered completely or not at all.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalFrame(Vec<u8>);
+
+impl WalFrame {
+    /// Encodes one point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be encoded.
+    pub fn record(metric: &MetricName, point: &Point) -> Result<Self, WalError> {
+        Self::new(&encode_record(metric, point)?)
+    }
+
+    /// Encodes multiple points as one atomic frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame.
+    pub fn batch(records: &[WalRecord]) -> Result<Self, WalError> {
+        Self::new(&encode_batch(records)?)
+    }
+
+    fn new(payload: &[u8]) -> Result<Self, WalError> {
+        // A single record always fits, so only a batch can exceed the limit.
+        let payload_len = u32::try_from(payload.len())
+            .ok()
+            .filter(|&len| len <= MAX_PAYLOAD_BYTES)
+            .ok_or(WalError::BatchTooLarge)?;
+
+        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
+        frame.extend_from_slice(&MAGIC);
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        frame.extend_from_slice(payload);
+        Ok(Self(frame))
+    }
+}
+
 /// WAL errors.
 #[derive(Debug, Error)]
 pub enum WalError {
@@ -84,45 +123,47 @@ impl Wal {
         })
     }
 
-    /// Appends and flushes one point before returning.
-    ///
-    /// A failed append is rolled back, so it never leaves a partial frame ahead of later writes.
-    /// If the rollback also fails, every later append retries it and fails until it succeeds.
+    /// Appends and flushes one point before returning. See [`Wal::append_frames`] for failures.
     ///
     /// # Errors
     ///
     /// Returns an error if the record cannot be encoded, written, or synchronized.
     pub fn append(&mut self, metric: &MetricName, point: &Point) -> Result<(), WalError> {
-        let payload = encode_record(metric, point)?;
-        self.append_payload(&payload)
+        self.append_frames([&WalFrame::record(metric, point)?])
     }
 
-    /// Appends and flushes multiple points in one WAL frame.
-    ///
-    /// Failed appends are rolled back as described on [`Wal::append`].
+    /// Appends and flushes multiple points in one WAL frame. See [`Wal::append_frames`] for
+    /// failures.
     ///
     /// # Errors
     ///
     /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame, or another
     /// error if the records cannot be encoded, written, or synchronized.
     pub fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), WalError> {
-        let payload = encode_batch(records)?;
-        self.append_payload(&payload)
+        self.append_frames([&WalFrame::batch(records)?])
     }
 
-    fn append_payload(&mut self, payload: &[u8]) -> Result<(), WalError> {
-        // A single record always fits, so only a batch can exceed the limit.
-        let payload_len = u32::try_from(payload.len())
-            .ok()
-            .filter(|&len| len <= MAX_PAYLOAD_BYTES)
-            .ok_or(WalError::BatchTooLarge)?;
-
-        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&MAGIC);
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        frame.extend_from_slice(payload);
-        self.log.append_frame(&frame)?;
+    /// Appends several frames and makes them durable with a single synchronization.
+    ///
+    /// Either every frame is durable when this returns, or none is kept: a failed append is rolled
+    /// back, so it never leaves a partial frame ahead of later writes. If the rollback also fails,
+    /// every later append retries it and fails until it succeeds. After a crash partway through,
+    /// recovery may keep the complete frames that were written before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frames cannot be written or synchronized.
+    pub fn append_frames<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = &'a WalFrame>,
+    ) -> Result<(), WalError> {
+        let mut bytes = Vec::new();
+        for frame in frames {
+            bytes.extend_from_slice(&frame.0);
+        }
+        if !bytes.is_empty() {
+            self.log.append(&bytes)?;
+        }
         Ok(())
     }
 
@@ -218,10 +259,10 @@ impl LogFile for File {
     }
 }
 
-/// Appends whole frames, guaranteeing that nothing follows a frame that failed to persist.
+/// Appends whole frames, guaranteeing that nothing follows frames that failed to persist.
 struct FrameLog<F> {
     file: F,
-    /// Length to restore before the next append, set while a failed frame may still be on disk.
+    /// Length to restore before the next append, set while a failed append may still be on disk.
     rollback_to: Option<u64>,
 }
 
@@ -233,36 +274,36 @@ impl<F: LogFile> FrameLog<F> {
         }
     }
 
-    fn append_frame(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.roll_back_failed_frame()?;
+    fn append(&mut self, frames: &[u8]) -> io::Result<()> {
+        self.roll_back_failed_append()?;
         self.rollback_to = Some(self.file.len()?);
-        match self.write_and_sync(frame) {
+        match self.write_and_sync(frames) {
             Ok(()) => {
                 self.rollback_to = None;
                 Ok(())
             }
             Err(error) => {
                 // The original error explains the failure. If rollback fails too, `rollback_to`
-                // stays set and blocks later appends until the failed frame is gone.
-                let _ = self.roll_back_failed_frame();
+                // stays set and blocks later appends until the failed append is gone.
+                let _ = self.roll_back_failed_append();
                 Err(error)
             }
         }
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.roll_back_failed_frame()?;
+        self.roll_back_failed_append()?;
         self.file.flush()?;
         self.file.sync()
     }
 
-    fn write_and_sync(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.file.write_all(frame)?;
+    fn write_and_sync(&mut self, frames: &[u8]) -> io::Result<()> {
+        self.file.write_all(frames)?;
         self.file.flush()?;
         self.file.sync()
     }
 
-    fn roll_back_failed_frame(&mut self) -> io::Result<()> {
+    fn roll_back_failed_append(&mut self) -> io::Result<()> {
         if let Some(len) = self.rollback_to {
             self.file.truncate(len)?;
             self.file.sync()?;
@@ -424,7 +465,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalRecord,
+        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalFrame,
+        WalRecord,
     };
 
     /// A real file whose writes, syncs, and truncations can be made to fail.
@@ -519,16 +561,47 @@ mod tests {
             let directory = tempdir().unwrap();
             let path = directory.path().join("nova.wal");
             let mut log = FrameLog::new(FaultyFile::open(&path));
-            log.append_frame(&frame(100)).unwrap();
+            log.append(&frame(100)).unwrap();
 
             log.file.space = space;
-            let error = log.append_frame(&frame(200)).unwrap_err();
+            let error = log.append(&frame(200)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 
             log.file.space = usize::MAX;
-            log.append_frame(&frame(300)).unwrap();
+            log.append(&frame(300)).unwrap();
             assert_eq!(replayed_timestamps(&path), vec![100, 300], "cut at {space}");
         }
+    }
+
+    #[test]
+    fn failed_group_is_rolled_back_completely() {
+        let group = [frame(200), frame(201), frame(202)].concat();
+        for space in 0..group.len() {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("nova.wal");
+            let mut log = FrameLog::new(FaultyFile::open(&path));
+            log.append(&frame(100)).unwrap();
+
+            log.file.space = space;
+            log.append(&group).unwrap_err();
+            assert_eq!(replayed_timestamps(&path), vec![100], "cut at {space}");
+        }
+    }
+
+    #[test]
+    fn frames_appended_together_are_replayed_in_order() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let metric = MetricName::new("cpu.usage").unwrap();
+        let frames: Vec<_> = [300, 100, 200]
+            .map(|timestamp| WalFrame::record(&metric, &Point::new(timestamp, 1.5)).unwrap())
+            .into();
+
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append_frames(&frames).unwrap();
+        wal.append_frames([]).unwrap();
+
+        assert_eq!(replayed_timestamps(&path), vec![300, 100, 200]);
     }
 
     #[test]
@@ -536,10 +609,10 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let mut log = FrameLog::new(FaultyFile::open(&path));
-        log.append_frame(&frame(100)).unwrap();
+        log.append(&frame(100)).unwrap();
 
         log.file.fail_syncs = 1;
-        log.append_frame(&frame(200)).unwrap_err();
+        log.append(&frame(200)).unwrap_err();
 
         assert_eq!(replayed_timestamps(&path), vec![100]);
     }
@@ -549,15 +622,15 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let mut log = FrameLog::new(FaultyFile::open(&path));
-        log.append_frame(&frame(100)).unwrap();
+        log.append(&frame(100)).unwrap();
 
         log.file.space = 5;
         log.file.fail_truncates = 2;
-        log.append_frame(&frame(200)).unwrap_err();
+        log.append(&frame(200)).unwrap_err();
         log.file.space = usize::MAX;
-        log.append_frame(&frame(300)).unwrap_err();
+        log.append(&frame(300)).unwrap_err();
 
-        log.append_frame(&frame(400)).unwrap();
+        log.append(&frame(400)).unwrap();
         assert_eq!(replayed_timestamps(&path), vec![100, 400]);
     }
 

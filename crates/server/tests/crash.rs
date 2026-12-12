@@ -1,4 +1,5 @@
-//! Repeatedly kills a real server under concurrent writes and checks what survives each restart.
+//! Repeatedly stops a real server under concurrent writes and checks what survives each restart.
+//! Most rounds kill it, and some ask it to shut down cleanly.
 //!
 //! This covers process crashes. Writes cut short by power loss or a full disk are covered byte by
 //! byte in the engine's `crash_matrix` tests and the WAL's fault-injection tests.
@@ -18,7 +19,7 @@ use support::ServerProcess;
 use tempfile::tempdir;
 
 const ROUNDS: u32 = 24;
-const CLIENTS: usize = 4;
+const CLIENTS: usize = 8;
 const BATCH_POINTS: i64 = 8;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -196,8 +197,21 @@ fn verify_all(clients: &mut [Client], address: SocketAddr, round: u32) -> usize 
         .sum()
 }
 
+/// Kills the server, or in every fifth round shuts it down cleanly while writes are in progress.
+fn stop(server: &mut ServerProcess, round: u32) {
+    #[cfg(unix)]
+    if round % 5 == 4 {
+        server.signal("-TERM");
+        let (status, output) = server.wait_for_exit();
+        assert!(status.success(), "round {round}: {output}");
+        return;
+    }
+    let _ = round;
+    server.kill();
+}
+
 #[test]
-fn acknowledged_writes_survive_repeated_kills() {
+fn acknowledged_writes_survive_repeated_crashes() {
     let directory = tempdir().unwrap();
     let mut clients: Vec<_> = (0..CLIENTS).map(Client::new).collect();
     let mut total_acknowledged = 0;
@@ -229,7 +243,7 @@ fn acknowledged_writes_survive_repeated_kills() {
                 thread::sleep(Duration::from_micros(100));
             }
             thread::sleep(extra_delay);
-            server.kill();
+            stop(&mut server, round);
         });
         let acknowledged = acknowledged.into_inner();
         assert!(acknowledged >= target, "round {round}: writes stalled");
@@ -240,7 +254,7 @@ fn acknowledged_writes_survive_repeated_kills() {
     let address = server.wait_until_ready();
     total_unacknowledged += verify_all(&mut clients, address, ROUNDS);
     println!(
-        "{ROUNDS} crashes: {total_acknowledged} writes acknowledged, {total_unacknowledged} stored \
+        "{ROUNDS} stops: {total_acknowledged} writes acknowledged, {total_unacknowledged} stored \
          without an acknowledgment"
     );
 }
