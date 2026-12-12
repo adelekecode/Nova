@@ -147,6 +147,10 @@ magic[4] | payload_length[u32] | crc32[u32] | payload
 The payload contains a metric length, UTF-8 metric bytes, an `i64` millisecond timestamp, and the
 raw IEEE-754 bits of an `f64`, all using little-endian integers.
 
+If an append fails, for example because the disk is full, Nova truncates the log back to the end of
+the last durable frame before accepting another write. If that rollback fails, writes are refused
+until it succeeds, so an acknowledged frame never follows a partial one.
+
 The target recovery chain is:
 
 ```text

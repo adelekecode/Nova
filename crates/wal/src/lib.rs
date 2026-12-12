@@ -16,7 +16,7 @@ pub const MAX_PAYLOAD_BYTES: u32 = 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
-    file: File,
+    log: FrameLog<File>,
 }
 
 /// A recovered WAL entry.
@@ -72,10 +72,15 @@ impl Wal {
             .append(true)
             .read(true)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            log: FrameLog::new(file),
+        })
     }
 
     /// Appends and flushes one point before returning.
+    ///
+    /// A failed append is rolled back, so it never leaves a partial frame ahead of later writes.
+    /// If the rollback also fails, every later append retries it and fails until it succeeds.
     ///
     /// # Errors
     ///
@@ -86,6 +91,8 @@ impl Wal {
     }
 
     /// Appends and flushes multiple points in one WAL frame.
+    ///
+    /// Failed appends are rolled back as described on [`Wal::append`].
     ///
     /// # Errors
     ///
@@ -101,13 +108,13 @@ impl Wal {
         if payload_len > MAX_PAYLOAD_BYTES {
             return Err(WalError::Corrupt("payload exceeds limit"));
         }
-        let checksum = crc32fast::hash(payload);
 
-        self.file.write_all(&MAGIC)?;
-        self.file.write_all(&payload_len.to_le_bytes())?;
-        self.file.write_all(&checksum.to_le_bytes())?;
-        self.file.write_all(payload)?;
-        self.flush()?;
+        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
+        frame.extend_from_slice(&MAGIC);
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.log.append_frame(&frame)?;
         Ok(())
     }
 
@@ -117,8 +124,7 @@ impl Wal {
     ///
     /// Returns an error if buffered data cannot be flushed or synchronized.
     pub fn flush(&mut self) -> Result<(), WalError> {
-        self.file.flush()?;
-        self.file.sync_data()?;
+        self.log.sync()?;
         Ok(())
     }
 
@@ -167,6 +173,81 @@ impl Wal {
         }
 
         Ok(records)
+    }
+}
+
+/// File operations the append path depends on, separated so tests can inject failures.
+trait LogFile: Write {
+    fn len(&self) -> io::Result<u64>;
+    fn truncate(&mut self, len: u64) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl LogFile for File {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+/// Appends whole frames, guaranteeing that nothing follows a frame that failed to persist.
+struct FrameLog<F> {
+    file: F,
+    /// Length to restore before the next append, set while a failed frame may still be on disk.
+    rollback_to: Option<u64>,
+}
+
+impl<F: LogFile> FrameLog<F> {
+    fn new(file: F) -> Self {
+        Self {
+            file,
+            rollback_to: None,
+        }
+    }
+
+    fn append_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.roll_back_failed_frame()?;
+        self.rollback_to = Some(self.file.len()?);
+        match self.write_and_sync(frame) {
+            Ok(()) => {
+                self.rollback_to = None;
+                Ok(())
+            }
+            Err(error) => {
+                // The original error explains the failure. If rollback fails too, `rollback_to`
+                // stays set and blocks later appends until the failed frame is gone.
+                let _ = self.roll_back_failed_frame();
+                Err(error)
+            }
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.roll_back_failed_frame()?;
+        self.file.flush()?;
+        self.file.sync()
+    }
+
+    fn write_and_sync(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.file.write_all(frame)?;
+        self.file.flush()?;
+        self.file.sync()
+    }
+
+    fn roll_back_failed_frame(&mut self) -> io::Result<()> {
+        if let Some(len) = self.rollback_to {
+            self.file.truncate(len)?;
+            self.file.sync()?;
+            self.rollback_to = None;
+        }
+        Ok(())
     }
 }
 
@@ -310,13 +391,150 @@ fn decode_record_payload(payload: &[u8]) -> Result<WalRecord, WalError> {
 mod tests {
     use std::{
         fs::{self, File, OpenOptions},
-        io::{Seek, SeekFrom, Write},
+        io::{self, Seek, SeekFrom, Write},
+        path::Path,
     };
 
     use nova_types::{MetricName, Point};
     use tempfile::tempdir;
 
-    use super::{HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalRecord};
+    use super::{
+        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalRecord,
+    };
+
+    /// A real file whose writes, syncs, and truncations can be made to fail.
+    struct FaultyFile {
+        file: File,
+        /// Bytes accepted before writes fail as if the disk were full.
+        space: usize,
+        fail_syncs: usize,
+        fail_truncates: usize,
+    }
+
+    impl FaultyFile {
+        fn open(path: &Path) -> Self {
+            Self {
+                file: OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .read(true)
+                    .open(path)
+                    .unwrap(),
+                space: usize::MAX,
+                fail_syncs: 0,
+                fail_truncates: 0,
+            }
+        }
+    }
+
+    fn take_failure(remaining: &mut usize) -> io::Result<()> {
+        if *remaining == 0 {
+            return Ok(());
+        }
+        *remaining -= 1;
+        Err(io::Error::other("injected failure"))
+    }
+
+    impl Write for FaultyFile {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.space == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let written = self.file.write(&buffer[..buffer.len().min(self.space)])?;
+            self.space -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl LogFile for FaultyFile {
+        fn len(&self) -> io::Result<u64> {
+            LogFile::len(&self.file)
+        }
+
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            take_failure(&mut self.fail_truncates)?;
+            self.file.truncate(len)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            take_failure(&mut self.fail_syncs)?;
+            self.file.sync()
+        }
+    }
+
+    /// Returns a complete, valid frame holding one point at `timestamp`.
+    fn frame(timestamp: i64) -> Vec<u8> {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        Wal::open(&path)
+            .unwrap()
+            .append(
+                &MetricName::new("cpu.usage").unwrap(),
+                &Point::new(timestamp, 1.5),
+            )
+            .unwrap();
+        fs::read(path).unwrap()
+    }
+
+    fn replayed_timestamps(path: &Path) -> Vec<i64> {
+        Wal::replay(path)
+            .unwrap()
+            .iter()
+            .map(|record| record.point.timestamp)
+            .collect()
+    }
+
+    #[test]
+    fn partial_append_is_rolled_back_at_every_cut_point() {
+        for space in 0..frame(200).len() {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("nova.wal");
+            let mut log = FrameLog::new(FaultyFile::open(&path));
+            log.append_frame(&frame(100)).unwrap();
+
+            log.file.space = space;
+            let error = log.append_frame(&frame(200)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+
+            log.file.space = usize::MAX;
+            log.append_frame(&frame(300)).unwrap();
+            assert_eq!(replayed_timestamps(&path), vec![100, 300], "cut at {space}");
+        }
+    }
+
+    #[test]
+    fn append_that_fails_to_sync_is_not_replayed() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        log.append_frame(&frame(100)).unwrap();
+
+        log.file.fail_syncs = 1;
+        log.append_frame(&frame(200)).unwrap_err();
+
+        assert_eq!(replayed_timestamps(&path), vec![100]);
+    }
+
+    #[test]
+    fn appends_are_refused_until_a_failed_rollback_succeeds() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        log.append_frame(&frame(100)).unwrap();
+
+        log.file.space = 5;
+        log.file.fail_truncates = 2;
+        log.append_frame(&frame(200)).unwrap_err();
+        log.file.space = usize::MAX;
+        log.append_frame(&frame(300)).unwrap_err();
+
+        log.append_frame(&frame(400)).unwrap();
+        assert_eq!(replayed_timestamps(&path), vec![100, 400]);
+    }
 
     #[test]
     fn error_codes_are_stable() {
