@@ -99,6 +99,7 @@ not a claim Nova makes today.
 
 Build the measurement system before optimizing the engine.
 
+- [x] End-to-end benchmark of durable write throughput and latency, with a recorded baseline
 - [ ] Criterion microbenchmarks for parsing, WAL encoding, checksums, and in-memory insertion
 - [ ] Workload generator for constant-rate, bursty, ordered, and out-of-order ingestion
 - [ ] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
@@ -128,7 +129,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Per-series and global memory accounting
 - [ ] Backpressure rather than unbounded queues
 - [ ] Configurable durability modes: always-sync, group commit, and explicitly unsafe modes
-- [ ] Group commit with latency bounds
+- [x] Group commit that shares each sync without adding a delay
 - [ ] Single logical command executor benchmarked against sharded alternatives
 - [ ] Background worker scheduling isolated from foreground latency
 

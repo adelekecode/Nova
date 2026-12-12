@@ -1,0 +1,153 @@
+{
+  "server": "version=0.1.0 git=6596e4a3 rustc=1.90.0 profile=release",
+  "os": "macos",
+  "architecture": "aarch64",
+  "durability": "synchronized before every acknowledgment",
+  "seconds_per_scenario": 10,
+  "results": [
+    {
+      "clients": 1,
+      "batch_size": 1,
+      "requests": 2092,
+      "requests_per_second": 209.2,
+      "points_per_second": 209.2,
+      "p50_ms": 4.94625,
+      "p95_ms": 5.237708,
+      "p99_ms": 5.913749999999999,
+      "p999_ms": 7.197709,
+      "max_ms": 13.64225
+    },
+    {
+      "clients": 4,
+      "batch_size": 1,
+      "requests": 4388,
+      "requests_per_second": 438.8,
+      "points_per_second": 438.8,
+      "p50_ms": 9.060458,
+      "p95_ms": 10.251375,
+      "p99_ms": 11.180625,
+      "p999_ms": 15.145584,
+      "max_ms": 16.374125
+    },
+    {
+      "clients": 16,
+      "batch_size": 1,
+      "requests": 17984,
+      "requests_per_second": 1798.4,
+      "points_per_second": 1798.4,
+      "p50_ms": 8.918292,
+      "p95_ms": 10.220709,
+      "p99_ms": 11.265333,
+      "p999_ms": 19.919708,
+      "max_ms": 20.666291
+    },
+    {
+      "clients": 64,
+      "batch_size": 1,
+      "requests": 70336,
+      "requests_per_second": 7033.6,
+      "points_per_second": 7033.6,
+      "p50_ms": 8.979041,
+      "p95_ms": 11.102458,
+      "p99_ms": 12.381625,
+      "p999_ms": 18.02075,
+      "max_ms": 18.849375000000002
+    },
+    {
+      "clients": 1,
+      "batch_size": 10,
+      "requests": 2220,
+      "requests_per_second": 222.0,
+      "points_per_second": 2220.0,
+      "p50_ms": 4.166417,
+      "p95_ms": 5.3134999999999994,
+      "p99_ms": 6.435458,
+      "p999_ms": 7.797458,
+      "max_ms": 10.360292
+    },
+    {
+      "clients": 4,
+      "batch_size": 10,
+      "requests": 4440,
+      "requests_per_second": 444.0,
+      "points_per_second": 4440.0,
+      "p50_ms": 8.893291,
+      "p95_ms": 11.101125,
+      "p99_ms": 13.297625,
+      "p999_ms": 22.623333,
+      "max_ms": 24.619374999999998
+    },
+    {
+      "clients": 16,
+      "batch_size": 10,
+      "requests": 17261,
+      "requests_per_second": 1726.1,
+      "points_per_second": 17261.0,
+      "p50_ms": 9.0145,
+      "p95_ms": 12.009458,
+      "p99_ms": 13.30625,
+      "p999_ms": 15.0695,
+      "max_ms": 16.235666
+    },
+    {
+      "clients": 64,
+      "batch_size": 10,
+      "requests": 66048,
+      "requests_per_second": 6604.8,
+      "points_per_second": 66048.0,
+      "p50_ms": 9.708167,
+      "p95_ms": 11.242709,
+      "p99_ms": 12.131791,
+      "p999_ms": 14.539375,
+      "max_ms": 15.369666
+    },
+    {
+      "clients": 1,
+      "batch_size": 37,
+      "requests": 2279,
+      "requests_per_second": 227.9,
+      "points_per_second": 8432.300000000001,
+      "p50_ms": 4.076792,
+      "p95_ms": 5.145208,
+      "p99_ms": 6.0563329999999995,
+      "p999_ms": 9.985541000000001,
+      "max_ms": 14.63625
+    },
+    {
+      "clients": 4,
+      "batch_size": 37,
+      "requests": 4444,
+      "requests_per_second": 444.4,
+      "points_per_second": 16442.8,
+      "p50_ms": 8.957625,
+      "p95_ms": 10.159625,
+      "p99_ms": 11.922125000000001,
+      "p999_ms": 15.697958000000002,
+      "max_ms": 16.277084000000002
+    },
+    {
+      "clients": 16,
+      "batch_size": 37,
+      "requests": 16304,
+      "requests_per_second": 1630.4,
+      "points_per_second": 60324.8,
+      "p50_ms": 9.90925,
+      "p95_ms": 10.950417,
+      "p99_ms": 11.777041,
+      "p999_ms": 12.748583,
+      "max_ms": 13.34275
+    },
+    {
+      "clients": 64,
+      "batch_size": 37,
+      "requests": 59609,
+      "requests_per_second": 5960.9,
+      "points_per_second": 220553.3,
+      "p50_ms": 10.762875,
+      "p95_ms": 12.378958,
+      "p99_ms": 13.298208,
+      "p999_ms": 23.98375,
+      "max_ms": 25.575875
+    }
+  ]
+}

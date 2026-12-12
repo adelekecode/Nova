@@ -11,6 +11,7 @@ Dataset fixtures, read workloads, and comparison harnesses are still to come.
 
 ## Results
 
+- [2026-12-12: group commit](results/2026-12-12-group-commit/README.md)
 - [2026-12-12: write baseline](results/2026-12-12-write-baseline/README.md)
 
 ## Publishing results
