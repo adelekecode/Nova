@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, oneshot},
+    sync::oneshot,
     time::timeout,
 };
 
@@ -20,9 +20,7 @@ async fn start_server_with_limits(
     let directory = tempdir().expect("temporary data directory");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
     let address = listener.local_addr().expect("local address");
-    let engine = Arc::new(Mutex::new(
-        Engine::open(directory.path()).expect("open engine"),
-    ));
+    let engine = Arc::new(Engine::open(directory.path()).expect("open engine"));
     let (shutdown_sender, shutdown_receiver) = oneshot::channel();
 
     let server = tokio::spawn(async move {

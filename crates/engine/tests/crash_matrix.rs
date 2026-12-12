@@ -29,7 +29,7 @@ fn state(engine: &Engine) -> State {
 /// length and visible state after each operation, starting from an empty database.
 fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
     let directory = tempdir().unwrap();
-    let mut engine = Engine::open(directory.path()).unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
     let mut checkpoints = vec![(0, state(&engine))];
     let operations: [&[(&str, i64, f64)]; 5] = [
         &[("cpu", 100, 1.5)],
@@ -73,7 +73,7 @@ fn log_cut_at_every_byte_recovers_all_complete_writes() {
         let directory = tempdir().unwrap();
         let (complete_len, expected) = checkpoints.iter().rfind(|(len, _)| *len <= cut).unwrap();
 
-        let mut engine = open_with_log(directory.path(), &log[..cut])
+        let engine = open_with_log(directory.path(), &log[..cut])
             .unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
         assert_eq!(&state(&engine), expected, "cut at {cut}");
         assert_eq!(

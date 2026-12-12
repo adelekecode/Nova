@@ -12,11 +12,7 @@ use anyhow::{Context, anyhow};
 use nova_engine::Engine;
 use nova_server::serve_until_shutdown;
 use tempfile::TempDir;
-use tokio::{
-    net::TcpListener,
-    runtime::Runtime,
-    sync::{Mutex, oneshot},
-};
+use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
 
 /// A server with its own runtime and an empty database, which is deleted afterwards.
 ///
@@ -33,7 +29,7 @@ impl LocalServer {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
         let directory = tempfile::tempdir_in(parent)?;
-        let engine = Arc::new(Mutex::new(Engine::open(directory.path())?));
+        let engine = Arc::new(Engine::open(directory.path())?);
         let (shutdown, shutdown_requested) = oneshot::channel();
         let (address_sender, address_receiver) = mpsc::channel();
 

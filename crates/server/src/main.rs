@@ -6,7 +6,7 @@ use nova_engine::Engine;
 use nova_server::{
     ServerConfigOverrides, load_server_config, print_banner, serve_with_limits_until_shutdown,
 };
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -57,9 +57,7 @@ async fn main() -> anyhow::Result<()> {
     )?;
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
-    let engine = Arc::new(Mutex::new(
-        Engine::open(&config.data_dir).context("failed to open Nova engine")?,
-    ));
+    let engine = Arc::new(Engine::open(&config.data_dir).context("failed to open Nova engine")?);
     let listener = TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("failed to bind {}", config.listen))?;

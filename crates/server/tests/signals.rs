@@ -3,8 +3,6 @@
 
 mod support;
 
-use std::process::Command;
-
 use support::ServerProcess;
 use tempfile::tempdir;
 
@@ -13,12 +11,7 @@ fn assert_clean_shutdown_on(signal: &str) {
     let mut server = ServerProcess::spawn(directory.path());
     server.wait_until_ready();
 
-    let sent = Command::new("kill")
-        .args([signal, &server.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-
+    server.signal(signal);
     let (status, output) = server.wait_for_exit();
     assert!(status.success(), "{output}");
     assert!(output.contains("Nova shutdown complete"), "{output}");

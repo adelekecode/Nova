@@ -104,7 +104,7 @@ fn engine_writes(criterion: &mut Criterion) {
             BenchmarkId::from_parameter(format!("{points}_points")),
             |bencher| {
                 let directory = scratch_directory();
-                let mut engine = Engine::open(directory.path()).unwrap();
+                let engine = Engine::open(directory.path()).unwrap();
                 let metric = metric();
                 let mut timestamp = 0;
                 bencher.iter(|| {
