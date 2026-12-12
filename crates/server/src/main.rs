@@ -36,6 +36,15 @@ struct Arguments {
     /// response data, in milliseconds.
     #[arg(long)]
     client_idle_timeout_ms: Option<u64>,
+    /// Maximum number of series. Writes that would create more are refused.
+    #[arg(long)]
+    max_series: Option<usize>,
+    /// Maximum number of series with the same metric name.
+    #[arg(long)]
+    max_series_per_metric: Option<usize>,
+    /// Maximum number of distinct values of one label name.
+    #[arg(long)]
+    max_values_per_label: Option<usize>,
     /// Suppress the startup banner.
     #[arg(long)]
     no_banner: bool,
@@ -70,6 +79,9 @@ async fn main() -> anyhow::Result<ExitCode> {
             max_connections: arguments.max_connections,
             max_request_bytes: arguments.max_request_bytes,
             client_idle_timeout_ms: arguments.client_idle_timeout_ms,
+            max_series: arguments.max_series,
+            max_series_per_metric: arguments.max_series_per_metric,
+            max_values_per_label: arguments.max_values_per_label,
         },
     )?;
     if let Some(Command::Repair { apply }) = arguments.command {
@@ -78,19 +90,20 @@ async fn main() -> anyhow::Result<ExitCode> {
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
-    let engine = Engine::open(&config.data_dir).map_err(|error| {
-        let damaged = error.is_log_damage();
-        let error = anyhow::Error::new(error).context("failed to open Nova engine");
-        if damaged {
-            error.context(format!(
-                "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
+    let engine =
+        Engine::open_with_limits(&config.data_dir, config.series_limits).map_err(|error| {
+            let damaged = error.is_log_damage();
+            let error = anyhow::Error::new(error).context("failed to open Nova engine");
+            if damaged {
+                error.context(format!(
+                    "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
                  recovered",
-                config.data_dir.display()
-            ))
-        } else {
-            error
-        }
-    })?;
+                    config.data_dir.display()
+                ))
+            } else {
+                error
+            }
+        })?;
     let engine = Arc::new(engine);
     let listener = TcpListener::bind(&config.listen)
         .await

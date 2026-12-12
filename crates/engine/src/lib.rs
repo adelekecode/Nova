@@ -4,18 +4,18 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+pub use nova_index::IndexLimits;
+use nova_index::{IndexError, SeriesIndex};
 pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{Wal, WalError, WalFrame, WalRecord};
-use nova_types::{MetricName, Point};
+use nova_types::{Point, SeriesId, SeriesKey};
 use thiserror::Error;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
 const WAL_FILE_NAME: &str = "nova.wal";
-
-type Series = HashMap<MetricName, BTreeMap<i64, f64>>;
 
 /// Durable, in-memory-first time-series engine.
 ///
@@ -24,12 +24,58 @@ type Series = HashMap<MetricName, BTreeMap<i64, f64>>;
 /// An engine can be shared between threads. Writes run one at a time, and reads continue while a
 /// write is being synchronized.
 pub struct Engine {
-    series: RwLock<Series>,
+    memory: RwLock<Memory>,
     /// Locked for the whole of a commit, so points become visible in log order.
     wal: Mutex<Wal>,
     wal_path: PathBuf,
     /// Held for its lock, and declared last so the WAL closes before the lock is released.
     _directory_lock: File,
+}
+
+/// Every series and its points.
+#[derive(Default)]
+struct Memory {
+    index: SeriesIndex,
+    points: HashMap<SeriesId, BTreeMap<i64, f64>>,
+}
+
+impl Memory {
+    /// Finds or creates the series of every record, adding those it creates to `created`.
+    fn resolve(
+        &mut self,
+        records: Vec<WalRecord>,
+        created: &mut Vec<SeriesId>,
+    ) -> Result<Vec<(SeriesId, Point)>, IndexError> {
+        records
+            .into_iter()
+            .map(|WalRecord { series, point }| {
+                let id = if let Some(id) = self.index.id(&series) {
+                    id
+                } else {
+                    let id = self.index.get_or_create(&series)?;
+                    created.push(id);
+                    id
+                };
+                Ok((id, point))
+            })
+            .collect()
+    }
+
+    /// Removes series that were created for writes that did not happen.
+    fn forget(&mut self, created: impl IntoIterator<Item = SeriesId>) {
+        for id in created {
+            self.index.remove(id);
+        }
+    }
+
+    fn insert(&mut self, points: impl IntoIterator<Item = (SeriesId, Point)>) {
+        for (id, point) in points {
+            self.points
+                .entry(id)
+                .or_default()
+                .insert(point.timestamp, point.value);
+        }
+    }
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -44,10 +90,10 @@ impl PreparedWrite {
     /// # Errors
     ///
     /// Returns an error if the point cannot be encoded.
-    pub fn point(metric: MetricName, point: Point) -> Result<Self, EngineError> {
-        let frame = WalFrame::record(&metric, &point)?;
+    pub fn point(series: SeriesKey, point: Point) -> Result<Self, EngineError> {
+        let frame = WalFrame::record(&series, &point)?;
         Ok(Self {
-            records: vec![WalRecord { metric, point }],
+            records: vec![WalRecord { series, point }],
             frame,
         })
     }
@@ -58,11 +104,11 @@ impl PreparedWrite {
     ///
     /// Returns an error if the batch is too large for one WAL frame.
     pub fn batch(
-        records: impl IntoIterator<Item = (MetricName, Point)>,
+        records: impl IntoIterator<Item = (SeriesKey, Point)>,
     ) -> Result<Self, EngineError> {
         let records: Vec<_> = records
             .into_iter()
-            .map(|(metric, point)| WalRecord { metric, point })
+            .map(|(series, point)| WalRecord { series, point })
             .collect();
         let frame = WalFrame::batch(&records)?;
         Ok(Self { records, frame })
@@ -75,6 +121,9 @@ pub enum EngineError {
     /// Durable storage failed.
     #[error(transparent)]
     Wal(#[from] WalError),
+    /// The write would create a series beyond a limit. Nothing was written.
+    #[error(transparent)]
+    Index(#[from] IndexError),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -91,6 +140,7 @@ impl EngineError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Wal(error) => error.code(),
+            Self::Index(error) => error.code(),
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -104,23 +154,50 @@ impl EngineError {
 }
 
 impl Engine {
-    /// Opens an engine and rebuilds its in-memory index from the WAL.
+    /// Opens an engine with the default limits on series. See [`Engine::open_with_limits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Engine::open_with_limits`].
+    pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, EngineError> {
+        Self::open_with_limits(data_directory, IndexLimits::default())
+    }
+
+    /// Opens an engine and rebuilds its in-memory state from the WAL.
+    ///
+    /// The limits apply to series created from now on. Everything in the WAL is recovered even if
+    /// it exceeds them, so lowering a limit never prevents a restart.
     ///
     /// # Errors
     ///
     /// Returns [`EngineError::DataDirectoryLocked`] when another engine has the directory open, or
     /// another error if durable storage cannot be opened or recovered.
-    pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, EngineError> {
+    pub fn open_with_limits(
+        data_directory: impl AsRef<Path>,
+        limits: IndexLimits,
+    ) -> Result<Self, EngineError> {
         let data_directory = data_directory.as_ref();
         // Replay can truncate the WAL, so the lock must be held before recovery starts.
         let directory_lock = lock_data_directory(data_directory)?;
         let wal_path = data_directory.join(WAL_FILE_NAME);
-        let records = Wal::replay(&wal_path)?;
-        let mut series = Series::new();
-        insert_all(&mut series, records);
+        let mut memory = Memory {
+            index: SeriesIndex::new(IndexLimits::NONE),
+            ..Memory::default()
+        };
+        let mut index_error = None;
+        Wal::replay_each(&wal_path, |WalRecord { series, point }| {
+            match memory.index.get_or_create(&series) {
+                Ok(id) => memory.insert([(id, point)]),
+                Err(error) => index_error = Some(error),
+            }
+        })?;
+        if let Some(error) = index_error {
+            return Err(error.into());
+        }
+        memory.index.set_limits(limits);
         let wal = Wal::open(&wal_path)?;
         Ok(Self {
-            series: RwLock::new(series),
+            memory: RwLock::new(memory),
             wal: Mutex::new(wal),
             wal_path,
             _directory_lock: directory_lock,
@@ -129,52 +206,91 @@ impl Engine {
 
     /// Durably writes a point.
     ///
-    /// A write is an upsert keyed on `(metric, timestamp)`: writing the same timestamp again
+    /// A write is an upsert keyed on `(series, timestamp)`: writing the same timestamp again
     /// replaces the previously visible value, and the point count does not grow. Points may be
     /// written in any timestamp order — Nova does not require monotonically increasing
-    /// timestamps per metric, and [`Engine::range`] always returns results in ascending
+    /// timestamps per series, and [`Engine::range`] always returns results in ascending
     /// timestamp order regardless of the order they were written in or replayed from the WAL.
     ///
     /// # Errors
     ///
-    /// Returns an error if the point cannot be appended and synchronized to the WAL.
-    pub fn write(&self, metric: MetricName, point: &Point) -> Result<(), EngineError> {
-        self.commit(vec![PreparedWrite::point(metric, point.clone())?])
+    /// Returns an error if the point would create a series beyond a limit, or cannot be appended
+    /// and synchronized to the WAL.
+    pub fn write(&self, series: SeriesKey, point: &Point) -> Result<(), EngineError> {
+        self.commit_one(PreparedWrite::point(series, point.clone())?)
     }
 
     /// Durably writes a batch of points as a single atomic WAL frame.
     ///
     /// The batch becomes visible only after the full frame has been written and synchronized.
-    /// Within the batch, duplicate `(metric, timestamp)` pairs use the last value in command
+    /// Within the batch, duplicate `(series, timestamp)` pairs use the last value in command
     /// order, matching repeated [`Engine::write`] calls.
     ///
     /// # Errors
     ///
-    /// Returns an error if the batch cannot be appended and synchronized to the WAL.
+    /// Returns an error if the batch would create a series beyond a limit, or cannot be appended and
+    /// synchronized to the WAL.
     pub fn write_batch(
         &self,
-        records: impl IntoIterator<Item = (MetricName, Point)>,
+        records: impl IntoIterator<Item = (SeriesKey, Point)>,
     ) -> Result<(), EngineError> {
-        self.commit(vec![PreparedWrite::batch(records)?])
+        self.commit_one(PreparedWrite::batch(records)?)
+    }
+
+    fn commit_one(&self, write: PreparedWrite) -> Result<(), EngineError> {
+        self.commit(vec![write])?.into_iter().collect()
     }
 
     /// Makes several independent writes durable with a single synchronization.
     ///
-    /// The writes become visible in order, and only after all of them are durable. If this returns
-    /// an error, none of them is visible or kept. A crash during the call can leave some of the
-    /// writes stored, but each one is stored completely or not at all.
+    /// Returns one result for each write, in order. A write that would create a series beyond a
+    /// limit is refused on its own, and the others go ahead. The accepted writes become visible in
+    /// order, and only after all of them are durable.
+    ///
+    /// A crash during the call can leave some of the writes stored, but each one is stored
+    /// completely or not at all.
     ///
     /// # Errors
     ///
-    /// Returns an error if the writes cannot be appended and synchronized to the WAL.
-    pub fn commit(&self, writes: Vec<PreparedWrite>) -> Result<(), EngineError> {
+    /// Returns an error if the writes cannot be appended and synchronized to the WAL. None of them
+    /// is then visible or kept.
+    pub fn commit(
+        &self,
+        writes: Vec<PreparedWrite>,
+    ) -> Result<Vec<Result<(), EngineError>>, EngineError> {
         let mut wal = self.lock_wal();
-        wal.append_frames(writes.iter().map(|write| &write.frame))?;
-        let mut series = self.series.write().unwrap_or_else(PoisonError::into_inner);
+        let mut created = Vec::new();
+        let mut frames = Vec::with_capacity(writes.len());
+        let mut accepted = Vec::with_capacity(writes.len());
+        let mut results = Vec::with_capacity(writes.len());
+
+        // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
+        // then, new series have no points and stay invisible.
+        let mut memory = self.write_memory();
         for write in writes {
-            insert_all(&mut series, write.records);
+            let created_before = created.len();
+            results.push(match memory.resolve(write.records, &mut created) {
+                Ok(points) => {
+                    frames.push(write.frame);
+                    accepted.push(points);
+                    Ok(())
+                }
+                Err(error) => {
+                    memory.forget(created.drain(created_before..));
+                    Err(error.into())
+                }
+            });
         }
-        Ok(())
+        drop(memory);
+
+        let appended = wal.append_frames(&frames);
+        let mut memory = self.write_memory();
+        if let Err(error) = appended {
+            memory.forget(created);
+            return Err(error.into());
+        }
+        memory.insert(accepted.into_iter().flatten());
+        Ok(results)
     }
 
     /// Flushes pending durable state before shutdown.
@@ -187,22 +303,28 @@ impl Engine {
         Ok(())
     }
 
-    /// Returns points inclusively between `start` and `end`, ordered by timestamp.
+    /// Returns the points of one series inclusively between `start` and `end`, ordered by timestamp.
+    ///
+    /// A series without labels is distinct from those of the same metric that have labels.
     ///
     /// # Errors
     ///
     /// Returns [`EngineError::InvalidRange`] when `start` is greater than `end`.
     pub fn range(
         &self,
-        metric: &MetricName,
+        series: &SeriesKey,
         start: i64,
         end: i64,
     ) -> Result<Vec<Point>, EngineError> {
         if start > end {
             return Err(EngineError::InvalidRange);
         }
-        let series = self.read_series();
-        let Some(points) = series.get(metric) else {
+        let memory = self.read_memory();
+        let points = memory
+            .index
+            .id(series)
+            .and_then(|id| memory.points.get(&id));
+        let Some(points) = points else {
             return Ok(Vec::new());
         };
         Ok(points
@@ -214,13 +336,19 @@ impl Engine {
     /// Returns the total number of points currently indexed.
     #[must_use]
     pub fn point_count(&self) -> usize {
-        self.read_series().values().map(BTreeMap::len).sum()
+        self.read_memory().points.values().map(BTreeMap::len).sum()
+    }
+
+    /// Returns the number of series.
+    #[must_use]
+    pub fn series_count(&self) -> usize {
+        self.read_memory().points.len()
     }
 
     /// Returns the number of distinct metrics.
     #[must_use]
     pub fn metric_count(&self) -> usize {
-        self.read_series().len()
+        self.read_memory().index.metric_count()
     }
 
     /// Returns the active WAL path.
@@ -236,17 +364,12 @@ impl Engine {
         self.wal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read_series(&self) -> RwLockReadGuard<'_, Series> {
-        self.series.read().unwrap_or_else(PoisonError::into_inner)
+    fn read_memory(&self) -> RwLockReadGuard<'_, Memory> {
+        self.memory.read().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-fn insert_all(series: &mut Series, records: Vec<WalRecord>) {
-    for record in records {
-        series
-            .entry(record.metric)
-            .or_default()
-            .insert(record.point.timestamp, record.point.value);
+    fn write_memory(&self) -> RwLockWriteGuard<'_, Memory> {
+        self.memory.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -311,11 +434,15 @@ mod tests {
         time::Duration,
     };
 
-    use nova_storage::WalError;
-    use nova_types::{MetricName, Point};
+    use nova_storage::{Wal, WalError};
+    use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{Engine, EngineError, PreparedWrite, inspect_log, repair_log};
+    use super::{Engine, EngineError, IndexLimits, PreparedWrite, inspect_log, repair_log};
+
+    fn series(text: &str) -> SeriesKey {
+        text.parse().unwrap()
+    }
 
     #[test]
     fn error_codes_are_stable() {
@@ -333,7 +460,7 @@ mod tests {
     #[test]
     fn writes_committed_together_apply_in_order_and_survive_restart() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         let point = |timestamp, value| (metric.clone(), Point::new(timestamp, value));
         let expected = vec![Point::new(100, 3.0), Point::new(200, 2.0)];
 
@@ -355,7 +482,7 @@ mod tests {
     #[test]
     fn reads_do_not_wait_for_a_write_being_synchronized() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         let engine = Engine::open(directory.path()).unwrap();
         engine.write(metric.clone(), &Point::new(100, 1.0)).unwrap();
 
@@ -388,7 +515,7 @@ mod tests {
     #[test]
     fn second_engine_is_refused_until_the_first_closes() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         let first = Engine::open(directory.path()).unwrap();
         first.write(metric.clone(), &Point::new(100, 1.0)).unwrap();
 
@@ -417,7 +544,7 @@ mod tests {
     #[test]
     fn survives_restart_and_reads_ranges() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         {
             let engine = Engine::open(directory.path()).unwrap();
             engine
@@ -442,7 +569,7 @@ mod tests {
     #[test]
     fn duplicate_timestamp_upserts_the_value() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         let engine = Engine::open(directory.path()).unwrap();
 
         engine
@@ -462,7 +589,7 @@ mod tests {
     #[test]
     fn out_of_order_writes_are_returned_in_timestamp_order() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         let engine = Engine::open(directory.path()).unwrap();
 
         engine.write(metric.clone(), &Point::new(300, 3.0)).unwrap();
@@ -482,7 +609,7 @@ mod tests {
     #[test]
     fn duplicate_and_out_of_order_writes_survive_restart() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         {
             let engine = Engine::open(directory.path()).unwrap();
             engine.write(metric.clone(), &Point::new(300, 3.0)).unwrap();
@@ -508,8 +635,8 @@ mod tests {
     #[test]
     fn batch_writes_are_visible_and_survive_restart() {
         let directory = tempdir().unwrap();
-        let cpu = MetricName::new("cpu.usage").unwrap();
-        let mem = MetricName::new("mem.used").unwrap();
+        let cpu = series("cpu.usage");
+        let mem = series("mem.used");
         {
             let engine = Engine::open(directory.path()).unwrap();
             engine
@@ -544,7 +671,7 @@ mod tests {
     #[test]
     fn repairs_truncated_wal_tail_on_startup() {
         let directory = tempdir().unwrap();
-        let metric = MetricName::new("temperature").unwrap();
+        let metric = series("temperature");
         {
             let engine = Engine::open(directory.path()).unwrap();
             engine.write(metric.clone(), &Point::new(100, 1.0)).unwrap();
@@ -579,5 +706,102 @@ mod tests {
                 Point::new(300, 3.0)
             ]
         );
+    }
+
+    #[test]
+    fn labels_distinguish_series_and_survive_restart() {
+        let directory = tempdir().unwrap();
+        let keys = [
+            series("cpu"),
+            series(r#"cpu{host="a"}"#),
+            series(r#"cpu{host="b",az="1 2"}"#),
+        ];
+        let check = |engine: &Engine| {
+            for (value, key) in (0_i32..).zip(&keys) {
+                let expected = [Point::new(100, f64::from(value))];
+                assert_eq!(engine.range(key, 0, 200).unwrap(), expected, "{key}");
+            }
+            assert!(
+                engine
+                    .range(&series(r#"cpu{host="c"}"#), 0, 200)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!((engine.metric_count(), engine.series_count()), (1, 3));
+        };
+
+        let engine = Engine::open(directory.path()).unwrap();
+        engine
+            .write(keys[0].clone(), &Point::new(100, 0.0))
+            .unwrap();
+        engine
+            .write_batch([
+                (keys[1].clone(), Point::new(100, 1.0)),
+                (keys[2].clone(), Point::new(100, 2.0)),
+            ])
+            .unwrap();
+        check(&engine);
+        drop(engine);
+        check(&Engine::open(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn a_write_over_a_limit_is_refused_alone_and_leaves_nothing() {
+        let directory = tempdir().unwrap();
+        let limits = IndexLimits {
+            series: 2,
+            ..IndexLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let point = |name| PreparedWrite::point(series(name), Point::new(100, 1.0)).unwrap();
+        let too_many = ["b", "c"].map(|name| (series(name), Point::new(100, 1.0)));
+
+        let results = engine
+            .commit(vec![
+                point("a"),
+                PreparedWrite::batch(too_many).unwrap(),
+                point("b"),
+                point("a"),
+                point("c"),
+            ])
+            .unwrap();
+        let codes: Vec<_> = results
+            .iter()
+            .map(|result| result.as_ref().err().map(EngineError::code))
+            .collect();
+        let refused = Some("SERIES_LIMIT");
+        assert_eq!(codes, [None, refused, None, None, refused]);
+        assert_eq!((engine.series_count(), engine.point_count()), (2, 2));
+
+        // The refused writes must not come back, and a lower limit must not prevent a restart.
+        drop(engine);
+        let limits = IndexLimits {
+            series: 1,
+            ..IndexLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        assert_eq!((engine.series_count(), engine.point_count()), (2, 2));
+        engine.write(series("b"), &Point::new(200, 1.0)).unwrap();
+        assert!(engine.write(series("c"), &Point::new(200, 1.0)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_commit_does_not_use_up_series_limits() {
+        let directory = tempdir().unwrap();
+        let limits = IndexLimits {
+            series: 1,
+            ..IndexLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        // This device accepts data but cannot be synchronized.
+        let failing = Wal::open("/dev/null").unwrap();
+        let working = std::mem::replace(&mut *engine.lock_wal(), failing);
+        assert!(engine.write(series("a"), &Point::new(100, 1.0)).is_err());
+        assert_eq!((engine.metric_count(), engine.series_count()), (0, 0));
+
+        *engine.lock_wal() = working;
+        engine.write(series("b"), &Point::new(100, 1.0)).unwrap();
+        assert_eq!(engine.series_count(), 1);
     }
 }

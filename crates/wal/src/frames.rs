@@ -5,7 +5,7 @@ use std::io::{self, Read};
 
 use crc32fast::Hasher;
 
-use crate::{HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, WalError, WalRecord, decode_payload};
+use crate::{HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, WalError, WalRecord, payload};
 
 /// Length of the longest valid frame.
 const MAX_FRAME_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES as usize;
@@ -17,7 +17,8 @@ pub enum Frame {
     Complete { len: usize, records: Vec<WalRecord> },
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
-    /// Data that was never written this way, or that changed since.
+    /// Data that was never written this way, or that changed since. An intact frame that this
+    /// version cannot read is also reported here, as [`WalError::UnsupportedRecord`].
     Damaged(WalError),
 }
 
@@ -88,7 +89,7 @@ fn parse_frame(window: &[u8]) -> Frame {
         return Frame::Damaged(WalError::Corrupt("payload exceeds limit"));
     }
     let checksum = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-    let Some(payload) = rest.get(..payload_len as usize) else {
+    let Some(contents) = rest.get(..payload_len as usize) else {
         // The checksum does not cover the length field. If less data than declared matches the
         // checksum, the frame was fully written and its length was damaged later.
         return if starts_with_payload(rest, checksum) {
@@ -97,12 +98,12 @@ fn parse_frame(window: &[u8]) -> Frame {
             Frame::Unfinished
         };
     };
-    if crc32fast::hash(payload) != checksum {
+    if crc32fast::hash(contents) != checksum {
         return Frame::Damaged(WalError::Corrupt("checksum mismatch"));
     }
-    match decode_payload(payload) {
+    match payload::decode(contents) {
         Ok(records) => Frame::Complete {
-            len: HEADER_BYTES + payload.len(),
+            len: HEADER_BYTES + contents.len(),
             records,
         },
         Err(error) => Frame::Damaged(error),
@@ -122,5 +123,10 @@ fn starts_with_payload(available: &[u8], checksum: u32) -> bool {
 /// An interrupted append is always the last thing in a log. If anything intact comes after it, the
 /// log kept growing, so discarding the rest would lose acknowledged writes.
 fn hides_durable_data(window: &[u8]) -> bool {
-    (1..window.len()).any(|start| matches!(parse_frame(&window[start..]), Frame::Complete { .. }))
+    (1..window.len()).any(|start| {
+        matches!(
+            parse_frame(&window[start..]),
+            Frame::Complete { .. } | Frame::Damaged(WalError::UnsupportedRecord)
+        )
+    })
 }

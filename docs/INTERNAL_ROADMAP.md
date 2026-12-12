@@ -6,10 +6,10 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1, 36
-are done (22%), and 28 more are built and tested but not used by the server yet. Half is 81 items. Finishing the
-feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes Nova a complete single-node
-database: bounded memory, compressed files on disk, labels, and real queries.
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1
+and N-06, 42 are done (26%), and 26 more are built and tested but not used by the server yet. Half is
+81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes Nova a
+complete single-node database: bounded memory, compressed files on disk, labels, and real queries.
 
 The count measures checklist items, not effort. Everything distributed is in the second half.
 
@@ -17,13 +17,13 @@ The count measures checklist items, not effort. Everything distributed is in the
 
 | Milestone | Done | Not connected | Outcome | Plan |
 | --- | ---: | ---: | --- | --- |
-| 0 Foundation | 9/15 | | Contributors can work safely | Wave 1 |
+| 0 Foundation | 11/15 | | Contributors can work safely | Wave 1 |
 | 1 Durable single node | 19/19 | | Confirmed writes survive crashes | Complete |
-| 2 Benchmarks and observability | 5/10 | | Performance and health can be measured | Waves 1 and 2 |
-| 3 Memory segments | 1/11 | | Memory use is bounded | Wave 2 |
+| 2 Benchmarks and observability | 6/10 | | Performance and health can be measured | Waves 1 and 2 |
+| 3 Memory segments | 2/11 | | Memory use is bounded | Wave 2 |
 | 4 Segment storage | 1/11 | 6 | Restart no longer replays all history | Waves 1 and 2 |
 | 5 Compression | 1/10 | 9 | History takes less space | Wave 1 |
-| 6 Labels and index | 0/10 | 7 | Series are found by label | Waves 1 and 2 |
+| 6 Labels and index | 2/10 | 5 | Series are found by label | Waves 1 and 2 |
 | 7 Queries | 0/13 | 6 | Aggregation, buckets, and limits | Waves 1 and 2 |
 | 8 Retention and compaction | 0/10 | | Old data is removed or rolled up | After 50% |
 | 9 Protocols and integrations | 0/11 | | Prometheus, Grafana, client libraries | After 50% |
@@ -52,7 +52,7 @@ engine or server, so they are built in order.
 | N-11 | Durability modes and execution-model benchmarks | 3 | `engine`, `bench` | N-08 |
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 
-N-01 to N-05 are built. Still open from them: the first CI run of the new jobs, fuzz targets for segments
+N-01 to N-06 are built. Still open from them: fuzz targets for segments
 and snapshots, a coverage threshold, and a first run of the fuzz targets and profiling scripts.
 
 An issue is done when its roadmap items are implemented, covered by automated tests, and documented,

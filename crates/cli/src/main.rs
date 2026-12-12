@@ -382,10 +382,14 @@ fn command_help() -> &'static str {
 
 Server commands:
   PING
-  WRITE <metric> <timestamp-ms> <value>
-  BATCH <metric> <timestamp-ms> <value> [<metric> <timestamp-ms> <value> ...]
-  RANGE <metric> <start-ms> <end-ms>
+  WRITE <series> <timestamp-ms> <value>
+  BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]
+  RANGE <series> <start-ms> <end-ms>
   INFO
+
+A series is a metric name with optional labels:
+  cpu.usage
+  cpu.usage{host=\"web-01\",region=\"lagos\"}
 
 Local commands:
   HELP, ?, .help       Show this help
@@ -619,10 +623,10 @@ mod tests {
     fn formats_info_as_key_value_rows() {
         assert_eq!(
             format_response(
-                "INFO version=0.1.0 git=unknown rustc=1.90.0 profile=debug metrics=1 points=2",
+                "INFO version=0.1.0 git=unknown rustc=1.90.0 profile=debug metrics=1 series=1 points=2",
                 plain_output()
             ),
-            "version  0.1.0\ngit      unknown\nrustc    1.90.0\nprofile  debug\nmetrics  1\npoints   2"
+            "version  0.1.0\ngit      unknown\nrustc    1.90.0\nprofile  debug\nmetrics  1\nseries   1\npoints   2"
         );
     }
 

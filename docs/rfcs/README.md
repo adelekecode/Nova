@@ -17,4 +17,5 @@ Copy [the template](template.md) to the next number.
 
 - [0001: Segment storage](0001-segment-storage.md)
 - [0002: Query semantics](0002-query-semantics.md)
+- [0003: Labels in commands and the log](0003-labels.md)
 

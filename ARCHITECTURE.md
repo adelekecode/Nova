@@ -36,7 +36,7 @@ index, and then acknowledges them all. This is group commit: writes that arrive 
 synchronization share the next. The writer never waits for more writes, so grouping adds no delay
 of its own. If a group fails, all of it is rolled back and every write in it is refused.
 
-Startup replays valid WAL frames to rebuild the index. Range reads come from per-metric ordered maps
+Startup replays valid WAL frames to rebuild the index. Range reads come from per-series ordered maps
 and do not wait for a synchronization in progress.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
@@ -149,7 +149,7 @@ The current WAL frame is:
 magic[4] | payload_length[u32] | crc32[u32] | payload
 ```
 
-The payload contains a metric length, UTF-8 metric bytes, an `i64` millisecond timestamp, and the
+The payload contains a metric length, UTF-8 metric bytes, any labels, an `i64` millisecond timestamp, and the
 raw IEEE-754 bits of an `f64`, all using little-endian integers.
 
 If an append fails, for example because the disk is full, Nova truncates the log back to the end of
@@ -204,7 +204,7 @@ crates/
 ├── protocol      Wire command and response parsing
 ├── engine        Write/read semantics and in-memory state
 ├── storage       Segment files and the manifest of live segments (not used by the engine yet)
-├── index         Series identity and label lookup (not used by the engine yet)
+├── index         Series identity, label lookup, and limits on series
 ├── query         Query planning, aggregation, and limits (not used by the engine yet)
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments
@@ -214,7 +214,8 @@ crates/
 └── bench         Load generator, result comparison, and microbenchmarks
 ```
 
-The formats are specified in [RFC 0001](docs/rfcs/0001-segment-storage.md),
+The log's records are specified in [RFC 0003](docs/rfcs/0003-labels.md), and the formats of segments
+and snapshots in [RFC 0001](docs/rfcs/0001-segment-storage.md),
 [`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
 Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
 

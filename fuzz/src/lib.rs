@@ -8,6 +8,7 @@ use std::{
     sync::LazyLock,
 };
 
+use nova_types::SeriesKey;
 use nova_wal::WalRecord;
 use tempfile::TempDir;
 
@@ -59,12 +60,12 @@ pub fn contents(path: &Path) -> Vec<u8> {
 
 /// Makes records comparable, including those that hold NaN.
 #[must_use]
-pub fn comparable(records: &[WalRecord]) -> Vec<(&str, i64, u64)> {
+pub fn comparable(records: &[WalRecord]) -> Vec<(&SeriesKey, i64, u64)> {
     records
         .iter()
         .map(|record| {
             (
-                record.metric.as_str(),
+                &record.series,
                 record.point.timestamp,
                 record.point.value.to_bits(),
             )

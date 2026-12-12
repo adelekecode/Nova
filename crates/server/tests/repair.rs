@@ -9,7 +9,7 @@ use std::{
 };
 
 use nova_engine::Engine;
-use nova_types::{MetricName, Point};
+use nova_types::{Point, SeriesKey};
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
 
@@ -27,12 +27,12 @@ fn run(data_directory: &Path, arguments: &[&str]) -> Output {
 /// Creates a database of three writes whose second write is damaged.
 fn damaged_database() -> TempDir {
     let directory = tempdir().unwrap();
-    let metric = MetricName::new("cpu").unwrap();
+    let series = "cpu".parse::<SeriesKey>().unwrap();
     let engine = Engine::open(directory.path()).unwrap();
     let mut lengths = Vec::new();
     for timestamp in [100, 200, 300] {
         engine
-            .write(metric.clone(), &Point::new(timestamp, 1.5))
+            .write(series.clone(), &Point::new(timestamp, 1.5))
             .unwrap();
         lengths.push(fs::read(engine.wal_path()).unwrap().len());
     }
@@ -76,7 +76,7 @@ fn damaged_database_can_be_checked_repaired_and_started() {
     let engine = Engine::open(directory.path()).unwrap();
     assert_eq!(
         engine
-            .range(&MetricName::new("cpu").unwrap(), 0, 400)
+            .range(&"cpu".parse::<SeriesKey>().unwrap(), 0, 400)
             .unwrap(),
         vec![Point::new(100, 1.5), Point::new(300, 1.5)]
     );

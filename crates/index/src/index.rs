@@ -24,6 +24,15 @@ pub struct IndexLimits {
     pub values_per_label: usize,
 }
 
+impl IndexLimits {
+    /// No limits, for loading series that were accepted before.
+    pub const NONE: Self = Self {
+        series: usize::MAX,
+        series_per_metric: usize::MAX,
+        values_per_label: usize::MAX,
+    };
+}
+
 impl Default for IndexLimits {
     /// One million series, with at most 100,000 for one metric and 100,000 values for one label.
     fn default() -> Self {
@@ -78,6 +87,11 @@ impl SeriesIndex {
             limits,
             ..Self::default()
         }
+    }
+
+    /// Replaces the limits. Series that already exist are kept, even beyond the new limits.
+    pub const fn set_limits(&mut self, limits: IndexLimits) {
+        self.limits = limits;
     }
 
     /// Returns the identifier of a series, creating the series if it does not exist.

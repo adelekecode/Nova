@@ -51,7 +51,8 @@ pub struct LogRepair {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read. Damage is part of the report, not an error.
+/// Returns an error if the log cannot be read or has records from a newer version. Damage is part of
+/// the report, not an error.
 pub fn inspect(path: &Path) -> Result<LogReport, WalError> {
     scan(path, |_| Ok(()))
 }
@@ -63,7 +64,8 @@ pub fn inspect(path: &Path) -> Result<LogReport, WalError> {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read, or the repaired log cannot be written.
+/// Returns an error if the log cannot be read or has records from a newer version, or the repaired log
+/// cannot be written.
 pub fn repair(path: &Path) -> Result<LogRepair, WalError> {
     let report = inspect(path)?;
     if report.damage.is_empty() {
@@ -113,6 +115,7 @@ fn scan(path: &Path, mut keep: impl FnMut(&[u8]) -> io::Result<()>) -> Result<Lo
                 return Ok(report);
             }
             Frame::Unfinished => 1,
+            Frame::Damaged(error) if !error.is_damage() => return Err(error),
             Frame::Damaged(error) => {
                 damage.get_or_insert(DamagedRange {
                     bytes: offset..offset,
@@ -213,11 +216,11 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::{copy_new, inspect, repair};
-    use crate::{Wal, WalFrame, WalRecord};
+    use crate::{Wal, WalError, WalFrame, WalRecord};
 
     fn record(timestamp: i64) -> WalRecord {
         WalRecord {
-            metric: MetricName::new("cpu.usage").unwrap(),
+            series: MetricName::new("cpu.usage").unwrap().into(),
             point: Point::new(timestamp, 1.5),
         }
     }
@@ -228,7 +231,7 @@ mod tests {
 
     fn single(timestamp: i64) -> WalFrame {
         let record = record(timestamp);
-        WalFrame::record(&record.metric, &record.point).unwrap()
+        WalFrame::record(&record.series, &record.point).unwrap()
     }
 
     fn log_file(contents: &[u8]) -> (TempDir, PathBuf) {
@@ -368,5 +371,29 @@ mod tests {
         assert_eq!(fs::read(&second).unwrap(), b"second damaged log");
         assert!(copy_new(&path, &second).is_err());
         assert_eq!(fs::read(second).unwrap(), b"second damaged log");
+    }
+
+    #[test]
+    fn records_from_a_newer_version_are_never_dropped() {
+        let payload = b"\xFD\xFFsomething new";
+        let mut newer = b"NVW1".to_vec();
+        newer.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        newer.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        newer.extend_from_slice(payload);
+        let intact = single(1).0;
+
+        for log in [
+            [&intact[..], &newer].concat(),
+            // After damage, and after a frame that was cut short.
+            [&b"damage"[..], &newer, &intact].concat(),
+            [&intact[..intact.len() - 1], &newer].concat(),
+        ] {
+            let (_directory, path) = log_file(&log);
+            let unsupported = |error| matches!(error, WalError::UnsupportedRecord);
+            assert!(unsupported(inspect(&path).unwrap_err()));
+            assert!(unsupported(repair(&path).unwrap_err()));
+            assert!(Wal::replay(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), log);
+        }
     }
 }

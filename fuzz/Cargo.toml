@@ -13,6 +13,7 @@ cargo-fuzz = true
 crc32fast = "1.4"
 libfuzzer-sys = "0.4"
 nova-protocol = { path = "../crates/protocol" }
+nova-types = { path = "../crates/types" }
 nova-wal = { path = "../crates/wal" }
 tempfile = "3.20"
 

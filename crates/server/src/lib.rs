@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use nova_engine::{Engine, EngineError, PreparedWrite};
+use nova_engine::{Engine, EngineError, IndexLimits, PreparedWrite};
 use nova_protocol::{Command, parse};
 use nova_types::Point;
 use serde::Deserialize;
@@ -74,6 +74,8 @@ pub struct ServerConfig {
     pub no_banner: bool,
     /// TCP runtime limits.
     pub limits: ServerLimits,
+    /// Limits on the series that clients can create.
+    pub series_limits: IndexLimits,
 }
 
 impl Default for ServerConfig {
@@ -83,6 +85,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("./nova-data"),
             no_banner: false,
             limits: ServerLimits::default(),
+            series_limits: IndexLimits::default(),
         }
     }
 }
@@ -102,6 +105,12 @@ pub struct ServerConfigOverrides {
     pub max_request_bytes: Option<usize>,
     /// Override for [`ServerLimits::client_idle_timeout`], in milliseconds.
     pub client_idle_timeout_ms: Option<u64>,
+    /// Override for [`IndexLimits::series`].
+    pub max_series: Option<usize>,
+    /// Override for [`IndexLimits::series_per_metric`].
+    pub max_series_per_metric: Option<usize>,
+    /// Override for [`IndexLimits::values_per_label`].
+    pub max_values_per_label: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,6 +122,9 @@ struct ConfigFile {
     max_connections: Option<usize>,
     max_request_bytes: Option<usize>,
     client_idle_timeout_ms: Option<u64>,
+    max_series: Option<usize>,
+    max_series_per_metric: Option<usize>,
+    max_values_per_label: Option<usize>,
 }
 
 impl From<ConfigFile> for ServerConfigOverrides {
@@ -124,6 +136,9 @@ impl From<ConfigFile> for ServerConfigOverrides {
             max_connections: value.max_connections,
             max_request_bytes: value.max_request_bytes,
             client_idle_timeout_ms: value.client_idle_timeout_ms,
+            max_series: value.max_series,
+            max_series_per_metric: value.max_series_per_metric,
+            max_values_per_label: value.max_values_per_label,
         }
     }
 }
@@ -172,6 +187,9 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
         max_connections: parse_optional_usize_env("NOVA_MAX_CONNECTIONS")?,
         max_request_bytes: parse_optional_usize_env("NOVA_MAX_REQUEST_BYTES")?,
         client_idle_timeout_ms: parse_optional_u64_env("NOVA_CLIENT_IDLE_TIMEOUT_MS")?,
+        max_series: parse_optional_usize_env("NOVA_MAX_SERIES")?,
+        max_series_per_metric: parse_optional_usize_env("NOVA_MAX_SERIES_PER_METRIC")?,
+        max_values_per_label: parse_optional_usize_env("NOVA_MAX_VALUES_PER_LABEL")?,
     })
 }
 
@@ -244,6 +262,15 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     }
     if let Some(client_idle_timeout_ms) = overrides.client_idle_timeout_ms {
         config.limits.client_idle_timeout = Duration::from_millis(client_idle_timeout_ms);
+    }
+    if let Some(max_series) = overrides.max_series {
+        config.series_limits.series = max_series;
+    }
+    if let Some(max_series_per_metric) = overrides.max_series_per_metric {
+        config.series_limits.series_per_metric = max_series_per_metric;
+    }
+    if let Some(max_values_per_label) = overrides.max_values_per_label {
+        config.series_limits.values_per_label = max_values_per_label;
     }
 }
 
@@ -580,22 +607,22 @@ async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
     match command {
         Command::Ping => "PONG".to_owned(),
         Command::Write {
-            metric,
+            series,
             timestamp,
             value,
         } => {
-            let write = PreparedWrite::point(metric, Point::new(timestamp, value));
+            let write = PreparedWrite::point(series, Point::new(timestamp, value));
             commit(write, queue).await
         }
         Command::Batch { writes } => {
             let write = PreparedWrite::batch(
                 writes
                     .into_iter()
-                    .map(|write| (write.metric, Point::new(write.timestamp, write.value))),
+                    .map(|write| (write.series, Point::new(write.timestamp, write.value))),
             );
             commit(write, queue).await
         }
-        Command::Range { metric, start, end } => match engine.range(&metric, start, end) {
+        Command::Range { series, start, end } => match engine.range(&series, start, end) {
             Ok(points) => {
                 let body = points
                     .iter()
@@ -607,8 +634,9 @@ async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
             Err(error) => err(error.code(), error),
         },
         Command::Info => format!(
-            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} points={}",
+            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} points={}",
             engine.metric_count(),
+            engine.series_count(),
             engine.point_count()
         ),
     }
@@ -633,7 +661,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ServerConfig, ServerConfigOverrides, ServerLimits, read_config_file, resolve_server_config,
+        IndexLimits, ServerConfig, ServerConfigOverrides, ServerLimits, read_config_file,
+        resolve_server_config,
     };
 
     #[test]
@@ -646,6 +675,9 @@ mod tests {
                 max_connections: Some(10),
                 max_request_bytes: Some(100),
                 client_idle_timeout_ms: Some(1_000),
+                max_series: Some(1),
+                max_series_per_metric: Some(2),
+                max_values_per_label: Some(3),
             },
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:8000".to_owned()),
@@ -654,6 +686,9 @@ mod tests {
                 max_connections: Some(20),
                 max_request_bytes: Some(200),
                 client_idle_timeout_ms: Some(2_000),
+                max_series: None,
+                max_series_per_metric: Some(20),
+                max_values_per_label: Some(30),
             },
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:9000".to_owned()),
@@ -662,6 +697,9 @@ mod tests {
                 max_connections: None,
                 max_request_bytes: Some(300),
                 client_idle_timeout_ms: None,
+                max_series: None,
+                max_series_per_metric: None,
+                max_values_per_label: Some(300),
             },
         );
 
@@ -676,6 +714,11 @@ mod tests {
                     max_request_bytes: 300,
                     client_idle_timeout: Duration::from_millis(2_000),
                     ..ServerLimits::default()
+                },
+                series_limits: IndexLimits {
+                    series: 1,
+                    series_per_metric: 20,
+                    values_per_label: 300,
                 },
             }
         );
@@ -694,6 +737,7 @@ no_banner = true
 max_connections = 64
 max_request_bytes = 4096
 client_idle_timeout_ms = 1234
+max_series = 5000
 "#,
         )
         .unwrap();
@@ -710,6 +754,7 @@ client_idle_timeout_ms = 1234
         assert!(config.no_banner);
         assert_eq!(config.limits.max_connections, 64);
         assert_eq!(config.limits.max_request_bytes, 4096);
+        assert_eq!(config.series_limits.series, 5000);
         assert_eq!(
             config.limits.client_idle_timeout,
             Duration::from_millis(1234)

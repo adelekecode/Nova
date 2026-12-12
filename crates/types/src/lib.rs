@@ -5,8 +5,9 @@ mod series;
 use std::fmt;
 
 pub use series::{
-    InvalidLabels, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
-    MatchKind, Selector, SeriesId, SeriesKey, is_valid_label_name,
+    InvalidLabels, InvalidSeries, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES,
+    MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId, SeriesKey,
+    is_valid_label_name,
 };
 
 /// Maximum accepted metric-name length, in bytes.

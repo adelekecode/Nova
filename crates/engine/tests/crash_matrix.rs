@@ -6,22 +6,22 @@
 use std::{fs, path::Path};
 
 use nova_engine::{Engine, EngineError};
-use nova_types::{MetricName, Point};
+use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
-/// The visible points of each metric in [`METRICS`].
+/// The visible points of each series in [`SERIES`].
 type State = Vec<Vec<Point>>;
 
-const METRICS: [&str; 2] = ["cpu", "mem.used"];
+const SERIES: [&str; 3] = ["cpu", "mem.used", r#"cpu{host="web 1"}"#];
 
-fn metric(name: &str) -> MetricName {
-    MetricName::new(name).unwrap()
+fn series(name: &str) -> SeriesKey {
+    name.parse().unwrap()
 }
 
 fn state(engine: &Engine) -> State {
-    METRICS
+    SERIES
         .iter()
-        .map(|name| engine.range(&metric(name), i64::MIN, i64::MAX).unwrap())
+        .map(|name| engine.range(&series(name), i64::MIN, i64::MAX).unwrap())
         .collect()
 }
 
@@ -31,24 +31,26 @@ fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
     let directory = tempdir().unwrap();
     let engine = Engine::open(directory.path()).unwrap();
     let mut checkpoints = vec![(0, state(&engine))];
-    let operations: [&[(&str, i64, f64)]; 5] = [
+    let operations: [&[(&str, i64, f64)]; 7] = [
         &[("cpu", 100, 1.5)],
         &[("cpu", 200, 2.5), ("mem.used", 100, 80.0)],
         &[("cpu", 100, 9.5)],
         &[("mem.used", 50, 70.0), ("cpu", 200, 8.5), ("cpu", 300, 3.5)],
         &[("mem.used", 200, 90.0)],
+        &[(r#"cpu{host="web 1"}"#, 100, 4.5)],
+        &[("cpu", 400, 5.5), (r#"cpu{host="web 1"}"#, 100, 6.5)],
     ];
 
     for operation in operations {
         if let [(name, timestamp, value)] = *operation {
             engine
-                .write(metric(name), &Point::new(timestamp, value))
+                .write(series(name), &Point::new(timestamp, value))
                 .unwrap();
         } else {
             engine
                 .write_batch(
                     operation.iter().map(|&(name, timestamp, value)| {
-                        (metric(name), Point::new(timestamp, value))
+                        (series(name), Point::new(timestamp, value))
                     }),
                 )
                 .unwrap();
@@ -83,7 +85,7 @@ fn log_cut_at_every_byte_recovers_all_complete_writes() {
         );
 
         // The recovered log must accept writes that survive the next restart too.
-        engine.write(metric("cpu"), &Point::new(999, 1.0)).unwrap();
+        engine.write(series("cpu"), &Point::new(999, 1.0)).unwrap();
         let after_write = state(&engine);
         drop(engine);
         let reopened = Engine::open(directory.path()).unwrap();

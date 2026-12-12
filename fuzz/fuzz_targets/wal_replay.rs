@@ -4,7 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{comparable, contents, write_log};
-use nova_wal::Wal;
+use nova_wal::{Wal, WalError};
 
 fuzz_target!(|input: &[u8]| {
     let (path, log) = write_log(input);
@@ -16,7 +16,10 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(comparable(&records), comparable(&again));
         }
         Err(error) => {
-            assert!(error.is_damage(), "{error}");
+            assert!(
+                error.is_damage() || matches!(error, WalError::UnsupportedRecord),
+                "{error}"
+            );
             assert_eq!(contents(&path), log);
         }
     }
