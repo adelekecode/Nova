@@ -1,7 +1,9 @@
-use std::{future::Future, path::PathBuf, sync::Arc};
+mod repair_command;
+
+use std::{future::Future, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use nova_engine::Engine;
 use nova_server::{
     ServerConfigOverrides, load_server_config, print_banner, serve_with_limits_until_shutdown,
@@ -13,14 +15,16 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "nova-server", version, about = "Nova time-series database")]
 struct Arguments {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Path to a TOML configuration file.
-    #[arg(long, env = "NOVA_CONFIG")]
+    #[arg(long, env = "NOVA_CONFIG", global = true)]
     config: Option<PathBuf>,
     /// Address on which Nova accepts TCP connections.
     #[arg(long)]
     listen: Option<String>,
     /// Directory containing durable Nova data.
-    #[arg(long)]
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Maximum number of concurrently active TCP connections.
     #[arg(long)]
@@ -37,8 +41,21 @@ struct Arguments {
     no_banner: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Check a stopped server's log for damage, and optionally remove the damaged parts.
+    ///
+    /// Without --apply, nothing is changed. Exits with 0 if the log is intact or was repaired, 2 if
+    /// damage was found and left in place, and 1 on errors.
+    Repair {
+        /// Keep every intact write, drop the damaged parts, and back up the original log.
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova=info".into()))
         .init();
@@ -55,9 +72,26 @@ async fn main() -> anyhow::Result<()> {
             client_idle_timeout_ms: arguments.client_idle_timeout_ms,
         },
     )?;
+    if let Some(Command::Repair { apply }) = arguments.command {
+        return repair_command::run(&config.data_dir, apply);
+    }
+
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
-    let engine = Arc::new(Engine::open(&config.data_dir).context("failed to open Nova engine")?);
+    let engine = Engine::open(&config.data_dir).map_err(|error| {
+        let damaged = error.is_log_damage();
+        let error = anyhow::Error::new(error).context("failed to open Nova engine");
+        if damaged {
+            error.context(format!(
+                "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
+                 recovered",
+                config.data_dir.display()
+            ))
+        } else {
+            error
+        }
+    })?;
+    let engine = Arc::new(engine);
     let listener = TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("failed to bind {}", config.listen))?;
@@ -70,7 +104,8 @@ async fn main() -> anyhow::Result<()> {
     }
     info!(%address, data_dir = %config.data_dir.display(), "Nova is ready");
 
-    serve_with_limits_until_shutdown(listener, engine, config.limits, shutdown).await
+    serve_with_limits_until_shutdown(listener, engine, config.limits, shutdown).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container

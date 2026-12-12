@@ -4,4 +4,6 @@
 //! mutable memory segments, immutable disk segments, snapshots, compaction, and retention while
 //! keeping their concrete formats in focused crates.
 
-pub use nova_wal::{Wal, WalError, WalFrame, WalRecord};
+pub use nova_wal::{
+    DamagedRange, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
+};

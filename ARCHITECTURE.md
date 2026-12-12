@@ -156,14 +156,20 @@ If an append fails, for example because the disk is full, Nova truncates the log
 the last durable frame before accepting another write. If that rollback fails, writes are refused
 until it succeeds, so an acknowledged frame never follows a partial one.
 
-On startup, an incomplete final frame is treated as an interrupted append and truncated. A complete
-frame that fails validation stops startup with the file unchanged. The checksum does not cover the
-length field, so a frame that appears cut short is also checked for a complete payload with a
-damaged length before anything is truncated.
+On startup, an incomplete final frame is treated as an interrupted append and truncated. Anything
+else that isn't an intact frame stops startup with the file unchanged. The checksum does not cover
+the length field, so before truncating, Nova also checks that the apparent tail holds neither a
+complete payload with a damaged length nor any intact frame.
+
+`nova-server repair` handles such logs offline. It reads them with the same parser as startup, skips
+forward from damage to the next intact frame, and writes the intact frames to a new file. That file
+is synchronized and replayed as a check before it atomically replaces the log, and the original is
+kept under another name. Frames are independent upserts, so dropping a damaged one affects only the
+points it held: an earlier value for the same timestamp becomes visible again.
 
 Power loss during a synchronization can persist parts of an unacknowledged group out of order. That
-can look the same as a damaged frame, so Nova stops rather than guess, and the log needs manual
-repair even though no acknowledged write was lost.
+can look the same as a damaged frame, so Nova stops rather than guess, and the log needs a repair
+even though no acknowledged write was lost.
 
 The target recovery chain is:
 

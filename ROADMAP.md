@@ -73,6 +73,7 @@ not a claim Nova makes today.
 - [x] Recovery test proving write → close → reopen → read
 - [x] Automated crash matrix: servers killed under concurrent writes, and logs truncated or damaged
   at every byte
+- [x] Offline `nova-server repair` command that reports log damage and recovers every intact write
 
 ### Required to complete the slice
 

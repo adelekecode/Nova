@@ -7,11 +7,13 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
+pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{Wal, WalError, WalFrame, WalRecord};
 use nova_types::{MetricName, Point};
 use thiserror::Error;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
+const WAL_FILE_NAME: &str = "nova.wal";
 
 type Series = HashMap<MetricName, BTreeMap<i64, f64>>;
 
@@ -93,6 +95,12 @@ impl EngineError {
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
     }
+
+    /// Returns whether the log is damaged, so that [`repair_log`] can recover its intact writes.
+    #[must_use]
+    pub const fn is_log_damage(&self) -> bool {
+        matches!(self, Self::Wal(error) if error.is_damage())
+    }
 }
 
 impl Engine {
@@ -106,7 +114,7 @@ impl Engine {
         let data_directory = data_directory.as_ref();
         // Replay can truncate the WAL, so the lock must be held before recovery starts.
         let directory_lock = lock_data_directory(data_directory)?;
-        let wal_path = data_directory.join("nova.wal");
+        let wal_path = data_directory.join(WAL_FILE_NAME);
         let records = Wal::replay(&wal_path)?;
         let mut series = Series::new();
         insert_all(&mut series, records);
@@ -242,6 +250,36 @@ fn insert_all(series: &mut Series, records: Vec<WalRecord>) {
     }
 }
 
+/// Reports which parts of a closed database's log are intact, without changing the log.
+///
+/// # Errors
+///
+/// Returns [`EngineError::DataDirectoryLocked`] while an engine has the directory open, or another
+/// error if the log does not exist or cannot be read.
+pub fn inspect_log(data_directory: impl AsRef<Path>) -> Result<LogReport, EngineError> {
+    let (wal_path, _lock) = lock_existing_log(data_directory.as_ref())?;
+    Ok(nova_storage::inspect(&wal_path)?)
+}
+
+/// Removes the damaged parts of a closed database's log, keeping every intact write and a copy of
+/// the original log. A log without damage is left alone.
+///
+/// # Errors
+///
+/// Returns [`EngineError::DataDirectoryLocked`] while an engine has the directory open, or another
+/// error if the log does not exist or cannot be repaired. The original log is then still in place.
+pub fn repair_log(data_directory: impl AsRef<Path>) -> Result<LogRepair, EngineError> {
+    let (wal_path, _lock) = lock_existing_log(data_directory.as_ref())?;
+    Ok(nova_storage::repair(&wal_path)?)
+}
+
+/// Locks a data directory only if it holds a log, so a mistyped path never creates a directory.
+fn lock_existing_log(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
+    let wal_path = data_directory.join(WAL_FILE_NAME);
+    fs::metadata(&wal_path).map_err(WalError::from)?;
+    Ok((wal_path, lock_data_directory(data_directory)?))
+}
+
 /// Takes an exclusive lock on a data directory, creating the directory if needed.
 ///
 /// The operating system releases the lock when the returned file closes, including after a crash,
@@ -277,7 +315,7 @@ mod tests {
     use nova_types::{MetricName, Point};
     use tempfile::tempdir;
 
-    use super::{Engine, EngineError, PreparedWrite};
+    use super::{Engine, EngineError, PreparedWrite, inspect_log, repair_log};
 
     #[test]
     fn error_codes_are_stable() {
@@ -328,6 +366,23 @@ mod tests {
             scope.spawn(|| sender.send(engine.range(&metric, 0, 200).unwrap().len()));
             assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(1));
         });
+    }
+
+    #[test]
+    fn repair_requires_an_existing_database_that_is_not_open() {
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        assert!(repair_log(&missing).is_err());
+        assert!(inspect_log(&missing).is_err());
+        assert!(!missing.exists());
+
+        let engine = Engine::open(directory.path()).unwrap();
+        assert!(matches!(
+            repair_log(directory.path()),
+            Err(EngineError::DataDirectoryLocked(_))
+        ));
+        drop(engine);
+        assert!(repair_log(directory.path()).unwrap().backup.is_none());
     }
 
     #[test]

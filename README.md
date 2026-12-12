@@ -228,6 +228,24 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+### Repairing a damaged log
+
+If the log is damaged, the server refuses to start instead of guessing what is missing. With the
+server stopped, see what is damaged and what can be recovered:
+
+```bash
+cargo run -p nova-server -- repair --data-dir ./nova-data
+```
+
+This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
+and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
+needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
+or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+
+If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+
+### Configuration file
+
 `nova-server` can also read a TOML config file:
 
 ```toml
@@ -287,7 +305,7 @@ identifier that a client can match on without parsing the human-readable message
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
-| `CORRUPT` | The WAL contained a corrupt frame |
+| `CORRUPT` | The WAL contained a corrupt frame; see [Repairing a damaged log](#repairing-a-damaged-log) |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Workspace
