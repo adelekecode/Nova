@@ -1,0 +1,92 @@
+//! Deciding what to do with each chunk of a series before reading any of them.
+
+use crate::{ChunkInfo, Function, Operation, Query, bucket::Bucket};
+
+/// A chunk that overlaps the queried range.
+pub struct PlannedChunk<C> {
+    pub info: ChunkInfo<C>,
+    /// Of two chunks that hold the same timestamp, the one with the higher precedence wins.
+    pub precedence: usize,
+    /// Whether the chunk's statistics answer the query as well as its points would.
+    pub use_statistics: bool,
+}
+
+/// Selects the chunks that overlap the queried range, and those that need not be read.
+///
+/// Fails with a description of the problem if a chunk's description is impossible.
+pub fn plan<C>(
+    query: &Query,
+    chunks: Vec<ChunkInfo<C>>,
+) -> Result<Vec<PlannedChunk<C>>, &'static str> {
+    let range = query.range();
+    let mut planned = Vec::with_capacity(chunks.len());
+    for (precedence, info) in chunks.into_iter().enumerate() {
+        validate(&info)?;
+        if info.first_timestamp <= range.end() && info.last_timestamp >= range.start() {
+            planned.push(PlannedChunk {
+                use_statistics: statistics_suffice(query, &info),
+                info,
+                precedence,
+            });
+        }
+    }
+
+    // Statistics cover every point of a chunk, so they are wrong if a newer chunk overwrites one of
+    // them, or if the chunk overwrites points of an older one.
+    planned.sort_unstable_by_key(|chunk| chunk.info.first_timestamp);
+    let mut previous_end: Option<i64> = None;
+    for index in 0..planned.len() {
+        let next_start = planned.get(index + 1).map(|next| next.info.first_timestamp);
+        let chunk = &mut planned[index];
+        let (start, end) = (chunk.info.first_timestamp, chunk.info.last_timestamp);
+        let overlaps = previous_end.is_some_and(|previous| previous >= start)
+            || next_start.is_some_and(|next| next <= end);
+        chunk.use_statistics &= !overlaps;
+        previous_end = previous_end.max(Some(end));
+    }
+    Ok(planned)
+}
+
+fn validate<C>(info: &ChunkInfo<C>) -> Result<(), &'static str> {
+    if info.first_timestamp > info.last_timestamp {
+        return Err("chunk ends before it starts");
+    }
+    let span = info.last_timestamp.abs_diff(info.first_timestamp);
+    let Some(intervals) = info.count.checked_sub(1) else {
+        return Err("chunk has no points");
+    };
+    if intervals > span || (intervals == 0 && span > 0) {
+        return Err("chunk has an impossible number of points for its time span");
+    }
+    if let Some(statistics) = &info.statistics
+        && (statistics.min > statistics.max || statistics.min.is_nan() != statistics.max.is_nan())
+    {
+        return Err("chunk statistics contradict each other");
+    }
+    Ok(())
+}
+
+/// Returns whether a chunk's statistics can replace its points, if no other chunk overlaps it.
+fn statistics_suffice<C>(query: &Query, info: &ChunkInfo<C>) -> bool {
+    let range = query.range();
+    let Some(statistics) = &info.statistics else {
+        return false;
+    };
+    if !range.contains(info.first_timestamp) || !range.contains(info.last_timestamp) {
+        return false;
+    }
+    match query.operation() {
+        Operation::Points => false,
+        Operation::Last(count) => *count == 1 && statistics.last_value.is_some(),
+        Operation::Aggregate(aggregation) => {
+            let known = match aggregation.function {
+                Function::Min | Function::Max | Function::Count => true,
+                Function::Sum | Function::Avg => statistics.sum.is_some(),
+                // Statistics do not tell whether the values decreased within the chunk.
+                Function::Rate => false,
+            };
+            let bucket = Bucket::containing(info.first_timestamp, aggregation.bucket_width, range);
+            known && info.last_timestamp <= bucket.end
+        }
+    }
+}

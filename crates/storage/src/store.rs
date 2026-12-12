@@ -1,0 +1,264 @@
+//! A directory of segments and the manifest that says which of them are live.
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::{
+    Segment, SegmentWriter, StorageError,
+    files::{self, TEMPORARY_SUFFIX},
+    manifest::Manifest,
+};
+
+const SEGMENT_SUFFIX: &str = ".seg";
+/// Segment numbers are padded to the length of the largest one, so names sort by age.
+const NUMBER_DIGITS: usize = 20;
+
+/// The live segments of a database, and how much of the write-ahead log they replace.
+///
+/// The directory must not be used by two stores at once. The caller has to ensure that, for example
+/// with the lock the engine holds on its data directory.
+#[derive(Debug)]
+pub struct SegmentStore {
+    directory: PathBuf,
+    manifest: Manifest,
+    segments: Vec<Arc<Segment>>,
+    orphans: Vec<PathBuf>,
+    next_number: u64,
+}
+
+impl SegmentStore {
+    /// Opens the store in a directory, creating both if needed.
+    ///
+    /// Files that the manifest does not list are never read. They are the traces of interrupted
+    /// work, and [`SegmentStore::orphans`] lists them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged, or is missing although there are segments, or
+    /// if any live segment is missing, unreadable, or has a damaged index.
+    pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let directory = directory.into();
+        fs::create_dir_all(&directory).map_err(|error| StorageError::io(&directory, error))?;
+        let files = list_segment_files(&directory)?;
+        let manifest = match Manifest::load(&directory)? {
+            Some(manifest) => manifest,
+            // The manifest is written before any segment can be, so it can only be missing next to
+            // one if it was lost. Starting empty would then hide data.
+            None if files.iter().any(|file| !file.temporary) => {
+                return Err(StorageError::MissingManifest(directory));
+            }
+            None => {
+                files::sync_parent(&directory)?;
+                let manifest = Manifest::default();
+                manifest.store(&directory)?;
+                manifest
+            }
+        };
+
+        let segments = manifest
+            .segments
+            .iter()
+            .map(|&number| open_live(segment_path(&directory, number)))
+            .collect::<Result<_, _>>()?;
+        let next_number = manifest
+            .segments
+            .iter()
+            .copied()
+            .chain(files.iter().map(|file| file.number))
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| StorageError::damaged(&directory, "segment numbers are used up"))?;
+        let live: HashSet<_> = manifest.segments.iter().collect();
+        let mut orphans: Vec<_> = files
+            .iter()
+            .filter(|file| file.temporary || !live.contains(&file.number))
+            .map(|file| file.path.clone())
+            .collect();
+        orphans.sort_unstable();
+        Ok(Self {
+            directory,
+            manifest,
+            segments,
+            orphans,
+            next_number,
+        })
+    }
+
+    /// Returns the live segments. Where they hold a point for the same series and timestamp, the
+    /// later segment wins.
+    #[must_use]
+    pub fn segments(&self) -> &[Arc<Segment>] {
+        &self.segments
+    }
+
+    /// Returns the number of the first log that has to be replayed. Everything in the logs before
+    /// it is in the live segments.
+    #[must_use]
+    pub const fn first_log(&self) -> u64 {
+        self.manifest.first_log
+    }
+
+    /// Returns how many times the manifest has been replaced.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.manifest.generation
+    }
+
+    /// Starts a new segment. It can be written without holding on to the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be created.
+    pub fn create_segment(&mut self) -> Result<SegmentWriter, StorageError> {
+        let number = self.next_number;
+        self.next_number = number
+            .checked_add(1)
+            .ok_or(StorageError::InvalidInput("segment numbers are used up"))?;
+        SegmentWriter::create(segment_path(&self.directory, number))
+    }
+
+    /// Makes finished segments live and records that they, with the segments already live, hold
+    /// everything in the logs before `first_log`.
+    ///
+    /// Once this returns, and not before, those logs can be deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if `first_log` is lower than before, or a segment is
+    /// already live or not from this store. Otherwise returns an error if the manifest cannot be
+    /// written. This store is then unchanged and the call can be repeated, but after a restart the
+    /// segments might turn out to be live, so the logs have to be kept.
+    pub fn commit(
+        &mut self,
+        segments: &[Arc<Segment>],
+        first_log: u64,
+    ) -> Result<(), StorageError> {
+        if first_log < self.manifest.first_log {
+            return Err(StorageError::InvalidInput(
+                "the first log cannot move backwards",
+            ));
+        }
+        let mut numbers = self.manifest.segments.clone();
+        for segment in segments {
+            let number = self.number_of(segment)?;
+            if numbers.contains(&number) {
+                return Err(StorageError::InvalidInput("the segment is already live"));
+            }
+            numbers.push(number);
+        }
+        let manifest = Manifest {
+            generation: self
+                .manifest
+                .generation
+                .checked_add(1)
+                .ok_or(StorageError::InvalidInput("generations are used up"))?,
+            first_log,
+            segments: numbers,
+        };
+        manifest.store(&self.directory)?;
+
+        self.manifest = manifest;
+        self.segments.extend(segments.iter().cloned());
+        self.orphans
+            .retain(|orphan| !segments.iter().any(|segment| segment.path() == orphan));
+        Ok(())
+    }
+
+    /// Returns the segment files that were not live when the store was opened, complete or not.
+    ///
+    /// Segments created since are not included, even if they were never committed. That keeps
+    /// [`SegmentStore::remove_orphans`] away from work in progress.
+    #[must_use]
+    pub fn orphans(&self) -> &[PathBuf] {
+        &self.orphans
+    }
+
+    /// Deletes the files listed by [`SegmentStore::orphans`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be deleted. The files that are left stay listed.
+    pub fn remove_orphans(&mut self) -> Result<(), StorageError> {
+        while let Some(path) = self.orphans.last() {
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(StorageError::io(path, error));
+                }
+                _ => self.orphans.pop(),
+            };
+        }
+        Ok(())
+    }
+
+    fn number_of(&self, segment: &Segment) -> Result<u64, StorageError> {
+        segment
+            .path()
+            .strip_prefix(&self.directory)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(|name| name.strip_suffix(SEGMENT_SUFFIX))
+            .and_then(parse_number)
+            .ok_or(StorageError::InvalidInput(
+                "the segment is not from this store",
+            ))
+    }
+}
+
+/// A file named like a segment, whether or not it is live.
+struct SegmentFile {
+    path: PathBuf,
+    number: u64,
+    temporary: bool,
+}
+
+/// Lists segment files by name. Other files are left alone.
+fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError> {
+    let read_error = |error| StorageError::io(directory, error);
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let complete = name.strip_suffix(TEMPORARY_SUFFIX);
+        let number = complete
+            .unwrap_or(name)
+            .strip_suffix(SEGMENT_SUFFIX)
+            .and_then(parse_number);
+        if let Some(number) = number {
+            files.push(SegmentFile {
+                path: entry.path(),
+                number,
+                temporary: complete.is_some(),
+            });
+        }
+    }
+    Ok(files)
+}
+
+fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
+    match Segment::open(&path) {
+        Ok(segment) => Ok(Arc::new(segment)),
+        Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            Err(StorageError::MissingSegment(path))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn segment_path(directory: &Path, number: u64) -> PathBuf {
+    directory.join(format!("{number:0NUMBER_DIGITS$}{SEGMENT_SUFFIX}"))
+}
+
+/// Parses exactly what [`segment_path`] produces, so that one number never has two names.
+fn parse_number(digits: &str) -> Option<u64> {
+    if digits.len() != NUMBER_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}

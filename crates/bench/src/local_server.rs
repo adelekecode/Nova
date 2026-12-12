@@ -1,27 +1,41 @@
 //! A temporary Nova server for benchmarks that don't target a running one.
+//!
+//! It runs in its own process, so that its memory and processor use can be told apart from the load
+//! generator's.
 
 use std::{
     fs,
+    io::{self, BufRead, BufReader},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, mpsc},
-    thread::{self, JoinHandle},
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, bail, ensure};
 use nova_engine::Engine;
 use nova_server::serve_until_shutdown;
 use tempfile::TempDir;
-use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot};
+use tokio::{net::TcpListener, sync::oneshot};
 
-/// A server with its own runtime and an empty database, which is deleted afterwards.
-///
-/// The separate runtime keeps load generation and request handling from sharing worker threads.
+/// The hidden `nova-bench` subcommand that runs [`serve`].
+const SERVE_COMMAND: &str = "serve";
+
+/// A server with an empty database, which is deleted afterwards.
 pub struct LocalServer {
-    address: SocketAddr,
-    shutdown: oneshot::Sender<()>,
-    thread: JoinHandle<anyhow::Result<()>>,
-    _directory: TempDir,
+    /// Declared first, so the process ends before its database is deleted.
+    process: ServerProcess,
+    directory: TempDir,
+}
+
+/// How a server came back after a restart.
+pub struct Restart {
+    /// Size of the database's files while the server was stopped.
+    pub database_bytes: u64,
+    /// Time from launching the server until it accepted connections.
+    pub duration: Duration,
 }
 
 impl LocalServer {
@@ -29,40 +43,183 @@ impl LocalServer {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
         let directory = tempfile::tempdir_in(parent)?;
-        let engine = Arc::new(Engine::open(directory.path())?);
-        let (shutdown, shutdown_requested) = oneshot::channel();
-        let (address_sender, address_receiver) = mpsc::channel();
-
-        let thread = thread::spawn(move || {
-            Runtime::new()?.block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0").await?;
-                let _ = address_sender.send(listener.local_addr()?);
-                serve_until_shutdown(listener, engine, async {
-                    let _ = shutdown_requested.await;
-                    Ok(())
-                })
-                .await
-            })
-        });
-        let address = address_receiver
-            .recv()
-            .context("benchmark server failed to start")?;
         Ok(Self {
-            address,
-            shutdown,
-            thread,
-            _directory: directory,
+            process: ServerProcess::start(directory.path())?,
+            directory,
         })
     }
 
     pub const fn address(&self) -> SocketAddr {
-        self.address
+        self.process.address
     }
 
-    pub fn stop(self) -> anyhow::Result<()> {
-        let _ = self.shutdown.send(());
-        self.thread
-            .join()
-            .map_err(|_| anyhow!("benchmark server panicked"))?
+    pub fn process_usage(&self) -> anyhow::Result<ProcessUsage> {
+        ProcessUsage::of(self.process.child.id())
+    }
+
+    /// Shuts the server down cleanly and starts it again on the same database, at a new address.
+    pub fn restart(&mut self) -> anyhow::Result<Restart> {
+        self.process.stop()?;
+        let database_bytes = directory_bytes(self.directory.path())?;
+        let started = Instant::now();
+        self.process = ServerProcess::start(self.directory.path())?;
+        Ok(Restart {
+            database_bytes,
+            duration: started.elapsed(),
+        })
+    }
+
+    pub fn stop(mut self) -> anyhow::Result<()> {
+        self.process.stop()
+    }
+}
+
+struct ServerProcess {
+    child: Child,
+    address: SocketAddr,
+}
+
+impl ServerProcess {
+    /// Starts a server and waits until it accepts connections.
+    fn start(data_directory: &Path) -> anyhow::Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg(SERVE_COMMAND)
+            .arg(data_directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("failed to start the benchmark server")?;
+        let output = child.stdout.take().context("server output is missing")?;
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line)?;
+        let Ok(address) = line.trim_end().parse() else {
+            // It has reported why on the standard error output, which it shares with this process.
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the benchmark server failed to start");
+        };
+        Ok(Self { child, address })
+    }
+
+    /// Requests a clean shutdown and waits for it.
+    fn stop(&mut self) -> anyhow::Result<()> {
+        drop(self.child.stdin.take());
+        let status = self.child.wait()?;
+        ensure!(status.success(), "the benchmark server failed: {status}");
+        Ok(())
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs a server on an unused port, printing its address once it accepts connections.
+///
+/// It stops when its standard input closes. That also happens if the process that started it dies,
+/// so a benchmark never leaves a server behind.
+pub async fn serve(data_directory: &Path) -> anyhow::Result<()> {
+    let engine = Arc::new(Engine::open(data_directory)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (shutdown, shutdown_requested) = oneshot::channel();
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        let _ = shutdown.send(());
+    });
+
+    println!("{}", listener.local_addr()?);
+    serve_until_shutdown(listener, engine, async {
+        let _ = shutdown_requested.await;
+        Ok(())
+    })
+    .await
+}
+
+/// Resources that a process has used, as reported by `ps`.
+pub struct ProcessUsage {
+    pub memory_bytes: u64,
+    /// Linux reports this in whole seconds.
+    pub cpu_seconds: f64,
+}
+
+impl ProcessUsage {
+    fn of(process: u32) -> anyhow::Result<Self> {
+        let output = Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-o", "rss=", "-o", "time=", "-p", &process.to_string()])
+            .output()
+            .context("failed to run ps")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        Self::parse(&text).with_context(|| format!("unexpected output from ps: {text:?}"))
+    }
+
+    /// Parses resident memory in KiB, followed by `[[days-]hours:]minutes:seconds`.
+    fn parse(text: &str) -> Option<Self> {
+        let (memory, time) = text.trim().split_once(' ')?;
+        let (days, clock) = time.trim().split_once('-').unwrap_or(("0", time.trim()));
+        let seconds = clock.split(':').try_fold(0.0, |total, part| {
+            part.parse::<f64>().ok().map(|part| total * 60.0 + part)
+        })?;
+        Some(Self {
+            memory_bytes: memory.parse::<u64>().ok()?.checked_mul(1024)?,
+            cpu_seconds: days.parse::<f64>().ok()? * 86_400.0 + seconds,
+        })
+    }
+}
+
+fn directory_bytes(directory: &Path) -> io::Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        total += if metadata.is_dir() {
+            directory_bytes(&entry.path())?
+        } else {
+            metadata.len()
+        };
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{ProcessUsage, directory_bytes};
+
+    #[test]
+    fn parses_resource_usage_from_ps() {
+        let parse = |text| {
+            ProcessUsage::parse(text).map(|usage| {
+                let cpu_seconds = format!("{:.2}", usage.cpu_seconds);
+                (usage.memory_bytes, cpu_seconds)
+            })
+        };
+        assert_eq!(
+            parse("  2976   0:00.02\n"),
+            Some((3_047_424, "0.02".into()))
+        );
+        assert_eq!(parse("1 01:02:03\n"), Some((1024, "3723.00".into())));
+        assert_eq!(parse("1 2-01:00:00"), Some((1024, "176400.00".into())));
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("1 soon"), None);
+    }
+
+    #[test]
+    fn measures_the_current_process() {
+        let usage = ProcessUsage::of(std::process::id()).unwrap();
+        assert!(usage.memory_bytes > 0);
+    }
+
+    #[test]
+    fn database_size_includes_subdirectories() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("a"), [0_u8; 10]).unwrap();
+        fs::create_dir(directory.path().join("segments")).unwrap();
+        fs::write(directory.path().join("segments/b"), [0_u8; 5]).unwrap();
+        assert_eq!(directory_bytes(directory.path()).unwrap(), 15);
     }
 }

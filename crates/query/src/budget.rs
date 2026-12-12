@@ -1,0 +1,169 @@
+//! Limits on what a query may use, and the running total of what it has used.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{Explain, QueryError};
+
+/// How many points to process between looking at the clock and the cancellation.
+const POINTS_PER_CHECK: u32 = 4096;
+
+/// The most a single query may use. Exceeding any limit fails the query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Series the selector may match.
+    pub max_series: usize,
+    /// Points in the chunks that have to be read. Chunks answered from statistics are free.
+    pub max_points_scanned: u64,
+    /// Points in the result, over all series.
+    pub max_result_points: u64,
+    /// Estimated bytes held at once for series, chunks, and results. Memory the source uses
+    /// internally is not included.
+    pub max_memory_bytes: u64,
+    /// How long the query may run. This is checked between chunks and regularly within them, so a
+    /// query can overrun by the time it takes to read one chunk.
+    pub timeout: Duration,
+}
+
+/// Conservative starting values for a machine with a few gigabytes of memory.
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_series: 10_000,
+            max_points_scanned: 50_000_000,
+            max_result_points: 1_000_000,
+            max_memory_bytes: 256 * 1024 * 1024,
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Tells the time, so that tests can control it.
+pub trait Clock {
+    /// The current time, which never goes backwards.
+    fn now(&self) -> Instant;
+}
+
+/// The operating system's monotonic clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Stops a running query from another thread. Clones control the same query.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    /// Creates a cancellation that has not been requested yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the query to stop. This cannot be undone.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether the query was asked to stop.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Tracks what a running query uses. Anything that would exceed a limit is refused before it
+/// happens.
+pub struct Budget<'a> {
+    limits: &'a Limits,
+    clock: &'a dyn Clock,
+    cancellation: &'a Cancellation,
+    started: Instant,
+    points_until_check: u32,
+    memory_bytes: u64,
+    pub explain: Explain,
+}
+
+impl<'a> Budget<'a> {
+    pub fn new(limits: &'a Limits, clock: &'a dyn Clock, cancellation: &'a Cancellation) -> Self {
+        Self {
+            limits,
+            clock,
+            cancellation,
+            started: clock.now(),
+            points_until_check: POINTS_PER_CHECK,
+            memory_bytes: 0,
+            explain: Explain::default(),
+        }
+    }
+
+    /// Fails if the query was cancelled or has run out of time.
+    pub fn check(&self) -> Result<(), QueryError> {
+        if self.cancellation.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
+        let elapsed = self.clock.now().saturating_duration_since(self.started);
+        if elapsed >= self.limits.timeout {
+            return Err(QueryError::DeadlineExceeded(self.limits.timeout));
+        }
+        Ok(())
+    }
+
+    /// Counts a processed point, running [`Budget::check`] every so often.
+    pub fn tick(&mut self) -> Result<(), QueryError> {
+        self.points_until_check -= 1;
+        if self.points_until_check == 0 {
+            self.points_until_check = POINTS_PER_CHECK;
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// Accounts for a chunk that is about to be read.
+    pub fn scan_chunk(&mut self, points: u64) -> Result<(), QueryError> {
+        let limit = self.limits.max_points_scanned;
+        let total = self.explain.points_scanned.saturating_add(points);
+        if total > limit {
+            return Err(QueryError::ScanLimit(limit));
+        }
+        self.explain.points_scanned = total;
+        self.explain.chunks_read += 1;
+        Ok(())
+    }
+
+    /// Accounts for a point that is about to be added to the result.
+    pub fn return_point(&mut self) -> Result<(), QueryError> {
+        let limit = self.limits.max_result_points;
+        if self.explain.points_returned >= limit {
+            return Err(QueryError::ResultLimit(limit));
+        }
+        self.explain.points_returned += 1;
+        Ok(())
+    }
+
+    pub fn hold_memory(&mut self, bytes: u64) -> Result<(), QueryError> {
+        let limit = self.limits.max_memory_bytes;
+        let total = self.memory_bytes.saturating_add(bytes);
+        if total > limit {
+            return Err(QueryError::MemoryLimit(limit));
+        }
+        self.memory_bytes = total;
+        self.explain.peak_memory_bytes = self.explain.peak_memory_bytes.max(total);
+        Ok(())
+    }
+
+    /// Gives back memory taken with [`Budget::hold_memory`].
+    pub const fn release_memory(&mut self, bytes: u64) {
+        self.memory_bytes -= bytes;
+    }
+}

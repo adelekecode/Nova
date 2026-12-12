@@ -1,6 +1,6 @@
 [package]
 name = "nova-bench"
-description = "Write-load benchmarks for Nova"
+description = "Load generator and benchmarks for Nova"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -30,6 +30,7 @@ tokio.workspace = true
 crc32fast.workspace = true
 criterion.workspace = true
 nova-protocol.workspace = true
+nova-storage.workspace = true
 nova-types.workspace = true
 
 [lints]

@@ -1,0 +1,66 @@
+//! A connection to a Nova server.
+
+use std::net::SocketAddr;
+
+use anyhow::{Context, ensure};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+};
+
+pub struct Connection {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    response: String,
+}
+
+impl Connection {
+    pub async fn open(address: SocketAddr) -> anyhow::Result<Self> {
+        let stream = TcpStream::connect(address)
+            .await
+            .with_context(|| format!("failed to connect to {address}"))?;
+        stream.set_nodelay(true)?;
+        let (reader, writer) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(reader),
+            writer,
+            response: String::new(),
+        })
+    }
+
+    /// Sends a newline-terminated command and waits for the response line.
+    pub async fn request(&mut self, command: &str) -> anyhow::Result<&str> {
+        self.writer.write_all(command.as_bytes()).await?;
+        self.response.clear();
+        let read = self.reader.read_line(&mut self.response).await?;
+        ensure!(read > 0, "server closed the connection");
+        Ok(self.response.trim_end())
+    }
+}
+
+pub struct ServerInfo {
+    /// Version, commit, compiler, and profile, as the server reports them.
+    pub build: String,
+    pub points: usize,
+}
+
+pub async fn server_info(address: SocketAddr) -> anyhow::Result<ServerInfo> {
+    let mut connection = Connection::open(address).await?;
+    let response = connection.request("INFO\n").await?;
+    let (build, counts) = response
+        .strip_prefix("INFO ")
+        .and_then(|info| info.split_once(" metrics="))
+        .with_context(|| format!("unexpected INFO response: {response}"))?;
+    let points = counts
+        .split_once("points=")
+        .context("INFO response has no point count")?
+        .1
+        .parse()?;
+    Ok(ServerInfo {
+        build: build.to_owned(),
+        points,
+    })
+}

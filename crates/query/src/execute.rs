@@ -1,0 +1,230 @@
+//! Running a query against a source.
+
+use std::collections::{BTreeMap, btree_map::Entry};
+
+use nova_types::{LabelSet, Point, SeriesKey};
+
+use crate::{
+    Aggregation, Cancellation, Clock, Explain, Limits, Operation, Query, QueryError, Source,
+    aggregate::{Partial, Summary},
+    bucket::Bucket,
+    budget::Budget,
+    merge::{Direction, Merge, POINT_BYTES, Piece},
+};
+
+/// Bytes a result point of an aggregation takes while it is computed and returned.
+const ROW_BYTES: u64 = size_of::<(i64, Summary)>() as u64 + POINT_BYTES;
+
+/// The complete answer to a query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryResult {
+    /// Series or groups with at least one point, in ascending order of their keys.
+    pub series: Vec<SeriesResult>,
+    /// What the query did and what it cost.
+    pub explain: Explain,
+}
+
+/// The points of one series, or of one group of series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesResult {
+    /// The series. A group has the queried metric and the labels it was grouped by, without those
+    /// its series do not have.
+    pub key: SeriesKey,
+    /// Points in ascending timestamp order. Aggregated points have the timestamp at which their
+    /// bucket starts, which is the start of the range for aggregations without buckets.
+    pub points: Vec<Point>,
+}
+
+/// Runs a query to completion on the current thread.
+///
+/// # Errors
+///
+/// Returns an error if the source fails or returns invalid data, if a limit is exceeded, or if the
+/// query is cancelled. There is no partial result.
+pub fn execute<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    clock: &dyn Clock,
+    cancellation: &Cancellation,
+) -> Result<QueryResult, QueryError> {
+    let mut budget = Budget::new(limits, clock, cancellation);
+    budget.check()?;
+    // One more than allowed shows that there are too many.
+    let mut found = source.find_series(query.selector(), limits.max_series.saturating_add(1))?;
+    if found.len() > limits.max_series {
+        return Err(QueryError::SeriesLimit(limits.max_series));
+    }
+    budget.explain.series_considered = found.len() as u64;
+    for (key, _) in &found {
+        budget.hold_memory(key_bytes(key) + size_of::<S::Series>() as u64)?;
+    }
+    found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some(pair) = found.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(QueryError::Corrupt {
+            series: pair[0].0.clone(),
+            problem: "series is listed more than once",
+        });
+    }
+
+    let series = match query.operation() {
+        Operation::Points => select(query, source, &found, None, &mut budget)?,
+        Operation::Last(count) => select(query, source, &found, Some(*count), &mut budget)?,
+        Operation::Aggregate(aggregation) => {
+            aggregate(query, aggregation, source, &found, &mut budget)?
+        }
+    };
+    Ok(QueryResult {
+        series,
+        explain: budget.explain,
+    })
+}
+
+/// Returns the points of each series, or only the last ones.
+fn select<S: Source>(
+    query: &Query,
+    source: &S,
+    found: &[(SeriesKey, S::Series)],
+    last: Option<usize>,
+    budget: &mut Budget,
+) -> Result<Vec<SeriesResult>, QueryError> {
+    let direction = if last.is_some() {
+        Direction::NewestFirst
+    } else {
+        Direction::OldestFirst
+    };
+    let mut results = Vec::new();
+    for series in found {
+        let mut merge = Merge::open(query, source, series, direction, budget)?;
+        let mut points = Vec::new();
+        while last.is_none_or(|count| points.len() < count)
+            && let Some(piece) = merge.next(budget)?
+        {
+            budget.return_point()?;
+            budget.hold_memory(POINT_BYTES)?;
+            points.push(match piece {
+                Piece::Point(point) => point,
+                Piece::Statistics {
+                    last_timestamp,
+                    statistics,
+                    ..
+                } => {
+                    let value = statistics
+                        .last_value
+                        .expect("planned only for a known last value");
+                    Point::new(last_timestamp, value)
+                }
+            });
+        }
+        merge.close(budget);
+
+        if points.is_empty() {
+            continue;
+        }
+        if direction == Direction::NewestFirst {
+            points.reverse();
+        }
+        budget.hold_memory(key_bytes(&series.0))?;
+        results.push(SeriesResult {
+            key: series.0.clone(),
+            points,
+        });
+    }
+    Ok(results)
+}
+
+/// Aggregates each series by bucket, and combines the series of each group.
+fn aggregate<S: Source>(
+    query: &Query,
+    aggregation: &Aggregation,
+    source: &S,
+    found: &[(SeriesKey, S::Series)],
+    budget: &mut Budget,
+) -> Result<Vec<SeriesResult>, QueryError> {
+    let function = aggregation.function;
+    let mut groups: BTreeMap<SeriesKey, BTreeMap<i64, Summary>> = BTreeMap::new();
+    for series in found {
+        let rows = match groups.entry(group_key(&series.0, aggregation.group_by.as_deref())) {
+            Entry::Occupied(group) => group.into_mut(),
+            Entry::Vacant(group) => {
+                budget.hold_memory(key_bytes(group.key()))?;
+                group.insert(BTreeMap::new())
+            }
+        };
+        let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
+        let mut current: Option<(Bucket, Partial)> = None;
+        loop {
+            let piece = merge.next(budget)?;
+            let finished = current.take_if(|(bucket, _)| {
+                piece
+                    .as_ref()
+                    .is_none_or(|piece| piece.first_timestamp() > bucket.end)
+            });
+            if let Some((bucket, partial)) = finished
+                && let Some(summary) = partial.finish()
+            {
+                add_row(rows, bucket.start, &summary, budget)?;
+            }
+            let Some(piece) = piece else { break };
+            let (_, partial) = current.get_or_insert_with(|| {
+                let timestamp = piece.first_timestamp();
+                let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());
+                (bucket, Partial::new(function))
+            });
+            partial.add(&piece)?;
+        }
+        merge.close(budget);
+    }
+
+    Ok(groups
+        .into_iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(key, rows)| SeriesResult {
+            key,
+            points: rows
+                .into_iter()
+                .map(|(timestamp, summary)| Point::new(timestamp, summary.value(function)))
+                .collect(),
+        })
+        .collect())
+}
+
+fn add_row(
+    rows: &mut BTreeMap<i64, Summary>,
+    timestamp: i64,
+    summary: &Summary,
+    budget: &mut Budget,
+) -> Result<(), QueryError> {
+    match rows.entry(timestamp) {
+        Entry::Occupied(mut row) => row.get_mut().merge(summary),
+        Entry::Vacant(row) => {
+            budget.return_point()?;
+            budget.hold_memory(ROW_BYTES)?;
+            row.insert(*summary);
+            Ok(())
+        }
+    }
+}
+
+/// Returns the key of the group a series belongs to. Without grouping that is its own key.
+fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
+    let Some(names) = group_by else {
+        return series.clone();
+    };
+    let labels = series
+        .labels
+        .iter()
+        .filter(|(name, _)| names.iter().any(|wanted| wanted == name));
+    let labels = LabelSet::new(labels).expect("part of a valid label set is valid");
+    SeriesKey::new(series.metric.clone(), labels)
+}
+
+/// Estimates the memory a key takes.
+fn key_bytes(key: &SeriesKey) -> u64 {
+    let labels: usize = key
+        .labels
+        .iter()
+        .map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len())
+        .sum();
+    (size_of::<SeriesKey>() + key.metric.as_str().len() + labels) as u64
+}

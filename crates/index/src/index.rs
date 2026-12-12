@@ -1,0 +1,285 @@
+//! The in-memory index: which series exist, and which of them have each label.
+
+use std::{collections::HashMap, sync::Arc};
+
+use nova_types::{MetricName, SeriesId, SeriesKey};
+
+use crate::{IndexError, postings::Postings};
+
+/// Removed series that are always tolerated before [`SeriesIndex::remove`] compacts.
+const MIN_TOMBSTONES: usize = 1024;
+
+/// How many series an index accepts. Removed series do not count.
+///
+/// The limits do not consider the size of labels. A series with the most and longest labels takes
+/// more than 10 KiB, so [`SeriesIndex::memory_bytes`] should be watched as well.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexLimits {
+    /// Series in total.
+    pub series: usize,
+    /// Series with the same metric name.
+    pub series_per_metric: usize,
+    /// Distinct values of one label name, across all metrics. This is what stops a label that
+    /// holds something unique, such as a request identifier.
+    pub values_per_label: usize,
+}
+
+impl Default for IndexLimits {
+    /// One million series, with at most 100,000 for one metric and 100,000 values for one label.
+    fn default() -> Self {
+        Self {
+            series: 1_000_000,
+            series_per_metric: 100_000,
+            values_per_label: 100_000,
+        }
+    }
+}
+
+/// Assigns identifiers to series and finds series by metric name and labels.
+///
+/// # Identifiers
+///
+/// An identifier always means the same series. It is never used for another one, not even after
+/// the series is removed or the index is loaded from a snapshot. Creating a removed series again
+/// gives it a new identifier.
+///
+/// Identifiers become permanent when [`SeriesIndex::save`] returns. Those assigned later are lost
+/// in a crash and may then go to other series, so nothing durable may refer to an identifier that
+/// is not yet in a durable snapshot.
+#[derive(Debug, Default)]
+pub struct SeriesIndex {
+    pub(crate) limits: IndexLimits,
+    /// Higher than every identifier ever assigned.
+    pub(crate) next_id: u64,
+    pub(crate) ids: HashMap<Arc<SeriesKey>, SeriesId>,
+    pub(crate) keys: HashMap<SeriesId, Arc<SeriesKey>>,
+    pub(crate) metrics: HashMap<MetricName, Postings>,
+    pub(crate) labels: HashMap<String, Label>,
+    /// Removed series that may still be in posting lists.
+    pub(crate) tombstones: usize,
+}
+
+/// The series that have one label name.
+#[derive(Debug, Default)]
+pub struct Label {
+    /// Series that have the label, whatever its value.
+    pub series: Postings,
+    /// Series by the label's value.
+    pub values: HashMap<String, Postings>,
+    /// Number of values that some live series has.
+    pub live_values: usize,
+}
+
+impl SeriesIndex {
+    /// Creates an empty index.
+    #[must_use]
+    pub fn new(limits: IndexLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the identifier of a series, creating the series if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::SeriesLimit`], [`IndexError::MetricSeriesLimit`], or
+    /// [`IndexError::LabelValuesLimit`] if creating the series would exceed a limit. The index is
+    /// then unchanged.
+    pub fn get_or_create(&mut self, key: &SeriesKey) -> Result<SeriesId, IndexError> {
+        if let Some(id) = self.id(key) {
+            return Ok(id);
+        }
+        self.check_limits(key)?;
+        let id = SeriesId(self.next_id);
+        self.insert(id, key.clone());
+        Ok(id)
+    }
+
+    /// Returns the identifier of a series.
+    #[must_use]
+    pub fn id(&self, key: &SeriesKey) -> Option<SeriesId> {
+        self.ids.get(key).copied()
+    }
+
+    /// Returns the series with an identifier, unless it was removed.
+    #[must_use]
+    pub fn key(&self, id: SeriesId) -> Option<&SeriesKey> {
+        self.keys.get(&id).map(Arc::as_ref)
+    }
+
+    /// Removes a series and returns whether it existed. It no longer matches any selector.
+    ///
+    /// Posting lists keep a tombstone until the index is compacted. That happens on its own once
+    /// tombstones number more than 1,024 and outnumber the remaining series, so they cannot use
+    /// unbounded memory.
+    pub fn remove(&mut self, id: SeriesId) -> bool {
+        let Some(key) = self.keys.remove(&id) else {
+            return false;
+        };
+        self.ids.remove(&key);
+        if let Some(postings) = self.metrics.get_mut(&key.metric) {
+            postings.remove_one();
+        }
+        for (name, value) in key.labels.iter() {
+            if let Some(label) = self.labels.get_mut(name) {
+                label.remove_one(value);
+            }
+        }
+        self.tombstones += 1;
+        if self.tombstones > self.len().max(MIN_TOMBSTONES) {
+            self.compact();
+        }
+        true
+    }
+
+    /// Drops all tombstones and releases unused memory. Identifiers do not change.
+    pub fn compact(&mut self) {
+        let is_live = |id: &SeriesId| self.keys.contains_key(id);
+        self.metrics.retain(|_, postings| postings.compact(is_live));
+        self.labels.retain(|_, label| label.compact(is_live));
+        self.metrics.shrink_to_fit();
+        self.labels.shrink_to_fit();
+        self.ids.shrink_to_fit();
+        self.keys.shrink_to_fit();
+        self.tombstones = 0;
+    }
+
+    /// Returns the number of series, not counting removed ones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns whether there are no series.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Returns the number of removed series that were not compacted away yet.
+    #[must_use]
+    pub const fn tombstones(&self) -> usize {
+        self.tombstones
+    }
+
+    /// Adds a series that does not exist yet, under an identifier no lower than `next_id`.
+    pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) {
+        self.metrics.entry(key.metric.clone()).or_default().push(id);
+        for (name, value) in key.labels.iter() {
+            let label = self.labels.entry(name.to_owned()).or_default();
+            label.push(value, id);
+        }
+        let key = Arc::new(key);
+        self.ids.insert(Arc::clone(&key), id);
+        self.keys.insert(id, key);
+        // Cannot overflow in practice: snapshots with extreme identifiers are rejected.
+        self.next_id = id.0 + 1;
+    }
+
+    fn check_limits(&self, key: &SeriesKey) -> Result<(), IndexError> {
+        let limits = self.limits;
+        if self.len() >= limits.series {
+            return Err(IndexError::SeriesLimit {
+                limit: limits.series,
+            });
+        }
+        let same_metric = self.metrics.get(&key.metric).map_or(0, Postings::live);
+        if same_metric >= limits.series_per_metric {
+            return Err(IndexError::MetricSeriesLimit {
+                metric: key.metric.clone(),
+                limit: limits.series_per_metric,
+            });
+        }
+        for (name, value) in key.labels.iter() {
+            let label = self.labels.get(name);
+            let is_known = label.is_some_and(|label| label.has_live(value));
+            let values = label.map_or(0, |label| label.live_values);
+            if !is_known && values >= limits.values_per_label {
+                return Err(IndexError::LabelValuesLimit {
+                    label: name.to_owned(),
+                    limit: limits.values_per_label,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Label {
+    fn push(&mut self, value: &str, id: SeriesId) {
+        self.series.push(id);
+        let postings = self.values.entry(value.to_owned()).or_default();
+        postings.push(id);
+        if postings.live() == 1 {
+            self.live_values += 1;
+        }
+    }
+
+    fn remove_one(&mut self, value: &str) {
+        self.series.remove_one();
+        if let Some(postings) = self.values.get_mut(value) {
+            postings.remove_one();
+            if postings.live() == 0 {
+                self.live_values -= 1;
+            }
+        }
+    }
+
+    fn has_live(&self, value: &str) -> bool {
+        self.values
+            .get(value)
+            .is_some_and(|postings| postings.live() > 0)
+    }
+
+    fn compact(&mut self, is_live: impl Fn(&SeriesId) -> bool + Copy) -> bool {
+        self.values.retain(|_, postings| postings.compact(is_live));
+        self.values.shrink_to_fit();
+        self.series.compact(is_live)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_types::{LabelSet, MetricName, SeriesKey};
+
+    use super::{IndexLimits, MIN_TOMBSTONES, SeriesIndex};
+
+    fn key(host: usize) -> SeriesKey {
+        let labels = LabelSet::new([("host", format!("web-{host}"))]).unwrap();
+        SeriesKey::new(MetricName::new("cpu").unwrap(), labels)
+    }
+
+    #[test]
+    fn tombstones_stay_bounded_while_series_come_and_go() {
+        let mut index = SeriesIndex::new(IndexLimits::default());
+        let kept = index.get_or_create(&key(0)).unwrap();
+        let mut compactions = 0;
+        for host in 1..=3 * MIN_TOMBSTONES {
+            let id = index.get_or_create(&key(host)).unwrap();
+            assert!(index.remove(id));
+            assert!(index.tombstones() <= MIN_TOMBSTONES);
+            assert!(index.labels["host"].values.len() <= MIN_TOMBSTONES + 1);
+            compactions += usize::from(index.tombstones() == 0);
+        }
+        assert_eq!(compactions, 2);
+        assert_eq!(index.key(kept), Some(&key(0)));
+    }
+
+    #[test]
+    fn compaction_leaves_nothing_behind() {
+        let mut index = SeriesIndex::new(IndexLimits::default());
+        let id = index.get_or_create(&key(1)).unwrap();
+        index.remove(id);
+        assert_eq!((index.tombstones(), index.labels.len()), (1, 1));
+
+        index.compact();
+
+        assert_eq!(index.tombstones(), 0);
+        assert!(index.is_empty() && index.metrics.is_empty() && index.labels.is_empty());
+        assert_eq!(index.memory_bytes(), 0);
+        assert!(!index.remove(id));
+        assert!(index.get_or_create(&key(1)).unwrap() > id);
+    }
+}

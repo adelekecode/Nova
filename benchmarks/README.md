@@ -7,7 +7,16 @@ This directory holds published results. The tools that produce them live in `cra
   `--json` saves the results. See `--help` for client counts, batch sizes, and durations.
 - `cargo bench -p nova-bench` times each stage of a durable write separately.
 
-Dataset fixtures, read workloads, and comparison harnesses are still to come.
+By default, every client sends its next write as soon as the last one is acknowledged. Other workloads:
+
+- `--dataset` picks the series and values to write, and `--order out-of-order` makes some points late.
+- `--rate` and `--burst` send on a schedule. Latency then counts from when a write was due, so a stalled
+  server can't hide the writes that had to wait.
+- `--readers` adds clients that run `RANGE` during the writes.
+
+Results include memory, processor time, database size, and restart time when `nova-bench` starts the
+server itself. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
+by more than 10%.
 
 ## Results
 

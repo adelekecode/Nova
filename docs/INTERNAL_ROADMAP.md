@@ -4,6 +4,61 @@ Working notes for in-progress and near-term development on the `dev` branch. Thi
 granular, fast-moving implementation tasks that don't belong in the public-facing `ROADMAP.md`
 (which is organized by capability milestone and exit criteria for external contributors).
 
+## Path to 50%
+
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1, 36
+are done (22%), and 28 more are built and tested but not used by the server yet. Half is 81 items. Finishing the
+feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes Nova a complete single-node
+database: bounded memory, compressed files on disk, labels, and real queries.
+
+The count measures checklist items, not effort. Everything distributed is in the second half.
+
+### Milestones
+
+| Milestone | Done | Not connected | Outcome | Plan |
+| --- | ---: | ---: | --- | --- |
+| 0 Foundation | 9/15 | | Contributors can work safely | Wave 1 |
+| 1 Durable single node | 19/19 | | Confirmed writes survive crashes | Complete |
+| 2 Benchmarks and observability | 5/10 | | Performance and health can be measured | Waves 1 and 2 |
+| 3 Memory segments | 1/11 | | Memory use is bounded | Wave 2 |
+| 4 Segment storage | 1/11 | 6 | Restart no longer replays all history | Waves 1 and 2 |
+| 5 Compression | 1/10 | 9 | History takes less space | Wave 1 |
+| 6 Labels and index | 0/10 | 7 | Series are found by label | Waves 1 and 2 |
+| 7 Queries | 0/13 | 6 | Aggregation, buckets, and limits | Waves 1 and 2 |
+| 8 Retention and compaction | 0/10 | | Old data is removed or rolled up | After 50% |
+| 9 Protocols and integrations | 0/11 | | Prometheus, Grafana, client libraries | After 50% |
+| 10 Production operations | 0/12 | | Backup, security, upgrades | After 50% |
+| 11 Replication | 0/10 | | Survives losing a machine | After 50% |
+| 12 Clustering and tiering | 0/10 | | Grows past one machine | After 50% |
+| 13 Nova 1.0 | 0/9 | | Stable formats and guarantees | After 50% |
+
+### Issues
+
+Wave 1 issues touch separate crates and can be built at the same time. Wave 2 issues all change the
+engine or server, so they are built in order.
+
+| ID | Issue | Milestone | Area | Needs |
+| --- | --- | --- | --- | --- |
+| N-01 | Timestamp and value codecs with codec selection | 5 | `crates/compression` | |
+| N-02 | Label index, matchers, and cardinality limits | 6 | `crates/index` | |
+| N-03 | Segment files, manifest, and checkpoint format | 4 | `crates/storage` | |
+| N-04 | Query planning, aggregation, and limits | 7 | `crates/query` | |
+| N-05 | Workload generator, fuzzing, CI, and project policies | 0, 2 | `crates/bench`, `fuzz`, `.github` | |
+| N-06 | Labels in the WAL and protocol | 6 | `wal`, `protocol`, `engine` | N-02 |
+| N-07 | Bounded memory segments, sealing, and backpressure | 3 | `engine` | N-06 |
+| N-08 | Numbered logs, flush to segments, checkpoint, and delete old logs | 4 | `engine`, `storage` | N-01, N-03, N-07 |
+| N-09 | Serve queries across memory and disk | 7 | `engine`, `server`, `cli` | N-04, N-08 |
+| N-10 | Internal metrics, health, and readiness | 2 | `server` | N-09 |
+| N-11 | Durability modes and execution-model benchmarks | 3 | `engine`, `bench` | N-08 |
+| N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
+
+N-01 to N-05 are built. Still open from them: the first CI run of the new jobs, fuzz targets for segments
+and snapshots, a coverage threshold, and a first run of the fuzz targets and profiling scripts.
+
+An issue is done when its roadmap items are implemented, covered by automated tests, and documented,
+and the full workspace checks pass. Items that need days of soak testing, controlled benchmark
+machines, or real users stay open until that evidence exists.
+
 ## Milestone 1 — durable single-node vertical slice (extended scope)
 
 ### Tooling and developer experience (added)

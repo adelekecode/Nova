@@ -1,0 +1,40 @@
+# Changelog
+
+What changed for people who use or operate Nova. [How entries are written](docs/policies/releases.md#changelog).
+
+## Unreleased
+
+Nova has not had a release yet.
+
+### Added
+
+- A TCP server with a line protocol: `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`. A batch is stored
+  completely or not at all.
+- Writes are in a checksummed log and synchronized to disk before they are acknowledged, and the log is
+  replayed on startup. A write that was interrupted by a crash is removed.
+- `nova-server repair` reports damage to a stopped server's log. With `--apply` it keeps every intact
+  write and a copy of the original log.
+- Writing a timestamp again replaces its value, and points can be written in any order.
+- Stable error codes: errors are sent as `ERR <CODE> <message>`.
+- Limits on connections, request size, metric names, and idle time.
+- Server settings from a TOML file, environment variables, and command-line options, in increasing
+  order of precedence.
+- `INFO` and the startup banner show the version and commit that the server was built from.
+- `nova-cli` has an interactive mode with command history, colors, and tables.
+- `nova-bench` measures write throughput and latency.
+
+### Changed
+
+- Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
+  Every write is still synchronized before it is acknowledged.
+
+### Fixed
+
+- A failed write, for example on a full disk, no longer leaves a partial record that makes the log
+  unreadable at the next startup.
+- A damaged length in the log is reported as damage. Before, it could cause that record and everything
+  after it to be discarded without an error.
+- Only one server can open a data directory. Two could corrupt each other's log.
+- Shutdown no longer waits forever for clients that stopped reading, and `SIGTERM` now shuts down
+  cleanly.
+- A batch that is too large returns `BATCH_TOO_LARGE` instead of `CORRUPT`.

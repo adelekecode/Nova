@@ -1,0 +1,247 @@
+//! Compares the index with a model that checks every series one by one.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nova_index::{IndexLimits, SeriesIndex};
+use nova_types::{LabelSet, MatchKind, MetricName, Selector, SeriesId, SeriesKey};
+use proptest::{
+    collection::vec,
+    option,
+    prelude::*,
+    sample::{Index, select},
+};
+use tempfile::tempdir;
+
+const METRICS: &[&str] = &["cpu", "mem"];
+const HOSTS: &[&str] = &["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"];
+const REGIONS: &[&str] = &["eu", "eu-west", "us", "são"];
+const RACKS: &[&str] = &["1", "2"];
+
+const MATCHED_NAMES: &[&str] = &["host", "region", "rack", "unused", "not a name"];
+const KINDS: &[MatchKind] = &[
+    MatchKind::Equal,
+    MatchKind::NotEqual,
+    MatchKind::Regex,
+    MatchKind::NotRegex,
+    MatchKind::Exists,
+    MatchKind::Missing,
+];
+
+/// Values to match with, each with what it accepts when read as a regular expression.
+type Pattern = (&'static str, fn(&str) -> bool);
+const PATTERNS: &[Pattern] = &[
+    ("", str::is_empty),
+    ("h3", |value| value == "h3"),
+    ("eu", |value| value == "eu"),
+    ("1", |value| value == "1"),
+    ("none", |_| false),
+    (".*", |_| true),
+    ("eu.*", |value| value.starts_with("eu")),
+    ("eu|eu-west", |value| value.starts_with("eu")),
+    ("h[0-4]", |value| value.starts_with('h') && value < "h5"),
+    ("h1|h2", |value| value == "h1" || value == "h2"),
+    ("[^1]", |value| value == "2"),
+    ("(?i)US", |value| value == "us"),
+    ("s.o", |value| value == "são"),
+];
+
+#[derive(Clone, Debug)]
+enum Step {
+    Create(SeriesKey),
+    Remove(Index),
+    Compact,
+    Reload,
+    Select(Selector),
+}
+
+fn keys() -> impl Strategy<Value = SeriesKey> {
+    (
+        select(METRICS),
+        option::of(select(HOSTS)),
+        option::of(select(REGIONS)),
+        option::of(select(RACKS)),
+    )
+        .prop_map(|(metric, host, region, rack)| {
+            let labels = [("host", host), ("region", region), ("rack", rack)]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name, value?)));
+            SeriesKey::new(
+                MetricName::new(metric).unwrap(),
+                LabelSet::new(labels).unwrap(),
+            )
+        })
+}
+
+fn selectors() -> impl Strategy<Value = Selector> {
+    let matcher = (select(MATCHED_NAMES), select(KINDS), 0..PATTERNS.len())
+        .prop_map(|(name, kind, pattern)| (name, kind, PATTERNS[pattern].0));
+    (select(METRICS), vec(matcher, 0..4))
+        .prop_map(|(metric, matchers)| crate::selector(metric, &matchers))
+}
+
+fn steps() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        10 => keys().prop_map(Step::Create),
+        14 => any::<Index>().prop_map(Step::Remove),
+        10 => selectors().prop_map(Step::Select),
+        2 => Just(Step::Compact),
+        1 => Just(Step::Reload),
+    ]
+}
+
+#[derive(Default)]
+struct Model {
+    series: BTreeMap<SeriesId, SeriesKey>,
+    last_id: Option<SeriesId>,
+}
+
+impl Model {
+    fn id(&self, key: &SeriesKey) -> Option<SeriesId> {
+        let mut series = self.series.iter();
+        series
+            .find(|(_, candidate)| *candidate == key)
+            .map(|(id, _)| *id)
+    }
+
+    fn select(&self, selector: &Selector) -> Vec<SeriesId> {
+        self.series
+            .iter()
+            .filter(|(_, key)| matches(key, selector))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+fn matches(key: &SeriesKey, selector: &Selector) -> bool {
+    let satisfies_all = selector.matchers.iter().all(|matcher| {
+        let value = key.labels.get(&matcher.name);
+        let accepts = |value: &str| {
+            let (_, accepts) = PATTERNS
+                .iter()
+                .find(|(pattern, _)| *pattern == matcher.value)
+                .unwrap();
+            accepts(value)
+        };
+        match matcher.kind {
+            MatchKind::Equal => value == Some(matcher.value.as_str()),
+            MatchKind::NotEqual => value != Some(matcher.value.as_str()),
+            MatchKind::Regex => value.is_some_and(accepts),
+            MatchKind::NotRegex => value.is_none_or(|value| !accepts(value)),
+            MatchKind::Exists => value.is_some(),
+            MatchKind::Missing => value.is_none(),
+        }
+    });
+    key.metric == selector.metric && satisfies_all
+}
+
+fn create(index: &mut SeriesIndex, model: &mut Model, key: SeriesKey) {
+    let existing = model.id(&key);
+    assert_eq!(index.id(&key), existing);
+    let id = index.get_or_create(&key).unwrap();
+    if let Some(existing) = existing {
+        assert_eq!(id, existing);
+    } else {
+        assert!(model.last_id < Some(id), "identifier {id:?} was reused");
+        model.last_id = Some(id);
+        model.series.insert(id, key);
+    }
+}
+
+fn apply(index: &mut SeriesIndex, model: &mut Model, step: Step) {
+    match step {
+        Step::Create(key) => create(index, model, key),
+        Step::Remove(position) if !model.series.is_empty() => {
+            let ids: Vec<_> = model.series.keys().copied().collect();
+            let id = *position.get(&ids);
+            model.series.remove(&id);
+            assert!(index.remove(id));
+            assert!(!index.remove(id));
+            assert!(index.tombstones() > 0);
+        }
+        Step::Remove(_) => {}
+        Step::Compact => {
+            index.compact();
+            assert_eq!(index.tombstones(), 0);
+        }
+        Step::Reload => *index = reload(index),
+        Step::Select(selector) => {
+            assert_eq!(index.select(&selector).unwrap(), model.select(&selector));
+        }
+    }
+}
+
+fn reload(index: &SeriesIndex) -> SeriesIndex {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("index");
+    index.save(&path).unwrap();
+    SeriesIndex::load(&path, IndexLimits::default()).unwrap()
+}
+
+/// Compares everything an index can tell with the model.
+fn check(index: &SeriesIndex, model: &Model, selectors: &[Selector]) {
+    for selector in selectors {
+        assert_eq!(index.select(selector).unwrap(), model.select(selector));
+    }
+    assert_eq!(index.len(), model.series.len());
+    for (id, key) in &model.series {
+        assert_eq!(index.key(*id), Some(key));
+        assert_eq!(index.id(key), Some(*id));
+    }
+
+    let mut metrics = BTreeMap::<_, usize>::new();
+    let mut names = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut values = BTreeMap::<_, BTreeMap<_, usize>>::new();
+    for key in model.series.values() {
+        *metrics.entry(&key.metric).or_default() += 1;
+        for (name, value) in key.labels.iter() {
+            names.entry(&key.metric).or_default().insert(name);
+            *values.entry(name).or_default().entry(value).or_default() += 1;
+        }
+    }
+    assert_eq!(index.series_per_metric(), most_first(metrics));
+    for metric in METRICS {
+        let metric = MetricName::new(*metric).unwrap();
+        let expected = names.remove(&metric).unwrap_or_default();
+        assert_eq!(index.label_names(&metric), expected);
+    }
+    for name in MATCHED_NAMES {
+        let mut expected = most_first(values.get(name).cloned().unwrap_or_default());
+        assert_eq!(index.top_label_values(name, usize::MAX), expected);
+        expected.truncate(2);
+        assert_eq!(index.top_label_values(name, 2), expected);
+    }
+    let counts = values.iter().map(|(name, values)| (*name, values.len()));
+    assert_eq!(index.values_per_label(), most_first(counts.collect()));
+}
+
+fn most_first<T: Ord>(counts: BTreeMap<T, usize>) -> Vec<(T, usize)> {
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    // The sort is stable, so equal counts stay in ascending order.
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    counts
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn index_agrees_with_checking_every_series(
+        initial in vec(keys(), 0..150),
+        steps in vec(steps(), 0..80),
+        selectors in vec(selectors(), 1..8),
+    ) {
+        let mut index = SeriesIndex::new(IndexLimits::default());
+        let mut model = Model::default();
+        for key in initial {
+            create(&mut index, &mut model, key);
+        }
+        for step in steps {
+            apply(&mut index, &mut model, step);
+        }
+
+        check(&index, &model, &selectors);
+        check(&reload(&index), &model, &selectors);
+        index.compact();
+        check(&index, &model, &selectors);
+    }
+}

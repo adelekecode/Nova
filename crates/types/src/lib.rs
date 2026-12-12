@@ -1,6 +1,13 @@
 //! Shared domain types used across Nova.
 
+mod series;
+
 use std::fmt;
+
+pub use series::{
+    InvalidLabels, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
+    MatchKind, Selector, SeriesId, SeriesKey, is_valid_label_name,
+};
 
 /// Maximum accepted metric-name length, in bytes.
 pub const MAX_METRIC_NAME_BYTES: usize = 255;

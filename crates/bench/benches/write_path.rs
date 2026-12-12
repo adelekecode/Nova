@@ -15,6 +15,7 @@ use criterion::{
 };
 use nova_engine::Engine;
 use nova_protocol::parse;
+use nova_storage::{WalFrame, WalRecord};
 use nova_types::{MetricName, Point};
 use tempfile::TempDir;
 
@@ -48,6 +49,19 @@ fn cpu_stages(criterion: &mut Criterion) {
     });
     criterion.bench_function("parse/37_points", |bencher| {
         bencher.iter(|| parse(black_box(&batch)).unwrap());
+    });
+    let records: Vec<_> = (0..37)
+        .map(|index| WalRecord {
+            metric: metric(),
+            point: Point::new(1_700_000_000_000 + index, 42.5),
+        })
+        .collect();
+    criterion.bench_function("wal_encode/1_point", |bencher| {
+        let record = &records[0];
+        bencher.iter(|| WalFrame::record(black_box(&record.metric), &record.point).unwrap());
+    });
+    criterion.bench_function("wal_encode/37_points", |bencher| {
+        bencher.iter(|| WalFrame::batch(black_box(&records)).unwrap());
     });
     criterion.bench_function("checksum/1024_bytes", |bencher| {
         let payload = [7_u8; 1024];

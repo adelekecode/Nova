@@ -13,6 +13,8 @@ Use an RFC for changes to:
 An RFC should explain the problem, goals, non-goals, proposed design, alternatives, failure modes,
 compatibility, observability, security, testing, rollout, and unresolved questions.
 
-Accepted RFCs will receive a sequential number and descriptive filename, for example
-`0001-segment-file-format.md`.
+Copy [the template](template.md) to the next number.
+
+- [0001: Segment storage](0001-segment-storage.md)
+- [0002: Query semantics](0002-query-semantics.md)
 

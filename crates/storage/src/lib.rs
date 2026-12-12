@@ -1,9 +1,24 @@
 //! Storage coordination for Nova.
 //!
-//! Today this crate exposes the durable WAL boundary. It will grow into the coordinator for
-//! mutable memory segments, immutable disk segments, snapshots, compaction, and retention while
-//! keeping their concrete formats in focused crates.
+//! Recent writes live in the write-ahead log, re-exported here from `nova_wal`. Older data lives in
+//! immutable [`Segment`] files, and a [`SegmentStore`] tracks which of them are live and which part
+//! of the log they replace. `docs/rfcs/0001-segment-storage.md` specifies the file formats and the
+//! order of steps that keeps data safe between the two.
 
+mod error;
+mod files;
+mod format;
+mod index;
+mod manifest;
+mod segment;
+mod segment_writer;
+mod store;
+
+pub use error::{BlockFault, DamagedBlock, StorageError};
+pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use nova_wal::{
     DamagedRange, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
 };
+pub use segment::{Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
+pub use segment_writer::SegmentWriter;
+pub use store::SegmentStore;
