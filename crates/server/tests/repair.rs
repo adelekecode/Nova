@@ -36,7 +36,7 @@ fn damaged_database() -> TempDir {
             .unwrap();
         lengths.push(fs::read(engine.wal_path()).unwrap().len());
     }
-    let wal_path = engine.wal_path().to_owned();
+    let wal_path = engine.wal_path();
     drop(engine);
 
     let mut log = fs::read(&wal_path).unwrap();

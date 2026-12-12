@@ -115,10 +115,9 @@ trust.
                 Background: snapshots · replication · indexing
 ```
 
-The planned storage engine will group points into bounded segments rather than allocate one object
-per sample. Timestamps can be delta-of-delta encoded, numerical values XOR-compressed, and
-aggregations pushed down into segment scans. Labels will use an inverted index so queries can find
-candidate series without scanning every metric.
+Points are grouped into bounded segments, and compressed on disk with delta-of-delta encoding for
+timestamps and XOR encoding for values. Aggregations pushed down into segment scans, compaction,
+retention, replication, and object storage are planned.
 
 Those are design targets, not current claims. Each technique will earn its place through
 reproducible benchmarks, failure testing, and documented tradeoffs.
@@ -138,8 +137,8 @@ Nova is being built in deliberate layers:
 5. **Distributed Nova** — streaming replication, failover, partitioning, sharding, and tiered
    object storage after the single-node engine is proven.
 
-Nova is in **Milestone 1: durable single-node vertical slice**. The remaining work in this milestone
-is focused on API shape and operational behavior before the project moves into segmented storage:
+Milestone 1, the durable single-node vertical slice, is complete. Since then, labels, bounded memory,
+and compressed segments on disk have been added. Queries across series are next.
 
 | Milestone 1 area | Status |
 | --- | --- |
@@ -231,7 +230,8 @@ ones up to five seconds to finish, then performs a final flush and exits.
 ### Repairing a damaged log
 
 If the log is damaged, the server refuses to start instead of guessing what is missing. With the
-server stopped, see what is damaged and what can be recovered:
+server stopped, see what is damaged and what can be recovered. This checks every log that isn't in
+segments yet:
 
 ```bash
 cargo run -p nova-server -- repair --data-dir ./nova-data
@@ -243,6 +243,10 @@ needs enough free space for a second copy of the log. The command exits with 0 i
 or was repaired, 2 if it found damage and left it in place, and 1 on errors.
 
 If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+
+There is no repair for damaged segments yet. If part of one is damaged, reads that need that part fail
+with `CORRUPT` and name the file. If its index is damaged or the file is missing, the server doesn't
+start. Restore the data directory from a backup in both cases.
 
 ### Configuration file
 
@@ -278,7 +282,7 @@ environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
 | `WRITE <series> <timestamp-ms> <value>` | Durably write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Durably write multiple points as one atomic WAL frame |
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
-| `INFO` | Show version, build, metric, series, and point counts, and memory use |
+| `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
 `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
@@ -301,10 +305,14 @@ values for one label name. A write that would create a series beyond that is ref
 series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
 
-Points and series can use about 1 GiB of memory (`max_memory_bytes`). Nova doesn't move points to disk
-segments yet, so once that is full every write is refused with `MEMORY_LIMIT`, and restarting doesn't
-free anything: raise the limit to continue. Reads keep working. The limit doesn't cover responses being
-built, so reading millions of points at once needs extra memory.
+New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
+an immutable, compressed file in the `segments` directory and deletes the log. `RANGE` reads both.
+
+Memory for points and series is limited to about 1 GiB (`max_memory_bytes`). Writes that reach the limit
+wait for points to move to disk. They are refused with `MEMORY_LIMIT` if the disk is failing, or if
+series and segment indexes alone fill the memory. Segments aren't merged yet, so their indexes grow
+slowly with the database. The limit doesn't cover responses being built, so reading millions of points
+at once needs extra memory.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -330,11 +338,11 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RANGE` | A `RANGE` request had `start` greater than `end` |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](#configuration-file); nothing was written |
-| `MEMORY_LIMIT` | Memory is full; nothing was written |
+| `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
-| `CORRUPT` | The WAL contained a corrupt frame; see [Repairing a damaged log](#repairing-a-damaged-log) |
+| `CORRUPT` | A log is damaged, see [Repairing a damaged log](#repairing-a-damaged-log), or a segment is |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Workspace

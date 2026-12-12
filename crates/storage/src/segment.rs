@@ -21,13 +21,14 @@ const FOOTER_BYTES: usize = 16;
 
 /// An open segment: an immutable file holding the points of many series.
 ///
-/// Only the index is kept in memory. Blocks are read from the file when they are needed, and
-/// threads can share one segment.
+/// Only the index is kept in memory. The file is opened whenever blocks are read, so that the number
+/// of segments is not limited by how many files a process can keep open. Threads can share one
+/// segment.
 #[derive(Debug)]
 pub struct Segment {
     path: PathBuf,
-    file: File,
     series: Vec<SeriesEntry>,
+    points: u64,
 }
 
 impl Segment {
@@ -39,15 +40,43 @@ impl Segment {
     /// footer, or index is damaged.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let path = path.into();
-        let file = File::open(&path).map_err(|error| StorageError::io(&path, error))?;
+        let file = open_file(&path)?;
         let series = read_index(&path, &file)?;
-        Ok(Self { path, file, series })
+        let blocks = series.iter().flat_map(|entry| &entry.blocks);
+        let points = blocks.map(|block| u64::from(block.stats.count)).sum();
+        Ok(Self {
+            path,
+            series,
+            points,
+        })
     }
 
     /// The file this segment is stored in.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the number of points in the segment.
+    #[must_use]
+    pub const fn points(&self) -> u64 {
+        self.points
+    }
+
+    /// Estimates how much memory the index uses, in bytes. This visits every series.
+    #[must_use]
+    pub fn index_bytes(&self) -> usize {
+        let entries = self.series.iter().map(|entry| {
+            let labels = entry.key.labels.iter();
+            let label_bytes: usize = labels
+                .map(|(name, value)| name.len() + value.len() + 2 * size_of::<String>())
+                .sum();
+            size_of::<SeriesEntry>()
+                + entry.key.metric.as_str().len()
+                + label_bytes
+                + entry.blocks.capacity() * size_of::<BlockEntry>()
+        });
+        entries.sum()
     }
 
     /// Returns every series in ascending key order.
@@ -115,10 +144,15 @@ impl<'a> SegmentSeries<'a> {
     /// Returns an error if a block in the range cannot be read or is damaged.
     pub fn read_range(&self, start: i64, end: i64) -> Result<Vec<Point>, StorageError> {
         let mut points = Vec::new();
-        for block in self.blocks(start, end) {
+        let blocks = self.blocks(start, end);
+        if blocks.len() == 0 {
+            return Ok(points);
+        }
+        let file = open_file(&self.segment.path)?;
+        for block in blocks {
             points.extend(
                 block
-                    .read()?
+                    .read_from(&file)?
                     .into_iter()
                     .filter(|point| (start..=end).contains(&point.timestamp)),
             );
@@ -148,7 +182,11 @@ impl<'a> SegmentBlock<'a> {
     /// Returns [`StorageError::DamagedBlock`] if the block fails its checksum or does not hold what
     /// the index says, or another error if it cannot be read.
     pub fn read(&self) -> Result<Vec<Point>, StorageError> {
-        let Segment { path, file, .. } = self.series.segment;
+        self.read_from(&open_file(&self.series.segment.path)?)
+    }
+
+    fn read_from(&self, file: &File) -> Result<Vec<Point>, StorageError> {
+        let path = &self.series.segment.path;
         let entry = self.entry();
         let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
         decode_block(&bytes, entry).map_err(|fault| {
@@ -252,6 +290,10 @@ fn read_index(path: &Path, file: &File) -> Result<Vec<SeriesEntry>, StorageError
         return Err(damaged("index checksum mismatch"));
     }
     index::decode(&index, index_start).map_err(damaged)
+}
+
+fn open_file(path: &Path) -> Result<File, StorageError> {
+    File::open(path).map_err(|error| StorageError::io(path, error))
 }
 
 /// Reads part of a file. The range must lie within the file, which bounds the allocation.

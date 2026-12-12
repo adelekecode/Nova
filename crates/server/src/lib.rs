@@ -13,13 +13,13 @@ use std::{
 use anyhow::{Context, anyhow};
 use nova_engine::{Engine, EngineError, EngineLimits, PreparedWrite};
 use nova_protocol::{Command, parse};
-use nova_types::Point;
+use nova_types::{Point, SeriesKey};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
-    task::JoinSet,
+    task::{self, JoinSet},
     time::timeout,
 };
 use tracing::{info, warn};
@@ -468,7 +468,7 @@ async fn reject_connection(stream: &mut TcpStream) -> anyhow::Result<()> {
 }
 
 fn log_connection_result(
-    connection: Result<(std::net::SocketAddr, anyhow::Result<()>), tokio::task::JoinError>,
+    connection: Result<(std::net::SocketAddr, anyhow::Result<()>), task::JoinError>,
 ) {
     match connection {
         Ok((_, Ok(()))) => {}
@@ -646,25 +646,44 @@ async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
             );
             commit(write, queue).await
         }
-        Command::Range { series, start, end } => match engine.range(&series, start, end) {
-            Ok(points) => {
-                let body = points
-                    .iter()
-                    .map(|point| format!("{} {}", point.timestamp, point.value))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                format!("POINTS {} {body}", points.len())
+        Command::Range { series, start, end } => {
+            match read_range(engine, &series, start, end).await {
+                Ok(points) => {
+                    let body = points
+                        .iter()
+                        .map(|point| format!("{} {}", point.timestamp, point.value))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    format!("POINTS {} {body}", points.len())
+                }
+                Err(error) => err(error.code(), error),
             }
-            Err(error) => err(error.code(), error),
-        },
+        }
         Command::Info => format!(
-            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} points={}",
+            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} segments={} points={}",
             engine.metric_count(),
             engine.series_count(),
             engine.memory_bytes(),
+            engine.disk_segment_count(),
             engine.point_count()
         ),
     }
+}
+
+/// Reads a range, on a thread where blocking on the disk doesn't hold up connections if it needs to.
+async fn read_range(
+    engine: &Engine,
+    series: &SeriesKey,
+    start: i64,
+    end: i64,
+) -> Result<Vec<Point>, EngineError> {
+    let read = engine.start_range(series, start, end)?;
+    if !read.needs_disk() {
+        return read.finish();
+    }
+    task::spawn_blocking(move || read.finish())
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
 /// Waits until a write is durable. A write that could not be prepared is refused on its own, so it

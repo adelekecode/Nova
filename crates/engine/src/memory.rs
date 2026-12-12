@@ -1,12 +1,13 @@
-//! Recent points in memory, divided into segments of bounded size.
+//! Recent points in memory, divided into segments of bounded size, and what is known about the
+//! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 
 use nova_index::{IndexError, IndexLimits, SeriesIndex};
-use nova_storage::WalRecord;
+use nova_storage::{Segment as DiskSegment, WalRecord};
 use nova_types::{Point, SeriesId};
 
 /// What a point can add to memory while its buffer has unused space from growing.
@@ -19,8 +20,9 @@ const LATE_POINT_BYTES: usize = 32;
 /// Sizes are estimates that don't include the allocator's own overhead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
-    /// Bytes for all points and series. Writes that would need more are refused. A growing buffer
-    /// can exceed this by up to the size of one segment.
+    /// Bytes for all series, the points in memory, and the indexes of segments on disk. Writes wait
+    /// for points to be moved to disk when this is reached, and are refused if that doesn't help. A
+    /// growing buffer can exceed this by up to the size of one segment.
     pub total_bytes: usize,
     /// Points after which a segment is sealed.
     pub segment_points: usize,
@@ -42,14 +44,27 @@ impl Default for MemoryLimits {
 /// Every series and its points.
 ///
 /// Writes go to the active segment. Once that is full it is sealed: it never changes again, so
-/// reads can use it without holding a lock. A point in a later segment replaces one with the same
-/// series and timestamp in an earlier segment.
+/// reads can use it without holding a lock, and it can be written to disk. A point in a later
+/// segment replaces one with the same series and timestamp in an earlier segment. Every segment on
+/// disk is earlier than those in memory.
 pub struct Memory {
     pub index: SeriesIndex,
     active: Segment,
     /// Oldest first.
-    sealed: Vec<Arc<Segment>>,
+    sealed: VecDeque<Sealed>,
+    /// Oldest first.
+    disk: Arc<Vec<Arc<DiskSegment>>>,
+    disk_points: usize,
+    disk_index_bytes: usize,
     limits: MemoryLimits,
+}
+
+/// A segment that is waiting to be written to disk.
+#[derive(Clone)]
+pub struct Sealed {
+    pub segment: Arc<Segment>,
+    /// If set, this segment and those before it hold everything in the logs before this one.
+    pub next_log: Option<u64>,
 }
 
 impl Memory {
@@ -58,7 +73,10 @@ impl Memory {
         Self {
             index: SeriesIndex::new(IndexLimits::NONE),
             active: Segment::default(),
-            sealed: Vec::new(),
+            sealed: VecDeque::new(),
+            disk: Arc::default(),
+            disk_points: 0,
+            disk_index_bytes: 0,
             limits,
         }
     }
@@ -96,23 +114,64 @@ impl Memory {
         self.bytes() + points * POINT_BYTES <= self.limits.total_bytes
     }
 
-    /// Inserts points in order, then seals the active segment if it is full.
+    /// Inserts points in order.
     pub fn insert(&mut self, points: impl IntoIterator<Item = (SeriesId, Point)>) {
         for (id, point) in points {
             self.active.insert(id, &point);
         }
-        if self.active.points >= self.limits.segment_points
-            || self.active.bytes() >= self.limits.segment_bytes
-        {
-            let mut full = std::mem::take(&mut self.active);
-            full.release_unused();
-            self.sealed.push(Arc::new(full));
-        }
+    }
+
+    /// Returns whether the active segment should be sealed.
+    pub fn is_full(&self) -> bool {
+        self.active.points >= self.limits.segment_points.max(1)
+            || (self.active.points > 0 && self.active.bytes() >= self.limits.segment_bytes)
+    }
+
+    /// Returns whether the active segment takes up enough of the limit for sealing it early to be
+    /// worthwhile. Without this, memory that is full of series would lead to tiny segments.
+    pub fn is_worth_sealing(&self) -> bool {
+        self.active.points > 0 && self.active.bytes() >= self.limits.total_bytes / 8
+    }
+
+    /// Seals the active segment, even if it is empty. See [`Sealed::next_log`].
+    pub fn seal(&mut self, next_log: Option<u64>) {
+        let mut segment = std::mem::take(&mut self.active);
+        segment.release_unused();
+        self.sealed.push_back(Sealed {
+            segment: Arc::new(segment),
+            next_log,
+        });
     }
 
     /// Returns the sealed segments, oldest first.
     pub fn sealed(&self) -> Vec<Arc<Segment>> {
-        self.sealed.clone()
+        let sealed = self.sealed.iter();
+        sealed.map(|sealed| Arc::clone(&sealed.segment)).collect()
+    }
+
+    /// Returns the next segment to write to disk.
+    pub fn oldest_sealed(&self) -> Option<Sealed> {
+        self.sealed.front().cloned()
+    }
+
+    /// Drops the oldest sealed segment in favor of its copy on disk, if it had any points.
+    pub fn release_oldest(&mut self, copy: Option<Arc<DiskSegment>>) {
+        self.sealed.pop_front();
+        if let Some(segment) = copy {
+            self.add_disk_segment(segment);
+        }
+    }
+
+    /// Adds a segment on disk that is later than all others on disk.
+    pub fn add_disk_segment(&mut self, segment: Arc<DiskSegment>) {
+        self.disk_points += usize::try_from(segment.points()).unwrap_or(usize::MAX);
+        self.disk_index_bytes += segment.index_bytes();
+        Arc::make_mut(&mut self.disk).push(segment);
+    }
+
+    /// Returns the segments on disk, oldest first.
+    pub fn disk(&self) -> Arc<Vec<Arc<DiskSegment>>> {
+        Arc::clone(&self.disk)
     }
 
     /// Returns the segment that takes new points.
@@ -120,18 +179,21 @@ impl Memory {
         &self.active
     }
 
-    /// Returns the number of points in all segments.
+    /// Returns the number of points in all segments, including those on disk.
     pub fn points(&self) -> usize {
-        self.segments().map(|segment| segment.points).sum()
+        self.disk_points + self.segments().map(|segment| segment.points).sum::<usize>()
     }
 
-    /// Estimates the memory used by all series and points, in bytes.
+    /// Estimates the memory used by all series, points, and segment indexes, in bytes.
     pub fn bytes(&self) -> usize {
-        self.index.approximate_bytes() + self.segments().map(Segment::bytes).sum::<usize>()
+        self.index.approximate_bytes()
+            + self.disk_index_bytes
+            + self.segments().map(Segment::bytes).sum::<usize>()
     }
 
     fn segments(&self) -> impl Iterator<Item = &Segment> {
-        self.sealed.iter().map(Arc::as_ref).chain([&self.active])
+        let sealed = self.sealed.iter().map(|sealed| sealed.segment.as_ref());
+        sealed.chain([&self.active])
     }
 }
 
@@ -151,6 +213,15 @@ impl Segment {
             self.points += 1;
         }
         self.buffer_bytes += buffer.bytes() - bytes_before;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points == 0
+    }
+
+    /// Returns every series that has points in the segment.
+    pub fn series(&self) -> impl Iterator<Item = SeriesId> {
+        self.series.keys().copied()
     }
 
     /// Adds the points of one series from `start` to `end` to `output`. They can be out of order,
@@ -252,6 +323,13 @@ mod tests {
 
     use super::{Memory, MemoryLimits, merge};
 
+    fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
+        memory.insert([(id, Point::new(timestamp, value))]);
+        if memory.is_full() {
+            memory.seal(None);
+        }
+    }
+
     fn read(memory: &Memory, id: SeriesId, start: i64, end: i64) -> Vec<Point> {
         let mut points = Vec::new();
         for segment in memory.sealed() {
@@ -284,7 +362,7 @@ mod tests {
             let mut expected: BTreeMap<(u64, i64), f64> = BTreeMap::new();
             for (id, timestamp, value) in writes {
                 let value = f64::from(value);
-                memory.insert([(SeriesId(id), Point::new(timestamp, value))]);
+                insert(&mut memory, SeriesId(id), timestamp, value);
                 expected.insert((id, timestamp), value);
                 prop_assert!(memory.active().points < segment_points);
             }
@@ -309,12 +387,12 @@ mod tests {
         };
         let mut memory = Memory::new(limits);
         let id = SeriesId(0);
-        let point = |timestamp, value| (id, Point::new(timestamp, value));
-        memory.insert([point(1, 1.0), point(2, 1.0)]);
+        insert(&mut memory, id, 1, 1.0);
+        insert(&mut memory, id, 2, 1.0);
         let sealed = memory.sealed();
         assert_eq!(sealed.len(), 1);
 
-        memory.insert([point(1, 9.0)]);
+        insert(&mut memory, id, 1, 9.0);
         let mut before = Vec::new();
         sealed[0].read(id, 0, 9, &mut before);
         assert_eq!(before, [Point::new(1, 1.0), Point::new(2, 1.0)]);
@@ -338,7 +416,7 @@ mod tests {
             } else {
                 -timestamp
             };
-            memory.insert([(SeriesId(0), Point::new(timestamp, 1.0))]);
+            insert(&mut memory, SeriesId(0), timestamp, 1.0);
             // A buffer that doubles can pass the limit by as much again.
             assert!(memory.active().bytes() < 2 * limits.segment_bytes);
         }
@@ -355,7 +433,7 @@ mod tests {
         };
         let mut memory = Memory::new(limits);
         for timestamp in 0..100_000 {
-            memory.insert([(SeriesId(0), Point::new(timestamp, 1.0))]);
+            insert(&mut memory, SeriesId(0), timestamp, 1.0);
         }
         // 16 bytes for each point, and a little for each segment and the active one.
         assert!(memory.bytes() < 1_800_000, "{}", memory.bytes());

@@ -14,8 +14,8 @@ type State = Vec<Vec<Point>>;
 
 const SERIES: [&str; 3] = ["cpu", "mem.used", r#"cpu{host="web 1"}"#];
 
-/// Opens an engine with segments so small that the log's points are spread over several.
-fn open(directory: &Path) -> Result<Engine, EngineError> {
+/// Opens an engine with segments so small that replaying the log moves most points to disk.
+fn open_with_small_segments(directory: &Path) -> Result<Engine, EngineError> {
     let memory = MemoryLimits {
         segment_points: 2,
         ..MemoryLimits::default()
@@ -42,7 +42,7 @@ fn state(engine: &Engine) -> State {
 /// length and visible state after each operation, starting from an empty database.
 fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
     let directory = tempdir().unwrap();
-    let engine = open(directory.path()).unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
     let mut checkpoints = vec![(0, state(&engine))];
     let operations: [&[(&str, i64, f64)]; 7] = [
         &[("cpu", 100, 1.5)],
@@ -77,7 +77,7 @@ fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
 
 fn open_with_log(directory: &Path, log: &[u8]) -> Result<Engine, EngineError> {
     fs::write(directory.join("nova.wal"), log).unwrap();
-    open(directory)
+    Engine::open(directory)
 }
 
 #[test]
@@ -97,11 +97,18 @@ fn log_cut_at_every_byte_recovers_all_complete_writes() {
             "cut at {cut}"
         );
 
+        let small = tempdir().unwrap();
+        fs::write(small.path().join("nova.wal"), &log[..cut]).unwrap();
+        for _ in 0..2 {
+            let engine = open_with_small_segments(small.path()).unwrap();
+            assert_eq!(&state(&engine), expected, "cut at {cut}");
+        }
+
         // The recovered log must accept writes that survive the next restart too.
         engine.write(series("cpu"), &Point::new(999, 1.0)).unwrap();
         let after_write = state(&engine);
         drop(engine);
-        let reopened = open(directory.path()).unwrap();
+        let reopened = Engine::open(directory.path()).unwrap();
         assert_eq!(state(&reopened), after_write, "cut at {cut}");
     }
 }

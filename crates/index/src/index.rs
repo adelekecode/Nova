@@ -125,6 +125,12 @@ impl SeriesIndex {
         self.keys.get(&id).map(Arc::as_ref)
     }
 
+    /// Returns the series with an identifier in a form that is cheap to keep, unless it was removed.
+    #[must_use]
+    pub fn shared_key(&self, id: SeriesId) -> Option<Arc<SeriesKey>> {
+        self.keys.get(&id).cloned()
+    }
+
     /// Removes a series and returns whether it existed. It no longer matches any selector.
     ///
     /// Posting lists keep a tombstone until the index is compacted. That happens on its own once

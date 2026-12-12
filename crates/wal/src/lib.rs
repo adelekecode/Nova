@@ -6,7 +6,7 @@ mod repair;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -18,6 +18,7 @@ pub use repair::{DamagedRange, LogRepair, LogReport, inspect, repair};
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const HEADER_BYTES: usize = 12;
+const UNFINISHED_IN_CLOSED_LOG: WalError = WalError::Corrupt("unfinished frame in a closed log");
 /// Maximum WAL frame payload length, in bytes. A point of any valid series fits.
 pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
 
@@ -33,6 +34,16 @@ pub struct WalRecord {
     pub series: SeriesKey,
     /// Persisted point.
     pub point: Point,
+}
+
+/// Whether a log can end with an unfinished write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogEnd {
+    /// The log was still in use, so a crash can have interrupted its last write.
+    Open,
+    /// A later log replaced this one after all of its writes were durable. An unfinished write means
+    /// that something was lost.
+    Closed,
 }
 
 /// An encoded, checksummed unit of the log that is recovered completely or not at all.
@@ -93,6 +104,9 @@ pub enum WalError {
     /// repairing the log would lose the record.
     #[error("the log has records from a newer version of Nova; open it with that version")]
     UnsupportedRecord,
+    /// The log only marks that its contents were moved. See [`Wal::mark_moved`].
+    #[error("the contents of this log were moved to segments, which are missing")]
+    Moved,
     /// A recovered metric was invalid.
     #[error("corrupt WAL frame: invalid metric name")]
     InvalidMetric,
@@ -109,6 +123,7 @@ impl WalError {
             Self::Corrupt(_) => "CORRUPT",
             Self::BatchTooLarge => "BATCH_TOO_LARGE",
             Self::UnsupportedRecord => "UNSUPPORTED_RECORD",
+            Self::Moved => "MISSING_SEGMENT",
             Self::InvalidMetric => "INVALID_METRIC",
         }
     }
@@ -139,6 +154,53 @@ impl Wal {
         Ok(Self {
             log: FrameLog::new(file),
         })
+    }
+
+    /// Creates a WAL file whose name is durable when this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be created, or already has contents.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
+        let path = path.as_ref();
+        let wal = Self::open(path)?;
+        if wal.log.file.metadata()?.len() > 0 {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        repair::sync_parent(path)?;
+        Ok(wal)
+    }
+
+    /// Replaces a WAL file whose contents were stored elsewhere with a small marker.
+    ///
+    /// Versions of Nova that only know this file would take a missing one for an empty database, and
+    /// accept writes that are lost later. They refuse to open the marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be replaced. It is then unchanged.
+    pub fn mark_moved(path: impl AsRef<Path>) -> Result<(), WalError> {
+        let path = path.as_ref();
+        let replacement = repair::with_suffix(path, ".moved");
+        let mut file = File::create(&replacement)?;
+        file.write_all(&WalFrame::new(&payload::MOVED_MARKER)?.0)?;
+        file.sync_all()?;
+        repair::replace_file(path, &replacement)?;
+        Ok(())
+    }
+
+    /// Returns whether a WAL file is the marker that [`Wal::mark_moved`] leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be read.
+    pub fn is_moved(path: impl AsRef<Path>) -> Result<bool, WalError> {
+        let marker = WalFrame::new(&payload::MOVED_MARKER)?.0;
+        let mut start = Vec::new();
+        File::open(path)?
+            .take(marker.len() as u64 + 1)
+            .read_to_end(&mut start)?;
+        Ok(start == marker)
     }
 
     /// Appends and flushes one point before returning. See [`Wal::append_frames`] for failures.
@@ -195,21 +257,22 @@ impl Wal {
         Ok(())
     }
 
-    /// Returns every complete, valid record in a WAL file. See [`Wal::replay_each`].
+    /// Returns every complete, valid record in a WAL file that can have an unfinished end. See [`Wal::replay_each`].
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Wal::replay_each`].
     pub fn replay(path: impl AsRef<Path>) -> Result<Vec<WalRecord>, WalError> {
         let mut records = Vec::new();
-        Self::replay_each(path, |record| records.push(record))?;
+        Self::replay_each(path, LogEnd::Open, |record| records.push(record))?;
         Ok(records)
     }
 
     /// Passes every complete, valid record in a WAL file to `apply`, in order. A file that does not
     /// exist has no records.
     ///
-    /// An incomplete final frame is the trace of an interrupted append, so it is truncated away.
+    /// An incomplete final frame in an open log is the trace of an interrupted append, so it is
+    /// truncated away.
     /// Anything else that isn't an intact frame is reported as corruption, and the file is not
     /// changed. [`repair`] recovers the intact frames of such a log.
     ///
@@ -219,6 +282,7 @@ impl Wal {
     /// record from a newer version. The records before it have been applied by then.
     pub fn replay_each(
         path: impl AsRef<Path>,
+        end: LogEnd,
         mut apply: impl FnMut(WalRecord),
     ) -> Result<(), WalError> {
         let path = path.as_ref();
@@ -237,6 +301,7 @@ impl Wal {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
+                Frame::Unfinished if end == LogEnd::Closed => return Err(UNFINISHED_IN_CLOSED_LOG),
                 Frame::Unfinished => {
                     repair_tail(path, reader.offset())?;
                     break;

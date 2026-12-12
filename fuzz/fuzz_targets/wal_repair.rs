@@ -4,14 +4,14 @@
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{contents, write_log};
-use nova_wal::{Wal, WalError, inspect, repair};
+use nova_wal::{LogEnd, Wal, WalError, inspect, repair};
 
 fuzz_target!(|input: &[u8]| {
     let (path, log) = write_log(input);
-    let report = match inspect(&path) {
+    let report = match inspect(&path, LogEnd::Open) {
         Ok(report) => report,
-        Err(WalError::UnsupportedRecord) => {
-            assert!(repair(&path).is_err());
+        Err(WalError::UnsupportedRecord | WalError::Moved) => {
+            assert!(repair(&path, LogEnd::Open).is_err());
             assert_eq!(contents(&path), log);
             return;
         }
@@ -19,7 +19,7 @@ fuzz_target!(|input: &[u8]| {
     };
     assert_eq!(report.len, log.len() as u64);
 
-    let repaired = repair(&path).expect("repair the log");
+    let repaired = repair(&path, LogEnd::Open).expect("repair the log");
     match repaired.backup {
         Some(backup) => {
             assert!(!report.damage.is_empty());

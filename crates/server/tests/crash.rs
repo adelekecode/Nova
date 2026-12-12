@@ -8,6 +8,7 @@ mod support;
 
 use std::{
     collections::BTreeMap,
+    fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
     sync::atomic::{AtomicUsize, Ordering},
@@ -212,6 +213,19 @@ fn stop(server: &mut ServerProcess, round: u32) {
 
 #[test]
 fn acknowledged_writes_survive_repeated_crashes() {
+    stop_repeatedly(&[], 0);
+}
+
+/// Every group or two fills a segment, so most stops interrupt a step of moving points to disk.
+#[test]
+fn acknowledged_writes_survive_crashes_while_segments_are_written() {
+    let segments = stop_repeatedly(&["--max-segment-points", "20"], 20);
+    assert!(segments > 24, "only {segments} segments were written");
+}
+
+/// Waits for a few acknowledged writes, and at least `min_writes`, before each stop. Returns how many
+/// segments there are in the end.
+fn stop_repeatedly(arguments: &[&str], min_writes: usize) -> usize {
     let directory = tempdir().unwrap();
     let mut clients: Vec<_> = (0..CLIENTS).map(Client::new).collect();
     let mut total_acknowledged = 0;
@@ -220,18 +234,18 @@ fn acknowledged_writes_survive_repeated_crashes() {
     for round in 0..ROUNDS {
         // Sometimes crash during startup too, so recovery itself gets interrupted.
         if round % 3 == 2 {
-            let mut interrupted = ServerProcess::spawn(directory.path());
+            let mut interrupted = ServerProcess::spawn_with(directory.path(), arguments);
             thread::sleep(Duration::from_millis(u64::from(round)));
             interrupted.kill();
         }
 
-        let mut server = ServerProcess::spawn(directory.path());
+        let mut server = ServerProcess::spawn_with(directory.path(), arguments);
         let address = server.wait_until_ready();
         total_unacknowledged += verify_all(&mut clients, address, round);
 
         let acknowledged = AtomicUsize::new(0);
         // Vary the progress made before the crash, and where it lands within a write.
-        let target = round as usize % 8;
+        let target = min_writes + round as usize % 8;
         let extra_delay = Duration::from_micros(u64::from(round) * 350 % 6_000);
         thread::scope(|scope| {
             for client in &mut clients {
@@ -250,11 +264,15 @@ fn acknowledged_writes_survive_repeated_crashes() {
         total_acknowledged += acknowledged;
     }
 
-    let mut server = ServerProcess::spawn(directory.path());
+    let mut server = ServerProcess::spawn_with(directory.path(), arguments);
     let address = server.wait_until_ready();
     total_unacknowledged += verify_all(&mut clients, address, ROUNDS);
     println!(
         "{ROUNDS} stops: {total_acknowledged} writes acknowledged, {total_unacknowledged} stored \
          without an acknowledgment"
     );
+    let segments = fs::read_dir(directory.path().join("segments")).unwrap();
+    let segments = segments.count() - 1;
+    println!("{segments} segments");
+    segments
 }

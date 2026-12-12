@@ -13,17 +13,20 @@ Nova has not had a release yet.
   database, and **must not be used to repair it**.
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
   `max_values_per_label`.
-- `INFO` reports the number of series and memory use.
-- A limit on memory, 1 GiB by default, set with `max_memory_bytes`. Writes beyond it are refused with
-  `MEMORY_LIMIT` instead of letting memory grow without end. Databases that are already larger still
-  open, but need a higher limit to accept writes.
-- Points in memory are kept in segments, sized by `max_segment_points` and `max_segment_bytes`.
+- `INFO` reports the number of series and segments, and memory use.
+- Points move from memory to compressed files in a `segments` directory, after which their log is
+  deleted. A restart only replays what was written since. An existing database is converted when it is
+  opened or when memory fills up, and needs no steps. Earlier builds then refuse to open it, and **must
+  not be used to repair it**.
+- `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.
+- A limit on memory, 1 GiB by default, set with `max_memory_bytes`. Writes that reach it wait for points
+  to move to disk, and are refused with `MEMORY_LIMIT` if that doesn't free enough.
 - A TCP server with a line protocol: `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`. A batch is stored
   completely or not at all.
 - Writes are in a checksummed log and synchronized to disk before they are acknowledged, and the log is
   replayed on startup. A write that was interrupted by a crash is removed.
-- `nova-server repair` reports damage to a stopped server's log. With `--apply` it keeps every intact
-  write and a copy of the original log.
+- `nova-server repair` reports damage to a stopped server's logs. With `--apply` it keeps every intact
+  write and a copy of each original log.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.
 - Limits on connections, request size, metric names, and idle time.

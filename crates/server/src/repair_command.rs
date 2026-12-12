@@ -3,7 +3,7 @@
 use std::{path::Path, process::ExitCode};
 
 use anyhow::Context;
-use nova_engine::{LogReport, inspect_log, repair_log};
+use nova_engine::{LogReport, inspect_logs, repair_logs};
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
 /// and from errors, which exit with 1.
@@ -11,38 +11,42 @@ const DAMAGE_FOUND: u8 = 2;
 /// Most damaged ranges to list individually.
 const MAX_LISTED_RANGES: usize = 20;
 
-/// Reports the state of a database's log and, with `apply`, removes any damaged parts.
+/// Reports the state of a database's logs and, with `apply`, removes any damaged parts.
 pub fn run(data_directory: &Path, apply: bool) -> anyhow::Result<ExitCode> {
     if !apply {
-        let report = inspect_log(data_directory)
-            .with_context(|| format!("failed to check the log in {}", data_directory.display()))?;
-        print_report(data_directory, &report);
-        if report.damage.is_empty() {
+        let logs = inspect_logs(data_directory)
+            .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
+        for (log, report) in &logs {
+            print_report(log, report);
+        }
+        if logs.iter().all(|(_, report)| report.damage.is_empty()) {
             return Ok(ExitCode::SUCCESS);
         }
         println!();
         println!("Nothing was changed. To keep every intact write and drop the damaged parts, run");
-        println!("the same command with --apply. The original log is kept as a backup.");
+        println!("the same command with --apply. Each original log is kept as a backup.");
         return Ok(ExitCode::from(DAMAGE_FOUND));
     }
 
-    let repair = repair_log(data_directory).with_context(|| {
+    let logs = repair_logs(data_directory).with_context(|| {
         format!(
-            "failed to repair the log in {}; the original log is still in place",
+            "failed to repair the logs in {}; everything they held is still there",
             data_directory.display()
         )
     })?;
-    print_report(data_directory, &repair.report);
-    if let Some(backup) = repair.backup {
-        println!();
-        println!("Repaired. The log now holds only the intact writes, and the server can start.");
-        println!("Original log kept at {}", backup.display());
+    for (log, repair) in logs {
+        print_report(&log, &repair.report);
+        if let Some(backup) = repair.backup {
+            println!();
+            println!("Repaired. The log now holds only the intact writes.");
+            println!("Original log kept at {}", backup.display());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_report(data_directory: &Path, report: &LogReport) {
-    println!("Data directory  {}", data_directory.display());
+fn print_report(log: &Path, report: &LogReport) {
+    println!("Log             {}", log.display());
     println!("Log size        {} bytes", report.len);
     println!(
         "Intact          {} points in {} writes",

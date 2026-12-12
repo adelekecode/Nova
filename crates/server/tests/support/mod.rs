@@ -18,12 +18,22 @@ pub struct ServerProcess {
 
 impl ServerProcess {
     /// Starts a server on an unused port without waiting for it to be ready.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
     pub fn spawn(data_directory: &Path) -> Self {
+        Self::spawn_with(data_directory, &[])
+    }
+
+    /// Starts a server like [`ServerProcess::spawn`], with additional arguments.
+    pub fn spawn_with(data_directory: &Path, arguments: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nova-server"))
             .env_clear()
             .env("NO_COLOR", "1")
             .args(["--no-banner", "--listen", "127.0.0.1:0", "--data-dir"])
             .arg(data_directory)
+            .args(arguments)
             .stdout(Stdio::piped())
             .spawn()
             .expect("start server");
