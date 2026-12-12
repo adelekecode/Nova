@@ -90,6 +90,16 @@ impl SegmentStore {
         })
     }
 
+    /// Returns the number of the first log that has to be replayed, without opening or creating
+    /// anything else. It is zero for a database that has no store yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged or cannot be read.
+    pub fn read_first_log(directory: &Path) -> Result<u64, StorageError> {
+        Ok(Manifest::load(directory)?.map_or(0, |manifest| manifest.first_log))
+    }
+
     /// Returns the live segments. Where they hold a point for the same series and timestamp, the
     /// later segment wins.
     #[must_use]

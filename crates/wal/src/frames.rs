@@ -18,7 +18,8 @@ pub enum Frame {
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
     /// Data that was never written this way, or that changed since. An intact frame that this
-    /// version cannot read is also reported here, as [`WalError::UnsupportedRecord`].
+    /// version cannot read is also reported here, as [`WalError::UnsupportedRecord`], and so is the
+    /// one that [`crate::Wal::mark_moved`] writes.
     Damaged(WalError),
 }
 
@@ -126,7 +127,7 @@ fn hides_durable_data(window: &[u8]) -> bool {
     (1..window.len()).any(|start| {
         matches!(
             parse_frame(&window[start..]),
-            Frame::Complete { .. } | Frame::Damaged(WalError::UnsupportedRecord)
+            Frame::Complete { .. } | Frame::Damaged(WalError::UnsupportedRecord | WalError::Moved)
         )
     })
 }

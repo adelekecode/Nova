@@ -17,7 +17,7 @@ fuzz_target!(|input: &[u8]| {
         }
         Err(error) => {
             assert!(
-                error.is_damage() || matches!(error, WalError::UnsupportedRecord),
+                error.is_damage() || matches!(error, WalError::UnsupportedRecord | WalError::Moved),
                 "{error}"
             );
             assert_eq!(contents(&path), log);

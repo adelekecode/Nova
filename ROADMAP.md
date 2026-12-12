@@ -145,15 +145,15 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 4 — immutable segment storage
 
 - [x] Versioned segment-file specification
-- [~] Separate timestamp, value, and metadata blocks
-- [~] Start/end time, point count, min/max, checksum, and codec metadata
-- [~] Atomic segment publication using temporary files and rename
-- [~] Manifest or catalog describing live segments
+- [x] Separate timestamp, value, and metadata blocks
+- [x] Start/end time, point count, min/max, checksum, and codec metadata
+- [x] Atomic segment publication using temporary files and rename
+- [x] Manifest or catalog describing live segments
 - [ ] Memory-mapped or buffered historical reads selected through benchmarks
-- [~] Segment-level and block-level integrity validation
-- [ ] Startup recovery without replaying the entire lifetime WAL
-- [~] Snapshot/checkpoint format
-- [ ] WAL truncation only after checkpoint durability is proven
+- [x] Segment-level and block-level integrity validation
+- [x] Startup recovery without replaying the entire lifetime WAL
+- [x] Snapshot/checkpoint format
+- [x] WAL truncation only after checkpoint durability is proven
 - [ ] Segment inspection and repair CLI
 
 **Exit criteria**
@@ -165,15 +165,15 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 5 — time-series compression
 
-- [~] Plain reference codecs for correctness comparison
-- [~] Delta and delta-of-delta timestamp codecs
-- [~] Gorilla-style XOR codec for floating-point values
-- [~] Run-length encoding for repeated values and regular intervals
+- [x] Plain reference codecs for correctness comparison
+- [x] Delta and delta-of-delta timestamp codecs
+- [x] Gorilla-style XOR codec for floating-point values
+- [x] Run-length encoding for repeated values and regular intervals
 - [~] Dictionary encoding for repeated labels and metadata
 - [~] Optional LZ4/Zstandard compression for appropriate blocks
-- [~] Codec selection by measured data characteristics
+- [x] Codec selection by measured data characteristics
 - [~] Zero-copy or low-copy decoding interfaces
-- [~] Corruption, truncation, and decompression-bomb protections
+- [x] Corruption, truncation, and decompression-bomb protections
 - [x] Compression ratio and decode-throughput benchmark suite
 
 **Exit criteria**

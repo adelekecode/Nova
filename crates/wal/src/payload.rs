@@ -11,6 +11,8 @@ use crate::{WalError, WalRecord};
 const MARKER: u8 = 0xFF;
 const BATCH_MARKER: [u8; 2] = [0xFF, MARKER];
 const LABELED_BATCH_MARKER: [u8; 2] = [0xFE, MARKER];
+/// The whole payload of a log whose contents moved elsewhere.
+pub const MOVED_MARKER: [u8; 2] = [0xFD, MARKER];
 
 const ENDS_EARLY: WalError = WalError::Corrupt("payload too short");
 
@@ -88,6 +90,8 @@ pub fn decode(payload: &[u8]) -> Result<Vec<WalRecord>, WalError> {
     } else if let Some(batch) = payload.strip_prefix(&LABELED_BATCH_MARKER) {
         rest = batch;
         decode_batch(&mut rest, true)?
+    } else if payload == MOVED_MARKER {
+        return Err(WalError::Moved);
     } else if payload.get(1) == Some(&MARKER) {
         return Err(WalError::UnsupportedRecord);
     } else {

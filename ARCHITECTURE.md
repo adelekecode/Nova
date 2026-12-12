@@ -36,15 +36,20 @@ index, and then acknowledges them all. This is group commit: writes that arrive 
 synchronization share the next. The writer never waits for more writes, so grouping adds no delay
 of its own. If a group fails, all of it is rolled back and every write in it is refused.
 
-Startup replays valid WAL frames to rebuild the index. Range reads come from memory and do
-not wait for a synchronization in progress.
+Startup opens the segments on disk and replays the logs they don't cover yet. Range reads combine disk and
+memory, and do not wait for a synchronization in progress.
 
 Points in memory are divided into segments. New points go to the active segment, where each series has
 a column of timestamps and one of values. A point older than the newest of its series goes to a small
 ordered map instead, so it never has to move the points after it. Once the active segment holds 1,000,000
 points or 64 MiB, it is sealed: it never changes again, and reads use it without a lock. When the same
-timestamp is in several segments, the newest segment wins. Sealed segments will be written to disk;
-until then they stay in memory, and writes are refused once the total limit is reached.
+timestamp is in several segments, the newest segment wins.
+
+Sealing also starts a new log. A background thread writes the sealed segment to an immutable file, lists
+it in the manifest, and only then deletes the old log. Writes that reach the memory limit wait for this
+thread, and are refused if the disk is failing. [RFC 0001](docs/rfcs/0001-segment-storage.md) explains
+why no step can lose an acknowledged write. Reads that need the disk run on separate threads, so they
+don't hold up other connections.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
 best scheduling model.

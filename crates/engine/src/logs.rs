@@ -1,0 +1,194 @@
+//! Names and lifetimes of the numbered log files in a data directory.
+
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use nova_storage::{LogEnd, Wal, WalError};
+
+use crate::EngineError;
+
+/// Log 0 keeps the name it had when there was only one log.
+const FIRST_LOG_NAME: &str = "nova.wal";
+/// Log numbers are padded to the length of the largest one, so names sort by age.
+const NUMBER_DIGITS: usize = 20;
+
+/// A log that has to be replayed.
+pub struct LiveLog {
+    pub number: u64,
+    pub path: PathBuf,
+    pub end: LogEnd,
+}
+
+pub fn path(directory: &Path, number: u64) -> PathBuf {
+    if number == 0 {
+        directory.join(FIRST_LOG_NAME)
+    } else {
+        directory.join(format!("nova-{number:0NUMBER_DIGITS$}.wal"))
+    }
+}
+
+/// Parses exactly what [`path`] produces, so that one number never has two names.
+fn parse_name(name: &str) -> Option<u64> {
+    if name == FIRST_LOG_NAME {
+        return Some(0);
+    }
+    let digits = name.strip_prefix("nova-")?.strip_suffix(".wal")?;
+    if digits.len() != NUMBER_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&number| number > 0)
+}
+
+/// Returns the numbers of all logs in ascending order, including those that are no longer needed.
+fn list(directory: &Path) -> Result<Vec<u64>, WalError> {
+    let mut numbers = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        numbers.extend(entry?.file_name().to_str().and_then(parse_name));
+    }
+    numbers.sort_unstable();
+    Ok(numbers)
+}
+
+/// Returns the logs from `first_log` on, in order. Only a new database has none.
+///
+/// # Errors
+///
+/// Returns [`EngineError::MissingLog`] if there is a gap, since writes were then lost.
+pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineError> {
+    let numbers = list(directory)?;
+    let live: Vec<_> = numbers
+        .into_iter()
+        .filter(|&number| number >= first_log)
+        .collect();
+    if live.is_empty() && first_log == 0 {
+        return Ok(Vec::new());
+    }
+    for (expected, number) in (first_log..).zip(live.iter().map(Some).chain([None])) {
+        match number {
+            Some(&number) if number == expected => {}
+            None if expected > first_log => break,
+            _ => return Err(EngineError::MissingLog(path(directory, expected))),
+        }
+    }
+
+    // A log is replaced only after all of its writes are durable. A crash while the new log was
+    // being created can leave it empty, though, with more writes to the old one after that.
+    let mut later_are_empty = true;
+    let mut logs = Vec::with_capacity(live.len());
+    for number in live.into_iter().rev() {
+        let path = path(directory, number);
+        let len = fs::metadata(&path).map_err(WalError::from)?.len();
+        let end = if later_are_empty {
+            LogEnd::Open
+        } else {
+            LogEnd::Closed
+        };
+        later_are_empty &= len == 0;
+        logs.push(LiveLog { number, path, end });
+    }
+    logs.reverse();
+    Ok(logs)
+}
+
+/// Removes every log before `first_log`, whose contents are in segments.
+pub fn remove_before(directory: &Path, first_log: u64) -> Result<(), WalError> {
+    for number in list(directory)? {
+        if number < first_log {
+            remove(directory, number)?;
+        }
+    }
+    // Restores the marker in case it was deleted by hand.
+    if first_log > 0 {
+        remove(directory, 0)?;
+    }
+    Ok(())
+}
+
+/// Removes a log whose contents are in segments. Log 0 is replaced by a marker, which stops older
+/// versions of Nova from taking the directory for an empty database.
+pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
+    let path = path(directory, number);
+    if number > 0 {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    match Wal::is_moved(&path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Wal::mark_moved(path),
+        Err(WalError::Io(error)) if error.kind() == ErrorKind::NotFound => Wal::mark_moved(path),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use nova_storage::{LogEnd, Wal};
+    use tempfile::tempdir;
+
+    use super::{live, parse_name, path, remove_before};
+
+    #[test]
+    fn names_are_parsed_exactly() {
+        for number in [0, 1, 42, u64::MAX] {
+            let path = path(Path::new("data"), number);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(parse_name(name), Some(number), "{name}");
+        }
+        for name in [
+            "nova.wal.damaged-1",
+            "nova.wal.moved",
+            "nova-1.wal",
+            "nova-00000000000000000000.wal",
+            "nova-0000000000000000000a.wal",
+            "nova-99999999999999999999.wal",
+            "nova.lock",
+        ] {
+            assert_eq!(parse_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_log_with_contents_can_have_an_unfinished_end() {
+        let directory = tempdir().unwrap();
+        let ends = |contents: &[&[u8]]| -> Vec<_> {
+            for (number, bytes) in (0..).zip(contents) {
+                fs::write(path(directory.path(), number), bytes).unwrap();
+            }
+            let logs = live(directory.path(), 0).unwrap();
+            logs.iter().map(|log| log.end).collect()
+        };
+        assert!(ends(&[]).is_empty());
+        assert_eq!(ends(&[b"a"]), [LogEnd::Open]);
+        assert_eq!(ends(&[b"a", b""]), [LogEnd::Open; 2]);
+        assert_eq!(ends(&[b"a", b"b"]), [LogEnd::Closed, LogEnd::Open]);
+    }
+
+    #[test]
+    fn gaps_are_errors_and_old_logs_are_removed() {
+        let directory = tempdir().unwrap();
+        let log = |number| path(directory.path(), number);
+        for number in [0, 1, 2, 4] {
+            fs::write(log(number), b"x").unwrap();
+        }
+        let missing = live(directory.path(), 1).err().unwrap();
+        assert_eq!(missing.code(), "MISSING_LOG");
+        assert!(live(directory.path(), 5).is_err());
+        assert_eq!(live(directory.path(), 4).unwrap().len(), 1);
+
+        for _ in 0..2 {
+            remove_before(directory.path(), 4).unwrap();
+            assert!(Wal::is_moved(log(0)).unwrap());
+            assert!(!log(1).exists() && !log(2).exists() && log(4).exists());
+        }
+        fs::remove_file(log(0)).unwrap();
+        remove_before(directory.path(), 4).unwrap();
+        assert!(Wal::is_moved(log(0)).unwrap());
+    }
+}

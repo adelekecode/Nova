@@ -45,13 +45,14 @@ struct Arguments {
     /// Maximum number of distinct values of one label name.
     #[arg(long)]
     max_values_per_label: Option<usize>,
-    /// Approximate bytes of memory for points and series. Writes that need more are refused.
+    /// Approximate bytes of memory for points and series. Writes wait for points to move to disk
+    /// when it is reached.
     #[arg(long)]
     max_memory_bytes: Option<usize>,
-    /// Points after which a memory segment is sealed.
+    /// Points after which a memory segment moves to disk.
     #[arg(long)]
     max_segment_points: Option<usize>,
-    /// Bytes after which a memory segment is sealed.
+    /// Bytes after which a memory segment moves to disk.
     #[arg(long)]
     max_segment_bytes: Option<usize>,
     /// Suppress the startup banner.
@@ -61,12 +62,12 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Check a stopped server's log for damage, and optionally remove the damaged parts.
+    /// Check a stopped server's logs for damage, and optionally remove the damaged parts.
     ///
-    /// Without --apply, nothing is changed. Exits with 0 if the log is intact or was repaired, 2 if
+    /// Without --apply, nothing is changed. Exits with 0 if they are intact or were repaired, 2 if
     /// damage was found and left in place, and 1 on errors.
     Repair {
-        /// Keep every intact write, drop the damaged parts, and back up the original log.
+        /// Keep every intact write, drop the damaged parts, and back up the original logs.
         #[arg(long)]
         apply: bool,
     },

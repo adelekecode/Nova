@@ -17,7 +17,7 @@ mod store;
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use nova_wal::{
-    DamagedRange, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
+    DamagedRange, LogEnd, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
 };
 pub use segment::{Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;

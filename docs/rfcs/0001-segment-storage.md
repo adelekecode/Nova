@@ -1,7 +1,6 @@
 # RFC 0001: Segment storage
 
-- Status: the formats are implemented as a library in `crates/storage`. The engine does not use them
-  yet.
+- Status: implemented. The formats are in `crates/storage` and checkpoints in `crates/engine`.
 - Roadmap: Milestone 4
 
 ## Problem
@@ -31,7 +30,8 @@ cannot be compressed by column.
 
 ```text
 <data directory>/
-├── nova.wal                          the log
+├── nova.wal                          log 0, or a marker once its data is in segments
+├── nova-00000000000000000001.wal     log 1
 └── segments/
     ├── MANIFEST                      which segments are live
     ├── 00000000000000000001.seg
@@ -146,7 +146,8 @@ A manifest lists at most 1,048,576 segments, each at most once.
 
 ## Reading
 
-Opening a segment reads its header, footer, and index. The index stays in memory. Queries find a
+Opening a segment reads its header, footer, and index. The index stays in memory, and the file is opened
+again for every read, so the number of segments isn't limited by open files. Queries find a
 series by binary search, then the blocks that overlap the time range, and read each with one
 positional read.
 
@@ -178,8 +179,10 @@ the data.
 ## Checkpoints
 
 Moving data from the log to segments needs the log to be split into numbered files. `nova.wal` is
-log 0. How later logs are named is left to the change that adds them. Nothing but the engine's
-existing lock on the data directory keeps two processes from using one store.
+log 0, and later logs are named `nova-<number>.wal` with the number padded to 20 digits. Nothing but
+the engine's existing lock on the data directory keeps two processes from using one store.
+
+A checkpoint starts when the points in memory fill a segment, and runs in the background.
 
 A checkpoint that moves the data of logs up to N does this, in order:
 
@@ -187,27 +190,43 @@ A checkpoint that moves the data of logs up to N does this, in order:
    directory. New writes go to log N+1 and to new memory. The old memory is sealed. It still serves
    reads.
 2. **Write segments** from the sealed memory and publish them.
-3. **Commit** a manifest that adds the segments and has N+1 as its first log.
-4. **Release** the sealed memory. Reads now use the segments.
+3. **Release** the sealed memory. Reads now use the segments, which are complete and durable.
+4. **Commit** a manifest that adds the segments and has N+1 as its first log.
 5. **Delete** the logs up to N.
+
+Step 3 may come before step 4 because the logs still hold everything. Nothing is lost if the commit
+never happens: the segments are then orphans, and the logs are replayed.
 
 Checkpoints must commit in the order of the logs they cover, since a later segment wins over an
 earlier one.
 
-Step 5 must only happen after step 3 has succeeded, including its directory synchronization. If a
+Step 5 must only happen after step 4 has succeeded, including its directory synchronization. If a
 commit fails after the rename, the new manifest is visible but may not survive a power loss. The
 store keeps its previous state in that case, so the logs stay and the checkpoint can be repeated.
+
+If any step fails, the engine repeats it later, waiting up to a minute between attempts. Writes go on
+until memory is full, and are then refused.
+
+### The marker for log 0
+
+Versions of Nova from before numbered logs only know `nova.wal`. If it were deleted, they would take
+the directory for an empty database and accept writes that are lost later. Step 5 therefore replaces
+it with a log that holds one frame, whose payload is the two bytes `FD FF`. [RFC 0003](0003-labels.md)
+reserves that value. Older versions refuse to open it, although they call it damaged or too new.
 
 ### Recovery
 
 1. Open the manifest and every segment in it. A missing or damaged one stops startup.
 2. Delete the orphans: segment files the manifest does not list, and `.tmp` files.
 3. Delete logs before the first log.
-4. Replay the remaining logs in order. The first log itself must exist, unless the database is new.
-   An unfinished frame may be truncated only at the end of the last log. Rotation happens after a
-   synchronization, so anywhere else it is damage.
+4. Replay the remaining logs in order. There must be no gap, and the first log must exist unless the
+   database is new. An unfinished frame may be truncated only if every later log is empty. Rotation
+   happens after a synchronization, so anywhere else it is damage. A later log can exist and be empty
+   if an attempt to rotate failed and writes to the earlier one continued.
 
-Recovered points go to memory, which wins over segments. What recovery does depends on how far the
+Recovered points go to memory, which wins over segments. If they fill a segment, it is written to disk
+during the replay, so a log can be larger than memory. Such segments are committed together once the
+whole log is in segments. What recovery does depends on how far the
 checkpoint got:
 
 | Crash during or after | On disk | Recovery |
@@ -215,10 +234,9 @@ checkpoint got:
 | 1, before the rotation is durable | Old manifest, log N, perhaps an empty log N+1 | Replays log N, then N+1 if present |
 | 1, completed | Old manifest, logs N and N+1 | Replays both |
 | 2, partly written | As above, with a `.tmp` file | Deletes it, replays both |
-| 2, published | As above, with complete orphans | Deletes them, replays both. The data is still in log N |
-| 3, before the rename is durable | Either the old or the new manifest, always complete | Old: as above. New: as below |
-| 3, completed | New manifest, its segments, logs N and N+1 | Deletes log N, replays N+1 |
-| 4 | As above | As above |
+| 2 or 3, published | As above, with complete orphans | Deletes them, replays both. The data is still in log N |
+| 4, before the rename is durable | Either the old or the new manifest, always complete | Old: as above. New: as below |
+| 4, completed | New manifest, its segments, logs N and N+1 | Deletes log N, replays N+1 |
 | 5, partly deleted | New manifest, its segments, some old logs | Deletes the rest, replays N+1 |
 
 In every row, each acknowledged write is in a live segment or in a log that is replayed. The time
@@ -290,13 +308,19 @@ orphans.
 - Range reads are compared with a filter over the same points.
 - A store is opened with the leftovers of each interrupted step.
 
-The checkpoint order itself can only be tested once the engine performs it, by killing a server
-between the steps.
+- The engine's data directory is copied at every step of several checkpoints, as a crash there would
+  leave it. Each copy must recover exactly the acknowledged writes. So must every copy taken at the
+  steps of that recovery.
+- Every step is made to fail, and must succeed when repeated.
+- A real server is killed again and again while it writes segments.
+
+These cover crashes of the process. Losing power can also undo what was never synchronized. The steps
+synchronize before they rely on anything, but no test cuts the power yet.
 
 ## Rollout
 
 1. The formats and the store, as a library. This is done.
-2. Numbered logs, and checkpoints in the engine.
+2. Numbered logs, and checkpoints in the engine. This is done.
 3. An inspection command that uses `verify_segment`.
 
 An existing database has only `nova.wal` and no `segments` directory. Opening the store creates an
@@ -337,7 +361,8 @@ needs, and make Nova's durability depend on code it does not control.
 ## Unresolved questions
 
 - 4,096 points per block is a starting value. It has to be confirmed with benchmarks.
-- Every live segment keeps a file open and its index in memory. Compaction will limit the number of
-  segments. Until then, a database with very many of them may need a higher limit on open files.
+- Every live segment keeps its index in memory, and nothing merges segments yet. The indexes count
+  toward the memory limit, so a database that keeps growing will eventually refuse writes. Compaction
+  will limit the number of segments.
 - Whether to store a sum per block, so that averages can skip blocks too. The result of a
   floating-point sum depends on the order of additions, so it would need a defined order first.

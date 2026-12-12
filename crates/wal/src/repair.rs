@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    Wal, WalError,
+    LogEnd, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
     frames::{Frame, FrameReader, parse},
 };
 
@@ -53,8 +53,8 @@ pub struct LogRepair {
 ///
 /// Returns an error if the log cannot be read or has records from a newer version. Damage is part of
 /// the report, not an error.
-pub fn inspect(path: &Path) -> Result<LogReport, WalError> {
-    scan(path, |_| Ok(()))
+pub fn inspect(path: &Path, end: LogEnd) -> Result<LogReport, WalError> {
+    scan(path, end, |_| Ok(()))
 }
 
 /// Rewrites a damaged log with only its intact frames, keeping the original next to it.
@@ -66,8 +66,8 @@ pub fn inspect(path: &Path) -> Result<LogReport, WalError> {
 ///
 /// Returns an error if the log cannot be read or has records from a newer version, or the repaired log
 /// cannot be written.
-pub fn repair(path: &Path) -> Result<LogRepair, WalError> {
-    let report = inspect(path)?;
+pub fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
+    let report = inspect(path, end)?;
     if report.damage.is_empty() {
         return Ok(LogRepair {
             report,
@@ -76,7 +76,7 @@ pub fn repair(path: &Path) -> Result<LogRepair, WalError> {
     }
 
     let repaired = with_suffix(path, ".repairing");
-    let result = write_intact_frames(path, &repaired, &report)
+    let result = write_intact_frames(path, end, &repaired, &report)
         .and_then(|()| Ok(replace_log(path, &repaired)?));
     if result.is_err() {
         let _ = fs::remove_file(&repaired);
@@ -88,7 +88,11 @@ pub fn repair(path: &Path) -> Result<LogRepair, WalError> {
 }
 
 /// Reads a whole log, passing the bytes of each intact frame to `keep`.
-fn scan(path: &Path, mut keep: impl FnMut(&[u8]) -> io::Result<()>) -> Result<LogReport, WalError> {
+fn scan(
+    path: &Path,
+    end: LogEnd,
+    mut keep: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<LogReport, WalError> {
     let mut reader = FrameReader::new(File::open(path)?);
     let mut report = LogReport::default();
     let mut damage: Option<DamagedRange> = None;
@@ -109,12 +113,18 @@ fn scan(path: &Path, mut keep: impl FnMut(&[u8]) -> io::Result<()>) -> Result<Lo
                 len
             }
             // Inside a damaged range, stray bytes can look like the start of a frame.
-            Frame::Unfinished if damage.is_none() => {
+            Frame::Unfinished if damage.is_none() && end == LogEnd::Open => {
                 report.unfinished = Some(offset..offset + remaining);
                 report.len = offset + remaining;
                 return Ok(report);
             }
-            Frame::Unfinished => 1,
+            Frame::Unfinished => {
+                damage.get_or_insert(DamagedRange {
+                    bytes: offset..offset,
+                    error: UNFINISHED_IN_CLOSED_LOG,
+                });
+                1
+            }
             Frame::Damaged(error) if !error.is_damage() => return Err(error),
             Frame::Damaged(error) => {
                 damage.get_or_insert(DamagedRange {
@@ -135,9 +145,14 @@ fn scan(path: &Path, mut keep: impl FnMut(&[u8]) -> io::Result<()>) -> Result<Lo
     Ok(report)
 }
 
-fn write_intact_frames(path: &Path, repaired: &Path, expected: &LogReport) -> Result<(), WalError> {
+fn write_intact_frames(
+    path: &Path,
+    end: LogEnd,
+    repaired: &Path,
+    expected: &LogReport,
+) -> Result<(), WalError> {
     let mut output = BufWriter::new(File::create(repaired)?);
-    scan(path, |frame| output.write_all(frame))?;
+    scan(path, end, |frame| output.write_all(frame))?;
     output
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?
@@ -155,8 +170,7 @@ fn write_intact_frames(path: &Path, repaired: &Path, expected: &LogReport) -> Re
 fn replace_log(path: &Path, repaired: &Path) -> io::Result<PathBuf> {
     let backup = keep_original(path)?;
     sync_parent(path)?;
-    fs::rename(repaired, path)?;
-    sync_parent(path)?;
+    replace_file(path, repaired)?;
     Ok(backup)
 }
 
@@ -188,8 +202,14 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     copied
 }
 
-/// Makes renames in a file's directory durable.
-fn sync_parent(path: &Path) -> io::Result<()> {
+/// Puts a synchronized file in the place of another in one durable step.
+pub fn replace_file(path: &Path, replacement: &Path) -> io::Result<()> {
+    fs::rename(replacement, path)?;
+    sync_parent(path)
+}
+
+/// Makes new names in a file's directory durable.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
@@ -199,7 +219,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
     name.into()
@@ -216,7 +236,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::{copy_new, inspect, repair};
-    use crate::{Wal, WalError, WalFrame, WalRecord};
+    use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord};
 
     fn record(timestamp: i64) -> WalRecord {
         WalRecord {
@@ -268,7 +288,7 @@ mod tests {
                 damaged[byte] ^= 0xFF;
                 let (_directory, path) = log_file(&damaged);
 
-                let repair = repair(&path).unwrap();
+                let repair = repair(&path, LogEnd::Open).unwrap();
 
                 assert_eq!(timestamps(&path), expected, "byte {byte}");
                 let [range] = &repair.report.damage[..] else {
@@ -296,7 +316,7 @@ mod tests {
             .concat();
             let (_directory, path) = log_file(&log);
 
-            let repair = repair(&path).unwrap();
+            let repair = repair(&path, LogEnd::Open).unwrap();
 
             assert!(repair.backup.is_some(), "cut at {cut}");
             assert_eq!(timestamps(&path), vec![1, 2, 3, 4, 5], "cut at {cut}");
@@ -309,7 +329,7 @@ mod tests {
         let log = [&first[..], b"garbage", &batch(2..5).0].concat();
         let (directory, path) = log_file(&log);
 
-        let report = inspect(&path).unwrap();
+        let report = inspect(&path, LogEnd::Open).unwrap();
 
         assert_eq!((report.writes, report.points), (2, 4));
         assert_eq!(report.len, log.len() as u64);
@@ -327,7 +347,7 @@ mod tests {
         for (log, tail) in [(&intact, None), (&unfinished, Some(20))] {
             let (directory, path) = log_file(log);
 
-            let repair = repair(&path).unwrap();
+            let repair = repair(&path, LogEnd::Open).unwrap();
 
             assert!(repair.backup.is_none());
             let unfinished = repair
@@ -353,7 +373,7 @@ mod tests {
         log[damaged_at + 50] ^= 1;
         let (_directory, path) = log_file(&log);
 
-        let report = repair(&path).unwrap().report;
+        let report = repair(&path, LogEnd::Open).unwrap().report;
 
         assert_eq!(report.writes, 199);
         assert_eq!(report.len, log.len() as u64);
@@ -363,9 +383,9 @@ mod tests {
     #[test]
     fn every_repair_keeps_its_own_backup() {
         let (_directory, path) = log_file(b"first damaged log");
-        let first = repair(&path).unwrap().backup.unwrap();
+        let first = repair(&path, LogEnd::Open).unwrap().backup.unwrap();
         fs::write(&path, b"second damaged log").unwrap();
-        let second = repair(&path).unwrap().backup.unwrap();
+        let second = repair(&path, LogEnd::Open).unwrap().backup.unwrap();
 
         assert_eq!(fs::read(first).unwrap(), b"first damaged log");
         assert_eq!(fs::read(&second).unwrap(), b"second damaged log");
@@ -375,7 +395,7 @@ mod tests {
 
     #[test]
     fn records_from_a_newer_version_are_never_dropped() {
-        let payload = b"\xFD\xFFsomething new";
+        let payload = b"\xFC\xFFsomething new";
         let mut newer = b"NVW1".to_vec();
         newer.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         newer.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
@@ -390,10 +410,41 @@ mod tests {
         ] {
             let (_directory, path) = log_file(&log);
             let unsupported = |error| matches!(error, WalError::UnsupportedRecord);
-            assert!(unsupported(inspect(&path).unwrap_err()));
-            assert!(unsupported(repair(&path).unwrap_err()));
+            assert!(unsupported(inspect(&path, LogEnd::Open).unwrap_err()));
+            assert!(unsupported(repair(&path, LogEnd::Open).unwrap_err()));
             assert!(Wal::replay(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), log);
         }
+    }
+
+    #[test]
+    fn a_closed_log_must_not_end_with_an_unfinished_write() {
+        let intact = single(1).0;
+        let log = [&intact[..], &intact[..intact.len() - 1]].concat();
+        let (_directory, path) = log_file(&log);
+        let replayed = Wal::replay_each(&path, LogEnd::Closed, |_| ());
+        assert!(replayed.unwrap_err().is_damage());
+        assert_eq!(fs::read(&path).unwrap(), log);
+
+        let report = repair(&path, LogEnd::Closed).unwrap().report;
+        assert_eq!((report.writes, report.damage.len()), (1, 1));
+        assert!(report.unfinished.is_none());
+        assert_eq!(fs::read(&path).unwrap(), intact);
+        Wal::replay_each(&path, LogEnd::Closed, |_| ()).unwrap();
+    }
+
+    #[test]
+    fn a_moved_log_is_neither_replayed_nor_repaired() {
+        let (directory, path) = log_file(&single(1).0);
+        assert!(!Wal::is_moved(&path).unwrap());
+        for _ in 0..2 {
+            Wal::mark_moved(&path).unwrap();
+            assert!(Wal::is_moved(&path).unwrap());
+            assert!(matches!(Wal::replay(&path), Err(WalError::Moved)));
+            for end in [LogEnd::Open, LogEnd::Closed] {
+                assert!(matches!(repair(&path, end), Err(WalError::Moved)));
+            }
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

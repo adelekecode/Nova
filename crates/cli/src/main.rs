@@ -623,10 +623,10 @@ mod tests {
     fn formats_info_as_key_value_rows() {
         assert_eq!(
             format_response(
-                "INFO version=0.1.0 git=unknown rustc=1.90.0 profile=debug metrics=1 series=1 memory_bytes=4096 points=2",
+                "INFO version=0.1.0 git=unknown rustc=1.90.0 profile=debug metrics=1 series=1 memory_bytes=4096 segments=1 points=2",
                 plain_output()
             ),
-            "version       0.1.0\ngit           unknown\nrustc         1.90.0\nprofile       debug\nmetrics       1\nseries        1\nmemory_bytes  4096\npoints        2"
+            "version       0.1.0\ngit           unknown\nrustc         1.90.0\nprofile       debug\nmetrics       1\nseries        1\nmemory_bytes  4096\nsegments      1\npoints        2"
         );
     }
 
