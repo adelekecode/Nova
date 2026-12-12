@@ -51,6 +51,10 @@ impl ServerProcess {
 
     /// Sends a signal such as `-TERM`.
     #[cfg(unix)]
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
     pub fn signal(&self, signal: &str) {
         let sent = Command::new("kill")
             .args([signal, &self.child.id().to_string()])
@@ -67,6 +71,10 @@ impl ServerProcess {
 
     /// Waits for the server to exit and returns its status and remaining output.
     #[cfg(unix)]
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
     pub fn wait_for_exit(&mut self) -> (ExitStatus, String) {
         let mut output = String::new();
         self.output

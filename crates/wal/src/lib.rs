@@ -1,12 +1,19 @@
+//! Nova's checksummed, append-only write-ahead log.
+
+mod frames;
+mod repair;
+
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufReader, ErrorKind, Read, Write},
+    io::{self, Write},
     path::Path,
 };
 
-use crc32fast::Hasher;
 use nova_types::{MetricName, Point};
 use thiserror::Error;
+
+use frames::{Frame, FrameReader, parse};
+pub use repair::{DamagedRange, LogRepair, LogReport, inspect, repair};
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const BATCH_MARKER: [u8; 2] = [0xFF, 0xFF];
@@ -100,6 +107,12 @@ impl WalError {
             Self::InvalidMetric => "INVALID_METRIC",
         }
     }
+
+    /// Returns whether the log itself is damaged, which [`repair`] can fix.
+    #[must_use]
+    pub const fn is_damage(&self) -> bool {
+        matches!(self, Self::Corrupt(_) | Self::InvalidMetric)
+    }
 }
 
 impl Wal {
@@ -179,8 +192,9 @@ impl Wal {
 
     /// Replays every complete, valid record in a WAL file.
     ///
-    /// An incomplete final frame is the trace of an interrupted append, so it is truncated away. A
-    /// complete frame that fails validation is reported as corruption and the file is not changed.
+    /// An incomplete final frame is the trace of an interrupted append, so it is truncated away.
+    /// Anything else that isn't an intact frame is reported as corruption, and the file is not
+    /// changed. [`repair`] recovers the intact frames of such a log.
     ///
     /// # Errors
     ///
@@ -191,47 +205,27 @@ impl Wal {
             return Ok(Vec::new());
         }
 
-        let mut reader = BufReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(File::open(path)?);
         let mut records = Vec::new();
-        let mut valid_len = 0_u64;
-
         loop {
-            let mut header = [0_u8; HEADER_BYTES];
-            let header_read = read_available(&mut reader, &mut header)?;
-            if header_read == 0 {
+            let window = reader.window()?;
+            if window.is_empty() {
                 break;
             }
-            if header_read < HEADER_BYTES {
-                repair_tail(path, valid_len)?;
-                break;
-            }
-
-            if header[0..4] != MAGIC {
-                return Err(WalError::Corrupt("invalid magic bytes"));
-            }
-            let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            if payload_len > MAX_PAYLOAD_BYTES {
-                return Err(WalError::Corrupt("payload exceeds limit"));
-            }
-            let expected_checksum =
-                u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-            let mut payload = vec![0_u8; payload_len as usize];
-            let payload_read = read_available(&mut reader, &mut payload)?;
-            if payload_read < payload.len() {
-                if contains_complete_payload(&payload[..payload_read], expected_checksum) {
-                    return Err(WalError::Corrupt("invalid payload length"));
+            match parse(window) {
+                Frame::Complete {
+                    len,
+                    records: frame_records,
+                } => {
+                    records.extend(frame_records);
+                    reader.advance(len);
                 }
-                repair_tail(path, valid_len)?;
-                break;
+                Frame::Unfinished => {
+                    repair_tail(path, reader.offset())?;
+                    break;
+                }
+                Frame::Damaged(error) => return Err(error),
             }
-
-            let mut hasher = Hasher::new();
-            hasher.update(&payload);
-            if hasher.finalize() != expected_checksum {
-                return Err(WalError::Corrupt("checksum mismatch"));
-            }
-            records.extend(decode_payload(&payload)?);
-            valid_len += HEADER_BYTES as u64 + u64::from(payload_len);
         }
 
         Ok(records)
@@ -344,33 +338,6 @@ fn encode_record_into(payload: &mut Vec<u8>, metric_len: u16, metric_bytes: &[u8
     payload.extend_from_slice(metric_bytes);
     payload.extend_from_slice(&point.timestamp.to_le_bytes());
     payload.extend_from_slice(&point.value.to_bits().to_le_bytes());
-}
-
-/// Reads until the buffer is full or the input ends, returning the number of bytes read.
-fn read_available(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut read = 0;
-    while read < buffer.len() {
-        match reader.read(&mut buffer[read..]) {
-            Ok(0) => break,
-            Ok(bytes) => read += bytes,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(read)
-}
-
-/// Returns whether data that ends before its declared length starts with a complete payload.
-///
-/// The checksum does not cover the length field. If a shorter prefix matches the checksum, the
-/// frame was fully written and its length was damaged later, so treating it as an interrupted
-/// append would discard durable data.
-fn contains_complete_payload(available: &[u8], expected_checksum: u32) -> bool {
-    let mut hasher = Hasher::new();
-    available.iter().any(|byte| {
-        hasher.update(std::slice::from_ref(byte));
-        hasher.clone().finalize() == expected_checksum
-    })
 }
 
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
@@ -788,6 +755,26 @@ mod tests {
         let error = Wal::replay(&path).unwrap_err();
         assert!(matches!(error, WalError::Corrupt("checksum mismatch")));
         assert_eq!(fs::metadata(&path).unwrap().len(), valid_len);
+    }
+
+    #[test]
+    fn complete_frames_after_a_partial_one_are_never_truncated() {
+        let metric = MetricName::new("cpu.usage").unwrap();
+        let batch: Vec<_> = (0..37)
+            .map(|timestamp| WalRecord {
+                metric: metric.clone(),
+                point: Point::new(timestamp, 1.5),
+            })
+            .collect();
+        let partial = &WalFrame::batch(&batch).unwrap().0[..100];
+        let log = [&frame(100), partial, &frame(200), &frame(300)].concat();
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        fs::write(&path, &log).unwrap();
+
+        let error = Wal::replay(&path).unwrap_err();
+        assert_eq!(error.code(), "CORRUPT");
+        assert_eq!(fs::read(&path).unwrap(), log);
     }
 
     #[test]
