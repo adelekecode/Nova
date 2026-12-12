@@ -138,6 +138,9 @@ impl Wal {
 
     /// Replays every complete, valid record in a WAL file.
     ///
+    /// An incomplete final frame is the trace of an interrupted append, so it is truncated away. A
+    /// complete frame that fails validation is reported as corruption and the file is not changed.
+    ///
     /// # Errors
     ///
     /// Returns an error when the WAL cannot be read or contains a corrupt complete frame.
@@ -153,7 +156,12 @@ impl Wal {
 
         loop {
             let mut header = [0_u8; HEADER_BYTES];
-            if !read_exact_or_repair_tail(&mut reader, &mut header, path, valid_len, true)? {
+            let header_read = read_available(&mut reader, &mut header)?;
+            if header_read == 0 {
+                break;
+            }
+            if header_read < HEADER_BYTES {
+                repair_tail(path, valid_len)?;
                 break;
             }
 
@@ -167,7 +175,12 @@ impl Wal {
             let expected_checksum =
                 u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
             let mut payload = vec![0_u8; payload_len as usize];
-            if !read_exact_or_repair_tail(&mut reader, &mut payload, path, valid_len, false)? {
+            let payload_read = read_available(&mut reader, &mut payload)?;
+            if payload_read < payload.len() {
+                if contains_complete_payload(&payload[..payload_read], expected_checksum) {
+                    return Err(WalError::Corrupt("invalid payload length"));
+                }
+                repair_tail(path, valid_len)?;
                 break;
             }
 
@@ -292,27 +305,31 @@ fn encode_record_into(payload: &mut Vec<u8>, metric_len: u16, metric_bytes: &[u8
     payload.extend_from_slice(&point.value.to_bits().to_le_bytes());
 }
 
-fn read_exact_or_repair_tail(
-    reader: &mut impl Read,
-    buffer: &mut [u8],
-    path: &Path,
-    valid_len: u64,
-    clean_eof_at_boundary: bool,
-) -> Result<bool, WalError> {
+/// Reads until the buffer is full or the input ends, returning the number of bytes read.
+fn read_available(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut read = 0;
     while read < buffer.len() {
         match reader.read(&mut buffer[read..]) {
-            Ok(0) if read == 0 && clean_eof_at_boundary => return Ok(false),
-            Ok(0) => {
-                repair_tail(path, valid_len)?;
-                return Ok(false);
-            }
+            Ok(0) => break,
             Ok(bytes) => read += bytes,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
-    Ok(true)
+    Ok(read)
+}
+
+/// Returns whether data that ends before its declared length starts with a complete payload.
+///
+/// The checksum does not cover the length field. If a shorter prefix matches the checksum, the
+/// frame was fully written and its length was damaged later, so treating it as an interrupted
+/// append would discard durable data.
+fn contains_complete_payload(available: &[u8], expected_checksum: u32) -> bool {
+    let mut hasher = Hasher::new();
+    available.iter().any(|byte| {
+        hasher.update(std::slice::from_ref(byte));
+        hasher.clone().finalize() == expected_checksum
+    })
 }
 
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {

@@ -151,6 +151,11 @@ If an append fails, for example because the disk is full, Nova truncates the log
 the last durable frame before accepting another write. If that rollback fails, writes are refused
 until it succeeds, so an acknowledged frame never follows a partial one.
 
+On startup, an incomplete final frame is treated as an interrupted append and truncated. A complete
+frame that fails validation stops startup with the file unchanged. The checksum does not cover the
+length field, so a frame that appears cut short is also checked for a complete payload with a
+damaged length before anything is truncated.
+
 The target recovery chain is:
 
 ```text
