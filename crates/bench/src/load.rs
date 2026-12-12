@@ -1,0 +1,371 @@
+//! Sends one combination of load settings to a server and measures the responses.
+//!
+//! Without a rate, each client sends its next request as soon as the previous one is answered.
+//! With a rate, every request has a time at which it should be sent, and its latency counts from
+//! then. Requests held up behind a slow response are therefore measured as slow too, instead of
+//! quietly being sent later ("coordinated omission").
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::watch, task::JoinSet, time};
+
+use crate::{
+    client::Connection,
+    dataset::{Dataset, Generator, Order, Written},
+    report::{Measurement, ScenarioResult},
+};
+
+/// Timers are only accurate to a millisecond and fire late, so they are set this much early.
+const TIMER_LEAD: Duration = Duration::from_millis(1);
+
+/// What is sent, and when. Results are only comparable if these settings are equal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Workload {
+    pub dataset: Dataset,
+    pub order: Order,
+    pub seed: u64,
+    /// Write requests per second across all clients, or `None` to send them back to back.
+    pub rate: Option<u32>,
+    /// How many requests of `rate` are due at the same moment.
+    pub burst: u32,
+    /// Clients that read while the others write.
+    pub readers: usize,
+}
+
+/// What every run did before workloads were recorded.
+impl Default for Workload {
+    fn default() -> Self {
+        Self {
+            dataset: Dataset::default(),
+            order: Order::default(),
+            seed: 0,
+            rate: None,
+            burst: 1,
+            readers: 0,
+        }
+    }
+}
+
+/// One combination of load settings.
+#[derive(Clone, Copy)]
+pub struct Scenario {
+    pub clients: usize,
+    pub batch_size: usize,
+    pub warmup: Duration,
+    pub duration: Duration,
+    pub workload: Workload,
+}
+
+/// When a run starts, and the part of it that is measured.
+#[derive(Clone, Copy)]
+struct Window {
+    start: Instant,
+    from: Instant,
+    until: Instant,
+}
+
+impl Window {
+    fn contains(&self, instant: Instant) -> bool {
+        (self.from..self.until).contains(&instant)
+    }
+}
+
+/// What one writing client observed.
+#[derive(Default)]
+struct Writes {
+    /// Latency of each measured request, including a lower bound for each unsent one.
+    latencies: Vec<Duration>,
+    /// Requests acknowledged inside the measurement window.
+    measured: usize,
+    /// Requests acknowledged over the whole run, including warm-up.
+    acknowledged: usize,
+    /// Requests that were due inside the measurement window, but were still held up at its end.
+    unsent: usize,
+}
+
+/// What one reading client observed.
+#[derive(Default)]
+struct Reads {
+    latencies: Vec<Duration>,
+    points: usize,
+}
+
+/// Runs one scenario. Returns its result and the number of points acknowledged in total.
+pub async fn run(
+    address: SocketAddr,
+    scenario: Scenario,
+) -> anyhow::Result<(ScenarioResult, usize)> {
+    let write_connections = connect(address, scenario.clients).await?;
+    let read_connections = connect(address, scenario.workload.readers).await?;
+
+    let start = Instant::now();
+    let from = start + scenario.warmup;
+    let window = Window {
+        start,
+        from,
+        until: from + scenario.duration,
+    };
+
+    let (latest, acknowledged) = watch::channel(None);
+    let mut writes = JoinSet::new();
+    for (client, connection) in write_connections.into_iter().enumerate() {
+        let latest = (scenario.workload.readers > 0).then(|| latest.clone());
+        writes.spawn(write(connection, client, scenario, window, latest));
+    }
+    drop(latest);
+    let mut reads = JoinSet::new();
+    for connection in read_connections {
+        let span = scenario.workload.dataset.read_span();
+        reads.spawn(read(connection, span, acknowledged.clone(), window));
+    }
+
+    let mut total = Writes::default();
+    while let Some(client) = writes.join_next().await {
+        let client = client??;
+        total.latencies.extend(client.latencies);
+        total.measured += client.measured;
+        total.acknowledged += client.acknowledged;
+        total.unsent += client.unsent;
+    }
+    let mut total_reads = Reads::default();
+    while let Some(client) = reads.join_next().await {
+        let client = client??;
+        total_reads.latencies.extend(client.latencies);
+        total_reads.points += client.points;
+    }
+
+    let result = ScenarioResult {
+        clients: scenario.clients,
+        batch_size: scenario.batch_size,
+        writes: Measurement::new(
+            scenario.duration,
+            total.measured,
+            total.measured * scenario.batch_size,
+            total.latencies,
+        )
+        .context("no write was measured")?,
+        unsent_requests: total.unsent,
+        reads: (scenario.workload.readers > 0)
+            .then(|| {
+                Measurement::new(
+                    scenario.duration,
+                    total_reads.latencies.len(),
+                    total_reads.points,
+                    total_reads.latencies,
+                )
+                .context("no read was measured")
+            })
+            .transpose()?,
+        server_usage: None,
+    };
+    Ok((result, total.acknowledged * scenario.batch_size))
+}
+
+async fn connect(address: SocketAddr, count: usize) -> anyhow::Result<Vec<Connection>> {
+    let mut connections = Vec::with_capacity(count);
+    for _ in 0..count {
+        connections.push(Connection::open(address).await?);
+    }
+    Ok(connections)
+}
+
+/// Writes until the window ends, announcing each acknowledged request to `latest` if given.
+async fn write(
+    mut connection: Connection,
+    client: usize,
+    scenario: Scenario,
+    window: Window,
+    latest: Option<watch::Sender<Option<Written>>>,
+) -> anyhow::Result<Writes> {
+    let workload = scenario.workload;
+    let mut generator = Generator::new(workload.dataset, workload.order, workload.seed, client);
+    // Clients take turns sending the requests of the schedule.
+    let mut schedule = (client as u64..)
+        .step_by(scenario.clients)
+        .map_while(|number| {
+            Some(window.start + send_offset(workload.rate?, workload.burst, number))
+        })
+        .take_while(|&due| due < window.until);
+
+    let mut result = Writes::default();
+    let stopped = loop {
+        let due = schedule.next();
+        if due.is_none() && workload.rate.is_some() {
+            return Ok(result);
+        }
+        let request = generator.next_request(scenario.batch_size);
+        if let Some(wake) = due.and_then(|due| due.checked_sub(TIMER_LEAD)) {
+            time::sleep_until(wake.into()).await;
+        }
+
+        let sent = Instant::now();
+        let response = connection.request(&request.command).await?;
+        let received = Instant::now();
+        if response != "OK" {
+            bail!("server refused a write: {response}");
+        }
+
+        result.acknowledged += 1;
+        if window.contains(received) {
+            result.measured += 1;
+        }
+        if window.contains(due.unwrap_or(received)) {
+            // The timer can fire slightly early, which must not make the server look faster.
+            let started = due.map_or(sent, |due| due.min(sent));
+            result.latencies.push(received - started);
+        }
+        if let Some(latest) = &latest {
+            latest.send_replace(Some(request.last));
+        }
+        if received >= window.until {
+            break received;
+        }
+    };
+
+    // These would have been sent by now if the server had kept up, so leaving them out would hide
+    // how far behind it is.
+    for due in schedule.filter(|&due| due >= window.from) {
+        result.latencies.push(stopped - due);
+        result.unsent += 1;
+    }
+    Ok(result)
+}
+
+/// Returns when a request is due, counted from the start of the run. Requests are numbered from
+/// zero across all clients.
+fn send_offset(rate: u32, burst: u32, number: u64) -> Duration {
+    let first_of_burst = number - number % u64::from(burst);
+    Duration::from_nanos(first_of_burst.saturating_mul(1_000_000_000) / u64::from(rate))
+}
+
+/// Repeatedly reads the newest part of the series that was written last.
+async fn read(
+    mut connection: Connection,
+    span: i64,
+    mut latest: watch::Receiver<Option<Written>>,
+    window: Window,
+) -> anyhow::Result<Reads> {
+    let mut result = Reads::default();
+    loop {
+        let written = latest
+            .wait_for(Option::is_some)
+            .await
+            .context("writing stopped before anything could be read")?
+            .clone()
+            .context("no write to read")?;
+        let end = written.timestamp;
+        let command = format!("RANGE {} {} {end}\n", written.metric, end - span);
+
+        let sent = Instant::now();
+        let points = range_count(connection.request(&command).await?)?;
+        let received = Instant::now();
+        ensure!(
+            points > 0,
+            "an acknowledged point of {} at {end} is missing",
+            written.metric
+        );
+        if received >= window.until {
+            return Ok(result);
+        }
+        if received >= window.from {
+            result.latencies.push(received - sent);
+            result.points += points;
+        }
+    }
+}
+
+fn range_count(response: &str) -> anyhow::Result<usize> {
+    response
+        .strip_prefix("POINTS ")
+        .and_then(|points| points.split(' ').next()?.parse().ok())
+        .with_context(|| format!("unexpected RANGE response: {response}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::sleep,
+    };
+
+    use super::{Scenario, Workload, range_count, run, send_offset};
+
+    /// Serves one client, acknowledging each request after the delay that `delay` gives for its
+    /// number.
+    async fn slow_server(delay: impl Fn(usize) -> Duration + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut requests = BufReader::new(reader).lines();
+            let mut number = 0;
+            while matches!(requests.next_line().await, Ok(Some(_))) {
+                sleep(delay(number)).await;
+                number += 1;
+                if writer.write_all(b"OK\n").await.is_err() {
+                    return;
+                }
+            }
+        });
+        address
+    }
+
+    /// 100 requests over one second, from one client.
+    fn scenario() -> Scenario {
+        Scenario {
+            clients: 1,
+            batch_size: 1,
+            warmup: Duration::ZERO,
+            duration: Duration::from_secs(1),
+            workload: Workload {
+                rate: Some(100),
+                ..Workload::default()
+            },
+        }
+    }
+
+    #[test]
+    fn requests_are_spread_evenly_or_sent_in_bursts() {
+        let offsets =
+            |burst| [0, 1, 2, 3, 4].map(|number| send_offset(100, burst, number).as_millis());
+        assert_eq!(offsets(1), [0, 10, 20, 30, 40]);
+        assert_eq!(offsets(2), [0, 0, 20, 20, 40]);
+        assert_eq!(send_offset(1, 1, u64::MAX).as_secs(), 18_446_744_073);
+    }
+
+    /// One stall delays every request that should have been sent during it. Measured from the actual
+    /// send times, only a single request would look slow.
+    #[tokio::test]
+    async fn a_stall_counts_against_every_request_it_holds_up() {
+        let address =
+            slow_server(|number| Duration::from_millis(if number == 20 { 400 } else { 0 })).await;
+        let (result, _) = run(address, scenario()).await.unwrap();
+        assert!(result.writes.p95_ms > 200.0, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn requests_an_overloaded_server_never_received_are_counted() {
+        let address = slow_server(|_| Duration::from_millis(50)).await;
+        let (result, acknowledged) = run(address, scenario()).await.unwrap();
+        assert!(acknowledged <= 21, "{result:?}");
+        assert!(result.unsent_requests >= 79, "{result:?}");
+        assert!(result.writes.p50_ms > 200.0, "{result:?}");
+    }
+
+    #[test]
+    fn reads_the_point_count_of_a_range() {
+        assert_eq!(range_count("POINTS 2 1 1.5;2 2.5").unwrap(), 2);
+        assert_eq!(range_count("POINTS 0").unwrap(), 0);
+        assert!(range_count("ERR INVALID_RANGE range").is_err());
+        assert!(range_count("POINTS many").is_err());
+    }
+}

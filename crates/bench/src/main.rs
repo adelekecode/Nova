@@ -1,38 +1,66 @@
 //! Measures acknowledged write throughput and latency over Nova's TCP protocol.
 //!
-//! Each client keeps one request in flight and sends the next as soon as the previous one is
-//! acknowledged. The results therefore show the most the server can sustain at a given number of
-//! clients, not the latency of a server running below capacity.
+//! By default each client keeps one request in flight and sends the next as soon as the previous
+//! one is acknowledged. The results then show the most the server can sustain at a given number of
+//! clients. `--rate` sends requests on a schedule instead, which shows the latency of a server
+//! running below capacity.
 
+mod client;
+mod compare;
+mod dataset;
+mod load;
 mod local_server;
 mod report;
 
-use std::{
-    fmt::Write as _,
-    fs,
-    net::SocketAddr,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
-use anyhow::{Context, bail, ensure};
-use clap::Parser;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    task::JoinSet,
-};
+use anyhow::{Context, ensure};
+use clap::{Args, Parser, Subcommand, value_parser};
 
+use client::{ServerInfo, server_info};
+use dataset::{Dataset, Order};
+use load::{Scenario, Workload};
 use local_server::LocalServer;
-use report::{Report, ScenarioResult};
+use report::{Report, ScenarioResult, ServerUsage};
 
 #[derive(Debug, Parser)]
-#[command(name = "nova-bench", version, about = "Nova write-load benchmark")]
+#[command(
+    name = "nova-bench",
+    version,
+    about = "Nova load benchmark",
+    args_conflicts_with_subcommands = true
+)]
 struct Arguments {
-    /// Benchmark a running server instead of a temporary one. This writes `bench.*` metrics to its
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    load: LoadArguments,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Compare two JSON results of the same workload.
+    ///
+    /// Exits with 0 if nothing worsened beyond the threshold, 2 if throughput or latency did, and 1
+    /// on errors.
+    Compare {
+        /// Result to compare against.
+        baseline: PathBuf,
+        /// Result to judge.
+        candidate: PathBuf,
+        /// How much worse a figure may be, in percent. Choose more than the difference between
+        /// repeated runs of the same build.
+        #[arg(long, default_value_t = 10.0)]
+        threshold: f64,
+    },
+    /// Run the temporary server that a benchmark measures.
+    #[command(hide = true)]
+    Serve { data_directory: PathBuf },
+}
+
+#[derive(Debug, Args)]
+struct LoadArguments {
+    /// Benchmark a running server instead of a temporary one. This writes generated metrics to its
     /// database.
     #[arg(long)]
     address: Option<SocketAddr>,
@@ -42,8 +70,9 @@ struct Arguments {
     /// Numbers of concurrent clients to test.
     #[arg(long, value_delimiter = ',', default_value = "1,4,16")]
     clients: Vec<usize>,
-    /// Numbers of points per request to test. One uses `WRITE`, more use `BATCH`.
-    #[arg(long, value_delimiter = ',', default_value = "1,10,37")]
+    /// Numbers of points per request to test. One uses `WRITE`, more use `BATCH`. Defaults to
+    /// 1,10,37, or to 1,10,20 for datasets with longer metric names.
+    #[arg(long, value_delimiter = ',')]
     batch_sizes: Vec<usize>,
     /// How long to measure each combination, in seconds.
     #[arg(long, default_value_t = 10)]
@@ -54,58 +83,65 @@ struct Arguments {
     /// Also write the results to this file as JSON.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Data to write.
+    #[arg(long, value_enum, default_value_t)]
+    dataset: Dataset,
+    /// Whether some points arrive late.
+    #[arg(long, value_enum, default_value_t)]
+    order: Order,
+    /// Seed for the generated data.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Send this many write requests per second across all clients, instead of sending each as soon
+    /// as the previous one is acknowledged. Latency then counts from when a request was due.
+    #[arg(long, value_parser = value_parser!(u32).range(1..=1_000_000))]
+    rate: Option<u32>,
+    /// Send the requests of --rate in bursts of this many, at the same average rate.
+    #[arg(long, requires = "rate", default_value_t = 1, value_parser = value_parser!(u32).range(1..))]
+    burst: u32,
+    /// Clients that repeatedly read recent data with `RANGE` while the others write.
+    #[arg(long, default_value_t = 0)]
+    readers: usize,
 }
 
-/// One combination of load settings.
-#[derive(Clone, Copy)]
-struct Scenario {
-    clients: usize,
-    batch_size: usize,
-    warmup: Duration,
-    duration: Duration,
-}
-
-/// What one client observed.
-#[derive(Default)]
-struct ClientResult {
-    /// Latency of each request acknowledged inside the measurement window.
-    latencies: Vec<Duration>,
-    /// Requests acknowledged over the whole run, including warm-up.
-    acknowledged: usize,
-}
-
-struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-    response: String,
-}
-
-impl Connection {
-    async fn open(address: SocketAddr) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(address)
-            .await
-            .with_context(|| format!("failed to connect to {address}"))?;
-        stream.set_nodelay(true)?;
-        let (reader, writer) = stream.into_split();
-        Ok(Self {
-            reader: BufReader::new(reader),
-            writer,
-            response: String::new(),
-        })
-    }
-
-    async fn request(&mut self, command: &str) -> anyhow::Result<&str> {
-        self.writer.write_all(command.as_bytes()).await?;
-        self.response.clear();
-        let read = self.reader.read_line(&mut self.response).await?;
-        ensure!(read > 0, "server closed the connection");
-        Ok(self.response.trim_end())
+impl LoadArguments {
+    const fn workload(&self) -> Workload {
+        Workload {
+            dataset: self.dataset,
+            order: self.order,
+            seed: self.seed,
+            rate: self.rate,
+            burst: self.burst,
+            readers: self.readers,
+        }
     }
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let arguments = Arguments::parse();
+    match arguments.command {
+        Some(Command::Compare {
+            baseline,
+            candidate,
+            threshold,
+        }) => compare::compare(&baseline, &candidate, threshold),
+        Some(Command::Serve { data_directory }) => {
+            local_server::serve(&data_directory).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            measure(arguments.load).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Runs every combination of the requested settings and reports the results.
+async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
+    if arguments.batch_sizes.is_empty() {
+        arguments.batch_sizes = arguments.dataset.default_batch_sizes().to_vec();
+    }
     ensure!(arguments.seconds > 0, "--seconds must be at least 1");
     ensure!(
         arguments
@@ -127,33 +163,19 @@ async fn main() -> anyhow::Result<()> {
                 batch_size,
                 warmup: Duration::from_secs(arguments.warmup_seconds),
                 duration: Duration::from_secs(arguments.seconds),
+                workload: arguments.workload(),
             };
-            // A fresh database per scenario keeps earlier runs from affecting later ones.
-            let local = match arguments.address {
-                Some(_) => None,
-                None => Some(LocalServer::start(&arguments.data_dir)?),
+            let (server, result) = match arguments.address {
+                Some(address) => {
+                    let (result, _) = load::run(address, scenario).await?;
+                    (server_info(address).await?, result)
+                }
+                // A fresh database per scenario keeps earlier runs from affecting later ones.
+                None => run_on_new_server(&arguments, scenario).await?,
             };
-            let address = match (&local, arguments.address) {
-                (Some(server), _) => server.address(),
-                (None, Some(address)) => address,
-                (None, None) => unreachable!("a local server runs when no address is given"),
-            };
-
-            let (result, acknowledged_points) = run(address, scenario).await?;
-            let info = server_info(address).await?;
-            if local.is_some() {
-                ensure!(
-                    info.points == acknowledged_points,
-                    "server holds {} points, but {acknowledged_points} were acknowledged",
-                    info.points
-                );
-            }
-            if let Some(server) = local {
-                server.stop()?;
-            }
 
             let report = report.get_or_insert_with(|| {
-                let report = Report::new(info.build, arguments.seconds);
+                let report = Report::new(server.build, arguments.seconds, arguments.workload());
                 report.print_header();
                 report
             });
@@ -170,114 +192,42 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs one scenario. Returns its result and the number of points acknowledged in total.
-async fn run(address: SocketAddr, scenario: Scenario) -> anyhow::Result<(ScenarioResult, usize)> {
-    let mut connections = Vec::with_capacity(scenario.clients);
-    for _ in 0..scenario.clients {
-        connections.push(Connection::open(address).await?);
-    }
-
-    let measure_from = Instant::now() + scenario.warmup;
-    let mut clients = JoinSet::new();
-    for (index, connection) in connections.into_iter().enumerate() {
-        clients.spawn(run_client(connection, index, scenario, measure_from));
-    }
-
-    let mut latencies = Vec::new();
-    let mut acknowledged = 0;
-    while let Some(client) = clients.join_next().await {
-        let client = client??;
-        latencies.extend(client.latencies);
-        acknowledged += client.acknowledged;
-    }
-    ensure!(
-        !latencies.is_empty(),
-        "no request finished inside the measurement window"
-    );
-    Ok((
-        ScenarioResult::new(
-            scenario.clients,
-            scenario.batch_size,
-            scenario.duration,
-            latencies,
-        ),
-        acknowledged * scenario.batch_size,
-    ))
-}
-
-async fn run_client(
-    mut connection: Connection,
-    index: usize,
+/// Runs a scenario on a server of its own, then restarts it to measure recovery. Every acknowledged
+/// point must be there both times.
+async fn run_on_new_server(
+    arguments: &LoadArguments,
     scenario: Scenario,
-    measure_from: Instant,
-) -> anyhow::Result<ClientResult> {
-    let measure_until = measure_from + scenario.duration;
-    let mut result = ClientResult::default();
-    let mut next_timestamp = 0;
-    loop {
-        let command = write_command(index, next_timestamp, scenario.batch_size);
-        next_timestamp += scenario.batch_size;
+) -> anyhow::Result<(ServerInfo, ScenarioResult)> {
+    let mut server = LocalServer::start(&arguments.data_dir)?;
+    let (mut result, acknowledged) = load::run(server.address(), scenario).await?;
+    // Read usage first, because counting points also takes processor time.
+    let process = server
+        .process_usage()
+        .inspect_err(|error| eprintln!("warning: server usage is unknown: {error:#}"))
+        .ok();
+    let info = server_with_points(server.address(), acknowledged).await?;
 
-        let sent = Instant::now();
-        let response = connection.request(&command).await?;
-        let received = Instant::now();
-        if response != "OK" {
-            bail!("server refused a write: {response}");
-        }
-        result.acknowledged += 1;
-        if received >= measure_until {
-            return Ok(result);
-        }
-        if received >= measure_from {
-            result.latencies.push(received - sent);
-        }
-    }
+    let restart = server.restart()?;
+    server_with_points(server.address(), acknowledged)
+        .await
+        .context("after a restart")?;
+    server.stop()?;
+
+    result.server_usage = Some(ServerUsage {
+        memory_bytes: process.as_ref().map(|usage| usage.memory_bytes),
+        cpu_seconds: process.as_ref().map(|usage| usage.cpu_seconds),
+        database_bytes: restart.database_bytes,
+        restart_ms: restart.duration.as_secs_f64() * 1000.0,
+    });
+    Ok((info, result))
 }
 
-/// Builds a request for consecutive timestamps of one client's own metric.
-fn write_command(client: usize, first_timestamp: usize, points: usize) -> String {
-    let mut command = String::from(if points == 1 { "WRITE" } else { "BATCH" });
-    for timestamp in first_timestamp..first_timestamp + points {
-        write!(command, " bench.{client:03} {timestamp} 42.5").expect("write to string");
-    }
-    command.push('\n');
-    command
-}
-
-struct ServerInfo {
-    /// Version, commit, compiler, and profile, as the server reports them.
-    build: String,
-    points: usize,
-}
-
-async fn server_info(address: SocketAddr) -> anyhow::Result<ServerInfo> {
-    let mut connection = Connection::open(address).await?;
-    let response = connection.request("INFO\n").await?;
-    let (build, counts) = response
-        .strip_prefix("INFO ")
-        .and_then(|info| info.split_once(" metrics="))
-        .with_context(|| format!("unexpected INFO response: {response}"))?;
-    let points = counts
-        .split_once("points=")
-        .context("INFO response has no point count")?
-        .1
-        .parse()?;
-    Ok(ServerInfo {
-        build: build.to_owned(),
-        points,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::write_command;
-
-    #[test]
-    fn builds_single_and_batch_commands() {
-        assert_eq!(write_command(2, 7, 1), "WRITE bench.002 7 42.5\n");
-        assert_eq!(
-            write_command(0, 5, 2),
-            "BATCH bench.000 5 42.5 bench.000 6 42.5\n"
-        );
-    }
+async fn server_with_points(address: SocketAddr, expected: usize) -> anyhow::Result<ServerInfo> {
+    let info = server_info(address).await?;
+    ensure!(
+        info.points == expected,
+        "server holds {} points, but {expected} were acknowledged",
+        info.points
+    );
+    Ok(info)
 }

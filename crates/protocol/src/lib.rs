@@ -1,5 +1,8 @@
 //! Nova's intentionally small v0.1 text protocol.
 
+#[cfg(test)]
+mod properties;
+
 use nova_types::MetricName;
 use thiserror::Error;
 

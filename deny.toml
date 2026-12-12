@@ -1,0 +1,22 @@
+# Checked in CI by cargo-deny. See docs/policies/dependencies.md for the reasoning.
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerable and unmaintained crates are errors by default.
+yanked = "deny"
+
+[licenses]
+# Licenses that impose nothing beyond keeping a notice. A crate that offers a choice only needs one
+# of these.
+allow = [
+    "Apache-2.0",
+    "BSL-1.0",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
