@@ -194,12 +194,50 @@ async fn reports_structured_errors_over_tcp() {
         send(address, "NOPE").await,
         "ERR UNKNOWN_COMMAND unknown command"
     );
-    let oversized_batch = format!("BATCH{}", " cpu.usage 100 1.5".repeat(38));
+    let oversized_batch = format!("BATCH{}", " a 1 1".repeat(900));
     assert_eq!(
         send(address, &oversized_batch).await,
-        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 1024 encoded bytes; split it into \
+        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 16384 encoded bytes; split it into \
          smaller batches"
     );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn labels_select_separate_series() {
+    let (address, shutdown, server) = start_server().await;
+
+    let responses = send_all(
+        address,
+        &[
+            "WRITE cpu 100 1",
+            r#"WRITE cpu{host="web 1",az="b"} 100 2"#,
+            r#"BATCH cpu{host="web 2"} 100 3 cpu 200 4"#,
+            "RANGE cpu 0 300",
+            r#"RANGE cpu{ az="b", host="web 1" } 0 300"#,
+            r#"RANGE cpu{host="web 3"} 0 300"#,
+            r#"WRITE cpu{host="web 1"#,
+            r#"WRITE cpu{host="a",host="b"} 100 1"#,
+        ],
+    )
+    .await;
+    assert_eq!(
+        responses,
+        [
+            "OK",
+            "OK",
+            "OK",
+            "POINTS 2 100 1;200 4",
+            "POINTS 1 100 2",
+            "POINTS 0 ",
+            r#"ERR INVALID_LABELS labels must be written as {name="value",...}"#,
+            "ERR INVALID_LABELS duplicate label name",
+        ]
+    );
+    let info = send(address, "INFO").await;
+    assert!(info.ends_with(" metrics=1 series=3 points=4"), "{info}");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");

@@ -7,6 +7,15 @@ use nova_types::{MetricName, SeriesId};
 use crate::{SeriesIndex, postings::Postings};
 
 impl SeriesIndex {
+    /// Returns the number of metrics.
+    #[must_use]
+    pub fn metric_count(&self) -> usize {
+        self.metrics
+            .values()
+            .filter(|postings| postings.live() > 0)
+            .count()
+    }
+
     /// Returns every metric with its number of series, starting with the most.
     #[must_use]
     pub fn series_per_metric(&self) -> Vec<(&MetricName, usize)> {

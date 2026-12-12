@@ -43,7 +43,7 @@ not a claim Nova makes today.
 - [x] Architecture decision record and RFC templates
 - [x] Maintainer and reviewer policy
 - [x] Release checklist and changelog process
-- [ ] Dependency auditing, license checks, and supply-chain policy
+- [x] Dependency auditing, license checks, and supply-chain policy
 - [ ] Code coverage reporting with meaningful thresholds for storage and recovery code
 
 ### Quality baseline
@@ -52,7 +52,7 @@ not a claim Nova makes today.
 - [ ] Property-based tests for parsers and persistent formats
 - [ ] Fuzz targets for protocol, WAL, segment, and snapshot decoders
 - [ ] Sanitizer and Miri jobs for critical unsafe-free code paths
-- [ ] Cross-platform CI for Linux and macOS
+- [x] Cross-platform CI for Linux and macOS
 - [x] Supported Rust version policy
 
 **Exit criteria**
@@ -104,7 +104,7 @@ Build the measurement system before optimizing the engine.
 - [x] End-to-end benchmark of durable write throughput and latency, with a recorded baseline
 - [x] Criterion microbenchmarks for parsing, WAL encoding, checksums, and in-memory insertion
 - [x] Workload generator for constant-rate, bursty, ordered, and out-of-order ingestion
-- [ ] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
+- [x] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
   high-cardinality labels
 - [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
 - [ ] Soak tests lasting hours and days
@@ -123,7 +123,7 @@ Build the measurement system before optimizing the engine.
 
 Replace the per-point ordered-map baseline with a time-series-native memory layout.
 
-- [ ] Stable series identity derived from metric name and canonical label set
+- [x] Stable series identity derived from metric name and canonical label set
 - [ ] Bounded mutable segments with configurable point and byte limits
 - [ ] Sequential timestamp and value buffers for cache locality
 - [ ] Explicit handling for late and out-of-order points
@@ -185,11 +185,11 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 6 — labels and indexing
 
-- [~] Canonical, immutable label sets
+- [x] Canonical, immutable label sets
 - [~] Stable internal series IDs
 - [~] Inverted index from label pairs to candidate series
 - [~] Exact, negative, regular-expression, and existence matchers
-- [~] Cardinality accounting and configurable limits
+- [x] Cardinality accounting and configurable limits
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
 - [~] Index compaction and garbage collection

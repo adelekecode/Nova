@@ -16,7 +16,7 @@ use criterion::{
 use nova_engine::Engine;
 use nova_protocol::parse;
 use nova_storage::{WalFrame, WalRecord};
-use nova_types::{MetricName, Point};
+use nova_types::{Point, SeriesKey};
 use tempfile::TempDir;
 
 /// Cargo's scratch directory inside `target`, so files are on the same device as the checkout.
@@ -33,8 +33,8 @@ fn open_log(directory: &Path) -> File {
         .unwrap()
 }
 
-fn metric() -> MetricName {
-    MetricName::new("bench.000").unwrap()
+fn series() -> SeriesKey {
+    "bench.000".parse().unwrap()
 }
 
 /// Stages that only use the CPU.
@@ -52,13 +52,13 @@ fn cpu_stages(criterion: &mut Criterion) {
     });
     let records: Vec<_> = (0..37)
         .map(|index| WalRecord {
-            metric: metric(),
+            series: series(),
             point: Point::new(1_700_000_000_000 + index, 42.5),
         })
         .collect();
     criterion.bench_function("wal_encode/1_point", |bencher| {
         let record = &records[0];
-        bencher.iter(|| WalFrame::record(black_box(&record.metric), &record.point).unwrap());
+        bencher.iter(|| WalFrame::record(black_box(&record.series), &record.point).unwrap());
     });
     criterion.bench_function("wal_encode/37_points", |bencher| {
         bencher.iter(|| WalFrame::batch(black_box(&records)).unwrap());
@@ -119,7 +119,7 @@ fn engine_writes(criterion: &mut Criterion) {
             |bencher| {
                 let directory = scratch_directory();
                 let engine = Engine::open(directory.path()).unwrap();
-                let metric = metric();
+                let metric = series();
                 let mut timestamp = 0;
                 bencher.iter(|| {
                     if points == 1 {

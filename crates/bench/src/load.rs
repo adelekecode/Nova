@@ -259,7 +259,7 @@ async fn read(
             .clone()
             .context("no write to read")?;
         let end = written.timestamp;
-        let command = format!("RANGE {} {} {end}\n", written.metric, end - span);
+        let command = format!("RANGE {} {} {end}\n", written.series, end - span);
 
         let sent = Instant::now();
         let points = range_count(connection.request(&command).await?)?;
@@ -267,7 +267,7 @@ async fn read(
         ensure!(
             points > 0,
             "an acknowledged point of {} at {end} is missing",
-            written.metric
+            written.series
         );
         if received >= window.until {
             return Ok(result);

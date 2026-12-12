@@ -1,6 +1,7 @@
 //! Nova's checksummed, append-only write-ahead log.
 
 mod frames;
+mod payload;
 mod repair;
 
 use std::{
@@ -9,17 +10,16 @@ use std::{
     path::Path,
 };
 
-use nova_types::{MetricName, Point};
+use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
 use frames::{Frame, FrameReader, parse};
 pub use repair::{DamagedRange, LogRepair, LogReport, inspect, repair};
 
 const MAGIC: [u8; 4] = *b"NVW1";
-const BATCH_MARKER: [u8; 2] = [0xFF, 0xFF];
 const HEADER_BYTES: usize = 12;
-/// Maximum WAL frame payload length, in bytes.
-pub const MAX_PAYLOAD_BYTES: u32 = 1024;
+/// Maximum WAL frame payload length, in bytes. A point of any valid series fits.
+pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
@@ -29,8 +29,8 @@ pub struct Wal {
 /// A recovered WAL entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WalRecord {
-    /// Metric receiving the point.
-    pub metric: MetricName,
+    /// Series receiving the point.
+    pub series: SeriesKey,
     /// Persisted point.
     pub point: Point,
 }
@@ -45,8 +45,8 @@ impl WalFrame {
     /// # Errors
     ///
     /// Returns an error if the record cannot be encoded.
-    pub fn record(metric: &MetricName, point: &Point) -> Result<Self, WalError> {
-        Self::new(&encode_record(metric, point)?)
+    pub fn record(series: &SeriesKey, point: &Point) -> Result<Self, WalError> {
+        Self::new(&payload::encode_point(series, point)?)
     }
 
     /// Encodes multiple points as one atomic frame.
@@ -55,7 +55,7 @@ impl WalFrame {
     ///
     /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame.
     pub fn batch(records: &[WalRecord]) -> Result<Self, WalError> {
-        Self::new(&encode_batch(records)?)
+        Self::new(&payload::encode_batch(records)?)
     }
 
     fn new(payload: &[u8]) -> Result<Self, WalError> {
@@ -89,6 +89,10 @@ pub enum WalError {
         MAX_PAYLOAD_BYTES
     )]
     BatchTooLarge,
+    /// An intact frame holds a kind of record that this version does not know. It is not damage, so
+    /// repairing the log would lose the record.
+    #[error("the log has records from a newer version of Nova; open it with that version")]
+    UnsupportedRecord,
     /// A recovered metric was invalid.
     #[error("corrupt WAL frame: invalid metric name")]
     InvalidMetric,
@@ -104,6 +108,7 @@ impl WalError {
             Self::Io(_) => "IO",
             Self::Corrupt(_) => "CORRUPT",
             Self::BatchTooLarge => "BATCH_TOO_LARGE",
+            Self::UnsupportedRecord => "UNSUPPORTED_RECORD",
             Self::InvalidMetric => "INVALID_METRIC",
         }
     }
@@ -141,8 +146,8 @@ impl Wal {
     /// # Errors
     ///
     /// Returns an error if the record cannot be encoded, written, or synchronized.
-    pub fn append(&mut self, metric: &MetricName, point: &Point) -> Result<(), WalError> {
-        self.append_frames([&WalFrame::record(metric, point)?])
+    pub fn append(&mut self, series: &SeriesKey, point: &Point) -> Result<(), WalError> {
+        self.append_frames([&WalFrame::record(series, point)?])
     }
 
     /// Appends and flushes multiple points in one WAL frame. See [`Wal::append_frames`] for
@@ -190,7 +195,19 @@ impl Wal {
         Ok(())
     }
 
-    /// Replays every complete, valid record in a WAL file.
+    /// Returns every complete, valid record in a WAL file. See [`Wal::replay_each`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Wal::replay_each`].
+    pub fn replay(path: impl AsRef<Path>) -> Result<Vec<WalRecord>, WalError> {
+        let mut records = Vec::new();
+        Self::replay_each(path, |record| records.push(record))?;
+        Ok(records)
+    }
+
+    /// Passes every complete, valid record in a WAL file to `apply`, in order. A file that does not
+    /// exist has no records.
     ///
     /// An incomplete final frame is the trace of an interrupted append, so it is truncated away.
     /// Anything else that isn't an intact frame is reported as corruption, and the file is not
@@ -198,26 +215,26 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// Returns an error when the WAL cannot be read or contains a corrupt complete frame.
-    pub fn replay(path: impl AsRef<Path>) -> Result<Vec<WalRecord>, WalError> {
+    /// Returns an error when the WAL cannot be read, or contains a corrupt complete frame or a
+    /// record from a newer version. The records before it have been applied by then.
+    pub fn replay_each(
+        path: impl AsRef<Path>,
+        mut apply: impl FnMut(WalRecord),
+    ) -> Result<(), WalError> {
         let path = path.as_ref();
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut reader = FrameReader::new(File::open(path)?);
-        let mut records = Vec::new();
         loop {
             let window = reader.window()?;
             if window.is_empty() {
                 break;
             }
             match parse(window) {
-                Frame::Complete {
-                    len,
-                    records: frame_records,
-                } => {
-                    records.extend(frame_records);
+                Frame::Complete { len, records } => {
+                    records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
                 Frame::Unfinished => {
@@ -228,7 +245,7 @@ impl Wal {
             }
         }
 
-        Ok(records)
+        Ok(())
     }
 }
 
@@ -307,117 +324,11 @@ impl<F: LogFile> FrameLog<F> {
     }
 }
 
-fn encode_record(metric: &MetricName, point: &Point) -> Result<Vec<u8>, WalError> {
-    let metric_bytes = metric.as_str().as_bytes();
-    let metric_len =
-        u16::try_from(metric_bytes.len()).map_err(|_| WalError::Corrupt("metric too long"))?;
-
-    let mut payload = Vec::with_capacity(18 + metric_bytes.len());
-    encode_record_into(&mut payload, metric_len, metric_bytes, point);
-    Ok(payload)
-}
-
-fn encode_batch(records: &[WalRecord]) -> Result<Vec<u8>, WalError> {
-    let count = u16::try_from(records.len()).map_err(|_| WalError::BatchTooLarge)?;
-    let mut payload = Vec::with_capacity(4 + records.len() * 18);
-    payload.extend_from_slice(&BATCH_MARKER);
-    payload.extend_from_slice(&count.to_le_bytes());
-
-    for record in records {
-        let metric_bytes = record.metric.as_str().as_bytes();
-        let metric_len =
-            u16::try_from(metric_bytes.len()).map_err(|_| WalError::Corrupt("metric too long"))?;
-        encode_record_into(&mut payload, metric_len, metric_bytes, &record.point);
-    }
-
-    Ok(payload)
-}
-
-fn encode_record_into(payload: &mut Vec<u8>, metric_len: u16, metric_bytes: &[u8], point: &Point) {
-    payload.extend_from_slice(&metric_len.to_le_bytes());
-    payload.extend_from_slice(metric_bytes);
-    payload.extend_from_slice(&point.timestamp.to_le_bytes());
-    payload.extend_from_slice(&point.value.to_bits().to_le_bytes());
-}
-
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid_len)?;
     file.sync_data()?;
     Ok(())
-}
-
-fn decode_payload(payload: &[u8]) -> Result<Vec<WalRecord>, WalError> {
-    if payload.starts_with(&BATCH_MARKER) {
-        return decode_batch_payload(payload);
-    }
-    decode_record_payload(payload).map(|record| vec![record])
-}
-
-fn decode_batch_payload(payload: &[u8]) -> Result<Vec<WalRecord>, WalError> {
-    if payload.len() < 4 {
-        return Err(WalError::Corrupt("batch payload too short"));
-    }
-
-    let count = usize::from(u16::from_le_bytes(
-        payload[2..4].try_into().expect("fixed slice"),
-    ));
-    let mut offset = 4;
-    let mut records = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        if payload.len().saturating_sub(offset) < 18 {
-            return Err(WalError::Corrupt("payload too short"));
-        }
-        let metric_len = usize::from(u16::from_le_bytes(
-            payload[offset..offset + 2].try_into().expect("fixed slice"),
-        ));
-        let record_len = 18 + metric_len;
-        if payload.len().saturating_sub(offset) < record_len {
-            return Err(WalError::Corrupt("invalid payload length"));
-        }
-        records.push(decode_record_payload(
-            &payload[offset..offset + record_len],
-        )?);
-        offset += record_len;
-    }
-
-    if offset != payload.len() {
-        return Err(WalError::Corrupt("invalid payload length"));
-    }
-
-    Ok(records)
-}
-
-fn decode_record_payload(payload: &[u8]) -> Result<WalRecord, WalError> {
-    if payload.len() < 18 {
-        return Err(WalError::Corrupt("payload too short"));
-    }
-    let metric_len = usize::from(u16::from_le_bytes(
-        payload[0..2].try_into().expect("fixed slice"),
-    ));
-    let expected_len = 18 + metric_len;
-    if payload.len() != expected_len {
-        return Err(WalError::Corrupt("invalid payload length"));
-    }
-    let metric = std::str::from_utf8(&payload[2..2 + metric_len])
-        .map_err(|_| WalError::Corrupt("metric is not UTF-8"))?;
-    let timestamp_start = 2 + metric_len;
-    let timestamp = i64::from_le_bytes(
-        payload[timestamp_start..timestamp_start + 8]
-            .try_into()
-            .expect("fixed slice"),
-    );
-    let value_bits = u64::from_le_bytes(
-        payload[timestamp_start + 8..timestamp_start + 16]
-            .try_into()
-            .expect("fixed slice"),
-    );
-
-    Ok(WalRecord {
-        metric: MetricName::new(metric).map_err(|_| WalError::InvalidMetric)?,
-        point: Point::new(timestamp, f64::from_bits(value_bits)),
-    })
 }
 
 #[cfg(test)]
@@ -428,7 +339,7 @@ mod tests {
         path::Path,
     };
 
-    use nova_types::{MetricName, Point};
+    use nova_types::{MetricName, Point, SeriesKey};
     use tempfile::tempdir;
 
     use super::{
@@ -500,16 +411,17 @@ mod tests {
         }
     }
 
+    fn series(metric: &str) -> SeriesKey {
+        MetricName::new(metric).unwrap().into()
+    }
+
     /// Returns a complete, valid frame holding one point at `timestamp`.
     fn frame(timestamp: i64) -> Vec<u8> {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         Wal::open(&path)
             .unwrap()
-            .append(
-                &MetricName::new("cpu.usage").unwrap(),
-                &Point::new(timestamp, 1.5),
-            )
+            .append(&series("cpu.usage"), &Point::new(timestamp, 1.5))
             .unwrap();
         fs::read(path).unwrap()
     }
@@ -559,9 +471,9 @@ mod tests {
     fn frames_appended_together_are_replayed_in_order() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
         let frames: Vec<_> = [300, 100, 200]
-            .map(|timestamp| WalFrame::record(&metric, &Point::new(timestamp, 1.5)).unwrap())
+            .map(|timestamp| WalFrame::record(&key, &Point::new(timestamp, 1.5)).unwrap())
             .into();
 
         let mut wal = Wal::open(&path).unwrap();
@@ -614,16 +526,16 @@ mod tests {
     fn round_trips_records() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
         let point = Point::new(1_700_000_000_000, 42.5);
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &point).unwrap();
+        wal.append(&key, &point).unwrap();
         drop(wal);
 
         let records = Wal::replay(path).unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].metric, metric);
+        assert_eq!(records[0].series, key);
         assert_eq!(records[0].point, point);
     }
 
@@ -632,11 +544,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let first = WalRecord {
-            metric: MetricName::new("cpu.usage").unwrap(),
+            series: series("cpu.usage"),
             point: Point::new(100, 1.5),
         };
         let second = WalRecord {
-            metric: MetricName::new("mem.used").unwrap(),
+            series: series("mem.used"),
             point: Point::new(100, 2.5),
         };
 
@@ -653,29 +565,29 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let record = WalRecord {
-            metric: MetricName::new("cpu.usage").unwrap(),
+            series: series("cpu.usage"),
             point: Point::new(100, 1.5),
         };
         let mut wal = Wal::open(&path).unwrap();
 
-        // Each record takes 27 bytes after a 4-byte batch header, so 37 fit in 1,024 bytes.
-        let error = wal.append_batch(&vec![record.clone(); 38]).unwrap_err();
+        // Each record takes 27 bytes after a 4-byte batch header, so 606 fit in 16 KiB.
+        let error = wal.append_batch(&vec![record.clone(); 607]).unwrap_err();
         assert!(matches!(error, WalError::BatchTooLarge));
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
 
-        wal.append_batch(&vec![record; 37]).unwrap();
-        assert_eq!(Wal::replay(&path).unwrap().len(), 37);
+        wal.append_batch(&vec![record; 606]).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 606);
     }
 
     #[test]
     fn repairs_truncated_header_tail() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &Point::new(100, 1.5)).unwrap();
-        wal.append(&metric, &Point::new(200, 2.5)).unwrap();
+        wal.append(&key, &Point::new(100, 1.5)).unwrap();
+        wal.append(&key, &Point::new(200, 2.5)).unwrap();
         drop(wal);
         let valid_len = fs::metadata(&path).unwrap().len();
 
@@ -691,7 +603,7 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), valid_len);
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &Point::new(300, 3.5)).unwrap();
+        wal.append(&key, &Point::new(300, 3.5)).unwrap();
         drop(wal);
 
         let records = Wal::replay(&path).unwrap();
@@ -712,15 +624,15 @@ mod tests {
     fn repairs_truncated_payload_tail() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &Point::new(100, 1.5)).unwrap();
+        wal.append(&key, &Point::new(100, 1.5)).unwrap();
         drop(wal);
         let valid_len = fs::metadata(&path).unwrap().len();
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &Point::new(200, 2.5)).unwrap();
+        wal.append(&key, &Point::new(200, 2.5)).unwrap();
         drop(wal);
         fs::OpenOptions::new()
             .write(true)
@@ -739,10 +651,10 @@ mod tests {
     fn complete_corrupt_frames_fail_without_repair() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
 
         let mut wal = Wal::open(&path).unwrap();
-        wal.append(&metric, &Point::new(100, 1.5)).unwrap();
+        wal.append(&key, &Point::new(100, 1.5)).unwrap();
         drop(wal);
         let valid_len = fs::metadata(&path).unwrap().len();
 
@@ -759,10 +671,10 @@ mod tests {
 
     #[test]
     fn complete_frames_after_a_partial_one_are_never_truncated() {
-        let metric = MetricName::new("cpu.usage").unwrap();
+        let key = series("cpu.usage");
         let batch: Vec<_> = (0..37)
             .map(|timestamp| WalRecord {
-                metric: metric.clone(),
+                series: key.clone(),
                 point: Point::new(timestamp, 1.5),
             })
             .collect();

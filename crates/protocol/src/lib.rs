@@ -3,14 +3,16 @@
 #[cfg(test)]
 mod properties;
 
-use nova_types::MetricName;
+use std::str::FromStr;
+
+use nova_types::{InvalidSeries, SeriesKey};
 use thiserror::Error;
 
 /// One parsed write operation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteCommand {
-    /// Target metric.
-    pub metric: MetricName,
+    /// Target series.
+    pub series: SeriesKey,
     /// Unix timestamp in milliseconds.
     pub timestamp: i64,
     /// Sample value.
@@ -24,8 +26,8 @@ pub enum Command {
     Ping,
     /// Persist a point.
     Write {
-        /// Target metric.
-        metric: MetricName,
+        /// Target series.
+        series: SeriesKey,
         /// Unix timestamp in milliseconds.
         timestamp: i64,
         /// Sample value.
@@ -38,8 +40,8 @@ pub enum Command {
     },
     /// Read an inclusive time range.
     Range {
-        /// Target metric.
-        metric: MetricName,
+        /// Target series.
+        series: SeriesKey,
         /// Inclusive lower bound.
         start: i64,
         /// Inclusive upper bound.
@@ -61,6 +63,9 @@ pub enum ParseError {
     /// The metric name is invalid.
     #[error("invalid metric name")]
     InvalidMetric,
+    /// The labels are malformed or invalid. The message says how.
+    #[error("{0}")]
+    InvalidLabels(InvalidSeries),
     /// A number could not be parsed.
     #[error("invalid number")]
     InvalidNumber,
@@ -76,7 +81,17 @@ impl ParseError {
             Self::UnknownCommand => "UNKNOWN_COMMAND",
             Self::WrongArity => "WRONG_ARITY",
             Self::InvalidMetric => "INVALID_METRIC",
+            Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::InvalidNumber => "INVALID_NUMBER",
+        }
+    }
+}
+
+impl From<InvalidSeries> for ParseError {
+    fn from(error: InvalidSeries) -> Self {
+        match error {
+            InvalidSeries::Metric(_) => Self::InvalidMetric,
+            InvalidSeries::Syntax | InvalidSeries::Labels(_) => Self::InvalidLabels(error),
         }
     }
 }
@@ -85,42 +100,100 @@ impl ParseError {
 ///
 /// # Errors
 ///
-/// Returns [`ParseError`] when the command, arity, metric, or numeric arguments are invalid.
+/// Returns [`ParseError`] when the command, arity, series, or numeric arguments are invalid.
 pub fn parse(input: &str) -> Result<Command, ParseError> {
-    let parts: Vec<_> = input.split_ascii_whitespace().collect();
-    let Some(name) = parts.first() else {
-        return Err(ParseError::UnknownCommand);
-    };
-
+    let (name, arguments) = next_word(input)?.ok_or(ParseError::UnknownCommand)?;
     match name.to_ascii_uppercase().as_str() {
-        "PING" if parts.len() == 1 => Ok(Command::Ping),
-        "INFO" if parts.len() == 1 => Ok(Command::Info),
-        "WRITE" if parts.len() == 4 => Ok(Command::Write {
-            metric: MetricName::new(parts[1]).map_err(|_| ParseError::InvalidMetric)?,
-            timestamp: parts[2].parse().map_err(|_| ParseError::InvalidNumber)?,
-            value: parts[3].parse().map_err(|_| ParseError::InvalidNumber)?,
-        }),
-        "BATCH" if parts.len() >= 4 && (parts.len() - 1) % 3 == 0 => {
-            let writes = parts[1..]
-                .chunks_exact(3)
-                .map(|chunk| {
-                    Ok(WriteCommand {
-                        metric: MetricName::new(chunk[0]).map_err(|_| ParseError::InvalidMetric)?,
-                        timestamp: chunk[1].parse().map_err(|_| ParseError::InvalidNumber)?,
-                        value: chunk[2].parse().map_err(|_| ParseError::InvalidNumber)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        "PING" => words::<0>(arguments).map(|[]| Command::Ping),
+        "INFO" => words::<0>(arguments).map(|[]| Command::Info),
+        "WRITE" => {
+            let WriteCommand {
+                series,
+                timestamp,
+                value,
+            } = write(words(arguments)?)?;
+            Ok(Command::Write {
+                series,
+                timestamp,
+                value,
+            })
+        }
+        "BATCH" => {
+            let words = split_words(arguments)?;
+            let (points, rest) = words.as_chunks();
+            if points.is_empty() || !rest.is_empty() {
+                return Err(ParseError::WrongArity);
+            }
+            let writes = points
+                .iter()
+                .copied()
+                .map(write)
+                .collect::<Result<_, _>>()?;
             Ok(Command::Batch { writes })
         }
-        "RANGE" if parts.len() == 4 => Ok(Command::Range {
-            metric: MetricName::new(parts[1]).map_err(|_| ParseError::InvalidMetric)?,
-            start: parts[2].parse().map_err(|_| ParseError::InvalidNumber)?,
-            end: parts[3].parse().map_err(|_| ParseError::InvalidNumber)?,
-        }),
-        "PING" | "INFO" | "WRITE" | "BATCH" | "RANGE" => Err(ParseError::WrongArity),
+        "RANGE" => {
+            let [series, start, end] = words(arguments)?;
+            Ok(Command::Range {
+                series: series.parse()?,
+                start: number(start)?,
+                end: number(end)?,
+            })
+        }
         _ => Err(ParseError::UnknownCommand),
     }
+}
+
+fn write([series, timestamp, value]: [&str; 3]) -> Result<WriteCommand, ParseError> {
+    Ok(WriteCommand {
+        series: series.parse()?,
+        timestamp: number(timestamp)?,
+        value: number(value)?,
+    })
+}
+
+fn number<T: FromStr>(word: &str) -> Result<T, ParseError> {
+    word.parse().map_err(|_| ParseError::InvalidNumber)
+}
+
+fn words<const N: usize>(input: &str) -> Result<[&str; N], ParseError> {
+    split_words(input)?
+        .try_into()
+        .map_err(|_| ParseError::WrongArity)
+}
+
+fn split_words(mut input: &str) -> Result<Vec<&str>, ParseError> {
+    let mut words = Vec::new();
+    while let Some((word, rest)) = next_word(input)? {
+        words.push(word);
+        input = rest;
+    }
+    Ok(words)
+}
+
+/// Splits off the first word. Words are separated by ASCII whitespace, but whitespace between
+/// braces belongs to the word, since label values can contain it.
+fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
+    let input = input.trim_ascii_start();
+    let (mut in_labels, mut in_value, mut escaped) = (false, false, false);
+    for (position, byte) in input.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if in_value {
+            escaped = byte == b'\\';
+            in_value = byte != b'"';
+        } else if in_labels {
+            in_value = byte == b'"';
+            in_labels = byte != b'}';
+        } else if byte == b'{' {
+            in_labels = true;
+        } else if byte.is_ascii_whitespace() {
+            return Ok(Some(input.split_at(position)));
+        }
+    }
+    if in_labels {
+        return Err(ParseError::InvalidLabels(InvalidSeries::Syntax));
+    }
+    Ok((!input.is_empty()).then_some((input, "")))
 }
 
 #[cfg(test)]
@@ -154,10 +227,10 @@ mod tests {
         };
 
         assert_eq!(writes.len(), 2);
-        assert_eq!(writes[0].metric.as_str(), "cpu.usage");
+        assert_eq!(writes[0].series.to_string(), "cpu.usage");
         assert_eq!(writes[0].timestamp, 1000);
         assert_eq!(writes[0].value.to_bits(), 42.5_f64.to_bits());
-        assert_eq!(writes[1].metric.as_str(), "mem.used");
+        assert_eq!(writes[1].series.to_string(), "mem.used");
         assert_eq!(writes[1].timestamp, 1000);
         assert_eq!(writes[1].value.to_bits(), 12.0_f64.to_bits());
     }
@@ -172,6 +245,45 @@ mod tests {
             parse("BATCH cpu.usage nope 42.5"),
             Err(ParseError::InvalidNumber)
         );
+    }
+
+    #[test]
+    fn labels_can_contain_whitespace_braces_and_quotes() {
+        let series = r#"cpu{host="web 1} \"x\" \\", az = "b"}"#;
+        let canonical = r#"cpu{az="b",host="web 1} \"x\" \\"}"#;
+        let command = parse(&format!("BATCH {series} 1 2  cpu\t3 4 ")).unwrap();
+        let Command::Batch { writes } = command else {
+            panic!("expected batch command");
+        };
+        assert_eq!(writes[0].series.to_string(), canonical);
+        assert_eq!(writes[1].series.to_string(), "cpu");
+
+        let command = parse(&format!("RANGE {series} 1 2")).unwrap();
+        assert!(
+            matches!(command, Command::Range { series, .. } if series.to_string() == canonical)
+        );
+    }
+
+    #[test]
+    fn malformed_labels_are_reported_as_such() {
+        for command in [
+            r#"WRITE cpu{host="a" 1 2"#,
+            r#"WRITE cpu{host="a 1 2"#,
+            "WRITE cpu{host=a} 1 2",
+            r#"WRITE cpu{1="a"} 1 2"#,
+            r#"RANGE cpu{a="1",a="2"} 1 2"#,
+        ] {
+            assert_eq!(
+                parse(command).unwrap_err().code(),
+                "INVALID_LABELS",
+                "{command}"
+            );
+        }
+        assert_eq!(
+            parse(r#"WRITE {a="1"} 1 2"#),
+            Err(ParseError::InvalidMetric)
+        );
+        assert_eq!(parse(r#"WRITE cpu{a="1"} 1"#), Err(ParseError::WrongArity));
     }
 
     #[test]

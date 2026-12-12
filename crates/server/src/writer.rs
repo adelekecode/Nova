@@ -16,8 +16,8 @@ use tokio::{
 
 use crate::SharedEngine;
 
-/// Most writes committed together. Each takes at most about 1 KiB, so this also bounds the memory
-/// and log space one group uses. Connections wait for queue space beyond it.
+/// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
+/// the memory and log space one group uses. Connections wait for queue space beyond it.
 const MAX_GROUP_WRITES: usize = 1024;
 
 struct QueuedWrite {
@@ -34,7 +34,7 @@ pub struct WriteQueue {
 /// Why a write was not committed.
 #[derive(Clone, Debug)]
 pub enum CommitError {
-    /// The group containing the write failed, and none of it was kept.
+    /// The write was refused, or the group containing it failed. Either way it was not kept.
     Failed(Arc<EngineError>),
     /// The writer stopped before reporting a result.
     Stopped,
@@ -81,7 +81,7 @@ impl WriteQueue {
 /// Commits everything waiting in the queue as one group, until the queue is closed and empty.
 fn commit_groups(
     mut queue: mpsc::Receiver<QueuedWrite>,
-    mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<(), EngineError>,
+    mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<(), EngineError>>, EngineError>,
 ) {
     let mut group = Vec::new();
     while queue.blocking_recv_many(&mut group, MAX_GROUP_WRITES) > 0 {
@@ -89,10 +89,17 @@ fn commit_groups(
             .drain(..)
             .map(|queued| (queued.write, queued.reply))
             .unzip();
-        let result = commit(writes).map_err(|error| CommitError::Failed(Arc::new(error)));
-        for reply in replies {
+        let refused = |error| CommitError::Failed(Arc::new(error));
+        let results = match commit(writes) {
+            Ok(results) => results
+                .into_iter()
+                .map(|result| result.map_err(refused))
+                .collect(),
+            Err(error) => vec![Err(refused(error)); replies.len()],
+        };
+        for (reply, result) in replies.into_iter().zip(results) {
             // The client may have disconnected while its write was in progress.
-            let _ = reply.send(result.clone());
+            let _ = reply.send(result);
         }
     }
 }
@@ -100,7 +107,7 @@ fn commit_groups(
 #[cfg(test)]
 mod tests {
     use nova_engine::{EngineError, PreparedWrite};
-    use nova_types::{MetricName, Point};
+    use nova_types::Point;
     use tokio::sync::{mpsc, oneshot};
 
     use super::{CommitError, MAX_GROUP_WRITES, QueuedWrite, commit_groups};
@@ -111,8 +118,8 @@ mod tests {
         let (sender, receiver) = mpsc::channel(count);
         let replies = (0..count)
             .map(|_| {
-                let metric = MetricName::new("cpu").unwrap();
-                let write = PreparedWrite::point(metric, Point::new(100, 1.5)).unwrap();
+                let series = "cpu".parse().unwrap();
+                let write = PreparedWrite::point(series, Point::new(100, 1.5)).unwrap();
                 let (reply, result) = oneshot::channel();
                 assert!(sender.try_send(QueuedWrite { write, reply }).is_ok());
                 result
@@ -128,7 +135,7 @@ mod tests {
 
         commit_groups(queue, |writes| {
             groups.push(writes.len());
-            Ok(())
+            Ok(writes.iter().map(|_| Ok(())).collect())
         });
 
         assert_eq!(groups, [MAX_GROUP_WRITES, 10]);
@@ -142,17 +149,29 @@ mod tests {
         let (queue, mut replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut failures = 1;
 
-        commit_groups(queue, |_| {
+        commit_groups(queue, |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
             }
-            Ok(())
+            Ok(writes.iter().map(|_| Ok(())).collect())
         });
 
         for (index, reply) in replies.iter_mut().enumerate() {
             let result = reply.try_recv().expect("every write gets a reply");
             assert_eq!(result.is_err(), index < MAX_GROUP_WRITES, "write {index}");
         }
+    }
+
+    #[test]
+    fn a_refused_write_does_not_affect_the_rest_of_its_group() {
+        let (queue, mut replies) = queue_writes(3);
+        commit_groups(queue, |_| {
+            Ok(vec![Ok(()), Err(EngineError::InvalidRange), Ok(())])
+        });
+        let refused = replies
+            .iter_mut()
+            .map(|reply| reply.try_recv().expect("every write gets a reply").is_err());
+        assert!(refused.eq([false, true, false]));
     }
 }

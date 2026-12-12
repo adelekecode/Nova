@@ -508,6 +508,7 @@ dependencies = [
 name = "nova-engine"
 version = "0.1.0"
 dependencies = [
+ "nova-index",
  "nova-storage",
  "nova-types",
  "tempfile",

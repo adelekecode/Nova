@@ -255,41 +255,58 @@ no_banner = false
 max_connections = 1024
 max_request_bytes = 8192
 client_idle_timeout_ms = 60000
+max_series = 1000000
+max_series_per_metric = 100000
+max_values_per_label = 100000
 ```
 
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
-`NOVA_MAX_CONNECTIONS`, `NOVA_MAX_REQUEST_BYTES`, and `NOVA_CLIENT_IDLE_TIMEOUT_MS`.
+`NOVA_MAX_CONNECTIONS`, `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
+`NOVA_MAX_SERIES_PER_METRIC`, and `NOVA_MAX_VALUES_PER_LABEL`.
 
 ## Current protocol
 
 | Command | Meaning |
 | --- | --- |
 | `PING` | Check server health |
-| `WRITE <metric> <timestamp-ms> <value>` | Durably write one point |
-| `BATCH <metric> <timestamp-ms> <value> [<metric> <timestamp-ms> <value> ...]` | Durably write multiple points as one atomic WAL frame |
-| `RANGE <metric> <start-ms> <end-ms>` | Read an inclusive time range |
-| `INFO` | Show version, build, and metric/point counts |
+| `WRITE <series> <timestamp-ms> <value>` | Durably write one point |
+| `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Durably write multiple points as one atomic WAL frame |
+| `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
+| `INFO` | Show version, build, and metric, series, and point counts |
+
+A series is a metric name with optional labels, such as `cpu.usage` or
+`cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
+spaces, and `"` and `\` are written as `\"` and `\\`. The same metric with other labels, or without
+any, is a different series. `RANGE` reads exactly the series it names; finding series by some of
+their labels comes with the query engine.
 
 Commands and responses are newline-delimited. This intentionally small protocol gives the engine
 a testable interface while its semantics mature. RESP3 and ecosystem-compatible ingestion
 interfaces will be evaluated in later milestones.
 
-Current safety limits are deliberately conservative: metric names are capped at 255 bytes, WAL
-frame payloads are capped at 1,024 bytes, request lines are capped at 8,192 bytes, the server
+Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
+a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
+frame payloads are capped at 16 KiB, request lines are capped at 8,192 bytes, the server
 allows up to 1,024 active TCP connections, and clients are closed after 60 seconds without a
 complete request line or without accepting any of a pending response.
 
-`WRITE` is an upsert keyed on `(metric, timestamp)`: writing an existing timestamp again replaces
+By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
+values for one label name. A write that would create a series beyond that is refused, while existing
+series stay writable. This stops a label holding something unique, such as a request ID, from using
+up memory.
+
+`WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
-monotonically increasing timestamps per metric — and `RANGE` always returns results in ascending
+monotonically increasing timestamps per series — and `RANGE` always returns results in ascending
 timestamp order regardless of the order they were written or replayed from the WAL in.
 
 `BATCH` validates every point before execution, persists the batch in one checksummed WAL frame,
-and makes the points visible only after that frame is durable. Duplicate `(metric, timestamp)` pairs
-inside a batch use the last value in command order. A batch must fit in one 1,024-byte frame, where
-each point takes 18 bytes plus its metric name: about 37 points with 9-character names.
+and makes the points visible only after that frame is durable. Duplicate `(series, timestamp)` pairs
+inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
+each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
+The default limit on request lines is usually reached first.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
 identifier that a client can match on without parsing the human-readable message:
@@ -299,9 +316,11 @@ identifier that a client can match on without parsing the human-readable message
 | `UNKNOWN_COMMAND` | The command name isn't recognized |
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
+| `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
 | `INVALID_NUMBER` | A timestamp or value argument couldn't be parsed |
 | `INVALID_RANGE` | A `RANGE` request had `start` greater than `end` |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
+| `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](#configuration-file); nothing was written |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |

@@ -8,6 +8,12 @@ Nova has not had a release yet.
 
 ### Added
 
+- Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands
+  and databases without labels work as before. Once labels are written, earlier builds refuse to open the
+  database, and **must not be used to repair it**.
+- Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
+  `max_values_per_label`.
+- `INFO` reports the number of series.
 - A TCP server with a line protocol: `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`. A batch is stored
   completely or not at all.
 - Writes are in a checksummed log and synchronized to disk before they are acknowledged, and the log is
@@ -25,6 +31,7 @@ Nova has not had a release yet.
 
 ### Changed
 
+- A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
 

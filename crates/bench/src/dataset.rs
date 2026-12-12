@@ -1,6 +1,4 @@
 //! Deterministic data that resembles common time-series workloads.
-//!
-//! The protocol has no labels yet, so a host, device, or symbol is part of the metric name.
 
 use std::fmt::Write as _;
 
@@ -13,6 +11,9 @@ const START: i64 = 1_700_000_000_000;
 const POINTS_PER_READ: i64 = 100;
 const HOST_METRICS: [&str; 4] = ["cpu.usage", "mem.used", "net.rx_bytes", "http.errors"];
 const SENSOR_METRICS: [&str; 2] = ["temperature", "battery"];
+/// Metrics of the dataset with many series, so that many clients stay within the server's limit on
+/// series per metric.
+const SERVICE_METRICS: usize = 10;
 
 /// The shape of the generated data. Each client writes its own series, taking turns between them.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -27,7 +28,7 @@ pub enum Dataset {
     Iot,
     /// 50 symbols trading at irregular intervals, with prices moving in steps of 0.01.
     Financial,
-    /// 10,000 counters, each updated every 15 seconds.
+    /// 10,000 counters spread over 10 services, each updated every 15 seconds.
     ManySeries,
 }
 
@@ -42,7 +43,7 @@ impl Dataset {
         }
     }
 
-    /// Returns points per request that fit in one atomic write with this dataset's metric names.
+    /// Returns points per request that fit in one atomic write with this dataset's series.
     pub const fn default_batch_sizes(self) -> [usize; 3] {
         match self {
             Self::Constant => [1, 10, 37],
@@ -62,19 +63,29 @@ impl Dataset {
         typical_interval * POINTS_PER_READ
     }
 
-    fn metric(self, client: usize, series: usize) -> String {
+    fn series(self, client: usize, series: usize) -> String {
         match self {
             Self::Constant => format!("bench.{client:03}"),
             Self::Infrastructure => {
                 let (host, kind) = (series / HOST_METRICS.len(), series % HOST_METRICS.len());
-                format!("infra.{client:03}-{host:02}.{}", HOST_METRICS[kind])
+                format!(
+                    r#"{}{{host="web-{client:03}-{host:02}",region="eu-{}"}}"#,
+                    HOST_METRICS[kind],
+                    host % 3
+                )
             }
             Self::Iot => {
                 let (device, kind) = (series / SENSOR_METRICS.len(), series % SENSOR_METRICS.len());
-                format!("iot.{client:03}-{device:03}.{}", SENSOR_METRICS[kind])
+                format!(
+                    r#"{}{{device="{client:03}-{device:03}"}}"#,
+                    SENSOR_METRICS[kind]
+                )
             }
-            Self::Financial => format!("ticks.{client:03}-{series:02}.price"),
-            Self::ManySeries => format!("many.{client:03}-{series:04}.requests"),
+            Self::Financial => format!(r#"price{{symbol="S{client:03}-{series:02}"}}"#),
+            Self::ManySeries => {
+                let metric = series % SERVICE_METRICS;
+                format!(r#"service-{metric}.requests{{cluster="{client:03}",pod="{series:04}"}}"#)
+            }
         }
     }
 
@@ -155,7 +166,7 @@ struct Series {
 /// A point that was written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Written {
-    pub metric: String,
+    pub series: String,
     pub timestamp: i64,
 }
 
@@ -200,9 +211,9 @@ impl Generator {
         let mut last = None;
         for _ in 0..points {
             let (series, timestamp, value) = self.next_point();
-            let metric = self.dataset.metric(self.client, series);
-            write!(command, " {metric} {timestamp} {value}").expect("write to string");
-            last = Some(Written { metric, timestamp });
+            let series = self.dataset.series(self.client, series);
+            write!(command, " {series} {timestamp} {value}").expect("write to string");
+            last = Some(Written { series, timestamp });
         }
         command.push('\n');
         Request {
@@ -282,7 +293,7 @@ mod tests {
         assert_eq!(constant.next_request(1).command, "WRITE bench.002 0 42.5\n");
         let batch = constant.next_request(2);
         assert_eq!(batch.command, "BATCH bench.002 1 42.5 bench.002 2 42.5\n");
-        assert_eq!(batch.last.metric, "bench.002");
+        assert_eq!(batch.last.series, "bench.002");
         assert_eq!(batch.last.timestamp, 2);
     }
 
@@ -357,7 +368,7 @@ mod tests {
                 let records: Vec<_> = writes
                     .into_iter()
                     .map(|write| WalRecord {
-                        metric: write.metric,
+                        series: write.series,
                         point: Point::new(write.timestamp, write.value),
                     })
                     .collect();

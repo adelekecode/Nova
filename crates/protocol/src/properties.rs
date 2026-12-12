@@ -1,7 +1,11 @@
 //! Properties of the parser that must hold for any input.
 
-use nova_types::{MAX_METRIC_NAME_BYTES, MetricName};
-use proptest::{collection::vec, prelude::*, sample::select};
+use nova_types::{LabelSet, MAX_METRIC_NAME_BYTES, MetricName, SeriesKey};
+use proptest::{
+    collection::{btree_map, vec},
+    prelude::*,
+    sample::select,
+};
 
 use crate::{Command, WriteCommand, parse};
 
@@ -15,6 +19,24 @@ fn metric() -> impl Strategy<Value = MetricName> {
         .prop_map(|name| MetricName::new(name.into_iter().collect::<String>()).unwrap())
 }
 
+fn labels() -> impl Strategy<Value = LabelSet> {
+    // Characters that the parser treats specially are more likely than others.
+    let character = prop_oneof![
+        select(r#"{}",=\ "#.chars().collect::<Vec<_>>()),
+        any::<char>()
+    ]
+    .prop_filter("control characters are not allowed", |character| {
+        !character.is_control()
+    });
+    let value = vec(character, 1..20).prop_map(String::from_iter);
+    btree_map("[a-z_][a-z0-9_]{0,10}", value, 0..5)
+        .prop_map(|labels| LabelSet::new(labels).unwrap())
+}
+
+fn series() -> impl Strategy<Value = SeriesKey> {
+    (metric(), labels()).prop_map(|(metric, labels)| SeriesKey::new(metric, labels))
+}
+
 /// Any number except NaN, which is unequal to itself.
 fn value() -> impl Strategy<Value = f64> {
     prop_oneof![
@@ -24,8 +46,8 @@ fn value() -> impl Strategy<Value = f64> {
 }
 
 fn write() -> impl Strategy<Value = WriteCommand> {
-    (metric(), any::<i64>(), value()).prop_map(|(metric, timestamp, value)| WriteCommand {
-        metric,
+    (series(), any::<i64>(), value()).prop_map(|(series, timestamp, value)| WriteCommand {
+        series,
         timestamp,
         value,
     })
@@ -36,13 +58,13 @@ fn command() -> impl Strategy<Value = Command> {
         Just(Command::Ping),
         Just(Command::Info),
         write().prop_map(|write| Command::Write {
-            metric: write.metric,
+            series: write.series,
             timestamp: write.timestamp,
             value: write.value,
         }),
         vec(write(), 1..20).prop_map(|writes| Command::Batch { writes }),
-        (metric(), any::<i64>(), any::<i64>()).prop_map(|(metric, start, end)| Command::Range {
-            metric,
+        (series(), any::<i64>(), any::<i64>()).prop_map(|(series, start, end)| Command::Range {
+            series,
             start,
             end
         }),
@@ -55,27 +77,27 @@ fn words(command: &Command) -> Vec<String> {
         Command::Ping => vec!["PING".to_owned()],
         Command::Info => vec!["INFO".to_owned()],
         Command::Write {
-            metric,
+            series,
             timestamp,
             value,
         } => vec![
             "WRITE".to_owned(),
-            metric.to_string(),
+            series.to_string(),
             timestamp.to_string(),
             value.to_string(),
         ],
         Command::Batch { writes } => std::iter::once("BATCH".to_owned())
             .chain(writes.iter().flat_map(|write| {
                 [
-                    write.metric.to_string(),
+                    write.series.to_string(),
                     write.timestamp.to_string(),
                     write.value.to_string(),
                 ]
             }))
             .collect(),
-        Command::Range { metric, start, end } => vec![
+        Command::Range { series, start, end } => vec![
             "RANGE".to_owned(),
-            metric.to_string(),
+            series.to_string(),
             start.to_string(),
             end.to_string(),
         ],
@@ -97,6 +119,9 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "Range",
         "cpu.usage",
         "bad/name",
+        "cpu{",
+        "cpu{host=\"a b\"}",
+        "\"}",
         "0",
         "-1",
         "1.5",
