@@ -13,7 +13,11 @@ Nova has not had a release yet.
   database, and **must not be used to repair it**.
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
   `max_values_per_label`.
-- `INFO` reports the number of series.
+- `INFO` reports the number of series and memory use.
+- A limit on memory, 1 GiB by default, set with `max_memory_bytes`. Writes beyond it are refused with
+  `MEMORY_LIMIT` instead of letting memory grow without end. Databases that are already larger still
+  open, but need a higher limit to accept writes.
+- Points in memory are kept in segments, sized by `max_segment_points` and `max_segment_bytes`.
 - A TCP server with a line protocol: `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`. A batch is stored
   completely or not at all.
 - Writes are in a checksummed log and synchronized to disk before they are acknowledged, and the log is

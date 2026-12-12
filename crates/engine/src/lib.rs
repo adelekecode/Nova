@@ -1,17 +1,20 @@
 //! Nova's single-node time-series engine.
 
+mod memory;
+
 use std::{
-    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+use memory::Memory;
+pub use memory::MemoryLimits;
+use nova_index::IndexError;
 pub use nova_index::IndexLimits;
-use nova_index::{IndexError, SeriesIndex};
 pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{Wal, WalError, WalFrame, WalRecord};
-use nova_types::{Point, SeriesId, SeriesKey};
+use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
@@ -25,6 +28,7 @@ const WAL_FILE_NAME: &str = "nova.wal";
 /// write is being synchronized.
 pub struct Engine {
     memory: RwLock<Memory>,
+    limits: EngineLimits,
     /// Locked for the whole of a commit, so points become visible in log order.
     wal: Mutex<Wal>,
     wal_path: PathBuf,
@@ -32,50 +36,13 @@ pub struct Engine {
     _directory_lock: File,
 }
 
-/// Every series and its points.
-#[derive(Default)]
-struct Memory {
-    index: SeriesIndex,
-    points: HashMap<SeriesId, BTreeMap<i64, f64>>,
-}
-
-impl Memory {
-    /// Finds or creates the series of every record, adding those it creates to `created`.
-    fn resolve(
-        &mut self,
-        records: Vec<WalRecord>,
-        created: &mut Vec<SeriesId>,
-    ) -> Result<Vec<(SeriesId, Point)>, IndexError> {
-        records
-            .into_iter()
-            .map(|WalRecord { series, point }| {
-                let id = if let Some(id) = self.index.id(&series) {
-                    id
-                } else {
-                    let id = self.index.get_or_create(&series)?;
-                    created.push(id);
-                    id
-                };
-                Ok((id, point))
-            })
-            .collect()
-    }
-
-    /// Removes series that were created for writes that did not happen.
-    fn forget(&mut self, created: impl IntoIterator<Item = SeriesId>) {
-        for id in created {
-            self.index.remove(id);
-        }
-    }
-
-    fn insert(&mut self, points: impl IntoIterator<Item = (SeriesId, Point)>) {
-        for (id, point) in points {
-            self.points
-                .entry(id)
-                .or_default()
-                .insert(point.timestamp, point.value);
-        }
-    }
+/// What an engine accepts before it refuses writes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EngineLimits {
+    /// How many series can be created.
+    pub series: IndexLimits,
+    /// How much memory series and points can use.
+    pub memory: MemoryLimits,
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -124,6 +91,9 @@ pub enum EngineError {
     /// The write would create a series beyond a limit. Nothing was written.
     #[error(transparent)]
     Index(#[from] IndexError),
+    /// Memory is full. Nothing was written.
+    #[error("the memory limit of {0} bytes is reached")]
+    MemoryLimit(usize),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -141,6 +111,7 @@ impl EngineError {
         match self {
             Self::Wal(error) => error.code(),
             Self::Index(error) => error.code(),
+            Self::MemoryLimit(_) => "MEMORY_LIMIT",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -154,19 +125,19 @@ impl EngineError {
 }
 
 impl Engine {
-    /// Opens an engine with the default limits on series. See [`Engine::open_with_limits`].
+    /// Opens an engine with the default limits. See [`Engine::open_with_limits`].
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Engine::open_with_limits`].
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self, EngineError> {
-        Self::open_with_limits(data_directory, IndexLimits::default())
+        Self::open_with_limits(data_directory, EngineLimits::default())
     }
 
     /// Opens an engine and rebuilds its in-memory state from the WAL.
     ///
-    /// The limits apply to series created from now on. Everything in the WAL is recovered even if
-    /// it exceeds them, so lowering a limit never prevents a restart.
+    /// The limits apply to writes from now on. Everything in the WAL is recovered even if it exceeds
+    /// them, so lowering a limit never prevents a restart.
     ///
     /// # Errors
     ///
@@ -174,16 +145,13 @@ impl Engine {
     /// another error if durable storage cannot be opened or recovered.
     pub fn open_with_limits(
         data_directory: impl AsRef<Path>,
-        limits: IndexLimits,
+        limits: EngineLimits,
     ) -> Result<Self, EngineError> {
         let data_directory = data_directory.as_ref();
         // Replay can truncate the WAL, so the lock must be held before recovery starts.
         let directory_lock = lock_data_directory(data_directory)?;
         let wal_path = data_directory.join(WAL_FILE_NAME);
-        let mut memory = Memory {
-            index: SeriesIndex::new(IndexLimits::NONE),
-            ..Memory::default()
-        };
+        let mut memory = Memory::new(limits.memory);
         let mut index_error = None;
         Wal::replay_each(&wal_path, |WalRecord { series, point }| {
             match memory.index.get_or_create(&series) {
@@ -194,10 +162,11 @@ impl Engine {
         if let Some(error) = index_error {
             return Err(error.into());
         }
-        memory.index.set_limits(limits);
+        memory.index.set_limits(limits.series);
         let wal = Wal::open(&wal_path)?;
         Ok(Self {
             memory: RwLock::new(memory),
+            limits,
             wal: Mutex::new(wal),
             wal_path,
             _directory_lock: directory_lock,
@@ -214,8 +183,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the point would create a series beyond a limit, or cannot be appended
-    /// and synchronized to the WAL.
+    /// Returns an error if the point would exceed a limit, or cannot be appended and synchronized to
+    /// the WAL.
     pub fn write(&self, series: SeriesKey, point: &Point) -> Result<(), EngineError> {
         self.commit_one(PreparedWrite::point(series, point.clone())?)
     }
@@ -228,8 +197,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the batch would create a series beyond a limit, or cannot be appended and
-    /// synchronized to the WAL.
+    /// Returns an error if the batch would exceed a limit, or cannot be appended and synchronized to
+    /// the WAL.
     pub fn write_batch(
         &self,
         records: impl IntoIterator<Item = (SeriesKey, Point)>,
@@ -243,8 +212,8 @@ impl Engine {
 
     /// Makes several independent writes durable with a single synchronization.
     ///
-    /// Returns one result for each write, in order. A write that would create a series beyond a
-    /// limit is refused on its own, and the others go ahead. The accepted writes become visible in
+    /// Returns one result for each write, in order. A write that would exceed a limit on series or
+    /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
     /// order, and only after all of them are durable.
     ///
     /// A crash during the call can leave some of the writes stored, but each one is stored
@@ -263,21 +232,35 @@ impl Engine {
         let mut frames = Vec::with_capacity(writes.len());
         let mut accepted = Vec::with_capacity(writes.len());
         let mut results = Vec::with_capacity(writes.len());
+        let mut accepted_points = 0;
 
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
         let mut memory = self.write_memory();
         for write in writes {
             let created_before = created.len();
-            results.push(match memory.resolve(write.records, &mut created) {
+            let expected_points = accepted_points + write.records.len();
+            let full = || EngineError::MemoryLimit(self.limits.memory.total_bytes);
+            // Checked before creating any series, since the index keeps a trace of removed ones for
+            // a while, and afterwards to include the size of the new series.
+            let resolved = if memory.has_room_for(expected_points) {
+                match memory.resolve(write.records, &mut created) {
+                    Ok(_) if !memory.has_room_for(expected_points) => Err(full()),
+                    resolved => resolved.map_err(EngineError::from),
+                }
+            } else {
+                Err(full())
+            };
+            results.push(match resolved {
                 Ok(points) => {
+                    accepted_points = expected_points;
                     frames.push(write.frame);
                     accepted.push(points);
                     Ok(())
                 }
                 Err(error) => {
                     memory.forget(created.drain(created_before..));
-                    Err(error.into())
+                    Err(error)
                 }
             });
         }
@@ -320,35 +303,49 @@ impl Engine {
             return Err(EngineError::InvalidRange);
         }
         let memory = self.read_memory();
-        let points = memory
-            .index
-            .id(series)
-            .and_then(|id| memory.points.get(&id));
-        let Some(points) = points else {
+        let Some(id) = memory.index.id(series) else {
             return Ok(Vec::new());
         };
-        Ok(points
-            .range(start..=end)
-            .map(|(&timestamp, &value)| Point::new(timestamp, value))
-            .collect())
+        let sealed = memory.sealed();
+        let mut recent = Vec::new();
+        memory.active().read(id, start, end, &mut recent);
+        // Sealed segments don't change, so writes can continue while they are read.
+        drop(memory);
+
+        let mut points = Vec::new();
+        for segment in sealed {
+            segment.read(id, start, end, &mut points);
+        }
+        points.append(&mut recent);
+        memory::merge(&mut points);
+        Ok(points)
     }
 
-    /// Returns the total number of points currently indexed.
+    /// Returns the number of stored points.
+    ///
+    /// A point that replaces one from an earlier memory segment is counted again, until the
+    /// segments are merged.
     #[must_use]
     pub fn point_count(&self) -> usize {
-        self.read_memory().points.values().map(BTreeMap::len).sum()
+        self.read_memory().points()
     }
 
     /// Returns the number of series.
     #[must_use]
     pub fn series_count(&self) -> usize {
-        self.read_memory().points.len()
+        self.read_memory().index.len()
     }
 
     /// Returns the number of distinct metrics.
     #[must_use]
     pub fn metric_count(&self) -> usize {
         self.read_memory().index.metric_count()
+    }
+
+    /// Estimates the memory used by all series and points, in bytes.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.read_memory().bytes()
     }
 
     /// Returns the active WAL path.
@@ -438,10 +435,23 @@ mod tests {
     use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{Engine, EngineError, IndexLimits, PreparedWrite, inspect_log, repair_log};
+    use super::{
+        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite, inspect_log,
+        repair_log,
+    };
 
     fn series(text: &str) -> SeriesKey {
         text.parse().unwrap()
+    }
+
+    fn series_limit(series: usize) -> EngineLimits {
+        EngineLimits {
+            series: IndexLimits {
+                series,
+                ..IndexLimits::default()
+            },
+            ..EngineLimits::default()
+        }
     }
 
     #[test]
@@ -748,11 +758,7 @@ mod tests {
     #[test]
     fn a_write_over_a_limit_is_refused_alone_and_leaves_nothing() {
         let directory = tempdir().unwrap();
-        let limits = IndexLimits {
-            series: 2,
-            ..IndexLimits::default()
-        };
-        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let engine = Engine::open_with_limits(directory.path(), series_limit(2)).unwrap();
         let point = |name| PreparedWrite::point(series(name), Point::new(100, 1.0)).unwrap();
         let too_many = ["b", "c"].map(|name| (series(name), Point::new(100, 1.0)));
 
@@ -775,11 +781,7 @@ mod tests {
 
         // The refused writes must not come back, and a lower limit must not prevent a restart.
         drop(engine);
-        let limits = IndexLimits {
-            series: 1,
-            ..IndexLimits::default()
-        };
-        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let engine = Engine::open_with_limits(directory.path(), series_limit(1)).unwrap();
         assert_eq!((engine.series_count(), engine.point_count()), (2, 2));
         engine.write(series("b"), &Point::new(200, 1.0)).unwrap();
         assert!(engine.write(series("c"), &Point::new(200, 1.0)).is_err());
@@ -789,11 +791,7 @@ mod tests {
     #[test]
     fn a_failed_commit_does_not_use_up_series_limits() {
         let directory = tempdir().unwrap();
-        let limits = IndexLimits {
-            series: 1,
-            ..IndexLimits::default()
-        };
-        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let engine = Engine::open_with_limits(directory.path(), series_limit(1)).unwrap();
         // This device accepts data but cannot be synchronized.
         let failing = Wal::open("/dev/null").unwrap();
         let working = std::mem::replace(&mut *engine.lock_wal(), failing);
@@ -803,5 +801,102 @@ mod tests {
         *engine.lock_wal() = working;
         engine.write(series("b"), &Point::new(100, 1.0)).unwrap();
         assert_eq!(engine.series_count(), 1);
+    }
+
+    #[test]
+    fn sustained_writes_stay_within_the_memory_limit() {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                total_bytes: 1024 * 1024,
+                segment_points: 10_000,
+                segment_bytes: 128 * 1024,
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let cpu = series("cpu");
+        let batch = |start: i64| {
+            let points = start..start + 500;
+            let records = points.map(|timestamp| (cpu.clone(), Point::new(timestamp, 1.0)));
+            PreparedWrite::batch(records).unwrap()
+        };
+
+        let mut written = 0;
+        let refused = loop {
+            // Several writes in one commit must not pass the limit together.
+            let results = engine
+                .commit((0..8).map(|index| batch(written + index * 500)).collect())
+                .unwrap();
+            let accepted = results.iter().take_while(|result| result.is_ok()).count();
+            written += i64::try_from(accepted).unwrap() * 500;
+            assert!(
+                engine.memory_bytes() <= limits.memory.total_bytes + limits.memory.segment_bytes
+            );
+            // Space is reserved generously, so the next commit can fit more after a refusal.
+            if accepted == 0 {
+                break results.into_iter().find_map(Result::err).unwrap();
+            }
+        };
+        assert_eq!(refused.code(), "MEMORY_LIMIT");
+        assert!(written > 20_000, "{written} points fit");
+
+        // Acknowledged points stay readable, and refused writes leave nothing behind.
+        let check = |engine: &Engine| {
+            let points = engine.range(&cpu, 0, i64::MAX).unwrap();
+            assert!(points.iter().map(|point| point.timestamp).eq(0..written));
+            let bytes = engine.memory_bytes();
+            for host in 0..2_000 {
+                let new = series(&format!(r#"new{{host="{host}"}}"#));
+                let records = (0..500).map(|timestamp| (new.clone(), Point::new(timestamp, 1.0)));
+                let error = engine.write_batch(records).unwrap_err();
+                assert_eq!(error.code(), "MEMORY_LIMIT");
+            }
+            assert_eq!((engine.series_count(), engine.memory_bytes()), (1, bytes));
+        };
+        check(&engine);
+        drop(engine);
+        let lower = EngineLimits {
+            memory: MemoryLimits {
+                total_bytes: 1024,
+                ..limits.memory
+            },
+            ..limits
+        };
+        check(&Engine::open_with_limits(directory.path(), lower).unwrap());
+    }
+
+    #[test]
+    fn reads_never_miss_points_while_segments_are_sealed() {
+        const POINTS: i64 = 3_000;
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_points: 70,
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let cpu = series("cpu");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for start in (0..POINTS).step_by(50) {
+                    let points = start..start + 50;
+                    engine
+                        .write_batch(points.map(|time| (cpu.clone(), Point::new(time, 1.0))))
+                        .unwrap();
+                }
+            });
+            let mut seen = 0;
+            while seen < POINTS {
+                let points = engine.range(&cpu, 0, POINTS).unwrap();
+                let now = i64::try_from(points.len()).unwrap();
+                assert!(points.iter().map(|point| point.timestamp).eq(0..now));
+                assert!(now >= seen && now % 50 == 0, "{now} points after {seen}");
+                seen = now;
+            }
+        });
+        assert_eq!(engine.point_count(), 3_000);
     }
 }

@@ -237,7 +237,8 @@ async fn labels_select_separate_series() {
         ]
     );
     let info = send(address, "INFO").await;
-    assert!(info.ends_with(" metrics=1 series=3 points=4"), "{info}");
+    assert!(info.contains(" metrics=1 series=3 memory_bytes="), "{info}");
+    assert!(info.ends_with(" points=4"), "{info}");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");

@@ -258,13 +258,17 @@ client_idle_timeout_ms = 60000
 max_series = 1000000
 max_series_per_metric = 100000
 max_values_per_label = 100000
+max_memory_bytes = 1073741824
+max_segment_points = 1000000
+max_segment_bytes = 67108864
 ```
 
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
 `NOVA_MAX_CONNECTIONS`, `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
-`NOVA_MAX_SERIES_PER_METRIC`, and `NOVA_MAX_VALUES_PER_LABEL`.
+`NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
+`NOVA_MAX_SEGMENT_POINTS`, and `NOVA_MAX_SEGMENT_BYTES`.
 
 ## Current protocol
 
@@ -274,7 +278,7 @@ environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
 | `WRITE <series> <timestamp-ms> <value>` | Durably write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Durably write multiple points as one atomic WAL frame |
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
-| `INFO` | Show version, build, and metric, series, and point counts |
+| `INFO` | Show version, build, metric, series, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
 `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
@@ -296,6 +300,11 @@ By default the server accepts 1,000,000 series, 100,000 of them for one metric, 
 values for one label name. A write that would create a series beyond that is refused, while existing
 series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
+
+Points and series can use about 1 GiB of memory (`max_memory_bytes`). Nova doesn't move points to disk
+segments yet, so once that is full every write is refused with `MEMORY_LIMIT`, and restarting doesn't
+free anything: raise the limit to continue. Reads keep working. The limit doesn't cover responses being
+built, so reading millions of points at once needs extra memory.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -321,6 +330,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RANGE` | A `RANGE` request had `start` greater than `end` |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](#configuration-file); nothing was written |
+| `MEMORY_LIMIT` | Memory is full; nothing was written |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |

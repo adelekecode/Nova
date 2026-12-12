@@ -124,12 +124,12 @@ Build the measurement system before optimizing the engine.
 Replace the per-point ordered-map baseline with a time-series-native memory layout.
 
 - [x] Stable series identity derived from metric name and canonical label set
-- [ ] Bounded mutable segments with configurable point and byte limits
-- [ ] Sequential timestamp and value buffers for cache locality
-- [ ] Explicit handling for late and out-of-order points
-- [ ] Segment sealing and immutable handoff
-- [ ] Per-series and global memory accounting
-- [ ] Backpressure rather than unbounded queues
+- [x] Bounded mutable segments with configurable point and byte limits
+- [x] Sequential timestamp and value buffers for cache locality
+- [x] Explicit handling for late and out-of-order points
+- [x] Segment sealing and immutable handoff
+- [~] Per-series and global memory accounting
+- [x] Backpressure rather than unbounded queues
 - [ ] Configurable durability modes: always-sync, group commit, and explicitly unsafe modes
 - [x] Group commit that shares each sync without adding a delay
 - [ ] Single logical command executor benchmarked against sharded alternatives

@@ -511,6 +511,7 @@ dependencies = [
  "nova-index",
  "nova-storage",
  "nova-types",
+ "proptest",
  "tempfile",
  "thiserror",
 ]
