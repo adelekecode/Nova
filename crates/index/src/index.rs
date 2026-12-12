@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use nova_types::{MetricName, SeriesId, SeriesKey};
 
-use crate::{IndexError, postings::Postings};
+use crate::{IndexError, memory, postings::Postings};
 
 /// Removed series that are always tolerated before [`SeriesIndex::remove`] compacts.
 const MIN_TOMBSTONES: usize = 1024;
@@ -12,7 +12,7 @@ const MIN_TOMBSTONES: usize = 1024;
 /// How many series an index accepts. Removed series do not count.
 ///
 /// The limits do not consider the size of labels. A series with the most and longest labels takes
-/// more than 10 KiB, so [`SeriesIndex::memory_bytes`] should be watched as well.
+/// more than 10 KiB, so [`SeriesIndex::approximate_bytes`] should be limited as well.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexLimits {
     /// Series in total.
@@ -66,6 +66,8 @@ pub struct SeriesIndex {
     pub(crate) labels: HashMap<String, Label>,
     /// Removed series that may still be in posting lists.
     pub(crate) tombstones: usize,
+    /// Estimated size of everything the tables above refer to, without the tables themselves.
+    pub(crate) content_bytes: usize,
 }
 
 /// The series that have one label name.
@@ -133,6 +135,7 @@ impl SeriesIndex {
             return false;
         };
         self.ids.remove(&key);
+        self.content_bytes = self.content_bytes.saturating_sub(memory::key_bytes(&key));
         if let Some(postings) = self.metrics.get_mut(&key.metric) {
             postings.remove_one();
         }
@@ -158,6 +161,7 @@ impl SeriesIndex {
         self.ids.shrink_to_fit();
         self.keys.shrink_to_fit();
         self.tombstones = 0;
+        self.recount_bytes();
     }
 
     /// Returns the number of series, not counting removed ones.
@@ -180,6 +184,7 @@ impl SeriesIndex {
 
     /// Adds a series that does not exist yet, under an identifier no lower than `next_id`.
     pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) {
+        self.content_bytes += self.growth_bytes(&key);
         self.metrics.entry(key.metric.clone()).or_default().push(id);
         for (name, value) in key.labels.iter() {
             let label = self.labels.entry(name.to_owned()).or_default();

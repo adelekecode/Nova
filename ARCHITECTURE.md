@@ -36,8 +36,15 @@ index, and then acknowledges them all. This is group commit: writes that arrive 
 synchronization share the next. The writer never waits for more writes, so grouping adds no delay
 of its own. If a group fails, all of it is rolled back and every write in it is refused.
 
-Startup replays valid WAL frames to rebuild the index. Range reads come from per-series ordered maps
-and do not wait for a synchronization in progress.
+Startup replays valid WAL frames to rebuild the index. Range reads come from memory and do
+not wait for a synchronization in progress.
+
+Points in memory are divided into segments. New points go to the active segment, where each series has
+a column of timestamps and one of values. A point older than the newest of its series goes to a small
+ordered map instead, so it never has to move the points after it. Once the active segment holds 1,000,000
+points or 64 MiB, it is sealed: it never changes again, and reads use it without a lock. When the same
+timestamp is in several segments, the newest segment wins. Sealed segments will be written to disk;
+until then they stay in memory, and writes are refused once the total limit is reached.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
 best scheduling model.

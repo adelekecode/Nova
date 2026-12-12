@@ -2,12 +2,16 @@
 
 use std::collections::HashMap;
 
-use nova_types::SeriesKey;
+use nova_types::{SeriesId, SeriesKey};
 
 use crate::{SeriesIndex, postings::Postings};
 
 /// Allocators hand out memory in steps of about this many bytes.
 const ALLOCATION_STEP: usize = 16;
+/// What one more series adds to a posting list, with the unused space of a growing list.
+const POSTING_BYTES: usize = 2 * size_of::<SeriesId>();
+/// The smallest allocation of a posting list.
+const FIRST_POSTING_BYTES: usize = 4 * size_of::<SeriesId>();
 
 impl SeriesIndex {
     /// Estimates the memory the index uses, in bytes.
@@ -34,16 +38,53 @@ impl SeriesIndex {
                         .sum::<usize>()
             })
             .sum();
-        let tables = table_bytes(&self.ids)
+        series + metrics + labels + self.own_table_bytes()
+    }
+
+    /// Estimates the memory the index uses, in bytes, without visiting every series.
+    ///
+    /// This is less exact than [`SeriesIndex::memory_bytes`], but fast enough for every write.
+    #[must_use]
+    pub fn approximate_bytes(&self) -> usize {
+        self.content_bytes + self.own_table_bytes()
+    }
+
+    /// Estimates what adding a series does to `content_bytes`.
+    pub(crate) fn growth_bytes(&self, key: &SeriesKey) -> usize {
+        let metric = if self.metrics.contains_key(&key.metric) {
+            POSTING_BYTES
+        } else {
+            allocated(key.metric.as_str().len()) + FIRST_POSTING_BYTES
+        };
+        let labels = key.labels.iter().map(|(name, value)| {
+            let label = self.labels.get(name);
+            let name_bytes = label.map_or(allocated(name.len()), |_| 0);
+            let value_bytes = if label.is_some_and(|label| label.values.contains_key(value)) {
+                POSTING_BYTES
+            } else {
+                let entry = 2 * (size_of::<(String, Postings)>() + 1);
+                entry + allocated(value.len()) + FIRST_POSTING_BYTES
+            };
+            name_bytes + POSTING_BYTES + value_bytes
+        });
+        key_bytes(key) + metric + labels.sum::<usize>()
+    }
+
+    /// Replaces the running estimate with an exact sum.
+    pub(crate) fn recount_bytes(&mut self) {
+        self.content_bytes = self.memory_bytes() - self.own_table_bytes();
+    }
+
+    fn own_table_bytes(&self) -> usize {
+        table_bytes(&self.ids)
             + table_bytes(&self.keys)
             + table_bytes(&self.metrics)
-            + table_bytes(&self.labels);
-        series + metrics + labels + tables
+            + table_bytes(&self.labels)
     }
 }
 
 /// A key as it is shared by both lookup tables, with its two reference counts.
-fn key_bytes(key: &SeriesKey) -> usize {
+pub fn key_bytes(key: &SeriesKey) -> usize {
     let labels = key.labels.iter();
     allocated(2 * size_of::<usize>() + size_of::<SeriesKey>())
         + allocated(key.metric.as_str().len())
@@ -97,5 +138,41 @@ mod tests {
         index.compact();
         let compacted = index.memory_bytes();
         assert!(compacted < full / 5, "{compacted} of {full}");
+    }
+
+    #[test]
+    fn running_estimate_stays_close_to_the_exact_sum() {
+        let mut index = SeriesIndex::default();
+        let mut ids = Vec::new();
+        let check = |index: &SeriesIndex| {
+            let (exact, estimate) = (index.memory_bytes(), index.approximate_bytes());
+            assert!(
+                (exact * 3 / 4..=exact * 3 / 2).contains(&estimate),
+                "{estimate} of {exact} for {} series",
+                index.len()
+            );
+        };
+        for series in 0..20_000 {
+            let metric = MetricName::new(format!("metric-{}", series % 7)).unwrap();
+            let labels = LabelSet::new([
+                ("host", format!("web-{}", series / 10)),
+                ("pod", series.to_string()),
+                ("region", format!("eu-{}", series % 3)),
+            ])
+            .unwrap();
+            ids.push(
+                index
+                    .get_or_create(&SeriesKey::new(metric, labels))
+                    .unwrap(),
+            );
+            if series % 997 == 996 {
+                check(&index);
+            }
+        }
+        for id in &ids[1_000..] {
+            index.remove(*id);
+        }
+        index.compact();
+        check(&index);
     }
 }

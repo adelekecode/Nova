@@ -45,6 +45,15 @@ struct Arguments {
     /// Maximum number of distinct values of one label name.
     #[arg(long)]
     max_values_per_label: Option<usize>,
+    /// Approximate bytes of memory for points and series. Writes that need more are refused.
+    #[arg(long)]
+    max_memory_bytes: Option<usize>,
+    /// Points after which a memory segment is sealed.
+    #[arg(long)]
+    max_segment_points: Option<usize>,
+    /// Bytes after which a memory segment is sealed.
+    #[arg(long)]
+    max_segment_bytes: Option<usize>,
     /// Suppress the startup banner.
     #[arg(long)]
     no_banner: bool,
@@ -82,6 +91,9 @@ async fn main() -> anyhow::Result<ExitCode> {
             max_series: arguments.max_series,
             max_series_per_metric: arguments.max_series_per_metric,
             max_values_per_label: arguments.max_values_per_label,
+            max_memory_bytes: arguments.max_memory_bytes,
+            max_segment_points: arguments.max_segment_points,
+            max_segment_bytes: arguments.max_segment_bytes,
         },
     )?;
     if let Some(Command::Repair { apply }) = arguments.command {
@@ -91,7 +103,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
     let engine =
-        Engine::open_with_limits(&config.data_dir, config.series_limits).map_err(|error| {
+        Engine::open_with_limits(&config.data_dir, config.engine_limits).map_err(|error| {
             let damaged = error.is_log_damage();
             let error = anyhow::Error::new(error).context("failed to open Nova engine");
             if damaged {
