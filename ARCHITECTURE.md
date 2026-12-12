@@ -193,7 +193,8 @@ crates/
 ├── compression   Timestamp, value, and metadata codecs
 ├── replication   Log streaming, replica state, snapshots, and failover primitives
 ├── types         Shared domain types and validation
-└── cli           User and operator command-line client
+├── cli           User and operator command-line client
+└── bench         Write-load generator and microbenchmarks
 ```
 
 Future query, index, metrics, and client crates should be introduced when real implementations

@@ -302,7 +302,8 @@ crates/
 ├── compression     Timestamp, value, and metadata codecs
 ├── replication     Replication and failover primitives
 ├── types           Shared domain types and validation
-└── cli             User and operator command-line client
+├── cli             User and operator command-line client
+└── bench           Write-load generator and microbenchmarks
 ```
 
 The crates are separated around architectural boundaries so storage formats, scheduling, and

@@ -1,7 +1,19 @@
 # Nova benchmarks
 
-This directory will contain reproducible microbenchmarks, workload generators, dataset fixtures,
-and end-to-end comparison harnesses.
+This directory holds published results. The tools that produce them live in `crates/bench`:
+
+- `cargo run --release -p nova-bench` measures acknowledged write throughput and latency over TCP. By
+  default it starts a temporary server on an empty database; `--address` targets a running one, and
+  `--json` saves the results. See `--help` for client counts, batch sizes, and durations.
+- `cargo bench -p nova-bench` times each stage of a durable write separately.
+
+Dataset fixtures, read workloads, and comparison harnesses are still to come.
+
+## Results
+
+- [2026-12-12: write baseline](results/2026-12-12-write-baseline/README.md)
+
+## Publishing results
 
 Every published result must record:
 

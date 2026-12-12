@@ -13,6 +13,8 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    // HEAD itself only changes on a branch switch, while its log also changes on every commit.
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
 }
 
 fn git_sha() -> String {
