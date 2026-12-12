@@ -7,6 +7,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Mutex, oneshot},
+    time::timeout,
 };
 
 async fn start_server() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -67,6 +68,81 @@ async fn send_all(address: SocketAddr, commands: &[&str]) -> Vec<String> {
     responses
 }
 
+/// Stores enough points that unread `RANGE` responses quickly fill the socket buffers.
+async fn store_large_series(address: SocketAddr) {
+    let batches: Vec<_> = (0..20)
+        .map(|batch| {
+            (0..40).fold("BATCH".to_owned(), |command, index| {
+                format!("{command} big {} 1.5", batch * 40 + index)
+            })
+        })
+        .collect();
+    let commands: Vec<_> = batches.iter().map(String::as_str).collect();
+    assert!(
+        send_all(address, &commands)
+            .await
+            .iter()
+            .all(|response| response == "OK")
+    );
+}
+
+/// Sends requests without reading any response until the connection fails.
+async fn request_without_reading(stream: &mut TcpStream) -> std::io::Error {
+    loop {
+        if let Err(error) = stream.write_all(b"RANGE big 0 999999\n").await {
+            return error;
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_is_not_blocked_by_a_client_that_stops_reading() {
+    let limits = ServerLimits {
+        shutdown_grace: Duration::from_millis(100),
+        ..ServerLimits::default()
+    };
+    let (address, shutdown, server) = start_server_with_limits(limits).await;
+    store_large_series(address).await;
+    let mut stream = TcpStream::connect(address).await.expect("connect client");
+
+    // Requests stall only once the server is stuck writing a response.
+    while timeout(
+        Duration::from_millis(500),
+        stream.write_all(b"RANGE big 0 999999\n"),
+    )
+    .await
+    .is_ok()
+    {}
+
+    shutdown.send(()).expect("send shutdown");
+    timeout(Duration::from_secs(10), server)
+        .await
+        .expect("shutdown finishes while the client is still connected")
+        .expect("server task");
+}
+
+#[tokio::test]
+async fn closes_clients_that_stop_reading_responses() {
+    let limits = ServerLimits {
+        client_idle_timeout: Duration::from_millis(200),
+        ..ServerLimits::default()
+    };
+    let (address, shutdown, server) = start_server_with_limits(limits).await;
+    store_large_series(address).await;
+    let mut stream = TcpStream::connect(address).await.expect("connect client");
+
+    timeout(
+        Duration::from_secs(20),
+        request_without_reading(&mut stream),
+    )
+    .await
+    .expect("server closes the stalled connection");
+    assert_eq!(send(address, "PING").await, "PONG");
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
 #[tokio::test]
 async fn serves_real_tcp_commands() {
     let (address, shutdown, server) = start_server().await;
@@ -119,6 +195,12 @@ async fn reports_structured_errors_over_tcp() {
     assert_eq!(
         send(address, "NOPE").await,
         "ERR UNKNOWN_COMMAND unknown command"
+    );
+    let oversized_batch = format!("BATCH{}", " cpu.usage 100 1.5".repeat(38));
+    assert_eq!(
+        send(address, &oversized_batch).await,
+        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 1024 encoded bytes; split it into \
+         smaller batches"
     );
 
     shutdown.send(()).expect("send shutdown");

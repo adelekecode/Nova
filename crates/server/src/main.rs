@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
@@ -28,7 +28,8 @@ struct Arguments {
     /// Maximum accepted request line length, in bytes.
     #[arg(long)]
     max_request_bytes: Option<usize>,
-    /// Maximum time a client can stay connected without completing a request line, in milliseconds.
+    /// Maximum time a client can stay connected without completing a request line or accepting
+    /// response data, in milliseconds.
     #[arg(long)]
     client_idle_timeout_ms: Option<u64>,
     /// Suppress the startup banner.
@@ -54,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
             client_idle_timeout_ms: arguments.client_idle_timeout_ms,
         },
     )?;
+    // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
+    let shutdown = shutdown_signal()?;
     let engine = Arc::new(Mutex::new(
         Engine::open(&config.data_dir).context("failed to open Nova engine")?,
     ));
@@ -66,10 +69,35 @@ async fn main() -> anyhow::Result<()> {
     }
     info!(address = %config.listen, data_dir = %config.data_dir.display(), "Nova is ready");
 
-    serve_with_limits_until_shutdown(listener, engine, config.limits, async {
+    serve_with_limits_until_shutdown(listener, engine, config.limits, shutdown).await
+}
+
+/// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container
+/// runtimes send to stop a process.
+#[cfg(unix)]
+fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt =
+        signal(SignalKind::interrupt()).context("failed to listen for interrupt signal")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("failed to listen for termination signal")?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    })
+}
+
+/// Returns a future that resolves on Ctrl-C.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>> {
+    Ok(async {
         tokio::signal::ctrl_c()
             .await
             .context("failed to listen for shutdown signal")
     })
-    .await
 }

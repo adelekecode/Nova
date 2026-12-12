@@ -224,6 +224,9 @@ Only one server can use a data directory at a time. Nova locks it through a `nov
 second server pointed at the same directory exits with an error. The lock is released when the
 process ends, even after a crash, so a leftover `nova.lock` is harmless and never needs deleting.
 
+Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
+ones up to five seconds to finish, then performs a final flush and exits.
+
 `nova-server` can also read a TOML config file:
 
 ```toml
@@ -256,8 +259,8 @@ interfaces will be evaluated in later milestones.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes, WAL
 frame payloads are capped at 1,024 bytes, request lines are capped at 8,192 bytes, the server
-allows up to 1,024 active TCP connections, and idle clients are closed after 60 seconds without a
-complete request line.
+allows up to 1,024 active TCP connections, and clients are closed after 60 seconds without a
+complete request line or without accepting any of a pending response.
 
 `WRITE` is an upsert keyed on `(metric, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -266,7 +269,8 @@ timestamp order regardless of the order they were written or replayed from the W
 
 `BATCH` validates every point before execution, persists the batch in one checksummed WAL frame,
 and makes the points visible only after that frame is durable. Duplicate `(metric, timestamp)` pairs
-inside a batch use the last value in command order.
+inside a batch use the last value in command order. A batch must fit in one 1,024-byte frame, where
+each point takes 18 bytes plus its metric name: about 37 points with 9-character names.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
 identifier that a client can match on without parsing the human-readable message:
@@ -278,6 +282,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
 | `INVALID_NUMBER` | A timestamp or value argument couldn't be parsed |
 | `INVALID_RANGE` | A `RANGE` request had `start` greater than `end` |
+| `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |

@@ -37,6 +37,12 @@ pub enum WalError {
     /// A frame failed validation.
     #[error("corrupt WAL frame: {0}")]
     Corrupt(&'static str),
+    /// A batch does not fit in one frame. Nothing was written.
+    #[error(
+        "batch exceeds the maximum of {} encoded bytes; split it into smaller batches",
+        MAX_PAYLOAD_BYTES
+    )]
+    BatchTooLarge,
     /// A recovered metric was invalid.
     #[error("corrupt WAL frame: invalid metric name")]
     InvalidMetric,
@@ -51,6 +57,7 @@ impl WalError {
         match self {
             Self::Io(_) => "IO",
             Self::Corrupt(_) => "CORRUPT",
+            Self::BatchTooLarge => "BATCH_TOO_LARGE",
             Self::InvalidMetric => "INVALID_METRIC",
         }
     }
@@ -96,18 +103,19 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// Returns an error if the records cannot be encoded, written, or synchronized.
+    /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame, or another
+    /// error if the records cannot be encoded, written, or synchronized.
     pub fn append_batch(&mut self, records: &[WalRecord]) -> Result<(), WalError> {
         let payload = encode_batch(records)?;
         self.append_payload(&payload)
     }
 
     fn append_payload(&mut self, payload: &[u8]) -> Result<(), WalError> {
-        let payload_len =
-            u32::try_from(payload.len()).map_err(|_| WalError::Corrupt("frame too large"))?;
-        if payload_len > MAX_PAYLOAD_BYTES {
-            return Err(WalError::Corrupt("payload exceeds limit"));
-        }
+        // A single record always fits, so only a batch can exceed the limit.
+        let payload_len = u32::try_from(payload.len())
+            .ok()
+            .filter(|&len| len <= MAX_PAYLOAD_BYTES)
+            .ok_or(WalError::BatchTooLarge)?;
 
         let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
         frame.extend_from_slice(&MAGIC);
@@ -262,7 +270,7 @@ fn encode_record(metric: &MetricName, point: &Point) -> Result<Vec<u8>, WalError
 }
 
 fn encode_batch(records: &[WalRecord]) -> Result<Vec<u8>, WalError> {
-    let count = u16::try_from(records.len()).map_err(|_| WalError::Corrupt("batch too large"))?;
+    let count = u16::try_from(records.len()).map_err(|_| WalError::BatchTooLarge)?;
     let mut payload = Vec::with_capacity(4 + records.len() * 18);
     payload.extend_from_slice(&BATCH_MARKER);
     payload.extend_from_slice(&count.to_le_bytes());
@@ -539,6 +547,7 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(WalError::Corrupt("bad frame").code(), "CORRUPT");
+        assert_eq!(WalError::BatchTooLarge.code(), "BATCH_TOO_LARGE");
         assert_eq!(WalError::InvalidMetric.code(), "INVALID_METRIC");
         let io_error = std::io::Error::other("disk full");
         assert_eq!(WalError::Io(io_error).code(), "IO");
@@ -580,6 +589,25 @@ mod tests {
 
         let records = Wal::replay(path).unwrap();
         assert_eq!(records, vec![first, second]);
+    }
+
+    #[test]
+    fn oversized_batch_is_rejected_without_writing() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let record = WalRecord {
+            metric: MetricName::new("cpu.usage").unwrap(),
+            point: Point::new(100, 1.5),
+        };
+        let mut wal = Wal::open(&path).unwrap();
+
+        // Each record takes 27 bytes after a 4-byte batch header, so 37 fit in 1,024 bytes.
+        let error = wal.append_batch(&vec![record.clone(); 38]).unwrap_err();
+        assert!(matches!(error, WalError::BatchTooLarge));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        wal.append_batch(&vec![record; 37]).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 37);
     }
 
     #[test]

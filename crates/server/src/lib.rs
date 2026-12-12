@@ -14,7 +14,7 @@ use nova_protocol::{Command, parse};
 use nova_types::Point;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Mutex, watch},
     task::JoinSet,
@@ -43,6 +43,8 @@ pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 pub const MAX_CONNECTIONS: usize = 1024;
 /// Maximum time a client can stay connected without completing a request line, in milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
+/// Maximum time shutdown waits for active connections to finish, in milliseconds.
+pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
 
 /// Runtime limits for the TCP server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,8 +53,11 @@ pub struct ServerLimits {
     pub max_connections: usize,
     /// Maximum accepted request line length, in bytes.
     pub max_request_bytes: usize,
-    /// Maximum time a client can stay connected without completing a request line.
+    /// Maximum time a client can stay connected without completing a request line, or without
+    /// accepting any bytes of a pending response.
     pub client_idle_timeout: Duration,
+    /// Maximum time shutdown waits for active connections before closing them.
+    pub shutdown_grace: Duration,
 }
 
 /// Complete runtime configuration for `nova-server`.
@@ -126,6 +131,7 @@ impl Default for ServerLimits {
             max_connections: MAX_CONNECTIONS,
             max_request_bytes: MAX_REQUEST_BYTES,
             client_idle_timeout: Duration::from_millis(CLIENT_IDLE_TIMEOUT_MS),
+            shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
         }
     }
 }
@@ -307,6 +313,9 @@ pub async fn serve_until_shutdown(
 /// Accepts TCP connections with explicit runtime limits until the supplied shutdown future
 /// resolves.
 ///
+/// Connections still active after [`ServerLimits::shutdown_grace`] are closed, so a client that
+/// stops reading cannot block shutdown.
+///
 /// # Errors
 ///
 /// Returns an error if accepting a connection fails or the shutdown future reports an error.
@@ -361,8 +370,18 @@ pub async fn serve_with_limits_until_shutdown(
     }
 
     let _ = shutdown_sender.send(true);
-    while let Some(connection) = connections.join_next().await {
-        log_connection_result(connection);
+    let drained = timeout(limits.shutdown_grace, async {
+        while let Some(connection) = connections.join_next().await {
+            log_connection_result(connection);
+        }
+    })
+    .await;
+    if drained.is_err() {
+        warn!(
+            connections = connections.len(),
+            "closing connections that did not finish before the shutdown deadline"
+        );
+        connections.shutdown().await;
     }
 
     engine
@@ -415,9 +434,10 @@ async fn handle_connection(
             line = timeout(client_idle_timeout, read_line_limited(&mut reader, max_request_bytes)) => {
                 match line {
                     Ok(Ok(ReadLine::Line(line))) => {
-                        let response = execute(&line, &engine).await;
-                        writer.write_all(response.as_bytes()).await?;
-                        writer.write_all(b"\n").await?;
+                        let mut response = execute(&line, &engine).await;
+                        response.push('\n');
+                        write_response(&mut writer, response.as_bytes(), client_idle_timeout)
+                            .await?;
                     }
                     Ok(Ok(ReadLine::TooLarge)) => {
                         writer
@@ -456,6 +476,32 @@ async fn handle_connection(
             }
         }
     }
+}
+
+/// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
+///
+/// The timeout restarts whenever the client makes progress, so a slow reader of a large response
+/// is not cut off.
+async fn write_response(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut response: &[u8],
+    stall_timeout: Duration,
+) -> anyhow::Result<()> {
+    while !response.is_empty() {
+        let written = timeout(stall_timeout, writer.write(response))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "client accepted no response data for {} ms",
+                    stall_timeout.as_millis()
+                )
+            })??;
+        if written == 0 {
+            return Err(io::Error::from(ErrorKind::WriteZero).into());
+        }
+        response = &response[written..];
+    }
+    Ok(())
 }
 
 enum ReadLine {
@@ -618,6 +664,7 @@ mod tests {
                     max_connections: 20,
                     max_request_bytes: 300,
                     client_idle_timeout: Duration::from_millis(2_000),
+                    ..ServerLimits::default()
                 },
             }
         );
