@@ -1,0 +1,230 @@
+//! The store: commits, recovery after interruptions, and damage to the manifest.
+
+use std::{fs, path::Path, sync::Arc};
+
+use nova_storage::{Segment, SegmentStore, StorageError};
+use tempfile::tempdir;
+
+use crate::layout::{
+    self, SMALLEST, Series, assert_holds, key, names, points, sample, write_segment,
+};
+
+const FIRST: &str = "00000000000000000001.seg";
+const SECOND: &str = "00000000000000000002.seg";
+
+fn one_point(value: f64) -> Vec<Series> {
+    vec![(key("cpu.usage", &[]), vec![points(&[(1, value)])])]
+}
+
+fn paths(segments: &[Arc<Segment>]) -> Vec<&Path> {
+    segments.iter().map(|segment| segment.path()).collect()
+}
+
+#[test]
+fn committed_segments_are_live_after_reopening() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("data/segments");
+    let mut store = SegmentStore::open(&path).unwrap();
+    assert_eq!((store.generation(), store.first_log()), (0, 0));
+
+    let first = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    let second = Arc::new(write_segment(&mut store, &one_point(2.0)));
+    // Commit order decides which segment wins, not the order of creation.
+    store.commit(&[second], 1).unwrap();
+    store.commit(&[first], 2).unwrap();
+    let expected = [path.join(SECOND), path.join(FIRST)];
+    assert_eq!(paths(store.segments()), expected);
+    drop(store);
+
+    let store = SegmentStore::open(&path).unwrap();
+    assert_eq!((store.generation(), store.first_log()), (2, 2));
+    assert_eq!(paths(store.segments()), expected);
+    assert_holds(&store.segments()[0], &one_point(2.0));
+    assert_holds(&store.segments()[1], &one_point(1.0));
+    assert!(store.orphans().is_empty());
+}
+
+#[test]
+fn a_segment_appears_only_once_it_is_finished() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+
+    let mut writer = store.create_segment().unwrap();
+    let series = sample();
+    writer
+        .add_series(&series[0].0, series[0].1.concat())
+        .unwrap();
+    let temporary = format!("{FIRST}.tmp");
+    assert_eq!(names(directory.path()), [&temporary[..], "MANIFEST"]);
+    drop(writer);
+    assert_eq!(names(directory.path()), ["MANIFEST"]);
+
+    write_segment(&mut store, &series);
+    assert_eq!(names(directory.path()), [SECOND, "MANIFEST"]);
+}
+
+#[test]
+fn traces_of_a_crash_before_the_commit_are_ignored() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let live = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[live], 1).unwrap();
+    drop(store);
+
+    // A crash while writing a segment leaves any prefix of it under a temporary name, a crash
+    // before the commit leaves a complete one, and a crash during it leaves part of a manifest.
+    let segment = layout::segment(&sample(), &SMALLEST);
+    let partial = directory.path().join("00000000000000000007.seg.tmp");
+    let uncommitted = directory.path().join("00000000000000000005.seg");
+    fs::write(&uncommitted, &segment).unwrap();
+    fs::write(directory.path().join("MANIFEST.tmp"), b"NVMF").unwrap();
+    fs::write(directory.path().join("notes.txt"), b"not ours").unwrap();
+    for len in 0..=segment.len() {
+        fs::write(&partial, &segment[..len]).unwrap();
+        let store = SegmentStore::open(directory.path()).unwrap();
+        assert_eq!(paths(store.segments()), [directory.path().join(FIRST)]);
+        assert_eq!(store.first_log(), 1);
+        assert_eq!(store.orphans(), [uncommitted.clone(), partial.clone()]);
+    }
+
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    // Neither an orphan's name nor a lower one is used again.
+    let next = Arc::new(write_segment(&mut store, &one_point(2.0)));
+    assert!(next.path().ends_with("00000000000000000008.seg"));
+    store.remove_orphans().unwrap();
+    assert!(store.orphans().is_empty());
+    // The new segment was not an orphan, although it was not committed yet either.
+    store.commit(&[next], 2).unwrap();
+    assert_eq!(
+        names(directory.path()),
+        [FIRST, "00000000000000000008.seg", "MANIFEST", "notes.txt"]
+    );
+    assert_eq!(
+        SegmentStore::open(directory.path())
+            .unwrap()
+            .segments()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_failed_commit_changes_nothing_and_can_be_repeated() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+
+    // A directory in the way makes it impossible to write the new manifest.
+    let obstacle = directory.path().join("MANIFEST.tmp");
+    fs::create_dir(&obstacle).unwrap();
+    let error = store.commit(&[Arc::clone(&segment)], 1).unwrap_err();
+    assert_eq!(error.code(), "IO");
+    assert_eq!((store.generation(), store.first_log()), (0, 0));
+    assert!(store.segments().is_empty());
+    let reopened = SegmentStore::open(directory.path()).unwrap();
+    assert!(reopened.segments().is_empty());
+    assert_eq!(reopened.orphans(), [segment.path()]);
+
+    fs::remove_dir(&obstacle).unwrap();
+    store.commit(&[segment], 1).unwrap();
+    let reopened = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.segments().len(), 1);
+}
+
+#[test]
+fn invalid_commits_are_rejected() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path().join("ours")).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[Arc::clone(&segment)], 5).unwrap();
+
+    let mut other = SegmentStore::open(directory.path().join("theirs")).unwrap();
+    let foreign = Arc::new(write_segment(&mut other, &one_point(1.0)));
+    for (segments, first_log) in [(vec![], 4), (vec![segment], 5), (vec![foreign], 5)] {
+        let error = store.commit(&segments, first_log).unwrap_err();
+        assert_eq!(error.code(), "INVALID_INPUT", "{error}");
+    }
+    assert_eq!((store.generation(), store.segments().len()), (1, 1));
+}
+
+#[test]
+fn an_existing_segment_is_never_replaced() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let mut writer = store.create_segment().unwrap();
+    writer
+        .add_series(&key("a", &[]), points(&[(1, 1.0)]))
+        .unwrap();
+    fs::write(directory.path().join(FIRST), b"existing").unwrap();
+
+    assert_eq!(writer.finish().unwrap_err().code(), "INVALID_INPUT");
+    assert_eq!(fs::read(directory.path().join(FIRST)).unwrap(), b"existing");
+    assert_eq!(names(directory.path()), [FIRST, "MANIFEST"]);
+}
+
+#[test]
+fn missing_files_are_errors() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[segment], 1).unwrap();
+    drop(store);
+    let segment = directory.path().join(FIRST);
+
+    fs::rename(&segment, directory.path().join("elsewhere")).unwrap();
+    let error = SegmentStore::open(directory.path()).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::MissingSegment(path) if *path == segment),
+        "{error}"
+    );
+
+    fs::rename(directory.path().join("elsewhere"), &segment).unwrap();
+    fs::remove_file(directory.path().join("MANIFEST")).unwrap();
+    let error = SegmentStore::open(directory.path()).unwrap_err();
+    assert_eq!(error.code(), "MISSING_MANIFEST");
+    assert_eq!(names(directory.path()), [FIRST]);
+}
+
+#[test]
+fn damage_to_any_byte_of_the_manifest_is_reported() {
+    let directory = tempdir().unwrap();
+    for name in [FIRST, SECOND] {
+        let segment = layout::segment(&sample(), &SMALLEST);
+        fs::write(directory.path().join(name), segment).unwrap();
+    }
+    let path = directory.path().join("MANIFEST");
+    let intact = layout::manifest(9, 3, &[1, 2]);
+    let assert_damaged = |contents: &[u8], case: &str| {
+        fs::write(&path, contents).unwrap();
+        let error = SegmentStore::open(directory.path()).unwrap_err();
+        assert_eq!(error.code(), "CORRUPT", "{case}: {error}");
+        assert!(error.to_string().contains("MANIFEST"), "{case}: {error}");
+        assert_eq!(fs::read(&path).unwrap(), contents, "{case}");
+    };
+
+    for position in 0..intact.len() {
+        for mask in [0x01, 0x80, 0xFF] {
+            let mut damaged = intact.clone();
+            damaged[position] ^= mask;
+            assert_damaged(&damaged, &format!("byte {position}"));
+        }
+        assert_damaged(&intact[..position], &format!("length {position}"));
+    }
+    assert_damaged(&[&intact[..], &[0]].concat(), "extended");
+    assert_damaged(&layout::manifest(9, 3, &[1, 1]), "listed twice");
+
+    fs::write(&path, &intact).unwrap();
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!((store.generation(), store.first_log()), (9, 3));
+    assert_eq!(store.segments().len(), 2);
+}
+
+#[test]
+fn manifests_of_newer_versions_are_refused() {
+    let directory = tempdir().unwrap();
+    let mut contents = layout::manifest(1, 0, &[]);
+    contents[..layout::HEADER_BYTES].copy_from_slice(&layout::header(*b"NVMF", 2));
+    fs::write(directory.path().join("MANIFEST"), contents).unwrap();
+    let error = SegmentStore::open(directory.path()).unwrap_err();
+    assert_eq!(error.code(), "UNSUPPORTED_VERSION");
+}

@@ -1,0 +1,246 @@
+//! Random queries over random data, compared with the reference executor.
+
+use nova_query::{Aggregation, Function, Limits, Operation, SeriesResult};
+use proptest::{
+    collection::{btree_map, vec},
+    option,
+    prelude::*,
+    sample::select,
+};
+
+use crate::{
+    reference,
+    support::{TestChunk, TestSeries, TestSource, key, query, run, run_with},
+};
+
+/// Data is placed around one of these, so that buckets and ranges near the limits are covered.
+const CENTERS: [i64; 3] = [0, i64::MIN + 100, i64::MAX - 100];
+
+/// Values whose sums are exact in any order, so that results can be compared exactly.
+fn value() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        40 => (-400_i32..400).prop_map(|quarters| f64::from(quarters) / 4.0),
+        1 => select(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0]),
+    ]
+}
+
+/// A short chunk, so that some chunks overlap and others do not.
+fn chunk(center: i64) -> impl Strategy<Value = TestChunk> {
+    (
+        -60_i64..50,
+        btree_map(0_i64..10, value(), 1..8),
+        any::<bool>(),
+    )
+        .prop_map(move |(start, points, with_statistics)| {
+            let points: Vec<(i64, f64)> = points
+                .into_iter()
+                .map(|(offset, value)| (center + start + offset, value))
+                .collect();
+            let chunk = TestChunk::new(&points);
+            if with_statistics {
+                chunk.with_statistics()
+            } else {
+                chunk
+            }
+        })
+}
+
+/// Up to five series, each with its own host and some with a region.
+fn series(center: i64) -> impl Strategy<Value = Vec<TestSeries>> {
+    let region = select(vec![None, Some("af"), Some("eu")]);
+    vec((region, vec(chunk(center), 0..7)), 0..6).prop_map(|series| {
+        (0..)
+            .zip(series)
+            .map(|(number, (region, chunks))| {
+                let host = format!("host-{number}");
+                let labels: Vec<(&str, &str)> = [("host", host.as_str())]
+                    .into_iter()
+                    .chain(region.map(|region| ("region", region)))
+                    .collect();
+                (key(&labels), chunks)
+            })
+            .collect()
+    })
+}
+
+fn operation() -> impl Strategy<Value = Operation> {
+    let function = select(vec![
+        Function::Min,
+        Function::Max,
+        Function::Sum,
+        Function::Count,
+        Function::Avg,
+        Function::Rate,
+    ]);
+    let width = prop_oneof![8 => 1_i64..40, 1 => select(vec![i64::MAX - 50, i64::MAX])];
+    let labels = select(vec![
+        vec![],
+        vec!["region".to_owned()],
+        vec!["region".to_owned(), "host".to_owned()],
+        vec!["rack".to_owned()],
+    ]);
+    let aggregate = (function, option::of(width), option::of(labels)).prop_map(
+        |(function, bucket_width, group_by)| {
+            Operation::Aggregate(Aggregation {
+                function,
+                bucket_width,
+                group_by,
+            })
+        },
+    );
+    prop_oneof![
+        1 => Just(Operation::Points),
+        1 => (1_usize..12).prop_map(Operation::Last),
+        4 => aggregate,
+    ]
+}
+
+fn range(center: i64) -> impl Strategy<Value = (i64, i64)> {
+    prop_oneof![
+        4 => (-70_i64..70, -70_i64..70)
+            .prop_map(move |(a, b)| (center + a.min(b), center + a.max(b))),
+        1 => Just((i64::MIN, i64::MAX)),
+    ]
+}
+
+fn scenario() -> impl Strategy<Value = (Vec<TestSeries>, (i64, i64), Operation)> {
+    select(CENTERS.to_vec()).prop_flat_map(|center| (series(center), range(center), operation()))
+}
+
+/// Returns whether results are equal, allowing for the rounding that rates cannot avoid.
+fn equivalent(actual: &[SeriesResult], expected: &[SeriesResult]) -> bool {
+    actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(actual, expected)| {
+            actual.key == expected.key
+                && actual.points.len() == expected.points.len()
+                && actual
+                    .points
+                    .iter()
+                    .zip(&expected.points)
+                    .all(|(a, b)| a.timestamp == b.timestamp && close(a.value, b.value))
+        })
+}
+
+fn close(a: f64, b: f64) -> bool {
+    let identical = a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+    // Rates in these tests are below 10 million, and can cancel each other out.
+    identical || (a - b).abs() <= 1e-6
+}
+
+fn is_rate(operation: &Operation) -> bool {
+    matches!(operation, Operation::Aggregate(aggregation) if aggregation.function == Function::Rate)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn results_match_the_reference((series, range, operation) in scenario()) {
+        let query = query(range, operation.clone());
+        let expected = reference::run(&query, &series);
+        let chunks: usize = series.iter().map(|(_, chunks)| chunks.len()).sum();
+
+        let result = run(&query, &TestSource::new(series));
+
+        if is_rate(&operation) {
+            prop_assert!(
+                equivalent(&result.series, &expected),
+                "{:?} is not close to {:?}", result.series, expected
+            );
+        } else {
+            prop_assert_eq!(format!("{:?}", result.series), format!("{expected:?}"));
+        }
+        let explain = result.explain;
+        prop_assert_eq!(
+            explain.chunks_read + explain.chunks_pruned + explain.chunks_from_statistics,
+            chunks as u64
+        );
+        let points: usize = expected.iter().map(|series| series.points.len()).sum();
+        prop_assert_eq!(explain.points_returned, points as u64);
+    }
+
+    /// What a query reports to have used is exactly what it needs, and with any less it fails
+    /// rather than returning less.
+    #[test]
+    fn limits_never_shorten_a_result((series, range, operation) in scenario()) {
+        let query = query(range, operation);
+        let source = TestSource::new(series);
+        let result = run(&query, &source);
+        let used = &result.explain;
+        let enough = Limits {
+            max_series: source.series.len(),
+            max_points_scanned: used.points_scanned,
+            max_result_points: used.points_returned,
+            max_memory_bytes: used.peak_memory_bytes,
+            ..Limits::default()
+        };
+
+        let limited = run_with(&query, &source, &enough).unwrap();
+        prop_assert_eq!(format!("{limited:?}"), format!("{result:?}"));
+
+        let less = [
+            ("SERIES_LIMIT", Limits {
+                max_series: enough.max_series.saturating_sub(1),
+                ..enough.clone()
+            }),
+            ("SCAN_LIMIT", Limits {
+                max_points_scanned: enough.max_points_scanned.saturating_sub(1),
+                ..enough.clone()
+            }),
+            ("RESULT_LIMIT", Limits {
+                max_result_points: enough.max_result_points.saturating_sub(1),
+                ..enough.clone()
+            }),
+            ("MEMORY_LIMIT", Limits {
+                max_memory_bytes: enough.max_memory_bytes.saturating_sub(1),
+                ..enough.clone()
+            }),
+        ];
+        for (code, limits) in less {
+            // A query that needed nothing cannot be given less.
+            if limits != enough {
+                prop_assert_eq!(run_with(&query, &source, &limits).unwrap_err().code(), code);
+            }
+        }
+    }
+
+    /// Statistics and overlaps change the order of additions, which must not lose precision.
+    #[test]
+    fn sums_are_precise_for_any_layout(
+        values in vec(-1e6_f64..1e6, 1..60),
+        chunk_len in 1_usize..20,
+        with_statistics in any::<bool>(),
+    ) {
+        let points: Vec<(i64, f64)> = (0..).zip(values.iter().copied()).collect();
+        let chunks = points
+            .chunks(chunk_len)
+            .map(|points| {
+                let chunk = TestChunk::new(points);
+                if with_statistics { chunk.with_statistics() } else { chunk }
+            })
+            .collect();
+        let sum = Operation::Aggregate(Aggregation {
+            function: Function::Sum,
+            bucket_width: None,
+            group_by: None,
+        });
+
+        let result = run(&query((0, 99), sum), &TestSource::single(chunks));
+
+        // Rounding each chunk's sum once, and then the total, is all the error there may be.
+        let magnitude: f64 = values.iter().map(|value| value.abs()).sum();
+        let difference = result.series[0].points[0].value - exact_sum(&values);
+        prop_assert!(difference.abs() <= 2.0 * f64::EPSILON * magnitude);
+    }
+}
+
+/// Adds multiples of 2^-80 as integers. Rounding the values to those changes them far less than
+/// the tolerance of the test.
+fn exact_sum(values: &[f64]) -> f64 {
+    let scale = 2_f64.powi(80);
+    #[expect(clippy::cast_possible_truncation, reason = "values are at most 1e6")]
+    let sum: i128 = values.iter().map(|value| (value * scale) as i128).sum();
+    #[expect(clippy::cast_precision_loss, reason = "only the result is rounded")]
+    let sum = sum as f64;
+    sum / scale
+}

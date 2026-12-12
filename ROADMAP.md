@@ -27,6 +27,7 @@ not a claim Nova makes today.
 ## Status legend
 
 - [x] Implemented and covered by automated tests
+- [~] Built and tested as a library, but not used by the server yet
 - [ ] Planned
 - **Exit criteria** define what must be true before the milestone is considered complete
 
@@ -39,9 +40,9 @@ not a claim Nova makes today.
   boundaries
 - [x] README, architecture, vision, use cases, contribution guide, security policy, and licenses
 - [x] GitHub issue forms, pull-request template, and CI
-- [ ] Architecture decision record and RFC templates
-- [ ] Maintainer and reviewer policy
-- [ ] Release checklist and changelog process
+- [x] Architecture decision record and RFC templates
+- [x] Maintainer and reviewer policy
+- [x] Release checklist and changelog process
 - [ ] Dependency auditing, license checks, and supply-chain policy
 - [ ] Code coverage reporting with meaningful thresholds for storage and recovery code
 
@@ -52,7 +53,7 @@ not a claim Nova makes today.
 - [ ] Fuzz targets for protocol, WAL, segment, and snapshot decoders
 - [ ] Sanitizer and Miri jobs for critical unsafe-free code paths
 - [ ] Cross-platform CI for Linux and macOS
-- [ ] Supported Rust version policy
+- [x] Supported Rust version policy
 
 **Exit criteria**
 
@@ -101,14 +102,14 @@ not a claim Nova makes today.
 Build the measurement system before optimizing the engine.
 
 - [x] End-to-end benchmark of durable write throughput and latency, with a recorded baseline
-- [ ] Criterion microbenchmarks for parsing, WAL encoding, checksums, and in-memory insertion
-- [ ] Workload generator for constant-rate, bursty, ordered, and out-of-order ingestion
+- [x] Criterion microbenchmarks for parsing, WAL encoding, checksums, and in-memory insertion
+- [x] Workload generator for constant-rate, bursty, ordered, and out-of-order ingestion
 - [ ] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
   high-cardinality labels
-- [ ] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
+- [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
 - [ ] Soak tests lasting hours and days
 - [ ] Flamegraph and allocation profiling scripts
-- [ ] Machine-readable benchmark results and regression thresholds
+- [x] Machine-readable benchmark results and regression thresholds
 - [ ] Internal metrics for commands, errors, queue depth, WAL latency, memory, and disk activity
 - [ ] Health, readiness, and diagnostics endpoints
 
@@ -143,15 +144,15 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 4 — immutable segment storage
 
-- [ ] Versioned segment-file specification
-- [ ] Separate timestamp, value, and metadata blocks
-- [ ] Start/end time, point count, min/max, checksum, and codec metadata
-- [ ] Atomic segment publication using temporary files and rename
-- [ ] Manifest or catalog describing live segments
+- [x] Versioned segment-file specification
+- [~] Separate timestamp, value, and metadata blocks
+- [~] Start/end time, point count, min/max, checksum, and codec metadata
+- [~] Atomic segment publication using temporary files and rename
+- [~] Manifest or catalog describing live segments
 - [ ] Memory-mapped or buffered historical reads selected through benchmarks
-- [ ] Segment-level and block-level integrity validation
+- [~] Segment-level and block-level integrity validation
 - [ ] Startup recovery without replaying the entire lifetime WAL
-- [ ] Snapshot/checkpoint format
+- [~] Snapshot/checkpoint format
 - [ ] WAL truncation only after checkpoint durability is proven
 - [ ] Segment inspection and repair CLI
 
@@ -164,16 +165,16 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 5 — time-series compression
 
-- [ ] Plain reference codecs for correctness comparison
-- [ ] Delta and delta-of-delta timestamp codecs
-- [ ] Gorilla-style XOR codec for floating-point values
-- [ ] Run-length encoding for repeated values and regular intervals
-- [ ] Dictionary encoding for repeated labels and metadata
-- [ ] Optional LZ4/Zstandard compression for appropriate blocks
-- [ ] Codec selection by measured data characteristics
-- [ ] Zero-copy or low-copy decoding interfaces
-- [ ] Corruption, truncation, and decompression-bomb protections
-- [ ] Compression ratio and decode-throughput benchmark suite
+- [~] Plain reference codecs for correctness comparison
+- [~] Delta and delta-of-delta timestamp codecs
+- [~] Gorilla-style XOR codec for floating-point values
+- [~] Run-length encoding for repeated values and regular intervals
+- [~] Dictionary encoding for repeated labels and metadata
+- [~] Optional LZ4/Zstandard compression for appropriate blocks
+- [~] Codec selection by measured data characteristics
+- [~] Zero-copy or low-copy decoding interfaces
+- [~] Corruption, truncation, and decompression-bomb protections
+- [x] Compression ratio and decode-throughput benchmark suite
 
 **Exit criteria**
 
@@ -184,15 +185,15 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 6 — labels and indexing
 
-- [ ] Canonical, immutable label sets
-- [ ] Stable internal series IDs
-- [ ] Inverted index from label pairs to candidate series
-- [ ] Exact, negative, regular-expression, and existence matchers
-- [ ] Cardinality accounting and configurable limits
+- [~] Canonical, immutable label sets
+- [~] Stable internal series IDs
+- [~] Inverted index from label pairs to candidate series
+- [~] Exact, negative, regular-expression, and existence matchers
+- [~] Cardinality accounting and configurable limits
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
-- [ ] Index compaction and garbage collection
-- [ ] APIs for cardinality discovery and top label values
+- [~] Index compaction and garbage collection
+- [~] APIs for cardinality discovery and top label values
 - [ ] Protections against adversarial label explosions
 
 **Exit criteria**
@@ -204,18 +205,18 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 7 — query engine
 
-- [ ] Query intermediate representation independent of wire protocols
+- [~] Query intermediate representation independent of wire protocols
 - [ ] Time and label predicate planning
 - [ ] Segment pruning using time bounds and metadata
 - [ ] Compression-aware scans
 - [ ] Merge of mutable memory and immutable disk results
-- [ ] `LAST N` and range scans
-- [ ] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
-- [ ] Time buckets and downsampling
-- [ ] Grouping by labels
+- [~] `LAST N` and range scans
+- [~] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
+- [~] Time buckets and downsampling
+- [~] Grouping by labels
 - [ ] Aggregate pushdown into segment scans
 - [ ] Vectorized/SIMD execution where benchmarks justify it
-- [ ] Query memory budgets, deadlines, cancellation, and result limits
+- [~] Query memory budgets, deadlines, cancellation, and result limits
 - [ ] Consistent-read semantics during concurrent ingestion and compaction
 
 **Exit criteria**

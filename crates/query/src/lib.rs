@@ -1,0 +1,23 @@
+//! Plans and runs time-series queries, independently of wire protocols and storage.
+//!
+//! A [`Query`] describes what to compute, a [`Source`] provides stored data, and [`execute`] runs
+//! one against the other within [`Limits`]. The exact meaning of every query is documented in
+//! `docs/rfcs/0002-query-semantics.md`.
+
+mod aggregate;
+mod bucket;
+mod budget;
+mod error;
+mod execute;
+mod explain;
+mod merge;
+mod plan;
+mod query;
+mod source;
+
+pub use budget::{Cancellation, Clock, Limits, SystemClock};
+pub use error::{QueryError, SourceError};
+pub use execute::{QueryResult, SeriesResult, execute};
+pub use explain::Explain;
+pub use query::{Aggregation, Function, Operation, Query, TimeRange};
+pub use source::{ChunkInfo, Columns, Source, Statistics};

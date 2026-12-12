@@ -203,16 +203,22 @@ crates/
 ├── server        Process lifecycle, networking, and command scheduling
 ├── protocol      Wire command and response parsing
 ├── engine        Write/read semantics and in-memory state
-├── storage       Segment, snapshot, manifest, retention, and compaction coordination
+├── storage       Segment files and the manifest of live segments (not used by the engine yet)
+├── index         Series identity and label lookup (not used by the engine yet)
+├── query         Query planning, aggregation, and limits (not used by the engine yet)
 ├── wal           Append-only log format, synchronization, repair, and replay
-├── compression   Timestamp, value, and metadata codecs
+├── compression   Timestamp, value, and metadata codecs for segments
 ├── replication   Log streaming, replica state, snapshots, and failover primitives
 ├── types         Shared domain types and validation
 ├── cli           User and operator command-line client
-└── bench         Write-load generator and microbenchmarks
+└── bench         Load generator, result comparison, and microbenchmarks
 ```
 
-Future query, index, metrics, and client crates should be introduced when real implementations
+The formats are specified in [RFC 0001](docs/rfcs/0001-segment-storage.md),
+[`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
+Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
+
+Future metrics and client crates should be introduced when real implementations
 need independent ownership—not merely to make the workspace appear larger.
 
 ## Non-goals before 1.0

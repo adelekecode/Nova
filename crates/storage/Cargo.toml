@@ -8,7 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
+nova-compression.workspace = true
+nova-types.workspace = true
 nova-wal.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

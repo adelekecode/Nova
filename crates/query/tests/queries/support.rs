@@ -1,0 +1,228 @@
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    fmt,
+    time::{Duration, Instant},
+};
+
+use nova_query::{
+    Aggregation, Cancellation, ChunkInfo, Clock, Columns, Function, Limits, Operation, Query,
+    QueryError, QueryResult, SeriesResult, Source, SourceError, Statistics, TimeRange, execute,
+};
+use nova_types::{LabelSet, MatchKind, MetricName, Point, Selector, SeriesKey};
+
+/// A chunk whose description can be made to disagree with its contents.
+#[derive(Clone, Debug)]
+pub struct TestChunk {
+    pub first_timestamp: i64,
+    pub last_timestamp: i64,
+    pub count: u64,
+    pub statistics: Option<Statistics>,
+    pub timestamps: Vec<i64>,
+    pub values: Vec<f64>,
+}
+
+impl TestChunk {
+    /// Creates a chunk without statistics from points in ascending order.
+    pub fn new(points: &[(i64, f64)]) -> Self {
+        let (timestamps, values): (Vec<i64>, Vec<f64>) = points.iter().copied().unzip();
+        Self {
+            first_timestamp: timestamps[0],
+            last_timestamp: timestamps[timestamps.len() - 1],
+            count: timestamps.len() as u64,
+            statistics: None,
+            timestamps,
+            values,
+        }
+    }
+
+    pub fn with_statistics(mut self) -> Self {
+        self.statistics = Statistics::of(&self.values);
+        self
+    }
+}
+
+pub type TestSeries = (SeriesKey, Vec<TestChunk>);
+
+/// Series with their chunks from oldest to newest.
+pub struct TestSource {
+    pub series: Vec<TestSeries>,
+    /// Runs whenever a chunk is read.
+    pub on_read: Box<dyn Fn()>,
+}
+
+impl TestSource {
+    pub fn new(series: Vec<TestSeries>) -> Self {
+        Self {
+            series,
+            on_read: Box::new(|| ()),
+        }
+    }
+
+    /// Creates a source with one series that has no labels.
+    pub fn single(chunks: Vec<TestChunk>) -> Self {
+        Self::new(vec![(key(&[]), chunks)])
+    }
+}
+
+impl Source for TestSource {
+    type Series = usize;
+    type Chunk = (usize, usize);
+
+    fn find_series(
+        &self,
+        selector: &Selector,
+        limit: usize,
+    ) -> Result<Vec<(SeriesKey, usize)>, SourceError> {
+        if selector
+            .matchers
+            .iter()
+            .any(|matcher| matcher.kind != MatchKind::Equal)
+        {
+            return Err(SourceError::new(
+                "UNSUPPORTED",
+                "only equality is supported",
+            ));
+        }
+        Ok(self
+            .series
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| {
+                key.metric == selector.metric
+                    && selector.matchers.iter().all(|matcher| {
+                        key.labels.get(&matcher.name) == Some(matcher.value.as_str())
+                    })
+            })
+            .map(|(index, (key, _))| (key.clone(), index))
+            .take(limit)
+            .collect())
+    }
+
+    fn chunks(
+        &self,
+        &series: &usize,
+        _range: TimeRange,
+    ) -> Result<Vec<ChunkInfo<(usize, usize)>>, SourceError> {
+        Ok(self.series[series]
+            .1
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| ChunkInfo {
+                chunk: (series, index),
+                first_timestamp: chunk.first_timestamp,
+                last_timestamp: chunk.last_timestamp,
+                count: chunk.count,
+                statistics: chunk.statistics,
+            })
+            .collect())
+    }
+
+    fn read(&self, &(series, index): &(usize, usize)) -> Result<Columns<'_>, SourceError> {
+        (self.on_read)();
+        let chunk = &self.series[series].1[index];
+        // Alternates between both kinds of columns, as memory and disk would.
+        Ok(if index.is_multiple_of(2) {
+            Columns {
+                timestamps: Cow::Borrowed(&chunk.timestamps),
+                values: Cow::Borrowed(&chunk.values),
+            }
+        } else {
+            Columns {
+                timestamps: Cow::Owned(chunk.timestamps.clone()),
+                values: Cow::Owned(chunk.values.clone()),
+            }
+        })
+    }
+}
+
+/// A clock that stands still until it is told to advance.
+pub struct TestClock(Cell<Instant>);
+
+impl TestClock {
+    pub fn new() -> Self {
+        Self(Cell::new(Instant::now()))
+    }
+
+    pub fn advance(&self, duration: Duration) {
+        self.0.set(self.0.get() + duration);
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Instant {
+        self.0.get()
+    }
+}
+
+pub fn metric() -> MetricName {
+    MetricName::new("requests").unwrap()
+}
+
+pub fn key(labels: &[(&str, &str)]) -> SeriesKey {
+    SeriesKey::new(metric(), LabelSet::new(labels.iter().copied()).unwrap())
+}
+
+pub fn selector() -> Selector {
+    Selector {
+        metric: metric(),
+        matchers: Vec::new(),
+    }
+}
+
+pub fn query((start, end): (i64, i64), operation: Operation) -> Query {
+    Query::new(selector(), TimeRange::new(start, end).unwrap(), operation).unwrap()
+}
+
+/// An aggregation of each series separately.
+pub const fn aggregation(function: Function, bucket_width: Option<i64>) -> Operation {
+    Operation::Aggregate(Aggregation {
+        function,
+        bucket_width,
+        group_by: None,
+    })
+}
+
+pub fn grouped(function: Function, bucket_width: Option<i64>, labels: &[&str]) -> Operation {
+    Operation::Aggregate(Aggregation {
+        function,
+        bucket_width,
+        group_by: Some(labels.iter().map(|&label| label.to_owned()).collect()),
+    })
+}
+
+pub fn run_with(
+    query: &Query,
+    source: &TestSource,
+    limits: &Limits,
+) -> Result<QueryResult, QueryError> {
+    execute(
+        query,
+        source,
+        limits,
+        &TestClock::new(),
+        &Cancellation::new(),
+    )
+}
+
+pub fn run(query: &Query, source: &TestSource) -> QueryResult {
+    run_with(query, source, &Limits::default()).unwrap()
+}
+
+/// Returns the points of a result that has exactly one series.
+pub fn only_points(result: QueryResult) -> Vec<(i64, f64)> {
+    let [series]: [SeriesResult; 1] = result.series.try_into().unwrap();
+    pairs(&series.points)
+}
+
+pub fn pairs(points: &[Point]) -> Vec<(i64, f64)> {
+    points
+        .iter()
+        .map(|point| (point.timestamp, point.value))
+        .collect()
+}
+
+/// Returns results in a form that can be compared even if they contain NaN.
+pub fn printed(value: &impl fmt::Debug) -> String {
+    format!("{value:?}")
+}

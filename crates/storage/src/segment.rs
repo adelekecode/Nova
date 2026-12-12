@@ -1,0 +1,285 @@
+//! Reading immutable segment files.
+
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+use nova_compression::{decode_timestamps, decode_values};
+use nova_types::{Point, SeriesKey};
+
+use crate::{
+    BlockFault, BlockStats, DamagedBlock, StorageError, files,
+    format::{self, HEADER_BYTES},
+    index::{self, BlockEntry, SeriesEntry},
+};
+
+pub const MAGIC: [u8; 4] = *b"NVSG";
+pub const VERSION: u32 = 1;
+const END_MAGIC: [u8; 4] = *b"NVSF";
+const FOOTER_BYTES: usize = 16;
+
+/// An open segment: an immutable file holding the points of many series.
+///
+/// Only the index is kept in memory. Blocks are read from the file when they are needed, and
+/// threads can share one segment.
+#[derive(Debug)]
+pub struct Segment {
+    path: PathBuf,
+    file: File,
+    series: Vec<SeriesEntry>,
+}
+
+impl Segment {
+    /// Opens a segment, reading its header, footer, and index but none of its blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, has an unsupported version, or its header,
+    /// footer, or index is damaged.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let path = path.into();
+        let file = File::open(&path).map_err(|error| StorageError::io(&path, error))?;
+        let series = read_index(&path, &file)?;
+        Ok(Self { path, file, series })
+    }
+
+    /// The file this segment is stored in.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns every series in ascending key order.
+    #[must_use]
+    pub fn series(&self) -> impl ExactSizeIterator<Item = SegmentSeries<'_>> {
+        self.series.iter().map(|entry| SegmentSeries {
+            segment: self,
+            entry,
+        })
+    }
+
+    /// Finds one series, or returns `None` if the segment has no points for it.
+    #[must_use]
+    pub fn get(&self, key: &SeriesKey) -> Option<SegmentSeries<'_>> {
+        let found = self
+            .series
+            .binary_search_by(|entry| entry.key.cmp(key))
+            .ok()?;
+        Some(SegmentSeries {
+            segment: self,
+            entry: &self.series[found],
+        })
+    }
+}
+
+/// One series in a segment.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentSeries<'a> {
+    segment: &'a Segment,
+    entry: &'a SeriesEntry,
+}
+
+impl<'a> SegmentSeries<'a> {
+    /// The series' identity.
+    #[must_use]
+    pub const fn key(&self) -> &'a SeriesKey {
+        &self.entry.key
+    }
+
+    /// Returns the blocks that can hold points from `start` to `end` inclusive, in time order.
+    ///
+    /// A block lying entirely within the range can contribute to an aggregate through its
+    /// [`SegmentBlock::stats`] without being read, as long as no newer segment or memory holds
+    /// points in the same time span that replace some of its own.
+    #[must_use]
+    pub fn blocks(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> impl ExactSizeIterator<Item = SegmentBlock<'a>> + use<'a> {
+        let series = *self;
+        let blocks = &self.entry.blocks;
+        let first = blocks.partition_point(|block| block.stats.end < start);
+        let last = blocks.partition_point(|block| block.stats.start <= end);
+        (first..last).map(move |position| SegmentBlock { series, position })
+    }
+
+    /// Reads the points from `start` to `end` inclusive, in time order.
+    ///
+    /// Blocks outside the range are not read. To limit memory use over a long range, iterate over
+    /// [`SegmentSeries::blocks`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a block in the range cannot be read or is damaged.
+    pub fn read_range(&self, start: i64, end: i64) -> Result<Vec<Point>, StorageError> {
+        let mut points = Vec::new();
+        for block in self.blocks(start, end) {
+            points.extend(
+                block
+                    .read()?
+                    .into_iter()
+                    .filter(|point| (start..=end).contains(&point.timestamp)),
+            );
+        }
+        Ok(points)
+    }
+}
+
+/// One block of a series in a segment.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentBlock<'a> {
+    series: SegmentSeries<'a>,
+    position: usize,
+}
+
+impl<'a> SegmentBlock<'a> {
+    /// Describes the block without reading it.
+    #[must_use]
+    pub fn stats(&self) -> &'a BlockStats {
+        &self.entry().stats
+    }
+
+    /// Reads all points of the block, in time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::DamagedBlock`] if the block fails its checksum or does not hold what
+    /// the index says, or another error if it cannot be read.
+    pub fn read(&self) -> Result<Vec<Point>, StorageError> {
+        let Segment { path, file, .. } = self.series.segment;
+        let entry = self.entry();
+        let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
+        decode_block(&bytes, entry).map_err(|fault| {
+            StorageError::DamagedBlock(DamagedBlock {
+                path: path.clone(),
+                series: self.series.entry.key.clone(),
+                block: self.position,
+                bytes: entry.bytes.clone(),
+                fault,
+            })
+        })
+    }
+
+    fn entry(&self) -> &'a BlockEntry {
+        &self.series.entry.blocks[self.position]
+    }
+}
+
+/// What a segment contains, and which of its blocks are damaged.
+#[derive(Debug, Default)]
+pub struct SegmentReport {
+    /// Number of series.
+    pub series: u64,
+    /// Number of blocks, intact or not.
+    pub blocks: u64,
+    /// Points in the intact blocks.
+    pub points: u64,
+    /// The damaged blocks, in file order.
+    pub damage: Vec<DamagedBlock>,
+}
+
+/// Reads a whole segment and reports every damaged block.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, or if its header, footer, or index is damaged,
+/// since blocks cannot be located without them. Damaged blocks are part of the report, not an
+/// error.
+pub fn verify_segment(path: &Path) -> Result<SegmentReport, StorageError> {
+    let segment = Segment::open(path)?;
+    let mut report = SegmentReport::default();
+    for series in segment.series() {
+        report.series += 1;
+        for block in series.blocks(i64::MIN, i64::MAX) {
+            report.blocks += 1;
+            match block.read() {
+                Ok(points) => report.points += points.len() as u64,
+                Err(StorageError::DamagedBlock(damage)) => report.damage.push(damage),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Encodes the footer, which lets a reader find and check the index from the end of the file.
+///
+/// Returns `None` if the index is too long.
+pub fn footer(index: &[u8]) -> Option<[u8; FOOTER_BYTES]> {
+    let mut footer = [0; FOOTER_BYTES];
+    footer[..4].copy_from_slice(&u32::try_from(index.len()).ok()?.to_le_bytes());
+    footer[4..8].copy_from_slice(&crc32fast::hash(index).to_le_bytes());
+    let checksum = crc32fast::hash(&footer[..8]);
+    footer[8..12].copy_from_slice(&checksum.to_le_bytes());
+    footer[12..].copy_from_slice(&END_MAGIC);
+    Some(footer)
+}
+
+fn read_index(path: &Path, file: &File) -> Result<Vec<SeriesEntry>, StorageError> {
+    let damaged = |reason| StorageError::damaged(path, reason);
+    let read_error = |error| StorageError::io(path, error);
+
+    let len = file.metadata().map_err(read_error)?.len();
+    // Everything between the header and the footer: the blocks, then the index.
+    let body_len = len
+        .checked_sub((HEADER_BYTES + FOOTER_BYTES) as u64)
+        .ok_or_else(|| damaged("file is too short to be a segment"))?;
+    let index_end = HEADER_BYTES as u64 + body_len;
+
+    let mut header = [0; HEADER_BYTES];
+    files::read_exact_at(file, &mut header, 0).map_err(read_error)?;
+    format::check_header(path, header, MAGIC, VERSION)?;
+
+    let mut found = [0; FOOTER_BYTES];
+    files::read_exact_at(file, &mut found, index_end).map_err(read_error)?;
+    if found[12..] != END_MAGIC {
+        return Err(damaged("file does not end with a segment footer"));
+    }
+    let checksum = u32::from_le_bytes([found[8], found[9], found[10], found[11]]);
+    if crc32fast::hash(&found[..8]) != checksum {
+        return Err(damaged("footer checksum mismatch"));
+    }
+    let index_len = u64::from(u32::from_le_bytes([found[0], found[1], found[2], found[3]]));
+    if index_len > body_len {
+        return Err(damaged("index is longer than the file"));
+    }
+
+    let index_start = index_end - index_len;
+    let index = read_bytes(path, file, index_start, index_end)?;
+    if footer(&index) != Some(found) {
+        return Err(damaged("index checksum mismatch"));
+    }
+    index::decode(&index, index_start).map_err(damaged)
+}
+
+/// Reads part of a file. The range must lie within the file, which bounds the allocation.
+fn read_bytes(path: &Path, file: &File, start: u64, end: u64) -> Result<Vec<u8>, StorageError> {
+    let len = usize::try_from(end - start)
+        .map_err(|_| StorageError::damaged(path, "a part is too large for this platform"))?;
+    let mut bytes = vec![0; len];
+    files::read_exact_at(file, &mut bytes, start).map_err(|error| StorageError::io(path, error))?;
+    Ok(bytes)
+}
+
+fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<Vec<Point>, BlockFault> {
+    if crc32fast::hash(bytes) != entry.checksum {
+        return Err(BlockFault::Checksum);
+    }
+    let (timestamps, values) = bytes
+        .split_at_checked(entry.timestamps_len as usize)
+        .ok_or(BlockFault::Points)?;
+    let count = entry.stats.count as usize;
+    let timestamps = decode_timestamps(timestamps, count).map_err(BlockFault::Column)?;
+    let values = decode_values(values, count).map_err(BlockFault::Column)?;
+    // Range reads and aggregates rely on the statistics, so they have to describe these points.
+    if !BlockStats::of(&timestamps, &values).is_some_and(|stats| stats.same_as(&entry.stats)) {
+        return Err(BlockFault::Points);
+    }
+    Ok(timestamps
+        .into_iter()
+        .zip(values)
+        .map(|(timestamp, value)| Point::new(timestamp, value))
+        .collect())
+}
