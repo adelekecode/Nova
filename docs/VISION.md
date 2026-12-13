@@ -7,7 +7,8 @@ Nova asks a focused systems question:
 
 The answer is not a Redis clone. It is a database that borrows the discipline of a small,
 predictable command path while building storage, compression, indexing, queries, and retention
-specifically for continuous timestamped data.
+specifically for continuous timestamped data. Redis clients will be able to connect, because the tools that
+people already have should work. General Redis commands and data types stay out of scope.
 
 ## Product promise
 

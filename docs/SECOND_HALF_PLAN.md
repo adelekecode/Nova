@@ -9,6 +9,8 @@ expires, there is nothing to install, and there are no client libraries. The iss
 ordered by how much they help with that, and not by milestone number. An issue keeps its number when the order
 changes.
 
+N-11 was finished after this was written. Its two items and the suggested edits to the internal roadmap are done.
+
 **In short**
 
 - 80 of 161 items are open. 65 of them are in 33 issues, N-14 to N-46. The other 15 have to wait for real
@@ -87,8 +89,7 @@ weren't tested again. Several open ones are partly done, and a few facts change 
 7. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
    Nothing stored, and nothing sent to a replica, can use an ID until N-35.
 8. **A setting is written down in eight places in the code.** The next issues add many, so N-24 comes early.
-9. **`Cargo.toml` links to `github.com/AdelekCode/nova`, which doesn't exist.** The repository is
-   `adelekecode/Nova`. N-16 fixes this.
+9. **`Cargo.toml` linked to `github.com/AdelekCode/nova`, which doesn't exist.** This was fixed together with N-11.
 
 ## 2. Issues
 
@@ -262,7 +263,7 @@ batches that fit in a request of 8,192 bytes, and several at once, or every batc
 - "Docker image, Compose example, and package artifacts" (Milestone 9)
 
 **Changes:** New `Dockerfile`, `.dockerignore`, `compose.yaml`, and `.github/workflows/release.yml`.
-`Cargo.toml` (the wrong repository link), `crates/server/build.rs`, the quick start in `README.md`, and
+`crates/server/build.rs`, the quick start in `README.md`, and
 `docs/policies/releases.md`.
 
 **Needs first:** Nothing for building. Publishing needs N-14, N-15, the first part of N-18, and decision
@@ -1186,7 +1187,7 @@ the path longer. If it isn't complete by then, publish with the parts that are.
 should tell us which of these they miss. The waves after that can be changed by what they say.
 
 **Before the tag:** everything in the [release checklist](policies/releases.md#checklist), a first run of all fuzz
-targets, a fixed repository link, and a sentence in the README that this is a preview.
+targets, and a sentence in the README that this is a preview.
 
 ## 7. How this was checked
 

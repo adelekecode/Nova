@@ -21,6 +21,7 @@ body:
     id: version
     attributes:
       label: Nova version or commit
+      description: The answer to the `INFO` command has both, and the durability mode.
     validations:
       required: true
   - type: input

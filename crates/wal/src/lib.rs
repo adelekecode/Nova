@@ -8,6 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
+    sync::Arc,
 };
 
 use nova_types::{Point, SeriesKey};
@@ -24,7 +25,23 @@ pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
-    log: FrameLog<File>,
+    log: FrameLog<Arc<File>>,
+}
+
+/// Synchronizes a log while it takes more writes. See [`Wal::write_frames`].
+pub struct LogSync(Arc<File>);
+
+impl LogSync {
+    /// Makes everything durable that was written before this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if that is uncertain. A later success doesn't make it certain, because some
+    /// systems drop what they failed to write and then report success.
+    pub fn sync(&self) -> Result<(), WalError> {
+        self.0.sync_data()?;
+        Ok(())
+    }
 }
 
 /// A recovered WAL entry.
@@ -158,7 +175,7 @@ impl Wal {
             .read(true)
             .open(path)?;
         Ok(Self {
-            log: FrameLog::new(file),
+            log: FrameLog::new(Arc::new(file)),
         })
     }
 
@@ -175,6 +192,21 @@ impl Wal {
         }
         repair::sync_parent(path)?;
         Ok(wal)
+    }
+
+    /// Makes an existing WAL file and its name durable.
+    ///
+    /// A process can end before it synchronized what it wrote. The system still has those writes, but
+    /// losing power would undo them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file does not exist or cannot be synchronized.
+    pub fn make_durable(path: impl AsRef<Path>) -> Result<(), WalError> {
+        let path = path.as_ref();
+        OpenOptions::new().append(true).open(path)?.sync_data()?;
+        repair::sync_parent(path)?;
+        Ok(())
     }
 
     /// Replaces a WAL file whose contents were stored elsewhere with a small marker.
@@ -243,14 +275,47 @@ impl Wal {
         &mut self,
         frames: impl IntoIterator<Item = &'a WalFrame>,
     ) -> Result<(), WalError> {
+        self.append_all(frames, true)
+    }
+
+    /// Appends several frames without synchronizing them.
+    ///
+    /// They survive the end of the process, but losing power can undo them until [`Wal::flush`] or
+    /// [`LogSync::sync`] succeeds. It can undo them in any order, so the log can need [`repair`]
+    /// afterwards.
+    ///
+    /// A failed append is rolled back as in [`Wal::append_frames`]. Frames from before it are then as
+    /// uncertain as after a failed [`LogSync::sync`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frames cannot be written. None of them is then kept.
+    pub fn write_frames<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = &'a WalFrame>,
+    ) -> Result<(), WalError> {
+        self.append_all(frames, false)
+    }
+
+    fn append_all<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = &'a WalFrame>,
+        sync: bool,
+    ) -> Result<(), WalError> {
         let mut bytes = Vec::new();
         for frame in frames {
             bytes.extend_from_slice(&frame.0);
         }
         if !bytes.is_empty() {
-            self.log.append(&bytes)?;
+            self.log.append(&bytes, sync)?;
         }
         Ok(())
+    }
+
+    /// Returns a handle that can synchronize this log from another thread.
+    #[must_use]
+    pub fn syncer(&self) -> LogSync {
+        LogSync(Arc::clone(&self.log.file))
     }
 
     /// Flushes pending WAL writes through Nova's durability boundary.
@@ -327,7 +392,7 @@ trait LogFile: Write {
     fn sync(&mut self) -> io::Result<()>;
 }
 
-impl LogFile for File {
+impl LogFile for Arc<File> {
     fn len(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
@@ -356,10 +421,10 @@ impl<F: LogFile> FrameLog<F> {
         }
     }
 
-    fn append(&mut self, frames: &[u8]) -> io::Result<()> {
+    fn append(&mut self, frames: &[u8], sync: bool) -> io::Result<()> {
         self.roll_back_failed_append()?;
         self.rollback_to = Some(self.file.len()?);
-        match self.write_and_sync(frames) {
+        match self.write(frames, sync) {
             Ok(()) => {
                 self.rollback_to = None;
                 Ok(())
@@ -379,10 +444,13 @@ impl<F: LogFile> FrameLog<F> {
         self.file.sync()
     }
 
-    fn write_and_sync(&mut self, frames: &[u8]) -> io::Result<()> {
+    fn write(&mut self, frames: &[u8], sync: bool) -> io::Result<()> {
         self.file.write_all(frames)?;
         self.file.flush()?;
-        self.file.sync()
+        if sync {
+            self.file.sync()?;
+        }
+        Ok(())
     }
 
     fn roll_back_failed_append(&mut self) -> io::Result<()> {
@@ -408,6 +476,7 @@ mod tests {
         fs::{self, File, OpenOptions},
         io::{self, Seek, SeekFrom, Write},
         path::Path,
+        sync::Arc,
     };
 
     use nova_types::{MetricName, Point, SeriesKey};
@@ -420,7 +489,7 @@ mod tests {
 
     /// A real file whose writes, syncs, and truncations can be made to fail.
     struct FaultyFile {
-        file: File,
+        file: Arc<File>,
         /// Bytes accepted before writes fail as if the disk were full.
         space: usize,
         fail_syncs: usize,
@@ -430,12 +499,14 @@ mod tests {
     impl FaultyFile {
         fn open(path: &Path) -> Self {
             Self {
-                file: OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .read(true)
-                    .open(path)
-                    .unwrap(),
+                file: Arc::new(
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .read(true)
+                        .open(path)
+                        .unwrap(),
+                ),
                 space: usize::MAX,
                 fail_syncs: 0,
                 fail_truncates: 0,
@@ -511,14 +582,14 @@ mod tests {
             let directory = tempdir().unwrap();
             let path = directory.path().join("nova.wal");
             let mut log = FrameLog::new(FaultyFile::open(&path));
-            log.append(&frame(100)).unwrap();
+            log.append(&frame(100), true).unwrap();
 
             log.file.space = space;
-            let error = log.append(&frame(200)).unwrap_err();
+            let error = log.append(&frame(200), true).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 
             log.file.space = usize::MAX;
-            log.append(&frame(300)).unwrap();
+            log.append(&frame(300), true).unwrap();
             assert_eq!(replayed_timestamps(&path), vec![100, 300], "cut at {space}");
         }
     }
@@ -530,10 +601,10 @@ mod tests {
             let directory = tempdir().unwrap();
             let path = directory.path().join("nova.wal");
             let mut log = FrameLog::new(FaultyFile::open(&path));
-            log.append(&frame(100)).unwrap();
+            log.append(&frame(100), true).unwrap();
 
             log.file.space = space;
-            log.append(&group).unwrap_err();
+            log.append(&group, true).unwrap_err();
             assert_eq!(replayed_timestamps(&path), vec![100], "cut at {space}");
         }
     }
@@ -559,12 +630,32 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let mut log = FrameLog::new(FaultyFile::open(&path));
-        log.append(&frame(100)).unwrap();
+        log.append(&frame(100), true).unwrap();
 
         log.file.fail_syncs = 1;
-        log.append(&frame(200)).unwrap_err();
+        log.append(&frame(200), true).unwrap_err();
 
         assert_eq!(replayed_timestamps(&path), vec![100]);
+    }
+
+    #[test]
+    fn unsynchronized_appends_are_kept_and_roll_back_only_themselves() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        log.file.fail_syncs = 1;
+        log.append(&frame(100), false).unwrap();
+
+        log.file.fail_syncs = 0;
+        log.file.space = 5;
+        log.append(&frame(200), false).unwrap_err();
+        log.file.space = usize::MAX;
+        log.append(&frame(300), false).unwrap();
+        assert_eq!(replayed_timestamps(&path), vec![100, 300]);
+        log.file.fail_syncs = 1;
+        log.sync().unwrap_err();
+        log.sync().unwrap();
+        assert_eq!(replayed_timestamps(&path), vec![100, 300]);
     }
 
     #[test]
@@ -572,15 +663,15 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let mut log = FrameLog::new(FaultyFile::open(&path));
-        log.append(&frame(100)).unwrap();
+        log.append(&frame(100), true).unwrap();
 
         log.file.space = 5;
         log.file.fail_truncates = 2;
-        log.append(&frame(200)).unwrap_err();
+        log.append(&frame(200), true).unwrap_err();
         log.file.space = usize::MAX;
-        log.append(&frame(300)).unwrap_err();
+        log.append(&frame(300), true).unwrap_err();
 
-        log.append(&frame(400)).unwrap();
+        log.append(&frame(400), true).unwrap();
         assert_eq!(replayed_timestamps(&path), vec![100, 400]);
     }
 

@@ -3,9 +3,18 @@
 Thank you for helping build Nova. The project is early, so clear problem statements and small,
 well-tested changes are especially valuable.
 
+## Where to start
+
+- [README.md](README.md#quick-start) gets a server running in a few minutes. Reporting what was unclear or
+  didn't work is a useful first contribution.
+- [ARCHITECTURE.md](ARCHITECTURE.md) explains how a write and a read travel through the code.
+- [ROADMAP.md](ROADMAP.md) lists what is open. Ask in an issue before you start on an item, because it may be
+  in progress.
+- Tests that crash, fill, or damage a database, and benchmarks on other hardware, are always welcome.
+
 ## Before coding
 
-- Search existing issues and discussions.
+- Search existing issues.
 - Open an issue before substantial API, storage-format, or architecture work. Accepted proposals
   should be captured through the process in [`docs/rfcs`](docs/rfcs/README.md), starting from the
   [template](docs/rfcs/template.md). Record smaller decisions that are hard to reverse in
@@ -53,7 +62,10 @@ CI also runs the tests on macOS, reports coverage, and checks the
 
 Use clear, imperative commit subjects. In the pull request, explain the problem, the chosen
 approach, test evidence, and any performance or compatibility impact. Add user-visible changes to the
-[changelog](CHANGELOG.md).
+[changelog](CHANGELOG.md), and describe new commands in [docs/COMMANDS.md](docs/COMMANDS.md) and new settings
+in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+Contributions are accepted under the project's [MIT License](LICENSE).
 
 [Maintainers and reviewers](docs/policies/maintainers.md) describes how changes are reviewed and merged.
 

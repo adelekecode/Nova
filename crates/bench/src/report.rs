@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::load::Workload;
+use crate::{load::Workload, local_server::ServerSettings};
+use nova_engine::Durability;
 
 /// Everything needed to interpret and compare a run.
 #[derive(Debug, Deserialize, Serialize)]
@@ -14,7 +15,10 @@ pub struct Report {
     pub server: String,
     pub os: String,
     pub architecture: String,
-    durability: String,
+    pub durability: String,
+    /// Independent databases that shared the load.
+    #[serde(default = "one_shard")]
+    pub shards: u32,
     seconds_per_scenario: u64,
     /// Missing from results recorded before workloads could be chosen.
     #[serde(default)]
@@ -22,13 +26,39 @@ pub struct Report {
     pub results: Vec<ScenarioResult>,
 }
 
+const fn one_shard() -> u32 {
+    1
+}
+
+/// Says what an acknowledgment meant. A server that was already running reports only its mode.
+fn describe_durability(settings: Option<ServerSettings>) -> String {
+    let Some(settings) = settings else {
+        return "as configured by the running server".to_owned();
+    };
+    match settings.durability {
+        Durability::Always => "synchronized separately before every acknowledgment".to_owned(),
+        Durability::Group => "synchronized before every acknowledgment".to_owned(),
+        Durability::Unsafe => format!(
+            "unsafe: acknowledged up to {} ms before synchronization",
+            settings.max_unsynced_ms
+        ),
+    }
+}
+
 impl Report {
-    pub fn new(server: String, seconds_per_scenario: u64, workload: Workload) -> Self {
+    /// Starts a report, with the settings of the server if it is a temporary one.
+    pub fn new(
+        server: String,
+        settings: Option<ServerSettings>,
+        seconds_per_scenario: u64,
+        workload: Workload,
+    ) -> Self {
         Self {
             server,
             os: std::env::consts::OS.to_owned(),
             architecture: std::env::consts::ARCH.to_owned(),
-            durability: "synchronized before every acknowledgment".to_owned(),
+            durability: describe_durability(settings),
+            shards: settings.map_or(1, |settings| settings.shards),
             seconds_per_scenario,
             workload,
             results: Vec::new(),
@@ -37,6 +67,7 @@ impl Report {
 
     pub fn print_header(&self) {
         println!("server: {}", self.server);
+        println!("writes: {}, {} shard(s)", self.durability, self.shards);
         println!(
             "{:>7} {:>6} {:>11} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
             "clients",

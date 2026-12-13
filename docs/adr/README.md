@@ -14,3 +14,4 @@ changes. Add a new one, and mark the old one as superseded.
 | Record | Status |
 | --- | --- |
 | [0001: Share each log sync between concurrent writes](0001-group-commit.md) | Accepted |
+| [0002: Keep one writer instead of shards](0002-single-writer.md) | Accepted |
