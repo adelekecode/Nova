@@ -19,4 +19,5 @@ Copy [the template](template.md) to the next number.
 - [0002: Query semantics](0002-query-semantics.md)
 - [0003: Labels in commands and the log](0003-labels.md)
 - [0004: Merging segments](0004-merging-segments.md)
+- [0005: Serving queries](0005-serving-queries.md)
 

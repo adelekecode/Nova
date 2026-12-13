@@ -1,6 +1,6 @@
 //! Selector behavior that is worth spelling out, next to the comparison in `model.rs`.
 
-use nova_index::SeriesIndex;
+use nova_index::{MAX_PATTERNS, SeriesIndex};
 use nova_types::MatchKind;
 
 use crate::{key, selector};
@@ -50,4 +50,22 @@ fn malformed_expressions_are_errors_even_if_nothing_could_match() {
     // Only regular expressions are compiled.
     let literal = selector("cpu", &[("host", MatchKind::Equal, "web-(")]);
     assert!(index.select(&literal).unwrap().is_empty());
+}
+
+#[test]
+fn the_number_of_expressions_is_limited() {
+    let mut index = SeriesIndex::default();
+    let web = index
+        .get_or_create(&key("cpu", &[("host", "web")]))
+        .unwrap();
+    let mut matchers = vec![("host", MatchKind::Regex, "w.*"); MAX_PATTERNS];
+    matchers.push(("host", MatchKind::NotEqual, "db"));
+    assert_eq!(index.select(&selector("cpu", &matchers)).unwrap(), [web]);
+
+    matchers.push(("rack", MatchKind::NotRegex, "a"));
+    let error = index.select(&selector("cpu", &matchers)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        r#"invalid regular expression for label "rack": a selector can have at most 16 regular expressions"#
+    );
 }

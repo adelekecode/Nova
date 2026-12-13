@@ -16,7 +16,7 @@ series, in commands and in the log, without breaking existing clients or databas
 - One client can't exhaust memory by creating series, and can't affect other clients' writes by trying.
 
 Selecting several series by label is not part of this. `RANGE` still reads exactly one series. Queries
-over many are specified in [RFC 0002](0002-query-semantics.md).
+over many are specified in [RFC 0002](0002-query-semantics.md) and [RFC 0005](0005-serving-queries.md).
 
 ## Commands
 

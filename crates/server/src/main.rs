@@ -55,6 +55,24 @@ struct Arguments {
     /// Bytes after which a memory segment moves to disk.
     #[arg(long)]
     max_segment_bytes: Option<usize>,
+    /// Maximum number of queries that run at once. Others wait.
+    #[arg(long)]
+    max_concurrent_queries: Option<usize>,
+    /// Maximum number of series one query can select.
+    #[arg(long)]
+    max_query_series: Option<usize>,
+    /// Maximum number of points one query can read.
+    #[arg(long)]
+    max_query_scanned_points: Option<u64>,
+    /// Maximum number of points one query can return.
+    #[arg(long)]
+    max_query_result_points: Option<u64>,
+    /// Approximate bytes of memory one query can use.
+    #[arg(long)]
+    max_query_memory_bytes: Option<u64>,
+    /// Maximum time one query can run, and the maximum time it can wait to start, in milliseconds.
+    #[arg(long)]
+    query_timeout_ms: Option<u64>,
     /// Suppress the startup banner.
     #[arg(long)]
     no_banner: bool,
@@ -95,6 +113,12 @@ async fn main() -> anyhow::Result<ExitCode> {
             max_memory_bytes: arguments.max_memory_bytes,
             max_segment_points: arguments.max_segment_points,
             max_segment_bytes: arguments.max_segment_bytes,
+            max_concurrent_queries: arguments.max_concurrent_queries,
+            max_query_series: arguments.max_query_series,
+            max_query_scanned_points: arguments.max_query_scanned_points,
+            max_query_result_points: arguments.max_query_result_points,
+            max_query_memory_bytes: arguments.max_query_memory_bytes,
+            query_timeout_ms: arguments.query_timeout_ms,
         },
     )?;
     if let Some(Command::Repair { apply }) = arguments.command {

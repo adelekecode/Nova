@@ -1,7 +1,7 @@
 # RFC 0002: Query semantics
 
-- Status: implemented as a library in `crates/query`. The engine, server, and client do not use it
-  yet.
+- Status: implemented in `crates/query`. [RFC 0005](0005-serving-queries.md) connects it to the engine and
+  to clients.
 - Roadmap: Milestone 7
 
 ## Problem
@@ -210,8 +210,8 @@ for contradictions, so a source must verify them before offering them.
 
 ## Compatibility
 
-`RANGE` keeps its meaning and is the same as querying all points. Once queries are available to clients,
-changes to these rules need a new RFC, as they change results without an error.
+`RANGE` keeps its meaning and is the same as querying all points. Changes to these rules need a new RFC, as
+they change results without an error.
 
 ## Observability
 
@@ -239,7 +239,9 @@ its time span and the limits before anything is read.
 
 ## Rollout
 
-1. The query engine as a library. This is done.
+All of these are done:
+
+1. The query engine as a library.
 2. A source in the storage engine that covers memory and disk, with fixed views.
 3. Commands in the protocol and client, with limits in the server's configuration.
 

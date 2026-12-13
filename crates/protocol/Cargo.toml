@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nova-query.workspace = true
 nova-types.workspace = true
 thiserror.workspace = true
 

@@ -14,7 +14,7 @@ use crate::{Explain, QueryError};
 const POINTS_PER_CHECK: u32 = 4096;
 
 /// The most a single query may use. Exceeding any limit fails the query.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     /// Series the selector may match.
     pub max_series: usize,

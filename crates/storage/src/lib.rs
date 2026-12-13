@@ -21,6 +21,6 @@ pub use merge::SegmentMerge;
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
 };
-pub use segment::{Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
+pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::SegmentStore;

@@ -1,6 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::Engine;
+use nova_query::Limits;
 use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
 use tempfile::tempdir;
 use tokio::{
@@ -362,6 +363,108 @@ async fn closes_idle_connections_after_timeout() {
             .await
             .expect("read eof after idle timeout")
             .is_none()
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn queries_select_and_aggregate_series() {
+    let (address, shutdown, server) = start_server().await;
+
+    let responses = send_all(
+        address,
+        &[
+            r#"BATCH cpu{host="web 1",az="a"} 100 1 cpu{host="web 1",az="a"} 250 2"#,
+            r#"BATCH cpu{host="web 2",az="a"} 110 10 cpu{host="db",az="b"} 120 100 cpu 130 1000"#,
+            r#"QUERY cpu{host=~"web.*"} 0 200"#,
+            "QUERY cpu{az} 0 300 LAST 1",
+            "QUERY cpu 0 300 SUM EVERY 100 COMBINED",
+            "query cpu{az} 0 300 max by az",
+            "QUERY cpu 400 500",
+            "QUERY none 0 300 AVG",
+            "QUERY cpu 300 0",
+            "QUERY cpu 0 300 LAST 0",
+            "QUERY cpu 0 300 AVG EVERY 0",
+            "QUERY cpu 0 300 AVG BY az,az",
+            "QUERY cpu 0 300 MEDIAN",
+            r#"QUERY cpu{host=~"("} 0 300"#,
+            "QUERY cpu{host=web} 0 300",
+            "QUERY cpu{1a} 0 300",
+        ],
+    )
+    .await;
+    assert_eq!(
+        responses,
+        [
+            "OK",
+            "OK",
+            r#"SERIES 2 cpu{az="a",host="web 1"} 1 100 1 cpu{az="a",host="web 2"} 1 110 10"#,
+            r#"SERIES 3 cpu{az="a",host="web 1"} 1 250 2 cpu{az="a",host="web 2"} 1 110 10 cpu{az="b",host="db"} 1 120 100"#,
+            "SERIES 1 cpu 2 100 1111 200 2",
+            r#"SERIES 2 cpu{az="a"} 1 0 10 cpu{az="b"} 1 0 100"#,
+            "SERIES 0",
+            "SERIES 0",
+            "ERR INVALID_RANGE range start must be less than or equal to range end",
+            "ERR INVALID_LAST the number of last points must be at least 1",
+            "ERR INVALID_BUCKET bucket width must be at least 1 millisecond",
+            r#"ERR INVALID_GROUPING invalid or repeated label name in grouping: "az""#,
+            "ERR INVALID_OPERATION expected LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
+            r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
+            r#"ERR INVALID_MATCHER conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
+            r#"ERR INVALID_MATCHER invalid label name in selector: "1a""#,
+        ]
+    );
+
+    let explained = send(address, "EXPLAIN QUERY cpu{az} 0 200 COUNT COMBINED").await;
+    assert!(
+        explained.starts_with(
+            "EXPLAIN series_considered=3 chunks_read=3 chunks_pruned=0 chunks_from_statistics=0 \
+             points_scanned=3 points_returned=1 peak_memory_bytes="
+        ),
+        "{explained}"
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn queries_over_a_limit_are_refused() {
+    let limits = ServerLimits {
+        query: Limits {
+            max_series: 2,
+            max_result_points: 3,
+            ..Limits::default()
+        },
+        ..ServerLimits::default()
+    };
+    let (address, shutdown, server) = start_server_with_limits(limits).await;
+    let responses = send_all(
+        address,
+        &[
+            r#"BATCH a 1 1 a 2 1 a 3 1 a 4 1 b{x="1"} 1 1 b{x="2"} 1 1 b{x="3"} 1 1"#,
+            "QUERY a 1 3",
+            "QUERY a 1 4",
+            "QUERY a 1 4 COUNT",
+            r#"QUERY b{x!="3"} 1 4 LAST 1"#,
+            "QUERY b 1 4 LAST 1",
+            "EXPLAIN QUERY b 1 4 LAST 1",
+        ],
+    )
+    .await;
+    assert_eq!(
+        responses,
+        [
+            "OK",
+            "SERIES 1 a 3 1 1 2 1 3 1",
+            "ERR RESULT_LIMIT query returns more than the maximum of 3 points",
+            "SERIES 1 a 1 1 4",
+            r#"SERIES 2 b{x="1"} 1 1 1 b{x="2"} 1 1 1"#,
+            "ERR SERIES_LIMIT query matches more than the maximum of 2 series",
+            "ERR SERIES_LIMIT query matches more than the maximum of 2 series",
+        ]
     );
 
     shutdown.send(()).expect("send shutdown");

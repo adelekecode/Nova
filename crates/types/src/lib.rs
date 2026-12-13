@@ -5,7 +5,7 @@ mod series;
 use std::fmt;
 
 pub use series::{
-    InvalidLabels, InvalidSeries, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES,
+    InvalidLabels, InvalidSelector, InvalidSeries, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES,
     MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId, SeriesKey,
     is_valid_label_name,
 };

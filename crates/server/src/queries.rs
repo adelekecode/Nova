@@ -1,0 +1,197 @@
+//! Runs queries on threads of their own, a few at a time.
+//!
+//! A query can take long and use much memory. Limiting how many run at once bounds their total use
+//! of both, and leaves processor time for writes. Others wait their turn.
+
+use std::{sync::Arc, time::Instant};
+
+use nova_protocol::{QueryCommand, write_result};
+use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
+use tokio::{sync::Semaphore, task, time::timeout};
+
+use crate::{SharedEngine, err};
+
+/// What to answer to a query.
+#[derive(Clone, Copy)]
+pub enum Answer {
+    Result,
+    /// What the query cost.
+    Explanation,
+}
+
+/// A handle for running queries. All clones share one limit on how many run at once.
+#[derive(Clone)]
+pub struct Queries {
+    engine: SharedEngine,
+    permits: Arc<Semaphore>,
+    limits: Limits,
+}
+
+impl Queries {
+    pub fn new(engine: SharedEngine, max_concurrent: usize, limits: Limits) -> Self {
+        let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        Self {
+            engine,
+            permits: Arc::new(Semaphore::new(permits)),
+            limits,
+        }
+    }
+
+    /// Returns the response to a query. Dropping the future stops the query.
+    pub async fn answer(&self, command: QueryCommand, answer: Answer) -> String {
+        let query = match validate(command) {
+            Ok(query) => query,
+            Err(error) => return err(error.code(), error),
+        };
+        let waiting = Arc::clone(&self.permits).acquire_owned();
+        let Ok(permit) = timeout(self.limits.timeout, waiting).await else {
+            let message = format!(
+                "query waited for more than {:?} for others to finish",
+                self.limits.timeout
+            );
+            return err("DEADLINE_EXCEEDED", message);
+        };
+
+        let cancellation = CancelOnDrop(Cancellation::new());
+        let (engine, limits) = (Arc::clone(&self.engine), self.limits);
+        let cancelled = cancellation.0.clone();
+        let response = task::spawn_blocking(move || {
+            // The permit also covers formatting, while there are two copies of the result.
+            let _permit = permit;
+            let started = Instant::now();
+            match engine.query(&query, &limits, &cancelled) {
+                Ok(result) => match answer {
+                    Answer::Result => write_result(&result.series),
+                    Answer::Explanation => explain(&result, started),
+                },
+                Err(error) => err(error.code(), error),
+            }
+        });
+        response
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    }
+}
+
+fn validate(command: QueryCommand) -> Result<Query, QueryError> {
+    let range = TimeRange::new(command.start, command.end)?;
+    Query::new(command.selector, range, command.operation)
+}
+
+fn explain(result: &QueryResult, started: Instant) -> String {
+    let explain = &result.explain;
+    format!(
+        "EXPLAIN series_considered={} chunks_read={} chunks_pruned={} chunks_from_statistics={} points_scanned={} points_returned={} peak_memory_bytes={} duration_us={}",
+        explain.series_considered,
+        explain.chunks_read,
+        explain.chunks_pruned,
+        explain.chunks_from_statistics,
+        explain.points_scanned,
+        explain.points_returned,
+        explain.peak_memory_bytes,
+        started.elapsed().as_micros(),
+    )
+}
+
+/// Stops a query whose client is gone. Nothing else could end it before its time limit, not even a
+/// shutdown.
+struct CancelOnDrop(Cancellation);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use nova_engine::{Engine, EngineLimits, MemoryLimits, PreparedWrite};
+    use nova_protocol::{Command, QueryCommand, parse};
+    use nova_query::Limits;
+    use nova_types::{Point, SeriesKey};
+    use tempfile::tempdir;
+    use tokio::{
+        task,
+        time::{sleep, timeout},
+    };
+
+    use super::{Answer, Queries};
+
+    fn command(text: &str) -> QueryCommand {
+        match parse(text).unwrap() {
+            Command::Query(query) => query,
+            command => panic!("expected a query, not {command:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn queries_wait_for_others_up_to_the_time_limit() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let limits = Limits {
+            timeout: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        // At least one query can always run.
+        let queries = Queries::new(engine, 0, limits);
+        let answer = || queries.answer(command("QUERY cpu 0 1"), Answer::Result);
+        assert_eq!(answer().await, "SERIES 0");
+
+        let running = queries.permits.acquire().await.unwrap();
+        let refused = timeout(Duration::from_secs(10), answer()).await;
+        assert_eq!(
+            refused.unwrap(),
+            "ERR DEADLINE_EXCEEDED query waited for more than 50ms for others to finish"
+        );
+        let (response, ()) = tokio::join!(answer(), async {
+            sleep(Duration::from_millis(5)).await;
+            drop(running);
+        });
+        assert_eq!(response, "SERIES 0");
+        assert_eq!(answer().await, "SERIES 0");
+    }
+
+    #[tokio::test]
+    async fn a_query_stops_when_its_client_is_gone() {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_points: usize::MAX,
+                segment_bytes: usize::MAX,
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let writes = (0..1_000).map(|batch| {
+            let times = batch * 600..(batch + 1) * 600;
+            PreparedWrite::batch(times.map(|time| (cpu.clone(), Point::new(time, 1.0)))).unwrap()
+        });
+        engine.commit(writes.collect()).unwrap();
+
+        let queries = Queries::new(engine, 1, Limits::default());
+        let query = command("QUERY cpu 0 600000 AVG EVERY 1000");
+        let started = Instant::now();
+        queries.answer(query.clone(), Answer::Explanation).await;
+        let full = started.elapsed();
+
+        let running = {
+            let queries = queries.clone();
+            task::spawn(async move { queries.answer(query, Answer::Result).await })
+        };
+        while queries.permits.available_permits() > 0 {
+            task::yield_now().await;
+        }
+        running.abort();
+        let aborted = Instant::now();
+        let _stopped = queries.permits.acquire().await.unwrap();
+        let stopped = aborted.elapsed();
+        assert!(stopped < full / 2, "{stopped:?} of {full:?}");
+    }
+}

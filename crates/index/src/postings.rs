@@ -79,15 +79,6 @@ pub fn difference(ids: &[SeriesId], mut excluded: &[SeriesId]) -> Vec<SeriesId> 
     kept
 }
 
-/// Returns the identifiers in any of the lists.
-pub fn union<'a>(lists: impl Iterator<Item = &'a [SeriesId]>) -> Vec<SeriesId> {
-    let mut all: Vec<_> = lists.flatten().copied().collect();
-    // The stable sort recognizes and merges the parts that are already sorted.
-    all.sort();
-    all.dedup();
-    all
-}
-
 /// Drops the leading identifiers below `target`, in time logarithmic in how many there are.
 fn skip_below(ids: &[SeriesId], target: SeriesId) -> &[SeriesId] {
     let mut reach = 1;
@@ -105,7 +96,7 @@ mod tests {
     use nova_types::SeriesId;
     use proptest::{collection::btree_set, prelude::*};
 
-    use super::{Postings, difference, intersection, union};
+    use super::{Postings, difference, intersection};
 
     fn list(ids: &BTreeSet<u64>) -> Vec<SeriesId> {
         ids.iter().copied().map(SeriesId).collect()
@@ -117,9 +108,8 @@ mod tests {
             // Very different lengths exercise long skips.
             first in btree_set(0_u64..500, 0..12),
             second in btree_set(0_u64..500, 0..300),
-            third in btree_set(0_u64..500, 0..40),
         ) {
-            let lists = [list(&first), list(&second), list(&third)];
+            let lists = [list(&first), list(&second)];
             let expected: BTreeSet<u64> = first.intersection(&second).copied().collect();
             prop_assert_eq!(intersection(&lists[0], &lists[1]), list(&expected));
             prop_assert_eq!(intersection(&lists[1], &lists[0]), list(&expected));
@@ -128,10 +118,6 @@ mod tests {
             prop_assert_eq!(difference(&lists[0], &lists[1]), list(&expected));
             let expected: BTreeSet<u64> = second.difference(&first).copied().collect();
             prop_assert_eq!(difference(&lists[1], &lists[0]), list(&expected));
-
-            let expected = first.iter().chain(&second).chain(&third);
-            let expected: BTreeSet<u64> = expected.copied().collect();
-            prop_assert_eq!(union(lists.iter().map(Vec::as_slice)), list(&expected));
         }
     }
 

@@ -19,6 +19,8 @@ pub const MAGIC: [u8; 4] = *b"NVSG";
 pub const VERSION: u32 = 1;
 const END_MAGIC: [u8; 4] = *b"NVSF";
 const FOOTER_BYTES: usize = 16;
+/// Most files that one [`OpenFiles`] keeps open.
+const MAX_OPEN_FILES: usize = 16;
 
 /// An open segment: an immutable file holding the points of many series.
 ///
@@ -239,7 +241,28 @@ impl<'a> SegmentBlock<'a> {
         self.read_from(&open_file(&self.series.segment.path)?)
     }
 
+    /// Reads all points of the block as separate columns of timestamps and values, in time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentBlock::read`].
+    pub fn read_columns(
+        &self,
+        files: &mut OpenFiles<'a>,
+    ) -> Result<(Vec<i64>, Vec<f64>), StorageError> {
+        self.read_columns_from(files.get(self.series.segment)?)
+    }
+
     fn read_from(&self, file: &File) -> Result<Vec<Point>, StorageError> {
+        let (timestamps, values) = self.read_columns_from(file)?;
+        Ok(timestamps
+            .into_iter()
+            .zip(values)
+            .map(|(timestamp, value)| Point::new(timestamp, value))
+            .collect())
+    }
+
+    fn read_columns_from(&self, file: &File) -> Result<(Vec<i64>, Vec<f64>), StorageError> {
         let path = &self.series.segment.path;
         let entry = self.entry();
         let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
@@ -256,6 +279,32 @@ impl<'a> SegmentBlock<'a> {
 
     fn entry(&self) -> &'a BlockEntry {
         &self.series.entry.blocks[self.position]
+    }
+}
+
+/// Keeps files open between reads of blocks, since opening one takes a good part of the time that
+/// reading a block does.
+#[derive(Debug, Default)]
+pub struct OpenFiles<'a>(Vec<(&'a Segment, File)>);
+
+impl<'a> OpenFiles<'a> {
+    /// Returns the file of a segment, closing another one if too many are open.
+    fn get(&mut self, segment: &'a Segment) -> Result<&File, StorageError> {
+        let found = self
+            .0
+            .iter()
+            .position(|(open, _)| std::ptr::eq(*open, segment));
+        let position = if let Some(position) = found {
+            position
+        } else {
+            let file = open_file(&segment.path)?;
+            if self.0.len() == MAX_OPEN_FILES {
+                self.0.remove(0);
+            }
+            self.0.push((segment, file));
+            self.0.len() - 1
+        };
+        Ok(&self.0[position].1)
     }
 }
 
@@ -361,7 +410,7 @@ fn read_bytes(path: &Path, file: &File, start: u64, end: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<Vec<Point>, BlockFault> {
+fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<(Vec<i64>, Vec<f64>), BlockFault> {
     if crc32fast::hash(bytes) != entry.checksum {
         return Err(BlockFault::Checksum);
     }
@@ -375,9 +424,5 @@ fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<Vec<Point>, BlockFau
     if !BlockStats::of(&timestamps, &values).is_some_and(|stats| stats.same_as(&entry.stats)) {
         return Err(BlockFault::Points);
     }
-    Ok(timestamps
-        .into_iter()
-        .zip(values)
-        .map(|(timestamp, value)| Point::new(timestamp, value))
-        .collect())
+    Ok((timestamps, values))
 }
