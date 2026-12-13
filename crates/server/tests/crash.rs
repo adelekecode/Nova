@@ -11,6 +11,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -213,20 +214,38 @@ fn stop(server: &mut ServerProcess, round: u32) {
 
 #[test]
 fn acknowledged_writes_survive_repeated_crashes() {
-    stop_repeatedly(&[], 0);
+    stop_repeatedly(tempdir().unwrap().path(), &[], 0);
 }
 
-/// Every group or two fills a segment, so most stops interrupt a step of moving points to disk.
+/// Every group or two fills a segment, so most stops interrupt a step of moving points to disk or of
+/// merging segments.
 #[test]
 fn acknowledged_writes_survive_crashes_while_segments_are_written() {
-    let segments = stop_repeatedly(&["--max-segment-points", "20"], 20);
-    assert!(segments > 24, "only {segments} segments were written");
+    let directory = tempdir().unwrap();
+    let arguments = ["--max-segment-points", "20"];
+    let mut clients = stop_repeatedly(directory.path(), &arguments, 20);
+
+    // Merging catches up once the server is left alone, and every write is still there.
+    let mut server = ServerProcess::spawn_with(directory.path(), &arguments);
+    let address = server.wait_until_ready();
+    let deadline = Instant::now() + TIMEOUT;
+    let (newest, left) = loop {
+        let numbers = segment_numbers(directory.path());
+        // Fewer than 8 for each of the 5 sizes that there can be.
+        if numbers.len() < 40 || Instant::now() > deadline {
+            break (numbers.iter().copied().max().unwrap_or(0), numbers.len());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    println!("{newest} segments were started and {left} are left");
+    assert!(newest > 100 && left < 40, "{left} of {newest} are left");
+    verify_all(&mut clients, address, ROUNDS + 1);
+    server.kill();
 }
 
-/// Waits for a few acknowledged writes, and at least `min_writes`, before each stop. Returns how many
-/// segments there are in the end.
-fn stop_repeatedly(arguments: &[&str], min_writes: usize) -> usize {
-    let directory = tempdir().unwrap();
+/// Waits for a few acknowledged writes, and at least `min_writes`, before each stop. Returns the
+/// clients, which know what they wrote.
+fn stop_repeatedly(directory: &Path, arguments: &[&str], min_writes: usize) -> Vec<Client> {
     let mut clients: Vec<_> = (0..CLIENTS).map(Client::new).collect();
     let mut total_acknowledged = 0;
     let mut total_unacknowledged = 0;
@@ -234,12 +253,12 @@ fn stop_repeatedly(arguments: &[&str], min_writes: usize) -> usize {
     for round in 0..ROUNDS {
         // Sometimes crash during startup too, so recovery itself gets interrupted.
         if round % 3 == 2 {
-            let mut interrupted = ServerProcess::spawn_with(directory.path(), arguments);
+            let mut interrupted = ServerProcess::spawn_with(directory, arguments);
             thread::sleep(Duration::from_millis(u64::from(round)));
             interrupted.kill();
         }
 
-        let mut server = ServerProcess::spawn_with(directory.path(), arguments);
+        let mut server = ServerProcess::spawn_with(directory, arguments);
         let address = server.wait_until_ready();
         total_unacknowledged += verify_all(&mut clients, address, round);
 
@@ -264,15 +283,21 @@ fn stop_repeatedly(arguments: &[&str], min_writes: usize) -> usize {
         total_acknowledged += acknowledged;
     }
 
-    let mut server = ServerProcess::spawn_with(directory.path(), arguments);
+    let mut server = ServerProcess::spawn_with(directory, arguments);
     let address = server.wait_until_ready();
     total_unacknowledged += verify_all(&mut clients, address, ROUNDS);
     println!(
         "{ROUNDS} stops: {total_acknowledged} writes acknowledged, {total_unacknowledged} stored \
          without an acknowledgment"
     );
-    let segments = fs::read_dir(directory.path().join("segments")).unwrap();
-    let segments = segments.count() - 1;
-    println!("{segments} segments");
-    segments
+    clients
+}
+
+/// Segments are numbered in the order they were started.
+fn segment_numbers(directory: &Path) -> Vec<u64> {
+    let files = fs::read_dir(directory.join("segments")).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    names
+        .filter_map(|name| name.split('.').next()?.parse().ok())
+        .collect()
 }

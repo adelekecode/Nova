@@ -18,6 +18,8 @@ Nova has not had a release yet.
   deleted. A restart only replays what was written since. An existing database is converted when it is
   opened or when memory fills up, and needs no steps. Earlier builds then refuse to open it, and **must
   not be used to repair it**.
+- Small segment files are merged into larger ones in the background, which keeps their number, and the
+  memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.
 - A limit on memory, 1 GiB by default, set with `max_memory_bytes`. Writes that reach it wait for points
   to move to disk, and are refused with `MEMORY_LIMIT` if that doesn't free enough.

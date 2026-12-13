@@ -1,8 +1,9 @@
 //! Reading immutable segment files.
 
 use std::{
-    fs::File,
+    fs::{self, File},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use nova_compression::{decode_timestamps, decode_values};
@@ -29,6 +30,17 @@ pub struct Segment {
     path: PathBuf,
     series: Vec<SeriesEntry>,
     points: u64,
+    file_bytes: u64,
+    is_replaced: AtomicBool,
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        if *self.is_replaced.get_mut() {
+            // If this fails, the file is an orphan that the next start removes.
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Segment {
@@ -41,13 +53,15 @@ impl Segment {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let path = path.into();
         let file = open_file(&path)?;
-        let series = read_index(&path, &file)?;
+        let (series, file_bytes) = read_index(&path, &file)?;
         let blocks = series.iter().flat_map(|entry| &entry.blocks);
         let points = blocks.map(|block| u64::from(block.stats.count)).sum();
         Ok(Self {
             path,
             series,
             points,
+            file_bytes,
+            is_replaced: AtomicBool::new(false),
         })
     }
 
@@ -61,6 +75,46 @@ impl Segment {
     #[must_use]
     pub const fn points(&self) -> u64 {
         self.points
+    }
+
+    /// Returns the size of the file.
+    #[must_use]
+    pub const fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
+
+    /// Deletes the file once nothing uses this segment anymore, so that reads which already started
+    /// can finish.
+    pub(crate) fn remove_when_unused(&self) {
+        self.is_replaced.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns the key of the series at a position in key order.
+    pub(crate) fn key_at(&self, series: usize) -> Option<&SeriesKey> {
+        self.series.get(series).map(|entry| &entry.key)
+    }
+
+    /// Reads a block of the series at a position in key order. Returns `None` if the series has no
+    /// such block.
+    pub(crate) fn read_block(
+        &self,
+        file: &File,
+        series: usize,
+        block: usize,
+    ) -> Result<Option<Vec<Point>>, StorageError> {
+        let entry = &self.series[series];
+        if block >= entry.blocks.len() {
+            return Ok(None);
+        }
+        let series = SegmentSeries {
+            segment: self,
+            entry,
+        };
+        let block = SegmentBlock {
+            series,
+            position: block,
+        };
+        block.read_from(file).map(Some)
     }
 
     /// Estimates how much memory the index uses, in bytes. This visits every series.
@@ -255,7 +309,8 @@ pub fn footer(index: &[u8]) -> Option<[u8; FOOTER_BYTES]> {
     Some(footer)
 }
 
-fn read_index(path: &Path, file: &File) -> Result<Vec<SeriesEntry>, StorageError> {
+/// Returns the index and the size of the file.
+fn read_index(path: &Path, file: &File) -> Result<(Vec<SeriesEntry>, u64), StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);
 
@@ -289,10 +344,11 @@ fn read_index(path: &Path, file: &File) -> Result<Vec<SeriesEntry>, StorageError
     if footer(&index) != Some(found) {
         return Err(damaged("index checksum mismatch"));
     }
-    index::decode(&index, index_start).map_err(damaged)
+    let series = index::decode(&index, index_start).map_err(damaged)?;
+    Ok((series, len))
 }
 
-fn open_file(path: &Path) -> Result<File, StorageError> {
+pub fn open_file(path: &Path) -> Result<File, StorageError> {
     File::open(path).map_err(|error| StorageError::io(path, error))
 }
 

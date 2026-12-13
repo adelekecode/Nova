@@ -22,7 +22,13 @@ pub struct SegmentWriter {
     file: UnpublishedFile,
     offset: u64,
     index: Vec<u8>,
+    /// The series being written, or the last one that was.
     last_key: Option<SeriesKey>,
+    /// The blocks of the series being written, and the points that are not in a block yet.
+    blocks: Vec<BlockEntry>,
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
+    last_timestamp: Option<i64>,
     /// Set while a series is partly written, and left set if that fails.
     incomplete: bool,
 }
@@ -36,6 +42,10 @@ impl SegmentWriter {
             offset: HEADER_BYTES as u64,
             index: Vec::new(),
             last_key: None,
+            blocks: Vec::new(),
+            timestamps: Vec::new(),
+            values: Vec::new(),
+            last_timestamp: None,
             incomplete: false,
         })
     }
@@ -54,6 +64,14 @@ impl SegmentWriter {
         key: &SeriesKey,
         points: impl IntoIterator<Item = Point>,
     ) -> Result<(), StorageError> {
+        self.start_series(key)?;
+        self.add_points(points)?;
+        self.end_series()
+    }
+
+    /// Starts a series. Its points follow in any number of [`SegmentWriter::add_points`] calls, and
+    /// [`SegmentWriter::end_series`] completes it.
+    pub(crate) fn start_series(&mut self, key: &SeriesKey) -> Result<(), StorageError> {
         self.check_complete()?;
         self.incomplete = true;
 
@@ -62,34 +80,39 @@ impl SegmentWriter {
                 "series must be in ascending key order",
             ));
         }
-        let mut series = SeriesEntry {
-            key: key.clone(),
-            blocks: Vec::new(),
-        };
-        let mut timestamps = Vec::new();
-        let mut values = Vec::new();
-        let mut previous = None;
+        self.last_key = Some(key.clone());
+        self.last_timestamp = None;
+        Ok(())
+    }
+
+    pub(crate) fn add_points(
+        &mut self,
+        points: impl IntoIterator<Item = Point>,
+    ) -> Result<(), StorageError> {
         for Point { timestamp, value } in points {
-            if previous.is_some_and(|previous| previous >= timestamp) {
+            if self.last_timestamp.is_some_and(|last| last >= timestamp) {
                 return Err(StorageError::InvalidInput(
                     "points must be in strictly ascending time order",
                 ));
             }
-            previous = Some(timestamp);
-            timestamps.push(timestamp);
-            values.push(value);
-            if timestamps.len() == MAX_BLOCK_POINTS {
-                let block = self.write_block(&mem::take(&mut timestamps), &mem::take(&mut values));
-                series.blocks.push(block?);
+            self.last_timestamp = Some(timestamp);
+            self.timestamps.push(timestamp);
+            self.values.push(value);
+            if self.timestamps.len() == MAX_BLOCK_POINTS {
+                self.write_block()?;
             }
         }
-        if !timestamps.is_empty() {
-            series.blocks.push(self.write_block(&timestamps, &values)?);
-        }
-        if series.blocks.is_empty() {
-            return Err(StorageError::InvalidInput("a series must have points"));
-        }
+        Ok(())
+    }
 
+    pub(crate) fn end_series(&mut self) -> Result<(), StorageError> {
+        if !self.timestamps.is_empty() {
+            self.write_block()?;
+        }
+        let blocks = mem::take(&mut self.blocks);
+        let key = self.last_key.take().filter(|_| !blocks.is_empty());
+        let key = key.ok_or(StorageError::InvalidInput("a series must have points"))?;
+        let series = SeriesEntry { key, blocks };
         index::encode_series(&mut self.index, &series)
             .ok_or(StorageError::InvalidInput("a series is too large to index"))?;
         self.last_key = Some(series.key);
@@ -135,11 +158,9 @@ impl SegmentWriter {
         Ok(())
     }
 
-    fn write_block(
-        &mut self,
-        timestamps: &[i64],
-        values: &[f64],
-    ) -> Result<BlockEntry, StorageError> {
+    /// Writes the points that were added since the last block.
+    fn write_block(&mut self) -> Result<(), StorageError> {
+        let (timestamps, values) = (&self.timestamps, &self.values);
         let stats = BlockStats::of(timestamps, values)
             .ok_or(StorageError::InvalidInput("a block has invalid points"))?;
         let mut block = encode_timestamps(timestamps);
@@ -150,11 +171,14 @@ impl SegmentWriter {
 
         let start = self.offset;
         self.offset += block.len() as u64;
-        Ok(BlockEntry {
+        self.blocks.push(BlockEntry {
             stats,
             bytes: start..self.offset,
             timestamps_len,
             checksum: crc32fast::hash(&block),
-        })
+        });
+        self.timestamps.clear();
+        self.values.clear();
+        Ok(())
     }
 }

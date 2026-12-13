@@ -169,6 +169,29 @@ impl Memory {
         Arc::make_mut(&mut self.disk).push(segment);
     }
 
+    /// Replaces segments on disk that follow each other with the one they were merged into.
+    pub fn replace_disk_segments(
+        &mut self,
+        replaced: &[Arc<DiskSegment>],
+        merged: Arc<DiskSegment>,
+    ) {
+        let is_first = |segment| {
+            replaced
+                .first()
+                .is_some_and(|first| Arc::ptr_eq(first, segment))
+        };
+        let Some(start) = self.disk.iter().position(is_first) else {
+            return;
+        };
+        for segment in replaced {
+            self.disk_points -= usize::try_from(segment.points()).unwrap_or(usize::MAX);
+            self.disk_index_bytes -= segment.index_bytes();
+        }
+        self.disk_points += usize::try_from(merged.points()).unwrap_or(usize::MAX);
+        self.disk_index_bytes += merged.index_bytes();
+        Arc::make_mut(&mut self.disk).splice(start..start + replaced.len(), [merged]);
+    }
+
     /// Returns the segments on disk, oldest first.
     pub fn disk(&self) -> Arc<Vec<Arc<DiskSegment>>> {
         Arc::clone(&self.disk)

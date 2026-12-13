@@ -116,8 +116,8 @@ trust.
 ```
 
 Points are grouped into bounded segments, and compressed on disk with delta-of-delta encoding for
-timestamps and XOR encoding for values. Aggregations pushed down into segment scans, compaction,
-retention, replication, and object storage are planned.
+timestamps and XOR encoding for values. Small segments are merged into larger ones. Aggregations pushed
+down into segment scans, retention, replication, and object storage are planned.
 
 Those are design targets, not current claims. Each technique will earn its place through
 reproducible benchmarks, failure testing, and documented tradeoffs.
@@ -138,7 +138,8 @@ Nova is being built in deliberate layers:
    object storage after the single-node engine is proven.
 
 Milestone 1, the durable single-node vertical slice, is complete. Since then, labels, bounded memory,
-and compressed segments on disk have been added. Queries across series are next.
+and compressed segments on disk that merge in the background have been added. Queries across series are
+next.
 
 | Milestone 1 area | Status |
 | --- | --- |
@@ -306,13 +307,14 @@ series stay writable. This stops a label holding something unique, such as a req
 up memory.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
-an immutable, compressed file in the `segments` directory and deletes the log. `RANGE` reads both.
+an immutable, compressed file in the `segments` directory and deletes the log. `RANGE` reads both. Small
+files are merged into larger ones in the background. That needs free space for the merged file, which
+can be as large as 4 GiB.
 
 Memory for points and series is limited to about 1 GiB (`max_memory_bytes`). Writes that reach the limit
 wait for points to move to disk. They are refused with `MEMORY_LIMIT` if the disk is failing, or if
-series and segment indexes alone fill the memory. Segments aren't merged yet, so their indexes grow
-slowly with the database. The limit doesn't cover responses being built, so reading millions of points
-at once needs extra memory.
+series and segment indexes alone fill the memory. The limit doesn't cover responses being built, so
+reading millions of points at once needs extra memory.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require

@@ -48,7 +48,8 @@ timestamp is in several segments, the newest segment wins.
 Sealing also starts a new log. A background thread writes the sealed segment to an immutable file, lists
 it in the manifest, and only then deletes the old log. Writes that reach the memory limit wait for this
 thread, and are refused if the disk is failing. [RFC 0001](docs/rfcs/0001-segment-storage.md) explains
-why no step can lose an acknowledged write. Reads that need the disk run on separate threads, so they
+why no step can lose an acknowledged write. When it has nothing to move, the same thread merges small
+files into larger ones, as [RFC 0004](docs/rfcs/0004-merging-segments.md) describes. Reads that need the disk run on separate threads, so they
 don't hold up other connections.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the

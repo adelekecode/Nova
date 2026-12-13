@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    Segment, SegmentWriter, StorageError,
+    Segment, SegmentMerge, SegmentWriter, StorageError,
     files::{self, TEMPORARY_SUFFIX},
     manifest::Manifest,
 };
@@ -162,6 +162,68 @@ impl SegmentStore {
             }
             numbers.push(number);
         }
+        self.store_manifest(first_log, numbers)?;
+        self.segments.extend(segments.iter().cloned());
+        self.adopt(segments);
+        Ok(())
+    }
+
+    /// Starts to write the points of several segments to a new one. Where the inputs hold a point for
+    /// the same series and timestamp, only the one from the latest input is kept.
+    ///
+    /// The inputs must be in the order of [`SegmentStore::segments`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an input cannot be opened or the file cannot be created.
+    pub fn start_merge(&mut self, inputs: &[Arc<Segment>]) -> Result<SegmentMerge, StorageError> {
+        SegmentMerge::new(inputs, self.create_segment()?)
+    }
+
+    /// Makes a segment live in the place of those it was merged from.
+    ///
+    /// The files of the replaced segments are deleted once nothing uses them anymore. If the process
+    /// ends before that, they are orphans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] unless the replaced segments are live and follow each
+    /// other, and the new one is not live but from this store. Otherwise returns an error if the
+    /// manifest cannot be written. This store is then unchanged and the call can be repeated, but
+    /// after a restart either side might turn out to be live, so every file has to be kept.
+    pub fn replace(
+        &mut self,
+        replaced: &[Arc<Segment>],
+        merged: &Arc<Segment>,
+    ) -> Result<(), StorageError> {
+        let numbers: Vec<_> = replaced
+            .iter()
+            .map(|segment| self.number_of(segment))
+            .collect::<Result<_, _>>()?;
+        let mut live = self.manifest.segments.clone();
+        let start = numbers
+            .first()
+            .and_then(|first| live.iter().position(|number| number == first))
+            .filter(|&start| live[start..].starts_with(&numbers))
+            .ok_or(StorageError::InvalidInput(
+                "the replaced segments are not live or do not follow each other",
+            ))?;
+        let number = self.number_of(merged)?;
+        if live.contains(&number) {
+            return Err(StorageError::InvalidInput("the segment is already live"));
+        }
+        let range = start..start + numbers.len();
+        live.splice(range.clone(), [number]);
+        self.store_manifest(self.manifest.first_log, live)?;
+        for segment in self.segments.splice(range, [Arc::clone(merged)]) {
+            segment.remove_when_unused();
+        }
+        self.adopt(std::slice::from_ref(merged));
+        Ok(())
+    }
+
+    /// Replaces the manifest, here only if that succeeds on disk.
+    fn store_manifest(&mut self, first_log: u64, segments: Vec<u64>) -> Result<(), StorageError> {
         let manifest = Manifest {
             generation: self
                 .manifest
@@ -169,15 +231,17 @@ impl SegmentStore {
                 .checked_add(1)
                 .ok_or(StorageError::InvalidInput("generations are used up"))?,
             first_log,
-            segments: numbers,
+            segments,
         };
         manifest.store(&self.directory)?;
-
         self.manifest = manifest;
-        self.segments.extend(segments.iter().cloned());
+        Ok(())
+    }
+
+    /// Protects segments that became live from [`SegmentStore::remove_orphans`].
+    fn adopt(&mut self, segments: &[Arc<Segment>]) {
         self.orphans
             .retain(|orphan| !segments.iter().any(|segment| segment.path() == orphan));
-        Ok(())
     }
 
     /// Returns the segment files that were not live when the store was opened, complete or not.

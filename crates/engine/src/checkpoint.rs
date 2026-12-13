@@ -1,29 +1,35 @@
 //! Moves sealed memory segments to disk in the background, then deletes the logs they came from.
+//! When nothing is waiting for that, it merges small segments on disk into larger ones.
 //!
-//! RFC 0001 describes why the order of steps loses nothing when a crash interrupts it.
+//! RFC 0001 and RFC 0004 describe why the order of steps loses nothing when a crash interrupts it.
 
 use std::{
+    collections::HashSet,
     io,
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use nova_storage::{Segment as DiskSegment, SegmentStore};
+use nova_storage::{Segment as DiskSegment, SegmentStore, StorageError};
 use tracing::{debug, warn};
 
 use crate::{
     EngineError, Shared, logs,
     memory::{self, Segment},
+    merge_policy::{FINISHED_BYTES, next_merge},
 };
 
-/// How long to wait before repeating a failed checkpoint. It doubles up to the maximum.
+/// How long to wait before repeating a failed step. It doubles up to a maximum.
 const FIRST_RETRY: Duration = if cfg!(test) {
     Duration::from_millis(10)
 } else {
     Duration::from_secs(1)
 };
-const MAX_RETRY: Duration = Duration::from_secs(60);
+const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
+/// Merging can wait. On a full disk, every attempt briefly takes up space that writes need.
+const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
 
@@ -40,6 +46,16 @@ pub enum Stage {
     ManifestCommitted,
     /// One of the logs that are no longer needed is gone.
     LogRemoved,
+    /// A merged segment is partly written.
+    Merging,
+    /// A merged segment is written under its temporary name.
+    MergeWritten,
+    /// A merged segment has its final name, but is not in use.
+    MergePublished,
+    /// The manifest lists the merged segment instead of those it was merged from.
+    MergeCommitted,
+    /// Reads use the merged segment, and the files it was merged from are gone.
+    MergedFilesRemoved,
 }
 
 /// What writers and the background thread tell each other.
@@ -51,6 +67,10 @@ pub struct Signals {
 }
 
 #[derive(Default)]
+#[cfg_attr(
+    test,
+    expect(clippy::struct_excessive_bools, reason = "one is only for tests")
+)]
 struct State {
     /// There are sealed segments that the thread may not have seen.
     requested: bool,
@@ -59,6 +79,9 @@ struct State {
     failing: bool,
     /// The engine is closing.
     stopping: bool,
+    /// The thread has nothing left to do, not even later.
+    #[cfg(test)]
+    idle: bool,
 }
 
 impl Signals {
@@ -94,26 +117,92 @@ impl Signals {
         self.lock().stopping
     }
 
-    /// Waits for a request, or for a delay if there is one. Returns false when the engine closes.
-    fn wait_for_work(&self, delay: Option<Duration>) -> bool {
-        let state = self.lock();
-        let mut state = if let Some(delay) = delay {
-            self.work
-                .wait_timeout_while(state, delay, |state| !state.stopping)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0
-        } else {
-            self.work
-                .wait_while(state, |state| !state.stopping && !state.requested)
-                .unwrap_or_else(PoisonError::into_inner)
+    /// Returns whether there were requests since the last call or wait.
+    fn take_request(&self) -> bool {
+        std::mem::take(&mut self.lock().requested)
+    }
+
+    /// Waits for something to do. Returns false when the engine closes.
+    fn wait_for_work(&self, wait: Wait) -> bool {
+        let mut state = self.lock();
+        #[cfg(test)]
+        {
+            state.idle = matches!(wait, Wait::Request) && !state.requested;
+        }
+        let is_quiet = |state: &mut State| !state.stopping && !state.requested;
+        state = match wait {
+            Wait::Request => self
+                .work
+                .wait_while(state, is_quiet)
+                .unwrap_or_else(PoisonError::into_inner),
+            Wait::RequestUntil(time) => {
+                let timeout = time.saturating_duration_since(Instant::now());
+                self.work
+                    .wait_timeout_while(state, timeout, is_quiet)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            Wait::Pause(pause) => {
+                self.work
+                    .wait_timeout_while(state, pause, |state| !state.stopping)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
         };
+        #[cfg(test)]
+        {
+            state.idle = false;
+        }
         state.requested = false;
         !state.stopping
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        let state = self.lock();
+        state.idle && !state.requested
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// What the background thread waits for.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// A request.
+    Request,
+    /// A request, or the time to repeat something that can wait.
+    RequestUntil(Instant),
+    /// Some time to pass, whatever is requested.
+    Pause(Duration),
+}
+
+/// How long to wait after failures in a row.
+struct Retry {
+    /// Not set if the last attempt succeeded.
+    delay: Option<Duration>,
+    max: Duration,
+}
+
+impl Retry {
+    const fn up_to(max: Duration) -> Self {
+        Self { delay: None, max }
+    }
+
+    fn fail(&mut self) -> Duration {
+        let delay = self.delay.map_or(FIRST_RETRY, |delay| delay * 2);
+        *self.delay.insert(delay.min(self.max))
+    }
+}
+
+/// A merged segment that is complete, but has not replaced its inputs everywhere.
+struct Merged {
+    inputs: Vec<Arc<DiskSegment>>,
+    segment: Arc<DiskSegment>,
+    /// Whether the manifest lists it.
+    is_live: bool,
 }
 
 /// The background thread's state.
@@ -126,18 +215,32 @@ pub struct Checkpointer {
     first_log: u64,
     /// The oldest log that was not removed yet.
     oldest_log: u64,
+    merged: Option<Merged>,
+    /// Segments that can't be merged because a part of them is damaged.
+    damaged: HashSet<PathBuf>,
+    checkpoint_retry: Retry,
+    merge_retry: Retry,
+    /// When to try merging again after a failure.
+    merge_at: Option<Instant>,
 }
 
 impl Checkpointer {
     /// Starts the thread. The logs before the store's first log must have been removed.
     pub fn start(shared: Arc<Shared>, store: SegmentStore) -> io::Result<JoinHandle<()>> {
         let first_log = store.first_log();
+        // There can be segments to merge already.
+        shared.signals.request();
         let checkpointer = Self {
             shared,
             store,
             uncommitted: Vec::new(),
             first_log,
             oldest_log: first_log,
+            merged: None,
+            damaged: HashSet::new(),
+            checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
+            merge_retry: Retry::up_to(MAX_MERGE_RETRY),
+            merge_at: None,
         };
         thread::Builder::new()
             .name("nova-checkpoint".into())
@@ -148,20 +251,46 @@ impl Checkpointer {
         let shared = Arc::clone(&self.shared);
         // Also when a panic ends the thread, so that no write waits for it forever.
         let _stopped = ReportStopped(&shared.signals);
-        let mut delay = None;
-        while shared.signals.wait_for_work(delay) {
-            match self.checkpoint() {
-                Ok(()) => {
-                    delay = None;
-                    shared.signals.report(|state| state.failing = false);
-                }
-                Err(error) => {
-                    let retry = delay.map_or(FIRST_RETRY, |delay| (delay * 2).min(MAX_RETRY));
-                    warn!(%error, ?retry, "failed to move points from memory to disk");
-                    delay = Some(retry);
-                    shared.signals.report(|state| state.failing = true);
-                }
+        while shared.signals.wait_for_work(self.next_wait()) {
+            let is_merge_due = self.merge_at.is_none_or(|time| time <= Instant::now());
+            if self.try_checkpoint() && is_merge_due {
+                self.try_merge();
             }
+        }
+    }
+
+    fn next_wait(&self) -> Wait {
+        match (self.checkpoint_retry.delay, self.merge_at) {
+            (Some(pause), _) => Wait::Pause(pause),
+            (None, Some(time)) => Wait::RequestUntil(time),
+            (None, None) => Wait::Request,
+        }
+    }
+
+    /// Moves sealed segments to disk. Returns whether that succeeded.
+    fn try_checkpoint(&mut self) -> bool {
+        let result = self.checkpoint();
+        if let Err(error) = &result {
+            let retry = self.checkpoint_retry.fail();
+            warn!(%error, ?retry, "failed to move points from memory to disk");
+        } else {
+            self.checkpoint_retry.delay = None;
+        }
+        self.shared
+            .signals
+            .report(|state| state.failing = result.is_err());
+        result.is_ok()
+    }
+
+    /// Merges segments until there are few enough. A failure never affects writes.
+    fn try_merge(&mut self) {
+        if let Err(error) = self.merge_segments() {
+            let retry = self.merge_retry.fail();
+            warn!(%error, ?retry, "failed to merge segments");
+            self.merge_at = Some(Instant::now() + retry);
+        } else {
+            self.merge_retry.delay = None;
+            self.merge_at = None;
         }
     }
 
@@ -239,6 +368,93 @@ impl Checkpointer {
         }
         Ok(())
     }
+
+    fn merge_segments(&mut self) -> Result<(), EngineError> {
+        // An earlier attempt may have stopped before this.
+        self.use_merged()?;
+        loop {
+            let sizes = self.store.segments().iter().map(|segment| {
+                let is_damaged = self.damaged.contains(segment.path());
+                // This keeps it and the segments on either side of it apart.
+                if is_damaged {
+                    FINISHED_BYTES
+                } else {
+                    segment.file_bytes()
+                }
+            });
+            let Some(range) = next_merge(&sizes.collect::<Vec<_>>()) else {
+                return Ok(());
+            };
+            let inputs = self.store.segments()[range].to_vec();
+            match self.merge(&inputs) {
+                Ok(Some(segment)) => {
+                    self.merged = Some(Merged {
+                        inputs,
+                        segment,
+                        is_live: false,
+                    });
+                    self.shared.reach(Stage::MergePublished)?;
+                    self.use_merged()?;
+                }
+                // Something else is more important. It ends with another call of this function.
+                Ok(None) => return Ok(()),
+                Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
+                    warn!(%damage, "a segment cannot be merged");
+                    self.damaged.insert(damage.path);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Writes the points of several segments to a new one. Gives up and returns `None` if the engine
+    /// closes, or if points cannot be moved from memory to disk in the meantime.
+    fn merge(
+        &mut self,
+        inputs: &[Arc<DiskSegment>],
+    ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+        let mut merge = self.store.start_merge(inputs)?;
+        while merge.step()? {
+            self.shared.reach(Stage::Merging)?;
+            if self.shared.signals.is_stopping() {
+                return Ok(None);
+            }
+            // Writes may be waiting for this. The new segments follow all inputs, so the merge can
+            // go on afterwards.
+            if self.shared.signals.take_request() && !self.try_checkpoint() {
+                return Ok(None);
+            }
+        }
+        self.shared.reach(Stage::MergeWritten)?;
+        let merged = merge.finish()?;
+        debug!(
+            path = %merged.path().display(),
+            points = merged.points(),
+            inputs = inputs.len(),
+            "merged segments"
+        );
+        Ok(Some(Arc::new(merged)))
+    }
+
+    /// Lets the merged segment, if there is one, replace its inputs.
+    fn use_merged(&mut self) -> Result<(), EngineError> {
+        let Some(merged) = &mut self.merged else {
+            return Ok(());
+        };
+        if !merged.is_live {
+            self.store.replace(&merged.inputs, &merged.segment)?;
+            merged.is_live = true;
+            self.shared.reach(Stage::MergeCommitted)?;
+        }
+        let segment = Arc::clone(&merged.segment);
+        self.shared
+            .write_memory()
+            .replace_disk_segments(&merged.inputs, segment);
+        // The inputs' files are removed here, or by the last read that still uses them.
+        self.merged = None;
+        self.shared.reach(Stage::MergedFilesRemoved)?;
+        Ok(())
+    }
 }
 
 struct ReportStopped<'a>(&'a Signals);
@@ -256,7 +472,7 @@ mod tests {
         fs,
         io::Error,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, mpsc},
         thread,
         time::{Duration, SystemTime},
     };
@@ -271,12 +487,17 @@ mod tests {
         repair_logs,
     };
 
-    const STAGES: [Stage; 5] = [
+    const STAGES: [Stage; 10] = [
         Stage::LogCreated,
         Stage::SegmentWritten,
         Stage::SegmentPublished,
         Stage::ManifestCommitted,
         Stage::LogRemoved,
+        Stage::Merging,
+        Stage::MergeWritten,
+        Stage::MergePublished,
+        Stage::MergeCommitted,
+        Stage::MergedFilesRemoved,
     ];
     const SERIES: [&str; 3] = ["cpu", "mem.used", r#"cpu{host="web 1"}"#];
 
@@ -327,22 +548,23 @@ mod tests {
         }
     }
 
-    /// Waits until only the active log is left, next to the marker for log 0.
+    /// Waits until the background thread has nothing left to do. Only the active log is left then, next
+    /// to the marker for log 0.
     fn wait_until_idle(engine: &Engine) {
         let directory = &engine.shared.directory;
-        let is_idle = || {
-            let active = engine.shared.lock_log().number;
-            engine.shared.read_memory().oldest_sealed().is_none()
-                && (1..active).all(|number| !logs::path(directory, number).exists())
-                && (active == 0 || nova_storage::Wal::is_moved(logs::path(directory, 0)).unwrap())
-        };
-        for _ in 0..5_000 {
-            if is_idle() {
-                return;
-            }
+        let mut waited = 0;
+        while !engine.shared.signals.is_idle() {
+            assert!(waited < 10_000, "the background thread did not finish");
+            waited += 1;
             thread::sleep(Duration::from_millis(1));
         }
-        panic!("checkpoints did not finish");
+        let active = engine.shared.lock_log().number;
+        assert!(engine.shared.read_memory().oldest_sealed().is_none());
+        assert!((1..active).all(|number| !logs::path(directory, number).exists()));
+        assert!(active == 0 || nova_storage::Wal::is_moved(logs::path(directory, 0)).unwrap());
+        let segments = engine.shared.read_memory().disk();
+        let files = list_files(&directory.join("segments")).unwrap();
+        assert_eq!(files.len(), segments.len() + 1, "{files:?}");
     }
 
     /// Every file below a directory, with what changes when it is written.
@@ -386,7 +608,8 @@ mod tests {
         directory: TempDir,
     }
 
-    /// Operations with overwrites, late points, and several series, enough for several segments.
+    /// Operations with overwrites, late points, and several series, enough for several segments and for
+    /// merging them.
     fn operations() -> Vec<Operation> {
         vec![
             vec![(0, 1, 1.0), (1, 5, 1.0)],
@@ -402,6 +625,9 @@ mod tests {
             vec![(0, 2, 5.0)],
             vec![(0, 9, 6.0), (0, 13, 6.0), (2, 8, 6.0)],
             vec![(1, 7, 7.0), (0, 7, 7.0)],
+            vec![(0, 1, 8.0), (2, 3, 8.0), (1, 5, 8.0)],
+            vec![(0, 14, 9.0), (1, 9, 9.0), (2, 7, 9.0), (0, 3, 9.0)],
+            vec![(1, 2, 10.0)],
         ]
     }
 
@@ -470,21 +696,10 @@ mod tests {
             apply(&engine, &mut model, operation);
             models.push(model.clone());
             // Nothing may be written before the last image is taken, so that each image has one exact
-            // expected state. Every log but the active one leads to an image of its removal.
-            let logs = engine.shared.lock_log().number;
-            let removed = || {
-                let images = images.lock().unwrap();
-                let removals = images
-                    .iter()
-                    .filter(|image| image.stage == Stage::LogRemoved);
-                removals.count() as u64
-            };
-            while removed() < logs {
-                thread::sleep(Duration::from_millis(1));
-            }
+            // expected state.
+            wait_until_idle(&engine);
             check(&engine, &model, "before any crash");
         }
-        assert!(engine.disk_segment_count() >= 3);
         drop(engine);
 
         let images = std::mem::take(&mut *images.lock().unwrap());
@@ -641,6 +856,143 @@ mod tests {
     }
 
     #[test]
+    fn segments_are_merged_and_replaced_points_are_counted_once() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        let mut index_bytes = 0;
+        for round in 0..100_i32 {
+            let records =
+                (0..100).map(|timestamp| (series(0), Point::new(timestamp, f64::from(round))));
+            engine.write_batch(records).unwrap();
+            wait_until_idle(&engine);
+            let segments = engine.shared.read_memory().disk();
+            assert!(segments.len() < 10, "{}", segments.len());
+            index_bytes = segments.iter().map(|segment| segment.index_bytes()).sum();
+        }
+        let expected: Vec<_> = (0..100).map(|time| Point::new(time, 99.0)).collect();
+        assert_eq!(engine.range(&series(0), 0, 100).unwrap(), expected);
+        let segments = engine.disk_segment_count();
+        assert_eq!(engine.point_count(), segments * 100);
+        // The totals that are kept up to date agree with those of a fresh start.
+        let bytes = engine.memory_bytes();
+        assert!(index_bytes > 0 && index_bytes < bytes);
+        drop(engine);
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        assert_eq!(engine.point_count(), segments * 100);
+        assert_eq!(engine.disk_segment_count(), segments);
+    }
+
+    #[test]
+    fn a_read_that_started_before_a_merge_can_finish_after_it() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        engine.commit_one(batch(0, 4)).unwrap();
+        wait_until_idle(&engine);
+        let read = engine.start_range(&series(0), 0, 1_000).unwrap();
+        let used = engine.shared.read_memory().disk()[0].path().to_owned();
+        for start in 1..12 {
+            engine.commit_one(batch(start * 4, 4)).unwrap();
+        }
+        while engine.disk_segment_count() > 4 || !engine.shared.signals.is_idle() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let live = engine.shared.read_memory().disk();
+        assert!(live.iter().all(|segment| segment.path() != used));
+
+        assert!(used.exists());
+        let found = read.finish().unwrap();
+        assert!(found.iter().map(|point| point.timestamp).eq(0..4));
+        assert!(!used.exists());
+        assert_complete(&engine, 48);
+    }
+
+    #[test]
+    fn points_move_to_disk_while_a_merge_is_running() {
+        let directory = tempdir().unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel();
+        let is_resumed = Mutex::new(is_resumed);
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let observe = {
+            let stages = Arc::clone(&stages);
+            hook(move |stage| {
+                let is_first = !stages.lock().unwrap().contains(&stage);
+                stages.lock().unwrap().push(stage);
+                if stage == Stage::Merging && is_first {
+                    started.send(()).unwrap();
+                    is_resumed.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            })
+        };
+        let engine = Engine::open_with_hook(directory.path(), limits(4), observe).unwrap();
+        for start in 0..3 {
+            engine.commit_one(batch(start * 4, 4)).unwrap();
+        }
+        has_started.recv().unwrap();
+        stages.lock().unwrap().clear();
+        engine.commit_one(batch(12, 4)).unwrap();
+        resume.send(()).unwrap();
+        wait_until_idle(&engine);
+        let stages = std::mem::take(&mut *stages.lock().unwrap());
+        let reached = |stage| stages.iter().position(|&reached| reached == stage).unwrap();
+        assert!(reached(Stage::LogRemoved) < reached(Stage::MergeWritten));
+        assert_eq!(engine.disk_segment_count(), 2);
+        assert_complete(&engine, 16);
+    }
+
+    #[test]
+    fn failing_merges_do_not_affect_writes() {
+        let directory = tempdir().unwrap();
+        let (paused, is_paused) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel::<()>();
+        let is_resumed = Mutex::new(is_resumed);
+        let fail = hook(move |stage| match stage {
+            Stage::MergeWritten => {
+                // Returns at once after the first time, when the other end is gone.
+                let _ = paused.send(());
+                let _ = is_resumed.lock().unwrap().recv();
+                Err(Error::other("injected failure"))
+            }
+            Stage::SegmentWritten => {
+                // Memory fills up in the meantime, so writes have to wait.
+                thread::sleep(Duration::from_millis(50));
+                Ok(())
+            }
+            _ => Ok(()),
+        });
+        let engine = Engine::open_with_hook(directory.path(), SMALL, fail).unwrap();
+        let mut resume = Some(resume);
+        for start in (0..100_000).step_by(4_000) {
+            if start == 12_000 {
+                // Three segments are enough for a merge.
+                is_paused.recv().unwrap();
+            }
+            if start == 20_000 {
+                // Memory is almost full now, so writes have to wait right after the failure.
+                resume = None;
+            }
+            let writes = (0..8).map(|index| batch(start + index * 500, 500));
+            for result in engine.commit(writes.collect()).unwrap() {
+                result.unwrap();
+            }
+        }
+        assert!(resume.is_none());
+        assert_complete(&engine, 100_000);
+        while engine.shared.read_memory().oldest_sealed().is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(engine.disk_segment_count() > 10);
+        drop(engine);
+
+        // Merging catches up after a restart, without waiting for writes.
+        let engine = Engine::open_with_limits(directory.path(), SMALL).unwrap();
+        wait_until_idle(&engine);
+        assert!(engine.disk_segment_count() < 10);
+        assert_complete(&engine, 100_000);
+    }
+
+    #[test]
     fn closing_does_not_wait_for_a_failing_disk() {
         let directory = tempdir().unwrap();
         let fail = hook(|_| Err(Error::other("injected failure")));
@@ -703,12 +1055,23 @@ mod tests {
         for operation in operations() {
             apply(&engine, &mut model, &operation);
             wait_until_idle(&engine);
+            if engine.disk_segment_count() == 1 {
+                break;
+            }
         }
         let first = engine.shared.read_memory().disk()[0].path().to_owned();
         let mut bytes = fs::read(&first).unwrap();
         // The first block follows the 12-byte header. Series are sorted, so it belongs to `cpu`.
         bytes[14] ^= 1;
         fs::write(&first, bytes).unwrap();
+
+        // Merging leaves the damaged segment alone, and the others are still merged.
+        for operation in operations().iter().skip(2).cycle().take(20) {
+            apply(&engine, &mut model, operation);
+            wait_until_idle(&engine);
+        }
+        assert!(engine.disk_segment_count() < 6);
+        assert_eq!(engine.shared.read_memory().disk()[0].path(), first);
 
         let error = engine.range(&series(0), i64::MIN, i64::MAX).unwrap_err();
         assert!(matches!(error, EngineError::Storage(_)));

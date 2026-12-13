@@ -21,7 +21,8 @@ cannot be compressed by column.
 
 ## Non-goals
 
-- Retention, compaction, and downsampling (Milestone 8). The formats allow for them.
+- Retention, compaction, and downsampling (Milestone 8). [RFC 0004](0004-merging-segments.md) adds
+  compaction without changing the formats.
 - Finding series by label. A segment's index is ordered by series key, and nothing more.
 - Reconstructing a segment whose index is damaged.
 - Protection against someone who can write to the data directory.
@@ -139,8 +140,8 @@ The generation increases by one with every replacement. The first log is the num
 file that has to be replayed: everything in the logs before it is in the live segments.
 
 Segments are listed in the order they were committed. Where two segments hold a point for the same
-series and timestamp, the later one in the list wins. Segment numbers do not decide this, so a future
-compaction can put its output, which has a new number, in the place of its old input.
+series and timestamp, the later one in the list wins. Segment numbers do not decide this, so a merged
+segment, which has a new number, can take the place of its inputs.
 
 A manifest lists at most 1,048,576 segments, each at most once.
 
@@ -307,7 +308,6 @@ orphans.
   panic.
 - Range reads are compared with a filter over the same points.
 - A store is opened with the leftovers of each interrupted step.
-
 - The engine's data directory is copied at every step of several checkpoints, as a crash there would
   leave it. Each copy must recover exactly the acknowledged writes. So must every copy taken at the
   steps of that recovery.
@@ -361,8 +361,7 @@ needs, and make Nova's durability depend on code it does not control.
 ## Unresolved questions
 
 - 4,096 points per block is a starting value. It has to be confirmed with benchmarks.
-- Every live segment keeps its index in memory, and nothing merges segments yet. The indexes count
-  toward the memory limit, so a database that keeps growing will eventually refuse writes. Compaction
-  will limit the number of segments.
+- Every live segment keeps its index in memory, which counts toward the memory limit. Merging segments
+  keeps the indexes small, but very large databases need them to be read on demand.
 - Whether to store a sum per block, so that averages can skip blocks too. The result of a
   floating-point sum depends on the order of additions, so it would need a defined order first.
