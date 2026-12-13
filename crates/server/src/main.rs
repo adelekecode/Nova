@@ -6,7 +6,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use nova_engine::Engine;
 use nova_server::{
-    ServerConfigOverrides, load_server_config, print_banner, serve_with_limits_until_shutdown,
+    Monitor, ServerConfigOverrides, load_server_config, print_banner, serve_monitored, serve_status,
 };
 use tokio::net::TcpListener;
 use tracing::info;
@@ -26,6 +26,10 @@ struct Arguments {
     /// Directory containing durable Nova data.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    /// Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by
+    /// default. Anyone who can reach it can read them.
+    #[arg(long)]
+    status_listen: Option<String>,
     /// Maximum number of concurrently active TCP connections.
     #[arg(long)]
     max_connections: Option<usize>,
@@ -103,6 +107,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         ServerConfigOverrides {
             listen: arguments.listen,
             data_dir: arguments.data_dir,
+            status_listen: arguments.status_listen,
             no_banner: arguments.no_banner.then_some(true),
             max_connections: arguments.max_connections,
             max_request_bytes: arguments.max_request_bytes,
@@ -127,6 +132,13 @@ async fn main() -> anyhow::Result<ExitCode> {
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
+    let monitor = Arc::new(Monitor::default());
+    // Before opening the engine, since replaying logs can take a while.
+    if let Some(address) = &config.status_listen {
+        let listener = bind(address).await?;
+        info!(status_address = %listener.local_addr()?, "Nova answers status requests");
+        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+    }
     let engine =
         Engine::open_with_limits(&config.data_dir, config.engine_limits).map_err(|error| {
             let damaged = error.is_log_damage();
@@ -142,9 +154,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             }
         })?;
     let engine = Arc::new(engine);
-    let listener = TcpListener::bind(&config.listen)
-        .await
-        .with_context(|| format!("failed to bind {}", config.listen))?;
+    let listener = bind(&config.listen).await?;
     let address = listener
         .local_addr()
         .context("failed to read the listening address")?;
@@ -154,8 +164,14 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     info!(%address, data_dir = %config.data_dir.display(), "Nova is ready");
 
-    serve_with_limits_until_shutdown(listener, engine, config.limits, shutdown).await?;
+    serve_monitored(listener, engine, config.limits, monitor, shutdown).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+async fn bind(address: &str) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to bind {address}"))
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container

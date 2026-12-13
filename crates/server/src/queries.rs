@@ -9,7 +9,7 @@ use nova_protocol::{QueryCommand, write_result};
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
 use tokio::{sync::Semaphore, task, time::timeout};
 
-use crate::{SharedEngine, err};
+use crate::{Monitor, Refusal, SharedEngine};
 
 /// What to answer to a query.
 #[derive(Clone, Copy)]
@@ -25,47 +25,59 @@ pub struct Queries {
     engine: SharedEngine,
     permits: Arc<Semaphore>,
     limits: Limits,
+    monitor: Arc<Monitor>,
 }
 
 impl Queries {
-    pub fn new(engine: SharedEngine, max_concurrent: usize, limits: Limits) -> Self {
+    pub fn new(
+        engine: SharedEngine,
+        max_concurrent: usize,
+        limits: Limits,
+        monitor: Arc<Monitor>,
+    ) -> Self {
         let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             engine,
             permits: Arc::new(Semaphore::new(permits)),
             limits,
+            monitor,
         }
     }
 
     /// Returns the response to a query. Dropping the future stops the query.
-    pub async fn answer(&self, command: QueryCommand, answer: Answer) -> String {
-        let query = match validate(command) {
-            Ok(query) => query,
-            Err(error) => return err(error.code(), error),
-        };
+    pub async fn answer(&self, command: QueryCommand, answer: Answer) -> Result<String, Refusal> {
+        let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
+        let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
-        let Ok(permit) = timeout(self.limits.timeout, waiting).await else {
+        let permit = timeout(self.limits.timeout, waiting).await;
+        self.monitor.metrics.query_wait.record(arrived.elapsed());
+        let Ok(permit) = permit else {
             let message = format!(
                 "query waited for more than {:?} for others to finish",
                 self.limits.timeout
             );
-            return err("DEADLINE_EXCEEDED", message);
+            return Err(Refusal::new("DEADLINE_EXCEEDED", message));
         };
 
         let cancellation = CancelOnDrop(Cancellation::new());
         let (engine, limits) = (Arc::clone(&self.engine), self.limits);
         let cancelled = cancellation.0.clone();
+        let monitor = Arc::clone(&self.monitor);
         let response = task::spawn_blocking(move || {
             // The permit also covers formatting, while there are two copies of the result.
             let _permit = permit;
+            let metrics = &monitor.metrics;
+            let _running = metrics.queries_running.enter();
             let started = Instant::now();
-            match engine.query(&query, &limits, &cancelled) {
-                Ok(result) => match answer {
-                    Answer::Result => write_result(&result.series),
-                    Answer::Explanation => explain(&result, started),
-                },
-                Err(error) => err(error.code(), error),
-            }
+            let result = engine
+                .query(&query, &limits, &cancelled)
+                .map_err(|error| Refusal::new(error.code(), error))?;
+            let scanned = result.explain.points_scanned;
+            metrics.query_points_scanned.add(scanned);
+            Ok(match answer {
+                Answer::Result => write_result(&result.series),
+                Answer::Explanation => explain(&result, started),
+            })
         });
         response
             .await
@@ -138,8 +150,11 @@ mod tests {
             ..Limits::default()
         };
         // At least one query can always run.
-        let queries = Queries::new(engine, 0, limits);
-        let answer = || queries.answer(command("QUERY cpu 0 1"), Answer::Result);
+        let queries = Queries::new(engine, 0, limits, Arc::default());
+        let answer = async || {
+            let answer = queries.answer(command("QUERY cpu 0 1"), Answer::Result);
+            answer.await.unwrap_or_else(|refusal| refusal.to_string())
+        };
         assert_eq!(answer().await, "SERIES 0");
 
         let running = queries.permits.acquire().await.unwrap();
@@ -175,10 +190,11 @@ mod tests {
         });
         engine.commit(writes.collect()).unwrap();
 
-        let queries = Queries::new(engine, 1, Limits::default());
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = command("QUERY cpu 0 600000 AVG EVERY 1000");
         let started = Instant::now();
-        queries.answer(query.clone(), Answer::Explanation).await;
+        let explained = queries.answer(query.clone(), Answer::Explanation).await;
+        assert!(explained.is_ok());
         let full = started.elapsed();
 
         let running = {
@@ -188,10 +204,18 @@ mod tests {
         while queries.permits.available_permits() > 0 {
             task::yield_now().await;
         }
+        let gauge = &queries.monitor.metrics.queries_running;
+        let is_counted = async {
+            while gauge.get() != 1 {
+                task::yield_now().await;
+            }
+        };
+        timeout(Duration::from_secs(10), is_counted).await.unwrap();
         running.abort();
         let aborted = Instant::now();
         let _stopped = queries.permits.acquire().await.unwrap();
         let stopped = aborted.elapsed();
+        assert_eq!(gauge.get(), 0);
         assert!(stopped < full / 2, "{stopped:?} of {full:?}");
     }
 }

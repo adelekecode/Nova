@@ -69,6 +69,12 @@ impl WalFrame {
         Self::new(&payload::encode_batch(records)?)
     }
 
+    /// Returns how many bytes of the log the frame takes.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        self.0.len()
+    }
+
     fn new(payload: &[u8]) -> Result<Self, WalError> {
         // A single record always fits, so only a batch can exceed the limit.
         let payload_len = u32::try_from(payload.len())

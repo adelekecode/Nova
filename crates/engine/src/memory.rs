@@ -149,6 +149,11 @@ impl Memory {
         sealed.map(|sealed| Arc::clone(&sealed.segment)).collect()
     }
 
+    /// Returns how many segments wait to be written to disk.
+    pub fn sealed_count(&self) -> usize {
+        self.sealed.len()
+    }
+
     /// Returns the next segment to write to disk.
     pub fn oldest_sealed(&self) -> Option<Sealed> {
         self.sealed.front().cloned()

@@ -56,6 +56,10 @@ A query finds its series in the label index, takes a fixed view of memory and di
 any lock, so writes go on. At most four queries run at once, and each is limited in time, memory, and the
 points it reads and returns. [RFC 0005](docs/rfcs/0005-serving-queries.md) describes this.
 
+The server counts and times commands, log synchronizations, checkpoints, and merges. It can report them
+over HTTP on a separate address, together with its health.
+[RFC 0006](docs/rfcs/0006-health-and-metrics.md) describes this.
+
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
 best scheduling model.
 
@@ -223,6 +227,7 @@ crates/
 ├── storage       Segment files, merging, and the manifest of live segments
 ├── index         Series identity, label lookup, and limits on series
 ├── query         Query planning, aggregation, and limits
+├── metrics       Counters, histograms, and the text format for monitoring systems
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments
 ├── replication   Log streaming, replica state, snapshots, and failover primitives
@@ -236,7 +241,7 @@ and snapshots in [RFC 0001](docs/rfcs/0001-segment-storage.md),
 [`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
 Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
 
-Future metrics and client crates should be introduced when real implementations
+Future client crates should be introduced when real implementations
 need independent ownership—not merely to make the workspace appear larger.
 
 ## Non-goals before 1.0

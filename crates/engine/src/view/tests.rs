@@ -4,11 +4,15 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Seek, SeekFrom, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
 
+use nova_metrics::Counter;
 use nova_query::{
     Aggregation, Cancellation, ChunkInfo, Columns, Execution, Function, Limits, Operation, Query,
     QueryError, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
@@ -291,23 +295,36 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
         live.iter().all(|segment| segment.path() != used.path())
     };
     assert!(view.disk.iter().any(|used| is_replaced(&used)));
+    let blocks_read = Counter::default();
 
     assert_eq!(
-        execution.run(&query, &view.reader()).unwrap().series,
+        execution
+            .run(&query, &view.reader(&blocks_read))
+            .unwrap()
+            .series,
         before
     );
+    assert!(blocks_read.get() > 0);
     assert_ne!(run(&engine, &query), before);
 }
 
 #[test]
 fn queries_see_each_batch_completely_or_not_at_all() {
     const BATCHES: i64 = 400;
+    /// The writer doesn't get further ahead, so that queries run between writes on any machine.
+    const BATCHES_PER_QUERY: i64 = 20;
     let directory = tempdir().unwrap();
     let engine = Engine::open_with_limits(directory.path(), limits(50)).unwrap();
     let is_done = AtomicBool::new(false);
+    let (checked, checks) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| {
+        let (engine, is_done) = (&engine, &is_done);
+        scope.spawn(move || {
             for time in 0..BATCHES {
+                if time > 0 && time % BATCHES_PER_QUERY == 0 {
+                    // Fails if the queries have, which must not block this thread.
+                    let _ = checks.recv();
+                }
                 // Each batch has two points of old series and one of a new series. It also moves a
                 // value from one of the old series to the other.
                 let moved = f64::from(i32::try_from(time).unwrap());
@@ -335,13 +352,12 @@ fn queries_see_each_batch_completely_or_not_at_all() {
         });
         let points =
             selectors.map(|selector| query(selector, (0, BATCHES), Operation::Last(usize::MAX)));
-        let mut queries = 0;
         while !is_done.load(Ordering::Relaxed) {
             for (sum, points) in sum.iter().zip(&points) {
-                for result in run(&engine, sum) {
+                for result in run(engine, sum) {
                     assert_eq!(result.points, [Point::new(0, 0.0)]);
                 }
-                let found = run(&engine, points);
+                let found = run(engine, points);
                 let value = |host: &str| {
                     let series = found
                         .iter()
@@ -352,11 +368,12 @@ fn queries_see_each_batch_completely_or_not_at_all() {
                     assert_eq!(value("a"), Some(-moved));
                     let new = i32::try_from(found.len() - 2).unwrap();
                     assert_eq!(value("b"), Some(f64::from(new - 1)));
-                    queries += 1;
+                    let _ = checked.send(());
                 }
             }
         }
-        assert!(queries > 10);
+        // Moves the sender into this closure, so that a failure above ends the writer's wait.
+        drop(checked);
     });
     assert!(engine.disk_segment_count() > 0);
 }
@@ -384,7 +401,7 @@ fn series_created_after_matching_expressions_are_still_found() {
         engine.shared.read_memory()
     });
     let found = execution
-        .run(&query, &view.unwrap().reader())
+        .run(&query, &view.unwrap().reader(&Counter::default()))
         .unwrap()
         .series;
     assert_eq!(locked.get(), 2);

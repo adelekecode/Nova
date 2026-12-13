@@ -14,7 +14,7 @@ use tokio::{
     task::{self, JoinHandle},
 };
 
-use crate::SharedEngine;
+use crate::{Monitor, SharedEngine};
 
 /// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
 /// the memory and log space one group uses. Connections wait for queue space beyond it.
@@ -60,10 +60,13 @@ impl fmt::Display for CommitError {
 
 impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
-    pub fn start(engine: SharedEngine) -> (Self, JoinHandle<()>) {
+    pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
-        let writer =
-            task::spawn_blocking(move || commit_groups(receiver, |writes| engine.commit(writes)));
+        let writer = task::spawn_blocking(move || {
+            // Also when a panic ends it. Every later write is then refused.
+            let _stopped = ReportStopped(&monitor);
+            commit_groups(receiver, |writes| engine.commit(writes));
+        });
         (Self { sender }, writer)
     }
 
@@ -75,6 +78,14 @@ impl WriteQueue {
             .await
             .map_err(|_| CommitError::Stopped)?;
         result.await.map_err(|_| CommitError::Stopped)?
+    }
+}
+
+struct ReportStopped<'a>(&'a Monitor);
+
+impl Drop for ReportStopped<'_> {
+    fn drop(&mut self) {
+        self.0.report_writer_stopped();
     }
 }
 

@@ -7,7 +7,7 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 ## Path to 50%
 
 On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1,
-N-06 to N-09, and N-13, 76 are done (47%), and 7 more are built and tested but not used by the server yet.
+N-06 to N-10, and N-13, 79 are done (49%), and 7 more are built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
 queries.
@@ -20,14 +20,14 @@ The count measures checklist items, not effort. Everything distributed is in the
 | --- | ---: | ---: | --- | --- |
 | 0 Foundation | 11/15 | | Contributors can work safely | Wave 1 |
 | 1 Durable single node | 19/19 | | Confirmed writes survive crashes | Complete |
-| 2 Benchmarks and observability | 6/10 | | Performance and health can be measured | Waves 1 and 2 |
+| 2 Benchmarks and observability | 8/10 | | Performance and health can be measured | Waves 1 and 2 |
 | 3 Memory segments | 7/11 | 1 | Memory use is bounded | Wave 2 |
 | 4 Segment storage | 9/11 | | Restart no longer replays all history | Waves 1 and 2 |
 | 5 Compression | 7/10 | 3 | History takes less space | Wave 1 |
 | 6 Labels and index | 4/10 | 3 | Series are found by label | Waves 1 and 2 |
 | 7 Queries | 10/13 | | Aggregation, buckets, and limits | Waves 1 and 2 |
 | 8 Retention and compaction | 3/10 | | Old data is removed or rolled up | Wave 2, rest after 50% |
-| 9 Protocols and integrations | 0/11 | | Prometheus, Grafana, client libraries | After 50% |
+| 9 Protocols and integrations | 1/11 | | Prometheus, Grafana, client libraries | After 50% |
 | 10 Production operations | 0/12 | | Backup, security, upgrades | After 50% |
 | 11 Replication | 0/10 | | Survives losing a machine | After 50% |
 | 12 Clustering and tiering | 0/10 | | Grows past one machine | After 50% |
@@ -54,7 +54,7 @@ engine or server, so they are built in order.
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 | N-13 | Merge small segments, so that their number and indexes stay bounded | 8 | `engine`, `storage` | N-08 |
 
-N-01 to N-09 and N-13 are built. Still open from them: cutting the power during a checkpoint or merge,
+N-01 to N-10 and N-13 are built. Still open from them: cutting the power during a checkpoint or merge,
 fuzz targets for segments and snapshots, a coverage threshold, a first run of the fuzz targets and
 profiling scripts, a command that lists metrics and labels, and sums in blocks so that `SUM` and `AVG`
 don't have to read all of them.

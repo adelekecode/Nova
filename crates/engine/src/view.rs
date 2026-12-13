@@ -8,6 +8,7 @@ use std::{
 };
 
 use nova_index::{IndexError, Patterns};
+use nova_metrics::Counter;
 use nova_query::{
     ChunkInfo, Columns, Execution, Operation, Query, QueryError, Source, SourceError, Statistics,
     TimeRange,
@@ -82,9 +83,11 @@ impl View {
         })
     }
 
-    pub fn reader(&self) -> Reader<'_> {
+    /// Returns a reader that counts the blocks it reads from disk.
+    pub fn reader<'a>(&'a self, blocks_read: &'a Counter) -> Reader<'a> {
         Reader {
             view: self,
+            blocks_read,
             files: RefCell::default(),
         }
     }
@@ -93,6 +96,7 @@ impl View {
 /// Reads from a view.
 pub struct Reader<'a> {
     view: &'a View,
+    blocks_read: &'a Counter,
     files: RefCell<OpenFiles<'a>>,
 }
 
@@ -192,6 +196,7 @@ impl<'a> Source for Reader<'a> {
     fn read(&self, chunk: &Chunk<'a>) -> Result<Columns<'_>, SourceError> {
         let (timestamps, values) = match chunk {
             Chunk::Disk(block) => {
+                self.blocks_read.increment();
                 let (timestamps, values) = block
                     .read_columns(&mut self.files.borrow_mut())
                     .map_err(storage_error)?;

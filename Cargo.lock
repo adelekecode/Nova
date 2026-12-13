@@ -510,6 +510,7 @@ name = "nova-engine"
 version = "0.1.0"
 dependencies = [
  "nova-index",
+ "nova-metrics",
  "nova-query",
  "nova-storage",
  "nova-types",
@@ -530,6 +531,10 @@ dependencies = [
  "tempfile",
  "thiserror",
 ]
+
+[[package]]
+name = "nova-metrics"
+version = "0.1.0"
 
 [[package]]
 name = "nova-protocol"
@@ -561,6 +566,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nova-engine",
+ "nova-metrics",
  "nova-protocol",
  "nova-query",
  "nova-types",

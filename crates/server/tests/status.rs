@@ -1,0 +1,391 @@
+//! Asks a server for its health, state, and metrics over HTTP.
+
+mod support;
+
+use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+
+use nova_engine::Engine;
+use nova_server::{Monitor, ServerLimits, serve_monitored, serve_status};
+use tempfile::{TempDir, tempdir};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Sends a request as it is and returns the whole response.
+async fn exchange(address: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    let read = timeout(PATIENCE, stream.read_to_string(&mut response)).await;
+    read.unwrap().unwrap();
+    response
+}
+
+/// Returns the status code and the body for a path.
+async fn get(address: SocketAddr, path: &str) -> (u16, String) {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: nova\r\n\r\n");
+    let response = exchange(address, &request).await;
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let length = format!("Content-Length: {}", body.len());
+    assert!(head.lines().any(|line| line == length), "{head}");
+    let code = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (code, body.to_owned())
+}
+
+async fn metric(address: SocketAddr, name: &str) -> f64 {
+    let (code, text) = get(address, "/metrics").await;
+    assert_eq!(code, 200);
+    let value = text.lines().find_map(|line| {
+        let (found, value) = line.rsplit_once(' ')?;
+        (found == name).then(|| value.parse().unwrap())
+    });
+    value.unwrap_or_else(|| panic!("{name} is not in {text}"))
+}
+
+#[track_caller]
+fn assert_number(found: f64, expected: f64) {
+    assert!((found - expected).abs() < 1e-9, "{found} is not {expected}");
+}
+
+struct Server {
+    directory: TempDir,
+    monitor: Arc<Monitor>,
+    /// Where it answers HTTP requests.
+    status: SocketAddr,
+    running: Option<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+impl Server {
+    /// Only answers HTTP requests, like a server that still opens its database.
+    async fn prepare() -> Self {
+        let monitor = Arc::new(Monitor::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let status = listener.local_addr().unwrap();
+        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+        Self {
+            directory: tempdir().unwrap(),
+            monitor,
+            status,
+            running: None,
+        }
+    }
+
+    async fn start(limits: ServerLimits) -> Self {
+        let mut server = Self::prepare().await;
+        server.run(limits).await;
+        server
+    }
+
+    async fn run(&mut self, limits: ServerLimits) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let engine = Arc::new(Engine::open(self.directory.path()).unwrap());
+        let (stop, stopped) = oneshot::channel();
+        let monitor = Arc::clone(&self.monitor);
+        let task = tokio::spawn(async move {
+            let shutdown = async {
+                let _ = stopped.await;
+                Ok(())
+            };
+            serve_monitored(listener, engine, limits, monitor, shutdown)
+                .await
+                .unwrap();
+        });
+        self.running = Some((address, stop, task));
+    }
+
+    async fn connect(&self) -> Client {
+        Client::open(self.running.as_ref().unwrap().0).await
+    }
+}
+
+struct Client(BufReader<TcpStream>);
+
+impl Client {
+    async fn open(address: SocketAddr) -> Self {
+        Self(BufReader::new(TcpStream::connect(address).await.unwrap()))
+    }
+
+    async fn send(&mut self, command: &str) -> String {
+        let command = format!("{command}\n");
+        self.0.write_all(command.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        let read = timeout(PATIENCE, self.0.read_line(&mut response)).await;
+        read.unwrap().unwrap();
+        response.trim_end().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn health_and_readiness_follow_the_life_of_a_server() {
+    let mut server = Server::prepare().await;
+    let status = server.status;
+    assert_eq!(get(status, "/health").await, (200, "ok\n".to_owned()));
+    assert_eq!(get(status, "/ready").await, (503, "starting\n".to_owned()));
+    assert_number(metric(status, "nova_ready").await, 0.0);
+    assert!(get(status, "/status").await.1.contains("state: starting"));
+
+    server.run(ServerLimits::default()).await;
+    assert_eq!(server.connect().await.send("PING").await, "PONG");
+    assert_eq!(get(status, "/health").await, (200, "ok\n".to_owned()));
+    assert_eq!(get(status, "/ready").await, (200, "ready\n".to_owned()));
+    assert_number(metric(status, "nova_ready").await, 1.0);
+
+    let (_, stop, task) = server.running.take().unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    assert_eq!(get(status, "/health").await, (200, "ok\n".to_owned()));
+    assert_eq!(get(status, "/ready").await, (503, "stopping\n".to_owned()));
+}
+
+#[tokio::test]
+async fn metrics_count_what_clients_do() {
+    let limits = ServerLimits {
+        max_connections: 2,
+        max_request_bytes: 200,
+        ..ServerLimits::default()
+    };
+    let server = Server::start(limits).await;
+    let mut client = server.connect().await;
+    assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
+    assert_eq!(client.send("BATCH cpu 2 2 mem 1 1").await, "OK");
+    assert_eq!(client.send("QUERY cpu 0 9 SUM").await, "SERIES 1 cpu 1 0 3");
+    for bad in ["NOPE", "RANGE cpu 2 1", "RANGE cpu 2 1", "QUERY cpu 2 1"] {
+        assert!(client.send(bad).await.starts_with("ERR"));
+    }
+    let mut other = server.connect().await;
+    assert_eq!(other.send("PING").await, "PONG");
+    let refused = Client::open(server.running.as_ref().unwrap().0).await;
+    let mut answer = String::new();
+    let mut refused = refused.0;
+    refused.read_line(&mut answer).await.unwrap();
+    assert!(answer.starts_with("ERR TOO_MANY_CONNECTIONS"));
+    let too_long = other.send(&"x".repeat(300)).await;
+    assert!(too_long.starts_with("ERR REQUEST_TOO_LARGE"));
+    while metric(server.status, "nova_connections").await > 1.5 {
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    for (name, expected) in [
+        ("nova_connections", 1.0),
+        ("nova_connections_accepted_total", 2.0),
+        (
+            r#"nova_command_duration_seconds_count{command="write"}"#,
+            1.0,
+        ),
+        (
+            r#"nova_command_duration_seconds_count{command="batch"}"#,
+            1.0,
+        ),
+        (
+            r#"nova_command_duration_seconds_count{command="range"}"#,
+            2.0,
+        ),
+        (
+            r#"nova_command_duration_seconds_count{command="query"}"#,
+            2.0,
+        ),
+        (
+            r#"nova_command_duration_seconds_count{command="info"}"#,
+            0.0,
+        ),
+        (r#"nova_commands_in_progress{command="write"}"#, 0.0),
+        (
+            r#"nova_errors_total{command="invalid",code="UNKNOWN_COMMAND"}"#,
+            1.0,
+        ),
+        (
+            r#"nova_errors_total{command="range",code="INVALID_RANGE"}"#,
+            2.0,
+        ),
+        (
+            r#"nova_errors_total{command="query",code="INVALID_RANGE"}"#,
+            1.0,
+        ),
+        (
+            r#"nova_errors_total{command="none",code="TOO_MANY_CONNECTIONS"}"#,
+            1.0,
+        ),
+        (
+            r#"nova_errors_total{command="none",code="REQUEST_TOO_LARGE"}"#,
+            1.0,
+        ),
+        ("nova_queries_running", 0.0),
+        ("nova_query_wait_seconds_count", 1.0),
+        ("nova_query_points_scanned_total", 2.0),
+        ("nova_points_written_total", 3.0),
+        ("nova_log_append_duration_seconds_count", 2.0),
+        ("nova_log_append_writes_sum", 2.0),
+        ("nova_log_append_failures_total", 0.0),
+        ("nova_metric_names", 2.0),
+        ("nova_series", 2.0),
+        ("nova_points", 3.0),
+        ("nova_segments", 0.0),
+        (r#"nova_failing{task="log"}"#, 0.0),
+    ] {
+        let found = metric(server.status, name).await;
+        assert!(
+            (found - expected).abs() < 1e-9,
+            "{name} is {found}, not {expected}"
+        );
+    }
+    assert!(metric(server.status, "nova_memory_bytes").await > 0.0);
+    let (_, summary) = get(server.status, "/status").await;
+    for line in ["state: ready", "connections: 1 of 2", "points: 3"] {
+        assert!(summary.lines().any(|found| found == line), "{summary}");
+    }
+}
+
+#[tokio::test]
+async fn idle_clients_are_counted() {
+    let limits = ServerLimits {
+        client_idle_timeout: Duration::from_millis(20),
+        ..ServerLimits::default()
+    };
+    let server = Server::start(limits).await;
+    let mut answer = String::new();
+    let mut idle = server.connect().await.0;
+    idle.read_line(&mut answer).await.unwrap();
+    assert!(answer.starts_with("ERR IDLE_TIMEOUT"));
+    let errors = r#"nova_errors_total{command="none",code="IDLE_TIMEOUT"}"#;
+    assert_number(metric(server.status, errors).await, 1.0);
+}
+
+/// Checks the rules of the `OpenMetrics` format that Nova's metrics could break.
+#[tokio::test]
+async fn metrics_follow_the_format() {
+    let server = Server::start(ServerLimits::default()).await;
+    server.connect().await.send("NOPE").await;
+    let request = "GET /metrics HTTP/1.1\r\n\r\n";
+    let response = exchange(server.status, request).await;
+    assert!(response.contains("\r\nContent-Type: application/openmetrics-text; version=1.0.0"));
+    let text = response.split_once("\r\n\r\n").unwrap().1;
+    let lines = text.strip_suffix("# EOF\n").unwrap().lines();
+
+    let (mut families, mut samples) = (HashSet::new(), HashSet::new());
+    let (mut family, mut kind) = ("", "");
+    for line in lines {
+        if let Some(description) = line.strip_prefix("# TYPE ") {
+            (family, kind) = description.split_once(' ').unwrap();
+            assert!(families.insert(family), "{family} occurs twice");
+            assert!(family.starts_with("nova_") && !family.ends_with("_total"));
+            continue;
+        }
+        if let Some(description) = line.strip_prefix("# HELP ") {
+            assert_eq!(description.split_once(' ').unwrap().0, family);
+            continue;
+        }
+        let (sample, value) = line.rsplit_once(' ').unwrap();
+        assert!(samples.insert(sample), "{sample} occurs twice");
+        assert!(value.parse::<f64>().unwrap() >= 0.0, "{line}");
+        let name = sample.split('{').next().unwrap();
+        let suffixes: &[&str] = match kind {
+            "counter" => &["_total"],
+            "gauge" => &[""],
+            "info" => &["_info"],
+            "histogram" => &["_bucket", "_count", "_sum"],
+            other => panic!("unexpected type {other}"),
+        };
+        let suffix = name.strip_prefix(family).unwrap();
+        assert!(suffixes.contains(&suffix), "{line} is not a {kind}");
+    }
+    assert!(families.len() > 30);
+}
+
+#[tokio::test]
+async fn other_requests_are_refused() {
+    let status = Server::prepare().await.status;
+    assert_eq!(get(status, "/ready?verbose=1").await.0, 503);
+    assert_eq!(get(status, "/").await.0, 404);
+    let long = format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(9_000));
+    for (request, expected) in [
+        ("POST /health HTTP/1.1\r\n\r\n", "HTTP/1.1 405 "),
+        ("PING\r\n\r\n", "HTTP/1.1 400 "),
+        ("GET /health HTTP/1.1 x\r\n\r\n", "HTTP/1.1 400 "),
+        ("GET /health HTTP/2\r\n\r\n", "HTTP/1.1 400 "),
+        ("\r\n\r\n", "HTTP/1.1 400 "),
+        (&long[..8_192], "HTTP/1.1 400 "),
+    ] {
+        let response = exchange(status, request).await;
+        assert!(response.starts_with(expected), "{request}: {response}");
+    }
+    let head = exchange(status, "HEAD /health HTTP/1.0\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("Content-Length: 3\r\n"));
+    assert!(head.ends_with("\r\n\r\n"), "{head}");
+}
+
+#[tokio::test]
+async fn unfinished_requests_do_not_block_others() {
+    let status = Server::prepare().await.status;
+    let mut unfinished = Vec::new();
+    for _ in 0..20 {
+        let mut stream = TcpStream::connect(status).await.unwrap();
+        stream.write_all(b"GET /health").await.unwrap();
+        unfinished.push(stream);
+    }
+    assert_eq!(get(status, "/health").await.0, 200);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
+    let directory = tempdir().unwrap();
+    // Writing past 4 KiB fails, as it would on a full disk.
+    let mut process = support::ServerProcess::spawn_limited(
+        "trap '' XFSZ; ulimit -f 8",
+        directory.path(),
+        &["--status-listen", "127.0.0.1:0"],
+    );
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let mut written = 0;
+    let refused = loop {
+        let response = client.send(&format!("WRITE cpu {written} 1")).await;
+        if response != "OK" {
+            break response;
+        }
+        written += 1;
+        assert!(written < 1_000);
+    };
+    assert!(refused.starts_with("ERR IO "), "{refused}");
+
+    assert_number(metric(status, "nova_log_append_failures_total").await, 1.0);
+    assert_number(metric(status, r#"nova_failing{task="log"}"#).await, 1.0);
+    let errors = r#"nova_errors_total{command="write",code="IO"}"#;
+    assert_number(metric(status, errors).await, 1.0);
+    assert_number(metric(status, "nova_points").await, f64::from(written));
+    let (_, summary) = get(status, "/status").await;
+    assert!(
+        summary.contains("problem: the last write failed: "),
+        "{summary}"
+    );
+    assert_eq!(get(status, "/ready").await.0, 200);
+    let count = client.send("QUERY cpu 0 9999 COUNT").await;
+    assert_eq!(count, format!("SERIES 1 cpu 1 0 {written}"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_out_of_file_handles_does_not_stop_the_server() {
+    let directory = tempdir().unwrap();
+    let mut process = support::ServerProcess::spawn_limited("ulimit -n 40", directory.path(), &[]);
+    let address = process.wait_until_ready();
+    let mut first = Client::open(address).await;
+    assert_eq!(first.send("WRITE cpu 1 1").await, "OK");
+    // The operating system accepts them, but the server has no handles for all of them.
+    let mut others = Vec::new();
+    for _ in 0..60 {
+        others.push(TcpStream::connect(address).await.unwrap());
+    }
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(first.send("WRITE cpu 2 2").await, "OK");
+    drop(others);
+    let mut later = Client::open(address).await;
+    assert_eq!(later.send("RANGE cpu 0 9").await, "POINTS 2 1 1;2 2");
+}

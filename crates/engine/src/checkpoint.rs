@@ -218,6 +218,8 @@ pub struct Checkpointer {
     merged: Option<Merged>,
     /// Segments that can't be merged because a part of them is damaged.
     damaged: HashSet<PathBuf>,
+    /// Describes the damage that was found last.
+    damage: Option<String>,
     checkpoint_retry: Retry,
     merge_retry: Retry,
     /// When to try merging again after a failure.
@@ -238,6 +240,7 @@ impl Checkpointer {
             oldest_log: first_log,
             merged: None,
             damaged: HashSet::new(),
+            damage: None,
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
@@ -272,10 +275,12 @@ impl Checkpointer {
         let result = self.checkpoint();
         if let Err(error) = &result {
             let retry = self.checkpoint_retry.fail();
+            self.shared.metrics.checkpoint_failures.increment();
             warn!(%error, ?retry, "failed to move points from memory to disk");
         } else {
             self.checkpoint_retry.delay = None;
         }
+        self.shared.lock_failures().checkpoint = result.as_ref().err().map(ToString::to_string);
         self.shared
             .signals
             .report(|state| state.failing = result.is_err());
@@ -286,9 +291,12 @@ impl Checkpointer {
     fn try_merge(&mut self) {
         if let Err(error) = self.merge_segments() {
             let retry = self.merge_retry.fail();
+            self.shared.metrics.merge_failures.increment();
+            self.shared.lock_failures().merge = Some(error.to_string());
             warn!(%error, ?retry, "failed to merge segments");
             self.merge_at = Some(Instant::now() + retry);
         } else {
+            self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
             self.merge_at = None;
         }
@@ -326,6 +334,7 @@ impl Checkpointer {
         &mut self,
         segment: &Segment,
     ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+        let started = Instant::now();
         let ids: Vec<_> = segment.series().collect();
         let mut series = Vec::with_capacity(ids.len());
         for ids in ids.chunks(KEYS_PER_LOCK) {
@@ -350,6 +359,9 @@ impl Checkpointer {
         }
         self.shared.reach(Stage::SegmentWritten)?;
         let written = writer.finish()?;
+        let metrics = &self.shared.metrics;
+        metrics.checkpoint_seconds.record(started.elapsed());
+        metrics.checkpoint_bytes.add(written.file_bytes());
         debug!(path = %written.path().display(), points = written.points(), "wrote a segment");
         Ok(Some(Arc::new(written)))
     }
@@ -400,6 +412,8 @@ impl Checkpointer {
                 Ok(None) => return Ok(()),
                 Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
                     warn!(%damage, "a segment cannot be merged");
+                    self.shared.metrics.merge_failures.increment();
+                    self.damage = Some(damage.to_string());
                     self.damaged.insert(damage.path);
                 }
                 Err(error) => return Err(error),
@@ -413,6 +427,7 @@ impl Checkpointer {
         &mut self,
         inputs: &[Arc<DiskSegment>],
     ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+        let started = Instant::now();
         let mut merge = self.store.start_merge(inputs)?;
         while merge.step()? {
             self.shared.reach(Stage::Merging)?;
@@ -427,6 +442,9 @@ impl Checkpointer {
         }
         self.shared.reach(Stage::MergeWritten)?;
         let merged = merge.finish()?;
+        let metrics = &self.shared.metrics;
+        metrics.merge_seconds.record(started.elapsed());
+        metrics.merge_bytes.add(merged.file_bytes());
         debug!(
             path = %merged.path().display(),
             points = merged.points(),
@@ -474,7 +492,7 @@ mod tests {
         path::{Path, PathBuf},
         sync::{Arc, Mutex, mpsc},
         thread,
-        time::{Duration, SystemTime},
+        time::{Duration, Instant, SystemTime},
     };
 
     use nova_types::{Point, SeriesKey};
@@ -839,6 +857,12 @@ mod tests {
         };
         assert_eq!(refused.code(), "MEMORY_LIMIT");
         assert_complete(&engine, written);
+        let status = engine.status();
+        let failure = status.checkpoint_failure.unwrap();
+        assert!(failure.contains("injected failure"), "{failure}");
+        assert!(status.is_background_running && status.sealed_segments > 0);
+        let metrics = engine.metrics();
+        assert!(metrics.checkpoint_failures.get() > 0 && metrics.checkpoint_bytes.get() == 0);
 
         // Refused writes leave nothing behind, however many there are.
         let bytes = engine.memory_bytes();
@@ -851,8 +875,57 @@ mod tests {
 
         *is_failing.lock().unwrap() = false;
         wait_until_idle(&engine);
+        assert_eq!(engine.status().checkpoint_failure, None);
         engine.commit_one(batch(written, 500)).unwrap();
         assert_complete(&engine, written + 500);
+        let points = u64::try_from(written + 500).unwrap();
+        assert_eq!(engine.metrics().points_written.get(), points);
+    }
+
+    #[test]
+    fn activity_is_counted_and_timed() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(500)).unwrap();
+        for start in 0..3 {
+            assert!(engine.status().merge_failure.is_none());
+            let writes = vec![batch(start * 500, 200), batch(start * 500 + 200, 300)];
+            engine.commit(writes).unwrap();
+            wait_until_idle(&engine);
+        }
+        let (metrics, status) = (engine.metrics(), engine.status());
+        assert_eq!(metrics.points_written.get(), 1_500);
+        assert_eq!(metrics.log_append_seconds.count(), 3);
+        assert_eq!(metrics.log_append_writes.count(), 3);
+        assert!(metrics.log_bytes.get() > 1_500 * 16);
+        assert_eq!(metrics.checkpoint_seconds.count(), 3);
+        assert_eq!(metrics.merge_seconds.count(), 1);
+        // Everything is in the one segment that the merge wrote.
+        assert_eq!((status.disk_segments, status.points), (1, 1_500));
+        assert_eq!(metrics.merge_bytes.get(), status.disk_bytes);
+        assert!(metrics.checkpoint_bytes.get() > status.disk_bytes);
+        assert_eq!(metrics.blocks_read.get(), 0);
+        assert_complete(&engine, 1_500);
+        assert!(metrics.blocks_read.get() > 0);
+        assert!(status.is_background_running && status.sealed_segments == 0);
+        assert!(status.log_failure.is_none() && status.checkpoint_failure.is_none());
+    }
+
+    #[test]
+    fn a_background_thread_that_ends_is_reported() {
+        let directory = tempdir().unwrap();
+        let hook = hook(|stage| {
+            assert_ne!(stage, Stage::SegmentWritten, "injected panic");
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), limits(10), hook).unwrap();
+        assert!(engine.status().is_background_running);
+        engine.commit_one(batch(0, 10)).unwrap();
+        let started = Instant::now();
+        while engine.status().is_background_running {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_complete(&engine, 10);
     }
 
     #[test]
@@ -983,6 +1056,10 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(engine.disk_segment_count() > 10);
+        let failure = engine.status().merge_failure.unwrap();
+        assert!(failure.contains("injected failure"), "{failure}");
+        assert!(engine.metrics().merge_failures.get() > 0);
+        assert!(engine.metrics().memory_wait.total() > Duration::ZERO);
         drop(engine);
 
         // Merging catches up after a restart, without waiting for writes.
@@ -1072,6 +1149,8 @@ mod tests {
         }
         assert!(engine.disk_segment_count() < 6);
         assert_eq!(engine.shared.read_memory().disk()[0].path(), first);
+        let failure = engine.status().merge_failure.unwrap();
+        assert!(failure.contains(&first.display().to_string()), "{failure}");
 
         let error = engine.range(&series(0), i64::MIN, i64::MAX).unwrap_err();
         assert!(matches!(error, EngineError::Storage(_)));

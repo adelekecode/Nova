@@ -28,7 +28,29 @@ impl ServerProcess {
 
     /// Starts a server like [`ServerProcess::spawn`], with additional arguments.
     pub fn spawn_with(data_directory: &Path, arguments: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nova-server"))
+        Self::start(
+            Command::new(env!("CARGO_BIN_EXE_nova-server")),
+            data_directory,
+            arguments,
+        )
+    }
+
+    /// Starts a server like [`ServerProcess::spawn_with`], after shell commands that limit what the
+    /// operating system lets it do.
+    #[cfg(unix)]
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn spawn_limited(limits: &str, data_directory: &Path, arguments: &[&str]) -> Self {
+        let mut shell = Command::new("/bin/sh");
+        let script = format!(r#"{limits}; exec "$0" "$@""#);
+        shell.args(["-c", &script, env!("CARGO_BIN_EXE_nova-server")]);
+        Self::start(shell, data_directory, arguments)
+    }
+
+    fn start(mut command: Command, data_directory: &Path, arguments: &[&str]) -> Self {
+        let mut child = command
             .env_clear()
             .env("NO_COLOR", "1")
             .args(["--no-banner", "--listen", "127.0.0.1:0", "--data-dir"])
@@ -43,15 +65,28 @@ impl ServerProcess {
 
     /// Waits until the server accepts connections and returns its address.
     pub fn wait_until_ready(&mut self) -> SocketAddr {
+        self.wait_for_address("Nova is ready", "address=")
+    }
+
+    /// Waits until the server answers status requests and returns the address for them.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn wait_for_status_address(&mut self) -> SocketAddr {
+        self.wait_for_address("Nova answers status requests", "status_address=")
+    }
+
+    fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {
         let mut line = String::new();
         loop {
             line.clear();
             let read = self.output.read_line(&mut line).expect("read output");
             assert_ne!(read, 0, "server exited before it was ready");
-            if line.contains("Nova is ready") {
+            if line.contains(message) {
                 return line
                     .split_whitespace()
-                    .find_map(|field| field.strip_prefix("address="))
+                    .find_map(|word| word.strip_prefix(field))
                     .expect("address in ready message")
                     .parse()
                     .expect("valid address");

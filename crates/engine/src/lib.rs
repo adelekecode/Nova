@@ -4,6 +4,7 @@ mod checkpoint;
 mod logs;
 mod memory;
 mod merge_policy;
+mod metrics;
 mod view;
 
 use std::{
@@ -11,11 +12,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread::JoinHandle,
+    time::Instant,
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use memory::MemoryLimits;
 use memory::{Memory, Segment};
+use metrics::Failures;
+pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
@@ -57,6 +61,8 @@ struct Shared {
     log: Mutex<ActiveLog>,
     directory: PathBuf,
     signals: Signals,
+    metrics: EngineMetrics,
+    failures: Mutex<Failures>,
     hook: Hook,
     /// Held for its lock, and declared last so the log closes before the lock is released.
     _directory_lock: File,
@@ -233,6 +239,8 @@ impl Engine {
             }),
             directory: directory.to_owned(),
             signals: Signals::default(),
+            metrics: EngineMetrics::default(),
+            failures: Mutex::default(),
             hook,
             _directory_lock: directory_lock,
         });
@@ -345,12 +353,13 @@ impl Engine {
         }
         drop(memory);
 
-        let appended = log.wal.append_frames(&frames);
+        let appended = shared.append(&mut log.wal, &frames);
         let mut memory = shared.write_memory();
         if let Err(error) = appended {
             memory.forget(created);
             return Err(error.into());
         }
+        shared.metrics.points_written.add(accepted_points as u64);
         memory.insert(accepted.into_iter().flatten());
         let is_full = memory.is_full();
         drop(memory);
@@ -416,7 +425,9 @@ impl Engine {
 
         let has_points = |segment: &&Arc<DiskSegment>| {
             let series = segment.get(series);
-            series.is_some_and(|series| series.blocks(start, end).len() > 0)
+            let blocks = series.map_or(0, |series| series.blocks(start, end).len());
+            self.shared.metrics.blocks_read.add(blocks as u64);
+            blocks > 0
         };
         Ok(RangeRead {
             series: series.clone(),
@@ -445,7 +456,43 @@ impl Engine {
     ) -> Result<QueryResult, QueryError> {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let view = View::open(query, &mut execution, || self.shared.read_memory())?;
-        execution.run(query, &view.reader())
+        execution.run(query, &view.reader(&self.shared.metrics.blocks_read))
+    }
+
+    /// Returns what the engine counted and timed since it was opened.
+    #[must_use]
+    pub fn metrics(&self) -> &EngineMetrics {
+        &self.shared.metrics
+    }
+
+    /// Returns the limits that the engine was opened with.
+    #[must_use]
+    pub fn limits(&self) -> EngineLimits {
+        self.shared.limits
+    }
+
+    /// Describes the engine's current state. This never waits for the disk.
+    #[must_use]
+    pub fn status(&self) -> EngineStatus {
+        let failures = self.shared.lock_failures().clone();
+        let memory = self.shared.read_memory();
+        let disk = memory.disk();
+        EngineStatus {
+            metrics: memory.index.metric_count(),
+            series: memory.index.len(),
+            points: memory.points(),
+            memory_bytes: memory.bytes(),
+            sealed_segments: memory.sealed_count(),
+            disk_segments: disk.len(),
+            disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
+            is_background_running: self
+                .checkpointer
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished()),
+            log_failure: failures.log,
+            checkpoint_failure: failures.checkpoint,
+            merge_failure: failures.merge,
+        }
     }
 
     /// Returns the number of stored points.
@@ -534,6 +581,27 @@ impl Shared {
         Ok(())
     }
 
+    /// Makes frames durable.
+    fn append(&self, wal: &mut Wal, frames: &[WalFrame]) -> Result<(), WalError> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let result = wal.append_frames(frames);
+        let metrics = &self.metrics;
+        if let Err(error) = &result {
+            metrics.log_failures.increment();
+            self.lock_failures().log = Some(error.to_string());
+        } else {
+            metrics.log_append_seconds.record(started.elapsed());
+            metrics.log_append_writes.record(frames.len());
+            let bytes: usize = frames.iter().map(WalFrame::size).sum();
+            metrics.log_bytes.add(bytes as u64);
+            self.lock_failures().log = None;
+        }
+        result
+    }
+
     /// Starts a new log and seals the points of the old one, so that they can move to disk.
     ///
     /// If this fails, the old log stays in use, and the next commit tries again.
@@ -580,7 +648,9 @@ impl Shared {
             memory.has_room_for(points) || memory.oldest_sealed().is_none()
         };
         if !is_done() {
+            let started = Instant::now();
             self.signals.wait_for_progress(is_done);
+            self.metrics.memory_wait.add(started.elapsed());
         }
     }
 
@@ -606,6 +676,11 @@ impl Shared {
 
     fn lock_log(&self) -> MutexGuard<'_, ActiveLog> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_failures(&self) -> MutexGuard<'_, Failures> {
+        let failures = self.failures.lock();
+        failures.unwrap_or_else(PoisonError::into_inner)
     }
 
     fn read_memory(&self) -> RwLockReadGuard<'_, Memory> {
