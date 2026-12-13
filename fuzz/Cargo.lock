@@ -122,6 +122,15 @@ dependencies = [
 name = "nova-protocol"
 version = "0.1.0"
 dependencies = [
+ "nova-query",
+ "nova-types",
+ "thiserror",
+]
+
+[[package]]
+name = "nova-query"
+version = "0.1.0"
+dependencies = [
  "nova-types",
  "thiserror",
 ]

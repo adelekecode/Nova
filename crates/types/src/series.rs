@@ -284,9 +284,127 @@ pub struct Selector {
     pub matchers: Vec<LabelMatcher>,
 }
 
+/// Why text is not a selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidSelector {
+    /// The metric name is invalid.
+    Metric(InvalidMetricName),
+    /// The conditions are not written correctly.
+    Syntax,
+}
+
+impl fmt::Display for InvalidSelector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Metric(error) => error.fmt(formatter),
+            Self::Syntax => formatter.write_str(
+                r#"conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSelector {}
+
+/// Parses a metric name, optionally followed by conditions on labels in braces:
+///
+/// | Condition | Matches series |
+/// | --- | --- |
+/// | `name="value"` | with this value |
+/// | `name!="value"` | with another value, or without the label |
+/// | `name=~"regex"` | whose whole value matches |
+/// | `name!~"regex"` | whose value doesn't match, or without the label |
+/// | `name` | with the label |
+/// | `!name` | without the label |
+///
+/// Values are written as in a [`SeriesKey`]. Label names are not checked, which is left to the query.
+impl FromStr for Selector {
+    type Err = InvalidSelector;
+
+    fn from_str(text: &str) -> Result<Self, InvalidSelector> {
+        let (metric, matchers) = match text.split_once('{') {
+            Some((metric, matchers)) => (metric, parse_matchers(matchers)?),
+            None => (text, Vec::new()),
+        };
+        let metric = MetricName::new(metric).map_err(InvalidSelector::Metric)?;
+        Ok(Self { metric, matchers })
+    }
+}
+
+/// Parses everything after the opening brace.
+fn parse_matchers(text: &str) -> Result<Vec<LabelMatcher>, InvalidSelector> {
+    let mut rest = text.trim_start();
+    let mut matchers = Vec::new();
+    if let Some(after) = rest.strip_prefix('}') {
+        rest = after;
+    } else {
+        loop {
+            let (matcher, after) = parse_matcher(rest)?;
+            matchers.push(matcher);
+            let after = after.trim_start();
+            if let Some(after) = after.strip_prefix(',') {
+                rest = after;
+            } else {
+                rest = after.strip_prefix('}').ok_or(InvalidSelector::Syntax)?;
+                break;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err(InvalidSelector::Syntax);
+    }
+    Ok(matchers)
+}
+
+/// Parses one condition, and returns it with the text after it.
+fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
+    let text = text.trim_start();
+    let (is_negated, text) = match text.strip_prefix('!') {
+        Some(after) => (true, after),
+        None => (false, text),
+    };
+    let end = text
+        .find(['=', '!', ',', '}', '"'])
+        .ok_or(InvalidSelector::Syntax)?;
+    let (name, rest) = text.split_at(end);
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(InvalidSelector::Syntax);
+    }
+    let matcher = |kind, value| LabelMatcher {
+        name: name.to_owned(),
+        kind,
+        value,
+    };
+    if is_negated {
+        return Ok((matcher(MatchKind::Missing, String::new()), rest));
+    }
+
+    let operators = [
+        ("=~", MatchKind::Regex),
+        ("!~", MatchKind::NotRegex),
+        ("!=", MatchKind::NotEqual),
+        ("=", MatchKind::Equal),
+    ];
+    let found = operators
+        .into_iter()
+        .find_map(|(operator, kind)| Some((kind, rest.strip_prefix(operator)?)));
+    let Some((kind, rest)) = found else {
+        return Ok((matcher(MatchKind::Exists, String::new()), rest));
+    };
+    let quoted = rest.trim_start().strip_prefix('"');
+    let (value, rest) = quoted
+        .and_then(|quoted| parse_value(quoted).ok())
+        .ok_or(InvalidSelector::Syntax)?;
+    Ok((matcher(kind, value), rest))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{InvalidLabels, InvalidSeries, LabelSet, MAX_LABELS, SeriesKey};
+    use super::{
+        InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MatchKind, Selector,
+        SeriesKey,
+    };
     use crate::MetricName;
 
     #[test]
@@ -357,6 +475,71 @@ mod tests {
             error(r#"cpu{a="1",a="2"}"#),
             InvalidSeries::Labels(InvalidLabels::Duplicate)
         );
+    }
+
+    #[test]
+    fn parses_every_kind_of_condition() {
+        let text = r#"cpu{a="1", b != "x, }=" ,c=~"web-\\d+",d!~"",e , ! f,a="2"}"#;
+        let selector = text.parse::<Selector>().unwrap();
+        assert_eq!(selector.metric.as_str(), "cpu");
+        let matchers: Vec<_> = selector
+            .matchers
+            .iter()
+            .map(|matcher| (matcher.name.as_str(), matcher.kind, matcher.value.as_str()))
+            .collect();
+        assert_eq!(
+            matchers,
+            [
+                ("a", MatchKind::Equal, "1"),
+                ("b", MatchKind::NotEqual, "x, }="),
+                ("c", MatchKind::Regex, r"web-\d+"),
+                ("d", MatchKind::NotRegex, ""),
+                ("e", MatchKind::Exists, ""),
+                ("f", MatchKind::Missing, ""),
+                ("a", MatchKind::Equal, "2"),
+            ]
+        );
+        for text in ["cpu", "cpu{}", "cpu{ }"] {
+            assert!(text.parse::<Selector>().unwrap().matchers.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_selectors() {
+        for text in [
+            "cpu{",
+            "cpu{a",
+            "cpu{a=1}",
+            "cpu{a=}",
+            r#"cpu{a="1}"#,
+            r#"cpu{a="1""#,
+            r#"cpu{a="1",}"#,
+            r#"cpu{,a="1"}"#,
+            r#"cpu{a="1" b="2"}"#,
+            r#"cpu{a="1"}x"#,
+            r#"cpu{a="\d"}"#,
+            r#"cpu{a=="1"}"#,
+            r#"cpu{a~"1"}"#,
+            r#"cpu{!a="1"}"#,
+            "cpu{!!a}",
+            r#"cpu{"a"}"#,
+            r#"cpu{="1"}"#,
+            "cpu{a!}",
+            "cpu{!}",
+            "cpu{}}",
+        ] {
+            assert_eq!(
+                text.parse::<Selector>(),
+                Err(InvalidSelector::Syntax),
+                "{text}"
+            );
+        }
+        for text in ["", "{a}", "bad/name", "cpu "] {
+            assert!(
+                matches!(text.parse::<Selector>(), Err(InvalidSelector::Metric(_))),
+                "{text}"
+            );
+        }
     }
 
     #[test]

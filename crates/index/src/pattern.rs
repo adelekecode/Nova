@@ -11,6 +11,8 @@ pub const MAX_PATTERN_BYTES: usize = 4096;
 /// Matching time grows with the compiled size, so this bounds both. It is enough for long lists of
 /// alternatives, and for a few classes such as `\w` that cover all of Unicode.
 pub const MAX_COMPILED_PATTERN_BYTES: usize = 256 * 1024;
+/// Most regular expressions in one selector, which bounds their combined size.
+pub const MAX_PATTERNS: usize = 16;
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
 
 /// Compiles a regular expression that has to match the whole value of `label`.
@@ -27,6 +29,14 @@ pub fn compile(label: &str, pattern: &str) -> Result<Regex, IndexError> {
     build(pattern)
         .and_then(|_| build(&format!(r"\A(?:{pattern})\z")))
         .map_err(|error| invalid(summarize(&error)))
+}
+
+/// The error for a selector with more than [`MAX_PATTERNS`], naming the label of the first in excess.
+pub fn too_many(label: &str) -> IndexError {
+    IndexError::InvalidRegex {
+        label: label.to_owned(),
+        reason: format!("a selector can have at most {MAX_PATTERNS} regular expressions"),
+    }
 }
 
 fn build(pattern: &str) -> Result<Regex, regex::Error> {

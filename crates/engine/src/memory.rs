@@ -2,7 +2,7 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque, btree_map},
     sync::Arc,
 };
 
@@ -255,6 +255,55 @@ impl Segment {
         }
     }
 
+    /// Returns the points of one series from `start` to `end` that were written in time order, as
+    /// separate columns.
+    pub fn in_order(&self, id: SeriesId, start: i64, end: i64) -> (&[i64], &[f64]) {
+        let buffer = self.series.get(&id);
+        buffer.map_or((&[], &[]), |buffer| buffer.in_order(start, end))
+    }
+
+    /// Returns the points of one series from `start` to `end` that [`Segment::in_order`] lacks, in
+    /// time order.
+    pub fn late(&self, id: SeriesId, start: i64, end: i64) -> btree_map::Range<'_, i64, f64> {
+        let buffer = self.series.get(&id);
+        buffer.map_or_else(btree_map::Range::default, |buffer| {
+            buffer.late.range(start..=end)
+        })
+    }
+
+    /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`
+    /// of them are needed, and others can be left out. Returns the size of the copy.
+    pub fn copy_last(
+        &mut self,
+        from: &Self,
+        id: SeriesId,
+        start: i64,
+        end: i64,
+        last: usize,
+    ) -> usize {
+        let (timestamps, values) = from.in_order(id, start, end);
+        let skipped = timestamps.len().saturating_sub(last);
+        let late = from.late(id, start, end);
+        let copy = Buffer {
+            timestamps: timestamps[skipped..].to_vec(),
+            values: values[skipped..].to_vec(),
+            late: late
+                .rev()
+                .take(last)
+                .map(|(&time, &value)| (time, value))
+                .collect(),
+        };
+        let points = copy.timestamps.len() + copy.late.len();
+        if points == 0 {
+            return 0;
+        }
+        let bytes = copy.bytes() + size_of::<(SeriesId, Buffer)>();
+        self.points += points;
+        self.buffer_bytes += copy.bytes();
+        self.series.insert(id, copy);
+        bytes
+    }
+
     /// Gives back the space that was reserved for more points.
     fn release_unused(&mut self) {
         for buffer in self.series.values_mut() {
@@ -300,13 +349,18 @@ impl Buffer {
         self.late.insert(timestamp, value).is_none()
     }
 
-    fn read(&self, start: i64, end: i64, output: &mut Vec<Point>) {
+    fn in_order(&self, start: i64, end: i64) -> (&[i64], &[f64]) {
         let from = self.timestamps.partition_point(|&time| time < start);
         let until = self.timestamps.partition_point(|&time| time <= end);
-        let timestamps = &self.timestamps[from..until];
-        let in_order = timestamps.iter().zip(&self.values[from..until]);
+        (&self.timestamps[from..until], &self.values[from..until])
+    }
+
+    fn read(&self, start: i64, end: i64, output: &mut Vec<Point>) {
+        let (timestamps, values) = self.in_order(start, end);
         output.extend(
-            in_order
+            timestamps
+                .iter()
+                .zip(values)
                 .chain(self.late.range(start..=end))
                 .map(|(&timestamp, &value)| Point::new(timestamp, value)),
         );

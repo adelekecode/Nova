@@ -1,5 +1,6 @@
 //! TCP server runtime for Nova.
 
+mod queries;
 mod writer;
 
 use std::{
@@ -13,7 +14,9 @@ use std::{
 use anyhow::{Context, anyhow};
 use nova_engine::{Engine, EngineError, EngineLimits, PreparedWrite};
 use nova_protocol::{Command, parse};
+use nova_query::Limits;
 use nova_types::{Point, SeriesKey};
+use queries::{Answer, Queries};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -49,6 +52,9 @@ pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// Maximum time shutdown waits for active connections to finish, in milliseconds.
 pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
 
+/// Maximum number of queries that run at the same time.
+pub const MAX_CONCURRENT_QUERIES: usize = 4;
+
 /// Runtime limits for the TCP server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServerLimits {
@@ -61,6 +67,11 @@ pub struct ServerLimits {
     pub client_idle_timeout: Duration,
     /// Maximum time shutdown waits for active connections before closing them.
     pub shutdown_grace: Duration,
+    /// Maximum number of queries that run at the same time, which is at least one. Others wait for
+    /// up to the time limit of a query.
+    pub max_concurrent_queries: usize,
+    /// What a single query may use.
+    pub query: Limits,
 }
 
 /// Complete runtime configuration for `nova-server`.
@@ -117,6 +128,18 @@ pub struct ServerConfigOverrides {
     pub max_segment_points: Option<usize>,
     /// Override for [`nova_engine::MemoryLimits::segment_bytes`].
     pub max_segment_bytes: Option<usize>,
+    /// Override for [`ServerLimits::max_concurrent_queries`].
+    pub max_concurrent_queries: Option<usize>,
+    /// Override for [`nova_query::Limits::max_series`].
+    pub max_query_series: Option<usize>,
+    /// Override for [`nova_query::Limits::max_points_scanned`].
+    pub max_query_scanned_points: Option<u64>,
+    /// Override for [`nova_query::Limits::max_result_points`].
+    pub max_query_result_points: Option<u64>,
+    /// Override for [`nova_query::Limits::max_memory_bytes`].
+    pub max_query_memory_bytes: Option<u64>,
+    /// Override for [`nova_query::Limits::timeout`], in milliseconds.
+    pub query_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -134,6 +157,12 @@ struct ConfigFile {
     max_memory_bytes: Option<usize>,
     max_segment_points: Option<usize>,
     max_segment_bytes: Option<usize>,
+    max_concurrent_queries: Option<usize>,
+    max_query_series: Option<usize>,
+    max_query_scanned_points: Option<u64>,
+    max_query_result_points: Option<u64>,
+    max_query_memory_bytes: Option<u64>,
+    query_timeout_ms: Option<u64>,
 }
 
 impl From<ConfigFile> for ServerConfigOverrides {
@@ -151,6 +180,12 @@ impl From<ConfigFile> for ServerConfigOverrides {
             max_memory_bytes: value.max_memory_bytes,
             max_segment_points: value.max_segment_points,
             max_segment_bytes: value.max_segment_bytes,
+            max_concurrent_queries: value.max_concurrent_queries,
+            max_query_series: value.max_query_series,
+            max_query_scanned_points: value.max_query_scanned_points,
+            max_query_result_points: value.max_query_result_points,
+            max_query_memory_bytes: value.max_query_memory_bytes,
+            query_timeout_ms: value.query_timeout_ms,
         }
     }
 }
@@ -162,6 +197,8 @@ impl Default for ServerLimits {
             max_request_bytes: MAX_REQUEST_BYTES,
             client_idle_timeout: Duration::from_millis(CLIENT_IDLE_TIMEOUT_MS),
             shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
+            max_concurrent_queries: MAX_CONCURRENT_QUERIES,
+            query: Limits::default(),
         }
     }
 }
@@ -205,6 +242,12 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
         max_memory_bytes: parse_optional_usize_env("NOVA_MAX_MEMORY_BYTES")?,
         max_segment_points: parse_optional_usize_env("NOVA_MAX_SEGMENT_POINTS")?,
         max_segment_bytes: parse_optional_usize_env("NOVA_MAX_SEGMENT_BYTES")?,
+        max_concurrent_queries: parse_optional_usize_env("NOVA_MAX_CONCURRENT_QUERIES")?,
+        max_query_series: parse_optional_usize_env("NOVA_MAX_QUERY_SERIES")?,
+        max_query_scanned_points: parse_optional_u64_env("NOVA_MAX_QUERY_SCANNED_POINTS")?,
+        max_query_result_points: parse_optional_u64_env("NOVA_MAX_QUERY_RESULT_POINTS")?,
+        max_query_memory_bytes: parse_optional_u64_env("NOVA_MAX_QUERY_MEMORY_BYTES")?,
+        query_timeout_ms: parse_optional_u64_env("NOVA_QUERY_TIMEOUT_MS")?,
     })
 }
 
@@ -296,6 +339,24 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     if let Some(max_segment_bytes) = overrides.max_segment_bytes {
         config.engine_limits.memory.segment_bytes = max_segment_bytes;
     }
+    if let Some(max_concurrent_queries) = overrides.max_concurrent_queries {
+        config.limits.max_concurrent_queries = max_concurrent_queries;
+    }
+    if let Some(max_query_series) = overrides.max_query_series {
+        config.limits.query.max_series = max_query_series;
+    }
+    if let Some(max_query_scanned_points) = overrides.max_query_scanned_points {
+        config.limits.query.max_points_scanned = max_query_scanned_points;
+    }
+    if let Some(max_query_result_points) = overrides.max_query_result_points {
+        config.limits.query.max_result_points = max_query_result_points;
+    }
+    if let Some(max_query_memory_bytes) = overrides.max_query_memory_bytes {
+        config.limits.query.max_memory_bytes = max_query_memory_bytes;
+    }
+    if let Some(query_timeout_ms) = overrides.query_timeout_ms {
+        config.limits.query.timeout = Duration::from_millis(query_timeout_ms);
+    }
 }
 
 /// Prints a Redis-style startup banner to the terminal.
@@ -384,6 +445,15 @@ pub async fn serve_with_limits_until_shutdown(
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
     let (queue, write_task) = WriteQueue::start(Arc::clone(&engine));
+    let services = Services {
+        engine: Arc::clone(&engine),
+        queue,
+        queries: Queries::new(
+            Arc::clone(&engine),
+            limits.max_concurrent_queries,
+            limits.query,
+        ),
+    };
 
     loop {
         tokio::select! {
@@ -396,8 +466,7 @@ pub async fn serve_with_limits_until_shutdown(
                     }
                     continue;
                 }
-                let engine = Arc::clone(&engine);
-                let queue = queue.clone();
+                let services = services.clone();
                 let shutdown_receiver = shutdown_receiver.clone();
                 let max_request_bytes = limits.max_request_bytes;
                 let client_idle_timeout = limits.client_idle_timeout;
@@ -406,8 +475,7 @@ pub async fn serve_with_limits_until_shutdown(
                         peer,
                         handle_connection(
                             stream,
-                            engine,
-                            queue,
+                            services,
                             shutdown_receiver,
                             max_request_bytes,
                             client_idle_timeout,
@@ -442,13 +510,21 @@ pub async fn serve_with_limits_until_shutdown(
     }
 
     // With every connection gone, dropping the last queue handle lets the writer finish and stop.
-    drop(queue);
+    drop(services);
     write_task.await.context("write task failed")?;
     engine
         .flush()
         .context("failed to flush Nova engine during shutdown")?;
     info!("Nova shutdown complete");
     Ok(())
+}
+
+/// What connections need to execute commands.
+#[derive(Clone)]
+struct Services {
+    engine: SharedEngine,
+    queue: WriteQueue,
+    queries: Queries,
 }
 
 fn drain_finished_connections(
@@ -479,8 +555,7 @@ fn log_connection_result(
 
 async fn handle_connection(
     stream: TcpStream,
-    engine: SharedEngine,
-    queue: WriteQueue,
+    services: Services,
     mut shutdown: watch::Receiver<bool>,
     max_request_bytes: usize,
     client_idle_timeout: Duration,
@@ -493,7 +568,7 @@ async fn handle_connection(
             line = timeout(client_idle_timeout, read_line_limited(&mut reader, max_request_bytes)) => {
                 match line {
                     Ok(Ok(ReadLine::Line(line))) => {
-                        let mut response = execute(&line, &engine, &queue).await;
+                        let mut response = execute(&line, &services).await;
                         response.push('\n');
                         write_response(&mut writer, response.as_bytes(), client_idle_timeout)
                             .await?;
@@ -622,7 +697,12 @@ fn err(code: &str, message: impl std::fmt::Display) -> String {
     format!("ERR {code} {message}")
 }
 
-async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
+async fn execute(input: &str, services: &Services) -> String {
+    let Services {
+        engine,
+        queue,
+        queries,
+    } = services;
     let command = match parse(input) {
         Ok(command) => command,
         Err(error) => return err(error.code(), error),
@@ -659,6 +739,8 @@ async fn execute(input: &str, engine: &Engine, queue: &WriteQueue) -> String {
                 Err(error) => err(error.code(), error),
             }
         }
+        Command::Query(query) => queries.answer(query, Answer::Result).await,
+        Command::Explain(query) => queries.answer(query, Answer::Explanation).await,
         Command::Info => format!(
             "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} segments={} points={}",
             engine.metric_count(),
@@ -705,6 +787,7 @@ mod tests {
     use std::time::Duration;
 
     use nova_engine::{IndexLimits, MemoryLimits};
+    use nova_query::Limits;
 
     use super::{
         EngineLimits, ServerConfig, ServerConfigOverrides, ServerLimits, read_config_file,
@@ -727,6 +810,12 @@ mod tests {
                 max_memory_bytes: Some(1),
                 max_segment_points: Some(2),
                 max_segment_bytes: Some(3),
+                max_concurrent_queries: Some(1),
+                max_query_series: Some(2),
+                max_query_scanned_points: Some(3),
+                max_query_result_points: Some(4),
+                max_query_memory_bytes: Some(5),
+                query_timeout_ms: Some(6),
             },
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:8000".to_owned()),
@@ -741,6 +830,12 @@ mod tests {
                 max_memory_bytes: None,
                 max_segment_points: Some(20),
                 max_segment_bytes: Some(30),
+                max_concurrent_queries: None,
+                max_query_series: Some(20),
+                max_query_scanned_points: None,
+                max_query_result_points: Some(40),
+                max_query_memory_bytes: None,
+                query_timeout_ms: Some(60),
             },
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:9000".to_owned()),
@@ -755,6 +850,12 @@ mod tests {
                 max_memory_bytes: None,
                 max_segment_points: None,
                 max_segment_bytes: Some(300),
+                max_concurrent_queries: None,
+                max_query_series: None,
+                max_query_scanned_points: Some(300),
+                max_query_result_points: None,
+                max_query_memory_bytes: None,
+                query_timeout_ms: Some(600),
             },
         );
 
@@ -768,6 +869,14 @@ mod tests {
                     max_connections: 20,
                     max_request_bytes: 300,
                     client_idle_timeout: Duration::from_millis(2_000),
+                    max_concurrent_queries: 1,
+                    query: Limits {
+                        max_series: 20,
+                        max_points_scanned: 300,
+                        max_result_points: 40,
+                        max_memory_bytes: 5,
+                        timeout: Duration::from_millis(600),
+                    },
                     ..ServerLimits::default()
                 },
                 engine_limits: EngineLimits {

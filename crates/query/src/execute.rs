@@ -35,6 +35,59 @@ pub struct SeriesResult {
     pub points: Vec<Point>,
 }
 
+/// A query that is being answered.
+///
+/// A source may have to work before it can be read, such as to find series or copy points. Creating
+/// this first makes the limits apply to that work too.
+pub struct Execution<'a> {
+    limits: &'a Limits,
+    budget: Budget<'a>,
+}
+
+impl<'a> Execution<'a> {
+    /// Starts the time limit.
+    #[must_use]
+    pub fn new(limits: &'a Limits, clock: &'a dyn Clock, cancellation: &'a Cancellation) -> Self {
+        Self {
+            limits,
+            budget: Budget::new(limits, clock, cancellation),
+        }
+    }
+
+    /// Returns the limits.
+    #[must_use]
+    pub const fn limits(&self) -> &'a Limits {
+        self.limits
+    }
+
+    /// Checks whether to go on. Long work should call this regularly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query was cancelled or has run out of time.
+    pub fn check(&self) -> Result<(), QueryError> {
+        self.budget.check()
+    }
+
+    /// Accounts for memory that the source holds until the query ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query would need more memory than allowed.
+    pub fn hold_memory(&mut self, bytes: u64) -> Result<(), QueryError> {
+        self.budget.hold_memory(bytes)
+    }
+
+    /// Runs a query to completion on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`].
+    pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
+        run(query, source, self.limits, self.budget)
+    }
+}
+
 /// Runs a query to completion on the current thread.
 ///
 /// # Errors
@@ -48,7 +101,15 @@ pub fn execute<S: Source>(
     clock: &dyn Clock,
     cancellation: &Cancellation,
 ) -> Result<QueryResult, QueryError> {
-    let mut budget = Budget::new(limits, clock, cancellation);
+    Execution::new(limits, clock, cancellation).run(query, source)
+}
+
+fn run<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    mut budget: Budget,
+) -> Result<QueryResult, QueryError> {
     budget.check()?;
     // One more than allowed shows that there are too many.
     let mut found = source.find_series(query.selector(), limits.max_series.saturating_add(1))?;

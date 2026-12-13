@@ -3,7 +3,7 @@
 use std::{fs, path::PathBuf, thread};
 
 use nova_storage::{
-    BlockFault, MAX_BLOCK_POINTS, Segment, SegmentStore, StorageError, verify_segment,
+    BlockFault, MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore, StorageError, verify_segment,
 };
 use nova_types::Point;
 use proptest::{collection, prelude::*, sample::Index};
@@ -237,6 +237,29 @@ fn blocks_outside_the_range_are_not_read() {
     assert_eq!(series.read_range(3001, 9999).unwrap().len(), 2);
     assert!(series.read_range(3001, 3999).unwrap().is_empty());
     assert!(series.read_range(3000, 9999).is_err());
+}
+
+#[test]
+fn files_kept_open_are_never_mixed_up() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    // More than are kept open at once.
+    let segments: Vec<_> = (0..40_i32)
+        .map(|number| {
+            let points = vec![Point::new(1, f64::from(number)), Point::new(2, 0.5)];
+            write_segment(&mut store, &[(key("cpu", &[]), vec![points])])
+        })
+        .collect();
+    let mut files = OpenFiles::default();
+    for step in [1, 7, 39] {
+        for position in (0..200).map(|index| index * step % segments.len()) {
+            let series = segments[position].series().next().unwrap();
+            let block = series.blocks(0, 9).next().unwrap();
+            let value = f64::from(i32::try_from(position).unwrap());
+            let expected = (vec![1, 2], vec![value, 0.5]);
+            assert_eq!(block.read_columns(&mut files).unwrap(), expected);
+        }
+    }
 }
 
 #[test]

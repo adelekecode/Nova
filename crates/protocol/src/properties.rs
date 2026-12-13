@@ -1,13 +1,18 @@
 //! Properties of the parser that must hold for any input.
 
-use nova_types::{LabelSet, MAX_METRIC_NAME_BYTES, MetricName, SeriesKey};
+use nova_query::{Aggregation, Function, Operation, SeriesResult};
+use nova_types::{
+    LabelMatcher, LabelSet, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, Point, Selector,
+    SeriesKey,
+};
 use proptest::{
     collection::{btree_map, vec},
+    option,
     prelude::*,
     sample::select,
 };
 
-use crate::{Command, WriteCommand, parse};
+use crate::{Command, QueryCommand, WriteCommand, parse, parse_result, write_result};
 
 fn metric() -> impl Strategy<Value = MetricName> {
     let characters = ('a'..='z')
@@ -19,7 +24,7 @@ fn metric() -> impl Strategy<Value = MetricName> {
         .prop_map(|name| MetricName::new(name.into_iter().collect::<String>()).unwrap())
 }
 
-fn labels() -> impl Strategy<Value = LabelSet> {
+fn label_value() -> impl Strategy<Value = String> {
     // Characters that the parser treats specially are more likely than others.
     let character = prop_oneof![
         select(r#"{}",=\ "#.chars().collect::<Vec<_>>()),
@@ -28,9 +33,13 @@ fn labels() -> impl Strategy<Value = LabelSet> {
     .prop_filter("control characters are not allowed", |character| {
         !character.is_control()
     });
-    let value = vec(character, 1..20).prop_map(String::from_iter);
-    btree_map("[a-z_][a-z0-9_]{0,10}", value, 0..5)
-        .prop_map(|labels| LabelSet::new(labels).unwrap())
+    vec(character, 1..20).prop_map(String::from_iter)
+}
+
+const LABEL_NAME: &str = "[a-z_][a-z0-9_]{0,10}";
+
+fn labels() -> impl Strategy<Value = LabelSet> {
+    btree_map(LABEL_NAME, label_value(), 0..5).prop_map(|labels| LabelSet::new(labels).unwrap())
 }
 
 fn series() -> impl Strategy<Value = SeriesKey> {
@@ -53,6 +62,74 @@ fn write() -> impl Strategy<Value = WriteCommand> {
     })
 }
 
+fn matcher() -> impl Strategy<Value = LabelMatcher> {
+    let kind = select(vec![
+        MatchKind::Equal,
+        MatchKind::NotEqual,
+        MatchKind::Regex,
+        MatchKind::NotRegex,
+        MatchKind::Exists,
+        MatchKind::Missing,
+    ]);
+    (LABEL_NAME, kind, label_value()).prop_map(|(name, kind, value)| LabelMatcher {
+        name,
+        kind,
+        value: match kind {
+            MatchKind::Exists | MatchKind::Missing => String::new(),
+            _ => value,
+        },
+    })
+}
+
+fn operation() -> impl Strategy<Value = Operation> {
+    let function = select(vec![
+        Function::Min,
+        Function::Max,
+        Function::Sum,
+        Function::Count,
+        Function::Avg,
+        Function::Rate,
+    ]);
+    let aggregation = (
+        function,
+        option::of(any::<i64>()),
+        option::of(vec(LABEL_NAME, 0..4)),
+    );
+    prop_oneof![
+        Just(Operation::Points),
+        any::<usize>().prop_map(Operation::Last),
+        aggregation.prop_map(|(function, bucket_width, group_by)| {
+            Operation::Aggregate(Aggregation {
+                function,
+                bucket_width,
+                group_by,
+            })
+        }),
+    ]
+}
+
+fn query() -> impl Strategy<Value = QueryCommand> {
+    let selector = (metric(), vec(matcher(), 0..5))
+        .prop_map(|(metric, matchers)| Selector { metric, matchers });
+    (selector, any::<i64>(), any::<i64>(), operation()).prop_map(
+        |(selector, start, end, operation)| QueryCommand {
+            selector,
+            start,
+            end,
+            operation,
+        },
+    )
+}
+
+fn result() -> impl Strategy<Value = Vec<SeriesResult>> {
+    let point = (any::<i64>(), value()).prop_map(|(time, value)| Point::new(time, value));
+    let series = (series(), vec(point, 0..5));
+    vec(
+        series.prop_map(|(key, points)| SeriesResult { key, points }),
+        0..5,
+    )
+}
+
 fn command() -> impl Strategy<Value = Command> {
     prop_oneof![
         Just(Command::Ping),
@@ -68,6 +145,8 @@ fn command() -> impl Strategy<Value = Command> {
             start,
             end
         }),
+        query().prop_map(Command::Query),
+        query().prop_map(Command::Explain),
     ]
 }
 
@@ -101,7 +180,55 @@ fn words(command: &Command) -> Vec<String> {
             start.to_string(),
             end.to_string(),
         ],
+        Command::Query(query) => query_words(query),
+        Command::Explain(query) => std::iter::once("EXPLAIN".to_owned())
+            .chain(query_words(query))
+            .collect(),
     }
+}
+
+fn query_words(query: &QueryCommand) -> Vec<String> {
+    let mut words = vec![
+        "QUERY".to_owned(),
+        selector_text(&query.selector),
+        query.start.to_string(),
+        query.end.to_string(),
+    ];
+    match &query.operation {
+        Operation::Points => {}
+        Operation::Last(count) => words.extend(["LAST".to_owned(), count.to_string()]),
+        Operation::Aggregate(aggregation) => {
+            words.push(format!("{:?}", aggregation.function));
+            if let Some(width) = aggregation.bucket_width {
+                words.extend(["EVERY".to_owned(), width.to_string()]);
+            }
+            match aggregation.group_by.as_deref() {
+                None => {}
+                Some([]) => words.push("COMBINED".to_owned()),
+                Some(names) => words.extend(["BY".to_owned(), names.join(",")]),
+            }
+        }
+    }
+    words
+}
+
+fn selector_text(selector: &Selector) -> String {
+    let matchers: Vec<_> = selector
+        .matchers
+        .iter()
+        .map(|LabelMatcher { name, kind, value }| {
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            match kind {
+                MatchKind::Equal => format!("{name}=\"{value}\""),
+                MatchKind::NotEqual => format!("{name} != \"{value}\""),
+                MatchKind::Regex => format!("{name}=~ \"{value}\""),
+                MatchKind::NotRegex => format!(" {name}!~\"{value}\" "),
+                MatchKind::Exists => format!(" {name} "),
+                MatchKind::Missing => format!("! {name}"),
+            }
+        })
+        .collect();
+    format!("{}{{{}}}", selector.metric, matchers.join(","))
 }
 
 /// Text with any characters, including control characters.
@@ -117,6 +244,16 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "WRITE",
         "batch",
         "Range",
+        "QUERY",
+        "explain",
+        "LAST",
+        "avg",
+        "EVERY",
+        "BY",
+        "COMBINED",
+        "host,rack",
+        "cpu{host=~\"a.*\",!rack}",
+        "cpu{host!}",
         "cpu.usage",
         "bad/name",
         "cpu{",
@@ -149,6 +286,11 @@ proptest! {
     #[test]
     fn plausible_text_never_panics(words in vec(plausible_word(), 0..12)) {
         let _ = parse(&words.join(" "));
+    }
+
+    #[test]
+    fn query_results_round_trip(result in result()) {
+        prop_assert_eq!(parse_result(&write_result(&result)), Ok(result));
     }
 
     #[test]

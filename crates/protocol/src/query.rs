@@ -1,0 +1,304 @@
+//! The `QUERY` command and its response.
+
+use std::{fmt::Write, str::FromStr};
+
+use nova_query::{Aggregation, Function, Operation, SeriesResult};
+use nova_types::{InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
+use thiserror::Error;
+
+use crate::{ParseError, number, split_words};
+
+/// A parsed query, which [`nova_query::Query::new`] still has to validate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryCommand {
+    /// Which series to read.
+    pub selector: Selector,
+    /// Inclusive lower bound.
+    pub start: i64,
+    /// Inclusive upper bound.
+    pub end: i64,
+    /// What to compute.
+    pub operation: Operation,
+}
+
+/// Parses everything after the command's name:
+///
+/// ```text
+/// <selector> <start> <end> [LAST <count> | <function> [EVERY <ms>] [BY <label>,... | COMBINED]]
+/// ```
+pub fn parse(arguments: &str) -> Result<QueryCommand, ParseError> {
+    let words = split_words(arguments).map_err(|error| match error {
+        // Braces that don't close hold conditions here, not labels.
+        ParseError::InvalidLabels(InvalidSeries::Syntax) => InvalidSelector::Syntax.into(),
+        error => error,
+    })?;
+    let [selector, start, end, operation @ ..] = words.as_slice() else {
+        return Err(ParseError::WrongArity);
+    };
+    Ok(QueryCommand {
+        selector: selector.parse()?,
+        start: number(start)?,
+        end: number(end)?,
+        operation: parse_operation(operation)?,
+    })
+}
+
+fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
+    let Some((name, mut rest)) = words.split_first() else {
+        return Ok(Operation::Points);
+    };
+    let function = match name.to_ascii_uppercase().as_str() {
+        "LAST" => {
+            let [count] = rest else {
+                return Err(ParseError::InvalidOperation);
+            };
+            return Ok(Operation::Last(number(count)?));
+        }
+        "MIN" => Function::Min,
+        "MAX" => Function::Max,
+        "SUM" => Function::Sum,
+        "COUNT" => Function::Count,
+        "AVG" => Function::Avg,
+        "RATE" => Function::Rate,
+        _ => return Err(ParseError::InvalidOperation),
+    };
+
+    let mut bucket_width = None;
+    if let [keyword, width, after @ ..] = rest
+        && keyword.eq_ignore_ascii_case("EVERY")
+    {
+        bucket_width = Some(number(width)?);
+        rest = after;
+    }
+    let group_by = match rest {
+        [] => None,
+        [keyword] if keyword.eq_ignore_ascii_case("COMBINED") => Some(Vec::new()),
+        [keyword, labels] if keyword.eq_ignore_ascii_case("BY") => {
+            Some(labels.split(',').map(str::to_owned).collect())
+        }
+        _ => return Err(ParseError::InvalidOperation),
+    };
+    Ok(Operation::Aggregate(Aggregation {
+        function,
+        bucket_width,
+        group_by,
+    }))
+}
+
+/// Writes the response to a query:
+///
+/// ```text
+/// SERIES <series> (<key> <points> (<timestamp> <value>)*)*
+/// ```
+///
+/// Words are separated by single spaces. A key can contain spaces, but only between braces.
+#[must_use]
+pub fn write_result(series: &[SeriesResult]) -> String {
+    let mut response = format!("SERIES {}", series.len());
+    for SeriesResult { key, points } in series {
+        // Writing to a string cannot fail.
+        let _ = write!(response, " {key} {}", points.len());
+        for Point { timestamp, value } in points {
+            let _ = write!(response, " {timestamp} ");
+            write_value(&mut response, *value);
+        }
+    }
+    response
+}
+
+/// Writes very large and very small values with an exponent. They would otherwise take hundreds of
+/// digits, so that a limit on points would hardly limit the response.
+fn write_value(response: &mut String, value: f64) {
+    let is_short = !value.is_finite() || value == 0.0 || (1e-7..1e17).contains(&value.abs());
+    let _ = if is_short {
+        write!(response, "{value}")
+    } else {
+        write!(response, "{value:e}")
+    };
+}
+
+/// The response to a query is not what [`write_result`] writes.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("malformed query result")]
+pub struct MalformedResult;
+
+/// Parses the response to a query.
+///
+/// # Errors
+///
+/// Returns an error if the text is anything but a complete result.
+pub fn parse_result(response: &str) -> Result<Vec<SeriesResult>, MalformedResult> {
+    let words = split_words(response).map_err(|_| MalformedResult)?;
+    let mut words = words.into_iter();
+    if words.next() != Some("SERIES") {
+        return Err(MalformedResult);
+    }
+    let count: usize = next(&mut words)?;
+    // Capacity is never reserved for a count that the text may not live up to.
+    let mut series = Vec::new();
+    for _ in 0..count {
+        let key: SeriesKey = next(&mut words)?;
+        let count: usize = next(&mut words)?;
+        let mut points = Vec::new();
+        for _ in 0..count {
+            let timestamp = next(&mut words)?;
+            points.push(Point::new(timestamp, next(&mut words)?));
+        }
+        series.push(SeriesResult { key, points });
+    }
+    if words.next().is_some() {
+        return Err(MalformedResult);
+    }
+    Ok(series)
+}
+
+fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, MalformedResult> {
+    let word = words.next().ok_or(MalformedResult)?;
+    word.parse().map_err(|_| MalformedResult)
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_query::{Aggregation, Function, Operation};
+
+    use super::{MalformedResult, parse_result, write_result, write_value};
+    use crate::{Command, ParseError, parse};
+
+    fn operation(text: &str) -> Result<Operation, ParseError> {
+        match parse(&format!("QUERY cpu 1 2 {text}"))? {
+            Command::Query(query) => Ok(query.operation),
+            command => panic!("expected a query, not {command:?}"),
+        }
+    }
+
+    fn aggregation(
+        function: Function,
+        bucket_width: Option<i64>,
+        group_by: Option<&[&str]>,
+    ) -> Operation {
+        Operation::Aggregate(Aggregation {
+            function,
+            bucket_width,
+            group_by: group_by.map(|names| names.iter().map(|&name| name.to_owned()).collect()),
+        })
+    }
+
+    #[test]
+    fn parses_selector_and_range() {
+        let text = r#"query cpu{host=~"web 1|}", !rack} -5 10"#;
+        let Command::Query(query) = parse(text).unwrap() else {
+            panic!("expected a query");
+        };
+        assert_eq!(
+            query.selector,
+            r#"cpu{host=~"web 1|}",!rack}"#.parse().unwrap()
+        );
+        assert_eq!((query.start, query.end), (-5, 10));
+        assert_eq!(query.operation, Operation::Points);
+
+        let explain = parse(&format!("EXPLAIN {text}")).unwrap();
+        assert_eq!(explain, Command::Explain(query));
+    }
+
+    #[test]
+    fn parses_operations() {
+        for (text, expected) in [
+            ("LAST 5", Operation::Last(5)),
+            ("min", aggregation(Function::Min, None, None)),
+            ("MAX EVERY 60", aggregation(Function::Max, Some(60), None)),
+            ("sum by a", aggregation(Function::Sum, None, Some(&["a"]))),
+            (
+                "COUNT every 1 BY b,a",
+                aggregation(Function::Count, Some(1), Some(&["b", "a"])),
+            ),
+            ("AVG COMBINED", aggregation(Function::Avg, None, Some(&[]))),
+            (
+                "RATE EVERY 9 COMBINED",
+                aggregation(Function::Rate, Some(9), Some(&[])),
+            ),
+            // The query itself refuses these, with codes that say why.
+            ("LAST 0", Operation::Last(0)),
+            ("SUM EVERY -1", aggregation(Function::Sum, Some(-1), None)),
+            (
+                "SUM BY a,",
+                aggregation(Function::Sum, None, Some(&["a", ""])),
+            ),
+        ] {
+            assert_eq!(operation(text), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn malformed_queries_are_refused() {
+        for (text, code) in [
+            ("QUERY", "WRONG_ARITY"),
+            ("QUERY cpu 1", "WRONG_ARITY"),
+            ("QUERY bad/name 1 2", "INVALID_METRIC"),
+            ("QUERY cpu{host=a} 1 2", "INVALID_MATCHER"),
+            (r#"QUERY cpu{host="a" 1 2"#, "INVALID_MATCHER"),
+            ("QUERY cpu one 2", "INVALID_NUMBER"),
+            ("QUERY cpu 1 2 MEDIAN", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 LAST", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 LAST 1 2", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 LAST -1", "INVALID_NUMBER"),
+            ("QUERY cpu 1 2 AVG EVERY", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 AVG EVERY 1m", "INVALID_NUMBER"),
+            ("QUERY cpu 1 2 AVG BY", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 AVG BY a b", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 AVG BY a EVERY 5", "INVALID_OPERATION"),
+            ("QUERY cpu 1 2 AVG COMBINED BY a", "INVALID_OPERATION"),
+            ("EXPLAIN", "UNKNOWN_COMMAND"),
+            ("EXPLAIN RANGE cpu 1 2", "UNKNOWN_COMMAND"),
+        ] {
+            assert_eq!(parse(text).unwrap_err().code(), code, "{text}");
+        }
+    }
+
+    #[test]
+    fn results_have_a_fixed_form() {
+        assert_eq!(write_result(&[]), "SERIES 0");
+        assert_eq!(parse_result("SERIES 0"), Ok(Vec::new()));
+        let text = r#"SERIES 2 cpu 2 -1 0.5 7 NaN cpu{host="a 1 } \" x"} 1 3 -inf"#;
+        assert_eq!(write_result(&parse_result(text).unwrap()), text);
+    }
+
+    #[test]
+    fn values_are_never_long() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (0.1, "0.1"),
+            (-1_700_000_000_000.5, "-1700000000000.5"),
+            (f64::MAX, "1.7976931348623157e308"),
+            (-5e-324, "-5e-324"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "NaN"),
+        ] {
+            let mut text = String::new();
+            write_value(&mut text, value);
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn malformed_results_are_refused() {
+        for text in [
+            "",
+            "POINTS 0",
+            "SERIES",
+            "SERIES x",
+            "SERIES 1",
+            "SERIES 1 cpu",
+            "SERIES 1 cpu 1",
+            "SERIES 1 cpu 1 5",
+            "SERIES 1 cpu 1 5 x",
+            "SERIES 1 cpu 1 5 6 7",
+            "SERIES 0 cpu 0",
+            "SERIES 18446744073709551615 cpu 0",
+            "SERIES 1 cpu 18446744073709551615 1 2",
+            r#"SERIES 1 cpu{host="a" 0"#,
+        ] {
+            assert_eq!(parse_result(text), Err(MalformedResult), "{text}");
+        }
+    }
+}

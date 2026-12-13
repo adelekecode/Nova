@@ -2,29 +2,98 @@
 
 use std::borrow::Cow;
 
-use nova_types::{LabelMatcher, MatchKind, Selector, SeriesId};
+use nova_types::{LabelMatcher, MatchKind, Selector, SeriesId, SeriesKey};
 use regex::Regex;
 
 use crate::{
-    IndexError, SeriesIndex,
-    pattern::compile,
-    postings::{Postings, difference, intersection, union},
+    IndexError, MAX_PATTERNS, SeriesIndex,
+    pattern::{compile, too_many},
+    postings::{Postings, difference, intersection},
 };
+
+/// The compiled regular expressions of a selector.
+#[derive(Debug)]
+pub struct Patterns(Vec<Pattern>);
+
+#[derive(Debug)]
+struct Pattern {
+    label: String,
+    regex: Regex,
+    /// Whether values should match, or should not.
+    wanted: bool,
+}
+
+impl Patterns {
+    /// Compiles the regular expressions of a selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::InvalidRegex`] if one is malformed or too large, or there are more than
+    /// [`MAX_PATTERNS`].
+    pub fn compile(selector: &Selector) -> Result<Self, IndexError> {
+        let mut patterns = Vec::new();
+        for LabelMatcher { name, kind, value } in &selector.matchers {
+            let wanted = match kind {
+                MatchKind::Regex => true,
+                MatchKind::NotRegex => false,
+                _ => continue,
+            };
+            if patterns.len() == MAX_PATTERNS {
+                return Err(too_many(name));
+            }
+            patterns.push(Pattern {
+                label: name.clone(),
+                regex: compile(name, value)?,
+                wanted,
+            });
+        }
+        Ok(Self(patterns))
+    }
+
+    /// Returns whether the selector has no regular expressions.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns whether a series satisfies all of them.
+    #[must_use]
+    pub fn matches(&self, key: &SeriesKey) -> bool {
+        self.0.iter().all(|pattern| {
+            let value = key.labels.get(&pattern.label);
+            value.is_some_and(|value| pattern.regex.is_match(value)) == pattern.wanted
+        })
+    }
+}
 
 impl SeriesIndex {
     /// Finds the series that satisfy a selector, in ascending order of identifier.
     ///
     /// The search starts from the shortest posting list that every match must be in. Regular
-    /// expressions come last, and each is tried at most once per distinct value of its label.
+    /// expressions come last, and are only matched with the series that are left.
     ///
     /// # Errors
     ///
     /// Returns [`IndexError::InvalidRegex`] if a regular expression is malformed or too large,
     /// even if no series could match.
     pub fn select(&self, selector: &Selector) -> Result<Vec<SeriesId>, IndexError> {
+        let patterns = Patterns::compile(selector)?;
+        let mut found = self.select_without_patterns(selector);
+        if !patterns.is_empty() {
+            found.retain(|id| self.key(*id).is_some_and(|key| patterns.matches(key)));
+        }
+        Ok(found)
+    }
+
+    /// Finds the series that satisfy every condition of a selector except its regular expressions,
+    /// in ascending order of identifier.
+    ///
+    /// Regular expressions can be slow. With [`Patterns`], a caller can match them after releasing
+    /// a lock on the index.
+    #[must_use]
+    pub fn select_without_patterns(&self, selector: &Selector) -> Vec<SeriesId> {
         let mut required = vec![ids(self.metrics.get(&selector.metric))];
         let mut excluded = Vec::new();
-        let mut patterns = Vec::new();
         for LabelMatcher { name, kind, value } in &selector.matchers {
             let label = self.labels.get(name);
             let with_label = ids(label.map(|label| &label.series));
@@ -34,8 +103,7 @@ impl SeriesIndex {
                 MatchKind::NotEqual => excluded.push(with_value),
                 MatchKind::Exists => required.push(with_label),
                 MatchKind::Missing => excluded.push(with_label),
-                MatchKind::Regex => patterns.push((name, compile(name, value)?, true)),
-                MatchKind::NotRegex => patterns.push((name, compile(name, value)?, false)),
+                MatchKind::Regex | MatchKind::NotRegex => {}
             }
         }
 
@@ -48,42 +116,12 @@ impl SeriesIndex {
         for ids in excluded {
             found = Cow::Owned(difference(&found, ids));
         }
-        for (name, regex, wanted) in patterns {
-            let matching = self.matching(&found, name, &regex);
-            found = Cow::Owned(if wanted {
-                matching
-            } else {
-                difference(&found, &matching)
-            });
-        }
 
         let mut found = found.into_owned();
         if self.tombstones > 0 {
             found.retain(|id| self.keys.contains_key(id));
         }
-        Ok(found)
-    }
-
-    /// Returns the candidates that have a label whose value matches.
-    fn matching(&self, candidates: &[SeriesId], name: &str, regex: &Regex) -> Vec<SeriesId> {
-        let Some(label) = self.labels.get(name) else {
-            return Vec::new();
-        };
-        // With few candidates left, it is cheaper to test their values than all distinct ones.
-        if candidates.len() <= label.values.len() {
-            let matches = |id: &SeriesId| {
-                self.key(*id)
-                    .and_then(|key| key.labels.get(name))
-                    .is_some_and(|value| regex.is_match(value))
-            };
-            return candidates.iter().copied().filter(matches).collect();
-        }
-        let matching = label
-            .values
-            .iter()
-            .filter(|(value, _)| regex.is_match(value))
-            .map(|(_, postings)| postings.ids());
-        intersection(candidates, &union(matching))
+        found
     }
 }
 

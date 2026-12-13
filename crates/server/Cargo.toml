@@ -16,6 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 nova-engine.workspace = true
 nova-protocol.workspace = true
+nova-query.workspace = true
 nova-types.workspace = true
 serde.workspace = true
 tokio.workspace = true

@@ -158,7 +158,7 @@ impl Signals {
     }
 
     #[cfg(test)]
-    fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         let state = self.lock();
         state.idle && !state.requested
     }

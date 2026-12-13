@@ -116,8 +116,8 @@ trust.
 ```
 
 Points are grouped into bounded segments, and compressed on disk with delta-of-delta encoding for
-timestamps and XOR encoding for values. Small segments are merged into larger ones. Aggregations pushed
-down into segment scans, retention, replication, and object storage are planned.
+timestamps and XOR encoding for values. Small segments are merged into larger ones. Retention,
+replication, and object storage are planned.
 
 Those are design targets, not current claims. Each technique will earn its place through
 reproducible benchmarks, failure testing, and documented tradeoffs.
@@ -138,8 +138,8 @@ Nova is being built in deliberate layers:
    object storage after the single-node engine is proven.
 
 Milestone 1, the durable single-node vertical slice, is complete. Since then, labels, bounded memory,
-and compressed segments on disk that merge in the background have been added. Queries across series are
-next.
+compressed segments on disk that merge in the background, and queries across series have been added.
+Metrics about the server itself and a choice of durability modes are next.
 
 | Milestone 1 area | Status |
 | --- | --- |
@@ -174,6 +174,7 @@ cargo run -p nova-cli -- PING
 cargo run -p nova-cli -- WRITE cpu.usage 1700000000000 42.5
 cargo run -p nova-cli -- BATCH cpu.usage 1700000001000 43.1 mem.used 1700000001000 80.0
 cargo run -p nova-cli -- RANGE cpu.usage 0 1800000000000
+cargo run -p nova-cli -- QUERY cpu.usage 0 1800000000000 AVG EVERY 60000
 cargo run -p nova-cli -- INFO
 ```
 
@@ -266,6 +267,12 @@ max_values_per_label = 100000
 max_memory_bytes = 1073741824
 max_segment_points = 1000000
 max_segment_bytes = 67108864
+max_concurrent_queries = 4
+max_query_series = 10000
+max_query_scanned_points = 50000000
+max_query_result_points = 1000000
+max_query_memory_bytes = 268435456
+query_timeout_ms = 30000
 ```
 
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
@@ -273,7 +280,9 @@ defaults, then config file, then environment variables, then command-line flags.
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
 `NOVA_MAX_CONNECTIONS`, `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
 `NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
-`NOVA_MAX_SEGMENT_POINTS`, and `NOVA_MAX_SEGMENT_BYTES`.
+`NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
+`NOVA_MAX_QUERY_SERIES`, `NOVA_MAX_QUERY_SCANNED_POINTS`, `NOVA_MAX_QUERY_RESULT_POINTS`,
+`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`.
 
 ## Current protocol
 
@@ -283,13 +292,47 @@ environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
 | `WRITE <series> <timestamp-ms> <value>` | Durably write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Durably write multiple points as one atomic WAL frame |
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
+| `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
+| `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
 `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
 spaces, and `"` and `\` are written as `\"` and `\\`. The same metric with other labels, or without
-any, is a different series. `RANGE` reads exactly the series it names; finding series by some of
-their labels comes with the query engine.
+any, is a different series. `RANGE` reads exactly the series it names.
+
+### Queries
+
+`QUERY` selects every series of a metric, or those that match conditions on their labels:
+
+```text
+QUERY cpu.usage 0 1800000000000 LAST 1
+QUERY cpu.usage{region="lagos",host!="web-01"} 0 1800000000000 MAX
+QUERY cpu.usage{host=~"web-.*"} 0 1800000000000 AVG EVERY 60000 BY region
+```
+
+Conditions compare a label with a value (`=`, `!=`), compare its whole value with a regular expression
+(`=~`, `!~`), or ask whether the label exists (`host`, `!host`). The operation is one of:
+
+- nothing, for all points
+- `LAST <count>`, for the most recent points of each series
+- `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
+  second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
+  `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
+
+The response is `SERIES <count>`, and then for each series its key, its number of points, and that many
+timestamps and values, all separated by spaces:
+
+```text
+SERIES 2 cpu.usage{region="accra"} 1 0 5 cpu.usage{region="lagos"} 2 0 20 60000 21.5
+```
+
+A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
+than answered in part, if it needs more than the [limits](#configuration-file) allow. By default four run
+at once, and others wait. [RFC 0005](docs/rfcs/0005-serving-queries.md) describes the commands, and
+[RFC 0002](docs/rfcs/0002-query-semantics.md) defines every result.
+
+### Formats and limits
 
 Commands and responses are newline-delimited. This intentionally small protocol gives the engine
 a testable interface while its semantics mature. RESP3 and ecosystem-compatible ingestion
@@ -307,7 +350,7 @@ series stay writable. This stops a label holding something unique, such as a req
 up memory.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
-an immutable, compressed file in the `segments` directory and deletes the log. `RANGE` reads both. Small
+an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB.
 
@@ -337,10 +380,14 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
 | `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
 | `INVALID_NUMBER` | A timestamp or value argument couldn't be parsed |
-| `INVALID_RANGE` | A `RANGE` request had `start` greater than `end` |
+| `INVALID_RANGE` | `start` was greater than `end` |
+| `INVALID_MATCHER`, `INVALID_REGEX` | A condition on a label is malformed |
+| `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](#configuration-file) allows |
+| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
@@ -355,6 +402,8 @@ crates/
 ├── protocol        Wire command and response parsing
 ├── engine          Write/read semantics and in-memory state
 ├── storage         Segment and persistence coordination
+├── index           Series identity and label lookup
+├── query           Query planning, aggregation, and limits
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs
 ├── replication     Replication and failover primitives

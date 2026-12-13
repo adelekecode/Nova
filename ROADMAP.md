@@ -187,8 +187,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 - [x] Canonical, immutable label sets
 - [~] Stable internal series IDs
-- [~] Inverted index from label pairs to candidate series
-- [~] Exact, negative, regular-expression, and existence matchers
+- [x] Inverted index from label pairs to candidate series
+- [x] Exact, negative, regular-expression, and existence matchers
 - [x] Cardinality accounting and configurable limits
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
@@ -205,19 +205,19 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 7 — query engine
 
-- [~] Query intermediate representation independent of wire protocols
-- [ ] Time and label predicate planning
-- [ ] Segment pruning using time bounds and metadata
+- [x] Query intermediate representation independent of wire protocols
+- [x] Time and label predicate planning
+- [x] Segment pruning using time bounds and metadata
 - [ ] Compression-aware scans
-- [ ] Merge of mutable memory and immutable disk results
-- [~] `LAST N` and range scans
-- [~] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
-- [~] Time buckets and downsampling
-- [~] Grouping by labels
+- [x] Merge of mutable memory and immutable disk results
+- [x] `LAST N` and range scans
+- [x] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
+- [x] Time buckets and downsampling
+- [x] Grouping by labels
 - [ ] Aggregate pushdown into segment scans
 - [ ] Vectorized/SIMD execution where benchmarks justify it
-- [~] Query memory budgets, deadlines, cancellation, and result limits
-- [ ] Consistent-read semantics during concurrent ingestion and compaction
+- [x] Query memory budgets, deadlines, cancellation, and result limits
+- [x] Consistent-read semantics during concurrent ingestion and compaction
 
 **Exit criteria**
 

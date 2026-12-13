@@ -49,8 +49,12 @@ Sealing also starts a new log. A background thread writes the sealed segment to 
 it in the manifest, and only then deletes the old log. Writes that reach the memory limit wait for this
 thread, and are refused if the disk is failing. [RFC 0001](docs/rfcs/0001-segment-storage.md) explains
 why no step can lose an acknowledged write. When it has nothing to move, the same thread merges small
-files into larger ones, as [RFC 0004](docs/rfcs/0004-merging-segments.md) describes. Reads that need the disk run on separate threads, so they
-don't hold up other connections.
+files into larger ones, as [RFC 0004](docs/rfcs/0004-merging-segments.md) describes. Reads that need the
+disk run on separate threads, so they don't hold up other connections.
+
+A query finds its series in the label index, takes a fixed view of memory and disk, and then runs without
+any lock, so writes go on. At most four queries run at once, and each is limited in time, memory, and the
+points it reads and returns. [RFC 0005](docs/rfcs/0005-serving-queries.md) describes this.
 
 This is a correctness baseline. It is not yet the target storage layout or a final claim about the
 best scheduling model.
@@ -216,9 +220,9 @@ crates/
 ├── server        Process lifecycle, networking, and command scheduling
 ├── protocol      Wire command and response parsing
 ├── engine        Write/read semantics and in-memory state
-├── storage       Segment files and the manifest of live segments (not used by the engine yet)
+├── storage       Segment files, merging, and the manifest of live segments
 ├── index         Series identity, label lookup, and limits on series
-├── query         Query planning, aggregation, and limits (not used by the engine yet)
+├── query         Query planning, aggregation, and limits
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments
 ├── replication   Log streaming, replica state, snapshots, and failover primitives

@@ -2,10 +2,12 @@
 
 #[cfg(test)]
 mod properties;
+mod query;
 
 use std::str::FromStr;
 
-use nova_types::{InvalidSeries, SeriesKey};
+use nova_types::{InvalidSelector, InvalidSeries, SeriesKey};
+pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
 use thiserror::Error;
 
 /// One parsed write operation.
@@ -47,6 +49,10 @@ pub enum Command {
         /// Inclusive upper bound.
         end: i64,
     },
+    /// Read or aggregate every series that matches some conditions.
+    Query(QueryCommand),
+    /// Run a query and report what it cost instead of its result.
+    Explain(QueryCommand),
     /// Engine statistics.
     Info,
 }
@@ -66,6 +72,15 @@ pub enum ParseError {
     /// The labels are malformed or invalid. The message says how.
     #[error("{0}")]
     InvalidLabels(InvalidSeries),
+    /// The conditions of a query are malformed.
+    #[error("{0}")]
+    InvalidMatcher(InvalidSelector),
+    /// What a query should compute is malformed.
+    #[error(
+        "expected LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and \
+         BY <label>,... or COMBINED"
+    )]
+    InvalidOperation,
     /// A number could not be parsed.
     #[error("invalid number")]
     InvalidNumber,
@@ -82,6 +97,8 @@ impl ParseError {
             Self::WrongArity => "WRONG_ARITY",
             Self::InvalidMetric => "INVALID_METRIC",
             Self::InvalidLabels(_) => "INVALID_LABELS",
+            Self::InvalidMatcher(_) => "INVALID_MATCHER",
+            Self::InvalidOperation => "INVALID_OPERATION",
             Self::InvalidNumber => "INVALID_NUMBER",
         }
     }
@@ -92,6 +109,15 @@ impl From<InvalidSeries> for ParseError {
         match error {
             InvalidSeries::Metric(_) => Self::InvalidMetric,
             InvalidSeries::Syntax | InvalidSeries::Labels(_) => Self::InvalidLabels(error),
+        }
+    }
+}
+
+impl From<InvalidSelector> for ParseError {
+    fn from(error: InvalidSelector) -> Self {
+        match error {
+            InvalidSelector::Metric(_) => Self::InvalidMetric,
+            InvalidSelector::Syntax => Self::InvalidMatcher(error),
         }
     }
 }
@@ -139,6 +165,13 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
                 end: number(end)?,
             })
         }
+        "QUERY" => query::parse(arguments).map(Command::Query),
+        "EXPLAIN" => match next_word(arguments)? {
+            Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => {
+                query::parse(arguments).map(Command::Explain)
+            }
+            _ => Err(ParseError::UnknownCommand),
+        },
         _ => Err(ParseError::UnknownCommand),
     }
 }

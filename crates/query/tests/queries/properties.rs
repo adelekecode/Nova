@@ -181,19 +181,19 @@ proptest! {
         let less = [
             ("SERIES_LIMIT", Limits {
                 max_series: enough.max_series.saturating_sub(1),
-                ..enough.clone()
+                ..enough
             }),
             ("SCAN_LIMIT", Limits {
                 max_points_scanned: enough.max_points_scanned.saturating_sub(1),
-                ..enough.clone()
+                ..enough
             }),
             ("RESULT_LIMIT", Limits {
                 max_result_points: enough.max_result_points.saturating_sub(1),
-                ..enough.clone()
+                ..enough
             }),
             ("MEMORY_LIMIT", Limits {
                 max_memory_bytes: enough.max_memory_bytes.saturating_sub(1),
-                ..enough.clone()
+                ..enough
             }),
         ];
         for (code, limits) in less {

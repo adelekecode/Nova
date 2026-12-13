@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Context;
 use clap::{ArgAction, Parser};
+use nova_protocol::parse_result;
 use rustyline::{DefaultEditor, error::ReadlineError};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -385,11 +386,24 @@ Server commands:
   WRITE <series> <timestamp-ms> <value>
   BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]
   RANGE <series> <start-ms> <end-ms>
+  QUERY <selector> <start-ms> <end-ms> [<operation>]
+  EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]
   INFO
 
 A series is a metric name with optional labels:
   cpu.usage
   cpu.usage{host=\"web-01\",region=\"lagos\"}
+
+A selector finds every series of a metric, optionally with conditions on labels:
+  cpu.usage
+  cpu.usage{region=\"lagos\",host!=\"web-01\"}
+  cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
+
+Operations, which are applied to each series:
+  LAST <count>
+  MIN | MAX | SUM | COUNT | AVG | RATE
+      [EVERY <ms>]                     One result per period
+      [BY <label>,... | COMBINED]      Combine series by labels, or all of them
 
 Local commands:
   HELP, ?, .help       Show this help
@@ -461,7 +475,15 @@ fn format_response(response: &str, output: OutputMode) -> String {
     if let Some(rest) = response.strip_prefix("POINTS ") {
         return format_points(rest, output.color);
     }
-    if let Some(rest) = response.strip_prefix("INFO ") {
+    if response.starts_with("SERIES ")
+        && let Some(formatted) = format_series(response, output.color)
+    {
+        return formatted;
+    }
+    if let Some(rest) = response
+        .strip_prefix("INFO ")
+        .or_else(|| response.strip_prefix("EXPLAIN "))
+    {
         return format_info(rest, output.color);
     }
     response.to_owned()
@@ -485,19 +507,49 @@ fn format_points(rest: &str, color: bool) -> String {
         return colorize(color, "90", "(0 points)");
     }
 
+    let mut output = format_table(&rows);
+    output.push_str(&colorize(color, "90", &format!("({count} points)")));
+    output
+}
+
+/// Formats the result of a query, or returns `None` if it is malformed.
+fn format_series(response: &str, color: bool) -> Option<String> {
+    let series = parse_result(response).ok()?;
+    let mut output = String::new();
+    for result in &series {
+        let rows: Vec<(String, String)> = result
+            .points
+            .iter()
+            .map(|point| (point.timestamp.to_string(), point.value.to_string()))
+            .collect();
+        let _ = writeln!(
+            output,
+            "{}\n{}",
+            colorize(color, "36", &result.key.to_string()),
+            format_table(&rows)
+        );
+    }
+    let points: usize = series.iter().map(|result| result.points.len()).sum();
+    let total = format!("({} series, {points} points)", series.len());
+    output.push_str(&colorize(color, "90", &total));
+    Some(output)
+}
+
+/// Formats timestamps and values as a table that ends with a line break.
+fn format_table(rows: &[(impl AsRef<str>, impl AsRef<str>)]) -> String {
     let timestamp_width = rows
         .iter()
-        .map(|(timestamp, _)| timestamp.len())
+        .map(|(timestamp, _)| timestamp.as_ref().len())
         .max()
         .unwrap_or("timestamp".len())
         .max("timestamp".len())
         + 2;
 
     let mut output = format!("{:<timestamp_width$}{}\n", "timestamp", "value");
-    for (timestamp, value) in &rows {
+    for (timestamp, value) in rows {
+        let (timestamp, value) = (timestamp.as_ref(), value.as_ref());
         let _ = writeln!(output, "{timestamp:<timestamp_width$}{value}");
     }
-    output.push_str(&colorize(color, "90", &format!("({count} points)")));
     output
 }
 
@@ -617,6 +669,24 @@ mod tests {
     #[test]
     fn formats_zero_points() {
         assert_eq!(format_response("POINTS 0 ", plain_output()), "(0 points)");
+    }
+
+    #[test]
+    fn formats_query_results_by_series() {
+        assert_eq!(
+            format_response(
+                r#"SERIES 2 cpu 1 100 2.5 cpu{host="web 1"} 2 1 3 2 4"#,
+                plain_output()
+            ),
+            "cpu\ntimestamp  value\n100        2.5\n\n\
+             cpu{host=\"web 1\"}\ntimestamp  value\n1          3\n2          4\n\n\
+             (2 series, 3 points)"
+        );
+        assert_eq!(
+            format_response("SERIES 0", plain_output()),
+            "(0 series, 0 points)"
+        );
+        assert_eq!(format_response("SERIES 1", plain_output()), "SERIES 1");
     }
 
     #[test]

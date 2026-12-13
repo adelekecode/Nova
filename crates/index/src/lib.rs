@@ -35,4 +35,5 @@ mod snapshot;
 
 pub use error::IndexError;
 pub use index::{IndexLimits, SeriesIndex};
-pub use pattern::{MAX_COMPILED_PATTERN_BYTES, MAX_PATTERN_BYTES};
+pub use pattern::{MAX_COMPILED_PATTERN_BYTES, MAX_PATTERN_BYTES, MAX_PATTERNS};
+pub use select::Patterns;

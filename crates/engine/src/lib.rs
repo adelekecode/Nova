@@ -4,6 +4,7 @@ mod checkpoint;
 mod logs;
 mod memory;
 mod merge_policy;
+mod view;
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -17,6 +18,7 @@ pub use memory::MemoryLimits;
 use memory::{Memory, Segment};
 use nova_index::IndexError;
 pub use nova_index::IndexLimits;
+use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{
     Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
@@ -24,6 +26,7 @@ use nova_storage::{
 use nova_types::{Point, SeriesId, SeriesKey};
 use thiserror::Error;
 use tracing::warn;
+use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
 const SEGMENTS_DIRECTORY_NAME: &str = "segments";
@@ -423,6 +426,26 @@ impl Engine {
             sealed: id.map(|id| (id, sealed)),
             recent,
         })
+    }
+
+    /// Runs a query over every series it selects, in memory and on disk.
+    ///
+    /// The query reads all data as it was at one moment. It sees each batch either completely or
+    /// not at all, and writes continue while it runs. This can take as long as the limits allow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a regular expression is invalid, a limit is exceeded, the query is
+    /// cancelled, or a segment cannot be read. There is no partial result.
+    pub fn query(
+        &self,
+        query: &Query,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<QueryResult, QueryError> {
+        let mut execution = Execution::new(limits, &SystemClock, cancellation);
+        let view = View::open(query, &mut execution, || self.shared.read_memory())?;
+        execution.run(query, &view.reader())
     }
 
     /// Returns the number of stored points.

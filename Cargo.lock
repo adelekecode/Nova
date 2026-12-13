@@ -491,6 +491,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nova-protocol",
  "rustyline",
  "tokio",
 ]
@@ -509,6 +510,7 @@ name = "nova-engine"
 version = "0.1.0"
 dependencies = [
  "nova-index",
+ "nova-query",
  "nova-storage",
  "nova-types",
  "proptest",
@@ -533,6 +535,7 @@ dependencies = [
 name = "nova-protocol"
 version = "0.1.0"
 dependencies = [
+ "nova-query",
  "nova-types",
  "proptest",
  "thiserror",
@@ -559,6 +562,7 @@ dependencies = [
  "clap",
  "nova-engine",
  "nova-protocol",
+ "nova-query",
  "nova-types",
  "serde",
  "tempfile",

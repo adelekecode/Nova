@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 nova-index.workspace = true
+nova-query.workspace = true
 nova-storage.workspace = true
 nova-types.workspace = true
 thiserror.workspace = true

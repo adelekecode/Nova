@@ -11,6 +11,11 @@ Nova has not had a release yet.
 - Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands
   and databases without labels work as before. Once labels are written, earlier builds refuse to open the
   database, and **must not be used to repair it**.
+- `QUERY` reads or aggregates every series of a metric that matches conditions on labels, such as
+  `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
+  costs.
+- Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
+  `max_query_result_points`, `max_query_memory_bytes`, and `query_timeout_ms`.
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
   `max_values_per_label`.
 - `INFO` reports the number of series and segments, and memory use.
