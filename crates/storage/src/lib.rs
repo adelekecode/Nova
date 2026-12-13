@@ -19,7 +19,8 @@ pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use merge::SegmentMerge;
 pub use nova_wal::{
-    DamagedRange, LogEnd, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
+    DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
+    inspect, repair,
 };
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;

@@ -38,8 +38,8 @@ service manager that only sees refused connections would restart the server over
 
 ### What counts as healthy
 
-The server is unhealthy if the task that stores writes or the thread that moves points to disk has ended.
-Both only happen because of a bug, and neither starts again by itself.
+The server is unhealthy if the task that stores writes or one of the engine's background threads has ended.
+That only happens because of a bug, and none of them starts again by itself.
 
 A full or failing disk makes the server neither unhealthy nor unready. A restart wouldn't help, and reads
 still work. If it became unready, clients would stop sending writes, and only a successful write shows that
@@ -60,11 +60,14 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_queries_running` | gauge | Queries that don't wait for others |
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
-| `nova_points_written_total` | counter | Points that became durable |
-| `nova_log_append_duration_seconds` | histogram | Time to write and synchronize a group of writes |
+| `nova_points_written_total` | counter | Points that were stored and acknowledged |
+| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `unsafe` |
 | `nova_log_append_writes` | histogram | Writes in each group |
 | `nova_log_written_bytes_total` | counter | Bytes added to logs |
 | `nova_log_append_failures_total` | counter | Groups that could not be stored |
+| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `unsafe` |
+| `nova_log_sync_failures_total` | counter | Failed attempts |
+| `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |
 | `nova_checkpoint_written_bytes_total` | counter | Bytes of those segments |
@@ -77,7 +80,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
-| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `checkpoint`, or `merge` |
+| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, or `merge` |
 
 Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue
 plus the group being stored. Errors that end a connection have `command="none"`, and requests that can't be

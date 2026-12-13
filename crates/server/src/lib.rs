@@ -15,15 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 pub use monitor::Monitor;
 use monitor::RequestKind;
-use nova_engine::{Engine, EngineError, EngineLimits, PreparedWrite};
+use nova_engine::{Durability, Engine, EngineError, EngineOptions, PreparedWrite};
 use nova_protocol::{Command, parse};
 use nova_query::Limits;
 use nova_types::{Point, SeriesKey};
 use queries::{Answer, Queries};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 pub use status::serve_status;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -97,8 +97,8 @@ pub struct ServerConfig {
     pub no_banner: bool,
     /// TCP runtime limits.
     pub limits: ServerLimits,
-    /// Limits on the series that clients can create, and on memory.
-    pub engine_limits: EngineLimits,
+    /// Limits on the series that clients can create and on memory, and when writes are acknowledged.
+    pub engine: EngineOptions,
 }
 
 impl Default for ServerConfig {
@@ -109,7 +109,7 @@ impl Default for ServerConfig {
             status_listen: None,
             no_banner: false,
             limits: ServerLimits::default(),
-            engine_limits: EngineLimits::default(),
+            engine: EngineOptions::default(),
         }
     }
 }
@@ -125,6 +125,10 @@ pub struct ServerConfigOverrides {
     pub status_listen: Option<String>,
     /// Override for [`ServerConfig::no_banner`].
     pub no_banner: Option<bool>,
+    /// Override for [`EngineOptions::durability`].
+    pub durability: Option<Durability>,
+    /// Override for [`EngineOptions::max_unsynced`], in milliseconds.
+    pub max_unsynced_ms: Option<u64>,
     /// Override for [`ServerLimits::max_connections`].
     pub max_connections: Option<usize>,
     /// Override for [`ServerLimits::max_request_bytes`].
@@ -164,6 +168,9 @@ struct ConfigFile {
     data_dir: Option<PathBuf>,
     status_listen: Option<String>,
     no_banner: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_durability")]
+    durability: Option<Durability>,
+    max_unsynced_ms: Option<u64>,
     max_connections: Option<usize>,
     max_request_bytes: Option<usize>,
     client_idle_timeout_ms: Option<u64>,
@@ -181,6 +188,13 @@ struct ConfigFile {
     query_timeout_ms: Option<u64>,
 }
 
+fn deserialize_durability<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Durability>, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    name.parse().map(Some).map_err(D::Error::custom)
+}
+
 impl From<ConfigFile> for ServerConfigOverrides {
     fn from(value: ConfigFile) -> Self {
         Self {
@@ -188,6 +202,8 @@ impl From<ConfigFile> for ServerConfigOverrides {
             data_dir: value.data_dir,
             status_listen: value.status_listen,
             no_banner: value.no_banner,
+            durability: value.durability,
+            max_unsynced_ms: value.max_unsynced_ms,
             max_connections: value.max_connections,
             max_request_bytes: value.max_request_bytes,
             client_idle_timeout_ms: value.client_idle_timeout_ms,
@@ -235,7 +251,12 @@ pub fn load_server_config(
         .transpose()?
         .unwrap_or_default();
     let env = server_config_overrides_from_env()?;
-    Ok(resolve_server_config(file.into(), env, cli))
+    let config = resolve_server_config(file.into(), env, cli);
+    ensure!(
+        !config.engine.max_unsynced.is_zero(),
+        "max_unsynced_ms must be at least 1; use the durability group to lose nothing"
+    );
+    Ok(config)
 }
 
 fn read_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
@@ -251,6 +272,11 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
         data_dir: std::env::var_os("NOVA_DATA_DIR").map(PathBuf::from),
         status_listen: std::env::var("NOVA_STATUS_LISTEN").ok(),
         no_banner: parse_optional_bool_env("NOVA_NO_BANNER")?,
+        durability: std::env::var("NOVA_DURABILITY")
+            .ok()
+            .map(|name| name.parse().context("NOVA_DURABILITY is invalid"))
+            .transpose()?,
+        max_unsynced_ms: parse_optional_u64_env("NOVA_MAX_UNSYNCED_MS")?,
         max_connections: parse_optional_usize_env("NOVA_MAX_CONNECTIONS")?,
         max_request_bytes: parse_optional_usize_env("NOVA_MAX_REQUEST_BYTES")?,
         client_idle_timeout_ms: parse_optional_u64_env("NOVA_CLIENT_IDLE_TIMEOUT_MS")?,
@@ -333,6 +359,12 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     if let Some(no_banner) = overrides.no_banner {
         config.no_banner = no_banner;
     }
+    if let Some(durability) = overrides.durability {
+        config.engine.durability = durability;
+    }
+    if let Some(max_unsynced_ms) = overrides.max_unsynced_ms {
+        config.engine.max_unsynced = Duration::from_millis(max_unsynced_ms);
+    }
     if let Some(max_connections) = overrides.max_connections {
         config.limits.max_connections = max_connections;
     }
@@ -343,22 +375,22 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
         config.limits.client_idle_timeout = Duration::from_millis(client_idle_timeout_ms);
     }
     if let Some(max_series) = overrides.max_series {
-        config.engine_limits.series.series = max_series;
+        config.engine.limits.series.series = max_series;
     }
     if let Some(max_series_per_metric) = overrides.max_series_per_metric {
-        config.engine_limits.series.series_per_metric = max_series_per_metric;
+        config.engine.limits.series.series_per_metric = max_series_per_metric;
     }
     if let Some(max_values_per_label) = overrides.max_values_per_label {
-        config.engine_limits.series.values_per_label = max_values_per_label;
+        config.engine.limits.series.values_per_label = max_values_per_label;
     }
     if let Some(max_memory_bytes) = overrides.max_memory_bytes {
-        config.engine_limits.memory.total_bytes = max_memory_bytes;
+        config.engine.limits.memory.total_bytes = max_memory_bytes;
     }
     if let Some(max_segment_points) = overrides.max_segment_points {
-        config.engine_limits.memory.segment_points = max_segment_points;
+        config.engine.limits.memory.segment_points = max_segment_points;
     }
     if let Some(max_segment_bytes) = overrides.max_segment_bytes {
-        config.engine_limits.memory.segment_bytes = max_segment_bytes;
+        config.engine.limits.memory.segment_bytes = max_segment_bytes;
     }
     if let Some(max_concurrent_queries) = overrides.max_concurrent_queries {
         config.limits.max_concurrent_queries = max_concurrent_queries;
@@ -833,7 +865,8 @@ async fn execute(command: Command, services: &Services) -> Result<String, Refusa
         Command::Info => {
             let status = engine.status();
             Ok(format!(
-                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} segments={} points={}",
+                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} durability={} metrics={} series={} memory_bytes={} segments={} points={}",
+                engine.durability(),
                 status.metrics,
                 status.series,
                 status.memory_bytes,
@@ -860,7 +893,7 @@ async fn read_range(
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
-/// Waits until a write is durable. A write that could not be prepared is refused on its own, so it
+/// Waits until a write is acknowledged. A write that could not be prepared is refused on its own, so it
 /// never affects the other writes it would have been grouped with.
 async fn commit(
     write: Result<PreparedWrite, EngineError>,
@@ -879,15 +912,16 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use nova_engine::{IndexLimits, MemoryLimits};
+    use nova_engine::{Durability, EngineLimits, IndexLimits, MemoryLimits};
     use nova_query::Limits;
 
     use super::{
-        EngineLimits, ServerConfig, ServerConfigOverrides, ServerLimits, read_config_file,
-        resolve_server_config,
+        EngineOptions, ServerConfig, ServerConfigOverrides, ServerLimits, load_server_config,
+        read_config_file, resolve_server_config,
     };
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "it lists every setting")]
     fn resolves_config_with_documented_precedence() {
         let config = resolve_server_config(
             ServerConfigOverrides {
@@ -895,6 +929,8 @@ mod tests {
                 data_dir: Some(PathBuf::from("/config")),
                 status_listen: Some("127.0.0.1:7001".to_owned()),
                 no_banner: Some(true),
+                durability: Some(Durability::Always),
+                max_unsynced_ms: Some(1),
                 max_connections: Some(10),
                 max_request_bytes: Some(100),
                 client_idle_timeout_ms: Some(1_000),
@@ -916,6 +952,8 @@ mod tests {
                 data_dir: Some(PathBuf::from("/env")),
                 status_listen: Some("127.0.0.1:8001".to_owned()),
                 no_banner: Some(false),
+                durability: Some(Durability::Unsafe),
+                max_unsynced_ms: Some(2),
                 max_connections: Some(20),
                 max_request_bytes: Some(200),
                 client_idle_timeout_ms: Some(2_000),
@@ -937,6 +975,8 @@ mod tests {
                 data_dir: None,
                 status_listen: None,
                 no_banner: Some(true),
+                durability: None,
+                max_unsynced_ms: Some(3),
                 max_connections: None,
                 max_request_bytes: Some(300),
                 client_idle_timeout_ms: None,
@@ -976,17 +1016,21 @@ mod tests {
                     },
                     ..ServerLimits::default()
                 },
-                engine_limits: EngineLimits {
-                    series: IndexLimits {
-                        series: 1,
-                        series_per_metric: 20,
-                        values_per_label: 300,
+                engine: EngineOptions {
+                    limits: EngineLimits {
+                        series: IndexLimits {
+                            series: 1,
+                            series_per_metric: 20,
+                            values_per_label: 300,
+                        },
+                        memory: MemoryLimits {
+                            total_bytes: 1,
+                            segment_points: 20,
+                            segment_bytes: 300,
+                        },
                     },
-                    memory: MemoryLimits {
-                        total_bytes: 1,
-                        segment_points: 20,
-                        segment_bytes: 300,
-                    },
+                    durability: Durability::Unsafe,
+                    max_unsynced: Duration::from_millis(3),
                 },
             }
         );
@@ -1002,6 +1046,7 @@ mod tests {
 listen = "127.0.0.1:7777"
 data_dir = "/tmp/nova-test"
 no_banner = true
+durability = "always"
 max_connections = 64
 max_request_bytes = 4096
 client_idle_timeout_ms = 1234
@@ -1020,12 +1065,19 @@ max_series = 5000
         assert_eq!(config.listen, "127.0.0.1:7777");
         assert_eq!(config.data_dir, PathBuf::from("/tmp/nova-test"));
         assert!(config.no_banner);
+        assert_eq!(config.engine.durability, Durability::Always);
         assert_eq!(config.limits.max_connections, 64);
         assert_eq!(config.limits.max_request_bytes, 4096);
-        assert_eq!(config.engine_limits.series.series, 5000);
+        assert_eq!(config.engine.limits.series.series, 5000);
         assert_eq!(
             config.limits.client_idle_timeout,
             Duration::from_millis(1234)
         );
+
+        std::fs::write(&path, "durability = \"safe\"").unwrap();
+        let error = format!("{:#}", read_config_file(&path).unwrap_err());
+        assert!(error.contains("always, group, or unsafe"), "{error}");
+        std::fs::write(&path, "durability = \"unsafe\"\nmax_unsynced_ms = 0").unwrap();
+        assert!(load_server_config(Some(&path), ServerConfigOverrides::default()).is_err());
     }
 }

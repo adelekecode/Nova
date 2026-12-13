@@ -1,0 +1,5 @@
+{
+  "infrastructure": {"series": 160, "points": 18000000, "segments": 4, "segment_file_bytes": 51951964},
+  "iot": {"series": 2000, "points": 17000000, "segments": 3, "segment_file_bytes": 69422705},
+  "financial": {"series": 100, "points": 15000000, "segments": 8, "segment_file_bytes": 101581648}
+}

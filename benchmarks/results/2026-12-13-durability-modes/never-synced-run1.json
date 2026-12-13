@@ -1,0 +1,56 @@
+{
+  "server": "version=0.1.0 git=5c0fa0d9 rustc=1.90.0 profile=release durability=unsafe",
+  "os": "macos",
+  "architecture": "aarch64",
+  "durability": "unsafe: acknowledged up to 600000 ms before synchronization",
+  "shards": 1,
+  "seconds_per_scenario": 5,
+  "workload": {
+    "dataset": "constant",
+    "order": "ordered",
+    "seed": 0,
+    "rate": null,
+    "burst": 1,
+    "readers": 0
+  },
+  "results": [
+    {
+      "clients": 64,
+      "batch_size": 1,
+      "requests": 677381,
+      "requests_per_second": 135476.2,
+      "points_per_second": 135476.2,
+      "p50_ms": 0.43687499999999996,
+      "p95_ms": 0.6875,
+      "p99_ms": 1.0798750000000001,
+      "p999_ms": 4.550083,
+      "max_ms": 69.64375000000001,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 30441472,
+        "cpu_seconds": 19.46,
+        "database_bytes": 31259936,
+        "restart_ms": 157.894709
+      }
+    },
+    {
+      "clients": 64,
+      "batch_size": 37,
+      "requests": 444917,
+      "requests_per_second": 88983.4,
+      "points_per_second": 3292385.8,
+      "p50_ms": 0.571917,
+      "p95_ms": 1.0317919999999998,
+      "p99_ms": 4.728750000000001,
+      "p999_ms": 13.7075,
+      "max_ms": 32.51649999999999,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 45809664,
+        "cpu_seconds": 20.13,
+        "database_bytes": 6436131,
+        "restart_ms": 45.743917
+      }
+    }
+  ]
+}

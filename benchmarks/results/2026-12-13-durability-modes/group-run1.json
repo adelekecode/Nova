@@ -1,0 +1,132 @@
+{
+  "server": "version=0.1.0 git=5c0fa0d9 rustc=1.90.0 profile=release durability=group",
+  "os": "macos",
+  "architecture": "aarch64",
+  "durability": "synchronized before every acknowledgment",
+  "shards": 1,
+  "seconds_per_scenario": 5,
+  "workload": {
+    "dataset": "constant",
+    "order": "ordered",
+    "seed": 0,
+    "rate": null,
+    "burst": 1,
+    "readers": 0
+  },
+  "results": [
+    {
+      "clients": 1,
+      "batch_size": 1,
+      "requests": 1108,
+      "requests_per_second": 221.6,
+      "points_per_second": 221.6,
+      "p50_ms": 4.888417,
+      "p95_ms": 5.100917,
+      "p99_ms": 7.123625,
+      "p999_ms": 10.026708000000001,
+      "max_ms": 10.049208,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 3932160,
+        "cpu_seconds": 0.11,
+        "database_bytes": 51902,
+        "restart_ms": 2.208917
+      }
+    },
+    {
+      "clients": 16,
+      "batch_size": 1,
+      "requests": 10206,
+      "requests_per_second": 2041.2,
+      "points_per_second": 2041.2,
+      "p50_ms": 7.931334,
+      "p95_ms": 9.990917,
+      "p99_ms": 11.981416,
+      "p999_ms": 17.027541,
+      "max_ms": 17.059792,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 4718592,
+        "cpu_seconds": 0.22,
+        "database_bytes": 470528,
+        "restart_ms": 3.4589999999999996
+      }
+    },
+    {
+      "clients": 64,
+      "batch_size": 1,
+      "requests": 38006,
+      "requests_per_second": 7601.2,
+      "points_per_second": 7601.2,
+      "p50_ms": 8.046875,
+      "p95_ms": 11.226625,
+      "p99_ms": 13.209292,
+      "p999_ms": 13.985084,
+      "max_ms": 14.688709,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 6963200,
+        "cpu_seconds": 0.63,
+        "database_bytes": 1787168,
+        "restart_ms": 7.401583
+      }
+    },
+    {
+      "clients": 1,
+      "batch_size": 37,
+      "requests": 1169,
+      "requests_per_second": 233.8,
+      "points_per_second": 8650.6,
+      "p50_ms": 4.039584,
+      "p95_ms": 5.052083,
+      "p99_ms": 6.000625,
+      "p999_ms": 6.962791999999999,
+      "max_ms": 9.205459,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 5406720,
+        "cpu_seconds": 0.11,
+        "database_bytes": 1398702,
+        "restart_ms": 5.593542
+      }
+    },
+    {
+      "clients": 16,
+      "batch_size": 37,
+      "requests": 9520,
+      "requests_per_second": 1904.0,
+      "points_per_second": 70448.0,
+      "p50_ms": 8.035583,
+      "p95_ms": 10.063166,
+      "p99_ms": 12.070791000000002,
+      "p999_ms": 13.887500000000001,
+      "max_ms": 15.969291,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 14942208,
+        "cpu_seconds": 0.31,
+        "database_bytes": 11416752,
+        "restart_ms": 37.329916
+      }
+    },
+    {
+      "clients": 64,
+      "batch_size": 37,
+      "requests": 37061,
+      "requests_per_second": 7412.2,
+      "points_per_second": 274251.4,
+      "p50_ms": 8.748916000000001,
+      "p95_ms": 10.029875,
+      "p99_ms": 15.114084,
+      "p999_ms": 18.600583,
+      "max_ms": 22.850042000000002,
+      "unsent_requests": 0,
+      "server_usage": {
+        "memory_bytes": 37093376,
+        "cpu_seconds": 0.93,
+        "database_bytes": 16977765,
+        "restart_ms": 58.05975
+      }
+    }
+  ]
+}

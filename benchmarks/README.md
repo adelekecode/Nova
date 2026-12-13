@@ -13,6 +13,8 @@ By default, every client sends its next write as soon as the last one is acknowl
 - `--rate` and `--burst` send on a schedule. Latency then counts from when a write was due, so a stalled
   server can't hide the writes that had to wait.
 - `--readers` adds clients that run `RANGE` during the writes.
+- `--durability` and `--max-unsynced-ms` set when the temporary server acknowledges writes.
+- `--shards` divides the clients among several databases, to compare with a single writer.
 
 Results include memory, processor time, database size, and restart time when `nova-bench` starts the
 server itself. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
@@ -20,6 +22,7 @@ by more than 10%.
 
 ## Results
 
+- [2026-12-13: durability modes and sharded writers](results/2026-12-13-durability-modes/README.md)
 - [2026-12-12: group commit](results/2026-12-12-group-commit/README.md)
 - [2026-12-12: write baseline](results/2026-12-12-write-baseline/README.md)
 
