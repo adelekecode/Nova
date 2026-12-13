@@ -61,6 +61,28 @@ That is the average of both hosts over the whole time. `QUERY` can also filter b
 compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
 [OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server.
 
+### With Docker
+
+You need Docker with Compose, and no Rust. This builds Nova from your copy of the repository, which takes a
+few minutes the first time, and starts it:
+
+```bash
+git clone https://github.com/adelekecode/Nova.git
+cd Nova
+docker compose up --detach --wait
+docker compose exec nova nova-cli
+```
+
+The data is in a volume, so it is still there after `docker compose down` and the next start. Adding `--volumes`
+**deletes it**. After updating the code, start Nova with `--build`. To make `INFO` show the commit, build with
+`NOVA_COMMIT="$(git rev-parse HEAD)" docker compose build`.
+
+> [!CAUTION]
+> In a container, Nova has to listen on all addresses, or nothing outside could reach it. It has no password
+> yet, so everyone who can connect can read and change all data. That is why [`compose.yaml`](compose.yaml)
+> opens the port on `127.0.0.1` only, where just this computer can connect. Don't remove that address: Docker
+> opens ports past firewalls such as `ufw`.
+
 ## What works today
 
 | Area | What you get |

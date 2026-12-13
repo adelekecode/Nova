@@ -1,0 +1,6 @@
+# Only what the build needs. Everything else, such as `target`, databases, and `.git`, stays out.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates
