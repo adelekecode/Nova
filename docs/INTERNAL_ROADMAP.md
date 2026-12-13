@@ -6,8 +6,8 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1
-and N-06 to N-08, 61 are done (38%), and 15 more are built and tested but not used by the server yet.
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). After wave 1,
+N-06 to N-08, and N-13, 64 are done (40%), and 15 more are built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
 queries.
@@ -26,7 +26,7 @@ The count measures checklist items, not effort. Everything distributed is in the
 | 5 Compression | 7/10 | 3 | History takes less space | Wave 1 |
 | 6 Labels and index | 2/10 | 5 | Series are found by label | Waves 1 and 2 |
 | 7 Queries | 0/13 | 6 | Aggregation, buckets, and limits | Waves 1 and 2 |
-| 8 Retention and compaction | 0/10 | | Old data is removed or rolled up | After 50% |
+| 8 Retention and compaction | 3/10 | | Old data is removed or rolled up | Wave 2, rest after 50% |
 | 9 Protocols and integrations | 0/11 | | Prometheus, Grafana, client libraries | After 50% |
 | 10 Production operations | 0/12 | | Backup, security, upgrades | After 50% |
 | 11 Replication | 0/10 | | Survives losing a machine | After 50% |
@@ -54,8 +54,9 @@ engine or server, so they are built in order.
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 | N-13 | Merge small segments, so that their number and indexes stay bounded | 8 | `engine`, `storage` | N-08 |
 
-N-01 to N-08 are built. Still open from them: merging
-segments (N-13), cutting the power during a checkpoint, fuzz targets for segments and snapshots, a coverage threshold, and a first run of the fuzz targets and profiling scripts.
+N-01 to N-08 and N-13 are built. Still open from them: cutting the power during a checkpoint or merge,
+fuzz targets for segments and snapshots, a coverage threshold, and a first run of the fuzz targets and
+profiling scripts.
 
 An issue is done when its roadmap items are implemented, covered by automated tests, and documented,
 and the full workspace checks pass. Items that need days of soak testing, controlled benchmark

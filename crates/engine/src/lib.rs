@@ -3,6 +3,7 @@
 mod checkpoint;
 mod logs;
 mod memory;
+mod merge_policy;
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -30,7 +31,8 @@ const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 /// Durable time-series engine.
 ///
 /// Every write is stored in a log before it is acknowledged, and kept in memory. Once a segment of
-/// memory is full, a background thread moves it to an immutable file and deletes the log.
+/// memory is full, a background thread moves it to an immutable file and deletes the log. It also
+/// merges small files into larger ones.
 ///
 /// An open engine holds an exclusive lock on its data directory until it is dropped. Dropping it
 /// waits for the background thread to stop.
@@ -425,8 +427,8 @@ impl Engine {
 
     /// Returns the number of stored points.
     ///
-    /// A point that replaces one from an earlier memory segment is counted again, until the
-    /// segments are merged.
+    /// A point that replaces one from an earlier segment is counted again, until the segments are
+    /// merged.
     #[must_use]
     pub fn point_count(&self) -> usize {
         self.shared.read_memory().points()

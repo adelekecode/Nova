@@ -2,5 +2,6 @@
 
 mod golden;
 mod layout;
+mod merge;
 mod segments;
 mod store;

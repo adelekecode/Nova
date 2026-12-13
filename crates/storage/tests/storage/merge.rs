@@ -1,0 +1,235 @@
+//! Tests of merging segments and of replacing them in a store.
+
+use std::{collections::BTreeMap, fs, sync::Arc};
+
+use nova_storage::{MAX_BLOCK_POINTS, Segment, SegmentStore, StorageError, verify_segment};
+use nova_types::{Point, SeriesKey};
+use proptest::prelude::*;
+use tempfile::tempdir;
+
+use crate::layout::{Series, assert_holds, bits, key, names, points, write_segment};
+
+fn merge(store: &mut SegmentStore, inputs: &[Arc<Segment>]) -> Result<Segment, StorageError> {
+    let mut merge = store.start_merge(inputs)?;
+    while merge.step()? {}
+    merge.finish()
+}
+
+fn commit(store: &mut SegmentStore, series: &[Series]) -> Arc<Segment> {
+    let segment = Arc::new(write_segment(store, series));
+    store.commit(&[Arc::clone(&segment)], 0).unwrap();
+    segment
+}
+
+fn one(metric: &str, values: &[(i64, f64)]) -> Vec<Series> {
+    vec![(key(metric, &[]), vec![points(values)])]
+}
+
+#[test]
+fn a_merged_segment_takes_the_place_of_its_inputs() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0, 3.0, 4.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments[1..3]).unwrap());
+    assert_holds(&merged, &one("cpu", &[(7, 3.0)]));
+    let generation = store.generation();
+    store.replace(&segments[1..3], &merged).unwrap();
+
+    let expected = [segments[0].path(), merged.path(), segments[3].path()].map(ToOwned::to_owned);
+    let live = |store: &SegmentStore| -> Vec<_> {
+        let segments = store.segments().iter();
+        segments.map(|segment| segment.path().to_owned()).collect()
+    };
+    assert_eq!(live(&store), expected);
+    assert_eq!(store.generation(), generation + 1);
+
+    // The inputs stay readable for as long as something uses them.
+    assert_holds(&segments[1], &one("cpu", &[(7, 2.0)]));
+    let replaced = segments[1].path().to_owned();
+    drop(segments);
+    assert!(!replaced.exists());
+    assert_eq!(names(directory.path()).len(), 4);
+
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(live(&store), expected);
+    assert!(store.orphans().is_empty());
+}
+
+#[test]
+fn a_failed_replacement_changes_nothing_and_can_be_repeated() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments).unwrap());
+    // A directory in the place of the temporary manifest makes writing it fail.
+    let blocker = directory.path().join("MANIFEST.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(store.replace(&segments, &merged).is_err());
+    assert_eq!(store.segments().len(), 2);
+    fs::remove_dir(&blocker).unwrap();
+
+    // Closing now must not remove anything, as the manifest still lists the inputs.
+    drop((store, segments));
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(store.orphans(), [merged.path()]);
+    let segments = store.segments().to_vec();
+    store.replace(&segments, &merged).unwrap();
+    assert!(store.orphans().is_empty());
+    assert_holds(&store.segments()[0], &one("cpu", &[(7, 2.0)]));
+}
+
+#[test]
+fn only_neighbors_can_be_replaced() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let [a, b, c] = [1.0, 2.0, 3.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &[Arc::clone(&a), Arc::clone(&b)]).unwrap());
+    let before = fs::read(directory.path().join("MANIFEST")).unwrap();
+    for (replaced, by) in [
+        (vec![], &merged),
+        (vec![a.clone(), c.clone()], &merged),
+        (vec![b.clone(), a.clone()], &merged),
+        (vec![b.clone(), c.clone(), a.clone()], &merged),
+        (vec![merged.clone()], &merged),
+        (vec![a.clone(), b.clone()], &c),
+    ] {
+        let error = store.replace(&replaced, by).unwrap_err();
+        assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+    }
+    assert_eq!(fs::read(directory.path().join("MANIFEST")).unwrap(), before);
+    store.replace(&[a.clone(), b.clone()], &merged).unwrap();
+    // Not a second time, as the inputs are no longer live.
+    assert!(store.replace(&[a, b], &merged).is_err());
+    assert_eq!(store.segments().len(), 2);
+}
+
+#[test]
+fn small_blocks_become_full_ones() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments: Vec<_> = (0..90)
+        .map(|segment| {
+            let values: Vec<_> = (0..100)
+                .map(|point| {
+                    (
+                        segment * 100 + point,
+                        f64::from(u8::try_from(point).unwrap()),
+                    )
+                })
+                .collect();
+            commit(&mut store, &one("cpu", &values))
+        })
+        .collect();
+    let merged = merge(&mut store, &segments).unwrap();
+    let series = merged.series().next().unwrap();
+    let counts: Vec<_> = series
+        .blocks(i64::MIN, i64::MAX)
+        .map(|block| block.stats().count as usize)
+        .collect();
+    let full = MAX_BLOCK_POINTS;
+    assert_eq!(counts, [full, full, 9_000 - 2 * full]);
+    let before: usize = segments.iter().map(|segment| segment.index_bytes()).sum();
+    assert!(merged.index_bytes() * 20 < before);
+}
+
+#[test]
+fn series_can_end_where_a_step_does() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let full: Vec<_> = (0..)
+        .take(MAX_BLOCK_POINTS)
+        .map(|time| (time, 1.0))
+        .collect();
+    let series = [one("a", &full), one("b", &full), one("c", &[(1, 1.0)])].concat();
+    let segment = commit(&mut store, &series);
+    assert_holds(&merge(&mut store, &[segment]).unwrap(), &series);
+}
+
+#[test]
+fn damage_ends_a_merge_instead_of_spreading() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let path = segments[0].path();
+    let mut bytes = fs::read(path).unwrap();
+    bytes[14] ^= 1;
+    fs::write(path, bytes).unwrap();
+
+    let error = merge(&mut store, &segments).unwrap_err();
+    assert!(matches!(&error, StorageError::DamagedBlock(damage) if damage.path == path));
+    // Nothing is left of the merged segment, and the inputs are still there.
+    assert_eq!(names(directory.path()).len(), 3);
+}
+
+#[test]
+fn a_merge_can_only_be_finished_when_it_is_complete() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let mut merge = store.start_merge(&segments).unwrap();
+    assert!(merge.step().unwrap());
+    assert!(matches!(merge.finish(), Err(StorageError::InvalidInput(_))));
+    assert_eq!(names(directory.path()).len(), 3);
+}
+
+/// Points of a few series, some of which need several blocks.
+fn any_segment() -> impl Strategy<Value = Vec<(usize, i64, usize, i64, u64)>> {
+    let length = prop_oneof![
+        6 => 1_usize..40,
+        1 => MAX_BLOCK_POINTS - 2..2 * MAX_BLOCK_POINTS + 2,
+    ];
+    let run = (0_usize..4, -50_i64..50, length, 1_i64..4, any::<u64>());
+    prop::collection::vec(run, 1..5)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(60))]
+
+    /// Merging gives what writing every input in turn to an ordered map would.
+    #[test]
+    fn agrees_with_an_ordered_map(inputs in prop::collection::vec(any_segment(), 1..6)) {
+        let keys = [key("a", &[]), key("a", &[("host", "1")]), key("b", &[]), key("c", &[])];
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let mut expected: BTreeMap<SeriesKey, BTreeMap<i64, u64>> = BTreeMap::new();
+        let mut segments = Vec::new();
+        for runs in inputs {
+            let mut series: BTreeMap<SeriesKey, BTreeMap<i64, u64>> = BTreeMap::new();
+            for (index, start, length, step, value) in runs {
+                let timestamps = (0..length).map(|point| start + step * i64::try_from(point).unwrap());
+                // The bits of a value include NaNs with a payload, which have to survive.
+                let values = timestamps.zip((0..).map(|point: u64| value.wrapping_add(point)));
+                series.entry(keys[index].clone()).or_default().extend(values);
+            }
+            for (key, points) in &series {
+                expected.entry(key.clone()).or_default().extend(points);
+            }
+            let series: Vec<_> = series
+                .into_iter()
+                .map(|(key, points)| {
+                    let points = points.into_iter();
+                    let points = points.map(|(time, bits)| Point::new(time, f64::from_bits(bits)));
+                    (key, vec![points.collect()])
+                })
+                .collect();
+            segments.push(commit(&mut store, &series));
+        }
+
+        let merged = merge(&mut store, &segments).unwrap();
+        let found: Vec<_> = merged
+            .series()
+            .map(|series| {
+                let points = series.read_range(i64::MIN, i64::MAX).unwrap();
+                (series.key().clone(), bits(&points))
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(key, points)| (key, points.into_iter().collect::<Vec<_>>()))
+            .collect();
+        prop_assert_eq!(found, expected);
+        let report = verify_segment(merged.path()).unwrap();
+        prop_assert!(report.damage.is_empty());
+        prop_assert_eq!(report.points, merged.points());
+    }
+}

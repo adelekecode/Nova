@@ -230,9 +230,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 - [ ] Per-database and per-series retention policies
 - [ ] Expiration scheduling and tombstone semantics
-- [ ] Leveled or size-tiered compaction chosen by workload measurements
-- [ ] Crash-safe segment replacement
-- [ ] Read correctness while compaction is active
+- [x] Leveled or size-tiered compaction chosen by workload measurements
+- [x] Crash-safe segment replacement
+- [x] Read correctness while compaction is active
 - [ ] Automatic rollups such as 1 second → 1 minute → 1 hour
 - [ ] User-defined rollup functions and retention windows
 - [ ] Disk-space watermarks and emergency backpressure

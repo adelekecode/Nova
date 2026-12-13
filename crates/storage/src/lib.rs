@@ -10,12 +10,14 @@ mod files;
 mod format;
 mod index;
 mod manifest;
+mod merge;
 mod segment;
 mod segment_writer;
 mod store;
 
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use merge::SegmentMerge;
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, Wal, WalError, WalFrame, WalRecord, inspect, repair,
 };
