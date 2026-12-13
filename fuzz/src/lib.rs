@@ -1,4 +1,4 @@
-//! Turns fuzzer input into write-ahead logs.
+//! Turns fuzzer input into files that get past the checksums.
 
 #![forbid(unsafe_code)]
 
@@ -12,9 +12,83 @@ use nova_types::SeriesKey;
 use nova_wal::WalRecord;
 use tempfile::TempDir;
 
+/// The layout of segments and manifests, which the tests of `nova-storage` use too. It is written by
+/// hand from the documentation, and doesn't depend on the code under test.
+#[path = "../../crates/storage/tests/storage/layout.rs"]
+pub mod layout;
+
 /// Reused for every input. The fuzzer ends without cleaning up, which leaves this one directory.
 static DIRECTORY: LazyLock<TempDir> =
     LazyLock::new(|| tempfile::tempdir().expect("create a temporary directory"));
+
+/// Takes choices from the front of fuzzer input. Everything is zero once the input is used up.
+pub struct Input<'a>(pub &'a [u8]);
+
+impl Input<'_> {
+    /// Returns whether the input is used up.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Takes the next byte.
+    pub fn byte(&mut self) -> u8 {
+        let [byte] = self.array();
+        byte
+    }
+
+    /// Takes the next 8 bytes as a number.
+    pub fn number(&mut self) -> u64 {
+        u64::from_le_bytes(self.array())
+    }
+
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        let mut array = [0; N];
+        let (taken, rest) = self.0.split_at(self.0.len().min(N));
+        array[..taken.len()].copy_from_slice(taken);
+        self.0 = rest;
+        array
+    }
+
+    /// Takes a list of up to three changes to the contents of a file.
+    pub fn edits(&mut self) -> Edits {
+        let count = self.byte() % 4;
+        let edits =
+            (0..count).map(|_| (usize::from(u16::from_le_bytes(self.array())), self.byte()));
+        Edits(edits.collect())
+    }
+}
+
+/// Bytes to change, each with a position that wraps around and a mask.
+pub struct Edits(Vec<(usize, u8)>);
+
+impl Edits {
+    /// Makes the changes, and returns whether the result is different.
+    pub fn apply(&self, bytes: &mut [u8]) -> bool {
+        let original = bytes.to_vec();
+        for (position, mask) in &self.0 {
+            if !bytes.is_empty() {
+                bytes[position % original.len()] ^= mask;
+            }
+        }
+        bytes != original
+    }
+}
+
+/// Replaces the contents of the scratch directory with one file, and returns its path.
+///
+/// # Panics
+///
+/// Panics if the file cannot be written.
+#[must_use]
+pub fn write_file(name: &str, contents: &[u8]) -> PathBuf {
+    for entry in fs::read_dir(DIRECTORY.path()).expect("list the scratch directory") {
+        fs::remove_file(entry.expect("list the scratch directory").path()).expect("remove a file");
+    }
+    let path = DIRECTORY.path().join(name);
+    fs::write(&path, contents).expect("write the file");
+    path
+}
 
 /// Replaces the contents of the scratch directory with one log, and returns its path and contents.
 ///
@@ -40,11 +114,7 @@ pub fn write_log(mut input: &[u8]) -> (PathBuf, Vec<u8>) {
         input = rest;
     }
 
-    for entry in fs::read_dir(DIRECTORY.path()).expect("list the scratch directory") {
-        fs::remove_file(entry.expect("list the scratch directory").path()).expect("remove a file");
-    }
-    let path = DIRECTORY.path().join("nova.wal");
-    fs::write(&path, &log).expect("write the log");
+    let path = write_file("nova.wal", &log);
     (path, log)
 }
 
