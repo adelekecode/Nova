@@ -2,6 +2,7 @@
 
 mod limits;
 mod model;
+mod round_trip;
 mod selectors;
 mod snapshot;
 
