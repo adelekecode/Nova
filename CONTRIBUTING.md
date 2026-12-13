@@ -29,8 +29,13 @@ recovery and corruption tests and explain compatibility implications.
 To work on one crate, name it: `cargo test -p nova-wal`. [ARCHITECTURE.md](ARCHITECTURE.md#crate-boundaries)
 says what each crate is responsible for.
 
-CI also runs the tests on macOS, reports coverage, and checks the
+CI also runs the tests on macOS, and checks the
 [minimum Rust version](docs/policies/rust-versions.md) and [dependencies](docs/policies/dependencies.md).
+It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than
+before. [The limits](.github/workflows/ci.yml) are at the end of the coverage job.
+
+Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, and ThreadSanitizer. To run them for a branch,
+start the workflow "Scheduled checks" by hand.
 
 ## Other tools
 
