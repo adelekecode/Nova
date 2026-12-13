@@ -22,6 +22,13 @@ well-tested changes are especially valuable.
 - Keep pull requests focused on one concern.
 - Do not include generated build output or local database files.
 
+## Branches
+
+- `dev` is the only working branch. `main` only changes by merging `dev` into it.
+- Open pull requests against `dev`, from a fork if you can't push here.
+- The repository has at most two other branches at a time, for work that has to happen next to the work on
+  `dev`. They are merged into `dev` soon, and deleted right after that.
+
 ## Local checks
 
 Run these before opening a pull request:
