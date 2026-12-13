@@ -1,0 +1,71 @@
+//! What the engine reports about itself.
+
+use nova_metrics::{Counter, Durations, Sizes, Stopwatch};
+
+/// What an engine counted and timed since it was opened. Replaying logs is not included.
+#[derive(Debug, Default)]
+pub struct EngineMetrics {
+    /// Points that became durable.
+    pub points_written: Counter,
+    /// Time to write each group of writes to the log and synchronize it.
+    pub log_append_seconds: Durations,
+    /// Writes in each group.
+    pub log_append_writes: Sizes,
+    /// Bytes added to logs.
+    pub log_bytes: Counter,
+    /// Groups of writes that could not be stored.
+    pub log_failures: Counter,
+    /// Time that writes waited for points to move from memory to disk.
+    pub memory_wait: Stopwatch,
+    /// Time to write each segment from memory to disk.
+    pub checkpoint_seconds: Durations,
+    /// Bytes of the segments written from memory.
+    pub checkpoint_bytes: Counter,
+    /// Failed attempts to move points from memory to disk.
+    pub checkpoint_failures: Counter,
+    /// Time to merge segments on disk into each new one.
+    pub merge_seconds: Durations,
+    /// Bytes of the segments written by merges.
+    pub merge_bytes: Counter,
+    /// Failed attempts to merge segments.
+    pub merge_failures: Counter,
+    /// Blocks that reads needed from segments on disk.
+    pub blocks_read: Counter,
+}
+
+/// The state of an engine at one moment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EngineStatus {
+    /// Distinct metric names.
+    pub metrics: usize,
+    /// Series in memory or on disk.
+    pub series: usize,
+    /// See [`crate::Engine::point_count`].
+    pub points: usize,
+    /// Estimated memory for series, points, and the indexes of segments on disk.
+    pub memory_bytes: usize,
+    /// Segments in memory that wait to be moved to disk.
+    pub sealed_segments: usize,
+    /// Segments on disk.
+    pub disk_segments: usize,
+    /// Size of the segments on disk.
+    pub disk_bytes: u64,
+    /// Whether the thread that moves points to disk is running. If it has ended, memory fills up and
+    /// writes are refused until the engine is opened again.
+    pub is_background_running: bool,
+    /// Why the last group of writes could not be stored, unless a later one was.
+    pub log_failure: Option<String>,
+    /// Why points could not be moved from memory to disk, until that succeeds.
+    pub checkpoint_failure: Option<String>,
+    /// Why segments could not be merged, until that succeeds. Damage to a segment stays here until the
+    /// engine is opened again.
+    pub merge_failure: Option<String>,
+}
+
+/// The errors in [`EngineStatus`].
+#[derive(Clone, Debug, Default)]
+pub struct Failures {
+    pub log: Option<String>,
+    pub checkpoint: Option<String>,
+    pub merge: Option<String>,
+}

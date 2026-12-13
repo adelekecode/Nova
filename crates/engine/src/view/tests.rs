@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use nova_metrics::Counter;
 use nova_query::{
     Aggregation, Cancellation, ChunkInfo, Columns, Execution, Function, Limits, Operation, Query,
     QueryError, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
@@ -291,11 +292,16 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
         live.iter().all(|segment| segment.path() != used.path())
     };
     assert!(view.disk.iter().any(|used| is_replaced(&used)));
+    let blocks_read = Counter::default();
 
     assert_eq!(
-        execution.run(&query, &view.reader()).unwrap().series,
+        execution
+            .run(&query, &view.reader(&blocks_read))
+            .unwrap()
+            .series,
         before
     );
+    assert!(blocks_read.get() > 0);
     assert_ne!(run(&engine, &query), before);
 }
 
@@ -384,7 +390,7 @@ fn series_created_after_matching_expressions_are_still_found() {
         engine.shared.read_memory()
     });
     let found = execution
-        .run(&query, &view.unwrap().reader())
+        .run(&query, &view.unwrap().reader(&Counter::default()))
         .unwrap()
         .series;
     assert_eq!(locked.get(), 2);

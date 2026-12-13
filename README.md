@@ -138,8 +138,8 @@ Nova is being built in deliberate layers:
    object storage after the single-node engine is proven.
 
 Milestone 1, the durable single-node vertical slice, is complete. Since then, labels, bounded memory,
-compressed segments on disk that merge in the background, and queries across series have been added.
-Metrics about the server itself and a choice of durability modes are next.
+compressed segments on disk that merge in the background, queries across series, and metrics about the
+server itself have been added. A choice of durability modes is next.
 
 | Milestone 1 area | Status |
 | --- | --- |
@@ -229,6 +229,27 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+### Monitoring
+
+Nova can answer HTTP requests about itself on a separate address. This is off by default:
+
+```bash
+cargo run -p nova-server -- --status-listen 127.0.0.1:7423
+```
+
+| Path | Answer |
+| --- | --- |
+| `/health` | 200, or 503 if the server has to be restarted |
+| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
+| `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
+| `/status` | A summary, and what is wrong at the moment |
+
+A full disk doesn't change the first two, because reads still work. To find out about it, alert on
+`nova_failing`. [RFC 0006](docs/rfcs/0006-health-and-metrics.md) lists every metric.
+
+There is no password, so only use an address that others can't reach. Both addresses need file handles, one
+for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+
 ### Repairing a damaged log
 
 If the log is damaged, the server refuses to start instead of guessing what is missing. With the
@@ -257,6 +278,7 @@ start. Restore the data directory from a backup in both cases.
 ```toml
 listen = "127.0.0.1:7422"
 data_dir = "./nova-data"
+status_listen = "127.0.0.1:7423"
 no_banner = false
 max_connections = 1024
 max_request_bytes = 8192
@@ -277,7 +299,7 @@ query_timeout_ms = 30000
 
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
-environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_NO_BANNER`,
+environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`, `NOVA_NO_BANNER`,
 `NOVA_MAX_CONNECTIONS`, `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
 `NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
 `NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
@@ -404,6 +426,7 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
+├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs
 ├── replication     Replication and failover primitives

@@ -1,0 +1,152 @@
+# RFC 0006: Health and metrics
+
+- Status: implemented in `crates/server`, `crates/engine`, and `crates/metrics`
+- Roadmap: Milestones 2 and 9
+
+## Problem
+
+`INFO` shows how much is stored, but not how the server is doing. When writes are slow or refused, nothing
+tells whether the disk, the memory limit, or the number of clients is the reason. Service managers can't
+tell a server that is replaying its log from one that hangs.
+
+## Goals
+
+- Show enough to explain why commands are slow or refused.
+- Work with Prometheus and with the health checks of service managers and containers without an adapter.
+- Answer while the database is being opened and while it closes.
+- Cost nothing that can be measured on the path of a command.
+
+## Non-goals
+
+- Reading or writing data over HTTP.
+- Authentication and encryption, which Milestone 10 covers for all of Nova.
+- Metrics of the operating system, such as processor use and free disk space.
+
+## Design
+
+`status_listen` sets an address for a small HTTP server. It is off by default.
+
+| Path | Answer |
+| --- | --- |
+| `/health` | 200, or 503 if only a restart can make the server work again |
+| `/ready` | 200 while the server accepts commands, 503 while it starts or stops or is unhealthy |
+| `/metrics` | All metrics in the OpenMetrics 1.0 text format |
+| `/status` | A summary for people, with current problems in plain words |
+
+It starts before the database is opened and ends after it is closed. Replaying a log can take a while, and a
+service manager that only sees refused connections would restart the server over and over.
+
+### What counts as healthy
+
+The server is unhealthy if the task that stores writes or the thread that moves points to disk has ended.
+Both only happen because of a bug, and neither starts again by itself.
+
+A full or failing disk makes the server neither unhealthy nor unready. A restart wouldn't help, and reads
+still work. If it became unready, clients would stop sending writes, and only a successful write shows that
+the disk works again. `nova_failing` is there for alerts instead, and `/status` gives the reason.
+
+### Metrics
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `nova_build_info` | info | Version, commit, compiler, and profile |
+| `nova_start_time_seconds` | gauge | When the server started |
+| `nova_ready` | gauge | The same as `/ready` |
+| `nova_connections` | gauge | Open connections |
+| `nova_connections_accepted_total` | counter | Accepted connections |
+| `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
+| `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
+| `nova_errors_total` | counter | Error responses, by `command` and `code` |
+| `nova_queries_running` | gauge | Queries that don't wait for others |
+| `nova_query_wait_seconds` | histogram | Time that queries waited for others |
+| `nova_query_points_scanned_total` | counter | Points that successful queries read |
+| `nova_points_written_total` | counter | Points that became durable |
+| `nova_log_append_duration_seconds` | histogram | Time to write and synchronize a group of writes |
+| `nova_log_append_writes` | histogram | Writes in each group |
+| `nova_log_written_bytes_total` | counter | Bytes added to logs |
+| `nova_log_append_failures_total` | counter | Groups that could not be stored |
+| `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
+| `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |
+| `nova_checkpoint_written_bytes_total` | counter | Bytes of those segments |
+| `nova_checkpoint_failures_total` | counter | Failed attempts |
+| `nova_merge_duration_seconds` | histogram | Time to merge segments |
+| `nova_merge_written_bytes_total` | counter | Bytes of merged segments |
+| `nova_merge_failures_total` | counter | Failed attempts |
+| `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
+| `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
+| `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
+| `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
+| `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
+| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `checkpoint`, or `merge` |
+
+Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue
+plus the group being stored. Errors that end a connection have `command="none"`, and requests that can't be
+parsed have `command="invalid"`.
+
+Labels only have values that are fixed in the code, so clients can't create more.
+
+### Counting
+
+Counters and the buckets of histograms are single atomic numbers. A command updates four of them, and a group
+of writes six more. Only errors, and the result of each group, also take a lock that is held for a few
+instructions. The total of a histogram is the sum of its buckets, so the two always agree.
+
+## Failure modes
+
+- If the status address can't be used, the server doesn't start.
+- Requests have 10 seconds and 8 KiB, and at most 64 are handled at once. Their connections don't count
+  against `max_connections`, so a server with too many clients can still be observed.
+- If the process has no file handles left, new status connections wait like all others. This used to stop
+  the whole server. Now both listeners try again every half second, and existing connections go on.
+
+## Compatibility
+
+Nothing changes unless `status_listen` is set. Until version 1.0, metrics can still be renamed.
+
+## Security
+
+There is no authentication. The answers contain no points, names of series, or values, but they show the
+version, the amount of data, error messages that can contain file paths, and how busy the server is. Bind to
+a local or private address. Requests can't change anything.
+
+## Testing
+
+- The states are checked from before a database is opened until after it is closed.
+- The exact numbers are checked after a known sequence of commands, including refused ones.
+- The metrics are checked against the rules of the format: one description for each, no duplicates, and the
+  right suffix for each type.
+- A real server gets a log that can't grow, and then too few file handles. It has to report the first, and to
+  keep working in both cases.
+- The engine's failures are injected, and must be reported until they end.
+
+## Measurements
+
+Apple M4 laptop, release builds before and after this change, taking turns. Medians.
+
+| | Before | After |
+| --- | ---: | ---: |
+| `PING`, 200,000 sent at once | 0.79 µs | 0.83 µs |
+| `RANGE` of one point, 200,000 sent at once | 1.12 µs | 1.19 µs |
+| Writes, 32 clients with 10 points at a time | 38,300 points/s | 38,500 points/s |
+
+A command takes about 0.05 µs longer, and the difference in writes is noise. Reading all metrics takes 0.14 ms
+with 100,000 series, and returns 20 KB however many there are.
+
+After a kill with 2,100,000 points in the log, the status address answered within 4 ms of starting the server.
+`/ready` changed from `starting` to `ready` after 228 ms.
+
+## Alternatives
+
+- **The `prometheus` or `metrics` crates and an HTTP framework.** They bring in many more dependencies than
+  the few hundred lines that are needed here.
+- **A command in Nova's own protocol.** Monitoring systems would need an adapter, and it couldn't answer
+  before the database is open or when all connections are taken.
+- **On by default.** This would open a second port, without authentication, that people don't expect, and
+  make two servers on one machine conflict.
+- **The older Prometheus text format.** Prometheus has read OpenMetrics since 2018, and it is the one with a
+  specification.
+
+## Unresolved questions
+
+- Free disk space, and the size of the logs.
+- Percentiles for each metric name or client, which would need a limit on their number.

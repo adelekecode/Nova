@@ -14,6 +14,8 @@ Nova has not had a release yet.
 - `QUERY` reads or aggregates every series of a metric that matches conditions on labels, such as
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
+- `status_listen` sets an address that answers HTTP requests for `/health`, `/ready`, `/metrics`, and
+  `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
   `max_query_result_points`, `max_query_memory_bytes`, and `query_timeout_ms`.
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
@@ -51,6 +53,8 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
+  often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
   unreadable at the next startup.
 - A damaged length in the log is reported as damage. Before, it could cause that record and everything

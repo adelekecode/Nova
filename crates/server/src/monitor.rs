@@ -1,0 +1,557 @@
+//! What the server knows about itself: what it counted and timed, and whether it works.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::{
+        Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use nova_engine::{Engine, EngineMetrics, EngineStatus};
+use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
+use nova_protocol::{Command, ParseError};
+
+use crate::{GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION};
+
+/// Observes a server from before it opens its database until it has stopped.
+///
+/// Give it to [`crate::serve_monitored`] and to [`crate::serve_status`].
+#[derive(Debug)]
+pub struct Monitor {
+    started: Instant,
+    started_at: SystemTime,
+    phase: Mutex<Phase>,
+    serving: OnceLock<Serving>,
+    /// Set when the task that stores writes has ended.
+    writer_stopped: AtomicBool,
+    pub(crate) metrics: ServerMetrics,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug)]
+struct Serving {
+    /// Weak, so that monitoring never keeps the database open.
+    engine: Weak<Engine>,
+    limits: ServerLimits,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            started_at: SystemTime::now(),
+            phase: Mutex::new(Phase::Starting),
+            serving: OnceLock::new(),
+            writer_stopped: AtomicBool::new(false),
+            metrics: ServerMetrics::default(),
+        }
+    }
+}
+
+impl Monitor {
+    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits) {
+        let engine = SharedEngine::downgrade(engine);
+        // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
+        let _ = self.serving.set(Serving { engine, limits });
+        *self.lock_phase() = Phase::Running;
+    }
+
+    pub(crate) fn stop(&self) {
+        *self.lock_phase() = Phase::Stopping;
+    }
+
+    pub(crate) fn report_writer_stopped(&self) {
+        self.writer_stopped.store(true, Relaxed);
+    }
+
+    fn lock_phase(&self) -> MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn engine(&self) -> Option<SharedEngine> {
+        self.serving.get()?.engine.upgrade()
+    }
+
+    /// Fails if only a restart can make the server work again.
+    pub(crate) fn health(&self) -> Result<(), &'static str> {
+        if *self.lock_phase() != Phase::Running {
+            return Ok(());
+        }
+        if self.writer_stopped.load(Relaxed) {
+            return Err(WRITER_STOPPED);
+        }
+        let engine = self.engine();
+        if engine.is_some_and(|engine| !engine.status().is_background_running) {
+            return Err(BACKGROUND_STOPPED);
+        }
+        Ok(())
+    }
+
+    /// Fails unless the server accepts commands.
+    ///
+    /// A full disk doesn't count. Reads still work then, and without writes nothing would show that
+    /// there is space again.
+    pub(crate) fn readiness(&self) -> Result<(), &'static str> {
+        match *self.lock_phase() {
+            Phase::Starting => return Err("starting"),
+            Phase::Stopping => return Err("stopping"),
+            Phase::Running => {}
+        }
+        self.health()
+    }
+
+    /// Describes the server for people.
+    pub(crate) fn describe(&self) -> String {
+        let mut text = String::new();
+        let mut line = |name: &str, value: &dyn std::fmt::Display| {
+            writeln!(text, "{name}: {value}").expect("writing to a string never fails");
+        };
+        line("state", &self.readiness().err().unwrap_or("ready"));
+        line("version", &VERSION);
+        line("build", &format_args!("{GIT_SHA} ({PROFILE})"));
+        line("rustc", &RUSTC_VERSION);
+        line("uptime_seconds", &self.started.elapsed().as_secs());
+
+        if let (Some(serving), Some(engine)) = (self.serving.get(), self.engine()) {
+            let limits = &serving.limits;
+            let metrics = &self.metrics;
+            let status = engine.status();
+            let connections = metrics.connections.get();
+            line(
+                "connections",
+                &format_args!("{connections} of {}", limits.max_connections),
+            );
+            let queries = metrics.queries_running.get();
+            line(
+                "queries_running",
+                &format_args!("{queries} of {}", limits.max_concurrent_queries),
+            );
+            let engine_limits = engine.limits();
+            line(
+                "series",
+                &format_args!("{} of {}", status.series, engine_limits.series.series),
+            );
+            line(
+                "memory_bytes",
+                &format_args!(
+                    "{} of {}",
+                    status.memory_bytes, engine_limits.memory.total_bytes
+                ),
+            );
+            line("points", &status.points);
+            line("segments_waiting", &status.sealed_segments);
+            line("segments_on_disk", &status.disk_segments);
+            line("segment_file_bytes", &status.disk_bytes);
+            for problem in self.problems(&status) {
+                line("problem", &problem);
+            }
+        }
+        text
+    }
+
+    fn problems(&self, status: &EngineStatus) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Err(problem) = self.health() {
+            problems.push(problem.to_owned());
+        }
+        for (what, failure) in [
+            ("the last write failed", &status.log_failure),
+            (
+                "points cannot be moved from memory to disk",
+                &status.checkpoint_failure,
+            ),
+            ("segments cannot be merged", &status.merge_failure),
+        ] {
+            if let Some(failure) = failure {
+                problems.push(format!("{what}: {}", failure.replace('\n', " ")));
+            }
+        }
+        problems
+    }
+
+    /// Returns every metric in the format named by [`Exposition::CONTENT_TYPE`].
+    pub(crate) fn exposition(&self) -> String {
+        let mut text = Exposition::default();
+        text.info(
+            "nova_build",
+            "The running program.",
+            &[
+                ("version", VERSION),
+                ("commit", GIT_SHA),
+                ("rustc", RUSTC_VERSION),
+                ("profile", PROFILE),
+            ],
+        );
+        let started = self.started_at.duration_since(SystemTime::UNIX_EPOCH);
+        text.gauge(
+            "nova_start_time_seconds",
+            "When the server started, as a Unix timestamp.",
+            started.unwrap_or(Duration::ZERO).as_secs_f64(),
+        );
+        text.gauge(
+            "nova_ready",
+            "Whether the server accepts commands.",
+            u8::from(self.readiness().is_ok()),
+        );
+        self.metrics.write(&mut text);
+        if let Some(engine) = self.engine() {
+            write_engine_metrics(engine.metrics(), &mut text);
+            write_engine_status(&engine, &mut text);
+        }
+        text.finish()
+    }
+}
+
+const WRITER_STOPPED: &str = "the task that stores writes has ended; restart the server";
+const BACKGROUND_STOPPED: &str =
+    "the thread that moves points to disk has ended; restart the server";
+
+/// A kind of request, as it appears in metrics.
+#[derive(Clone, Copy, Debug)]
+pub enum RequestKind {
+    Ping,
+    Write,
+    Batch,
+    Range,
+    Query,
+    Explain,
+    Info,
+    /// The request could not be parsed.
+    Invalid,
+}
+
+impl RequestKind {
+    /// The names, in the order of the variants.
+    const NAMES: [&str; 8] = [
+        "ping", "write", "batch", "range", "query", "explain", "info", "invalid",
+    ];
+
+    const fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+impl From<&Result<Command, ParseError>> for RequestKind {
+    fn from(command: &Result<Command, ParseError>) -> Self {
+        match command {
+            Ok(Command::Ping) => Self::Ping,
+            Ok(Command::Write { .. }) => Self::Write,
+            Ok(Command::Batch { .. }) => Self::Batch,
+            Ok(Command::Range { .. }) => Self::Range,
+            Ok(Command::Query(_)) => Self::Query,
+            Ok(Command::Explain(_)) => Self::Explain,
+            Ok(Command::Info) => Self::Info,
+            Err(_) => Self::Invalid,
+        }
+    }
+}
+
+/// What the server counted and timed since it started.
+#[derive(Debug, Default)]
+pub struct ServerMetrics {
+    pub connections: Gauge,
+    pub connections_accepted: Counter,
+    pub queries_running: Gauge,
+    /// Time that queries waited for others before they ran.
+    pub query_wait: Durations,
+    /// Points that successful queries read.
+    pub query_points_scanned: Counter,
+    /// Indexed by [`RequestKind`].
+    requests: [RequestMetrics; RequestKind::NAMES.len()],
+    /// By the name of the request and the error's code, which both have few different values.
+    errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+}
+
+#[derive(Debug, Default)]
+pub struct RequestMetrics {
+    pub duration: Durations,
+    pub running: Gauge,
+}
+
+impl ServerMetrics {
+    pub const fn request(&self, kind: RequestKind) -> &RequestMetrics {
+        &self.requests[kind as usize]
+    }
+
+    /// Counts an error response to a request.
+    pub fn count_error(&self, kind: RequestKind, code: &'static str) {
+        self.count(kind.name(), code);
+    }
+
+    /// Counts an error response that ended a connection.
+    pub fn count_connection_error(&self, code: &'static str) {
+        self.count("none", code);
+    }
+
+    fn count(&self, request: &'static str, code: &'static str) {
+        *self.lock_errors().entry((request, code)).or_default() += 1;
+    }
+
+    fn lock_errors(&self) -> MutexGuard<'_, BTreeMap<(&'static str, &'static str), u64>> {
+        self.errors.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, text: &mut Exposition) {
+        text.gauge(
+            "nova_connections",
+            "Open client connections.",
+            self.connections.get(),
+        );
+        text.counter(
+            "nova_connections_accepted",
+            "Client connections that were accepted.",
+            self.connections_accepted.get(),
+        );
+
+        let labels = RequestKind::NAMES.map(|name| [("command", name)]);
+        let requests = || labels.iter().map(|label| &label[..]).zip(&self.requests);
+        text.histograms(
+            "nova_command_duration_seconds",
+            "Time from reading a command to having its response.",
+            requests().map(|(labels, request)| (labels, &request.duration)),
+        );
+        text.gauges(
+            "nova_commands_in_progress",
+            "Commands being executed, including those that wait.",
+            requests().map(|(labels, request)| (labels, request.running.get())),
+        );
+        let errors = self.lock_errors().clone();
+        let errors: Vec<_> = errors
+            .into_iter()
+            .map(|((command, code), count)| ([("command", command), ("code", code)], count))
+            .collect();
+        text.counters(
+            "nova_errors",
+            "Error responses.",
+            errors
+                .iter()
+                .map(|(labels, count)| (labels as Labels, count)),
+        );
+
+        text.gauge(
+            "nova_queries_running",
+            "Queries that run and no longer wait for others.",
+            self.queries_running.get(),
+        );
+        text.histogram(
+            "nova_query_wait_seconds",
+            "Time that queries waited for others before they ran.",
+            &self.query_wait,
+        );
+        text.counter(
+            "nova_query_points_scanned",
+            "Points that successful queries read.",
+            self.query_points_scanned.get(),
+        );
+    }
+}
+
+fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
+    text.counter(
+        "nova_points_written",
+        "Points that became durable.",
+        metrics.points_written.get(),
+    );
+    text.histogram(
+        "nova_log_append_duration_seconds",
+        "Time to write each group of writes to the log and synchronize it.",
+        &metrics.log_append_seconds,
+    );
+    text.histogram(
+        "nova_log_append_writes",
+        "Writes in each group that was synchronized together.",
+        &metrics.log_append_writes,
+    );
+    text.counter(
+        "nova_log_written_bytes",
+        "Bytes added to logs.",
+        metrics.log_bytes.get(),
+    );
+    text.counter(
+        "nova_log_append_failures",
+        "Groups of writes that could not be stored.",
+        metrics.log_failures.get(),
+    );
+    text.counter(
+        "nova_memory_wait_seconds",
+        "Time that writes waited for points to move from memory to disk.",
+        metrics.memory_wait.total().as_secs_f64(),
+    );
+    text.histogram(
+        "nova_checkpoint_duration_seconds",
+        "Time to write each segment from memory to disk.",
+        &metrics.checkpoint_seconds,
+    );
+    text.counter(
+        "nova_checkpoint_written_bytes",
+        "Bytes of the segments written from memory.",
+        metrics.checkpoint_bytes.get(),
+    );
+    text.counter(
+        "nova_checkpoint_failures",
+        "Failed attempts to move points from memory to disk.",
+        metrics.checkpoint_failures.get(),
+    );
+    text.histogram(
+        "nova_merge_duration_seconds",
+        "Time to merge segments on disk into each new one.",
+        &metrics.merge_seconds,
+    );
+    text.counter(
+        "nova_merge_written_bytes",
+        "Bytes of the segments written by merges.",
+        metrics.merge_bytes.get(),
+    );
+    text.counter(
+        "nova_merge_failures",
+        "Failed attempts to merge segments.",
+        metrics.merge_failures.get(),
+    );
+    text.counter(
+        "nova_blocks_read",
+        "Blocks that reads needed from segments on disk.",
+        metrics.blocks_read.get(),
+    );
+}
+
+fn write_engine_status(engine: &Engine, text: &mut Exposition) {
+    let status = engine.status();
+    text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
+    text.gauge("nova_series", "Stored series.", status.series);
+    text.gauge(
+        "nova_points",
+        "Stored points. Replaced ones count until segments are merged.",
+        status.points,
+    );
+    text.gauge(
+        "nova_memory_bytes",
+        "Estimated memory for series, points, and the indexes of segments.",
+        status.memory_bytes,
+    );
+    text.gauge(
+        "nova_memory_limit_bytes",
+        "Memory at which writes have to wait.",
+        engine.limits().memory.total_bytes,
+    );
+    text.gauge(
+        "nova_segments_waiting",
+        "Segments in memory that wait to be moved to disk.",
+        status.sealed_segments,
+    );
+    text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
+    text.gauge(
+        "nova_segment_file_bytes",
+        "Size of the segments on disk.",
+        status.disk_bytes,
+    );
+    let failing = [
+        ("log", status.log_failure.is_some()),
+        ("checkpoint", status.checkpoint_failure.is_some()),
+        ("merge", status.merge_failure.is_some()),
+    ];
+    let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
+    text.gauges(
+        "nova_failing",
+        "Whether the last attempt at a task failed.",
+        failing
+            .iter()
+            .map(|(labels, is_failing)| (labels as Labels, is_failing)),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nova_engine::Engine;
+    use nova_types::Point;
+    use tempfile::tempdir;
+
+    use super::{BACKGROUND_STOPPED, Monitor, RequestKind, WRITER_STOPPED};
+    use crate::{ServerLimits, writer::WriteQueue};
+
+    #[test]
+    fn only_a_running_server_can_be_unhealthy() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Monitor::default();
+        assert_eq!(
+            (monitor.health(), monitor.readiness()),
+            (Ok(()), Err("starting"))
+        );
+        monitor.start(&engine, ServerLimits::default());
+        assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
+        assert!(!monitor.describe().contains("problem"));
+
+        monitor.report_writer_stopped();
+        assert_eq!(monitor.health(), Err(WRITER_STOPPED));
+        assert_eq!(monitor.readiness(), Err(WRITER_STOPPED));
+        assert!(
+            monitor
+                .describe()
+                .contains(&format!("problem: {WRITER_STOPPED}"))
+        );
+        assert_ne!(WRITER_STOPPED, BACKGROUND_STOPPED);
+
+        // It also ends when the server stops, which is not a reason to kill it.
+        monitor.stop();
+        assert_eq!(
+            (monitor.health(), monitor.readiness()),
+            (Ok(()), Err("stopping"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_write_task_is_noticed() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Arc::new(Monitor::default());
+        monitor.start(&engine, ServerLimits::default());
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+        let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
+        queue.commit(write.unwrap()).await.unwrap();
+        assert!(monitor.health().is_ok());
+        drop(queue);
+        task.await.unwrap();
+        assert_eq!(monitor.health(), Err(WRITER_STOPPED));
+    }
+
+    #[test]
+    fn monitoring_does_not_keep_the_database_open() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default());
+        assert!(monitor.exposition().contains("\nnova_series 0\n"));
+        drop(engine);
+        assert!(Engine::open(directory.path()).is_ok());
+        assert!(!monitor.exposition().contains("nova_series"));
+        assert!(monitor.describe().starts_with("state: ready\n"));
+    }
+
+    #[test]
+    fn every_kind_of_request_has_its_own_name() {
+        let parse = |text| RequestKind::from(&nova_protocol::parse(text)).name();
+        for (text, name) in [
+            ("PING", "ping"),
+            ("WRITE cpu 1 1", "write"),
+            ("BATCH cpu 1 1", "batch"),
+            ("RANGE cpu 1 1", "range"),
+            ("QUERY cpu 1 1", "query"),
+            ("EXPLAIN QUERY cpu 1 1", "explain"),
+            ("INFO", "info"),
+            ("NOPE", "invalid"),
+        ] {
+            assert_eq!(parse(text), name);
+        }
+    }
+}

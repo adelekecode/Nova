@@ -1,29 +1,36 @@
 //! TCP server runtime for Nova.
 
+mod monitor;
 mod queries;
+mod status;
 mod writer;
 
 use std::{
+    fmt::{self, Display},
     future::Future,
     io::{self, ErrorKind, IsTerminal},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
+pub use monitor::Monitor;
+use monitor::RequestKind;
 use nova_engine::{Engine, EngineError, EngineLimits, PreparedWrite};
 use nova_protocol::{Command, parse};
 use nova_query::Limits;
 use nova_types::{Point, SeriesKey};
 use queries::{Answer, Queries};
 use serde::Deserialize;
+pub use status::serve_status;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::{self, JoinSet},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tracing::{info, warn};
 use writer::WriteQueue;
@@ -39,6 +46,9 @@ const PROFILE: &str = if cfg!(debug_assertions) {
 } else {
     "release"
 };
+
+/// How long to wait after failing to accept a connection.
+const ACCEPT_RETRY: Duration = Duration::from_millis(500);
 
 /// Shared engine handle used by the server's connection tasks.
 pub type SharedEngine = Arc<Engine>;
@@ -81,6 +91,8 @@ pub struct ServerConfig {
     pub listen: String,
     /// Directory containing durable Nova data.
     pub data_dir: PathBuf,
+    /// Address on which Nova answers HTTP requests for its health and metrics, if any.
+    pub status_listen: Option<String>,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -94,6 +106,7 @@ impl Default for ServerConfig {
         Self {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
+            status_listen: None,
             no_banner: false,
             limits: ServerLimits::default(),
             engine_limits: EngineLimits::default(),
@@ -108,6 +121,8 @@ pub struct ServerConfigOverrides {
     pub listen: Option<String>,
     /// Override for [`ServerConfig::data_dir`].
     pub data_dir: Option<PathBuf>,
+    /// Override for [`ServerConfig::status_listen`].
+    pub status_listen: Option<String>,
     /// Override for [`ServerConfig::no_banner`].
     pub no_banner: Option<bool>,
     /// Override for [`ServerLimits::max_connections`].
@@ -147,6 +162,7 @@ pub struct ServerConfigOverrides {
 struct ConfigFile {
     listen: Option<String>,
     data_dir: Option<PathBuf>,
+    status_listen: Option<String>,
     no_banner: Option<bool>,
     max_connections: Option<usize>,
     max_request_bytes: Option<usize>,
@@ -170,6 +186,7 @@ impl From<ConfigFile> for ServerConfigOverrides {
         Self {
             listen: value.listen,
             data_dir: value.data_dir,
+            status_listen: value.status_listen,
             no_banner: value.no_banner,
             max_connections: value.max_connections,
             max_request_bytes: value.max_request_bytes,
@@ -232,6 +249,7 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
     Ok(ServerConfigOverrides {
         listen: std::env::var("NOVA_LISTEN").ok(),
         data_dir: std::env::var_os("NOVA_DATA_DIR").map(PathBuf::from),
+        status_listen: std::env::var("NOVA_STATUS_LISTEN").ok(),
         no_banner: parse_optional_bool_env("NOVA_NO_BANNER")?,
         max_connections: parse_optional_usize_env("NOVA_MAX_CONNECTIONS")?,
         max_request_bytes: parse_optional_usize_env("NOVA_MAX_REQUEST_BYTES")?,
@@ -308,6 +326,9 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     }
     if let Some(data_dir) = overrides.data_dir {
         config.data_dir = data_dir;
+    }
+    if let Some(status_listen) = overrides.status_listen {
+        config.status_listen = Some(status_listen);
     }
     if let Some(no_banner) = overrides.no_banner {
         config.no_banner = no_banner;
@@ -416,7 +437,7 @@ pub fn print_banner(listen: &str, data_dir: &Path) {
 ///
 /// # Errors
 ///
-/// Returns an error if accepting a connection fails or the shutdown future reports an error.
+/// Returns an error if the shutdown future reports one, or if the engine cannot be flushed.
 pub async fn serve_until_shutdown(
     listener: TcpListener,
     engine: SharedEngine,
@@ -433,18 +454,33 @@ pub async fn serve_until_shutdown(
 ///
 /// # Errors
 ///
-/// Returns an error if accepting a connection fails or the shutdown future reports an error.
+/// Returns an error if the shutdown future reports one, or if the engine cannot be flushed.
 pub async fn serve_with_limits_until_shutdown(
     listener: TcpListener,
     engine: SharedEngine,
     limits: ServerLimits,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let shutdown = shutdown;
+    serve_monitored(listener, engine, limits, Arc::default(), shutdown).await
+}
+
+/// Does the same as [`serve_with_limits_until_shutdown`], and reports what happens to a monitor.
+///
+/// # Errors
+///
+/// Returns an error if the shutdown future reports one, or if the engine cannot be flushed.
+pub async fn serve_monitored(
+    listener: TcpListener,
+    engine: SharedEngine,
+    limits: ServerLimits,
+    monitor: Arc<Monitor>,
+    shutdown: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
     tokio::pin!(shutdown);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let (queue, write_task) = WriteQueue::start(Arc::clone(&engine));
+    let (queue, write_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+    monitor.start(&engine, limits);
     let services = Services {
         engine: Arc::clone(&engine),
         queue,
@@ -452,15 +488,17 @@ pub async fn serve_with_limits_until_shutdown(
             Arc::clone(&engine),
             limits.max_concurrent_queries,
             limits.query,
+            Arc::clone(&monitor),
         ),
+        monitor: Arc::clone(&monitor),
     };
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (mut stream, peer) = accepted.context("failed to accept connection")?;
+            (mut stream, peer) = accept(&listener) => {
                 drain_finished_connections(&mut connections);
                 if connections.len() >= limits.max_connections {
+                    monitor.metrics.count_connection_error("TOO_MANY_CONNECTIONS");
                     if let Err(error) = reject_connection(&mut stream).await {
                         warn!(%peer, %error, "failed to reject connection");
                     }
@@ -494,6 +532,7 @@ pub async fn serve_with_limits_until_shutdown(
         }
     }
 
+    monitor.stop();
     let _ = shutdown_sender.send(true);
     let drained = timeout(limits.shutdown_grace, async {
         while let Some(connection) = connections.join_next().await {
@@ -525,11 +564,26 @@ struct Services {
     engine: SharedEngine,
     queue: WriteQueue,
     queries: Queries,
+    monitor: Arc<Monitor>,
 }
 
-fn drain_finished_connections(
-    connections: &mut JoinSet<(std::net::SocketAddr, anyhow::Result<()>)>,
-) {
+/// Waits for the next connection, however many attempts fail.
+///
+/// Some failures only concern one connection. Others, such as running out of file handles, end when
+/// other connections do. Neither is a reason to stop serving those that exist.
+async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                warn!(%error, "failed to accept a connection");
+                sleep(ACCEPT_RETRY).await;
+            }
+        }
+    }
+}
+
+fn drain_finished_connections(connections: &mut JoinSet<(SocketAddr, anyhow::Result<()>)>) {
     while let Some(connection) = connections.try_join_next() {
         log_connection_result(connection);
     }
@@ -543,9 +597,7 @@ async fn reject_connection(stream: &mut TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn log_connection_result(
-    connection: Result<(std::net::SocketAddr, anyhow::Result<()>), task::JoinError>,
-) {
+fn log_connection_result(connection: Result<(SocketAddr, anyhow::Result<()>), task::JoinError>) {
     match connection {
         Ok((_, Ok(()))) => {}
         Ok((peer, Err(error))) => warn!(%peer, %error, "connection failed"),
@@ -562,18 +614,22 @@ async fn handle_connection(
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
+    let monitor = Arc::clone(&services.monitor);
+    let _connected = monitor.metrics.connections.enter();
+    monitor.metrics.connections_accepted.increment();
 
     loop {
         tokio::select! {
             line = timeout(client_idle_timeout, read_line_limited(&mut reader, max_request_bytes)) => {
                 match line {
                     Ok(Ok(ReadLine::Line(line))) => {
-                        let mut response = execute(&line, &services).await;
+                        let mut response = execute_monitored(&line, &services).await;
                         response.push('\n');
                         write_response(&mut writer, response.as_bytes(), client_idle_timeout)
                             .await?;
                     }
                     Ok(Ok(ReadLine::TooLarge)) => {
+                        monitor.metrics.count_connection_error("REQUEST_TOO_LARGE");
                         writer
                             .write_all(
                                 format!(
@@ -588,6 +644,7 @@ async fn handle_connection(
                     Ok(Ok(ReadLine::Eof)) => return Ok(()),
                     Ok(Err(error)) => return Err(error.into()),
                     Err(_) => {
+                        monitor.metrics.count_connection_error("IDLE_TIMEOUT");
                         writer
                             .write_all(
                                 format!(
@@ -690,26 +747,60 @@ fn decode_line(line: Vec<u8>) -> io::Result<ReadLine> {
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
-/// Formats a wire error response as `ERR <CODE> <message>`, where `code` is a stable,
-/// machine-readable identifier (see each crate's `code()` method) and `message` is the
-/// human-readable [`std::fmt::Display`] text.
-fn err(code: &str, message: impl std::fmt::Display) -> String {
-    format!("ERR {code} {message}")
+/// An error response, shown as `ERR <CODE> <message>`.
+#[derive(Debug)]
+struct Refusal {
+    /// A stable, machine-readable identifier. See each crate's `code()` method.
+    code: &'static str,
+    /// The human-readable [`Display`] text.
+    message: String,
 }
 
-async fn execute(input: &str, services: &Services) -> String {
+impl Refusal {
+    fn new(code: &'static str, message: impl Display) -> Self {
+        Self {
+            code,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ERR {} {}", self.code, self.message)
+    }
+}
+
+/// Executes a request and records how long that took and whether it failed.
+async fn execute_monitored(input: &str, services: &Services) -> String {
+    let started = Instant::now();
+    let command = parse(input);
+    let kind = RequestKind::from(&command);
+    let metrics = &services.monitor.metrics;
+    let request = metrics.request(kind);
+    let result = {
+        let _running = request.running.enter();
+        match command {
+            Ok(command) => execute(command, services).await,
+            Err(error) => Err(Refusal::new(error.code(), error)),
+        }
+    };
+    request.duration.record(started.elapsed());
+    result.unwrap_or_else(|refusal| {
+        metrics.count_error(kind, refusal.code);
+        refusal.to_string()
+    })
+}
+
+async fn execute(command: Command, services: &Services) -> Result<String, Refusal> {
     let Services {
         engine,
         queue,
         queries,
+        ..
     } = services;
-    let command = match parse(input) {
-        Ok(command) => command,
-        Err(error) => return err(error.code(), error),
-    };
-
     match command {
-        Command::Ping => "PONG".to_owned(),
+        Command::Ping => Ok("PONG".to_owned()),
         Command::Write {
             series,
             timestamp,
@@ -727,28 +818,29 @@ async fn execute(input: &str, services: &Services) -> String {
             commit(write, queue).await
         }
         Command::Range { series, start, end } => {
-            match read_range(engine, &series, start, end).await {
-                Ok(points) => {
-                    let body = points
-                        .iter()
-                        .map(|point| format!("{} {}", point.timestamp, point.value))
-                        .collect::<Vec<_>>()
-                        .join(";");
-                    format!("POINTS {} {body}", points.len())
-                }
-                Err(error) => err(error.code(), error),
-            }
+            let points = read_range(engine, &series, start, end)
+                .await
+                .map_err(|error| Refusal::new(error.code(), error))?;
+            let body = points
+                .iter()
+                .map(|point| format!("{} {}", point.timestamp, point.value))
+                .collect::<Vec<_>>()
+                .join(";");
+            Ok(format!("POINTS {} {body}", points.len()))
         }
         Command::Query(query) => queries.answer(query, Answer::Result).await,
         Command::Explain(query) => queries.answer(query, Answer::Explanation).await,
-        Command::Info => format!(
-            "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} segments={} points={}",
-            engine.metric_count(),
-            engine.series_count(),
-            engine.memory_bytes(),
-            engine.disk_segment_count(),
-            engine.point_count()
-        ),
+        Command::Info => {
+            let status = engine.status();
+            Ok(format!(
+                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} metrics={} series={} memory_bytes={} segments={} points={}",
+                status.metrics,
+                status.series,
+                status.memory_bytes,
+                status.disk_segments,
+                status.points
+            ))
+        }
     }
 }
 
@@ -770,15 +862,16 @@ async fn read_range(
 
 /// Waits until a write is durable. A write that could not be prepared is refused on its own, so it
 /// never affects the other writes it would have been grouped with.
-async fn commit(write: Result<PreparedWrite, EngineError>, queue: &WriteQueue) -> String {
-    let write = match write {
-        Ok(write) => write,
-        Err(error) => return err(error.code(), error),
-    };
-    match queue.commit(write).await {
-        Ok(()) => "OK".to_owned(),
-        Err(error) => err(error.code(), error),
-    }
+async fn commit(
+    write: Result<PreparedWrite, EngineError>,
+    queue: &WriteQueue,
+) -> Result<String, Refusal> {
+    let write = write.map_err(|error| Refusal::new(error.code(), error))?;
+    queue
+        .commit(write)
+        .await
+        .map_err(|error| Refusal::new(error.code(), error))?;
+    Ok("OK".to_owned())
 }
 
 #[cfg(test)]
@@ -800,6 +893,7 @@ mod tests {
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:7000".to_owned()),
                 data_dir: Some(PathBuf::from("/config")),
+                status_listen: Some("127.0.0.1:7001".to_owned()),
                 no_banner: Some(true),
                 max_connections: Some(10),
                 max_request_bytes: Some(100),
@@ -820,6 +914,7 @@ mod tests {
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:8000".to_owned()),
                 data_dir: Some(PathBuf::from("/env")),
+                status_listen: Some("127.0.0.1:8001".to_owned()),
                 no_banner: Some(false),
                 max_connections: Some(20),
                 max_request_bytes: Some(200),
@@ -840,6 +935,7 @@ mod tests {
             ServerConfigOverrides {
                 listen: Some("127.0.0.1:9000".to_owned()),
                 data_dir: None,
+                status_listen: None,
                 no_banner: Some(true),
                 max_connections: None,
                 max_request_bytes: Some(300),
@@ -864,6 +960,7 @@ mod tests {
             ServerConfig {
                 listen: "127.0.0.1:9000".to_owned(),
                 data_dir: PathBuf::from("/env"),
+                status_listen: Some("127.0.0.1:8001".to_owned()),
                 no_banner: true,
                 limits: ServerLimits {
                     max_connections: 20,

@@ -20,4 +20,5 @@ Copy [the template](template.md) to the next number.
 - [0003: Labels in commands and the log](0003-labels.md)
 - [0004: Merging segments](0004-merging-segments.md)
 - [0005: Serving queries](0005-serving-queries.md)
+- [0006: Health and metrics](0006-health-and-metrics.md)
 

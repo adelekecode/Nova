@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 nova-engine.workspace = true
+nova-metrics.workspace = true
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true

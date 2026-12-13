@@ -110,8 +110,8 @@ Build the measurement system before optimizing the engine.
 - [ ] Soak tests lasting hours and days
 - [ ] Flamegraph and allocation profiling scripts
 - [x] Machine-readable benchmark results and regression thresholds
-- [ ] Internal metrics for commands, errors, queue depth, WAL latency, memory, and disk activity
-- [ ] Health, readiness, and diagnostics endpoints
+- [x] Internal metrics for commands, errors, queue depth, WAL latency, memory, and disk activity
+- [x] Health, readiness, and diagnostics endpoints
 
 **Exit criteria**
 
@@ -253,7 +253,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] HTTP ingestion and query API
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset
-- [ ] OpenMetrics exposition for Nova internals
+- [x] OpenMetrics exposition for Nova internals
 - [ ] Import/export tools for CSV and line-oriented formats
 - [ ] Rust client with connection pooling, batching, retries, and timeouts
 - [ ] Go, Python, Java, and TypeScript clients based on demonstrated demand

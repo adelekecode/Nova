@@ -5,6 +5,7 @@ members = [
     "crates/compression",
     "crates/engine",
     "crates/index",
+    "crates/metrics",
     "crates/protocol",
     "crates/query",
     "crates/replication",
@@ -31,6 +32,7 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 nova-compression = { path = "crates/compression" }
 nova-engine = { path = "crates/engine" }
 nova-index = { path = "crates/index" }
+nova-metrics = { path = "crates/metrics" }
 nova-protocol = { path = "crates/protocol" }
 nova-query = { path = "crates/query" }
 nova-server = { path = "crates/server" }
