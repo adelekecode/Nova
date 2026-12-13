@@ -11,9 +11,9 @@ use std::{
 };
 
 use criterion::{
-    BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+    BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use nova_engine::Engine;
+use nova_engine::{Durability, Engine, EngineOptions, PreparedWrite};
 use nova_protocol::parse;
 use nova_storage::{WalFrame, WalRecord};
 use nova_types::{Point, SeriesKey};
@@ -142,12 +142,53 @@ fn engine_writes(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// What the single writer does for groups of writes when it doesn't wait for the disk. This is the most
+/// that one of them can store, whatever the number of clients.
+fn single_writer(criterion: &mut Criterion) {
+    const SERIES: usize = 64;
+    let mut group = criterion.benchmark_group("engine/unsafe_commit");
+    for (writes, points) in [(1, 1), (64, 1), (1_024, 1), (64, 37)] {
+        group.throughput(Throughput::Elements(writes * points));
+        group.bench_function(
+            BenchmarkId::from_parameter(format!("{writes}_writes_of_{points}")),
+            |bencher| {
+                let directory = scratch_directory();
+                let options = EngineOptions {
+                    durability: Durability::Unsafe,
+                    ..EngineOptions::default()
+                };
+                let engine = Engine::open_with_options(directory.path(), options).unwrap();
+                let series: Vec<SeriesKey> = (0..SERIES)
+                    .map(|index| format!("bench.{index:03}").parse().unwrap())
+                    .collect();
+                let mut timestamps = 0..;
+                // Connections prepare their writes themselves.
+                let mut prepare = || {
+                    let write = |series: &SeriesKey| {
+                        let points = timestamps.by_ref().take(usize::try_from(points).unwrap());
+                        let points = points.map(|time| (series.clone(), Point::new(time, 42.5)));
+                        PreparedWrite::batch(points).unwrap()
+                    };
+                    let series = series.iter().cycle().take(usize::try_from(writes).unwrap());
+                    series.map(write).collect()
+                };
+                bencher.iter_batched(
+                    &mut prepare,
+                    |writes| engine.commit(writes).unwrap(),
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = write_path;
     config = Criterion::default()
         .sample_size(50)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(5));
-    targets = cpu_stages, log_stages, engine_writes
+    targets = cpu_stages, log_stages, engine_writes, single_writer
 }
 criterion_main!(write_path);

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"><title>Write speed and waiting time for 1, 16, and 64 clients</title>
+<text x="0" y="24" font-size="22" font-weight="650" text-anchor="start" fill="#191919">More clients, more speed, and the same short wait</text>
+<rect x="0" y="47" width="13" height="13" rx="3" fill="#257de0"/>
+<text x="21" y="59" font-size="15" font-weight="400" text-anchor="start" fill="#191919">Group (default): waiting writes share a disk sync</text>
+<rect x="400" y="47" width="13" height="13" rx="3" fill="#b3b3b3"/>
+<text x="421" y="59" font-size="15" font-weight="400" text-anchor="start" fill="#191919">Always: a disk sync for every write</text>
+<text x="0" y="104" font-size="16" font-weight="650" text-anchor="start" fill="#191919">Writes confirmed per second</text>
+<path d="M88 122V350" stroke="#b8b8b8" stroke-width="1"/>
+<text x="88" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">0</text>
+<path d="M163 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="163" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">2,000</text>
+<path d="M238 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="238" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">4,000</text>
+<path d="M313 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="313" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">6,000</text>
+<path d="M388 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="388" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">8,000</text>
+<text x="76" y="163" font-size="15" font-weight="400" text-anchor="end" fill="#191919">1 client</text>
+<path fill="#257de0" d="M88 132h4.18a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="104.183" y="149" font-size="15" font-weight="650" text-anchor="start" fill="#191919">218</text>
+<path fill="#b3b3b3" d="M88 158h3.65a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="103.65" y="175" font-size="15" font-weight="400" text-anchor="start" fill="#191919">204</text>
+<text x="76" y="239" font-size="15" font-weight="400" text-anchor="end" fill="#191919">16 clients</text>
+<path fill="#257de0" d="M88 208h71.60a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="171.6" y="225" font-size="15" font-weight="650" text-anchor="start" fill="#191919">2,016</text>
+<path fill="#b3b3b3" d="M88 234h4.09a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="104.093" y="251" font-size="15" font-weight="400" text-anchor="start" fill="#191919">216</text>
+<text x="76" y="315" font-size="15" font-weight="400" text-anchor="end" fill="#191919">64 clients</text>
+<path fill="#257de0" d="M88 284h290.24a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="390.24" y="301" font-size="15" font-weight="650" text-anchor="start" fill="#191919">7,846</text>
+<path fill="#b3b3b3" d="M88 310h4.21a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H88Z"/>
+<text x="104.213" y="327" font-size="15" font-weight="400" text-anchor="start" fill="#191919">219</text>
+<text x="500" y="104" font-size="16" font-weight="650" text-anchor="start" fill="#191919">Typical wait in milliseconds</text>
+<path d="M588 122V350" stroke="#b8b8b8" stroke-width="1"/>
+<text x="588" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">0</text>
+<path d="M688 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="688" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">100</text>
+<path d="M788 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="788" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">200</text>
+<path d="M888 122V350" stroke="#e6e6e6" stroke-width="1"/>
+<text x="888" y="372" font-size="13" font-weight="400" text-anchor="middle" fill="#666666">300</text>
+<text x="576" y="163" font-size="15" font-weight="400" text-anchor="end" fill="#191919">1 client</text>
+<path fill="#257de0" d="M588 132h0.89a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="600.888" y="149" font-size="15" font-weight="650" text-anchor="start" fill="#191919">5</text>
+<path fill="#b3b3b3" d="M588 158h0.99a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="600.985" y="175" font-size="15" font-weight="400" text-anchor="start" fill="#191919">5</text>
+<text x="576" y="239" font-size="15" font-weight="400" text-anchor="end" fill="#191919">16 clients</text>
+<path fill="#257de0" d="M588 208h3.96a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="603.96" y="225" font-size="15" font-weight="650" text-anchor="start" fill="#191919">8</text>
+<path fill="#b3b3b3" d="M588 234h71.99a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="671.985" y="251" font-size="15" font-weight="400" text-anchor="start" fill="#191919">76</text>
+<text x="576" y="315" font-size="15" font-weight="400" text-anchor="end" fill="#191919">64 clients</text>
+<path fill="#257de0" d="M588 284h3.95a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="603.952" y="301" font-size="15" font-weight="650" text-anchor="start" fill="#191919">8</text>
+<path fill="#b3b3b3" d="M588 310h288.01a4.00 4 0 0 1 4.00 4v16a4.00 4 0 0 1 -4.00 4H588Z"/>
+<text x="888.006" y="327" font-size="15" font-weight="400" text-anchor="start" fill="#191919">292</text>
+</svg>

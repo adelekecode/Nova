@@ -3,6 +3,17 @@
 Nova is pre-alpha and does not yet publish supported release lines. Please do not use it for
 production or sensitive data.
 
+## What Nova doesn't protect against yet
+
+- There is no authentication or encryption. Anyone who can reach the port can read and write everything, so
+  keep it on `127.0.0.1` or a network that you trust. The same is true of the status address.
+- Files are not encrypted. Protect the data directory with file permissions.
+
+These are known and planned. Everything else is worth a report, for example a request or a damaged file that
+crashes the server, uses memory without a limit, or returns wrong data.
+
+## Reporting a vulnerability
+
 Do not open public issues for suspected vulnerabilities. Use GitHub's **Report a vulnerability**
 feature to submit a private security advisory to the maintainers. Include reproduction steps,
 affected versions or commits, impact, and any suggested mitigation.

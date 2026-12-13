@@ -6,6 +6,7 @@ path from one process to a distributed service.
 
 This roadmap is organized by capability and exit criteria rather than calendar promises. Versions
 may change as benchmarks and failure testing reveal better designs.
+[The plan for the second half](docs/SECOND_HALF_PLAN.md) divides what is still open into issues.
 
 ## North-star outcome
 
@@ -21,8 +22,8 @@ Nova should eventually provide:
 - An embeddable Rust engine and a simple standalone deployment
 
 Performance claims will only be published with reproducible hardware, datasets, configurations,
-competitor versions, and methodology. “Millions of points per second” is a goal to investigate,
-not a claim Nova makes today.
+competitor versions, and methodology. Nova stores millions of points per second today only with
+`unsafe` durability, batches, and simple data. Doing so with every write synchronized is a goal to investigate.
 
 ## Status legend
 
@@ -130,9 +131,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Segment sealing and immutable handoff
 - [~] Per-series and global memory accounting
 - [x] Backpressure rather than unbounded queues
-- [ ] Configurable durability modes: always-sync, group commit, and explicitly unsafe modes
+- [x] Configurable durability modes: always-sync, group commit, and an explicitly unsafe mode
 - [x] Group commit that shares each sync without adding a delay
-- [ ] Single logical command executor benchmarked against sharded alternatives
+- [x] Single logical command executor benchmarked against sharded alternatives
 - [ ] Background worker scheduling isolated from foreground latency
 
 **Exit criteria**

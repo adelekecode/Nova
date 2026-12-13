@@ -16,6 +16,9 @@ Nova has not had a release yet.
 - `QUERY` reads or aggregates every series of a metric that matches conditions on labels, such as
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
+- `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
+  share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
+  loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
 - `status_listen` sets an address that answers HTTP requests for `/health`, `/ready`, `/metrics`, and
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
@@ -50,6 +53,8 @@ Nova has not had a release yet.
 
 ### Changed
 
+- The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
+  `docs/OPERATIONS.md`.
 - A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.

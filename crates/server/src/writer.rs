@@ -5,10 +5,12 @@
 //! writer never waits for more writes to arrive, so grouping adds no delay of its own: a write
 //! waits for at most the group in progress and then its own, unless the queue holds more than one
 //! full group.
+//!
+//! With [`Durability::Always`], every write is a group of its own.
 
 use std::{fmt, sync::Arc};
 
-use nova_engine::{EngineError, PreparedWrite};
+use nova_engine::{Durability, EngineError, PreparedWrite};
 use tokio::{
     sync::{mpsc, oneshot},
     task::{self, JoinHandle},
@@ -62,15 +64,19 @@ impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
     pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let max_writes = match engine.durability() {
+            Durability::Always => 1,
+            Durability::Group | Durability::Unsafe => MAX_GROUP_WRITES,
+        };
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
             let _stopped = ReportStopped(&monitor);
-            commit_groups(receiver, |writes| engine.commit(writes));
+            commit_groups(receiver, max_writes, |writes| engine.commit(writes));
         });
         (Self { sender }, writer)
     }
 
-    /// Waits until a write is durable and visible.
+    /// Waits until a write is visible, and durable unless the mode is [`Durability::Unsafe`].
     pub async fn commit(&self, write: PreparedWrite) -> Result<(), CommitError> {
         let (reply, result) = oneshot::channel();
         self.sender
@@ -89,13 +95,14 @@ impl Drop for ReportStopped<'_> {
     }
 }
 
-/// Commits everything waiting in the queue as one group, until the queue is closed and empty.
+/// Commits everything waiting in the queue in groups, until the queue is closed and empty.
 fn commit_groups(
     mut queue: mpsc::Receiver<QueuedWrite>,
+    max_writes: usize,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<(), EngineError>>, EngineError>,
 ) {
     let mut group = Vec::new();
-    while queue.blocking_recv_many(&mut group, MAX_GROUP_WRITES) > 0 {
+    while queue.blocking_recv_many(&mut group, max_writes) > 0 {
         let (writes, replies): (Vec<_>, Vec<_>) = group
             .drain(..)
             .map(|queued| (queued.write, queued.reply))
@@ -144,7 +151,7 @@ mod tests {
         let (queue, replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut groups = Vec::new();
 
-        commit_groups(queue, |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             groups.push(writes.len());
             Ok(writes.iter().map(|_| Ok(())).collect())
         });
@@ -160,7 +167,7 @@ mod tests {
         let (queue, mut replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut failures = 1;
 
-        commit_groups(queue, |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
@@ -177,7 +184,7 @@ mod tests {
     #[test]
     fn a_refused_write_does_not_affect_the_rest_of_its_group() {
         let (queue, mut replies) = queue_writes(3);
-        commit_groups(queue, |_| {
+        commit_groups(queue, MAX_GROUP_WRITES, |_| {
             Ok(vec![Ok(()), Err(EngineError::InvalidRange), Ok(())])
         });
         let refused = replies

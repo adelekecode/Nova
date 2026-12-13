@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use nova_engine::{Engine, EngineMetrics, EngineStatus};
+use nova_engine::{Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::{Command, ParseError};
 
@@ -147,6 +147,14 @@ impl Monitor {
                     status.memory_bytes, engine_limits.memory.total_bytes
                 ),
             );
+            line("durability", &engine.durability());
+            if engine.durability() == Durability::Unsafe {
+                let (age, limit) = (status.unsynced_for, engine.max_unsynced());
+                line(
+                    "unsynced_ms",
+                    &format_args!("{} of {}", age.as_millis(), limit.as_millis()),
+                );
+            }
             line("points", &status.points);
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
@@ -165,6 +173,10 @@ impl Monitor {
         }
         for (what, failure) in [
             ("the last write failed", &status.log_failure),
+            (
+                "acknowledged writes are not durable, and new ones are refused",
+                &status.sync_failure,
+            ),
             (
                 "points cannot be moved from memory to disk",
                 &status.checkpoint_failure,
@@ -212,8 +224,7 @@ impl Monitor {
 }
 
 const WRITER_STOPPED: &str = "the task that stores writes has ended; restart the server";
-const BACKGROUND_STOPPED: &str =
-    "the thread that moves points to disk has ended; restart the server";
+const BACKGROUND_STOPPED: &str = "a background thread has ended; restart the server";
 
 /// A kind of request, as it appears in metrics.
 #[derive(Clone, Copy, Debug)]
@@ -358,17 +369,17 @@ impl ServerMetrics {
 fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_points_written",
-        "Points that became durable.",
+        "Points that were stored and acknowledged.",
         metrics.points_written.get(),
     );
     text.histogram(
         "nova_log_append_duration_seconds",
-        "Time to write each group of writes to the log and synchronize it.",
+        "Time to write each group to the log, and to synchronize it unless the durability is unsafe.",
         &metrics.log_append_seconds,
     );
     text.histogram(
         "nova_log_append_writes",
-        "Writes in each group that was synchronized together.",
+        "Writes in each group that was stored together.",
         &metrics.log_append_writes,
     );
     text.counter(
@@ -380,6 +391,16 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_log_append_failures",
         "Groups of writes that could not be stored.",
         metrics.log_failures.get(),
+    );
+    text.histogram(
+        "nova_log_sync_duration_seconds",
+        "Time of each synchronization of writes that were acknowledged before it.",
+        &metrics.log_sync_seconds,
+    );
+    text.counter(
+        "nova_log_sync_failures",
+        "Failed attempts to synchronize writes that were acknowledged before.",
+        metrics.log_sync_failures.get(),
     );
     text.counter(
         "nova_memory_wait_seconds",
@@ -453,8 +474,14 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         "Size of the segments on disk.",
         status.disk_bytes,
     );
+    text.gauge(
+        "nova_unsynced_seconds",
+        "Age of the oldest acknowledged write that losing power would undo.",
+        status.unsynced_for.as_secs_f64(),
+    );
     let failing = [
         ("log", status.log_failure.is_some()),
+        ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
     ];

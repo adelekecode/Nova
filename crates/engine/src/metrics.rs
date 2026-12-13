@@ -1,13 +1,16 @@
 //! What the engine reports about itself.
 
+use std::time::Duration;
+
 use nova_metrics::{Counter, Durations, Sizes, Stopwatch};
 
 /// What an engine counted and timed since it was opened. Replaying logs is not included.
 #[derive(Debug, Default)]
 pub struct EngineMetrics {
-    /// Points that became durable.
+    /// Points that were stored in the log and acknowledged.
     pub points_written: Counter,
-    /// Time to write each group of writes to the log and synchronize it.
+    /// Time to write each group of writes to the log, and to synchronize it unless writes don't wait for
+    /// that.
     pub log_append_seconds: Durations,
     /// Writes in each group.
     pub log_append_writes: Sizes,
@@ -15,6 +18,10 @@ pub struct EngineMetrics {
     pub log_bytes: Counter,
     /// Groups of writes that could not be stored.
     pub log_failures: Counter,
+    /// Time of each synchronization of writes that were acknowledged before it.
+    pub log_sync_seconds: Durations,
+    /// Failed attempts to synchronize writes that were acknowledged before.
+    pub log_sync_failures: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time to write each segment from memory to disk.
@@ -50,11 +57,16 @@ pub struct EngineStatus {
     pub disk_segments: usize,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
-    /// Whether the thread that moves points to disk is running. If it has ended, memory fills up and
-    /// writes are refused until the engine is opened again.
+    /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Unsafe`]
+    /// has such writes.
+    pub unsynced_for: Duration,
+    /// Whether the background threads are running. If the one that moves points to disk has ended,
+    /// memory fills up and writes are refused until the engine is opened again.
     pub is_background_running: bool,
     /// Why the last group of writes could not be stored, unless a later one was.
     pub log_failure: Option<String>,
+    /// Why acknowledged writes could not be synchronized, until that succeeds.
+    pub sync_failure: Option<String>,
     /// Why points could not be moved from memory to disk, until that succeeds.
     pub checkpoint_failure: Option<String>,
     /// Why segments could not be merged, until that succeeds. Damage to a segment stays here until the
@@ -66,6 +78,7 @@ pub struct EngineStatus {
 #[derive(Clone, Debug, Default)]
 pub struct Failures {
     pub log: Option<String>,
+    pub sync: Option<String>,
     pub checkpoint: Option<String>,
     pub merge: Option<String>,
 }

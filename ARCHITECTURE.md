@@ -25,7 +25,7 @@ client
   v
 TCP line protocol -> parser -> engine with a single writer
                                   |
-                                  +-> append + sync checksummed WAL
+                                  +-> append + sync checksummed WAL (sync later if unsafe)
                                   |
                                   +-> ordered in-memory series
 ```
@@ -102,9 +102,13 @@ receive -> parse -> validate -> resolve series -> append WAL -> memory segment -
                                                      seal and flush in background
 ```
 
-Durability modes will be explicit. The safest mode synchronizes before acknowledgment; group
-commit may trade a bounded amount of latency for higher throughput. Unsafe modes, if offered,
-will be named and documented as such.
+Writes are synchronized before they are acknowledged, either each on its own (`always`) or in groups
+(`group`, the default). With `unsafe`, they are acknowledged first and synchronized by a background thread,
+and losing power can undo the last second of them. [RFC 0007](docs/rfcs/0007-durability-modes.md) describes
+what each mode guarantees, also when the disk is slow or fails.
+
+There is one writer. Splitting writes among several logs was measured and is slower, because their
+synchronizations compete for the disk ([decision 0002](docs/adr/0002-single-writer.md)).
 
 ## Read path
 
@@ -190,7 +194,8 @@ points it held: an earlier value for the same timestamp becomes visible again.
 
 Power loss during a synchronization can persist parts of an unacknowledged group out of order. That
 can look the same as a damaged frame, so Nova stops rather than guess, and the log needs a repair
-even though no acknowledged write was lost.
+even though no acknowledged write was lost. With the durability `unsafe`, this can also affect writes that
+were acknowledged but not synchronized.
 
 The target recovery chain is:
 
