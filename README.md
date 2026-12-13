@@ -159,6 +159,43 @@ See the complete [development roadmap](ROADMAP.md), [architecture](ARCHITECTURE.
 
 ## Quick start
 
+Nova hasn't been released yet, so there is nothing to download. Both ways below build it from a copy of
+this repository.
+
+### With Docker
+
+This needs Docker with Compose, and no Rust. From the root of the repository, build Nova and start it:
+
+```bash
+docker compose up --detach --wait
+```
+
+The first build takes several minutes. The image contains `nova-cli` too:
+
+```bash
+docker compose exec nova nova-cli WRITE cpu.usage 1700000000000 42.5
+docker compose exec nova nova-cli RANGE cpu.usage 0 1800000000000
+```
+
+Data is kept in a volume. It is still there after `docker compose down` and the next start, unless you
+add `--volumes`, which **deletes it**. After changing or updating the code, add `--build` to the first
+command. To make `INFO` show the commit that the image was built from, build it with:
+
+```bash
+NOVA_COMMIT="$(git rev-parse HEAD)" docker compose build
+```
+
+> [!CAUTION]
+> Nova has no password yet, so everyone who can connect can read and change all data. In a container it
+> has to listen on all of the container's addresses, or nothing outside could reach it. That is why
+> [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
+> Don't remove that address from `ports`. Docker opens ports past firewalls such as `ufw`.
+
+The process runs as a user without privileges (65532). If you replace the volume with a directory of your
+own, that user has to be able to write to it.
+
+### With Rust
+
 Nova currently requires Rust 1.90 or newer.
 
 Start the server:

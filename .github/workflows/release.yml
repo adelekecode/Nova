@@ -1,0 +1,153 @@
+# Builds the programs for a version tag and prepares a draft of the GitHub release. Someone has to publish
+# the draft. See docs/policies/releases.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Builds everything without preparing a release.
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - crates/server/build.rs
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: Version and changelog
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the tag and collect the changes
+        if: github.event_name == 'push'
+        run: |
+          if [[ "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $VERSION"
+            exit 1
+          fi
+          awk -v version="$VERSION" '/^## / { found = ($2 == version); next } found' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for version $VERSION"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+
+  build:
+    name: Build for ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Programs run on systems with the same C library or a newer one, so build with an old one.
+          # Keep the version of Rust the same as in rust-toolchain.toml.
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+            container: rust:1.90.0-bullseye
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: rust:1.90.0-bullseye
+          # The last kind of runner with an Intel processor. GitHub plans to remove it in late 2027.
+          - platform: macos-amd64
+            runner: macos-15-intel
+          - platform: macos-arm64
+            runner: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+      NOVA_COMMIT: ${{ github.sha }}
+      PACKAGE: nova-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      # Without a cache, so that nothing from another run can end up in a release.
+      - run: cargo build --release --locked -p nova-server -p nova-cli
+      - name: Pack
+        run: |
+          mkdir "$PACKAGE"
+          cp target/release/nova-server target/release/nova-cli LICENSE README.md CHANGELOG.md "$PACKAGE"
+          tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+          rm -r "$PACKAGE"
+      - name: Start the packed server and ask for its version
+        run: |
+          tar -xzf "$PACKAGE.tar.gz"
+          "$PACKAGE/nova-server" --data-dir "$RUNNER_TEMP/data" &
+          server=$!
+          for _ in {1..30}; do
+            if "$PACKAGE/nova-cli" PING > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          info=$("$PACKAGE/nova-cli" --raw INFO)
+          echo "$info"
+          kill -TERM "$server"
+          wait "$server"
+          [[ "$info" == "INFO version=$VERSION git=${NOVA_COMMIT:0:8} "* ]]
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nova-*
+          merge-multiple: true
+      - name: Calculate
+        run: |
+          sha256sum nova-*.tar.gz | tee SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  draft:
+    name: Draft of the GitHub release
+    if: github.event_name == 'push'
+    needs: checksums
+    runs-on: ubuntu-latest
+    # The only job that can change the repository. It runs no code from it.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create
+        run: |
+          gh release create "$GITHUB_REF_NAME" nova-*.tar.gz SHA256SUMS \
+            --draft --verify-tag --title "Nova ${GITHUB_REF_NAME#v}" --notes-file notes.md
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}

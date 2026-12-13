@@ -8,6 +8,8 @@ Nova has not had a release yet.
 
 ### Added
 
+- A `Dockerfile` and a Compose example build and start Nova without Rust. The process doesn't run as
+  root, data is kept in a volume, and the port is only open on the local machine.
 - Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands
   and databases without labels work as before. Once labels are written, earlier builds refuse to open the
   database, and **must not be used to repair it**.
@@ -41,7 +43,8 @@ Nova has not had a release yet.
 - Limits on connections, request size, metric names, and idle time.
 - Server settings from a TOML file, environment variables, and command-line options, in increasing
   order of precedence.
-- `INFO` and the startup banner show the version and commit that the server was built from.
+- `INFO` and the startup banner show the version and commit that the server was built from. Builds
+  without a `.git` directory can pass the commit in `NOVA_COMMIT`.
 - `nova-cli` has an interactive mode with command history, colors, and tables.
 - `nova-bench` measures write throughput and latency.
 
