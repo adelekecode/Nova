@@ -43,7 +43,7 @@ export function startPostgres(directory, port) {
 }
 
 /** Starts the server and waits until it answers. `log` is called with everything it says. */
-export async function startServer({ port, webUrl, databaseUrl, data, githubPort, log }) {
+export async function startServer({ port, webUrl, databaseUrl, data, githubPort, settings = {}, log }) {
   const program = process.env.CONSOLE_SERVER ?? join(server, "target/debug/nova-console");
   const child = spawn(program, {
     cwd: data, // Where there is no `.env`, so that nothing here can use real settings.
@@ -52,6 +52,7 @@ export async function startServer({ port, webUrl, databaseUrl, data, githubPort,
       NOVA_SERVER: process.env.NOVA_SERVER ?? join(server, "../../target/release/nova-server"),
       DATA_DIR: join(data, "databases"), GITHUB_CLIENT_ID: "test-id", GITHUB_CLIENT_SECRET: "test-secret",
       GITHUB_URL: `http://127.0.0.1:${githubPort}`, GITHUB_API_URL: `http://127.0.0.1:${githubPort}`,
+      ...settings,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

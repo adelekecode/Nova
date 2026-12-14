@@ -9,7 +9,8 @@ Nova has not had a release yet.
 ### Added
 
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
-  it. [How to run and host it](nova-console/README.md)
+  it: in charts, as a table, and live while points arrive. An assistant writes queries from plain words.
+  [How to run and host it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as

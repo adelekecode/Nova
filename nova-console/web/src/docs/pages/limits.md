@@ -45,5 +45,6 @@ After a pause, twice as many requests can come at once. Beyond that, the answer 
 | Reading | It can look at {{limits.query_points_read}} points |
 | Answer | It can have {{limits.query_points_returned}} points |
 | Time | It can take {{limits.query_ms}} |
+| The assistant | {{limits.assistant_questions}} questions a day for each account |
 
 A question that needs more is refused. It is never answered in part without telling you. To make one smaller, ask for a shorter time, use [a filter](filters), or take [longer steps](time#choose-a-step).

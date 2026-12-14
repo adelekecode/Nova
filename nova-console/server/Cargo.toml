@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
 deadpool-postgres = "0.15"
 dotenvy = "0.15"

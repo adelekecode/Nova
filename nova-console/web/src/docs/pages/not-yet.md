@@ -10,7 +10,7 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 
 | Missing | What it means for you |
 | --- | --- |
-| Backups | To keep a copy of every point, ask for them with your own program and store them. **Download as CSV** in [Explore](charts#take-it-with-you) only saves the values of the chart. |
+| Backups | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
 | Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. |
 | Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. |
 | Alerts | Nova doesn't send you a message. The [overview](charts#when-is-a-series-silent) shows which series stopped, but only while you look. |

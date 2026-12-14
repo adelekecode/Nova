@@ -81,7 +81,8 @@ pub enum Access {
     Full,
 }
 
-pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<Answer> {
+/// Reads a command, and returns it with all times as numbers.
+fn read(text: &str) -> ApiResult<(String, Command)> {
     if text.len() > 16 * 1024 || text.chars().any(char::is_control) {
         return Err(ApiError::invalid(
             "A command is one line of at most 16 KiB.",
@@ -89,6 +90,27 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
     }
     let text = with_absolute_times(text, time::now());
     let command = nova_protocol::parse(&text)?;
+    Ok((text, command))
+}
+
+/// Says what is wrong with a command, without running it. Those that change something count as wrong.
+pub fn check_reading(text: &str) -> ApiResult<()> {
+    match read(text)?.1 {
+        Command::Query(_)
+        | Command::Range { .. }
+        | Command::List(_)
+        | Command::Top(_)
+        | Command::Info
+        | Command::Memory(_)
+        | Command::Explain(_)
+        | Command::Ping
+        | Command::Retention(RetentionCommand::List) => Ok(()),
+        _ => Err(ApiError::invalid("Only commands that read are allowed.")),
+    }
+}
+
+pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<Answer> {
+    let (text, command) = read(text)?;
     let started = Instant::now();
     let result = match command {
         Command::Query(query) => {
@@ -458,8 +480,9 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
             ));
         }
     }
-    let count = points.len();
+    let (count, copy) = (points.len(), instance.live.copy(&points));
     instance.client.write_many(points).await?;
+    instance.live.send(copy);
     instance
         .points_written
         .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);

@@ -73,6 +73,7 @@ pub async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResu
     Ok(Json(json!({
         "user": user,
         "can_sign_in": app.config.github.is_some(),
+        "has_assistant": app.config.claude.is_some(),
         "limits": LIMITS,
     })))
 }

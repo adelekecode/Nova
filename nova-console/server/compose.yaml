@@ -16,6 +16,7 @@ services:
       WEB_URL: ${WEB_URL:-http://localhost:4400}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     ports:
       # Only for this machine. Without the address, everybody in the same network could reach it.
       - "127.0.0.1:4401:4401"

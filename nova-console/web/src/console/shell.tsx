@@ -11,6 +11,7 @@ import { Palette } from "./palette.tsx";
 export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
   ["explore", "Explore", "explore"],
+  ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],
   ["settings", "Settings", "settings"],

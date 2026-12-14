@@ -319,25 +319,49 @@ pub async fn metrics(
     ))
 }
 
+#[derive(Serialize)]
+pub struct Label {
+    pub name: String,
+    pub values: Vec<String>,
+    pub has_more: bool,
+}
+
 /// The labels of a metric with their values, for choosing from.
 pub async fn labels(
     State(app): State<Arc<App>>,
     user: User,
     Path((id, metric)): Path<(Uuid, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<Vec<Label>>> {
     let instance = find_running(&app, &user, id).await?;
     let metric = nova_types::MetricName::new(metric).map_err(|_| ApiError::not_found())?;
+    Ok(Json(labels_of(&instance, metric.as_str(), 32, 200).await?))
+}
+
+/// At most this many labels, and values of each. `metric` has to be a valid name.
+pub async fn labels_of(
+    instance: &Instance,
+    metric: &str,
+    most_labels: usize,
+    most_values: usize,
+) -> ApiResult<Vec<Label>> {
     let list = async |command: String| -> ApiResult<_> {
         let answer = instance.ask(&command).await?;
         let list = nova_protocol::parse_list(&answer);
         Ok(list.map_err(|_| anyhow::anyhow!("Nova answered LIST in an unknown form"))?)
     };
     let mut labels = Vec::new();
-    for name in list(format!("LIST LABELS {metric} LIMIT 32")).await?.names {
-        let values = list(format!("LIST VALUES {name} {metric} LIMIT 200")).await?;
-        labels.push(json!({ "name": name, "values": values.names, "has_more": values.has_more }));
+    for name in list(format!("LIST LABELS {metric} LIMIT {most_labels}"))
+        .await?
+        .names
+    {
+        let found = list(format!("LIST VALUES {name} {metric} LIMIT {most_values}")).await?;
+        labels.push(Label {
+            name,
+            values: found.names,
+            has_more: found.has_more,
+        });
     }
-    Ok(Json(json!(labels)))
+    Ok(labels)
 }
 
 pub async fn query(

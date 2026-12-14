@@ -42,7 +42,7 @@ export default defineConfig(({ mode }) => {
       port: 4400, strictPort: true,
       // The docs show the repository's own documents.
       fs: { allow: [".", "../../docs", "../../clients", "../../crates/client", "../../README.md"] },
-      proxy: { "/api": origin, "/auth": origin },
+      proxy: { "/api": { target: origin, changeOrigin: true, ws: true }, "/auth": origin },
     },
   };
 });

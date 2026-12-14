@@ -1,4 +1,4 @@
-Nova has a short language of its own. The console shows the command behind every chart, its **Query** page runs any that you type, and programs can send one too.
+Nova has a short language of its own. The console shows the command behind every chart, its [**Query** page](query-data) runs any that you type or describe in your own words, and programs can send one too.
 
 ## Send a command
 

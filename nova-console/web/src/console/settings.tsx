@@ -4,12 +4,30 @@ import { call, messageOf } from "../lib/api.ts";
 import { date } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
-import { Button, CopyButton, Dialog, Field, Problem, StateLabel } from "../ui/basics.tsx";
+import {
+  Button,
+  CopyButton,
+  Dialog,
+  Field,
+  Problem,
+  StateLabel,
+} from "../ui/basics.tsx";
 import { Page, PageHeader, useDatabase } from "./shell.tsx";
 
-const Row = ({ title, text, children }: { title: string; text: ReactNode; children: ReactNode }) => (
+const Row = ({
+  title,
+  text,
+  children,
+}: {
+  title: string;
+  text: ReactNode;
+  children: ReactNode;
+}) => (
   <section className="grid items-start gap-x-12 gap-y-4 border-t border-line p-6 first:border-0 sm:p-7 md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)]">
-    <div><h2 className="title text-lg">{title}</h2><p className="mt-1 text-sm text-muted">{text}</p></div>
+    <div>
+      <h2 className="title text-lg">{title}</h2>
+      <p className="mt-1 text-sm text-muted">{text}</p>
+    </div>
     <div className="md:justify-self-end">{children}</div>
   </section>
 );
@@ -27,7 +45,11 @@ export function SettingsPage() {
   const act = async (what: "name" | "state", work: () => Promise<unknown>) => {
     setBusy(what);
     setError(undefined);
-    try { await work(); } catch (error) { setError(error); }
+    try {
+      await work();
+    } catch (error) {
+      setError(error);
+    }
     databases.reload();
     setBusy(undefined);
   };
@@ -38,31 +60,89 @@ export function SettingsPage() {
   return (
     <Page className="max-w-[56rem]">
       <PageHeader title="Settings" />
-      {Boolean(error) && <div className="mb-5"><Problem>{messageOf(error)}</Problem></div>}
+      {Boolean(error) && (
+        <div className="mb-5">
+          <Problem>{messageOf(error)}</Problem>
+        </div>
+      )}
       <div className="rounded-xl border border-line bg-surface">
         <Row title="Name" text="Only for you. Programs don't use it.">
           <form onSubmit={rename} className="flex items-center gap-2">
-            <input aria-label="Name" value={name} onChange={(event) => setName(event.target.value)} maxLength={60} required className="h-9.5 w-full min-w-0 rounded-md border border-line-strong bg-surface px-3 text-base sm:text-[15px] md:w-60" />
-            <Button type="submit" look="quiet" isBusy={busy === "name"} disabled={!name.trim() || name.trim() === database.name}>Save</Button>
+            <input
+              aria-label="Name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              maxLength={60}
+              required
+              className="h-9.5 w-full min-w-0 rounded-md border border-line-strong bg-surface px-3 text-base sm:text-[15px] md:w-60"
+            />
+            <Button
+              type="submit"
+              look="quiet"
+              isBusy={busy === "name"}
+              disabled={!name.trim() || name.trim() === database.name}
+            >
+              Save
+            </Button>
           </form>
         </Row>
-        <Row title="State" text={isOn ? "A stopped database keeps its data, but programs can't write or ask." : database.problem ?? "Its data is kept. Start it to write and ask again."}>
+        <Row
+          title="State"
+          text={
+            isOn
+              ? "A stopped database keeps its data, but programs can't write or ask."
+              : (database.problem ??
+                "Its data is kept. Start it to write and ask again.")
+          }
+        >
           <div className="flex items-center gap-4">
             <StateLabel state={database.state} />
-            <Button look="quiet" icon={isOn ? "stop" : "play"} isBusy={busy === "state"} onClick={() => act("state", () => call("POST", `/databases/${database.id}/${isOn ? "stop" : "start"}`))}>{isOn ? "Stop" : "Start"}</Button>
+            <Button
+              look="quiet"
+              icon={isOn ? "stop" : "play"}
+              isBusy={busy === "state"}
+              onClick={() =>
+                act("state", () =>
+                  call(
+                    "POST",
+                    `/databases/${database.id}/${isOn ? "stop" : "start"}`,
+                  ),
+                )
+              }
+            >
+              {isOn ? "Stop" : "Start"}
+            </Button>
           </div>
         </Row>
         <Row title="History" text="Older points are removed by themselves.">
-          <span className="figures text-sm font-semibold">{session!.limits.retention_ms / 86_400_000} days</span>
+          <span className="figures text-sm font-semibold">
+            {session!.limits.retention_ms / 86_400_000} days
+          </span>
         </Row>
         <Row title="About" text={`Created on ${date(database.created_at)}.`}>
-          <div className="flex items-center gap-1"><code className="font-mono text-[12px] break-all text-muted">{database.id}</code><CopyButton look="icon" label="Copy the ID" text={database.id} /></div>
+          <div className="flex items-center gap-1">
+            <code className="font-mono text-[12px] break-all text-muted">
+              {database.id}
+            </code>
+            <CopyButton look="icon" label="Copy the ID" text={database.id} />
+          </div>
         </Row>
-        <Row title="Delete" text="Removes the database with all of its points and keys. There is no backup.">
-          <Button look="danger" icon="trash" onClick={() => setDeleting(true)}>Delete database</Button>
+        <Row
+          title="Delete"
+          text="Removes the database with all of its points and keys. There is no backup."
+        >
+          <Button look="danger" icon="trash" onClick={() => setDeleting(true)}>
+            Delete database
+          </Button>
         </Row>
       </div>
-      <Dialog title="Delete database" isOpen={isDeleting} onClose={() => setDeleting(false)}><DeleteForm onCancel={() => setDeleting(false)} /></Dialog>
+      <Dialog
+        title="Delete database"
+        isOpen={isDeleting}
+        onClose={() => setDeleting(false)}
+      >
+        <DeleteForm onCancel={() => setDeleting(false)} />
+      </Dialog>
     </Page>
   );
 }
@@ -80,14 +160,44 @@ function DeleteForm({ onCancel }: { onCancel: () => void }) {
       await call("DELETE", `/databases/${database.id}`);
       navigate("/app");
       databases.reload();
-    } catch (error) { setError(error); setBusy(false); }
+    } catch (error) {
+      setError(error);
+      setBusy(false);
+    }
   };
   return (
     <form onSubmit={remove}>
-      <p className="mb-5 text-muted">All points and keys of <b className="font-semibold text-ink">{database.name}</b> are removed for good. This can't be undone.</p>
-      <Field label={`Type "${database.name}" to confirm`} value={typed} onChange={(event) => setTyped(event.target.value)} autoFocus autoComplete="off" spellCheck={false} />
-      {Boolean(error) && <div className="mt-4"><Problem>{messageOf(error)}</Problem></div>}
-      <div className="mt-6 flex justify-end gap-2"><Button look="quiet" onClick={onCancel}>Keep it</Button><Button type="submit" look="danger" isBusy={isBusy} disabled={typed !== database.name}>Delete for good</Button></div>
+      <p className="mb-5 text-muted">
+        All points and keys of{" "}
+        <b className="font-semibold text-ink">{database.name}</b> are removed
+        for good. This can't be undone.
+      </p>
+      <Field
+        label={`Type "${database.name}" to confirm`}
+        value={typed}
+        onChange={(event) => setTyped(event.target.value)}
+        autoFocus
+        autoComplete="off"
+        spellCheck={false}
+      />
+      {Boolean(error) && (
+        <div className="mt-4">
+          <Problem>{messageOf(error)}</Problem>
+        </div>
+      )}
+      <div className="mt-6 flex justify-end gap-2">
+        <Button look="quiet" onClick={onCancel}>
+          Keep it
+        </Button>
+        <Button
+          type="submit"
+          look="danger"
+          isBusy={isBusy}
+          disabled={typed !== database.name}
+        >
+          Delete for good
+        </Button>
+      </div>
     </form>
   );
 }
