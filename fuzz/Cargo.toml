@@ -43,6 +43,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "arguments"
+path = "fuzz_targets/arguments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "timeseries"
+path = "fuzz_targets/timeseries.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "wal_replay"
 path = "fuzz_targets/wal_replay.rs"
 test = false

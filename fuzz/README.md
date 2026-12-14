@@ -5,7 +5,10 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 
 | Target | Checks that |
 | --- | --- |
-| `protocol` | Parsing a request or a query result never panics, and what was read can be written and read again |
+| `protocol` | Parsing a request or a query result never panics, what was read can be written and read again, errors are short and harmless to a terminal, and those about a login say nothing of it |
+| `resp` | Requests of Redis clients are read the same in whatever pieces they arrive, and what is incomplete is only kept as long as it can become a request |
+| `arguments` | A command that arrives as separate arguments means the same as in one line, and no argument adds words to it |
+| `timeseries` | Parsing a time series command of Redis never panics, the result keeps the rules that the server relies on, and it can be written and read again |
 | `promql` | Reading a query of Prometheus never panics or exceeds its limits, and what was read can be written and read again |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
@@ -27,12 +30,18 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol`, `promql`, and `values` write small files for every input. Set `TMPDIR` to a memory-backed
-directory, such as `/dev/shm` on Linux, to make them much faster. On macOS, this creates one of 64 MB, and
-`hdiutil detach /Volumes/nova-fuzz` removes it again:
+All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, and `values` write small files for every
+input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
+macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
 
 ```bash
 diskutil erasevolume HFS+ nova-fuzz $(hdiutil attach -nomount ram://131072)
+```
+
+`protocol` and `resp` find much more with a list of words that mean something to them:
+
+```bash
+cargo +nightly fuzz run protocol -- -max_total_time=60 -dict=fuzz/dictionaries/protocol.dict
 ```
 
 CI runs every target for a few minutes each week and keeps any failing input as a build artifact. For
@@ -58,6 +67,12 @@ decoder behind them is reached too. There are two ways to do it:
 - `segment` and `index_snapshot` build a file that is mostly valid, change a few bytes, and only then
   compute the checksums. This reaches much deeper. If nothing was changed, the target also knows what the
   file has to contain.
+
+Text has a similar problem, since random text almost never spells a keyword. There are two ways to solve it:
+
+- `words` in `src/lib.rs` chooses most words from a list. `arguments` and `timeseries` use it.
+- `dictionaries/<name>.dict` has words that the fuzzer puts into the input. CI uses the file if there is one
+  with the name of the target.
 
 Before relying on a new target, remove a check from the code it tests, and see whether it notices.
 
