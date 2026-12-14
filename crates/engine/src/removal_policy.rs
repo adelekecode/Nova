@@ -1,14 +1,20 @@
-//! Chooses which segments on disk to remove expired points from.
+//! Chooses which segments on disk to remove expired and deleted points from.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
 
 use nova_storage::{Segment, SegmentSeries};
+use nova_types::SeriesKey;
 
-use crate::retention::Cutoffs;
+use crate::{
+    deletions::{Deletion, Deletions, Hidden, MAX_DELETIONS},
+    is_hidden,
+    retention::Cutoffs,
+};
 
 /// Once a point has been expired for this long, its segment is rewritten even if that frees little.
 pub const MAX_OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -16,7 +22,8 @@ pub const MAX_OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
 /// Finds out which segments are worth cleaning, with the same limits for all of them.
 ///
 /// Deleting a segment costs nothing, but rewriting one does. So a segment is only rewritten if at least
-/// as much is removed as is kept, or if a point in it has been expired for [`MAX_OVERDUE_MS`].
+/// as much is removed as is kept, or if a point in it has been expired for [`MAX_OVERDUE_MS`]. Deleted points
+/// wait for at most [`DUE_AFTER_MS`](crate::deletions::DUE_AFTER_MS).
 ///
 /// # Order
 ///
@@ -25,30 +32,50 @@ pub const MAX_OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
 /// value that had been replaced. So before anything is removed from a segment, the same time of the same
 /// series is removed from every older one, or at least in the same step. Whatever is still there is then
 /// always the newest value.
+///
+/// Deleted points don't need this. One that is still in an older segment stays hidden, because its deletion
+/// is kept until it is gone from every segment.
 pub struct Plan {
-    cutoffs: Cutoffs,
+    /// Not set if nothing can be removed now because it expired.
+    cutoffs: Option<Cutoffs>,
+    deletions: Arc<Deletions>,
+    now: i64,
     /// Kept from one step to the next, since looking at every series of a segment takes time.
     shares: HashMap<PathBuf, Share>,
 }
 
 impl Plan {
-    pub fn new(cutoffs: Cutoffs) -> Self {
+    pub fn new(cutoffs: Option<Cutoffs>, deletions: Arc<Deletions>, now: i64) -> Self {
         Self {
             cutoffs,
+            deletions,
+            now,
             shares: HashMap::new(),
         }
     }
 
-    pub const fn cutoffs(&self) -> &Cutoffs {
-        &self.cutoffs
+    pub const fn cutoffs(&self) -> Option<&Cutoffs> {
+        self.cutoffs.as_ref()
     }
 
-    /// Finds out how much of a segment has expired. Returns false if that was known already.
+    /// Returns the first timestamp of a series to keep.
+    fn cutoff_of(&self, key: &SeriesKey) -> i64 {
+        let cutoffs = self.cutoffs.as_ref();
+        cutoffs.map_or(i64::MIN, |cutoffs| cutoffs.of(key))
+    }
+
+    /// Returns a timestamp from which no point of any series has expired.
+    fn latest_cutoff(&self) -> i64 {
+        let cutoffs = self.cutoffs.as_ref();
+        cutoffs.map_or(i64::MIN, Cutoffs::latest)
+    }
+
+    /// Finds out how much of a segment has expired or was deleted. Returns false if that was known already.
     pub fn measure(&mut self, segment: &Segment) -> bool {
         if self.shares.contains_key(segment.path()) {
             return false;
         }
-        let share = Share::of(segment, &self.cutoffs);
+        let share = self.share_of(segment);
         self.shares.insert(segment.path().to_owned(), share);
         true
     }
@@ -68,6 +95,46 @@ impl Plan {
             }
         }
         whole
+    }
+
+    /// Returns how many points of a segment that can be deleted as a whole had expired, and how many were deleted.
+    pub fn points(&self, segment: &Segment) -> (u64, u64) {
+        let share = self.share(segment);
+        (share.expired_points, share.deleted_points)
+    }
+
+    /// Returns the position of the next segment to write again because of deleted points in it, or `None` if
+    /// that isn't worthwhile or possible for any. This doesn't depend on older segments.
+    pub fn next_deletion(
+        &self,
+        segments: &[Arc<Segment>],
+        blocked: &HashSet<PathBuf>,
+    ) -> Option<usize> {
+        // Room is needed for other deletions.
+        let are_many = self.deletions.len() >= MAX_DELETIONS / 2;
+        segments.iter().position(|segment| {
+            let share = self.share(segment);
+            let is_worthwhile = share.is_deletion_due
+                || (share.deleted_bytes > 0
+                    && share.deleted_bytes >= share.expired_bytes + share.kept_bytes)
+                || (are_many && !share.deletions.is_empty());
+            is_worthwhile && !blocked.contains(segment.path())
+        })
+    }
+
+    /// Returns the deletions that don't matter anymore, because every point that they apply to is gone from all
+    /// files. `first_log` is the first log that still has points which may be missing from the segments.
+    pub fn finished_deletions(&self, segments: &[Arc<Segment>], first_log: u64) -> HashSet<u64> {
+        let is_gone = |segment: &Arc<Segment>, deletion: &Deletion| {
+            let share = self.shares.get(segment.path());
+            !deletion.concerns(segment)
+                || share.is_some_and(|share| !share.deletions.contains(&deletion.id()))
+        };
+        let deletions = self.deletions.iter().filter(|deletion| {
+            !deletion.concerns_logs_from(first_log)
+                && segments.iter().all(|segment| is_gone(segment, deletion))
+        });
+        deletions.map(|deletion| deletion.id()).collect()
     }
 
     /// Returns the position of the next segment to write again, or `None` if that isn't worthwhile or
@@ -95,7 +162,7 @@ impl Plan {
                 .clone()
                 .all(|member| self.share(member).is_whole() || !blocked.contains(member.path()));
             let total = members.try_fold(Share::default(), |total, member| {
-                Some(total.plus(self.share(member)))
+                Some(total.plus(&self.share(member)))
             })?;
             if is_possible && total.is_worthwhile() {
                 return group.last().copied();
@@ -104,9 +171,65 @@ impl Plan {
         None
     }
 
-    fn share(&self, segment: &Segment) -> Share {
-        let share = self.shares.get(segment.path()).copied();
-        share.unwrap_or_default()
+    fn share(&self, segment: &Segment) -> Cow<'_, Share> {
+        let share = self.shares.get(segment.path());
+        share.map_or_else(Cow::default, Cow::Borrowed)
+    }
+
+    fn share_of(&self, segment: &Segment) -> Share {
+        let mut share = Share::default();
+        let mut deletions = self.deletions.iter();
+        let is_deleted_from = deletions.any(|deletion| deletion.concerns(segment));
+        // Most segments are too new.
+        let latest = self.latest_cutoff();
+        if !is_deleted_from && segment.span().is_none_or(|(first, _)| first >= latest) {
+            share.kept_bytes = segment.file_bytes();
+            return share;
+        }
+        for series in segment.series() {
+            let cutoff = self.cutoff_of(series.key());
+            let overdue = cutoff.saturating_sub(MAX_OVERDUE_MS);
+            let hidden = if is_deleted_from {
+                self.measure_deletions(segment, &series, &mut share)
+            } else {
+                Hidden::default()
+            };
+            for block in series.blocks(i64::MIN, i64::MAX) {
+                let stats = block.stats();
+                // One that is both can be removed like any deleted one.
+                if is_hidden(&hidden, &block) {
+                    share.deleted_bytes += block.file_bytes();
+                    share.deleted_points += u64::from(stats.count);
+                    continue;
+                }
+                if stats.end < cutoff {
+                    share.expired_bytes += block.file_bytes();
+                    share.expired_points += u64::from(stats.count);
+                } else {
+                    share.kept_bytes += block.file_bytes();
+                }
+                share.is_overdue |= stats.start < overdue;
+            }
+        }
+        share
+    }
+
+    /// Adds the deletions that can have points of a series in a segment, and returns what they hide.
+    fn measure_deletions(
+        &self,
+        segment: &Segment,
+        series: &SegmentSeries,
+        share: &mut Share,
+    ) -> Hidden {
+        let deletions = self.deletions.of(series.key());
+        for deletion in &deletions {
+            let blocks = series.blocks(deletion.start(), deletion.end());
+            if deletion.concerns(segment) && blocks.len() > 0 {
+                share.deletions.insert(deletion.id());
+                share.is_deletion_due |= deletion.is_due(self.now);
+            }
+        }
+        Hidden::on_disk(&deletions, segment)
     }
 
     /// Returns whether an older segment holds points that could be earlier values of expired points in a
@@ -118,12 +241,12 @@ impl Plan {
             return false;
         };
         // Most segments are from different times, so that their series don't have to be compared.
-        let last_expired = newer_last.min(self.cutoffs.latest().saturating_sub(1));
+        let last_expired = newer_last.min(self.latest_cutoff().saturating_sub(1));
         if older_last < newer_first || older_first > last_expired {
             return false;
         }
         newer.series().any(|series: SegmentSeries| {
-            let last_expired = self.cutoffs.of(series.key()).saturating_sub(1);
+            let last_expired = self.cutoff_of(series.key()).saturating_sub(1);
             let expired = series.blocks(i64::MIN, last_expired);
             let (Some(first), Some(last)) = (expired.clone().next(), expired.last()) else {
                 return false;
@@ -135,57 +258,46 @@ impl Plan {
     }
 }
 
-/// How much of a segment has expired.
-#[derive(Clone, Copy, Debug, Default)]
+/// How much of a segment has expired or was deleted.
+#[derive(Clone, Debug, Default)]
 struct Share {
-    /// Bytes of the blocks in which every point has expired.
+    /// Bytes of the blocks in which every point was deleted, and how many points these are.
+    deleted_bytes: u64,
+    deleted_points: u64,
+    /// The same for other blocks in which every point has expired.
     expired_bytes: u64,
+    expired_points: u64,
     /// Bytes of the other blocks.
     kept_bytes: u64,
     /// Whether a point has been expired for long.
     is_overdue: bool,
+    /// Whether a deletion has waited for long.
+    is_deletion_due: bool,
+    /// The [`Deletion::id`] of those that can have points in it.
+    deletions: HashSet<u64>,
 }
 
 impl Share {
-    fn of(segment: &Segment, cutoffs: &Cutoffs) -> Self {
-        let mut share = Self::default();
-        // Most segments are too new.
-        if segment
-            .span()
-            .is_none_or(|(first, _)| first >= cutoffs.latest())
-        {
-            share.kept_bytes = segment.file_bytes();
-            return share;
-        }
-        for series in segment.series() {
-            let cutoff = cutoffs.of(series.key());
-            let overdue = cutoff.saturating_sub(MAX_OVERDUE_MS);
-            for block in series.blocks(i64::MIN, i64::MAX) {
-                let stats = block.stats();
-                if stats.end < cutoff {
-                    share.expired_bytes += block.file_bytes();
-                } else {
-                    share.kept_bytes += block.file_bytes();
-                }
-                share.is_overdue |= stats.start < overdue;
-            }
-        }
-        share
-    }
-
-    const fn plus(self, other: Self) -> Self {
+    /// Adds what decides whether rewriting several segments is worthwhile.
+    fn plus(self, other: &Self) -> Self {
         Self {
+            deleted_bytes: self.deleted_bytes + other.deleted_bytes,
             expired_bytes: self.expired_bytes + other.expired_bytes,
             kept_bytes: self.kept_bytes + other.kept_bytes,
             is_overdue: self.is_overdue || other.is_overdue,
+            ..Self::default()
         }
     }
 
+    const fn removable_bytes(&self) -> u64 {
+        self.deleted_bytes + self.expired_bytes
+    }
+
     const fn is_whole(&self) -> bool {
-        self.kept_bytes == 0 && self.expired_bytes > 0
+        self.kept_bytes == 0 && self.removable_bytes() > 0
     }
 
     const fn is_worthwhile(&self) -> bool {
-        self.is_overdue || (self.expired_bytes > 0 && self.expired_bytes >= self.kept_bytes)
+        self.is_overdue || (self.expired_bytes > 0 && self.removable_bytes() >= self.kept_bytes)
     }
 }

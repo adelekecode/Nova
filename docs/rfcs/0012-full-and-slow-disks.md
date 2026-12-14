@@ -1,6 +1,6 @@
 # RFC 0012: Full and slow disks
 
-- Status: proposed. [Free space](#free-space), [both limits](#two-limits), and what happens
+- Status: accepted. [Free space](#free-space), [both limits](#two-limits), and what happens
   [on a full disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. The
   [limit on merging](#limiting-merges) is planned, and so far only has what is needed to measure it
 - Roadmap: Milestones 3 and 8
@@ -91,14 +91,22 @@ The code is `DISK_FULL`: "the disk is almost full, with only N bytes left; nothi
 | Reads and queries | yes | yes | yes |
 | Writes | yes | `DISK_FULL` | `DISK_FULL` |
 | Moving points from memory to disk | yes | yes | one at a time, from the reserve |
-| Deleting whole expired segments | yes | yes | yes, from the reserve |
 | `RETENTION SET` and `REMOVE` | yes | yes | yes, from the reserve |
-| Rewriting segments for expiry, and merging | if there is room | no | no |
+| `DELETE`, after which the points are hidden | yes | yes | yes, from the reserve |
+| Deleting segments without any points left | yes | yes | yes, from the reserve |
+| Rewriting segments without expired or deleted points | if there is room | if there is room | no |
+| Merging | if there is room | no | no |
 | Starting | yes | yes | yes |
 
-**Room for a rewrite or a merge** means that the free space minus the size of its inputs stays above the second limit.
-Otherwise a smaller one is tried, and the rest waits. A merge that is running gives up when the second limit is
-reached, which frees its unfinished file.
+**Room for a merge** means that the free space minus the size of its inputs stays above the second limit. A rewrite frees
+space in the end, so it may use half of what is below that limit. Otherwise nothing that was deleted in part could make
+room for writes again. The other half is left for segments from memory. If one doesn't fit, a smaller one is tried, and
+the rest waits. Both give up while they run if that room is gone, which frees the unfinished file.
+
+[Rollups](0019-rollups.md), which are planned, may write their values to the same half. Both share it: they look at the
+space that is left at that moment, so together they never take more than half of it. The background thread does one
+after the other, and rewriting goes first because it leaves more space than before. If the values of rollups have used
+up the half, rewriting waits until whole segments have been deleted, which needs no space.
 
 Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
 
@@ -114,7 +122,8 @@ The second limit can't guarantee anything, because other programs use the disk t
 the data directory. It takes 5% of the disk, but at most 64 MiB, and consists of random bytes, since some file systems
 store zeros in no space.
 
-1. A new log, a checkpoint's segment, the manifest, or `RULES` can't be written because the disk is full.
+1. A new log, a checkpoint's segment, the manifest, `RULES`, or [`DELETIONS`](0013-deleting-points.md#files) can't be
+   written because the disk is full.
 2. Nova deletes `RESERVE` and tries the same step once more.
 3. It writes the file again once there is enough space, as below.
 
@@ -231,13 +240,15 @@ None of this contains names or values from clients. The status address shows how
   reserve. What could not be synchronized counts as lost, even if a later attempt succeeds. Everything confirmed must
   still be there.
 - A server on a really full disk: fill it, read, start the server again with a shorter limit, and wait until it accepts
-  writes. This needs a small disk of its own, which `NOVA_TEST_DISK` names. CI creates one in memory.
+  writes. This needs a small disk of its own, which `NOVA_TEST_DISK` names. CI creates one in memory. On macOS,
+  the test creates an image of 64 MB with APFS.
+
+## Decisions
+
+Accepted on 14 December 2026: both limits are on by default with these values, the reserve takes up to 64 MiB, and writes
+that fail because the disk is full get `DISK_FULL`. The cost of the second limit is that writes stop while there is still
+some space.
 
 ## Open questions
 
-- Should both limits stay on by default, with these values? They are starting values and not measured. The cost of the
-  second one will be that writes stop while there is still some space.
-- Is a reserve of up to 64 MiB acceptable? Without it, a disk with no space left needs help by hand, because not even
-  expired data can be deleted. The implementation assumes that it is.
-- Should writes that failed with `IO` because the disk is full get `DISK_FULL`? The implementation assumes so.
 - What is the default limit on merging? This needs the measurements.

@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
-use nova_storage::{Segment, SegmentStore, StorageError};
+use nova_storage::{
+    DeletedPoints, RequiredFiles, Segment, SegmentStore, StorageError, check_segments,
+    segment_number,
+};
 use proptest::{
     collection::{btree_set, vec},
     prelude::*,
@@ -20,6 +23,8 @@ enum Step {
     /// Replaces the live segments between two positions with one, or removes them.
     Merge(Index, Index, bool),
     Reopen,
+    /// Records that the database needs its deletions.
+    RequireDeletions,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -28,7 +33,15 @@ fn step() -> impl Strategy<Value = Step> {
         2 => any::<(Index, Index, bool)>()
             .prop_map(|(from, to, is_empty)| Step::Merge(from, to, is_empty)),
         1 => Just(Step::Reopen),
+        1 => Just(Step::RequireDeletions),
     ]
+}
+
+fn required(files: u32) -> RequiredFiles {
+    match files {
+        0 => RequiredFiles::default(),
+        _ => RequiredFiles::DELETIONS,
+    }
 }
 
 fn file_name(number: u64) -> String {
@@ -66,6 +79,7 @@ proptest! {
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let (mut generation, mut first_log, mut live) = (0, 0, Vec::new());
+        let mut files = 0;
         for step in steps {
             let new_segment = |store: &mut SegmentStore| {
                 let series = [(key("cpu", &[]), vec![points(&[(1, 1.0)])])];
@@ -93,12 +107,19 @@ proptest! {
                 }
                 Step::Merge(..) => {}
                 Step::Reopen => store = SegmentStore::open(directory.path()).unwrap(),
+                Step::RequireDeletions => {
+                    store.require(RequiredFiles::DELETIONS).unwrap();
+                    generation += u64::from(files == 0);
+                    files = 1;
+                }
             }
 
             prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
             prop_assert_eq!(numbers(&store), &live[..]);
             let manifest = fs::read(directory.path().join("MANIFEST")).unwrap();
-            prop_assert_eq!(manifest, layout::manifest(generation, first_log, &live));
+            let expected = layout::manifest_requiring(files, generation, first_log, &live);
+            prop_assert_eq!(manifest, expected);
+            prop_assert_eq!(store.required_files(), required(files));
         }
 
         drop(store);
@@ -118,19 +139,32 @@ proptest! {
         first_log in any::<u64>(),
         segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
         missing in any::<Index>(),
+        files in 0_u32..=1,
+        skipped in any::<u64>(),
     ) {
         let directory = tempdir().unwrap();
         let path = directory.path();
-        write_store(path, &layout::manifest(generation, first_log, &segments), &segments);
+        let manifest = layout::manifest_requiring(files, generation, first_log, &segments);
+        write_store(path, &manifest, &segments);
 
         prop_assert_eq!(SegmentStore::read_first_log(path).unwrap(), first_log);
+        prop_assert_eq!(SegmentStore::read_required_files(path).unwrap(), required(files));
         let mut store = SegmentStore::open(path).unwrap();
         prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
         prop_assert_eq!(numbers(&store), &segments[..]);
+        prop_assert_eq!(store.required_files(), required(files));
         // New segments never take the name of one that exists, however high its number is.
+        if skipped % 2 == 0 {
+            store.skip_segments_before(skipped);
+            prop_assert!(store.next_segment() >= skipped);
+        }
+        let next = store.next_segment();
         match store.create_segment() {
             Ok(writer) => {
-                let new = number(&writer.finish().unwrap());
+                let writer = writer.finish().unwrap();
+                let new = number(&writer);
+                prop_assert_eq!((new, segment_number(&writer)), (next, Some(next)));
+                prop_assert_eq!(store.next_segment(), next + 1);
                 prop_assert!(segments.iter().all(|&segment| segment < new));
             }
             Err(error) => prop_assert_eq!(error.code(), "INVALID_INPUT"),
@@ -157,9 +191,10 @@ proptest! {
         masks in vec(any::<u8>(), 1..=4),
         cut in any::<Index>(),
         repeated in any::<Index>(),
+        files in 0_u32..=1,
     ) {
         let segments = Vec::from_iter(segments);
-        let intact = layout::manifest(generation, first_log, &segments);
+        let intact = layout::manifest_requiring(files, generation, first_log, &segments);
         let mut damaged = intact.clone();
         let position = position.index(intact.len());
         for (byte, mask) in damaged[position..].iter_mut().zip(masks) {
@@ -170,7 +205,7 @@ proptest! {
         if !segments.is_empty() {
             let twice = [&segments[..], &[*repeated.get(&segments)]].concat();
             prop_assert_eq!(BTreeSet::from_iter(&twice).len(), segments.len());
-            cases.push(layout::manifest(generation, first_log, &twice));
+            cases.push(layout::manifest_requiring(files, generation, first_log, &twice));
         }
 
         let directory = tempdir().unwrap();
@@ -183,4 +218,34 @@ proptest! {
             prop_assert_eq!(left, manifest);
         }
     }
+}
+
+/// A newer build may need a file that this one doesn't know, and that must not be damage, which a repair would drop.
+#[test]
+fn unknown_required_files_need_a_newer_version() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    for files in (1..32).map(|bit| 1 << bit).chain([3, u32::MAX]) {
+        let manifest = layout::manifest_requiring(files, 7, 3, &[]);
+        write_store(path, &manifest, &[]);
+        for error in [
+            SegmentStore::open(path).unwrap_err(),
+            SegmentStore::read_required_files(path).unwrap_err(),
+            check_segments(path, |_| i64::MIN, DeletedPoints::NONE).unwrap_err(),
+        ] {
+            assert!(error.needs_newer_version(), "{files:b}: {error}");
+        }
+        assert_eq!(fs::read(path.join("MANIFEST")).unwrap(), manifest);
+    }
+
+    // Nothing writes version 2 without any file.
+    let mut none = layout::manifest_requiring(1, 7, 3, &[]);
+    none[12] = 0;
+    let end = none.len() - 4;
+    let checksum = crc32fast::hash(&none[12..end]).to_le_bytes();
+    none[end..].copy_from_slice(&checksum);
+    write_store(path, &none, &[]);
+    let error = SegmentStore::open(path).unwrap_err();
+    assert_eq!(error.code(), "CORRUPT");
+    assert!(error.to_string().contains("no file is required"), "{error}");
 }

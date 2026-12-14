@@ -23,6 +23,8 @@ pub(crate) mod forms {
         "RETENTION, RETENTION SET <selector> <limit>, or RETENTION REMOVE <selector>";
     pub const RETENTION_SET: &str = "RETENTION SET <selector> <limit>";
     pub const RETENTION_REMOVE: &str = "RETENTION REMOVE <selector>";
+    pub const DELETE: &str = "DELETE <series> <start-ms> <end-ms>, or DELETE MATCHING <selector> <start-ms> <end-ms>, \
+         with ALL in place of both times to delete all points";
     pub const LIST: &str = "LIST METRICS, LIST LABELS [<selector>], LIST VALUES <label> [<selector>], or \
          LIST SERIES <selector>, with optional AFTER <name> and then LIMIT <count>";
     pub const TOP: &str =

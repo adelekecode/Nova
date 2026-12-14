@@ -236,10 +236,16 @@ impl DiskWatch {
         (minimum.is_reached || free < minimum.bytes).then_some(free)
     }
 
-    /// Returns whether a file of some size can be written without reaching the limit.
-    pub fn has_room_for(&self, bytes: u64) -> bool {
+    /// Returns whether a file of some size can be written without reaching the limit. If it replaces a larger one,
+    /// it may use half of the space below the limit. Otherwise deleted points could never make room for writes again.
+    pub fn has_room_for(&self, bytes: u64, frees_space: bool) -> bool {
         self.free().is_none_or(|(free, minimum)| {
-            !minimum.is_reached && free.saturating_sub(bytes) >= minimum.bytes
+            let left = free.saturating_sub(bytes);
+            if frees_space {
+                left >= minimum.bytes / 2
+            } else {
+                !minimum.is_reached && left >= minimum.bytes
+            }
         })
     }
 

@@ -15,9 +15,9 @@ use proptest::{
 };
 
 use crate::{
-    Command, ListCommand, NameList, ParseError, QueryCommand, RetentionCommand, RetentionList,
-    TopCommand, WriteCommand, next_word, parse, parse_arguments, parse_list, parse_result,
-    parse_retention_list, write_list, write_result, write_retention_list,
+    Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError, QueryCommand,
+    RetentionCommand, RetentionList, TopCommand, WriteCommand, next_word, parse, parse_arguments,
+    parse_list, parse_result, parse_retention_list, write_list, write_result, write_retention_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -126,6 +126,15 @@ fn retention() -> impl Strategy<Value = Retention> {
     ]
 }
 
+fn delete_command() -> impl Strategy<Value = DeleteCommand> {
+    let target = prop_oneof![
+        series().prop_map(DeleteTarget::Series),
+        selector().prop_map(DeleteTarget::Matching),
+    ];
+    let range = prop_oneof![Just((i64::MIN, i64::MAX)), any::<(i64, i64)>()];
+    (target, range).prop_map(|(target, (start, end))| DeleteCommand { target, start, end })
+}
+
 fn retention_command() -> impl Strategy<Value = RetentionCommand> {
     prop_oneof![
         Just(RetentionCommand::List),
@@ -209,6 +218,7 @@ fn command() -> impl Strategy<Value = Command> {
         list().prop_map(Command::List),
         top().prop_map(Command::Top),
         option::of(selector()).prop_map(Command::Memory),
+        delete_command().prop_map(Command::Delete),
     ]
 }
 
@@ -246,6 +256,21 @@ fn words(command: &Command) -> Vec<String> {
         Command::Explain(query) => std::iter::once("EXPLAIN".to_owned())
             .chain(query_words(query))
             .collect(),
+        Command::Delete(DeleteCommand { target, start, end }) => {
+            let mut words = vec!["DELETE".to_owned()];
+            match target {
+                DeleteTarget::Series(series) => words.push(series.to_string()),
+                DeleteTarget::Matching(selector) => {
+                    words.extend(["Matching".to_owned(), selector_text(selector)]);
+                }
+            }
+            if (*start, *end) == (i64::MIN, i64::MAX) {
+                words.push("ALL".to_owned());
+            } else {
+                words.extend([start.to_string(), end.to_string()]);
+            }
+            words
+        }
         Command::Retention(command) => {
             let words = match command {
                 RetentionCommand::List => vec![],
@@ -396,6 +421,9 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "\"",
         "set",
         "REMOVE",
+        "DELETE",
+        "matching",
+        "ALL",
         "30d",
         "forever",
         "18446744073709551615y",
@@ -463,7 +491,7 @@ proptest! {
     /// What a program passes on as one argument can't add words to a command, whatever it is.
     #[test]
     fn no_argument_gives_more_than_one_word(
-        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY"]),
+        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "DELETE", "LIST", "TOP", "MEMORY"]),
         arguments in vec(argument(), 0..8),
     ) {
         let mut all = vec![name];

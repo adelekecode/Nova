@@ -21,6 +21,9 @@ run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series c
 | `LIST SERIES <selector>` | List the series that match |
 | `TOP METRICS`, `TOP LABELS`, `TOP VALUES <label>` | Show [what most series have](#what-uses-memory) |
 | `MEMORY [<selector>]` | Show how much memory the database uses, or the series that match |
+| `DELETE <series> <start-ms> <end-ms>` | [Delete](#deleting-points) the points of one series in an inclusive time range |
+| `DELETE <series> ALL` | Delete one series with all of its points |
+| `DELETE MATCHING <selector> ...` | The same for every series that matches conditions on labels |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -91,8 +94,13 @@ A name is in quotes if it has spaces or other characters that the name of a metr
 it in the same way in commands. A series is written as everywhere else.
 
 Labels that were given with [`TS.CREATE`](REDIS.md) are listed, and can be in the selector. So are series that were
-created and have no points yet. `QUERY` only knows the labels in the name of a series. A series whose points have all
-expired can still be listed for some minutes.
+created and have no points yet. `QUERY` only knows the labels in the name of a series.
+
+A series whose points have all expired or were [deleted](#deleting-points) is listed until they are removed from disk. That
+takes some minutes, and up to a day after `DELETE`. What was given with `TS.CREATE` is always listed.
+
+**Don't use a list to see what `DELETE MATCHING` would delete.** The same selector can find other series there, because only
+lists know the labels from `TS.CREATE`. Use [`QUERY`](#queries).
 
 A list is read in parts while others write. It always has the names that existed the whole time, and can have or miss
 those that were created or removed meanwhile. Writes hardly wait for it: with 1,000,000 series, 999 of 1,000 writes
@@ -158,6 +166,45 @@ them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's set
 ```text
 RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
 ```
+
+## Deleting points
+
+`DELETE` removes points for good. **It can't be undone**, so look at them with the same series and range first:
+
+```text
+RANGE cpu.usage{host="web-01"} 1700000000000 1700000060000
+DELETE cpu.usage{host="web-01"} 1700000000000 1700000060000
+```
+
+The range includes both ends. For all points of the series, write `ALL` instead of the two times. Without a range,
+nothing is deleted. `nova-cli` refuses relative times such as `-1h` here, because they would be later than in the command that
+you looked at the points with.
+
+This deletes from exactly the series that is named, as `RANGE` reads it. `DELETE cpu.usage ALL` leaves
+`cpu.usage{host="web-01"}` alone. With `MATCHING`, it deletes from every series that [`QUERY`](#queries) would find:
+
+```text
+QUERY cpu.usage{env="test"} 1700000000000 1700000060000 COUNT
+DELETE MATCHING cpu.usage{env="test"} 1700000000000 1700000060000
+DELETE MATCHING cpu.usage{host=~"old-.*"} ALL
+```
+
+**Check the selector with `QUERY`, not with [`LIST`](#lists).** `DELETE` and `QUERY` only know the labels in the name of a
+series. `LIST` also knows those from [`TS.CREATE`](REDIS.md). If a series got `room="hall"` in that way, `LIST SERIES cpu{!room}`
+doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
+
+- When `OK` arrives, the points can't be read anymore, also not after losing power and with every `durability`. The
+  answer is also `OK` if there was nothing to delete.
+- It applies to everything that was written before it, and to nothing after it. New points at the same times are kept.
+- Queries see all that a deletion removes, or nothing of it.
+- The values are [gone from the files](OPERATIONS.md#deleted-points) within 24 hours. Until then, a series without any
+  other points is still [listed](#lists), although `QUERY` doesn't find it anymore.
+- Also until then, such a series counts as existing for Redis clients: `TS.CREATE` is refused, and `TS.ADD` stores the
+  point, but not the `LABELS` and `RETENTION` that come with it.
+- If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
+  the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
+- At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
+  `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
 
 ## Logging in
 
@@ -238,6 +285,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
+| `DELETION_LIMIT` | Too many deletions wait for their points to be removed, or points can't be moved to disk, for example because it is failing; nothing was deleted |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
@@ -289,7 +337,8 @@ something you typed.
 The Tab key also knows the names in the database: metrics, and within braces the labels and their values, such as
 `cpu{region="` and then Tab. It shows up to 50 at once, and `...` if there are more. The CLI asks the server for them with
 `LIST` over a second connection, only when you press Tab. If there is no answer within 0.3 seconds, nothing happens, and
-you can press Tab again. Labels that were given with `TS.CREATE` are among them, but `QUERY` doesn't know those.
+you can press Tab again. Labels that were given with `TS.CREATE` are among them, but `QUERY` and `DELETE MATCHING` don't know
+those.
 
 History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
 different file or `--no-history` to disable it. A command is stored there before it runs.
@@ -344,7 +393,7 @@ NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 
 ### Relative times
 
-Wherever a command takes a time, the CLI also accepts one that is relative to now:
+Wherever a command takes a time, except for [`DELETE`](#deleting-points), the CLI also accepts one that is relative to now:
 
 ```text
 nova> WRITE cpu.usage now 42.5

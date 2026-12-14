@@ -784,6 +784,7 @@ pub mod tests {
             "BATCH cpu 1 2",
             "RETENTION SET cpu 1d",
             "RETENTION REMOVE cpu",
+            "DELETE cpu ALL",
             "RANGE cpu",
             "",
         ] {

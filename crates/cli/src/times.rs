@@ -2,6 +2,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::bail;
+
 use crate::syntax::{Beginning, following, split};
 
 /// Units and their length in milliseconds. A year has 365 days.
@@ -45,6 +47,26 @@ pub fn resolve(command: &str, now: i64) -> String {
         }
     }
     result
+}
+
+/// Refuses relative times in `DELETE`. They would be later than in the command that showed what is there, so points
+/// could be deleted that nobody has seen.
+pub fn check_deletion(command: &str) -> anyhow::Result<()> {
+    let Beginning { words, current, .. } = split(command);
+    let words: Vec<_> = words.into_iter().chain([current]).collect();
+    if !words[0].eq_ignore_ascii_case("DELETE") {
+        return Ok(());
+    }
+    for (index, word) in words.iter().enumerate() {
+        let expected = following(&words[..index]).arguments.first();
+        if matches!(expected, Some(&("<start>" | "<end>"))) && parse_time(word, 0).is_some() {
+            bail!(
+                "DELETE takes no relative times such as {word}, because they would be later than when you looked at \
+                 the points. Use fixed times in milliseconds, and look at the same range with RANGE or QUERY first"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Parses `now`, or a time before or after it such as `-1h30m` or `now+5s`.
@@ -116,9 +138,34 @@ pub fn format_time(millis: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_time, parse_time, resolve};
+    use super::{check_deletion, format_time, parse_time, resolve};
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn deletions_need_fixed_times() {
+        for command in [
+            "DELETE cpu -1h now",
+            "delete cpu 1 now",
+            "DELETE MATCHING cpu -1h 5",
+            "DELETE MATCHING cpu{a=\"b c\"} 1 +5m",
+        ] {
+            let refused = check_deletion(command).unwrap_err().to_string();
+            assert!(refused.contains("fixed times"), "{command}: {refused}");
+        }
+        for command in [
+            "",
+            "RANGE cpu -1h now",
+            "DELETE",
+            "DELETE now ALL",
+            "DELETE MATCHING now 1 2",
+            "DELETE cpu -5 5",
+            "DELETE cpu{a=\"-1h now\"} 1 2",
+            "DELETE cpu ALL",
+        ] {
+            assert!(check_deletion(command).is_ok(), "{command}");
+        }
+    }
 
     #[test]
     fn writes_dates() {
@@ -209,7 +256,7 @@ mod tests {
             ),
             ("RANGE cpu -1x now-", "RANGE cpu -1x now-"),
             ("RANGE cpu{a=\"-1h now", "RANGE cpu{a=\"-1h now"),
-            ("DELETE cpu -1h", "DELETE cpu -1h"),
+            ("DROP cpu -1h", "DROP cpu -1h"),
         ] {
             assert_eq!(resolve(command, NOW), expected, "{command}");
         }

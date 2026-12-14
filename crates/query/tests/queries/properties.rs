@@ -1,6 +1,6 @@
 //! Random queries over random data, compared with the reference executor.
 
-use nova_query::{Aggregation, Function, Limits, Operation, SeriesResult};
+use nova_query::{Aggregation, Function, Limits, Operation, SeriesResult, TimeRange};
 use proptest::{
     collection::{btree_map, vec},
     option,
@@ -132,6 +132,18 @@ fn is_rate(operation: &Operation) -> bool {
     matches!(operation, Operation::Aggregate(aggregation) if aggregation.function == Function::Rate)
 }
 
+/// Ranges to hide, relative to the start of a chunk. They are in order and don't overlap.
+fn hidden_parts() -> impl Strategy<Value = Vec<(i64, i64)>> {
+    let ranges = select(vec![
+        vec![(-5, 1)],
+        vec![(1, 1), (3, 5)],
+        vec![(4, 20)],
+        vec![(0, 2), (3, 12)],
+        vec![(2, 2), (6, 6), (8, 9)],
+    ]);
+    prop_oneof![1 => Just(Vec::new()), 1 => ranges]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
@@ -160,11 +172,13 @@ proptest! {
         prop_assert_eq!(explain.points_returned, points as u64);
     }
 
-    /// Hiding the start of a series gives the result that deleting it would, with and without statistics.
+    /// Hiding the start of a series, or parts of chunks, gives the result that removing the points would,
+    /// with and without statistics.
     #[test]
     fn hidden_points_do_not_count(
         (mut series, range, operation) in scenario(),
         hidden in vec(0.0..1.0, 6),
+        parts in vec(vec(hidden_parts(), 7), 6),
     ) {
         // The end of the range stays visible, as it does for sources that leave out other series.
         let width = range.1.abs_diff(range.0).min(200);
@@ -176,12 +190,25 @@ proptest! {
         let query = query(range, operation.clone());
         let mut source = TestSource::new(series.clone());
         source.visible_from.clone_from(&visible_from);
+        let place = |(_, chunks): &TestSeries, parts: &Vec<Vec<(i64, i64)>>| -> Vec<Vec<TimeRange>> {
+            let place = |(chunk, parts): (&TestChunk, &Vec<(i64, i64)>)| {
+                let at = |offset| chunk.first_timestamp.saturating_add(offset);
+                let ranges = parts.iter().map(|&(start, end)| TimeRange::new(at(start), at(end)));
+                ranges.collect::<Result<_, _>>().unwrap()
+            };
+            chunks.iter().zip(parts).map(place).collect()
+        };
+        source.hidden = series.iter().zip(&parts).map(|(series, parts)| place(series, parts)).collect();
+        let parts = source.hidden.clone();
         let result = run(&query, &source);
 
-        for ((_, chunks), start) in series.iter_mut().zip(visible_from) {
+        for (((_, chunks), start), parts) in series.iter_mut().zip(visible_from).zip(parts) {
+            let mut parts = parts.into_iter();
             chunks.retain_mut(|chunk| {
+                let parts = parts.next().unwrap();
+                let is_hidden = |timestamp| parts.iter().any(|part| part.contains(timestamp));
                 let points = chunk.timestamps.iter().copied().zip(chunk.values.iter().copied());
-                let left: Vec<_> = points.filter(|(timestamp, _)| *timestamp >= start).collect();
+                let left: Vec<_> = points.filter(|(timestamp, _)| *timestamp >= start && !is_hidden(*timestamp)).collect();
                 if !left.is_empty() {
                     *chunk = TestChunk::new(&left);
                 }

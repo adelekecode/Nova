@@ -289,9 +289,14 @@ fn print_lost(lost: &LostBlock) {
     let points = counted(u64::from(stats.count), "point");
     let Some((start, end)) = lost.span() else {
         println!(
-            "    nothing visible: {points} from {} to {}, which have expired (bytes {} to {}: {})",
+            "    nothing visible: {points} from {} to {}, which {} (bytes {} to {}: {})",
             stats.start,
             stats.end,
+            if lost.is_deleted {
+                "were deleted"
+            } else {
+                "have expired"
+            },
             damage.bytes.start,
             damage.bytes.end - 1,
             damage.fault
@@ -300,8 +305,12 @@ fn print_lost(lost: &LostBlock) {
     };
     println!(
         "    {}{points} from {start} to {end} (bytes {} to {}: {})",
-        // Some of them may have expired.
-        if start > stats.start { "at most " } else { "" },
+        // Some of them may have expired or may have been deleted.
+        if start > stats.start || lost.has_deleted {
+            "at most "
+        } else {
+            ""
+        },
         damage.bytes.start,
         damage.bytes.end - 1,
         damage.fault
