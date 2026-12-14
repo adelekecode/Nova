@@ -193,7 +193,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Exact, negative, regular-expression, and existence matchers
 - [x] Cardinality accounting and configurable limits
 - [ ] Index persistence and recovery
-- [ ] Tombstones for deleted or expired series
+- [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
 - [ ] Protections against adversarial label explosions

@@ -74,14 +74,15 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **`TS.MADD` with an error in some points** | | The answer has an error in their place. The others are stored |
 | **Negative timestamps** | Refused | Allowed, for times before 1970 |
 | **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
-| **Labels in Nova's own commands** | | `LIST`, `TOP`, and `MEMORY` know those from `LABELS` too. `QUERY` and `RETENTION SET` only know the labels in the key |
+| **Labels in Nova's own commands** | | `LIST`, `TOP`, and `MEMORY` know those from `LABELS` too. `QUERY`, `RETENTION SET`, and `DELETE MATCHING` only know the labels in the key. So [check with `QUERY`](COMMANDS.md#deleting-points) what `DELETE MATCHING` would delete, not with `LIST` |
 | **`MEMORY`** | `MEMORY STATS`, `DOCTOR`, `USAGE`, ... | Nova's own [command](COMMANDS.md#what-uses-memory). What follows it is the name of a metric, so `MEMORY STATS` isn't an error |
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
 | **`COUNT` with `AGGREGATION`** | Returns the first buckets | The same, but all buckets in the range count towards the [limits on queries](COMMANDS.md#formats-and-limits) |
 | **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |
 | **`ALIGN`** | Any time | Only 0, the default. Buckets start at multiples of their width |
 | **`EMPTY`, `FILTER_BY_TS`, `GROUPBY`, `IGNORE`** | Supported | Refused. [`QUERY ... BY`](COMMANDS.md#queries) can replace `GROUPBY` |
-| **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands |
+| **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands. [`DELETE`](COMMANDS.md#deleting-points) can replace `TS.DEL`. |
+| **Creating a deleted series again** | At once | After `DELETE ... ALL`, the series counts as existing until its points are removed from disk, for up to a day. Until then, `TS.CREATE` is refused, and `TS.ADD` ignores `LABELS` and `RETENTION`, as for any key that exists |
 | **Transactions** | `MULTI` and `EXEC` | Refused. Use a pipeline without a transaction, such as `pipeline(transaction=False)` in Python |
 | **Databases** | 16 | Only database 0 |
 | **Users** | Many, with rights | Only `default`, who can do everything |

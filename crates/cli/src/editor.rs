@@ -93,7 +93,12 @@ fn complete(line: &str, position: usize) -> (usize, Vec<Pair>) {
     let (before, after) = line.split_at(position);
     let beginning = split(before);
     let start = position - beginning.current.len();
-    let keywords = following(&beginning.words).keywords;
+    let mut keywords = following(&beginning.words).keywords;
+    let deletes = |word: &&str| word.eq_ignore_ascii_case("DELETE");
+    if beginning.current.is_empty() && beginning.words.first().is_some_and(deletes) {
+        // `ALL` is the only keyword there, and nobody should get that for asking what comes next.
+        keywords = &[];
+    }
     let candidates = matching(keywords, beginning.current).map(|keyword| {
         let ends_command = following_word(&beginning.words, keyword).is_empty();
         let keyword = in_case_of(line, keyword);
@@ -272,14 +277,27 @@ mod tests {
             "PING ",
             "Q",
             "E",
-            "DELETE",
-            "DELETE cpu",
+            "DROP",
+            "DROP cpu",
             "WRITE cpu 1 2",
             "QUERY cpu 0 9 M",
             r#"WRITE cpu{host="a"#,
         ] {
             assert_eq!(hint(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn the_tab_key_never_makes_a_deletion_larger() {
+        let completed = |line: &str| {
+            let words = complete(line, line.len()).1.into_iter();
+            words.map(|pair| pair.replacement).collect::<Vec<_>>()
+        };
+        for line in ["DELETE ", "delete cpu ", "DELETE MATCHING cpu "] {
+            assert!(completed(line).is_empty(), "{line}");
+        }
+        assert_eq!(completed("DELETE cpu A"), ["ALL"]);
+        assert_eq!(completed("DELETE MAT"), ["MATCHING "]);
     }
 
     #[test]

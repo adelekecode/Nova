@@ -2,6 +2,7 @@
 
 mod checkpoint;
 mod counting;
+mod deletions;
 mod descriptions;
 mod discovery;
 mod disk;
@@ -33,6 +34,8 @@ use std::{
 
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use counting::most_counted;
+pub use deletions::MAX_DELETIONS;
+use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
@@ -52,8 +55,8 @@ pub use nova_storage::{
     MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
-    LogEnd, Segment as DiskSegment, SegmentStore, StoredRule, Wal, WalError, WalFrame, WalRecord,
-    store_rules, sync,
+    LogEnd, OpenFiles, Segment as DiskSegment, SegmentBlock, SegmentStore, StoredRule, Wal,
+    WalError, WalFrame, WalRecord, store_rules, sync,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 use reserve::Reserve;
@@ -102,6 +105,9 @@ struct Shared {
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
     /// thread that moves points to disk, since writers can wait for that while they hold it.
     log: Mutex<ActiveLog>,
+    /// Locked before the memory, and after the log. Never locked while a segment is written, so that deleting doesn't
+    /// wait for that.
+    files: Mutex<Files>,
     unsynced: Mutex<Unsynced>,
     directory: PathBuf,
     signals: Arc<Signals>,
@@ -361,6 +367,21 @@ pub enum EngineError {
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
+    /// Too many deletions are waiting for their points to be removed, or too many points for the disk. Nothing was
+    /// deleted.
+    #[error(
+        "too many deletions are waiting for their points to be removed, or points can't be moved to disk"
+    )]
+    DeletionLimit,
+    /// The name of a series or a label in a deletion is malformed. Nothing was deleted.
+    #[error("a name in the deletion is not valid")]
+    InvalidDeletion,
+    /// A stored deletion is malformed. The message says how.
+    #[error("invalid deletion: {0}")]
+    StoredDeletion(String),
+    /// The file of deletions does not exist, although there was one. Deleted points could be visible again.
+    #[error("{} is missing, so deleted points could be visible again; restore it from a backup", .0.display())]
+    MissingDeletions(PathBuf),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -389,7 +410,10 @@ impl EngineError {
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
-            Self::StoredDescription(_) => "CORRUPT",
+            Self::StoredDescription(_) | Self::StoredDeletion(_) => "CORRUPT",
+            Self::DeletionLimit => "DELETION_LIMIT",
+            Self::InvalidDeletion => "INVALID_DELETION",
+            Self::MissingDeletions(_) => "MISSING_DELETIONS",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -472,11 +496,15 @@ impl Engine {
         // the last process can have ended before that. Opening the store takes care of it. So does everything that
         // the engine does to the logs below, before anyone can rely on them.
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
+        let deletions = Deletions::load(directory, store.required_files())?;
+        store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
 
+        let last_deletion = deletions.last_log();
         let mut memory = Memory::new(limits.memory);
         memory.description_bytes = descriptions.bytes();
+        memory.set_deletions(Arc::new(deletions));
         for segment in store.segments() {
             for series in segment.series() {
                 memory.index.get_or_create(series.key())?;
@@ -492,6 +520,10 @@ impl Engine {
             }
             None => (0, Wal::create(logs::path(directory, 0))?, 0),
         };
+        if let Some(missing) = last_deletion.filter(|&last| last > number) {
+            // New writes would go to a log that counts as older than the deletion.
+            return Err(EngineError::MissingLog(logs::path(directory, missing)));
+        }
 
         let signals = Arc::new(Signals::default());
         let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
@@ -519,6 +551,7 @@ impl Engine {
                 is_stuck: false,
                 is_suspect: false,
             }),
+            files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             directory: directory.to_owned(),
             signals,
@@ -530,8 +563,7 @@ impl Engine {
             hook,
             _directory_lock: directory_lock,
         });
-        let checkpointer =
-            Checkpointer::start(Arc::clone(&shared), store).map_err(WalError::from)?;
+        let checkpointer = Checkpointer::start(Arc::clone(&shared)).map_err(WalError::from)?;
         let mut engine = Self {
             shared,
             checkpointer: Some(checkpointer),
@@ -765,12 +797,28 @@ impl Engine {
         start: i64,
         end: i64,
     ) -> Result<RangeRead, EngineError> {
+        // Comparing the series with selectors can take long, so only new ones are left for later.
+        self.start_range_after(&self.shared.deletions(), series, start, end)
+    }
+
+    /// Starts to read a range. This also finds deletions that are later than the `earlier` ones.
+    fn start_range_after(
+        &self,
+        earlier: &Deletions,
+        series: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Result<RangeRead, EngineError> {
         if start > end {
             return Err(EngineError::InvalidRange);
         }
         // If everything in the range has expired, it is as if the series did not exist.
         let start = start.max(self.shared.visible().of(series));
+        let mut deletions = earlier.of(series);
         let memory = self.shared.read_memory();
+        memory
+            .deletions()
+            .add_since(earlier, series, &mut deletions);
         let id = memory.index.id(series).filter(|_| start <= end);
         let mut recent = Vec::new();
         let (disk, sealed) = if let Some(id) = id {
@@ -782,18 +830,35 @@ impl Engine {
         // Nothing but the active segment changes, so writes can continue while the rest is read.
         drop(memory);
 
-        let has_points = |segment: &&Arc<DiskSegment>| {
-            let series = segment.get(series);
-            let blocks = series.map_or(0, |series| series.blocks(start, end).len());
-            self.shared.metrics.blocks_read.add(blocks as u64);
-            blocks > 0
+        let with_points = |segment: &Arc<DiskSegment>| {
+            let blocks = segment.get(series)?.blocks(start, end);
+            if blocks.len() == 0 {
+                return None;
+            }
+            let hidden = Hidden::on_disk(&deletions, segment);
+            let count = if hidden.is_empty() {
+                blocks.len()
+            } else {
+                let is_visible = |block: &SegmentBlock| !is_hidden(&hidden, block);
+                blocks.filter(is_visible).count()
+            };
+            self.shared.metrics.blocks_read.add(count as u64);
+            (count > 0).then(|| (Arc::clone(segment), hidden))
         };
+        let disk = disk.iter().filter_map(with_points).collect();
+        // Nothing is ever deleted from the active segment.
+        let hidden = |segment: Arc<Segment>| {
+            let hidden = Hidden::in_memory(&deletions, segment.log());
+            (segment, hidden)
+        };
+        let sealed: Vec<_> = sealed.into_iter().map(hidden).collect();
         Ok(RangeRead {
             series: series.clone(),
             start,
             end,
-            disk: disk.iter().filter(has_points).cloned().collect(),
-            sealed: id.map(|id| (id, sealed)),
+            disk,
+            id,
+            sealed,
             recent,
         })
     }
@@ -815,7 +880,8 @@ impl Engine {
     ) -> Result<QueryResult, QueryError> {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let cutoffs = self.shared.visible();
-        let view = View::open(query, &mut execution, &cutoffs, || {
+        let deletions = self.shared.deletions();
+        let view = View::open(query, &mut execution, &cutoffs, &deletions, || {
             self.shared.read_memory()
         })?;
         execution.run(query, &view.reader(&self.shared.metrics.blocks_read))
@@ -1078,6 +1144,7 @@ impl Engine {
         let is_exhausted = self.shared.signals.is_exhausted();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
+        let deletions = memory.deletions();
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1088,6 +1155,8 @@ impl Engine {
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
+            waiting_deletions: deletions.len(),
+            oldest_deletion: deletions.oldest_time(),
             unsynced_for: self.shared.unsynced_for(),
             is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
                 && self.syncer.as_ref().is_none_or(is_running)
@@ -1105,7 +1174,7 @@ impl Engine {
     /// Returns the number of stored points.
     ///
     /// A point that replaces one from an earlier segment is counted again, until the segments are
-    /// merged.
+    /// merged. Deleted points are counted until they are removed from the disk.
     #[must_use]
     pub fn point_count(&self) -> usize {
         self.shared.read_memory().points()
@@ -1175,6 +1244,7 @@ impl Shared {
                 self.reach(Stage::LogSync)?;
                 Wal::make_durable(&log.path)?;
             }
+            self.write_memory().start_log(log.number);
             let mut is_split = false;
             let mut index_error = None;
             Wal::replay_each(&log.path, log.end, |WalRecord { series, point }| {
@@ -1250,33 +1320,30 @@ impl Shared {
     /// The old log is made durable first, because recovery relies on every log but the last being
     /// complete. If this fails, the old log stays in use, and the next commit tries again.
     fn replace_log(&self, log: &mut ActiveLog) {
-        let number = log.number + 1;
-        let create = || Ok(Wal::create(logs::path(&self.directory, number))?);
-        let created = self
-            .sync_contents(log)
-            .map_err(EngineError::from)
-            .and_then(|()| self.with_reserve(create))
-            .and_then(|wal| Ok(self.reach(Stage::LogCreated).map(|()| wal)?));
-
-        match created {
-            Ok(wal) => {
-                *log = ActiveLog {
-                    number,
-                    wal,
-                    bytes: 0,
-                    is_stuck: false,
-                    is_suspect: false,
-                };
-                self.write_memory().seal(Some(number));
-                self.signals.request();
+        if let Err(error) = self.try_replace_log(log) {
+            if !log.is_stuck {
+                warn!(%error, "failed to start a new log; the current one stays in use");
             }
-            Err(error) => {
-                if !log.is_stuck {
-                    warn!(%error, "failed to start a new log; the current one stays in use");
-                }
-                log.is_stuck = true;
-            }
+            log.is_stuck = true;
         }
+    }
+
+    /// Does the same as [`Shared::replace_log`], and returns why it failed.
+    fn try_replace_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        let number = log.number + 1;
+        self.sync_contents(log)?;
+        let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
+        self.reach(Stage::LogCreated)?;
+        *log = ActiveLog {
+            number,
+            wal,
+            bytes: 0,
+            is_stuck: false,
+            is_suspect: false,
+        };
+        self.write_memory().seal(Some(number));
+        self.signals.request();
+        Ok(())
     }
 
     /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
@@ -1351,10 +1418,11 @@ impl Shared {
         self.disk.as_ref()?.shortage()
     }
 
-    /// Returns whether the disk has room for a file of some size that isn't urgent.
-    fn has_room_for_file(&self, bytes: u64) -> bool {
+    /// Returns whether the disk has room for a file of some size that isn't urgent. `frees_space` says whether it
+    /// replaces a larger one.
+    fn has_room_for_file(&self, bytes: u64, frees_space: bool) -> bool {
         let disk = self.disk.as_ref();
-        disk.is_none_or(|disk| disk.has_room_for(bytes))
+        disk.is_none_or(|disk| disk.has_room_for(bytes, frees_space))
     }
 
     /// Runs a step that writes to the disk, but that Nova needs to free memory or space. If the disk is full,
@@ -1416,6 +1484,11 @@ impl Shared {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // Files are only changed as a whole, and what is in memory only afterwards.
+    fn lock_files(&self) -> MutexGuard<'_, Files> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock_unsynced(&self) -> MutexGuard<'_, Unsynced> {
         self.unsynced.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1439,9 +1512,12 @@ pub struct RangeRead {
     series: SeriesKey,
     start: i64,
     end: i64,
-    /// Segments on disk with points in the range, oldest first.
-    disk: Vec<Arc<DiskSegment>>,
-    sealed: Option<(SeriesId, Vec<Arc<Segment>>)>,
+    /// Segments on disk with points in the range, oldest first, with what is deleted from each.
+    disk: Vec<(Arc<DiskSegment>, Hidden)>,
+    /// Not set if the series doesn't exist.
+    id: Option<SeriesId>,
+    /// Sealed segments in memory, in the same way.
+    sealed: Vec<(Arc<Segment>, Hidden)>,
     recent: Vec<Point>,
 }
 
@@ -1460,14 +1536,32 @@ impl RangeRead {
     pub fn finish(mut self) -> Result<Vec<Point>, EngineError> {
         let (start, end) = (self.start, self.end);
         let mut points = Vec::new();
-        for segment in &self.disk {
-            if let Some(series) = segment.get(&self.series) {
+        for (segment, hidden) in &self.disk {
+            let Some(series) = segment.get(&self.series) else {
+                continue;
+            };
+            if hidden.is_empty() {
                 points.append(&mut series.read_range(start, end)?);
+                continue;
+            }
+            let mut files = OpenFiles::default();
+            for block in series.blocks(start, end) {
+                if is_hidden(hidden, &block) {
+                    continue;
+                }
+                let (timestamps, values) = block.read_columns(&mut files)?;
+                let block = timestamps.into_iter().zip(values);
+                let visible = block.filter(|(timestamp, _)| {
+                    (start..=end).contains(timestamp) && !hidden.contains(*timestamp)
+                });
+                points.extend(visible.map(|(timestamp, value)| Point::new(timestamp, value)));
             }
         }
-        if let Some((id, segments)) = &self.sealed {
-            for segment in segments {
-                segment.read(*id, start, end, &mut points);
+        if let Some(id) = self.id {
+            for (segment, hidden) in &self.sealed {
+                for (start, end) in hidden.around(start, end) {
+                    segment.read(id, start, end, &mut points);
+                }
             }
         }
         points.append(&mut self.recent);
@@ -1482,6 +1576,12 @@ fn system_time() -> i64 {
     // With a clock before 1970, nothing expires.
     let millis = since_1970.map_or(0, |time| time.as_millis());
     i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+/// Returns whether every point of a block is deleted, so that it doesn't have to be read.
+fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
+    let stats = block.stats();
+    hidden.covers(stats.start, stats.end)
 }
 
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that

@@ -6,7 +6,8 @@
 
 use std::{
     collections::BTreeMap,
-    io,
+    fmt, io,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -20,6 +21,35 @@ use crate::{
 
 /// Most points in [`EarlierValues::first`].
 const MAX_LISTED_VALUES: usize = 10;
+
+/// Points that were deleted, but may still be in some segments.
+///
+/// A repaired segment gets a new number, which says that all earlier deletions were carried out on it. So they
+/// have to be, or the points would be visible again.
+#[derive(Clone, Copy)]
+pub struct DeletedPoints<'a> {
+    /// The lowest number for a new segment. See [`SegmentStore::skip_segments_before`].
+    pub next_segment: u64,
+    /// Returns what is deleted from one series of one segment, in order and without overlaps.
+    pub ranges: &'a dyn Fn(&Segment, &SeriesKey) -> Vec<RangeInclusive<i64>>,
+}
+
+impl DeletedPoints<'_> {
+    /// For a store without any.
+    pub const NONE: Self = Self {
+        next_segment: 0,
+        ranges: &|_, _| Vec::new(),
+    };
+}
+
+impl fmt::Debug for DeletedPoints<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeletedPoints")
+            .field("next_segment", &self.next_segment)
+            .finish_non_exhaustive()
+    }
+}
 
 /// One entry of the list of live segments.
 #[derive(Debug)]
@@ -81,16 +111,21 @@ pub struct LostBlock {
     pub stats: BlockStats,
     /// The first timestamp of the series that has not expired.
     pub keep_from: i64,
+    /// Whether every point of the block was deleted before.
+    pub is_deleted: bool,
+    /// Whether some of its points may have been deleted before.
+    pub has_deleted: bool,
     /// Values that the block may have replaced.
     pub earlier: EarlierValues,
 }
 
 impl LostBlock {
-    /// Returns the first and the last timestamp that are lost, or `None` if all points had expired.
+    /// Returns the first and the last timestamp that are lost, or `None` if all points had expired or
+    /// were deleted.
     #[must_use]
     pub fn span(&self) -> Option<(i64, i64)> {
         let start = self.stats.start.max(self.keep_from);
-        (start <= self.stats.end).then_some((start, self.stats.end))
+        (!self.is_deleted && start <= self.stats.end).then_some((start, self.stats.end))
     }
 }
 
@@ -139,7 +174,8 @@ pub fn live_segments(directory: &Path) -> Result<Vec<LiveSegment>, StorageError>
 /// Reads every live segment of the store in a directory, oldest first, and finds out what a repair would
 /// leave out. Nothing is created or changed.
 ///
-/// `keep_from` returns the first timestamp of a series that has not expired.
+/// `keep_from` returns the first timestamp of a series that has not expired, and `deleted` says what else isn't
+/// visible.
 ///
 /// # Errors
 ///
@@ -147,6 +183,7 @@ pub fn live_segments(directory: &Path) -> Result<Vec<LiveSegment>, StorageError>
 pub fn check_segments(
     directory: &Path,
     keep_from: impl Fn(&SeriesKey) -> i64,
+    deleted: DeletedPoints,
 ) -> Result<Vec<CheckedSegment>, StorageError> {
     let live = live_segments(directory)?;
     let opened: Vec<_> = live
@@ -159,7 +196,7 @@ pub fn check_segments(
             Some(segment) => {
                 let older: Vec<_> = opened[..position].iter().flatten().collect();
                 let newer: Vec<_> = opened[position + 1..].iter().flatten().collect();
-                check_segment(segment, &older, &newer, &keep_from, &mut files)
+                check_segment(segment, &older, &newer, &keep_from, deleted, &mut files)
             }
             None => live.segment.map(|_| SegmentCheck::default()),
         };
@@ -176,6 +213,7 @@ fn check_segment<'a>(
     older: &[&'a Arc<Segment>],
     newer: &[&'a Arc<Segment>],
     keep_from: impl Fn(&SeriesKey) -> i64,
+    deleted: DeletedPoints,
     files: &mut OpenFiles<'a>,
 ) -> Result<SegmentCheck, StorageError> {
     let mut check = SegmentCheck::default();
@@ -198,14 +236,19 @@ fn check_segment<'a>(
                 }
                 Err(error) => lost_with(&block, error)?,
             };
+            let deleted_ranges = (deleted.ranges)(segment, series.key());
             let mut lost = LostBlock {
                 damage,
                 stats,
                 keep_from: keep_from(series.key()),
+                is_deleted: covers(&deleted_ranges, &stats),
+                has_deleted: deleted_ranges
+                    .iter()
+                    .any(|range| *range.start() <= stats.end && *range.end() >= stats.start),
                 earlier: EarlierValues::default(),
             };
             if let Some(span) = lost.span() {
-                lost.earlier = earlier_values(older, newer, series.key(), span, files)?;
+                lost.earlier = earlier_values(older, newer, series.key(), span, deleted, files)?;
             }
             check.lost.push(lost);
         }
@@ -255,6 +298,7 @@ fn earlier_values<'a>(
     newer: &[&'a Arc<Segment>],
     key: &SeriesKey,
     (start, end): (i64, i64),
+    deleted: DeletedPoints,
     files: &mut OpenFiles<'a>,
 ) -> Result<EarlierValues, StorageError> {
     let mut earlier = EarlierValues::default();
@@ -262,18 +306,24 @@ fn earlier_values<'a>(
     while let Some(start) = next {
         let blocks: Vec<_> = older
             .iter()
-            .filter_map(|segment| segment.get(key)?.blocks(start, end).next())
+            .filter_map(|segment| {
+                let block = segment.get(key)?.blocks(start, end).next()?;
+                Some((segment, block))
+            })
             .collect();
         // Going on only to where the first of these blocks ends keeps at most one of each segment in
         // memory.
-        let Some(end_of_first) = blocks.iter().map(|block| block.stats().end).min() else {
+        let Some(end_of_first) = blocks.iter().map(|(_, block)| block.stats().end).min() else {
             break;
         };
         let window_end = end_of_first.min(end);
         let mut values = BTreeMap::new();
-        for block in blocks {
+        for (segment, block) in blocks {
             let points = read_if_intact(&block, files)?;
-            values.extend(points.filter(|(time, _)| (start..=window_end).contains(time)));
+            let deleted = (deleted.ranges)(segment, key);
+            values.extend(points.filter(|(time, _)| {
+                (start..=window_end).contains(time) && !is_in(&deleted, *time)
+            }));
         }
         for series in newer.iter().filter_map(|segment| segment.get(key)) {
             for block in series.blocks(start, window_end) {
@@ -294,6 +344,19 @@ fn earlier_values<'a>(
     Ok(earlier)
 }
 
+/// Returns whether ranges that are in order include all of a block.
+fn covers(ranges: &[RangeInclusive<i64>], stats: &BlockStats) -> bool {
+    let mut ranges = ranges.iter();
+    ranges.any(|range| range.contains(&stats.start) && range.contains(&stats.end))
+}
+
+fn is_in(ranges: &[RangeInclusive<i64>], timestamp: i64) -> bool {
+    let next = ranges.partition_point(|range| *range.end() < timestamp);
+    ranges
+        .get(next)
+        .is_some_and(|range| range.contains(&timestamp))
+}
+
 /// Returns no points if the block is damaged, since it is going to be left out as well.
 fn read_if_intact<'a>(
     block: &SegmentBlock<'a>,
@@ -310,7 +373,7 @@ fn read_if_intact<'a>(
 /// Puts a new segment without the damaged blocks in the place of each segment that has any, or that has
 /// blocks which the index describes wrongly. Originals are kept under another name, so each repaired segment needs as much free space again.
 ///
-/// `checked` is the result of [`check_segments`] for the same directory, which nothing may have used since
+/// `checked` is the result of [`check_segments`] for the same directory and `deleted`, which nothing may have used since
 /// then. The order of the segments doesn't change, as it decides which value of a timestamp is used.
 ///
 /// Each segment is replaced in one step, after the new one was read as a check. `on_repaired` is called after
@@ -324,6 +387,7 @@ fn read_if_intact<'a>(
 pub fn repair_segments(
     directory: &Path,
     checked: Vec<CheckedSegment>,
+    deleted: DeletedPoints,
     mut on_repaired: impl FnMut(RepairedSegment),
 ) -> Result<(), StorageError> {
     let mut damaged = Vec::new();
@@ -339,11 +403,12 @@ pub fn repair_segments(
     }
 
     let mut store = SegmentStore::open(directory)?;
+    store.skip_segments_before(deleted.next_segment);
     for (path, lost) in damaged {
         let mut live = store.segments().iter();
         let segment = live.find(|segment| segment.path() == path).cloned();
         let segment = segment.ok_or(StorageError::InvalidInput("the segment is not live"))?;
-        let replacement = write_without(&mut store, &segment, &lost)?;
+        let replacement = write_without(&mut store, &segment, &lost, deleted)?;
         // The original has to have its second name before it stops being live, or the next start would
         // delete it.
         let backup = files::keep_original(&path)?;
@@ -360,12 +425,13 @@ pub fn repair_segments(
     Ok(())
 }
 
-/// Writes every block of a segment except the lost ones, which are in file order, to a new one. Returns
-/// `None` if there are no others.
+/// Writes every block of a segment except the lost ones, which are in file order, to a new one. Deleted points are
+/// left out as well. Returns `None` if there are no others.
 fn write_without(
     store: &mut SegmentStore,
     segment: &Segment,
     lost: &[LostBlock],
+    deleted: DeletedPoints,
 ) -> Result<Option<Arc<Segment>>, StorageError> {
     let mut writer = store.create_segment()?;
     let mut files = OpenFiles::default();
@@ -373,23 +439,34 @@ fn write_without(
     let mut points = 0;
     for series in segment.series() {
         let mut blocks: Vec<_> = series.blocks(i64::MIN, i64::MAX).enumerate().collect();
-        blocks.retain(|(position, _)| {
+        let deleted = (deleted.ranges)(segment, series.key());
+        blocks.retain(|(position, block)| {
             let is_lost = |damage: &&DamagedBlock| {
                 damage.block == *position && damage.series == *series.key()
             };
-            lost.next_if(is_lost).is_none()
+            lost.next_if(is_lost).is_none() && !covers(&deleted, block.stats())
         });
-        if blocks.is_empty() {
-            continue;
-        }
-        writer.start_series(series.key())?;
+        let mut has_points = false;
         for (_, block) in blocks {
             let ((timestamps, values), _) = read_intact(&block, &mut files)?;
-            points += timestamps.len() as u64;
             let columns = timestamps.into_iter().zip(values);
-            writer.add_points(columns.map(|(timestamp, value)| Point::new(timestamp, value)))?;
+            let mut kept: Vec<_> = columns
+                .map(|(timestamp, value)| Point::new(timestamp, value))
+                .collect();
+            kept.retain(|point| !is_in(&deleted, point.timestamp));
+            if kept.is_empty() {
+                continue;
+            }
+            if !has_points {
+                writer.start_series(series.key())?;
+                has_points = true;
+            }
+            points += kept.len() as u64;
+            writer.add_points(kept)?;
         }
-        writer.end_series()?;
+        if has_points {
+            writer.end_series()?;
+        }
     }
     if points == 0 {
         return Ok(None);

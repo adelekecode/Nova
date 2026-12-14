@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol, resp, promql, wal_replay, wal_repair, segment, manifest, rules, descriptions, index_snapshot, values]
+        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, descriptions, deletions, index_snapshot, values]
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -28,7 +28,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       # Without +nightly, this would use the version in rust-toolchain.toml, which is too old for it.
       - run: cargo +nightly install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=300
+      - name: Run the target, with a list of words if it has one
+        run: |
+          options=(-max_total_time=300)
+          dictionary="fuzz/dictionaries/$TARGET.dict"
+          if [ -f "$dictionary" ]; then options+=("-dict=$dictionary"); fi
+          cargo +nightly fuzz run "$TARGET" -- "${options[@]}"
         env:
           # Most targets write files for every input, which is much faster in memory.
           TMPDIR: /dev/shm

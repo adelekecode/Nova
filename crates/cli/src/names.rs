@@ -383,6 +383,8 @@ mod tests {
             ("BATCH cpu 1 2 me", "LIST METRICS | me"),
             ("EXPLAIN QUERY c", "LIST METRICS | c"),
             ("RETENTION SET c", "LIST METRICS | c"),
+            ("DELETE c", "LIST METRICS | c"),
+            ("DELETE MATCHING cpu{ho", "LIST LABELS cpu{} | ho"),
             ("LIST LABELS c", "LIST METRICS | c"),
             ("LIST VALUES host c", "LIST METRICS | c"),
             ("EXPORT a.csv c", "LIST METRICS | c"),

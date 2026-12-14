@@ -3,13 +3,14 @@
 use std::{
     collections::BTreeMap,
     fs,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
 use nova_compression::CodecError;
 use nova_storage::{
-    BlockFault, CheckedSegment, RepairedSegment, SegmentStore, StorageError, check_segments,
-    live_segments, repair_segments,
+    BlockFault, CheckedSegment, DeletedPoints, RepairedSegment, Segment, SegmentStore,
+    StorageError, check_segments, live_segments, repair_segments, segment_number,
 };
 use nova_types::{Point, SeriesKey};
 use proptest::{prelude::*, sample::Index};
@@ -43,9 +44,20 @@ fn files(directory: &Path) -> Vec<(String, Vec<u8>)> {
     names(directory).into_iter().map(read).collect()
 }
 
-/// Checks a store whose points never expire.
+/// Leaves a range out of every series of a segment.
+fn without_range(segment: &[Series], deleted: &RangeInclusive<i64>) -> Vec<Series> {
+    let mut segment = segment.to_vec();
+    for (_, blocks) in &mut segment {
+        for block in blocks {
+            block.retain(|point| !deleted.contains(&point.timestamp));
+        }
+    }
+    segment
+}
+
+/// Checks a store whose points never expire, and were not deleted.
 fn check(directory: &Path) -> Vec<CheckedSegment> {
-    check_segments(directory, |_| i64::MIN).unwrap()
+    check_segments(directory, |_| i64::MIN, DeletedPoints::NONE).unwrap()
 }
 
 fn repair(
@@ -53,7 +65,9 @@ fn repair(
     checked: Vec<CheckedSegment>,
 ) -> Result<Vec<RepairedSegment>, StorageError> {
     let mut repaired = Vec::new();
-    repair_segments(directory, checked, |segment| repaired.push(segment))?;
+    repair_segments(directory, checked, DeletedPoints::NONE, |segment| {
+        repaired.push(segment);
+    })?;
     Ok(repaired)
 }
 
@@ -302,10 +316,15 @@ fn what_was_repaired_before_an_error_is_reported() {
     let directory = store(&[contents.clone(), contents]);
     let directory = directory.path();
     let mut repaired = Vec::new();
-    let result = repair_segments(directory, check(directory), |segment| {
-        fs::create_dir(directory.join("MANIFEST.tmp")).unwrap();
-        repaired.push(segment.path);
-    });
+    let result = repair_segments(
+        directory,
+        check(directory),
+        DeletedPoints::NONE,
+        |segment| {
+            fs::create_dir(directory.join("MANIFEST.tmp")).unwrap();
+            repaired.push(segment.path);
+        },
+    );
     assert!(result.is_err());
     assert_eq!(repaired, [path(directory, 1)]);
     let lost: Vec<_> = check(directory)
@@ -490,7 +509,7 @@ fn only_points_that_have_not_expired_are_lost() {
         (41, None, 0),
     ] {
         let limit = |key: &SeriesKey| if *key == cpu { keep_from } else { 0 };
-        let checked = check_segments(directory.path(), limit).unwrap();
+        let checked = check_segments(directory.path(), limit, DeletedPoints::NONE).unwrap();
         let lost = &checked[1].result.as_ref().unwrap().lost[0];
         assert_eq!(lost.span(), span);
         assert_eq!(lost.earlier.points, earlier);
@@ -507,12 +526,16 @@ fn any_segment() -> impl Strategy<Value = Vec<(usize, Vec<Vec<i64>>)>> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(200))]
 
-    /// A repair leaves exactly the intact blocks, in the same order, and says which values that shows.
+    /// A repair leaves exactly the intact blocks, in the same order, and says which values that shows. Points that
+    /// were deleted from the older segments are gone from those that it writes.
     #[test]
     fn agrees_with_a_model(
         input in prop::collection::vec(any_segment(), 1..6),
         damage in prop::collection::vec(any::<(Index, Index)>(), 1..5),
+        (until, start, length) in (0_usize..7, 1_i64..20, 0_i64..20),
     ) {
+        // From the segments before this number.
+        let deleted = start..=start + length;
         let keys = [key("a", &[]), key("a", &[("host", "1")]), key("b", &[])];
         let mut value = 0.0;
         let mut segments: Vec<Vec<Series>> = Vec::new();
@@ -536,20 +559,40 @@ proptest! {
             contents[blocks.start + position.index(blocks.len())] ^= 1;
         }
         let directory = store(&contents);
-        let checked = check(directory.path());
+        let ranges = |segment: &Segment, _: &SeriesKey| {
+            let is_older = segment_number(segment).unwrap() < until as u64;
+            is_older.then(|| deleted.clone()).into_iter().collect()
+        };
+        let deleted_points = DeletedPoints { next_segment: 50, ranges: &ranges };
+        let checked = check_segments(directory.path(), |_| i64::MIN, deleted_points).unwrap();
 
         // Take the lost blocks out of the model, last ones first so that positions stay right.
         let mut kept = segments.clone();
-        for (segment, checked) in kept.iter_mut().zip(&checked) {
+        let mut left = segments.clone();
+        for (position, (segment, checked)) in kept.iter_mut().zip(&checked).enumerate() {
+            let is_older = position + 1 < until;
             for lost in checked.result.as_ref().unwrap().lost.iter().rev() {
                 let (_, blocks) = segment.iter_mut().find(|(key, _)| *key == lost.damage.series).unwrap();
                 let block = blocks.remove(lost.damage.block);
                 prop_assert_eq!(block.len(), lost.stats.count as usize);
-                prop_assert_eq!(lost.span(), Some((block[0].timestamp, block[block.len() - 1].timestamp)));
+                let (start, end) = (block[0].timestamp, block[block.len() - 1].timestamp);
+                let is_deleted = is_older && deleted.contains(&start) && deleted.contains(&end);
+                prop_assert_eq!(lost.span(), (!is_deleted).then_some((start, end)));
+            }
+            let is_repaired = !checked.result.as_ref().unwrap().lost.is_empty();
+            if is_older {
+                *segment = without_range(segment, &deleted);
+            }
+            if is_repaired {
+                left[position].clone_from(segment);
             }
         }
         for (position, checked) in checked.iter().enumerate() {
             for lost in &checked.result.as_ref().unwrap().lost {
+                if lost.span().is_none() {
+                    prop_assert_eq!(lost.earlier.points, 0);
+                    continue;
+                }
                 let newer = merged(&kept[position + 1..]).remove(&lost.damage.series).unwrap_or_default();
                 let mut earlier = merged(&kept[..position]).remove(&lost.damage.series).unwrap_or_default();
                 earlier.retain(|time, _| {
@@ -562,8 +605,12 @@ proptest! {
             }
         }
 
-        repair(directory.path(), checked).unwrap();
+        repair_segments(directory.path(), checked, deleted_points, |_| {}).unwrap();
         let store = SegmentStore::open(directory.path()).unwrap();
-        prop_assert_eq!(visible(&store), merged(&kept));
+        prop_assert_eq!(visible(&store), merged(&left));
+        for segment in store.segments() {
+            let number = segment_number(segment).unwrap();
+            prop_assert!(number <= segments.len() as u64 || number >= 50);
+        }
     }
 }

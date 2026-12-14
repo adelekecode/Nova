@@ -65,6 +65,10 @@ Server commands:
   LIST SERIES <selector>
   TOP METRICS | LABELS | VALUES <label> [LIMIT <count>]
   MEMORY [<selector>]
+  DELETE <series> <start> <end>
+  DELETE <series> ALL
+  DELETE MATCHING <selector> <start> <end>
+  DELETE MATCHING <selector> ALL
   INFO
 
 Files:

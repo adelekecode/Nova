@@ -3,14 +3,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use nova_fuzz::check_message;
 use nova_protocol::{
-    Command, RetentionCommand, parse, parse_list, parse_result, parse_retention_list,
-    parse_top_answer, write_list, write_result, write_retention_list,
+    Command, DeleteTarget, RetentionCommand, parse, parse_auth, parse_list, parse_result,
+    parse_retention_list, parse_top_answer, write_list, write_result, write_retention_list,
 };
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
 /// every line would be rejected at its first word.
-const STARTS: [&str; 14] = [
+const STARTS: [&str; 16] = [
     "",
     "WRITE ",
     "BATCH ",
@@ -25,6 +26,8 @@ const STARTS: [&str; 14] = [
     "LIST SERIES cpu ",
     "TOP ",
     "MEMORY ",
+    "DELETE ",
+    "DELETE MATCHING ",
 ];
 
 fuzz_target!(|line: &str| {
@@ -46,9 +49,29 @@ fuzz_target!(|line: &str| {
                 assert_eq!(selector.to_string().parse(), Ok(selector));
                 assert_eq!(retention.to_string().parse(), Ok(retention));
             }
+            Ok(Command::Delete(command)) => match command.target {
+                DeleteTarget::Series(series) => {
+                    assert_eq!(series.to_string().parse(), Ok(series));
+                }
+                DeleteTarget::Matching(selector) => {
+                    assert_eq!(selector.to_string().parse(), Ok(selector));
+                }
+            },
             Ok(_) => {}
-            Err(error) => assert!(!error.code().is_empty()),
+            Err(error) => {
+                assert!(!error.code().is_empty());
+                check_message(&error);
+            }
         }
+    }
+
+    // Any part of a login can be a password, so it makes no difference to the errors.
+    for start in ["AUTH ", "HELLO 3 AUTH "] {
+        assert_eq!(parse(&format!("{start}{line}")), parse("AUTH"));
+    }
+    match parse_auth(&format!("AUTH {line}")).expect("this is a login") {
+        Ok(login) => assert_eq!(format!("{login:?}"), "Login([hidden])"),
+        error => assert_eq!(Some(error), parse_auth("AUTH")),
     }
 
     for start in ["", "SERIES 1 "] {

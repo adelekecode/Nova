@@ -67,6 +67,33 @@ impl Input<'_> {
     }
 }
 
+/// Takes words until the input is used up. Most of them come from `known`, and the others are any text.
+#[must_use]
+pub fn words(input: &mut Input, known: &[&str]) -> Vec<String> {
+    let mut words = Vec::new();
+    while !input.is_empty() {
+        let choice = input.byte();
+        words.push(if choice < 192 {
+            known[usize::from(choice) % known.len()].to_owned()
+        } else {
+            String::from_utf8_lossy(input.bytes()).into_owned()
+        });
+    }
+    words
+}
+
+/// Checks the text of an error. It is sent to clients and written to terminals and logs, and can repeat a part of
+/// what a client sent.
+///
+/// # Panics
+///
+/// Panics if the text is long, or has characters that control a terminal.
+pub fn check_message(error: &impl ToString) {
+    let text = error.to_string();
+    let is_harmless = !text.is_empty() && !text.contains(char::is_control);
+    assert!(is_harmless && text.len() < 1_000, "{text:?}");
+}
+
 /// Bytes to change, each with a position that wraps around and a mask.
 pub struct Edits(Vec<(usize, u8)>);
 

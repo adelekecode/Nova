@@ -172,6 +172,7 @@ impl Monitor {
             }
             line("retention", &engine.default_retention());
             line("retention_rules", &engine.retention_rules().len());
+            line("deletions_waiting", &status.waiting_deletions);
             line("points", &status.points);
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
@@ -206,7 +207,7 @@ impl Monitor {
                 &status.checkpoint_failure,
             ),
             (
-                "segments cannot be merged, or expired points cannot be removed",
+                "segments cannot be merged, or expired or deleted points cannot be removed",
                 &status.merge_failure,
             ),
             (
@@ -298,8 +299,8 @@ fn disk_problem(disk: &DiskStatus) -> Option<String> {
 /// The disk is looked at every second, unless it hangs.
 const DISK_STATUS_MAX_AGE: Duration = Duration::from_secs(30);
 
-const WAITING_FOR_ROOM: &str = "the disk has too little space to merge segments or to clean them of expired points; \
-                                segments that have expired completely are still deleted";
+const WAITING_FOR_ROOM: &str = "the disk has too little space to merge segments or to clean them of expired or \
+                                deleted points; segments without any points left are still deleted";
 const WRITER_STOPPED: &str = "the task that stores writes has ended; restart the server";
 const BACKGROUND_STOPPED: &str = "a background thread has ended; restart the server";
 
@@ -316,6 +317,7 @@ pub enum RequestKind {
     List,
     Top,
     Memory,
+    Delete,
     Info,
     /// A series was created without points.
     Create,
@@ -329,7 +331,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 16] = [
         "ping",
         "write",
         "batch",
@@ -340,6 +342,7 @@ impl RequestKind {
         "list",
         "top",
         "memory",
+        "delete",
         "info",
         "create",
         "connection",
@@ -365,6 +368,7 @@ impl From<&Command> for RequestKind {
             Command::List(_) => Self::List,
             Command::Top(_) => Self::Top,
             Command::Memory(_) => Self::Memory,
+            Command::Delete(_) => Self::Delete,
             Command::Info => Self::Info,
         }
     }
@@ -560,6 +564,15 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "Failed attempts to merge segments.",
         metrics.merge_failures.get(),
     );
+    write_removal_metrics(metrics, text);
+    text.counter(
+        "nova_blocks_read",
+        "Blocks that reads needed from segments on disk.",
+        metrics.blocks_read.get(),
+    );
+}
+
+fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_points_expired",
         "Points that were removed because their retention had passed.",
@@ -571,9 +584,19 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.expired_series.get(),
     );
     text.counter(
-        "nova_blocks_read",
-        "Blocks that reads needed from segments on disk.",
-        metrics.blocks_read.get(),
+        "nova_deletions",
+        "Deletions that were accepted.",
+        metrics.deletions.get(),
+    );
+    text.counter(
+        "nova_points_deleted",
+        "Points that were removed from memory and disk because they were deleted.",
+        metrics.deleted_points.get(),
+    );
+    text.counter(
+        "nova_series_deleted",
+        "Series that were removed because the last of their points were deleted.",
+        metrics.deleted_series.get(),
     );
 }
 
@@ -588,7 +611,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
     text.gauge(
         "nova_points",
-        "Stored points. Replaced and expired ones count until they are removed.",
+        "Stored points. Replaced, expired, and deleted ones count until they are removed.",
         status.points,
     );
     text.gauge(
@@ -616,6 +639,11 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         "nova_segment_file_bytes",
         "Size of the segments on disk.",
         status.disk_bytes,
+    );
+    text.gauge(
+        "nova_deletions_waiting",
+        "Deletions with points that may still be in a file. Reads leave them out.",
+        status.waiting_deletions,
     );
     text.gauge(
         "nova_unsynced_seconds",
@@ -805,6 +833,7 @@ mod tests {
             ("LIST METRICS", "list"),
             ("TOP METRICS", "top"),
             ("MEMORY", "memory"),
+            ("DELETE cpu ALL", "delete"),
             ("INFO", "info"),
         ] {
             assert_eq!(kind(text), name);

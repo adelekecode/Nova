@@ -11,7 +11,9 @@ use std::{
 use nova_wal::sync;
 
 use crate::{
-    Segment, SegmentMerge, SegmentWriter, StorageError, files::TEMPORARY_SUFFIX, manifest::Manifest,
+    Segment, SegmentMerge, SegmentWriter, StorageError,
+    files::TEMPORARY_SUFFIX,
+    manifest::{Manifest, RequiredFiles},
 };
 
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -110,6 +112,16 @@ impl SegmentStore {
         Ok(Manifest::load(directory)?.map_or(0, |manifest| manifest.first_log))
     }
 
+    /// Returns the files that a database needs next to the store in a directory, without opening it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged or cannot be read.
+    pub fn read_required_files(directory: &Path) -> Result<RequiredFiles, StorageError> {
+        let manifest = Manifest::load(directory)?;
+        Ok(manifest.map_or_else(RequiredFiles::default, |manifest| manifest.required))
+    }
+
     /// Returns the live segments. Where they hold a point for the same series and timestamp, the
     /// later segment wins.
     #[must_use]
@@ -128,6 +140,42 @@ impl SegmentStore {
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.manifest.generation
+    }
+
+    /// Returns the files that the database can't be used without.
+    #[must_use]
+    pub const fn required_files(&self) -> RequiredFiles {
+        self.manifest.required
+    }
+
+    /// Records that the database can't be used without some files, which must exist already. Builds that don't
+    /// know one of them then refuse to open it. This can't be undone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be written. The call can be repeated.
+    pub fn require(&mut self, files: RequiredFiles) -> Result<(), StorageError> {
+        let required = self.manifest.required.with(files);
+        if required == self.manifest.required {
+            return Ok(());
+        }
+        let manifest = Manifest {
+            required,
+            ..self.next_manifest(self.manifest.first_log, self.manifest.segments.clone())?
+        };
+        self.use_manifest(manifest)
+    }
+
+    /// Returns the number of the next segment. Every segment that is started from now on has at least this
+    /// number, and every one that was started before has a lower one.
+    #[must_use]
+    pub const fn next_segment(&self) -> u64 {
+        self.next_number
+    }
+
+    /// Makes sure that new segments have at least a certain number, even if no file has one that high.
+    pub fn skip_segments_before(&mut self, number: u64) {
+        self.next_number = self.next_number.max(number);
     }
 
     /// Starts a new segment. It can be written without holding on to the store.
@@ -282,7 +330,12 @@ impl SegmentStore {
 
     /// Replaces the manifest, here only if that succeeds on disk.
     fn store_manifest(&mut self, first_log: u64, segments: Vec<u64>) -> Result<(), StorageError> {
-        let manifest = Manifest {
+        let manifest = self.next_manifest(first_log, segments)?;
+        self.use_manifest(manifest)
+    }
+
+    fn next_manifest(&self, first_log: u64, segments: Vec<u64>) -> Result<Manifest, StorageError> {
+        Ok(Manifest {
             generation: self
                 .manifest
                 .generation
@@ -290,7 +343,11 @@ impl SegmentStore {
                 .ok_or(StorageError::InvalidInput("generations are used up"))?,
             first_log,
             segments,
-        };
+            required: self.manifest.required,
+        })
+    }
+
+    fn use_manifest(&mut self, manifest: Manifest) -> Result<(), StorageError> {
         self.is_uncertain = true;
         manifest.store(&self.directory)?;
         self.is_uncertain = false;
@@ -336,17 +393,20 @@ impl SegmentStore {
     }
 
     fn number_of(&self, segment: &Segment) -> Result<u64, StorageError> {
-        segment
-            .path()
-            .strip_prefix(&self.directory)
-            .ok()
-            .and_then(Path::to_str)
-            .and_then(|name| name.strip_suffix(SEGMENT_SUFFIX))
-            .and_then(parse_number)
+        segment_number(segment)
+            .filter(|_| segment.path().parent() == Some(&self.directory))
             .ok_or(StorageError::InvalidInput(
                 "the segment is not from this store",
             ))
     }
+}
+
+/// Returns the number in the name of a segment's file, or `None` if it isn't from a store. A segment always has
+/// a higher number than all that were started before it, whatever their points are.
+#[must_use]
+pub fn segment_number(segment: &Segment) -> Option<u64> {
+    let name = segment.path().file_name()?.to_str()?;
+    parse_number(name.strip_suffix(SEGMENT_SUFFIX)?)
 }
 
 /// A file named like a segment, whether or not it is live.
