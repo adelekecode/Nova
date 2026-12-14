@@ -36,7 +36,12 @@ const FIRST_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(1)
 };
-const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
+// Tests wait for the next attempt, so it must not be far away after many failures.
+const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(60)
+};
 /// Merging can wait. On a full disk, every attempt briefly takes up space that writes need.
 const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// After a failed merge, how long writes that find no room have to wait before one of them brings the next attempt
@@ -1677,6 +1682,8 @@ pub mod tests {
         let (paused, is_paused) = mpsc::channel();
         let (resume, is_resumed) = mpsc::channel::<()>();
         let is_resumed = Mutex::new(is_resumed);
+        let delay = Arc::new(Mutex::new(Duration::from_millis(50)));
+        let segment_delay = Arc::clone(&delay);
         let fail = hook(move |stage| match stage {
             Stage::MergeWritten => {
                 // Returns at once after the first time, when the other end is gone.
@@ -1686,7 +1693,8 @@ pub mod tests {
             }
             Stage::SegmentWritten => {
                 // Memory fills up in the meantime, so writes have to wait.
-                thread::sleep(Duration::from_millis(50));
+                let delay = *segment_delay.lock().unwrap();
+                thread::sleep(delay);
                 Ok(())
             }
             _ => Ok(()),
@@ -1703,8 +1711,15 @@ pub mod tests {
                 resume = None;
             }
             let writes = (0..8).map(|index| batch(start + index * 500, 500));
+            let started = Instant::now();
             for result in engine.commit(writes.collect()).unwrap() {
                 result.unwrap();
+            }
+            if start < 12_000 {
+                // Nothing waits for memory yet. Moving points to disk has to take longer than writing them, also
+                // where everything is slow.
+                let mut delay = delay.lock().unwrap();
+                *delay = (*delay).max(started.elapsed() * 3);
             }
         }
         assert!(resume.is_none());

@@ -300,19 +300,6 @@ fn new_series_leave_room_for_the_points_of_all() {
     }
 }
 
-/// Waits until a number no longer changes, and returns it.
-fn wait_until_stuck<T: PartialEq>(count: impl Fn() -> T) -> T {
-    let mut before = count();
-    loop {
-        thread::sleep(Duration::from_millis(100));
-        let now = count();
-        if now == before {
-            return now;
-        }
-        before = now;
-    }
-}
-
 #[test]
 fn reads_go_on_while_writes_wait_for_a_merge() {
     let directory = tempdir().unwrap();
@@ -331,6 +318,8 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
     let written = AtomicUsize::new(0);
     let rounds = 60 * ROUNDS;
     thread::scope(|scope| {
+        // If this panics, the merge must not wait forever.
+        let resume = resume;
         scope.spawn(|| {
             for round in 0..rounds {
                 write_round(&engine, SERIES, round).unwrap();
@@ -338,8 +327,14 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
             }
         });
         has_started.recv().unwrap();
-        // Until a write waits.
-        let before = wait_until_stuck(|| written.load(Ordering::SeqCst));
+        // Nothing frees memory during the merge, so no write can follow the one that takes up the last room.
+        wait_until("a write that has to wait", || {
+            !engine.shared.read_memory().has_room_for(SERIES)
+        });
+        let before = engine.range(&key(0), i64::MIN, i64::MAX).unwrap().len();
+        wait_until("the end of the last write with room", || {
+            written.load(Ordering::SeqCst) == before
+        });
         assert!(before < rounds);
         assert_complete(&engine, SERIES, before);
         assert_eq!(written.load(Ordering::SeqCst), before);
