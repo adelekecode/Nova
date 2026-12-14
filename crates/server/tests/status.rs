@@ -2,7 +2,12 @@
 
 mod support;
 
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use nova_engine::Engine;
 use nova_server::{Monitor, ServerLimits, serve_monitored, serve_status};
@@ -363,6 +368,59 @@ async fn unsafe_durability_is_visible_everywhere() {
     assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
     assert!(summary.contains(" of 600000\n"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
+}
+
+/// Runs a real server with its own clock, and restarts it.
+#[tokio::test]
+async fn expired_points_leave_the_disk() {
+    let directory = tempdir().unwrap();
+    let arguments = [
+        "--status-listen=127.0.0.1:0",
+        "--retention=1d",
+        "--expiry-delay-ms=0",
+        "--max-segment-points=2",
+    ];
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis();
+    let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    for command in [
+        "RETENTION SET keep forever".to_owned(),
+        "BATCH keep 1 1 keep 2 2".to_owned(),
+        "BATCH drop 1 1 drop 2 2".to_owned(),
+        format!("BATCH drop {now} 3 drop {} 4", now - 1),
+    ] {
+        assert_eq!(client.send(&command).await, "OK");
+    }
+    assert!(client.send("RANGE drop 0 9").await.starts_with("POINTS 0"));
+    let (_, summary) = get(status, "/status").await;
+    for line in ["retention: 1d", "retention_rules: 1"] {
+        assert!(summary.lines().any(|found| found == line), "{summary}");
+    }
+    // The logs before this one are removed once every segment is part of the database.
+    let last_log = directory.path().join("nova-00000000000000000002.wal");
+    while metric(status, "nova_segments").await < 2.5 || last_log.exists() {
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // It looks for expired points when it starts.
+    drop(client);
+    process.kill();
+    let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let removed = async {
+        while metric(status, "nova_points_expired_total").await < 1.5 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, removed).await.unwrap();
+    assert_number(metric(status, "nova_points").await, 4.0);
+    assert_number(metric(status, "nova_series_expired_total").await, 0.0);
+    assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 2 1 1;2 2");
+    let drop = client.send(&format!("RANGE drop 0 {now}")).await;
+    assert_eq!(drop, format!("POINTS 2 {} 4;{now} 3", now - 1));
 }
 
 #[cfg(unix)]

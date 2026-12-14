@@ -66,6 +66,49 @@ impl Patterns {
     }
 }
 
+/// A selector that is ready to be compared with series one at a time, without an index.
+#[derive(Debug)]
+pub struct Matcher {
+    selector: Selector,
+    patterns: Patterns,
+}
+
+impl Matcher {
+    /// Compiles the regular expressions of a selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Patterns::compile`].
+    pub fn compile(selector: Selector) -> Result<Self, IndexError> {
+        let patterns = Patterns::compile(&selector)?;
+        Ok(Self { selector, patterns })
+    }
+
+    /// Returns the selector.
+    #[must_use]
+    pub const fn selector(&self) -> &Selector {
+        &self.selector
+    }
+
+    /// Returns whether a series satisfies the selector, as [`SeriesIndex::select`] would.
+    #[must_use]
+    pub fn matches(&self, key: &SeriesKey) -> bool {
+        let satisfies = |LabelMatcher { name, kind, value }: &LabelMatcher| {
+            let found = key.labels.get(name);
+            match kind {
+                MatchKind::Equal => found == Some(value),
+                MatchKind::NotEqual => found != Some(value),
+                MatchKind::Exists => found.is_some(),
+                MatchKind::Missing => found.is_none(),
+                MatchKind::Regex | MatchKind::NotRegex => true,
+            }
+        };
+        self.selector.metric == key.metric
+            && self.selector.matchers.iter().all(satisfies)
+            && self.patterns.matches(key)
+    }
+}
+
 impl SeriesIndex {
     /// Finds the series that satisfy a selector, in ascending order of identifier.
     ///

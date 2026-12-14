@@ -1,13 +1,13 @@
 use std::{
     env,
-    fmt::Write as _,
+    fmt::{Display, Write as _},
     io::{self, IsTerminal, Write},
     path::PathBuf,
 };
 
 use anyhow::Context;
 use clap::{ArgAction, Parser};
-use nova_protocol::parse_result;
+use nova_protocol::{parse_result, parse_retention_list};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -388,6 +388,9 @@ Server commands:
   RANGE <series> <start-ms> <end-ms>
   QUERY <selector> <start-ms> <end-ms> [<operation>]
   EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]
+  RETENTION
+  RETENTION SET <selector> <limit>
+  RETENTION REMOVE <selector>
   INFO
 
 A series is a metric name with optional labels:
@@ -398,6 +401,8 @@ A selector finds every series of a metric, optionally with conditions on labels:
   cpu.usage
   cpu.usage{region=\"lagos\",host!=\"web-01\"}
   cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
+
+A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
 
 Operations, which are applied to each series:
   LAST <count>
@@ -479,6 +484,14 @@ fn format_response(response: &str, output: OutputMode) -> String {
         && let Some(formatted) = format_series(response, output.color)
     {
         return formatted;
+    }
+    if let Ok(list) = parse_retention_list(response) {
+        let rows = std::iter::once(("(all others)".to_owned(), list.default)).chain(
+            list.rules
+                .iter()
+                .map(|(selector, limit)| (selector.to_string(), *limit)),
+        );
+        return format_rows(&rows.collect::<Vec<_>>());
     }
     if let Some(rest) = response
         .strip_prefix("INFO ")
@@ -563,9 +576,20 @@ fn format_info(rest: &str, color: bool) -> String {
         return colorize(color, "90", "(empty)");
     }
 
-    let key_width = fields.iter().map(|(key, _)| key.len()).max().unwrap_or(0) + 2;
+    format_rows(&fields)
+}
+
+/// Formats names and values in two columns.
+fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
+    let key_width = rows
+        .iter()
+        .map(|(key, _)| key.as_ref().chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
     let mut output = String::new();
-    for (index, (key, value)) in fields.iter().enumerate() {
+    for (index, (key, value)) in rows.iter().enumerate() {
+        let key = key.as_ref();
         if index > 0 {
             output.push('\n');
         }
@@ -584,6 +608,15 @@ mod tests {
             color: false,
             raw: false,
         }
+    }
+
+    #[test]
+    fn lists_retention_rules_in_columns() {
+        let response = r#"RETENTION 30d 2 cpu{host="a b"} 1d mem forever"#;
+        assert_eq!(
+            format_response(response, plain_output()),
+            "(all others)     30d\ncpu{host=\"a b\"}  1d\nmem              forever"
+        );
     }
 
     #[test]

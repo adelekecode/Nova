@@ -169,7 +169,8 @@ impl SegmentStore {
     }
 
     /// Starts to write the points of several segments to a new one. Where the inputs hold a point for
-    /// the same series and timestamp, only the one from the latest input is kept.
+    /// the same series and timestamp, only the one from the latest input is kept. A single input can be
+    /// used to leave out points that are too old, see [`SegmentMerge::step`].
     ///
     /// The inputs must be in the order of [`SegmentStore::segments`].
     ///
@@ -180,7 +181,8 @@ impl SegmentStore {
         SegmentMerge::new(inputs, self.create_segment()?)
     }
 
-    /// Makes a segment live in the place of those it was merged from.
+    /// Makes a segment live in the place of those it was merged from. Without one, nothing takes their
+    /// place, which removes their points.
     ///
     /// The files of the replaced segments are deleted once nothing uses them anymore. If the process
     /// ends before that, they are orphans.
@@ -194,7 +196,7 @@ impl SegmentStore {
     pub fn replace(
         &mut self,
         replaced: &[Arc<Segment>],
-        merged: &Arc<Segment>,
+        merged: Option<&Arc<Segment>>,
     ) -> Result<(), StorageError> {
         let numbers: Vec<_> = replaced
             .iter()
@@ -208,17 +210,17 @@ impl SegmentStore {
             .ok_or(StorageError::InvalidInput(
                 "the replaced segments are not live or do not follow each other",
             ))?;
-        let number = self.number_of(merged)?;
-        if live.contains(&number) {
+        let number = merged.map(|merged| self.number_of(merged)).transpose()?;
+        if number.is_some_and(|number| live.contains(&number)) {
             return Err(StorageError::InvalidInput("the segment is already live"));
         }
         let range = start..start + numbers.len();
-        live.splice(range.clone(), [number]);
+        live.splice(range.clone(), number);
         self.store_manifest(self.manifest.first_log, live)?;
-        for segment in self.segments.splice(range, [Arc::clone(merged)]) {
+        for segment in self.segments.splice(range, merged.cloned()) {
             segment.remove_when_unused();
         }
-        self.adopt(std::slice::from_ref(merged));
+        self.adopt(merged.map_or(&[], std::slice::from_ref));
         Ok(())
     }
 

@@ -32,6 +32,8 @@ pub struct Segment {
     path: PathBuf,
     series: Vec<SeriesEntry>,
     points: u64,
+    /// The first and the last timestamp, or `None` if there are no points.
+    span: Option<(i64, i64)>,
     file_bytes: u64,
     is_replaced: AtomicBool,
 }
@@ -56,12 +58,15 @@ impl Segment {
         let path = path.into();
         let file = open_file(&path)?;
         let (series, file_bytes) = read_index(&path, &file)?;
-        let blocks = series.iter().flat_map(|entry| &entry.blocks);
-        let points = blocks.map(|block| u64::from(block.stats.count)).sum();
+        let blocks = || series.iter().flat_map(|entry| &entry.blocks);
+        let points = blocks().map(|block| u64::from(block.stats.count)).sum();
+        let first = blocks().map(|block| block.stats.start).min();
+        let last = blocks().map(|block| block.stats.end).max();
         Ok(Self {
             path,
             series,
             points,
+            span: first.zip(last),
             file_bytes,
             is_replaced: AtomicBool::new(false),
         })
@@ -71,6 +76,12 @@ impl Segment {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the first and the last timestamp of all series, or `None` if there are no points.
+    #[must_use]
+    pub const fn span(&self) -> Option<(i64, i64)> {
+        self.span
     }
 
     /// Returns the number of points in the segment.
@@ -94,6 +105,18 @@ impl Segment {
     /// Returns the key of the series at a position in key order.
     pub(crate) fn key_at(&self, series: usize) -> Option<&SeriesKey> {
         self.series.get(series).map(|entry| &entry.key)
+    }
+
+    /// Counts the blocks, and the points in them, that end before a timestamp, for the series at a
+    /// position in key order.
+    pub(crate) fn blocks_before(&self, series: usize, timestamp: i64) -> (usize, u64) {
+        let blocks = &self.series[series].blocks;
+        let count = blocks.partition_point(|block| block.stats.end < timestamp);
+        let points = blocks[..count].iter();
+        (
+            count,
+            points.map(|block| u64::from(block.stats.count)).sum(),
+        )
     }
 
     /// Reads a block of the series at a position in key order. Returns `None` if the series has no
@@ -182,7 +205,7 @@ impl<'a> SegmentSeries<'a> {
         &self,
         start: i64,
         end: i64,
-    ) -> impl ExactSizeIterator<Item = SegmentBlock<'a>> + use<'a> {
+    ) -> impl ExactSizeIterator<Item = SegmentBlock<'a>> + Clone + use<'a> {
         let series = *self;
         let blocks = &self.entry.blocks;
         let first = blocks.partition_point(|block| block.stats.end < start);
@@ -229,6 +252,13 @@ impl<'a> SegmentBlock<'a> {
     #[must_use]
     pub fn stats(&self) -> &'a BlockStats {
         &self.entry().stats
+    }
+
+    /// Returns the size of the block in the file.
+    #[must_use]
+    pub fn file_bytes(&self) -> u64 {
+        let bytes = &self.entry().bytes;
+        bytes.end - bytes.start
     }
 
     /// Reads all points of the block, in time order.

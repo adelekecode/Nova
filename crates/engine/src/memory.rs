@@ -2,13 +2,13 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque, btree_map},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     sync::Arc,
 };
 
 use nova_index::{IndexError, IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, WalRecord};
-use nova_types::{Point, SeriesId};
+use nova_types::{Point, SeriesId, SeriesKey};
 
 /// What a point can add to memory while its buffer has unused space from growing.
 const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
@@ -56,6 +56,8 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
+    /// The series of writes that are being stored. They may not have any points yet.
+    storing: Vec<SeriesId>,
     limits: MemoryLimits,
 }
 
@@ -77,6 +79,7 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
+            storing: Vec::new(),
             limits,
         }
     }
@@ -107,6 +110,35 @@ impl Memory {
         for id in created {
             self.index.remove(id);
         }
+    }
+
+    /// Keeps series in the index until [`Memory::finish_storing`], even if they have no points.
+    pub fn start_storing(&mut self, series: impl IntoIterator<Item = SeriesId>) {
+        self.storing.extend(series);
+    }
+
+    pub fn finish_storing(&mut self) {
+        self.storing.clear();
+    }
+
+    /// Removes those of some series from the index that have no points in memory. The caller has made
+    /// sure that they have none on disk. Returns how many were removed.
+    pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
+        let storing: HashSet<_> = self.storing.iter().copied().collect();
+        let mut removed = 0;
+        for key in series {
+            let Some(id) = self.index.id(key) else {
+                continue;
+            };
+            let has_points = self
+                .segments()
+                .any(|segment| segment.series.contains_key(&id));
+            if !has_points && !storing.contains(&id) {
+                self.index.remove(id);
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Returns whether there is room for a number of points that were not inserted yet.
@@ -174,11 +206,12 @@ impl Memory {
         Arc::make_mut(&mut self.disk).push(segment);
     }
 
-    /// Replaces segments on disk that follow each other with the one they were merged into.
+    /// Replaces segments on disk that follow each other with the one they were merged into, if that has
+    /// any points.
     pub fn replace_disk_segments(
         &mut self,
         replaced: &[Arc<DiskSegment>],
-        merged: Arc<DiskSegment>,
+        merged: Option<Arc<DiskSegment>>,
     ) {
         let is_first = |segment| {
             replaced
@@ -192,9 +225,11 @@ impl Memory {
             self.disk_points -= usize::try_from(segment.points()).unwrap_or(usize::MAX);
             self.disk_index_bytes -= segment.index_bytes();
         }
-        self.disk_points += usize::try_from(merged.points()).unwrap_or(usize::MAX);
-        self.disk_index_bytes += merged.index_bytes();
-        Arc::make_mut(&mut self.disk).splice(start..start + replaced.len(), [merged]);
+        if let Some(segment) = &merged {
+            self.disk_points += usize::try_from(segment.points()).unwrap_or(usize::MAX);
+            self.disk_index_bytes += segment.index_bytes();
+        }
+        Arc::make_mut(&mut self.disk).splice(start..start + replaced.len(), merged);
     }
 
     /// Returns the segments on disk, oldest first.
@@ -205,6 +240,13 @@ impl Memory {
     /// Returns the segment that takes new points.
     pub const fn active(&self) -> &Segment {
         &self.active
+    }
+
+    /// Returns the latest timestamp of any point.
+    pub fn newest(&self) -> Option<i64> {
+        let on_disk = self.disk.iter().filter_map(|segment| segment.span());
+        let in_memory = self.segments().filter_map(|segment| segment.newest);
+        on_disk.map(|(_, last)| last).chain(in_memory).max()
     }
 
     /// Returns the number of points in all segments, including those on disk.
@@ -231,6 +273,8 @@ pub struct Segment {
     series: HashMap<SeriesId, Buffer>,
     points: usize,
     buffer_bytes: usize,
+    /// The latest timestamp of any point.
+    newest: Option<i64>,
 }
 
 impl Segment {
@@ -241,6 +285,7 @@ impl Segment {
             self.points += 1;
         }
         self.buffer_bytes += buffer.bytes() - bytes_before;
+        self.newest = self.newest.max(Some(point.timestamp));
     }
 
     pub fn is_empty(&self) -> bool {

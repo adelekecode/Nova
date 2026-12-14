@@ -240,15 +240,18 @@ impl fmt::Display for SeriesKey {
         }
         for (index, (name, value)) in self.labels.iter().enumerate() {
             let separator = if index == 0 { '{' } else { ',' };
-            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
-            write!(formatter, "{separator}{name}=\"{value}\"")?;
+            write!(formatter, "{separator}{name}=\"{}\"", escape(value))?;
         }
         formatter.write_str("}")
     }
 }
 
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// How a label matcher compares values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum MatchKind {
     /// The label equals the value.
     Equal,
@@ -265,7 +268,7 @@ pub enum MatchKind {
 }
 
 /// A condition on one label, as written by a client. Regular expressions are not yet compiled.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LabelMatcher {
     /// The label name.
     pub name: String,
@@ -328,6 +331,47 @@ impl FromStr for Selector {
         };
         let metric = MetricName::new(metric).map_err(InvalidSelector::Metric)?;
         Ok(Self { metric, matchers })
+    }
+}
+
+impl Selector {
+    /// Puts the conditions in a fixed order and removes repeated ones, so that selectors with the
+    /// same conditions are equal.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.matchers.sort_unstable();
+        self.matchers.dedup();
+        self
+    }
+}
+
+/// Formats in the syntax that a selector is parsed from. The braces are left out when there are no
+/// conditions.
+impl fmt::Display for Selector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.metric)?;
+        if self.matchers.is_empty() {
+            return Ok(());
+        }
+        for (index, LabelMatcher { name, kind, value }) in self.matchers.iter().enumerate() {
+            formatter.write_str(if index == 0 { "{" } else { "," })?;
+            let operator = match kind {
+                MatchKind::Equal => "=",
+                MatchKind::NotEqual => "!=",
+                MatchKind::Regex => "=~",
+                MatchKind::NotRegex => "!~",
+                MatchKind::Exists => {
+                    formatter.write_str(name)?;
+                    continue;
+                }
+                MatchKind::Missing => {
+                    write!(formatter, "!{name}")?;
+                    continue;
+                }
+            };
+            write!(formatter, "{name}{operator}\"{}\"", escape(value))?;
+        }
+        formatter.write_str("}")
     }
 }
 
@@ -502,6 +546,28 @@ mod tests {
         for text in ["cpu", "cpu{}", "cpu{ }"] {
             assert!(text.parse::<Selector>().unwrap().matchers.is_empty());
         }
+    }
+
+    #[test]
+    fn selectors_parse_what_they_display() {
+        for text in [
+            "cpu",
+            r#"cpu{a="1",b!="2",c=~"3|4",d!~"5.*",e,!f}"#,
+            r#"cpu{a="web 1} \"x\" \\"}"#,
+        ] {
+            let selector: Selector = text.parse().unwrap();
+            assert_eq!(selector.to_string(), text);
+        }
+        assert_eq!("cpu{}".parse::<Selector>().unwrap().to_string(), "cpu");
+    }
+
+    #[test]
+    fn normalized_selectors_ignore_order_and_repetition() {
+        let normalized = |text: &str| text.parse::<Selector>().unwrap().normalized();
+        let one = normalized(r#"cpu{b="2",a="1",b="2"}"#);
+        assert_eq!(one, normalized(r#"cpu{ a="1", b="2" }"#));
+        assert_eq!(one.to_string(), r#"cpu{a="1",b="2"}"#);
+        assert_ne!(one, normalized(r#"cpu{a="1",b!="2"}"#));
     }
 
     #[test]

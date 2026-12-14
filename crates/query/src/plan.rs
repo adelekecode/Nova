@@ -1,6 +1,6 @@
 //! Deciding what to do with each chunk of a series before reading any of them.
 
-use crate::{ChunkInfo, Function, Operation, Query, bucket::Bucket};
+use crate::{ChunkInfo, Function, Operation, Query, TimeRange, bucket::Bucket};
 
 /// A chunk that overlaps the queried range.
 pub struct PlannedChunk<C> {
@@ -11,20 +11,21 @@ pub struct PlannedChunk<C> {
     pub use_statistics: bool,
 }
 
-/// Selects the chunks that overlap the queried range, and those that need not be read.
+/// Selects the chunks that overlap the part of the queried range that a series is visible in, and those
+/// that need not be read.
 ///
 /// Fails with a description of the problem if a chunk's description is impossible.
 pub fn plan<C>(
     query: &Query,
+    range: TimeRange,
     chunks: Vec<ChunkInfo<C>>,
 ) -> Result<Vec<PlannedChunk<C>>, &'static str> {
-    let range = query.range();
     let mut planned = Vec::with_capacity(chunks.len());
     for (precedence, info) in chunks.into_iter().enumerate() {
         validate(&info)?;
         if info.first_timestamp <= range.end() && info.last_timestamp >= range.start() {
             planned.push(PlannedChunk {
-                use_statistics: statistics_suffice(query, &info),
+                use_statistics: statistics_suffice(query, range, &info),
                 info,
                 precedence,
             });
@@ -67,8 +68,7 @@ fn validate<C>(info: &ChunkInfo<C>) -> Result<(), &'static str> {
 }
 
 /// Returns whether a chunk's statistics can replace its points, if no other chunk overlaps it.
-fn statistics_suffice<C>(query: &Query, info: &ChunkInfo<C>) -> bool {
-    let range = query.range();
+fn statistics_suffice<C>(query: &Query, range: TimeRange, info: &ChunkInfo<C>) -> bool {
     let Some(statistics) = &info.statistics else {
         return false;
     };
@@ -85,7 +85,8 @@ fn statistics_suffice<C>(query: &Query, info: &ChunkInfo<C>) -> bool {
                 // Statistics do not tell whether the values decreased within the chunk.
                 Function::Rate => false,
             };
-            let bucket = Bucket::containing(info.first_timestamp, aggregation.bucket_width, range);
+            let width = aggregation.bucket_width;
+            let bucket = Bucket::containing(info.first_timestamp, width, query.range());
             known && info.last_timestamp <= bucket.end
         }
     }

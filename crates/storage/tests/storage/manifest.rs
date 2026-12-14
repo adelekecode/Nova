@@ -17,15 +17,16 @@ use crate::layout::{self, key, points, write_segment};
 enum Step {
     /// Adds this many segments and moves the first log by the second number.
     Commit(usize, u32),
-    /// Replaces the live segments between two positions with one.
-    Merge(Index, Index),
+    /// Replaces the live segments between two positions with one, or removes them.
+    Merge(Index, Index, bool),
     Reopen,
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         4 => (0_usize..4, any::<u32>()).prop_map(|(count, logs)| Step::Commit(count, logs)),
-        2 => any::<(Index, Index)>().prop_map(|(from, to)| Step::Merge(from, to)),
+        2 => any::<(Index, Index, bool)>()
+            .prop_map(|(from, to, is_empty)| Step::Merge(from, to, is_empty)),
         1 => Just(Step::Reopen),
     ]
 }
@@ -78,13 +79,13 @@ proptest! {
                     store.commit(&segments, first_log).unwrap();
                     generation += 1;
                 }
-                Step::Merge(from, to) if !live.is_empty() => {
+                Step::Merge(from, to, is_empty) if !live.is_empty() => {
                     let (from, to) = (from.index(live.len()), to.index(live.len()));
                     let range = from.min(to)..from.max(to) + 1;
                     let replaced = store.segments()[range.clone()].to_vec();
-                    let merged = new_segment(&mut store);
-                    store.replace(&replaced, &merged).unwrap();
-                    live.splice(range, [number(&merged)]);
+                    let merged = (!is_empty).then(|| new_segment(&mut store));
+                    store.replace(&replaced, merged.as_ref()).unwrap();
+                    live.splice(range, merged.map(|merged| number(&merged)));
                     generation += 1;
                 }
                 Step::Merge(..) => {}
