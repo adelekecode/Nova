@@ -9,8 +9,8 @@
 
 ### A small, fast database for numbers that never stop arriving.
 
-[Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Running Nova](docs/OPERATIONS.md) ·
-[Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
+[Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -90,18 +90,17 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
+| **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md) |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair a damaged log |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** Redis clients, client libraries, authentication and encryption, backups, and
-more than one server. **Nova has no password, so keep it on a network that you trust.**
+**Not yet:** authentication and encryption, backups, and more than one server. **Nova has no password, so keep it
+on a network that you trust.**
 
 ## What comes next
 
-1. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
-   that existing clients and tools work.
-2. **A better `nova-cli`.** It completes commands already. Relative times, import and export, live views, and
+1. **A better `nova-cli`.** It completes commands already. Relative times, import and export, live views, and
    charts in the terminal follow.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.

@@ -1,7 +1,7 @@
 # Commands
 
 What clients can send to a Nova server, and what it answers. [OPERATIONS.md](OPERATIONS.md) describes how to
-run one.
+run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis.
 
 | Command | Meaning |
 | --- | --- |
@@ -81,13 +81,12 @@ RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
 
 ## Formats and limits
 
-Commands and responses are newline-delimited. This intentionally small protocol gives the engine
-a testable interface while its semantics mature. RESP3 and ecosystem-compatible ingestion
-interfaces will be evaluated in later milestones.
+Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
+Redis](REDIS.md), in which commands are sent as lists of arguments.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 16 KiB, request lines are capped at 8,192 bytes, the server
+frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
 allows up to 1,024 active TCP connections, and clients are closed after 60 seconds without a
 complete request line or without accepting any of a pending response.
 

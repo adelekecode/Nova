@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
+  the most common time-series commands of Redis, such as `TS.ADD` and `TS.MRANGE`. [REDIS.md](docs/REDIS.md) lists
+  these and every difference from Redis.
+- Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing

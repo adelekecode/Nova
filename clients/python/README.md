@@ -1,0 +1,87 @@
+# Nova from Python
+
+Use [redis-py](https://github.com/redis/redis-py), the usual Redis client:
+
+```bash
+pip install redis
+```
+
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)):
+
+```python
+import time
+
+import redis
+
+nova = redis.Redis(host="localhost", port=7422, decode_responses=True)
+series = nova.ts()
+
+# A series is a name with labels. Times are in milliseconds since 1970.
+kitchen = 'temperature{room="kitchen"}'
+cellar = 'temperature{room="cellar"}'
+minute = 60_000
+day = int(time.time()) // 86_400 * 86_400_000  # Midnight today, in UTC.
+end = day + 60 * minute - 1  # The end of the first hour.
+
+# Write a point. The series doesn't have to exist.
+series.add(kitchen, day, 20)
+
+# Write several points in one command.
+series.madd([(kitchen, day + minute, 21), (kitchen, day + 2 * minute, 25), (cellar, day, 12)])
+
+# Write thousands of points. The pipeline has to be one without a transaction.
+pipeline = series.pipeline(transaction=False)
+for second in range(3600):
+    pipeline.add("clicks", day + second * 1000, 2)
+pipeline.execute()
+
+# Read a range, averages per hour, and sums per half an hour.
+print("kitchen", [value for _, value in series.range(kitchen, day, end)])
+averages = series.range(kitchen, day, end, aggregation_type="avg", bucket_size_msec=60 * minute)
+print("average", [value for _, value in averages])
+sums = series.range("clicks", day, end, aggregation_type="sum", bucket_size_msec=30 * minute)
+print("clicks", [value for _, value in sums])
+
+# Find series by label.
+for row in series.mget(["room=(kitchen,cellar)"]):
+    for name, (labels, timestamp, value) in row.items():
+        print("newest", name, value)
+
+# Use Nova's own commands. This one combines all rooms.
+answer = nova.execute_command("QUERY", "temperature", day, end, "MAX", "COMBINED")
+print("warmest", answer.split()[-1])
+
+# Keep temperatures for 30 days.
+nova.execute_command("RETENTION", "SET", "temperature", "30d")
+
+# An error of the server is a ResponseError.
+try:
+    series.get('temperature{room="attic"}')
+except redis.ResponseError as error:
+    print("error", error)
+```
+
+It prints:
+
+```text
+kitchen [20.0, 21.0, 25.0]
+average [22.0]
+clicks [3600.0, 3600.0]
+newest temperature{room="cellar"} 12.0
+newest temperature{room="kitchen"} 25.0
+warmest 25
+error TSDB: the key does not exist
+```
+
+## Good to know
+
+- **Always use `pipeline(transaction=False)`**, both for `nova` and for `series`. Nova has no transactions, and
+  redis-py asks for one unless you say so. You then get an error, although the points were written.
+- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
+  one. redis-py relies on this: when the connection is lost, it connects again and repeats the command, up to
+  10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
+- **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing
+  again can add a second point.
+- `series.add` and `series.create` take `labels` and `retention_msecs`, as with Redis.
+
+[REDIS.md](../../docs/REDIS.md) lists all commands, and what is different from Redis.

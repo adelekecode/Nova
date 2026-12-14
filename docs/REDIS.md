@@ -1,0 +1,109 @@
+# Nova for users of Redis
+
+Nova speaks the protocol of Redis (RESP, versions 2 and 3) and knows the most common of its time-series commands.
+Your Redis client, its helpers for time series, and `redis-cli` work with it. **Nova isn't a Redis server,
+though:** it only stores time series, and has no `SET`, `GET`, or other data types.
+
+- [Connect](#connect)
+- [Commands](#commands)
+- [What is different](#what-is-different)
+- [Moving from Redis](#moving-from-redis)
+
+## Connect
+
+Use your client as always, with port 7422 and no password:
+
+```text
+$ redis-cli -p 7422
+127.0.0.1:7422> TS.ADD cpu 1700000000000 42.5
+(integer) 1700000000000
+127.0.0.1:7422> TS.RANGE cpu - +
+1) 1) (integer) 1700000000000
+   2) 42.5
+```
+
+There are guides for [Python](../clients/python/README.md), [TypeScript](../clients/typescript/README.md),
+[Go](../clients/go/README.md), and [Java](../clients/java/README.md), whose clients [are tested](../clients/README.md).
+Other clients should work too if they support version 2 or 3 of the protocol. Please report one that doesn't.
+
+**Anyone who can reach the server can read and change everything**, because Nova has no passwords and no encryption
+yet. Keep it on a network that you trust.
+
+## Commands
+
+| Command | Options that are supported |
+| --- | --- |
+| `TS.CREATE key` | `RETENTION`, `LABELS`, `DUPLICATE_POLICY LAST`, `ENCODING`, `CHUNK_SIZE` |
+| `TS.ADD key timestamp value` | The same, and `ON_DUPLICATE LAST`. The timestamp can be `*` |
+| `TS.MADD key timestamp value ...` | |
+| `TS.GET key` | `LATEST` |
+| `TS.MGET FILTER condition ...` | `LATEST`, `WITHLABELS`, `SELECTED_LABELS` |
+| `TS.RANGE key from to` | `LATEST`, `COUNT`, `FILTER_BY_VALUE`, `AGGREGATION`, `BUCKETTIMESTAMP`, `ALIGN 0` |
+| `TS.MRANGE from to FILTER condition ...` | The same, and `WITHLABELS`, `SELECTED_LABELS` |
+| `PING`, `ECHO`, `HELLO`, `QUIT`, `RESET` | `SETNAME` of `HELLO` |
+| `SELECT 0` | |
+| `CLIENT` | `ID`, `GETNAME`, `SETNAME`, `SETINFO` |
+| `INFO` | Any section, which makes no difference |
+| `COMMAND` | Answers with an empty list |
+
+`AGGREGATION` takes `avg`, `sum`, `min`, `max`, or `count`, and the width of a bucket in milliseconds. `FILTER` takes
+all conditions of Redis: `label=value`, `label!=value`, `label=(a,b)`, `label!=(a,b)`, `label=`, and `label!=`.
+
+[Nova's own commands](COMMANDS.md) work in the same connection, with their words as arguments, such as
+`client.execute_command("QUERY", "cpu", start, end, "AVG", "BY", "host")` in Python. They answer with `OK`
+or with a text. With them you can combine series, set a retention for many series, and much more.
+
+## What is different
+
+Nova refuses what it doesn't support with an error. **It never ignores an option that would change the answer.**
+
+| | Redis | Nova |
+| --- | --- | --- |
+| **Keys** | Any bytes | The name of a series: a metric of up to 255 letters, digits, `_`, `-`, `.`, and `:`, which can have labels, as in `cpu{host="a"}` |
+| **Order of labels in a key** | | Makes no difference. Answers show them sorted by name |
+| **Labels** | From `LABELS` | Those from `LABELS`, and those in the key. `FILTER` finds both, and `WITHLABELS` shows both. A name can only be used once for a series, and values can't be empty |
+| **Another value for the same time** | Refused, unless `DUPLICATE_POLICY` says otherwise | Always replaces the value, as with `LAST`. Any other policy is refused |
+| **`RETENTION`** | Counts back from the newest point of the series | Counts back from the present time. Older points are hidden at once and deleted later. 0 means forever |
+| **Default retention** | Forever, with the usual settings | The [setting or rule](COMMANDS.md#retention) that applies to the series. `RETENTION` of the series comes before both |
+| **Points that are too old** | Refused | Accepted, and hidden |
+| **`TS.MADD` to a key that doesn't exist** | An error in the place of that point | Creates the series, as `TS.ADD` does |
+| **`TS.MADD` with an error in some points** | | The answer has an error in their place. The others are stored |
+| **Negative timestamps** | Refused | Allowed, for times before 1970 |
+| **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
+| **Labels in Nova's own commands** | | `QUERY` and `RETENTION SET` only know the labels in the key, not those from `LABELS` |
+| **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
+| **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |
+| **`ALIGN`** | Any time | Only 0, the default. Buckets start at multiples of their width |
+| **`EMPTY`, `FILTER_BY_TS`, `GROUPBY`, `IGNORE`** | Supported | Refused. [`QUERY ... BY`](COMMANDS.md#queries) can replace `GROUPBY` |
+| **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands |
+| **Transactions** | `MULTI` and `EXEC` | Refused. Use a pipeline without a transaction, such as `pipeline(transaction=False)` in Python |
+| **Databases** | 16 | Only database 0 |
+| **Passwords** | `AUTH` | Refused |
+| **Errors** | `ERR` or another code, and a text | The same. Nova's own commands also have [more codes](COMMANDS.md#formats-and-limits), such as `INVALID_NUMBER` |
+| **When a write is confirmed** | Before it is on the disk, with the usual settings | When it is on the disk, unless `durability` is `unsafe` |
+| **Size of a request** | 512 MB for each argument | 256 KiB for all arguments, set with [`max_request_bytes`](OPERATIONS.md#configuration-file). A pipeline can be larger, because this counts for each command |
+
+### Pipelines and transactions
+
+A pipeline sends many commands without waiting for each answer, and is **the fastest way to write**. Nova carries out
+its commands in order, but not as a whole: others can read and write in between, and an error in one of them doesn't
+stop the rest.
+
+Some clients add `MULTI` and `EXEC` to every pipeline unless you tell them not to. Nova refuses both, so that you get an
+error for one of them. **The commands in between are carried out anyway**, one by one.
+
+### Writing again is safe
+
+Writing a point again doesn't change the result, as long as you send its time. So if a connection is lost before the
+answer arrives, write the same points again. Most clients do this by themselves.
+
+With `*` as the timestamp, the server takes the present time. Writing again can then add a second point.
+
+## Moving from Redis
+
+1. Look through the [differences](#what-is-different). The most common ones are keys with characters that Nova doesn't
+   allow, pipelines with a transaction, and the retention that counts from the present time.
+2. Create the series with their labels and retention, with the same `TS.CREATE` commands as before. Or put the
+   labels in the key, as in `cpu{host="a"}`, so that [`QUERY`](COMMANDS.md#queries) can use them too.
+3. Copy the points with `TS.RANGE key - +` from Redis and `TS.MADD` to Nova. This can be repeated if it is interrupted.
+   Points older than the retention are hidden at once.
