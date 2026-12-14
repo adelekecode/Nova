@@ -22,6 +22,7 @@ by more than 10%.
 
 ## Results
 
+- [2026-12-14: first profiles](results/2026-12-14-profiling/README.md)
 - [2026-12-13: durability modes and sharded writers](results/2026-12-13-durability-modes/README.md)
 - [2026-12-12: group commit](results/2026-12-12-group-commit/README.md)
 - [2026-12-12: write baseline](results/2026-12-12-write-baseline/README.md)

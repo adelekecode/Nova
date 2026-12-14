@@ -1,0 +1,182 @@
+//! Random manifests: every state a store can be in survives a restart, and damage is never accepted.
+
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
+
+use nova_storage::{Segment, SegmentStore, StorageError};
+use proptest::{
+    collection::{btree_set, vec},
+    prelude::*,
+    sample::Index,
+};
+use tempfile::tempdir;
+
+use crate::layout::{self, key, points, write_segment};
+
+/// What can happen to a store.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Adds this many segments and moves the first log by the second number.
+    Commit(usize, u32),
+    /// Replaces the live segments between two positions with one.
+    Merge(Index, Index),
+    Reopen,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => (0_usize..4, any::<u32>()).prop_map(|(count, logs)| Step::Commit(count, logs)),
+        2 => any::<(Index, Index)>().prop_map(|(from, to)| Step::Merge(from, to)),
+        1 => Just(Step::Reopen),
+    ]
+}
+
+fn file_name(number: u64) -> String {
+    format!("{number:020}.seg")
+}
+
+fn number(segment: &Segment) -> u64 {
+    let name = segment.path().file_stem().unwrap().to_str().unwrap();
+    name.parse().unwrap()
+}
+
+fn numbers(store: &SegmentStore) -> Vec<u64> {
+    let segments = store.segments().iter();
+    segments.map(|segment| number(segment)).collect()
+}
+
+/// Writes a manifest, and a segment without any series for each number in it.
+fn write_store(directory: &Path, manifest: &[u8], segments: &[u64]) {
+    fs::write(directory.join("MANIFEST"), manifest).unwrap();
+    for &number in segments {
+        fs::write(
+            directory.join(file_name(number)),
+            layout::assemble(&[], &[]),
+        )
+        .unwrap();
+    }
+}
+
+proptest! {
+    // Every commit is synchronized, which takes several milliseconds on some systems.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn the_manifest_follows_every_commit(steps in vec(step(), 1..8)) {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let (mut generation, mut first_log, mut live) = (0, 0, Vec::new());
+        for step in steps {
+            let new_segment = |store: &mut SegmentStore| {
+                let series = [(key("cpu", &[]), vec![points(&[(1, 1.0)])])];
+                Arc::new(write_segment(store, &series))
+            };
+            match step {
+                Step::Commit(count, logs) => {
+                    let segments: Vec<_> = (0..count).map(|_| new_segment(&mut store)).collect();
+                    live.extend(segments.iter().map(|segment| number(segment)));
+                    first_log += u64::from(logs);
+                    store.commit(&segments, first_log).unwrap();
+                    generation += 1;
+                }
+                Step::Merge(from, to) if !live.is_empty() => {
+                    let (from, to) = (from.index(live.len()), to.index(live.len()));
+                    let range = from.min(to)..from.max(to) + 1;
+                    let replaced = store.segments()[range.clone()].to_vec();
+                    let merged = new_segment(&mut store);
+                    store.replace(&replaced, &merged).unwrap();
+                    live.splice(range, [number(&merged)]);
+                    generation += 1;
+                }
+                Step::Merge(..) => {}
+                Step::Reopen => store = SegmentStore::open(directory.path()).unwrap(),
+            }
+
+            prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
+            prop_assert_eq!(numbers(&store), &live[..]);
+            let manifest = fs::read(directory.path().join("MANIFEST")).unwrap();
+            prop_assert_eq!(manifest, layout::manifest(generation, first_log, &live));
+        }
+
+        drop(store);
+        let store = SegmentStore::open(directory.path()).unwrap();
+        prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
+        prop_assert_eq!(numbers(&store), live);
+        prop_assert!(store.orphans().is_empty());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn any_documented_manifest_is_read(
+        generation in any::<u64>(),
+        first_log in any::<u64>(),
+        segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
+        missing in any::<Index>(),
+    ) {
+        let directory = tempdir().unwrap();
+        let path = directory.path();
+        write_store(path, &layout::manifest(generation, first_log, &segments), &segments);
+
+        prop_assert_eq!(SegmentStore::read_first_log(path).unwrap(), first_log);
+        let mut store = SegmentStore::open(path).unwrap();
+        prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
+        prop_assert_eq!(numbers(&store), &segments[..]);
+        // New segments never take the name of one that exists, however high its number is.
+        match store.create_segment() {
+            Ok(writer) => {
+                let new = number(&writer.finish().unwrap());
+                prop_assert!(segments.iter().all(|&segment| segment < new));
+            }
+            Err(error) => prop_assert_eq!(error.code(), "INVALID_INPUT"),
+        }
+
+        if !segments.is_empty() {
+            let missing = path.join(file_name(*missing.get(&segments)));
+            fs::remove_file(&missing).unwrap();
+            let error = SegmentStore::open(path).unwrap_err();
+            prop_assert!(
+                matches!(&error, StorageError::MissingSegment(path) if *path == missing),
+                "{}", error
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_manifests_are_never_read(
+        generation in any::<u64>(),
+        first_log in any::<u64>(),
+        segments in btree_set(0_u64..1_000, 0..12),
+        position in any::<Index>(),
+        // A checksum notices all damage within four consecutive bytes.
+        masks in vec(any::<u8>(), 1..=4),
+        cut in any::<Index>(),
+        repeated in any::<Index>(),
+    ) {
+        let segments = Vec::from_iter(segments);
+        let intact = layout::manifest(generation, first_log, &segments);
+        let mut damaged = intact.clone();
+        let position = position.index(intact.len());
+        for (byte, mask) in damaged[position..].iter_mut().zip(masks) {
+            *byte ^= mask;
+        }
+        prop_assume!(damaged != intact);
+        let mut cases = vec![damaged, intact[..cut.index(intact.len())].to_vec()];
+        if !segments.is_empty() {
+            let twice = [&segments[..], &[*repeated.get(&segments)]].concat();
+            prop_assert_eq!(BTreeSet::from_iter(&twice).len(), segments.len());
+            cases.push(layout::manifest(generation, first_log, &twice));
+        }
+
+        let directory = tempdir().unwrap();
+        for manifest in cases {
+            write_store(directory.path(), &manifest, &segments);
+            let error = SegmentStore::open(directory.path()).unwrap_err();
+            prop_assert_eq!(error.code(), "CORRUPT");
+            prop_assert!(SegmentStore::read_first_log(directory.path()).is_err());
+            let left = fs::read(directory.path().join("MANIFEST")).unwrap();
+            prop_assert_eq!(left, manifest);
+        }
+    }
+}

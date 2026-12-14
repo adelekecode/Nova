@@ -1,0 +1,125 @@
+//! A store must open exactly as its manifest says, or not at all.
+
+#![no_main]
+
+use std::{fs, path::Path};
+
+use libfuzzer_sys::fuzz_target;
+use nova_fuzz::{Input, contents, layout, write_file};
+use nova_storage::{SegmentStore, StorageError};
+
+/// Most segment files to create for one input.
+const MAX_FILES: usize = 16;
+
+/// What an intact manifest says: the generation, the first log, and the live segments.
+type State = (u64, u64, Vec<u64>);
+
+fuzz_target!(|input: &[u8]| {
+    let mut input = Input(input);
+    let kind = input.byte();
+    let version = u32::from(input.byte() % 8 == 7) + 1;
+    let absent = usize::from(input.byte());
+
+    // Three in four manifests have correct checksums.
+    let manifest = if kind % 4 == 3 {
+        input.0.to_vec()
+    } else {
+        let checksum = crc32fast::hash(input.0).to_le_bytes();
+        [&layout::header(*b"NVMF", version), input.0, &checksum].concat()
+    };
+    let path = write_file("MANIFEST", &manifest);
+    let directory = path.parent().expect("a file has a directory");
+    let expected = read(&manifest);
+
+    let first_log = SegmentStore::read_first_log(directory);
+    assert_eq!(
+        first_log.ok(),
+        expected.as_ref().map(|(_, first_log, _)| *first_log)
+    );
+    let Some((generation, first_log, segments)) = expected else {
+        let error = SegmentStore::open(directory).expect_err("the manifest is not intact");
+        assert!(
+            matches!(error.code(), "CORRUPT" | "UNSUPPORTED_VERSION"),
+            "{error}"
+        );
+        assert_eq!(contents(&path), manifest);
+        return;
+    };
+
+    // A missing segment is named. Once all of them exist, the store opens.
+    let names: Vec<_> = segments
+        .iter()
+        .map(|number| directory.join(format!("{number:020}.seg")))
+        .collect();
+    for (position, name) in names.iter().take(MAX_FILES).enumerate() {
+        if position != absent {
+            fs::write(name, layout::assemble(&[], &[])).expect("write a segment");
+        }
+    }
+    if let Some(absent) = names.get(absent.min(MAX_FILES)) {
+        let error = SegmentStore::open(directory).expect_err("a segment is missing");
+        assert!(
+            matches!(&error, StorageError::MissingSegment(path) if path == absent),
+            "{error}"
+        );
+        return;
+    }
+    if segments.contains(&u64::MAX) {
+        let error = SegmentStore::open(directory).expect_err("no number is left for a segment");
+        assert_eq!(error.code(), "CORRUPT");
+        return;
+    }
+    let mut store = SegmentStore::open(directory).expect("the manifest is intact");
+    assert_eq!(
+        (store.generation(), store.first_log()),
+        (generation, first_log)
+    );
+    let found: Vec<_> = store
+        .segments()
+        .iter()
+        .map(|segment| segment.path())
+        .collect();
+    assert_eq!(found, names);
+    assert!(store.orphans().is_empty());
+
+    commit(&mut store, &path, &manifest, &segments);
+});
+
+/// Reads a manifest as RFC 0001 describes it, or returns `None` if any part of it is wrong.
+fn read(manifest: &[u8]) -> Option<State> {
+    let body = manifest.strip_prefix(&layout::header(*b"NVMF", 1)[..])?;
+    let (body, checksum) = body.split_last_chunk()?;
+    let (numbers, rest) = body.as_chunks();
+    let numbers: Vec<_> = numbers
+        .iter()
+        .map(|number| u64::from_le_bytes(*number))
+        .collect();
+    let [generation, first_log, segments @ ..] = &numbers[..] else {
+        return None;
+    };
+    let mut sorted = segments.to_vec();
+    sorted.sort_unstable();
+    let is_intact = u32::from_le_bytes(*checksum) == crc32fast::hash(body)
+        && rest.is_empty()
+        && sorted.is_sorted_by(|earlier, later| earlier < later);
+    is_intact.then(|| (*generation, *first_log, segments.to_vec()))
+}
+
+/// The next manifest must follow from this one, or leave it alone.
+fn commit(store: &mut SegmentStore, path: &Path, manifest: &[u8], segments: &[u64]) {
+    let (generation, first_log) = (store.generation(), store.first_log());
+    if let Some(earlier) = first_log.checked_sub(1) {
+        assert!(store.commit(&[], earlier).is_err());
+        assert_eq!(contents(path), manifest);
+    }
+    let next_log = first_log.saturating_add(1);
+    if store.commit(&[], next_log).is_ok() {
+        assert_eq!(
+            contents(path),
+            layout::manifest(generation + 1, next_log, segments)
+        );
+    } else {
+        assert_eq!(generation, u64::MAX);
+        assert_eq!(contents(path), manifest);
+    }
+}
