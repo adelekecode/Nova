@@ -1,8 +1,25 @@
 //! Settings of a client.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use crate::{Client, Error};
+
+/// The password of a server. It is never shown.
+#[derive(Clone)]
+pub struct Password(String);
+
+impl Password {
+    /// Returns the password itself. Take care where it goes.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[hidden]")
+    }
+}
 
 /// How a [`Client`] connects and sends.
 ///
@@ -16,6 +33,7 @@ use crate::{Client, Error};
 #[derive(Clone, Debug)]
 pub struct Options {
     pub(crate) address: String,
+    pub(crate) password: Option<Password>,
     pub(crate) max_connections: u16,
     pub(crate) max_request_bytes: usize,
     pub(crate) connect_timeout: Duration,
@@ -24,6 +42,7 @@ pub struct Options {
     pub(crate) batch_delay: Duration,
     pub(crate) retries: u32,
     pub(crate) repeat_writes: bool,
+    pub(crate) reconnect: bool,
 }
 
 impl Options {
@@ -32,6 +51,7 @@ impl Options {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
             address: address.into(),
+            password: None,
             max_connections: 8,
             max_request_bytes: 8 * 1024,
             connect_timeout: Duration::from_secs(5),
@@ -40,7 +60,21 @@ impl Options {
             batch_delay: Duration::from_millis(100),
             retries: 3,
             repeat_writes: false,
+            reconnect: true,
         }
+    }
+
+    /// The password of the server, if it has one. Every connection logs in with it when it is opened.
+    ///
+    /// **It is sent without encryption**, so use it only in a network that you trust. `Debug` doesn't show it,
+    /// and neither does any error.
+    ///
+    /// If the server refuses it, or has no password, requests fail with [`Error::Refused`] and aren't
+    /// repeated.
+    #[must_use]
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(Password(password.into()));
+        self
     }
 
     /// The most connections that are open at the same time, which is 8 by default and at least one.
@@ -122,13 +156,37 @@ impl Options {
         self
     }
 
+    /// Whether the client opens another connection after it has lost one, which it does by default.
+    ///
+    /// Without this, an interruption can't go unnoticed: nothing is repeated, whatever
+    /// [`retries`](Self::retries) says, and once a connection was lost, every later request fails
+    /// with [`Error::Connect`]. Giving up a request also loses its connection. Connections are kept
+    /// for as long as the server does, however long they aren't used.
+    ///
+    /// This is for programs that measure a server, where the time for connecting again would look like a
+    /// slow answer.
+    #[must_use]
+    pub const fn reconnect(mut self, reconnect: bool) -> Self {
+        self.reconnect = reconnect;
+        self
+    }
+
     /// Connects to the server.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Connect`] if the server can't be reached, has no place for another connection, or
-    /// is not Nova.
+    /// is not Nova, and [`Error::Refused`] if it needs another [password](Self::password).
     pub async fn connect(self) -> Result<Client, Error> {
+        let is_valid = |password: &Password| {
+            let is_space = |letter: char| letter.is_whitespace() || letter.is_control();
+            !password.0.is_empty() && !password.0.contains(is_space)
+        };
+        if !self.password.as_ref().is_none_or(is_valid) {
+            return Err(Error::Invalid(
+                "a password can't be empty or contain spaces, line breaks, or control characters",
+            ));
+        }
         Client::with_options(self).await
     }
 }

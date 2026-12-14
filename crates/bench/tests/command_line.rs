@@ -2,16 +2,33 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     path::Path,
     process::{Command, Output},
+    sync::Arc,
+    thread,
 };
 
+use nova_engine::Engine;
+use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
 fn nova_bench(directory: &Path, arguments: &[&str]) -> Output {
+    nova_bench_with_password(directory, arguments, None)
+}
+
+fn nova_bench_with_password(
+    directory: &Path,
+    arguments: &[&str],
+    password: Option<&str>,
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nova-bench"))
         .current_dir(directory)
+        .env_remove("NOVA_PASSWORD_FILE")
+        .env_remove("NOVA_PASSWORD")
+        .envs(password.map(|password| ("NOVA_PASSWORD", password)))
         .args(arguments)
         .output()
         .expect("run nova-bench")
@@ -155,4 +172,77 @@ fn a_running_server_keeps_its_own_settings() {
     let output = nova_bench(directory.path(), &arguments);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_in_to_a_running_server_without_showing_the_password() {
+    const PASSWORD: &str = "correct-horse-battery";
+    let directory = tempdir().unwrap();
+    let engine = Arc::new(Engine::open(directory.path().join("database")).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("--address={}", listener.local_addr().unwrap());
+    let shared = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let password = Password::new(PASSWORD.to_owned()).unwrap();
+        let (limits, monitor) = (ServerLimits::default(), Arc::new(Monitor::default()));
+        let forever = std::future::pending();
+        serve_monitored(listener, shared, limits, Some(&password), monitor, forever).await
+    });
+
+    for (password, error) in [
+        (Some(PASSWORD), None),
+        (Some("staple-horse-battery"), Some("WRONGPASS")),
+        (None, Some("NOAUTH")),
+    ] {
+        let (directory, address) = (directory.path().to_owned(), address.clone());
+        let run = move || {
+            let arguments = [
+                &address,
+                "--clients=2",
+                "--batch-sizes=1,3",
+                "--seconds=1",
+                "--warmup-seconds=0",
+                "--readers=1",
+            ];
+            nova_bench_with_password(&directory, &arguments, password)
+        };
+        let output = tokio::task::spawn_blocking(run).await.unwrap();
+        assert_eq!(output.status.success(), error.is_none(), "{output:?}");
+        let shown = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(shown.contains(error.unwrap_or("reads")), "{shown}");
+        assert!(!shown.contains("horse"), "{shown}");
+    }
+    assert!(engine.status().points > 0);
+}
+
+/// Connecting again or repeating the write would hide that the server failed.
+#[test]
+fn a_lost_connection_ends_the_measurement() {
+    let directory = tempdir().unwrap();
+    for lost_while_waiting in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("--address={}", listener.local_addr().unwrap());
+        let connections = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut requests = BufReader::new(stream.try_clone().unwrap()).lines();
+            // Before the writes, the client checks twice that it has a connection.
+            for answer in ["PONG\n", "PONG\n", "OK\n", "OK\n"] {
+                requests.next().unwrap().unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            if lost_while_waiting {
+                // It was received, so nobody knows whether it was stored.
+                requests.next().unwrap().unwrap();
+            }
+            drop((stream, requests));
+            listener.set_nonblocking(true).unwrap();
+            listener
+        });
+        let output = nova_bench(directory.path(), &[&address, "--clients=1", "--seconds=1"]);
+        assert!(!output.status.success(), "{output:?}");
+        let shown = String::from_utf8(output.stderr).unwrap();
+        assert!(shown.contains("a write failed"), "{shown}");
+        let listener = connections.join().unwrap();
+        assert!(listener.accept().is_err(), "it connected again");
+    }
 }

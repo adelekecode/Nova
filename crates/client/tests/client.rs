@@ -15,7 +15,7 @@ use nova_server::ServerLimits;
 use support::{Fault, Network, Server};
 use tempfile::tempdir;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     task::JoinSet,
     time::{sleep, timeout},
@@ -116,6 +116,51 @@ async fn many_points_are_divided_into_batches_that_the_server_accepts() {
     assert_eq!(first, [Point::new(0, 7.0), Point::new(1, 5.0)]);
 
     client.write_many::<SeriesKey>([]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_batch_is_one_request() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+
+    // One limit is that of the server for a request, and the other that of its log.
+    for (metric, max_request_bytes, limit) in [("a", 1_000, 1_000), ("b", 1_000_000, 16 * 1024)] {
+        let options = Options::new(&address).max_request_bytes(max_request_bytes);
+        let client = options.connect().await.unwrap();
+        let series = metric.parse().unwrap();
+        let mut batch = client.batch();
+        let mut added = Vec::new();
+        let error = loop {
+            let point = Point::new(i64::try_from(added.len()).unwrap(), 0.5);
+            match batch.add(&series, point.clone()) {
+                Ok(()) => added.push(point),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, Error::TooLarge { limit: found } if found == limit));
+        assert!(added.len() > 50);
+        network.answers.store(0, Ordering::SeqCst);
+        client.write_batch(&batch).await.unwrap();
+        assert_eq!(network.answers.load(Ordering::SeqCst), 1);
+        assert_eq!(client.range(&series, ALL).await.unwrap(), added);
+        client.write_batch(&client.batch()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_server_describes_itself() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    write_points(&client, &cpu(), &points(3)).await.unwrap();
+    let info = client.info().await.unwrap();
+    for (name, value) in [("version", env!("CARGO_PKG_VERSION")), ("points", "3")] {
+        assert!(
+            info.contains(&(name.to_owned(), value.to_owned())),
+            "{info:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -275,6 +320,81 @@ async fn says_that_nothing_was_sent_if_there_is_no_server() {
     assert!(options.connect().await.is_err());
 }
 
+/// Returns everything that an error shows.
+fn shown(error: &Error) -> String {
+    let source = std::error::Error::source(error).map(ToString::to_string);
+    format!("{error} {error:?} {source:?}")
+}
+
+#[tokio::test]
+async fn logs_in_with_a_password() {
+    const PASSWORD: &str = "correct-horse-battery";
+    let directory = tempdir().unwrap();
+    let start = async |address: &str, password| {
+        let limits = ServerLimits::default();
+        Server::start_with(address, directory.path(), limits, password).await
+    };
+    let server = start("127.0.0.1:0", Some(PASSWORD)).await;
+    let address = server.address.to_string();
+
+    let options = Options::new(&address).password(PASSWORD);
+    assert!(!format!("{options:?}").contains(PASSWORD));
+    let client = options.clone().connect().await.unwrap();
+    client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+    server.stop().await;
+    let server = start(&address, Some(PASSWORD)).await;
+    client.write(&cpu(), Point::new(2, 1.0)).await.unwrap();
+
+    let refusal = async |options: Options| {
+        let started = Instant::now();
+        let error = options.connect().await.unwrap_err();
+        assert!(!shown(&error).contains("horse"), "{error:?}");
+        // Each wrong password is answered after a second, so it was only tried once.
+        assert!(started.elapsed() < Duration::from_millis(1_900));
+        match error {
+            Error::Refused { code, .. } => code,
+            error => panic!("{error}"),
+        }
+    };
+    assert_eq!(refusal(Options::new(&address)).await, "NOAUTH");
+    let wrong = Options::new(&address).password("staple-horse-battery");
+    assert_eq!(refusal(wrong).await, "WRONGPASS");
+
+    // A client that expects a password should know that there is none.
+    server.stop().await;
+    let _server = start(&address, None).await;
+    assert_eq!(refusal(options).await, "NO_PASSWORD_SET");
+
+    for invalid in ["", "correct horse", "correct-horse\nWRITE planted 1 1"] {
+        let options = Options::new(&address).password(invalid);
+        let error = options.connect().await.unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+        assert!(!shown(&error).contains("horse"), "{error:?}");
+    }
+}
+
+/// Something else than Nova can listen at the address, and send back what it receives.
+#[tokio::test]
+async fn an_answer_with_the_password_is_not_shown() {
+    for greeting in ["", "ERR UNKNOWN_COMMAND "] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = Options::new(listener.local_addr().unwrap().to_string())
+            .password("correct-horse-battery")
+            .retries(0);
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = [0; 100];
+            let length = stream.read(&mut received).await.unwrap();
+            stream.write_all(greeting.as_bytes()).await.unwrap();
+            stream.write_all(&received[..length]).await.unwrap();
+        };
+        let (client, ()) = tokio::join!(options.connect(), server);
+        let error = client.unwrap_err();
+        assert!(matches!(error, Error::Connect { .. }), "{error}");
+        assert!(!shown(&error).contains("horse"), "{error:?}");
+    }
+}
+
 /// Something else can listen at the address, and may never say anything.
 #[tokio::test]
 async fn other_servers_are_recognized() {
@@ -428,6 +548,46 @@ async fn a_slow_server_does_not_mix_up_answers() {
     let write = client.write(&series, Point::new(2, 1.0));
     assert!(timeout(limit / 4, write).await.is_err());
     assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 2);
+}
+
+/// Programs that measure a server have to notice every interruption.
+#[tokio::test]
+async fn does_not_connect_again_if_that_is_not_wanted() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let options = Options::new(&address).reconnect(false).repeat_writes(true);
+    let check_lost = async |client: &Client| {
+        for _ in 0..2 {
+            let error = client.ping().await.unwrap_err();
+            assert!(matches!(error, Error::Connect { .. }), "{error}");
+            assert!(shown(&error).contains("a connection was lost"), "{error:?}");
+        }
+    };
+
+    for fault in [Fault::Cut, Fault::Evict] {
+        let client = options.clone().connect().await.unwrap();
+        client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+        network.fail_after(0, fault);
+        let error = client.range(&cpu(), ALL).await.unwrap_err();
+        assert_eq!(error.is_uncertain(), matches!(fault, Fault::Cut));
+        check_lost(&client).await;
+    }
+
+    // Nobody waits for the answer any more.
+    let client = options.connect().await.unwrap();
+    network.fail_after(0, Fault::Hold);
+    let range = cpu();
+    let request = client.range(&range, ALL);
+    assert!(timeout(Duration::from_millis(50), request).await.is_err());
+    check_lost(&client).await;
+
+    // The server closes the connection while nobody uses it.
+    let options = Options::new(server.address.to_string()).reconnect(false);
+    let client = options.connect().await.unwrap();
+    server.stop().await;
+    sleep(Duration::from_millis(100)).await;
+    check_lost(&client).await;
 }
 
 #[tokio::test]

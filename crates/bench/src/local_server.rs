@@ -16,10 +16,13 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use clap::{Args, value_parser};
+use nova_client::Options;
 use nova_engine::{Durability, Engine, EngineOptions};
 use nova_server::serve_until_shutdown;
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+
+use crate::client::options;
 
 /// The hidden `nova-bench` subcommand that runs [`serve`].
 const SERVE_COMMAND: &str = "serve";
@@ -67,9 +70,10 @@ impl LocalServer {
         })
     }
 
-    /// Returns one address for each shard.
-    pub fn addresses(&self) -> &[SocketAddr] {
-        &self.process.addresses
+    /// Returns how to connect to each shard.
+    pub fn options(&self) -> Vec<Options> {
+        let addresses = self.process.addresses.iter();
+        addresses.map(|&address| options(address, None)).collect()
     }
 
     pub fn process_usage(&self) -> anyhow::Result<ProcessUsage> {

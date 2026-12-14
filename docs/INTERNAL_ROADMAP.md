@@ -6,7 +6,7 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 93 are done
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 94 are done
 (58%), and 4 more are built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
@@ -28,7 +28,7 @@ The count measures checklist items, not effort. Everything distributed is in the
 | 7 Queries | 10/13 | | Aggregation, buckets, and limits | Waves 1 and 2 |
 | 8 Retention and compaction | 5/10 | | Old data is removed or rolled up | Wave 2, rest after 50% |
 | 9 Protocols and integrations | 6/11 | | Redis clients, client libraries, Prometheus, Grafana | After 50% |
-| 10 Production operations | 0/12 | | Backup, security, upgrades | After 50% |
+| 10 Production operations | 1/12 | | Backup, security, upgrades | After 50% |
 | 11 Replication | 0/10 | | Survives losing a machine | After 50% |
 | 12 Clustering and tiering | 0/10 | | Grows past one machine | After 50% |
 | 13 Nova 1.0 | 0/9 | | Stable formats and guarantees | After 50% |
@@ -61,8 +61,9 @@ N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, t
 - N-17: guides and checks for Redis clients in four languages, and a Python package, which isn't published yet.
 - N-18, part 1: a password. Part 2 is encryption, and users with different rights.
 - N-20, except for a limit on new series: commands that show what a database contains and what uses memory.
-- N-21: a Rust client. `nova-bench` doesn't use it yet.
+- N-21: a Rust client, which `nova-bench` uses.
 - N-23: the upgraded `nova-cli`.
+- N-24: settings that are declared once, and checked before the server starts.
 - N-32, in part: coverage limits, random tests, and fuzz targets. The weekly checks have to run on GitHub once.
 - N-31: checking and repairing segments.
 

@@ -1,8 +1,7 @@
 //! Deterministic data that resembles common time-series workloads.
 
-use std::fmt::Write as _;
-
 use clap::ValueEnum;
+use nova_client::{Point, SeriesKey};
 use serde::{Deserialize, Serialize};
 
 /// First timestamp of the realistic datasets.
@@ -166,22 +165,16 @@ struct Series {
 /// A point that was written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Written {
-    pub series: String,
+    pub series: SeriesKey,
     pub timestamp: i64,
 }
 
-/// A write command and the last point in it.
-pub struct Request {
-    pub command: String,
-    pub last: Written,
-}
-
-/// Generates one client's writes. Equal arguments give equal data, and no point is sent twice.
+/// Generates one client's points. Equal arguments give equal data, and no point is sent twice.
 pub struct Generator {
     dataset: Dataset,
     order: Order,
-    client: usize,
     random: Random,
+    keys: Vec<SeriesKey>,
     series: Vec<Series>,
     turn: usize,
 }
@@ -191,8 +184,15 @@ impl Generator {
         Self {
             dataset,
             order,
-            client,
             random: Random(seed.wrapping_add(client as u64)),
+            keys: (0..dataset.series_count())
+                .map(|series| {
+                    dataset
+                        .series(client, series)
+                        .parse()
+                        .expect("a valid name")
+                })
+                .collect(),
             series: (0..dataset.series_count())
                 .map(|series| dataset.initial(series))
                 .collect(),
@@ -200,29 +200,17 @@ impl Generator {
         }
     }
 
-    /// Builds the next `WRITE`, or a `BATCH` for more than one point.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `points` is zero.
-    pub fn next_request(&mut self, points: usize) -> Request {
-        assert!(points > 0, "a request needs at least one point");
-        let mut command = String::from(if points == 1 { "WRITE" } else { "BATCH" });
-        let mut last = None;
-        for _ in 0..points {
-            let (series, timestamp, value) = self.next_point();
-            let series = self.dataset.series(self.client, series);
-            write!(command, " {series} {timestamp} {value}").expect("write to string");
-            last = Some(Written { series, timestamp });
-        }
-        command.push('\n');
-        Request {
-            command,
-            last: last.expect("at least one point"),
-        }
+    /// Returns the next point, and the number of its series.
+    pub fn next_point(&mut self) -> (usize, Point) {
+        let (series, timestamp, value) = self.advance();
+        (series, Point::new(timestamp, value))
     }
 
-    fn next_point(&mut self) -> (usize, i64, f64) {
+    pub fn key(&self, series: usize) -> &SeriesKey {
+        &self.keys[series]
+    }
+
+    fn advance(&mut self) -> (usize, i64, f64) {
         let index = self.turn;
         self.turn = (self.turn + 1) % self.series.len();
         let series = &mut self.series[index];
@@ -277,9 +265,8 @@ mod tests {
     use std::collections::HashSet;
 
     use clap::ValueEnum;
-    use nova_protocol::{Command, parse};
+    use nova_client::Point;
     use nova_storage::{WalFrame, WalRecord};
-    use nova_types::Point;
 
     use super::{Dataset, Generator, Order};
 
@@ -288,27 +275,25 @@ mod tests {
     }
 
     #[test]
-    fn builds_single_and_batch_commands() {
+    fn clients_write_their_own_series() {
         let mut constant = generator(Dataset::Constant, Order::Ordered, 0);
-        assert_eq!(constant.next_request(1).command, "WRITE bench.002 0 42.5\n");
-        let batch = constant.next_request(2);
-        assert_eq!(batch.command, "BATCH bench.002 1 42.5 bench.002 2 42.5\n");
-        assert_eq!(batch.last.series, "bench.002");
-        assert_eq!(batch.last.timestamp, 2);
+        for timestamp in 0..3 {
+            let (series, point) = constant.next_point();
+            assert_eq!(constant.key(series).to_string(), "bench.002");
+            assert_eq!(point, Point::new(timestamp, 42.5));
+        }
     }
 
     #[test]
     fn data_depends_only_on_the_seed() {
         for &dataset in Dataset::value_variants() {
-            let commands = |seed| {
+            let points = |seed| -> Vec<_> {
                 let mut generator = generator(dataset, Order::OutOfOrder, seed);
-                (0..50)
-                    .map(|_| generator.next_request(20).command)
-                    .collect::<String>()
+                (0..1_000).map(|_| generator.next_point()).collect()
             };
-            assert_eq!(commands(1), commands(1), "{dataset:?}");
+            assert_eq!(points(1), points(1), "{dataset:?}");
             if dataset != Dataset::Constant {
-                assert_ne!(commands(1), commands(9), "{dataset:?}");
+                assert_ne!(points(1), points(9), "{dataset:?}");
             }
         }
     }
@@ -320,7 +305,7 @@ mod tests {
                 let mut generator = generator(dataset, order, 3);
                 let mut seen = HashSet::new();
                 for _ in 0..30_000 {
-                    let (series, timestamp, value) = generator.next_point();
+                    let (series, timestamp, value) = generator.advance();
                     assert!(value.is_finite());
                     assert!(seen.insert((series, timestamp)), "{dataset:?} {order:?}");
                 }
@@ -335,7 +320,7 @@ mod tests {
             let mut newest = vec![i64::MIN; generator.series.len()];
             (0..20_000)
                 .filter(|_| {
-                    let (series, timestamp, _) = generator.next_point();
+                    let (series, timestamp, _) = generator.advance();
                     let late = timestamp < newest[series];
                     newest[series] = newest[series].max(timestamp);
                     late
@@ -360,16 +345,11 @@ mod tests {
             let mut generator = Generator::new(dataset, Order::OutOfOrder, 5, 999);
             let points = *dataset.default_batch_sizes().last().unwrap();
             for _ in 0..200 {
-                let request = generator.next_request(points);
-                let Command::Batch { writes } = parse(&request.command).unwrap() else {
-                    panic!("expected a batch");
-                };
-                assert_eq!(writes.len(), points);
-                let records: Vec<_> = writes
-                    .into_iter()
-                    .map(|write| WalRecord {
-                        series: write.series,
-                        point: Point::new(write.timestamp, write.value),
+                let records: Vec<_> = (0..points)
+                    .map(|_| {
+                        let (series, point) = generator.next_point();
+                        let series = generator.key(series).clone();
+                        WalRecord { series, point }
                     })
                     .collect();
                 WalFrame::batch(&records).unwrap();

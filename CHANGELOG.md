@@ -8,6 +8,8 @@ Nova has not had a release yet.
 
 ### Added
 
+- `nova-server check-config` checks the settings without starting the server.
+  [How to use it](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. [How to use it](docs/OPERATIONS.md#passwords)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
@@ -26,8 +28,8 @@ Nova has not had a release yet.
 - [A small package for Python](clients/python/package/README.md) on top of redis-py. It writes points in batches, keeps them
   while the server is away, and reads the answers to `QUERY`, `RANGE`, `LIST`, and `RETENTION`. It isn't published yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
-  into batches, has time limits, and connects again after a restart. A write that may have been stored already
-  is only repeated if you allow it.
+  into batches, has time limits, logs in with a password, and connects again after a restart. A write that may
+  have been stored already is only repeated if you allow it.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
@@ -97,6 +99,9 @@ Nova has not had a release yet.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.
+- Settings are checked before the server opens the database. It names every one that can't work, such as
+  `max_connections = 0`, where it is set, and what it can be. Numbers that are probably a mistake, and environment
+  variables that start with `NOVA_` but have no effect, lead to a warning in the log. Names and defaults stay the same.
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.

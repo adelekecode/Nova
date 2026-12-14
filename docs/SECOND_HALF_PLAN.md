@@ -9,12 +9,13 @@ keeps its number when the order changes.
 
 **In short**
 
-- **93 of 161 items are finished, and 68 are open.** 53 of these are in issues, and the other 15 have to wait for real
+- **94 of 161 items are finished, and 67 are open.** 52 of these are in issues, and the other 15 have to wait for real
   users, long tests, special hardware, or money.
-- **Six issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
-  languages (N-17), `nova-cli` (N-23), and checking and repairing segments (N-31).
-- **Four are done in part:** passwords (N-18), seeing what is stored (N-20), the Rust client (N-21), and the gaps in
-  testing (N-32). [Section 2](#2-issues) says what is missing in each.
+- **Eight issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
+  languages (N-17), the Rust client (N-21), `nova-cli` (N-23), checked settings (N-24), and checking and repairing
+  segments (N-31).
+- **Three are done in part:** passwords (N-18), seeing what is stored (N-20), and the gaps in testing (N-32).
+  [Section 2](#2-issues) says what is missing in each.
 - **Everything that the [first version to try](#6-the-first-version-to-try) needs is built.** It waits for its name
   and version, which the owner chooses, and for the release checklist.
 - **What comes next depends mostly on the owner.** Deletion (N-19), full disks (N-25), and the new segment format
@@ -43,11 +44,11 @@ server, and count as open.
 | 7 Queries | 13 | 10 | 3 | | 3 | |
 | 8 Retention and compaction | 10 | 5 | 5 | | 5 | |
 | 9 Protocols and integrations | 11 | 6 | 5 | | 5 | |
-| 10 Production operations | 12 | 0 | 12 | | 9 | 3 |
+| 10 Production operations | 12 | 1 | 11 | | 8 | 3 |
 | 11 Replication | 10 | 0 | 10 | | 10 | |
 | 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 5 | 4 |
-| **Total** | **161** | **93** | **68** | **4** | **53** | **15** |
+| **Total** | **161** | **94** | **67** | **4** | **52** | **15** |
 
 ### What exists of the open items
 
@@ -79,7 +80,7 @@ work should be planned.
    they do.
 4. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
    Nothing stored, and nothing sent to a replica, can use an ID until N-35.
-5. **A setting is written down in eight places in the code.** N-24 changes that.
+5. **A setting is declared once,** in `crates/server/src/config.rs`. Everything else about it follows from that.
 
 ## 2. Issues
 
@@ -101,9 +102,9 @@ an RFC and several pull requests.
 | [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**password done**) | 1 | Large | N-15 |
 | [N-19](#n-19-delete-points-and-series) | Delete points and series (**waits for the owner**) | 1 | Large | N-14, N-15 |
 | [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**seeing done**) | 3 | Medium | N-15 |
-| [N-21](#n-21-a-rust-client) | A Rust client (**almost done**) | 1 | Medium | N-15 |
+| [N-21](#n-21-a-rust-client) | A Rust client (**done**) | 1 | Medium | N-15 |
 | [N-22](#n-22-rollups) | Rollups | 2 | Large | N-14 |
-| [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**taken**) | 1 | Medium | N-18 |
+| [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**done**) | 1 | Medium | N-18 |
 | [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**waits for the owner**) | 3 | Medium | N-14 |
 | [N-26](#n-26-back-up-and-restore) | Back up and restore | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP | 1 | Medium | N-18, N-24 |
@@ -404,8 +405,9 @@ index.
 
 ### N-21: A Rust client
 
-**Almost done.** [`nova-client`](../crates/client/README.md) has tests for every point. **Missing:** `nova-bench`
-doesn't use it yet.
+**Done.** [`nova-client`](../crates/client/README.md) has tests for every point, and `nova-bench` uses it. For that,
+the client got a password, batches that are stored completely or not at all, `INFO`, and an option to never connect
+again, so that a measurement can't hide a failure.
 
 **Goal:** Rust programs can use Nova with a client that handles connections, batches, and failures.
 
@@ -457,7 +459,7 @@ rollups have to match it.
 
 ### N-24: Settings that are checked
 
-**Taken.**
+**Done.** [OPERATIONS.md](OPERATIONS.md#configuration-file) describes the settings and `nova-server check-config`.
 
 **Goal:** A wrong setting is reported before the server starts, and names of settings stay the same.
 
@@ -1045,15 +1047,12 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | What | Issue | Lane | Builds here |
 | --- | --- | --- | --- |
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
-| Let `nova-bench` use the Rust client | N-21 | Separate | Few |
 | Random tests and a fuzz target for `DESCRIPTIONS` | N-32 | Separate | Few |
-| Write the RFC for HTTP | N-27 | None | None |
-| Write the RFC for PromQL, with the functions of decision 7 | N-29 | None | None |
 | Try the Redis data source in Grafana | N-30 | Separate | One |
 | Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
 | Write the first programs for [examples](../examples/README.md) | N-40 | Separate | Few |
 
-N-24 is being built, and has the server lane.
+The server lane is free. RFCs for HTTP (N-27) and PromQL (N-29) are drafted, with questions for the owner.
 
 **Wait for the owner:**
 
@@ -1072,8 +1071,8 @@ N-24 is being built, and has the server lane.
 
 | What | Waits for |
 | --- | --- |
-| N-18 users with different rights | N-24, because both change the server's settings, and the owner's approval of the RFC |
-| N-27 HTTP | N-24, and the owner's approval of its RFC, with the part of decision 8 about HTTP |
+| N-18 users with different rights | The owner's approval of the RFC |
+| N-27 HTTP | The owner's approval of its RFC, with the part of decision 8 about HTTP |
 | N-28 Prometheus, N-29 PromQL, N-37 protocol versions | N-27 |
 | N-30 Grafana | N-29 |
 | N-34 faster reads | N-33 |
@@ -1090,7 +1089,7 @@ N-24 is being built, and has the server lane.
 | Lane | Order |
 | --- | --- |
 | Engine | N-19, N-25, N-33, N-22, N-26, N-35, N-42, N-44, N-46 |
-| Server | N-24, the rest of N-18, N-27, N-28, N-29, N-37, N-36, N-43 |
+| Server | The rest of N-18, N-27, N-28, N-29, N-37, N-36, N-43 |
 
 This follows what Nova's users would miss first. What the first users report can change it.
 
