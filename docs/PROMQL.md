@@ -89,9 +89,10 @@ A few rules are easy to miss. They are the same in Prometheus:
 | Subqueries | Such as `max_over_time(rate(x[1m])[1h:])` |
 | Calculated durations | Such as `x[5m * 2]` |
 | Strings as values | Such as `"abc"` alone |
-| A window as the result | Such as `x[5m]` alone |
 | Patterns with \Q | `\Q…\E` around plain text. Write `\\.` for a dot instead |
 | Patterns with \p | Classes of Unicode, such as `\p{Greek}` |
+
+The result of a query can't be a window, such as `x[5m]` alone. Use a function such as `last_over_time(x[5m])`.
 
 Texts in quotes have to be UTF-8. Prometheus also accepts `"\xff"`, which is a single byte.
 
