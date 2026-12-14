@@ -87,7 +87,7 @@ After `write()` alone, a point is only in the memory of your program:
 
 | What happens | What becomes of points without a confirmation |
 | --- | --- |
-| The server is away, restarts, or its memory is full | They wait, and are written again until it works. The pauses grow to 5 seconds |
+| The server is away, restarts, or its memory or disk is full | They wait, and are written again until it works. The pauses grow to 5 seconds |
 | `flush()` takes longer than `timeout`, 30 seconds by default | It raises `NotStored`. The points still wait, and the writer goes on trying |
 | `close()` takes longer than that | It raises `NotStored`, and the writer ends. The points are only in `error.points` |
 | The server refuses them, for example because there are too many series | `flush()` or `close()` raises `NotStored` with them, and until then `write()` raises it too. The server stored nothing of their batch, and all other batches |

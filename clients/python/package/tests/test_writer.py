@@ -117,7 +117,7 @@ class Writing(unittest.TestCase):
             for error, *point in (
                 (ValueError, "a b", 1, 2), (ValueError, "cpu 1 2 mem", 1, 2), (ValueError, "cpu", 2**63, 2),
                 (ValueError, "cpu", 1, "warm"), (TypeError, "cpu", 1.5, 2), (TypeError, "cpu", "1", 2),
-                (TypeError, "cpu", 1, None), (ValueError, "c" * 100, 1, 2),
+                (TypeError, "cpu", 1, None), (ValueError, "c" * 100, 1, 2), (ValueError, 'cpu{__name__="a"}', 1, 2),
             ):  # fmt: skip
                 with self.subTest(point):
                     self.assertRaises(error, writer.write, *point)
@@ -138,6 +138,22 @@ class Writing(unittest.TestCase):
             writer.flush()
             self.assertEqual(self.server.stored, {("cpu", 1): 2})
             self.assertEqual(failures, [])
+
+    def test_points_are_kept_while_the_server_has_no_room(self):
+        for reason in ("DISK_FULL almost full", "MEMORY_LIMIT full", "IO disk"):
+            with self.subTest(reason):
+                self.server = FakeServer()
+                self.server.behave = lambda batch: redis.ResponseError(reason)
+                with self.writer(timeout=0.2) as writer:
+                    writer.write("cpu", 1, 2)
+                    error = self.expect_not_stored(writer.flush)
+                    self.assertEqual((error.points, error.still_waiting), ([("cpu", 1, 2.0)], True))
+                    self.assertEqual(str(error.__cause__), reason)
+                    # Points can be added in the meantime, and all are stored once there is room.
+                    writer.write("cpu", 2, 3)
+                    self.server.behave = lambda batch: None
+                    self.wait_for(lambda: len(self.server.stored) == 2)
+                self.assertEqual(self.server.stored, {("cpu", 1): 2, ("cpu", 2): 3})
 
     def test_the_order_stays_after_a_failure(self):
         """Otherwise, an older value could replace a newer one for the same time."""

@@ -110,6 +110,20 @@ def refuses_names():
         except ValueError:
             refused += 1
     assert accepted > 100 and refused > 1000, (accepted, refused)
+    # This one is only refused for writing.
+    reserved = series_name(f"{run}.odd", __name__="a")
+    equal(nova.query(reserved, 0, END), [])
+    with nova.writer() as writer:
+        for refuse in (
+            lambda: writer.write(reserved, start, 1),
+            lambda: connections.execute_command("BATCH", reserved, start, 1),
+        ):
+            try:
+                refuse()
+            except (ValueError, redis.ResponseError) as error:
+                assert "__name__" in str(error), error
+            else:
+                raise AssertionError(f"{reserved} was not refused")
 
 
 def replaces_a_value():
