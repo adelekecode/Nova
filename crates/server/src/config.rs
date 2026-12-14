@@ -220,7 +220,8 @@ fn settings() -> Vec<Setting> {
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
             "max_concurrent_queries",
-            "Maximum number of queries that run at once. Others wait",
+            "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
+             cores, but at least 4, and not more than can share a quarter of the memory",
             |config| &mut config.limits.max_concurrent_queries,
         )
         .at_least(1),

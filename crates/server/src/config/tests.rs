@@ -40,7 +40,7 @@ const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
-    ("max_concurrent_queries", "1", "2", |config| config.limits.max_concurrent_queries = 2),
+    ("max_concurrent_queries", "1", "2", |config| config.limits.max_concurrent_queries = Some(2)),
     ("max_query_series", "1", "2", |config| config.limits.query.max_series = 2),
     ("max_query_scanned_points", "1", "2", |config| config.limits.query.max_points_scanned = 2),
     ("max_query_result_points", "1", "2", |config| config.limits.query.max_result_points = 2),
@@ -114,7 +114,7 @@ fn defaults_stay_the_same() {
             max_request_bytes: 262_144,
             client_idle_timeout: millis(60_000),
             shutdown_grace: millis(5_000),
-            max_concurrent_queries: 4,
+            max_concurrent_queries: None,
             max_new_series_per_second: 1_000,
             query: Limits {
                 max_series: 10_000,

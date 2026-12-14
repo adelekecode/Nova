@@ -82,6 +82,9 @@ Nova has not had a release yet.
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
   `max_query_result_points`, `max_query_memory_bytes`, and `query_timeout_ms`.
+- **More queries run at once on servers with more cores.** The default for `max_concurrent_queries` was 4. Now it is one
+  less than the number of cores, but at least 4, and not more than can share a quarter of the memory. A number that you set
+  still counts. [How it is chosen](docs/OPERATIONS.md#queries-at-once)
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
   `max_values_per_label`.
 - `INFO` reports the number of series and segments, and memory use.
