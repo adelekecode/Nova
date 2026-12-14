@@ -78,6 +78,39 @@ impl<'a> Execution<'a> {
         self.budget.hold_memory(bytes)
     }
 
+    /// Gives back memory that was accounted for with [`Execution::hold_memory`], and no more than that.
+    pub const fn release_memory(&mut self, bytes: u64) {
+        self.budget.release_memory(bytes);
+    }
+
+    /// Counts values that were processed, and calls [`Execution::check`] every so often.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query was cancelled or has run out of time.
+    pub fn work(&mut self, values: u64) -> Result<(), QueryError> {
+        self.budget.work(values)
+    }
+
+    /// Accounts for points that are about to be added to the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the result would have more points than allowed.
+    pub fn return_points(&mut self, count: u64) -> Result<(), QueryError> {
+        self.budget.return_points(count)
+    }
+
+    /// Returns what was done so far and what it cost.
+    #[must_use]
+    pub const fn explain(&self) -> &Explain {
+        &self.budget.explain
+    }
+
+    pub(crate) const fn budget(&mut self) -> &mut Budget<'a> {
+        &mut self.budget
+    }
+
     /// Runs a query to completion on the current thread.
     ///
     /// # Errors
