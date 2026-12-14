@@ -277,7 +277,7 @@ mod tests {
                 ("host".to_owned(), format!("web-{number:05}")),
                 ("region".to_owned(), format!("region-{}", number % 9)),
                 (
-                    format!("label-{}", number / 60),
+                    format!("label_{}", number / 60),
                     "x".repeat(number % 50 + 1),
                 ),
             ];
