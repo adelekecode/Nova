@@ -1170,6 +1170,8 @@ fn a_database_is_not_opened_without_its_deletions() {
 
     let engine = setup.open(directory.path());
     delete(&engine, "cpu", (0, 0)).unwrap();
+    // If the point was on disk already, its segment isn't written again before that.
+    setup.clock.advance(DUE_AFTER_MS);
     wait_until_erased(&engine);
     write(&engine, "cpu", [2]);
     delete(&engine, "cpu", (2, 2)).unwrap();
@@ -1184,7 +1186,8 @@ fn a_database_is_not_opened_without_its_deletions() {
     assert_eq!(error.code(), "MISSING_DELETIONS");
     assert!(error.to_string().contains("DELETIONS"), "{error}");
     let mut damaged = intact.clone();
-    damaged[20] ^= 1;
+    // The second deletion can be finished already, and the file is short then.
+    *damaged.last_mut().unwrap() ^= 1;
     fs::write(&path, damaged).unwrap();
     assert_eq!(open().err().unwrap().code(), "CORRUPT");
     fs::write(&path, intact).unwrap();
