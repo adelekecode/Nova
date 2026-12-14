@@ -280,7 +280,17 @@ impl Memory {
         self.index.approximate_bytes()
             + self.description_bytes
             + self.disk_index_bytes
-            + self.segments().map(Segment::bytes).sum::<usize>()
+            + self.point_bytes()
+    }
+
+    /// Estimates the memory used by the points that aren't on disk yet, in bytes.
+    pub fn point_bytes(&self) -> usize {
+        self.segments().map(Segment::bytes).sum()
+    }
+
+    /// Estimates the memory used by the indexes of the segments on disk, in bytes.
+    pub const fn disk_index_bytes(&self) -> usize {
+        self.disk_index_bytes
     }
 
     fn segments(&self) -> impl Iterator<Item = &Segment> {
@@ -387,9 +397,21 @@ impl Segment {
     }
 
     fn bytes(&self) -> usize {
+        self.table_bytes() + self.buffer_bytes
+    }
+
+    fn table_bytes(&self) -> usize {
         // A hash table leaves an eighth of its slots empty and keeps a byte of metadata for each.
         let slots = self.series.capacity() * 8 / 7;
-        slots * (size_of::<(SeriesId, Buffer)>() + 1) + self.buffer_bytes
+        slots * (size_of::<(SeriesId, Buffer)>() + 1)
+    }
+
+    /// Estimates the memory that the points of one series use, with its share of the table, in bytes.
+    pub fn series_bytes(&self, id: SeriesId) -> usize {
+        let buffer = self.series.get(&id);
+        buffer.map_or(0, |buffer| {
+            buffer.bytes() + self.table_bytes() / self.series.len()
+        })
     }
 }
 

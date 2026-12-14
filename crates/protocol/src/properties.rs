@@ -1,9 +1,11 @@
 //! Properties of the parser that must hold for any input.
 
+use std::num::NonZeroUsize;
+
 use nova_query::{Aggregation, Function, Operation, SeriesResult};
 use nova_types::{
-    LabelMatcher, LabelSet, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, Point, Retention,
-    Selector, SeriesKey,
+    LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, NameKind, Point,
+    Retention, Selector, SeriesKey, quote,
 };
 use proptest::{
     collection::{btree_map, vec},
@@ -13,8 +15,9 @@ use proptest::{
 };
 
 use crate::{
-    Command, QueryCommand, RetentionCommand, RetentionList, WriteCommand, parse, parse_result,
-    parse_retention_list, write_result, write_retention_list,
+    Command, ListCommand, NameList, QueryCommand, RetentionCommand, RetentionList, TopCommand,
+    WriteCommand, parse, parse_list, parse_result, parse_retention_list, write_list, write_result,
+    write_retention_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -134,6 +137,37 @@ fn retention_command() -> impl Strategy<Value = RetentionCommand> {
     ]
 }
 
+fn list() -> impl Strategy<Value = ListCommand> {
+    let selectors = || option::of(selector());
+    let names = prop_oneof![
+        Just(Listed::Metrics),
+        selectors().prop_map(Listed::Labels),
+        (label_value(), selectors())
+            .prop_map(|(label, selector)| Listed::Values { label, selector }),
+    ];
+    let names = (names, option::of(label_value()));
+    let series = (selector(), option::of(series())).prop_map(|(selector, after)| {
+        let after = after.map(|series| series.to_string());
+        (Listed::Series(selector), after)
+    });
+    let limit = option::of(any::<NonZeroUsize>());
+    (prop_oneof![names, series], limit).prop_map(|((listed, after), limit)| ListCommand {
+        listed,
+        after,
+        limit,
+    })
+}
+
+fn top() -> impl Strategy<Value = TopCommand> {
+    let kind = prop_oneof![
+        Just(NameKind::Metric),
+        Just(NameKind::Label),
+        label_value().prop_map(NameKind::ValueOf),
+    ];
+    let limit = option::of(any::<NonZeroUsize>());
+    (kind, limit).prop_map(|(kind, limit)| TopCommand { kind, limit })
+}
+
 fn query() -> impl Strategy<Value = QueryCommand> {
     (selector(), any::<i64>(), any::<i64>(), operation()).prop_map(
         |(selector, start, end, operation)| QueryCommand {
@@ -172,6 +206,9 @@ fn command() -> impl Strategy<Value = Command> {
         query().prop_map(Command::Query),
         query().prop_map(Command::Explain),
         retention_command().prop_map(Command::Retention),
+        list().prop_map(Command::List),
+        top().prop_map(Command::Top),
+        option::of(selector()).prop_map(Command::Memory),
     ]
 }
 
@@ -228,7 +265,56 @@ fn words(command: &Command) -> Vec<String> {
                 .chain(words)
                 .collect()
         }
+        Command::List(list) => list_words(list),
+        Command::Top(TopCommand { kind, limit }) => {
+            let mut words = vec!["TOP".to_owned()];
+            match kind {
+                NameKind::Metric => words.push("METRICS".to_owned()),
+                NameKind::Label => words.push("Labels".to_owned()),
+                NameKind::ValueOf(label) => {
+                    words.extend(["VALUES".to_owned(), quote(label).into_owned()]);
+                }
+            }
+            if let Some(limit) = limit {
+                words.extend(["limit".to_owned(), limit.to_string()]);
+            }
+            words
+        }
+        Command::Memory(selector) => std::iter::once("MEMORY".to_owned())
+            .chain(selector.as_ref().map(selector_text))
+            .collect(),
     }
+}
+
+fn list_words(list: &ListCommand) -> Vec<String> {
+    let mut words = vec!["List".to_owned()];
+    match &list.listed {
+        Listed::Metrics => words.push("METRICS".to_owned()),
+        Listed::Labels(selector) => {
+            words.push("labels".to_owned());
+            words.extend(selector.as_ref().map(selector_text));
+        }
+        Listed::Values { label, selector } => {
+            words.extend(["VALUES".to_owned(), quote(label).into_owned()]);
+            words.extend(selector.as_ref().map(selector_text));
+        }
+        Listed::Series(selector) => {
+            words.extend(["SERIES".to_owned(), selector_text(selector)]);
+        }
+    }
+    if let Some(after) = &list.after {
+        let is_series = matches!(list.listed, Listed::Series(_));
+        let after = if is_series {
+            after.clone()
+        } else {
+            quote(after).into_owned()
+        };
+        words.extend(["after".to_owned(), after]);
+    }
+    if let Some(limit) = list.limit {
+        words.extend(["LIMIT".to_owned(), limit.to_string()]);
+    }
+    words
 }
 
 fn query_words(query: &QueryCommand) -> Vec<String> {
@@ -297,6 +383,17 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "BY",
         "COMBINED",
         "RETENTION",
+        "LIST",
+        "TOP",
+        "MEMORY",
+        "metrics",
+        "LABELS",
+        "values",
+        "SERIES",
+        "AFTER",
+        "limit",
+        "\"a b\"",
+        "\"",
         "set",
         "REMOVE",
         "30d",
@@ -342,6 +439,15 @@ proptest! {
     #[test]
     fn query_results_round_trip(result in result()) {
         prop_assert_eq!(parse_result(&write_result(&result)), Ok(result));
+    }
+
+    #[test]
+    fn lists_round_trip(
+        names in vec(prop_oneof![label_value(), series().prop_map(|key| key.to_string())], 0..5),
+        has_more in any::<bool>(),
+    ) {
+        let list = NameList { names, has_more };
+        prop_assert_eq!(parse_list(&write_list(&list)), Ok(list));
     }
 
     #[test]

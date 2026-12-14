@@ -145,17 +145,7 @@ impl Segment {
     /// Estimates how much memory the index uses, in bytes. This visits every series.
     #[must_use]
     pub fn index_bytes(&self) -> usize {
-        let entries = self.series.iter().map(|entry| {
-            let labels = entry.key.labels.iter();
-            let label_bytes: usize = labels
-                .map(|(name, value)| name.len() + value.len() + 2 * size_of::<String>())
-                .sum();
-            size_of::<SeriesEntry>()
-                + entry.key.metric.as_str().len()
-                + label_bytes
-                + entry.blocks.capacity() * size_of::<BlockEntry>()
-        });
-        entries.sum()
+        self.series().map(|series| series.index_bytes()).sum()
     }
 
     /// Returns every series in ascending key order.
@@ -193,6 +183,20 @@ impl<'a> SegmentSeries<'a> {
     #[must_use]
     pub const fn key(&self) -> &'a SeriesKey {
         &self.entry.key
+    }
+
+    /// Estimates how much memory the series uses in the index of its segment, in bytes.
+    #[must_use]
+    pub fn index_bytes(&self) -> usize {
+        let SeriesEntry { key, blocks, .. } = self.entry;
+        let labels = key.labels.iter();
+        let label_bytes: usize = labels
+            .map(|(name, value)| name.len() + value.len() + 2 * size_of::<String>())
+            .sum();
+        size_of::<SeriesEntry>()
+            + key.metric.as_str().len()
+            + label_bytes
+            + blocks.capacity() * size_of::<BlockEntry>()
     }
 
     /// Returns the blocks that can hold points from `start` to `end` inclusive, in time order.

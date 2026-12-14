@@ -35,7 +35,14 @@ fn label_explosion_stops_at_the_limit() {
     }
     assert_eq!(index.len(), 100);
     assert_eq!(index.memory_bytes(), memory);
-    assert_eq!(index.values_per_label(), [("request", 100), ("method", 1)]);
+    let labels = index
+        .names_after(&nova_types::NameKind::Label, None, 10)
+        .items;
+    let labels: Vec<_> = labels
+        .iter()
+        .map(|label| (label.name.as_str(), label.series, label.values))
+        .collect();
+    assert_eq!(labels, [("method", 100, 1), ("request", 100, 100)]);
 
     // Known series and known values still work, whatever the metric.
     assert_eq!(index.get_or_create(&request(7)).unwrap(), ids[7]);

@@ -129,7 +129,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Sequential timestamp and value buffers for cache locality
 - [x] Explicit handling for late and out-of-order points
 - [x] Segment sealing and immutable handoff
-- [~] Per-series and global memory accounting
+- [x] Per-series and global memory accounting
 - [x] Backpressure rather than unbounded queues
 - [x] Configurable durability modes: always-sync, group commit, and an explicitly unsafe mode
 - [x] Group commit that shares each sync without adding a delay
@@ -194,7 +194,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
-- [~] APIs for cardinality discovery and top label values
+- [x] APIs for cardinality discovery and top label values
 - [ ] Protections against adversarial label explosions
 
 **Exit criteria**

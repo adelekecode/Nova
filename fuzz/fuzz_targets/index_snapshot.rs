@@ -11,7 +11,7 @@ use nova_fuzz::{
     write_file,
 };
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_types::{Selector, SeriesId, SeriesKey};
+use nova_types::{Counted, MetricName, NameKind, Selector, SeriesId, SeriesKey};
 
 /// The highest value of the next identifier that `FORMAT.md` allows.
 const MAX_NEXT_ID: u64 = 1 << 63;
@@ -120,17 +120,19 @@ fn with_checksums(body: &[u8]) -> Vec<u8> {
 /// Every series must be found by its metric, and by nothing else.
 fn check_postings(index: &SeriesIndex) {
     let mut found = 0;
-    for (metric, count) in index.series_per_metric() {
+    let metrics = index.names_after(&NameKind::Metric, None, usize::MAX);
+    for Counted { name, series, .. } in metrics.items {
+        let metric = MetricName::new(name).expect("a metric in the index is valid");
         let selector = Selector {
             metric: metric.clone(),
             matchers: Vec::new(),
         };
         let ids = index.select(&selector).expect("there is no pattern");
-        assert_eq!(ids.len(), count);
+        assert_eq!(ids.len(), series);
         assert!(ids.is_sorted_by(|earlier, later| earlier < later));
         for id in ids {
             let key = index.key(id).expect("a selected series exists");
-            assert_eq!((&key.metric, index.id(key)), (metric, Some(id)));
+            assert_eq!((&key.metric, index.id(key)), (&metric, Some(id)));
             found += 1;
         }
     }

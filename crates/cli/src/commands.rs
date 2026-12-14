@@ -59,11 +59,24 @@ Server commands:
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
+  LIST METRICS
+  LIST LABELS [<selector>]
+  LIST VALUES <label> [<selector>]
+  LIST SERIES <selector>
+  TOP METRICS | LABELS | VALUES <label> [LIMIT <count>]
+  MEMORY [<selector>]
   INFO
 
 Files:
   IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
   EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+
+Charts and live views:
+  CHART <selector> <start> <end> [<operation>]
+  LIVE <selector> [<period>] [<operation>]
+                       The last 5 minutes, or the last <period>, until you press Q
+  TOP                  The server, until you press Q
+  LATENCY [<period>]   How long answers take, measured for 10 seconds or <period>
 
 A time is in milliseconds since 1970, or relative: now, -1h, -1h30m, or now+5s.
 A period, such as 5m, and a relative time use the units ms, s, m, h, d, w, and y.
@@ -78,6 +91,11 @@ A selector finds every series of a metric, optionally with conditions on labels:
   cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
 
 A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
+
+Lists are in ascending order, and can be read in parts:
+  LIST METRICS LIMIT 100
+  LIST METRICS AFTER cpu.usage LIMIT 100
+Names with spaces or other special characters are in quotes, such as \"room 1\".
 
 Operations, which are applied to each series:
   FIRST <count>

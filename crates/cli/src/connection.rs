@@ -69,6 +69,16 @@ pub enum SendError {
     Question(#[source] io::Error),
 }
 
+impl SendError {
+    /// Whether the server was away, so that the same command can work a moment later.
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect { .. } | Self::Unanswered(_) | Self::UnknownOutcome(_)
+        )
+    }
+}
+
 /// How to reach a server, and the password if it has one.
 #[derive(Clone, Debug)]
 pub struct Access {
@@ -271,8 +281,31 @@ fn only_reads(command: &str) -> bool {
             | Command::Query(_)
             | Command::Explain(_)
             | Command::Retention(RetentionCommand::List)
+            | Command::List(_)
+            | Command::Top(_)
+            | Command::Memory(_)
             | Command::Info)
     )
+}
+
+/// A client that doesn't ask for the password as long as this exists, because a question would get in the
+/// way of what is on the terminal.
+pub struct Unattended<'a> {
+    pub client: &'a mut Client,
+    ask: Option<Ask>,
+}
+
+impl<'a> Unattended<'a> {
+    pub fn new(client: &'a mut Client) -> Self {
+        let ask = client.ask.take();
+        Self { client, ask }
+    }
+}
+
+impl Drop for Unattended<'_> {
+    fn drop(&mut self) {
+        self.client.ask = self.ask;
+    }
 }
 
 struct Connection {
@@ -359,8 +392,8 @@ pub mod tests {
     use tokio::{net::TcpListener, sync::mpsc, time::sleep};
 
     use super::{
-        Access, AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, io,
-        only_reads, timeout,
+        Access, AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, Unattended,
+        io, only_reads, timeout,
     };
     use crate::login::Login;
 
@@ -381,18 +414,22 @@ pub mod tests {
         tokio::spawn(async move {
             for answers in connections {
                 let (stream, _) = listener.accept().await.unwrap();
-                let (reader, mut writer) = stream.into_split();
-                let mut lines = BufReader::new(reader).lines();
-                for answer in *answers {
-                    if !answer.starts_with("ERR IDLE_TIMEOUT early") {
-                        // The client can also close the connection.
-                        let Some(command) = lines.next_line().await.unwrap() else {
-                            break;
-                        };
-                        sender.send(command).unwrap();
+                let sender = sender.clone();
+                // A client can open another connection without closing this one.
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    for answer in *answers {
+                        if !answer.starts_with("ERR IDLE_TIMEOUT early") {
+                            // The client can also close the connection.
+                            let Some(command) = lines.next_line().await.unwrap() else {
+                                break;
+                            };
+                            sender.send(command).unwrap();
+                        }
+                        writer.write_all(answer.as_bytes()).await.unwrap();
                     }
-                    writer.write_all(answer.as_bytes()).await.unwrap();
-                }
+                });
             }
         });
         let access = Access {
@@ -596,18 +633,39 @@ pub mod tests {
     /// Mistyping it must not end what works.
     #[tokio::test]
     async fn a_failed_login_changes_nothing() {
-        let (mut client, commands) =
-            client_of(&[&["PONG\n"], &[WRONGPASS], &["ERR TOO_MANY_ATTEMPTS x\n"]]).await;
+        let (mut client, commands) = client_of(&[
+            &["PONG\n", "PONG\n"],
+            &[WRONGPASS],
+            &["ERR TOO_MANY_ATTEMPTS x\n"],
+        ])
+        .await;
         knows(&mut client, RIGHT);
         assert_eq!(client.send("PING").await.unwrap(), "PONG");
         for _ in 0..2 {
             let login = Login::typed(Some("me"), WRONG).unwrap();
-            client.log_in_with(login).await.unwrap_err();
+            let result = timeout(Duration::from_secs(10), client.log_in_with(login)).await;
+            result.expect("an answer").unwrap_err();
         }
         assert!(client.is_connected());
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
         assert_eq!(client.access.login.unwrap().command(), auth(RIGHT));
         let wrong = format!("AUTH me {WRONG}");
-        assert_eq!(received(commands), ["PING", &wrong, &wrong]);
+        assert_eq!(received(commands), ["PING", &wrong, &wrong, "PING"]);
+    }
+
+    /// Otherwise, the question would appear in the middle of a live view.
+    #[tokio::test]
+    async fn an_unattended_client_does_not_ask() {
+        let (mut client, _commands) = client_of(&[&[NOAUTH], &[NOAUTH], &["OK\n", "PONG\n"]]).await;
+        will_type(&mut client, &[RIGHT]);
+        let error = Unattended::new(&mut client)
+            .client
+            .send("PING")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SendError::PasswordNeeded), "{error}");
+        assert!(!error.is_temporary());
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
     }
 
     #[tokio::test]
@@ -631,6 +689,9 @@ pub mod tests {
             "QUERY cpu 0 9",
             "EXPLAIN QUERY cpu 0 9",
             "RETENTION",
+            "LIST METRICS",
+            "TOP METRICS",
+            "MEMORY",
         ] {
             assert!(only_reads(command), "{command}");
         }

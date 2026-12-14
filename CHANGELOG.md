@@ -17,6 +17,10 @@ Nova has not had a release yet.
   these and every difference from Redis.
 - Clients can send requests without waiting for the answers to earlier ones. Writes that arrive together wait for
   the disk together, so one connection can write many thousand points per second.
+- `LIST METRICS`, `LIST LABELS`, `LIST VALUES <label>`, and `LIST SERIES <selector>` show what is in a database, including
+  the labels that were given with `TS.CREATE`. Long lists can be read in parts with `AFTER` and `LIMIT`.
+- `TOP METRICS`, `TOP LABELS`, and `TOP VALUES <label>` show what has the most series. `MEMORY` shows how much memory the
+  database uses, or a metric or series.
 - `QUERY ... FIRST <count>` returns the oldest points of each series.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
@@ -82,6 +86,8 @@ Nova has not had a release yet.
 - `nova-cli IMPORT` reads points from CSV, JSON Lines, and the line protocol of InfluxDB, and `nova-cli EXPORT` writes
   CSV and JSON Lines. Numbers stay exact, and memory doesn't grow with the file.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
+- `CHART` in `nova-cli` draws a range of time in the terminal, and `LIVE` the last minutes of a metric again and
+  again. `TOP` shows the server, and `LATENCY` how long answers take.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
