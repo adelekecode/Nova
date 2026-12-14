@@ -1,6 +1,6 @@
 # RFC 0013: Deleting points and series
 
-- Status: proposed
+- Status: accepted on 14 December 2026, and implemented
 - Roadmap: Milestone 6 (issue N-19)
 
 ## Problem
