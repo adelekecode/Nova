@@ -24,7 +24,7 @@ pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use merge::SegmentMerge;
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
-    inspect, repair,
+    inspect, repair, sync,
 };
 pub use repair::{
     CheckedSegment, EarlierValues, LiveSegment, LostBlock, RepairedSegment, SegmentCheck,

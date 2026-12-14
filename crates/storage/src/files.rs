@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nova_wal::sync;
+
 use crate::StorageError;
 
 /// Suffix of files that were never completed. Nothing reads them.
@@ -53,7 +55,7 @@ impl UnpublishedFile {
     pub fn publish(mut self) -> Result<(), StorageError> {
         self.output
             .flush()
-            .and_then(|()| self.output.get_ref().sync_all())
+            .and_then(|()| sync::file(self.output.get_ref()))
             .and_then(|()| fs::rename(&self.temporary, &self.path))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
@@ -108,19 +110,7 @@ fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
 
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
-    #[cfg(unix)]
-    {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| StorageError::io(parent, error))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    sync::parent(path).map_err(|error| StorageError::io(path, error))
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.

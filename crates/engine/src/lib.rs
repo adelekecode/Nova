@@ -8,6 +8,8 @@ mod logs;
 mod memory;
 mod merge_policy;
 mod metrics;
+#[cfg(all(test, unix))]
+mod power_loss;
 mod removal_policy;
 mod retention;
 mod segments;
@@ -40,7 +42,7 @@ pub use nova_storage::{
     RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
-    LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord,
+    LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord, sync,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 use retention::{Cutoffs, Moment, SharedRules};
@@ -342,6 +344,9 @@ impl Engine {
             limits.memory.total_bytes / 8,
         )?);
         let rules = SharedRules::load(directory, retention, Arc::clone(&descriptions))?;
+        // The names of the descriptions and the rules, which have just been read, may not be durable yet, because
+        // the last process can have ended before that. Opening the store takes care of it. So does everything that
+        // the engine does to the logs below, before anyone can rely on them.
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
@@ -1227,7 +1232,7 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
 /// The operating system releases the lock when the returned file closes, including after a crash,
 /// so a leftover lock file never blocks a restart.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
-    fs::create_dir_all(directory).map_err(WalError::from)?;
+    sync::create_directory(directory, LOCK_FILE_NAME).map_err(WalError::from)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

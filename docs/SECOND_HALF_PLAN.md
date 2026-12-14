@@ -127,8 +127,8 @@ an RFC and several pull requests.
 | [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work | 2 | Small | N-41 |
 | [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage | 2 | Large | N-33, N-38 |
 
-N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md). It closes no open item, so it isn't
-listed here, but it is part of the waves in section 3.
+N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md) and is done. It closes no open item, so it
+isn't listed here.
 
 ### N-14: Data expires
 
@@ -1127,8 +1127,8 @@ a server running.
 - Nova's own text protocol stays the main one, with Redis support next to it. There is no binary protocol unless
   measurements show that the text limits Nova.
 
-Decisions 1, 2, and 4 were built as recommended. **The first release needs 3 and 5.** 8, 10, 11, 12, and 13 hold up
-work that could go on now. The others can wait until the issue that needs them.
+Decisions 1, 2, and 4 were built as recommended. 5 is settled, since N-12 is done. **The first release needs 3.**
+8, 10, 11, 12, and 13 hold up work that could go on now. The others can wait until the issue that needs them.
 
 **1. What is a Redis key in Nova, and what happens when a timestamp is written twice?** (N-15)
 
@@ -1162,9 +1162,8 @@ settings.
 
 **5. Does the crash matrix have to be finished before the first release?** (N-12)
 
-It comes after `nova-cli`, and so after the first version in this plan. Recommendation: don't wait for it, because that
-version is a preview, and existing tests already kill servers during writes, checkpoints, and merges. If it finds
-something that loses confirmed writes, fix that and publish again before anything else.
+It is finished. It found three rare ways to lose confirmed writes, which are fixed, so the first release will have the
+fixes.
 
 **6. How should replication behave?** (N-41 to N-45)
 

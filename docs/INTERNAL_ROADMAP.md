@@ -54,7 +54,7 @@ engine or server, so they are built in order.
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 | N-13 | Merge small segments, so that their number and indexes stay bounded | 8 | `engine`, `storage` | N-08 |
 
-N-01 to N-11, N-13, and N-14 (data expiry, Milestone 8) are built. Of the second half, these are too:
+N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, these are too:
 
 - N-15: Redis clients can use Nova, with the most-used `TS.*` commands (Milestone 9).
 - N-16: packages that install Nova in one step. Nothing is published yet.
@@ -67,8 +67,7 @@ N-01 to N-11, N-13, and N-14 (data expiry, Milestone 8) are built. Of the second
 - N-31: checking and repairing segments.
 
 [The plan for the second half](SECOND_HALF_PLAN.md) divides the 80 items that were open before N-14 into issues N-14 to N-46,
-and says which can be built at the same time. It also covers what is left from the issues above, except for
-cutting the power during a checkpoint or merge, which is part of N-12.
+and says which can be built at the same time. It also covers what is left from the issues above.
 
 An issue is done when its roadmap items are implemented, covered by automated tests, and documented,
 and the full workspace checks pass. Items that need days of soak testing, controlled benchmark

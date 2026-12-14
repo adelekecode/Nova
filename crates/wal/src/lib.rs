@@ -3,6 +3,7 @@
 mod frames;
 mod payload;
 mod repair;
+pub mod sync;
 
 use std::{
     fs::{File, OpenOptions},
@@ -39,7 +40,7 @@ impl LogSync {
     /// Returns an error if that is uncertain. A later success doesn't make it certain, because some
     /// systems drop what they failed to write and then report success.
     pub fn sync(&self) -> Result<(), WalError> {
-        self.0.sync_data()?;
+        sync::file(&self.0)?;
         Ok(())
     }
 }
@@ -190,7 +191,7 @@ impl Wal {
         if wal.log.file.metadata()?.len() > 0 {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        repair::sync_parent(path)?;
+        sync::parent(path)?;
         Ok(wal)
     }
 
@@ -204,8 +205,8 @@ impl Wal {
     /// Returns [`WalError::Io`] when the file does not exist or cannot be synchronized.
     pub fn make_durable(path: impl AsRef<Path>) -> Result<(), WalError> {
         let path = path.as_ref();
-        OpenOptions::new().append(true).open(path)?.sync_data()?;
-        repair::sync_parent(path)?;
+        sync::file(&OpenOptions::new().append(true).open(path)?)?;
+        sync::parent(path)?;
         Ok(())
     }
 
@@ -222,7 +223,7 @@ impl Wal {
         let replacement = repair::with_suffix(path, ".moved");
         let mut file = File::create(&replacement)?;
         file.write_all(&WalFrame::new(&payload::MOVED_MARKER)?.0)?;
-        file.sync_all()?;
+        sync::file(&file)?;
         repair::replace_file(path, &replacement)?;
         Ok(())
     }
@@ -402,7 +403,7 @@ impl LogFile for Arc<File> {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.sync_data()
+        sync::file(self)
     }
 }
 
@@ -466,7 +467,7 @@ impl<F: LogFile> FrameLog<F> {
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid_len)?;
-    file.sync_data()?;
+    sync::file(&file)?;
     Ok(())
 }
 
@@ -823,7 +824,7 @@ mod tests {
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
         file.write_all(&[0xFF]).unwrap();
-        file.sync_data().unwrap();
+        crate::sync::file(&file).unwrap();
         drop(file);
 
         let error = Wal::replay(&path).unwrap_err();
@@ -860,7 +861,7 @@ mod tests {
         file.write_all(&(MAX_PAYLOAD_BYTES + 1).to_le_bytes())
             .unwrap();
         file.write_all(&0_u32.to_le_bytes()).unwrap();
-        file.sync_data().unwrap();
+        crate::sync::file(&file).unwrap();
         drop(file);
 
         let error = Wal::replay(&path).unwrap_err();

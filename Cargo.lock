@@ -577,6 +577,7 @@ dependencies = [
  "nova-query",
  "nova-storage",
  "nova-types",
+ "nova-wal",
  "proptest",
  "tempfile",
  "thiserror",
