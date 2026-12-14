@@ -11,7 +11,8 @@ Nova has not had a release yet.
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
-  in with `AUTH`. Guessing is slowed down for the address that tries. [How to use it](docs/OPERATIONS.md#passwords)
+  in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
+  given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
   asks for it. [How it works](docs/COMMANDS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and

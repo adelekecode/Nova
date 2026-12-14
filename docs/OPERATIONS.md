@@ -101,7 +101,8 @@ an encrypted tunnel, such as SSH or WireGuard.
 
 In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
-the file. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
+password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
 
 ## Monitoring
 
