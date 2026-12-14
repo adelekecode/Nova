@@ -1,8 +1,8 @@
 //! Writes made-up temperatures and reads them again. This needs a running server:
 //!
 //! ```bash
-//! cargo run -p nova-server
-//! cargo run -p nova-client --example temperatures
+//! cargo run --release -p nova-server
+//! cargo run --release -p nova-client --example temperatures
 //! ```
 
 use std::time::{Duration, SystemTime};

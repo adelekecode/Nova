@@ -64,7 +64,7 @@ a new version meanwhile, and starts to count from zero. Nova notices that, so th
 are kept for 30 days.
 
 ```bash
-cargo run -p nova-client --example requests
+cargo run --release -p nova-client --example requests
 ```
 
 [`requests.rs`](../crates/client/examples/requests.rs) prints the requests per second in each of the last ten minutes,

@@ -379,7 +379,7 @@ pub fn connection_hint(address: &str) -> String {
     format!(
         "could not connect to Nova at {address}\n\n\
          Start the server in another terminal:\n  \
-         cargo run -p nova-server\n\n\
+         cargo run --release -p nova-server\n\n\
          Or point the CLI at a running server:\n  \
          nova-cli --address <host:port>"
     )
