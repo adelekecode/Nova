@@ -145,6 +145,9 @@ segment, which has a new number, can take the place of its inputs.
 
 A manifest lists at most 1,048,576 segments, each at most once.
 
+Version 2 has the same layout. It says that the database also needs its file of deletions, which
+[RFC 0013](0013-deleting-points.md) describes.
+
 ## Reading
 
 Opening a segment reads its header, footer, and index. The index stays in memory, and the file is opened
@@ -357,8 +360,9 @@ orphans.
 - A real server is killed again and again while it writes segments.
 
 - Losing power is simulated before everything that the engine synchronizes while it writes, moves points to
-  disk, and merges. Each change to a file or a name that is not synchronized yet can be there or not, in
-  combinations. Every state must open without a repair and hold all confirmed writes, labels, and limits.
+  disk, merges, and deletes points. Each change to a file or a name that is not synchronized yet can be there or
+  not, in combinations. Every state must open without a repair and hold all confirmed writes, labels, and limits,
+  but no point whose deletion was confirmed.
   Power is also lost during that recovery, and during the one after the process was killed.
 
 A write that was never confirmed can leave a gap in the log, which needs a repair. The simulation leaves that

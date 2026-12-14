@@ -4,6 +4,7 @@ mod support;
 
 use std::{
     collections::HashSet,
+    fs,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -487,6 +488,63 @@ async fn expired_points_leave_the_disk() {
     assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 2 1 1;2 2");
     let drop = client.send(&format!("RANGE drop 0 {now}")).await;
     assert_eq!(drop, format!("POINTS 2 {} 4;{now} 3", now - 1));
+}
+
+/// A deletion is durable when it was answered, even if writes are not.
+#[tokio::test]
+async fn deleted_points_stay_away_when_the_server_is_killed() {
+    let directory = tempdir().unwrap();
+    let arguments = ["--status-listen=127.0.0.1:0", "--durability=unsafe"];
+    let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    for command in [
+        "BATCH keep 1 1 keep 2 2 drop 1 3",
+        "DELETE keep 1 1",
+        "DELETE drop ALL",
+    ] {
+        assert_eq!(client.send(command).await, "OK");
+    }
+    assert_number(metric(status, "nova_deletions_total").await, 2.0);
+    assert!(metric(status, "nova_deletions_waiting").await <= 2.0);
+    drop(client);
+    process.kill();
+
+    let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
+    process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 1 2 2");
+    assert_eq!(client.send("RANGE drop 0 9").await, "POINTS 0");
+    // Once the points have left the first log, the next start finds that nothing has the deleted ones anymore.
+    let moved = async {
+        // Without its points, the first log still exists as a marker.
+        let log = directory.path().join("nova.wal");
+        while fs::read(&log)
+            .unwrap()
+            .windows(4)
+            .any(|name| name == b"keep")
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, moved).await.unwrap();
+    drop(client);
+    process.kill();
+
+    let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let removed = async {
+        while metric(status, "nova_deletions_waiting").await > 0.5 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, removed).await.unwrap();
+    assert_number(metric(status, "nova_points").await, 1.0);
+    assert_number(metric(status, "nova_series").await, 1.0);
+    let (_, summary) = get(status, "/status").await;
+    assert!(summary.contains("\ndeletions_waiting: 0\n"), "{summary}");
+    assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 1 2 2");
 }
 
 #[cfg(unix)]

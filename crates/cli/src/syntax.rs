@@ -12,6 +12,7 @@ pub const COMMANDS: &[&str] = &[
     "LIST",
     "TOP",
     "MEMORY",
+    "DELETE",
     "INFO",
     "IMPORT",
     "EXPORT",
@@ -108,6 +109,7 @@ pub fn following(words: &[&str]) -> Following {
             Some(_) => Following::default(),
         },
         "RETENTION" => retention(arguments),
+        "DELETE" => delete(arguments),
         "IMPORT" => match arguments {
             [] => Following::arguments(IMPORT),
             [.., option] if arguments.len() % 2 == 0 => {
@@ -237,6 +239,28 @@ fn top(arguments: &[&str]) -> Following {
             arguments: &[LIMIT],
         },
         [limit] if limit.eq_ignore_ascii_case("LIMIT") => Following::arguments(&["<count>"]),
+        _ => Following::default(),
+    }
+}
+
+fn delete(arguments: &[&str]) -> Following {
+    let given = match arguments {
+        [] => {
+            return Following {
+                keywords: &["MATCHING"],
+                arguments: &["<series> | MATCHING <selector>", "<start>", "<end> | ALL"],
+            };
+        }
+        [first, rest @ ..] if first.eq_ignore_ascii_case("MATCHING") => rest,
+        _ => arguments,
+    };
+    match given {
+        [] => Following::arguments(&["<selector>", "<start>", "<end> | ALL"]),
+        [_] => Following {
+            keywords: &["ALL"],
+            arguments: &["<start>", "<end> | ALL"],
+        },
+        [_, start] if !start.eq_ignore_ascii_case("ALL") => Following::arguments(&["<end>"]),
         _ => Following::default(),
     }
 }
@@ -379,6 +403,16 @@ mod tests {
             ("RETENTION SET cpu 1d", ""),
             ("RETENTION REMOVE", "<selector>"),
             ("RETENTION REMOVE cpu", ""),
+            (
+                "DELETE",
+                "<series> | MATCHING <selector> <start> <end> | ALL",
+            ),
+            ("DELETE cpu", "<start> <end> | ALL"),
+            ("DELETE cpu 1", "<end>"),
+            ("DELETE cpu ALL", ""),
+            ("DELETE matching", "<selector> <start> <end> | ALL"),
+            ("DELETE MATCHING cpu", "<start> <end> | ALL"),
+            ("DELETE MATCHING cpu 1 2", ""),
             ("EXPORT a", "<selector> [<start> <end>] [AS csv|jsonl]"),
             ("EXPORT a cpu", "[<start> <end>] [AS csv|jsonl]"),
             ("EXPORT a cpu 1", "<end>] [AS csv|jsonl]"),
@@ -442,7 +476,7 @@ mod tests {
             ("TOP THINGS", ""),
             ("MEMORY", "[<selector>]"),
             ("MEMORY cpu", ""),
-            ("DELETE cpu", ""),
+            ("DROP cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
         }
@@ -509,6 +543,10 @@ mod tests {
             "TOP VALUES host LIMIT 5",
             "MEMORY",
             "MEMORY cpu",
+            "DELETE cpu 1 2",
+            "DELETE cpu ALL",
+            "DELETE MATCHING cpu 1 2",
+            "DELETE MATCHING cpu ALL",
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }

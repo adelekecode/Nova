@@ -1,6 +1,7 @@
 //! Nova's intentionally small v0.1 text protocol.
 
 mod arguments;
+mod delete;
 mod list;
 mod login;
 mod mistakes;
@@ -15,6 +16,7 @@ pub mod timeseries;
 use std::str::FromStr;
 
 pub use arguments::parse_arguments;
+pub use delete::{DeleteCommand, DeleteTarget};
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
 pub use mistakes::{InvalidNumber, shown};
@@ -79,6 +81,8 @@ pub enum Command {
     Top(TopCommand),
     /// Show how much memory the database uses, or only the series that match.
     Memory(Option<Selector>),
+    /// Delete points for good.
+    Delete(DeleteCommand),
     /// Engine statistics.
     Info,
 }
@@ -219,6 +223,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         "LIST" => list::parse(arguments).map(Command::List),
         "TOP" => size::parse_top(arguments).map(Command::Top),
         "MEMORY" => size::parse_memory(arguments).map(Command::Memory),
+        "DELETE" => delete::parse(arguments).map(Command::Delete),
         _ => Err(ParseError::UnknownCommand(None)),
     }
 }

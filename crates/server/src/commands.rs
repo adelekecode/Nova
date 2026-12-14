@@ -7,8 +7,8 @@ use std::{
 
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
-    Command, ListCommand, ParseError, QueryCommand, RetentionCommand, RetentionList, TopCommand,
-    resp::Reply, timeseries::TimeSeriesError, write_retention_list,
+    Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, QueryCommand, RetentionCommand,
+    RetentionList, TopCommand, resp::Reply, timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
 use tokio::task;
@@ -95,6 +95,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::List(list) => Prepared::Read(Read::List(list)),
         Command::Top(top) => Prepared::Read(Read::Top(top)),
         Command::Memory(selector) => Prepared::Read(Read::Memory(selector)),
+        Command::Delete(command) => Prepared::Read(Read::Delete(command)),
         Command::Ping => Prepared::Read(Read::Ping),
         Command::Info => Prepared::Read(Read::Info),
     })
@@ -128,6 +129,7 @@ pub enum Read {
     List(ListCommand),
     Top(TopCommand),
     Memory(Option<Selector>),
+    Delete(DeleteCommand),
     Info,
 }
 
@@ -152,6 +154,7 @@ pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusa
         Read::List(list) => queries.list(list).await?,
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,
+        Read::Delete(command) => return delete(command, engine).await,
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));
@@ -214,6 +217,20 @@ async fn execute_retention(
             "there is no retention rule with exactly these conditions",
         ))
     }
+}
+
+/// Deletes points. The answer comes once they can't be read anymore, also after a crash.
+async fn delete(command: DeleteCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
+    let DeleteCommand { target, start, end } = command;
+    let engine = Arc::clone(engine);
+    // Deletions are stored before they apply, which blocks on the disk.
+    task::spawn_blocking(move || match target {
+        DeleteTarget::Series(series) => engine.delete_series(series, start, end),
+        DeleteTarget::Matching(selector) => engine.delete_matching(selector, start, end),
+    })
+    .await
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
+    Ok(Reply::ok())
 }
 
 /// Reads a range, on a thread where blocking on the disk doesn't hold up connections if it needs to.
