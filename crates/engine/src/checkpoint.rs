@@ -733,8 +733,14 @@ impl Checkpointer {
             // removed that it keeps.
             let _unchanged = shared.rules.hold();
             if self.is_current(merged.cutoffs.as_ref()) {
-                self.replace_inputs(merged)?;
-                return Ok(true);
+                let replaced = self.replace_inputs(merged);
+                if replaced.is_err() {
+                    // The new manifest can be in place although it isn't certain to stay. If the process
+                    // ended before the next attempt, a longer limit would come too late. If this fails
+                    // too, the next attempt repeats it.
+                    let _ = self.store.abandon(None);
+                }
+                return replaced.map(|()| true);
             }
             debug!("gave up removing points because the rules or the clock were changed");
             self.store.abandon(merged.segment.as_ref())?;

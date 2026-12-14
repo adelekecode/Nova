@@ -928,6 +928,48 @@ fn a_removal_that_could_not_be_recorded_is_finished_or_given_up_later() {
     }
 }
 
+/// The manifest without the expired points is in place, but isn't certain to stay. Before the next attempt,
+/// the limit is raised, and the process ends.
+#[cfg(unix)]
+#[test]
+fn points_are_back_on_disk_at_once_if_their_removal_is_uncertain() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let old = START - 3 * DAY;
+    for (points, stage) in [
+        // The segment is written again.
+        ([old, old + 1, START, START + 1], Stage::MergePublished),
+        // It is deleted.
+        ([old, old + 1, old + 2, old + 3], Stage::ManifestCommitted),
+    ] {
+        let directory = tempdir().unwrap();
+        let setup = Setup::default();
+        let segments = directory.path().join("segments");
+        let path = segments.clone();
+        let engine = setup.open_with(directory.path(), move |reached| {
+            if reached == stage {
+                // Files can be renamed, but the directory can't be synchronized.
+                allow(&path, 0o300);
+            }
+            Ok(())
+        });
+        write(&engine, "cpu", points);
+        wait_until("a segment", || engine.disk_segment_count() == 1);
+        write(&engine, "now", [START]);
+        // The next attempt is more than a second later.
+        wait_until("failures", || engine.metrics().merge_failures.get() >= 8);
+        let limit = "30d".parse().unwrap();
+        engine.set_retention(key_selector("cpu"), limit).unwrap();
+        allow(&segments, 0o700);
+        let copy = tempdir().unwrap();
+        copy_directory(directory.path(), copy.path());
+        assert_eq!(read(&engine, "cpu"), points);
+        assert_eq!(read(&setup.open(copy.path()), "cpu"), points);
+    }
+}
+
 /// The limit of a series comes before every rule, and creating series doesn't delay the removal of others.
 #[test]
 fn a_series_can_be_created_with_a_limit_of_its_own() {
