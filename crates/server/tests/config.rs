@@ -122,6 +122,20 @@ fn settings_can_be_checked_without_starting() {
             "status_listen can't be used",
         ),
         ("listen = \"0.0.0.0:7422\"", &[], "has no password"),
+        #[cfg(feature = "http")]
+        ("http_listen = \"0.0.0.0:7424\"", &[], "has no password"),
+        #[cfg(feature = "http")]
+        (
+            "listen = \"127.0.0.1:7424\"\nhttp_listen = \"127.0.0.1:7424\"",
+            &[],
+            "http_listen can't be used: 127.0.0.1:7424 is also the address of another setting",
+        ),
+        #[cfg(not(feature = "http"))]
+        (
+            "http_listen = \"127.0.0.1:7424\"",
+            &[],
+            "this program was built without HTTP",
+        ),
         (
             "password_file = \"/hunter2\"",
             &[],

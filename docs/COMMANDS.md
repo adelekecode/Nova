@@ -1,7 +1,8 @@
 # Commands
 
 What clients can send to a Nova server, and what it answers. [OPERATIONS.md](OPERATIONS.md) describes how to
-run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis.
+run one, [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis, and [HTTP.md](HTTP.md) how
+to write and query over HTTP.
 
 | Command | Meaning |
 | --- | --- |
@@ -293,14 +294,18 @@ identifier that a client can match on without parsing the human-readable message
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
-| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
-| `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`status_listen`](OPERATIONS.md#monitoring) has an address for HTTP |
-| `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
+| `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
+| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
+| `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
+| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
+| `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
+| `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
+| `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |

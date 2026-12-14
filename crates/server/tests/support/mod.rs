@@ -80,6 +80,16 @@ impl ServerProcess {
         self.wait_for_address("Nova answers status requests", "status_address=")
     }
 
+    /// Waits until the server accepts requests over HTTP and returns the address for them. This comes before
+    /// [`ServerProcess::wait_until_ready`].
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn wait_for_http_address(&mut self) -> SocketAddr {
+        self.wait_for_address("Nova accepts requests over HTTP", "http_address=")
+    }
+
     fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {
         let mut line = String::new();
         loop {

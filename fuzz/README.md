@@ -10,6 +10,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `arguments` | A command that arrives as separate arguments means the same as in one line, and no argument adds words to it |
 | `timeseries` | Parsing a time series command of Redis never panics, the result keeps the rules that the server relies on, and it can be written and read again |
 | `promql` | Reading a query of Prometheus never panics or exceeds its limits, and what was read can be written and read again |
+| `http` | Lines, JSON, and other texts in HTTP requests never cause a panic, and all points that are accepted can be stored and mean the same in Nova's own protocol |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
 | `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
@@ -31,8 +32,8 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, and `values` write small files for every
-input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
+All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, and `values` write small files for
+every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
 macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
 
 ```bash

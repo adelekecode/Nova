@@ -7,11 +7,12 @@
 //! A series that takes much memory counts as several. [`nova_engine::Engine::counted`] says how many.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
+use nova_engine::{Engine, PreparedWrite, most_counted};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -72,10 +73,35 @@ impl NewSeries {
         }
     }
 
+    /// Takes the series that a write could create from the budget of an address. Returns how many it took, where
+    /// large ones count several times, and how long the write has to wait if there are too many.
+    pub fn pay_for(
+        &self,
+        engine: &Engine,
+        origin: Origin,
+        write: &PreparedWrite,
+    ) -> (usize, Option<Instant>) {
+        // Usually, nobody has to look whether the series exist.
+        let most = write.most_counted();
+        if self.reserve(origin, most) {
+            return (most, None);
+        }
+        let series: HashSet<_> = write.series().collect();
+        let new = series.into_iter().filter(|key| !engine.has_series(key));
+        let new = new.map(|series| most_counted(series, &[])).sum();
+        (new, self.pay_later(origin, new))
+    }
+
+    /// Takes series like [`Self::pay`]. Returns when they can be created, unless that is now.
+    pub fn pay_later(&self, origin: Origin, series: usize) -> Option<Instant> {
+        let due = self.pay(origin, series);
+        (due > Instant::now()).then_some(due)
+    }
+
     /// Takes as many series from the budget of an address as a write could create, without looking for them.
     /// [`settle`](Self::settle) corrects this once the write is stored. Returns false, and takes nothing, if
     /// there isn't enough left.
-    pub fn reserve(&self, origin: Origin, series: usize) -> bool {
+    fn reserve(&self, origin: Origin, series: usize) -> bool {
         if self.per_second == 0 {
             return true;
         }
@@ -92,7 +118,7 @@ impl NewSeries {
 
     /// Takes series from the budget of an address, even if there isn't enough left. Returns when they can be
     /// created. Whoever comes later has to wait longer, so the rate doesn't depend on the number of connections.
-    pub fn pay(&self, origin: Origin, series: usize) -> Instant {
+    fn pay(&self, origin: Origin, series: usize) -> Instant {
         let now = Instant::now();
         if self.per_second == 0 || series == 0 {
             return now;

@@ -87,6 +87,15 @@ impl WalFrame {
         Self::new(&payload::encode_batch(records)?)
     }
 
+    /// How many bytes the points of a batch can take. A batch also says what it is and how many points it has.
+    pub const MAX_BATCH_BYTES: usize = MAX_PAYLOAD_BYTES as usize - 4;
+
+    /// Returns how many bytes of [`Self::MAX_BATCH_BYTES`] one point of a series takes at most.
+    #[must_use]
+    pub fn record_size(series: &SeriesKey) -> usize {
+        payload::record_size(series)
+    }
+
     /// Returns how many bytes of the log the frame takes.
     #[must_use]
     pub const fn size(&self) -> usize {

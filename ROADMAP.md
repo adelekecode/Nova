@@ -237,7 +237,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Read correctness while compaction is active
 - [ ] Automatic rollups such as 1 second → 1 minute → 1 hour
 - [ ] User-defined rollup functions and retention windows
-- [ ] Disk-space watermarks and emergency backpressure
+- [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
 - [ ] Administrative dry-run and explain commands
 
@@ -252,7 +252,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 - [ ] Versioned native protocol with capability negotiation
 - [x] RESP3 compatibility where semantics fit Nova cleanly
-- [ ] HTTP ingestion and query API
+- [x] HTTP ingestion and query API
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset
 - [x] OpenMetrics exposition for Nova internals

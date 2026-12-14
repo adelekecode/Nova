@@ -267,6 +267,15 @@ pub struct PreparedWrite {
 }
 
 impl PreparedWrite {
+    /// How many bytes the points of a batch can take. See [`PreparedWrite::point_size`].
+    pub const MAX_BATCH_BYTES: usize = WalFrame::MAX_BATCH_BYTES;
+
+    /// Returns how many of those bytes one point of a series takes at most.
+    #[must_use]
+    pub fn point_size(series: &SeriesKey) -> usize {
+        WalFrame::record_size(series)
+    }
+
     /// Prepares a write of one point.
     ///
     /// # Errors

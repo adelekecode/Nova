@@ -76,6 +76,11 @@ pub struct Logins {
 
 type Digest = [u8; 32];
 
+/// Stands for a user and a password, and says nothing about them.
+#[cfg(feature = "http")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Fingerprint(Digest);
+
 #[derive(Default)]
 struct State {
     origins: HashMap<Origin, Attempts>,
@@ -169,6 +174,12 @@ impl Logins {
             digest: digest(&key, DEFAULT_USER, password.reveal()),
             state: Mutex::default(),
         })
+    }
+
+    /// Two logins have the same fingerprint only if they are the same.
+    #[cfg(feature = "http")]
+    pub fn fingerprint(&self, login: &Login) -> Fingerprint {
+        Fingerprint(digest(&self.key, &login.user, &login.password))
     }
 
     /// Checks a user and a password. Wrong ones take a while, and also others if there were too many before.

@@ -1,0 +1,252 @@
+//! The bodies of requests and answers, and the memory they take.
+
+use std::{
+    convert::Infallible,
+    future::poll_fn,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use nova_metrics::{Entered, Gauge};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Instant, timeout, timeout_at},
+};
+
+use super::{Failure, stream::Progress};
+use crate::{commands::Refusal, connection::Held};
+
+/// How much memory the bodies of all requests can take together, and how much their points.
+const MAX_BODIES_BYTES: usize = if cfg!(test) { 8 } else { 64 } * 1024 * 1024;
+const MAX_POINTS_BYTES: usize = 2 * MAX_BODIES_BYTES;
+/// One permit stands for this many bytes.
+const PERMIT_BYTES: usize = 1024;
+/// How long a client has for a body. Each time that another [`BYTES_PER_SECOND`] arrived, it has a second more.
+const BODY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const BYTES_PER_SECOND: u32 = 16 * 1024;
+/// How much of a body is still read after its request was refused, and for how long. Closing the connection at once
+/// would lose the answer on its way to some clients.
+const MAX_DROPPED_BYTES: usize = 64 * 1024;
+const DROP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Answers are passed on in pieces of this size.
+const PIECE_BYTES: usize = 64 * 1024;
+
+/// The memory for requests. Whoever waits for that of points can already have some for a body, but never the other way
+/// round. So nobody waits forever.
+#[derive(Clone, Debug)]
+pub struct RequestMemory {
+    /// For bodies that arrive.
+    pub bodies: Pool,
+    /// For their points, until those are stored.
+    pub points: Pool,
+}
+
+impl Default for RequestMemory {
+    fn default() -> Self {
+        Self {
+            bodies: Pool::new(MAX_BODIES_BYTES),
+            points: Pool::new(MAX_POINTS_BYTES),
+        }
+    }
+}
+
+/// Memory that several requests share.
+#[derive(Clone, Debug)]
+pub struct Pool {
+    permits: Arc<Semaphore>,
+    max_permits: u32,
+}
+
+impl Pool {
+    fn new(bytes: usize) -> Self {
+        let max_permits = u32::try_from(bytes / PERMIT_BYTES).unwrap_or(u32::MAX);
+        Self {
+            permits: Arc::new(Semaphore::new(max_permits as usize)),
+            max_permits,
+        }
+    }
+
+    /// Reserves memory, for which this waits if there isn't enough. Those who came first get it first. A request that
+    /// needs more than there is has to wait until it is alone.
+    pub async fn reserve(
+        &self,
+        bytes: usize,
+        wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, Failure> {
+        let permits = u32::try_from(bytes.div_ceil(PERMIT_BYTES))
+            .map_or(self.max_permits, |permits| permits.min(self.max_permits));
+        let permit = Arc::clone(&self.permits).acquire_many_owned(permits);
+        if let Ok(Ok(permit)) = timeout(wait, permit).await {
+            return Ok(permit);
+        }
+        let message = "there is no room for the request, because of those from other clients; try again later";
+        let refusal = Refusal::new("MEMORY_LIMIT", message);
+        Err(Failure::unavailable(refusal))
+    }
+}
+
+/// Keeps memory reserved.
+struct Reserved<'a> {
+    _permit: OwnedSemaphorePermit,
+    _counted: Entered<'a>,
+}
+
+/// The body of a request, which has arrived completely.
+pub struct Received<'a> {
+    pub bytes: Vec<u8>,
+    _reserved: Reserved<'a>,
+}
+
+/// The body of a request, as it arrives.
+pub struct RequestBody {
+    body: Incoming,
+    is_complete: bool,
+    /// Whether the client only sends it once somebody reads it.
+    waits_for_permission: bool,
+}
+
+impl RequestBody {
+    pub fn new(body: Incoming, waits_for_permission: bool) -> Self {
+        Self {
+            is_complete: body.is_end_stream(),
+            body,
+            waits_for_permission,
+        }
+    }
+
+    /// Reads all of it. Memory for it is reserved before that.
+    pub async fn read<'a>(
+        &mut self,
+        max_bytes: usize,
+        memory: &Pool,
+        wait: Duration,
+        reserved: &'a Gauge,
+    ) -> Result<Received<'a>, Failure> {
+        let announced = self.body.size_hint().exact();
+        let announced = announced.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+        if announced.is_some_and(|bytes| bytes > max_bytes) {
+            return Err(too_large(max_bytes));
+        }
+        let size = announced.unwrap_or(max_bytes);
+        let reserved = Reserved {
+            _permit: memory.reserve(size, wait).await?,
+            _counted: reserved.enter_many(size as u64),
+        };
+        let mut bytes = Vec::with_capacity(announced.unwrap_or(0));
+        let mut until = Instant::now() + BODY_TIMEOUT;
+        loop {
+            let Ok(part) = timeout_at(until, self.next()).await else {
+                let message = "the body of the request took too long to arrive";
+                return Err(Refusal::new("TIMEOUT", message).into());
+            };
+            let Some(part) = part? else {
+                return Ok(Received {
+                    bytes,
+                    _reserved: reserved,
+                });
+            };
+            if bytes.len() + part.len() > max_bytes {
+                return Err(too_large(max_bytes));
+            }
+            bytes.extend_from_slice(&part);
+            let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
+            until += Duration::from_secs(1) * length / BYTES_PER_SECOND;
+        }
+    }
+
+    /// Returns the next part, or `None` after the last one.
+    async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
+        self.waits_for_permission = false;
+        while !self.is_complete {
+            match poll_fn(|context| Pin::new(&mut self.body).poll_frame(context)).await {
+                Some(Ok(frame)) => {
+                    // Anything else is a header that came after the body.
+                    if let Ok(part) = frame.into_data() {
+                        return Ok(Some(part));
+                    }
+                }
+                Some(Err(error)) => {
+                    let message = format!("the body of the request is malformed: {error}");
+                    return Err(Refusal::new("INVALID_ARGUMENT", message).into());
+                }
+                None => self.is_complete = true,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ends a request that may have been refused before its body was read. Returns whether the connection can be used
+    /// again.
+    pub async fn finish(mut self) -> bool {
+        if self.waits_for_permission {
+            return self.is_complete;
+        }
+        let mut left = MAX_DROPPED_BYTES;
+        let rest = async {
+            while let Ok(Some(part)) = self.next().await {
+                let Some(less) = left.checked_sub(part.len()) else {
+                    return false;
+                };
+                left = less;
+            }
+            self.is_complete
+        };
+        timeout(DROP_TIMEOUT, rest).await.unwrap_or(false)
+    }
+}
+
+pub fn too_large(max_bytes: usize) -> Failure {
+    let message = format!("request exceeds maximum of {max_bytes} bytes");
+    Refusal::new("REQUEST_TOO_LARGE", message).into()
+}
+
+/// The body of an answer.
+pub struct Answer {
+    bytes: Bytes,
+    /// Keeps the memory reserved for as long as the client takes.
+    _held: Option<Held>,
+    progress: Arc<Progress>,
+}
+
+impl Answer {
+    pub fn new(bytes: impl Into<Bytes>, held: Option<Held>, progress: Arc<Progress>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            _held: held,
+            progress,
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.progress.end_answer();
+    }
+}
+
+impl Body for Answer {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.bytes.is_empty() {
+            return Poll::Ready(None);
+        }
+        let length = self.bytes.len().min(PIECE_BYTES);
+        Poll::Ready(Some(Ok(Frame::data(self.bytes.split_to(length)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.bytes.len() as u64)
+    }
+}
