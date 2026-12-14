@@ -6,13 +6,16 @@ use std::{
     sync::Arc,
 };
 
-use nova_storage::{CheckedSegment, LiveSegment, RepairedSegment, WalError};
-use nova_types::Retention;
+use nova_storage::{
+    CheckedSegment, DeletedPoints, LiveSegment, RepairedSegment, Segment, WalError,
+};
+use nova_types::{Retention, SeriesKey};
 
 use crate::{
     EngineError, SEGMENTS_DIRECTORY_NAME,
+    deletions::{Deletions, Hidden},
     descriptions::Descriptions,
-    lock_data_directory, logs,
+    lock_data_directory, logs, required,
     retention::{Cutoffs, SharedRules},
     system_time,
 };
@@ -35,31 +38,37 @@ pub fn list_segments(data_directory: impl AsRef<Path>) -> Result<Vec<LiveSegment
 pub struct SegmentInspection {
     directory: PathBuf,
     segments: Vec<CheckedSegment>,
+    deletions: Deletions,
     _lock: File,
 }
 
 /// Reads every live segment of a closed database and finds what is damaged, without changing anything.
 ///
-/// Points that have expired don't count as lost. This uses the stored limits of series, the stored rules, and
+/// Points that were deleted or have expired don't count as lost. This uses the stored limits of series, the stored rules, and
 /// `retention` for series that have neither.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`list_segments`], or another error if the stored limits or rules are damaged. A
-/// segment that cannot be repaired is part of the result.
+/// Returns the same errors as [`list_segments`], or another error if the stored limits, rules, or deletions are
+/// damaged or missing. A segment that cannot be repaired is part of the result.
 pub fn inspect_segments(
     data_directory: impl AsRef<Path>,
     retention: Retention,
 ) -> Result<SegmentInspection, EngineError> {
     let data_directory = data_directory.as_ref();
     let (directory, lock) = lock_existing(data_directory)?;
+    required::check(data_directory)?;
     let descriptions = Arc::new(Descriptions::load_unchangeable(data_directory)?);
     let rules = SharedRules::load(data_directory, retention, descriptions)?;
     let cutoffs = Cutoffs::new(rules.get(), system_time());
-    let segments = nova_storage::check_segments(&directory, |key| cutoffs.of(key))?;
+    let deletions = Deletions::load(data_directory)?;
+    let segments = with_deleted_points(&deletions, |deleted| {
+        nova_storage::check_segments(&directory, |key| cutoffs.of(key), deleted)
+    })?;
     Ok(SegmentInspection {
         directory,
         segments,
+        deletions,
         _lock: lock,
     })
 }
@@ -71,21 +80,35 @@ impl SegmentInspection {
         &self.segments
     }
 
-    /// Replaces every damaged segment with a new one that holds its intact blocks and describes them correctly, and keeps the
-    /// originals. `on_repaired` is called after each of them. See [`nova_storage::repair_segments`].
+    /// Replaces every damaged segment with a new one that holds its intact blocks and describes them correctly, and keeps
+    /// the originals. Deleted points are left out for good, as far as they are still in there. `on_repaired` is called
+    /// after each of them. See [`nova_storage::repair_segments`].
     ///
     /// # Errors
     ///
     /// Returns an error without changing anything if a segment cannot be repaired, or another error if a
     /// file cannot be read or written. Every segment is then either as it was or repaired.
     pub fn repair(self, on_repaired: impl FnMut(RepairedSegment)) -> Result<(), EngineError> {
-        nova_storage::repair_segments(&self.directory, self.segments, on_repaired)?;
+        with_deleted_points(&self.deletions, |deleted| {
+            nova_storage::repair_segments(&self.directory, self.segments, deleted, on_repaired)
+        })?;
         Ok(())
     }
 }
 
+/// Calls something with the points that deletions hide.
+fn with_deleted_points<T>(deletions: &Deletions, call: impl FnOnce(DeletedPoints) -> T) -> T {
+    let ranges = |segment: &Segment, key: &SeriesKey| {
+        Hidden::on_disk(&deletions.of(key), segment).into_ranges()
+    };
+    call(DeletedPoints {
+        next_segment: deletions.next_segment(),
+        ranges: &ranges,
+    })
+}
+
 /// Locks a data directory only if it holds a database, so a mistyped path never creates a directory.
-fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
+pub fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
     let segments = data_directory.join(SEGMENTS_DIRECTORY_NAME);
     // Without segments, there has to be a log. Its absence doesn't prevent saving segments.
     if !segments.is_dir() {
@@ -109,6 +132,49 @@ mod tests {
 
     fn cpu() -> SeriesKey {
         "cpu".parse().unwrap()
+    }
+
+    /// A repaired segment has a new number, which must not make its deleted points visible again.
+    #[test]
+    fn deleted_points_stay_away_after_a_repair() {
+        let directory = tempdir().unwrap();
+        for value in [1.0, 2.0] {
+            let points: Vec<_> = (0..10_000).map(|time| (time, value)).collect();
+            add_segment(directory.path(), &points);
+        }
+        let engine = Engine::open(directory.path()).unwrap();
+        // A whole block and a part of the next one. The last block is damaged below.
+        let first_block = i64::try_from(nova_storage::MAX_BLOCK_POINTS).unwrap();
+        let range = (0, first_block + 9);
+        engine.delete_series(cpu(), range.0, range.1).unwrap();
+        engine.write(cpu(), &Point::new(3, 3.0)).unwrap();
+        let newest = [Point::new(3, 3.0)];
+        assert_eq!(engine.range(&cpu(), range.0, range.1).unwrap(), newest);
+        drop(engine);
+        for segment in list_segments(directory.path()).unwrap() {
+            let mut contents = fs::read(&segment.path).unwrap();
+            let opened = segment.segment.unwrap();
+            let blocks = opened.get(&cpu()).unwrap().blocks(i64::MIN, i64::MAX);
+            // The third one follows the 12-byte header and the first two.
+            let before: u64 = blocks.take(2).map(|block| block.file_bytes()).sum();
+            let position = usize::try_from(before).unwrap() + 14;
+            contents[position] ^= 1;
+            fs::write(&segment.path, contents).unwrap();
+        }
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        let lost = &inspection.segments()[1].result.as_ref().unwrap().lost[0];
+        assert!(lost.span().is_some() && lost.earlier.points == 0);
+        assert_eq!(repair(inspection).len(), 2);
+        for _ in 0..2 {
+            let engine = Engine::open(directory.path()).unwrap();
+            let found = engine.range(&cpu(), 0, range.1 + 1).unwrap();
+            let next = Point::new(range.1 + 1, 2.0);
+            assert_eq!(found, [newest[0].clone(), next]);
+        }
+
+        fs::remove_file(directory.path().join("DELETIONS")).unwrap();
+        let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
+        assert_eq!(error.code(), "MISSING_DELETIONS");
     }
 
     /// Adds a live segment to a closed database, and returns nothing that keeps its file in use.

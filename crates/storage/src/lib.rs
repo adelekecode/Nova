@@ -5,6 +5,7 @@
 //! of the log they replace. `docs/rfcs/0001-segment-storage.md` specifies the file formats and the
 //! order of steps that keeps data safe between the two.
 
+mod deletions;
 mod descriptions;
 mod error;
 mod files;
@@ -18,20 +19,26 @@ mod segment;
 mod segment_writer;
 mod store;
 
-pub use descriptions::{DescriptionFile, StoredDescription, read_descriptions};
+pub use deletions::{
+    StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
+};
+pub use descriptions::{
+    DescriptionFile, StoredDescription, descriptions_path, read_descriptions, store_no_descriptions,
+};
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
-pub use merge::SegmentMerge;
+pub use manifest::RequiredFiles;
+pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
     inspect, repair, sync,
 };
 pub use repair::{
-    CheckedSegment, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock, RepairedSegment,
-    SegmentCheck, check_segments, live_segments, repair_segments,
+    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
+    RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
-pub use rules::{StoredRule, load_rules, store_rules};
+pub use rules::{StoredRule, load_rules, rules_path, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;
-pub use store::SegmentStore;
+pub use store::{SegmentStore, segment_number};

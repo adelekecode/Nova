@@ -5,9 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::http::StatusCode;
 use serde::Serialize;
 
-use crate::time::DAY;
+use crate::{
+    error::{ApiError, ApiResult},
+    time::DAY,
+};
 
 /// Limits of every database. They are part of the answers, so that the website can't disagree with them.
 #[derive(Clone, Copy, Serialize)]
@@ -27,6 +31,12 @@ pub struct Limits {
     pub query_points_read: usize,
     pub query_points_returned: usize,
     pub query_ms: u64,
+    /// For each person and day.
+    pub assistant_questions: i32,
+    /// For each database, and charts for each dashboard.
+    pub saved_queries: usize,
+    pub dashboards: usize,
+    pub charts: usize,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -44,6 +54,10 @@ pub const LIMITS: Limits = Limits {
     query_points_read: 20_000_000,
     query_points_returned: 100_000,
     query_ms: 10_000,
+    assistant_questions: 40,
+    saved_queries: 50,
+    dashboards: 10,
+    charts: 12,
 };
 
 /// Allows a number of requests per second, and twice as many at once after a pause.
@@ -63,6 +77,20 @@ impl RateLimit {
     /// Takes one request, or returns how long to wait for it.
     pub fn take(&self) -> Result<(), Duration> {
         self.take_at(Instant::now())
+    }
+
+    /// Takes one request, or says how long to wait.
+    pub fn check(&self) -> ApiResult<()> {
+        self.take().map_err(|wait| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOO_MANY_REQUESTS",
+                format!(
+                    "Too many requests. Wait {} ms, or send more points in each request.",
+                    wait.as_millis().max(1)
+                ),
+            )
+        })
     }
 
     fn take_at(&self, now: Instant) -> Result<(), Duration> {

@@ -47,7 +47,7 @@ In **Explore**, the question is a sentence. Every underlined word can be changed
 ### Take it with you
 
 - **Copy link** gives the address of exactly this view. Only your account can open it.
-- **Download as CSV** saves the values of the chart for a spreadsheet, one for each step.
+- **Export** saves the values of the chart as a file, one for each step. [All formats](query-data#export)
 - **Ask this from a program** shows the same question as code.
 - **Open in Query** takes the command to the page where you can change every part of it.
 

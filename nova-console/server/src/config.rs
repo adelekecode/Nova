@@ -3,7 +3,10 @@
 use std::{env, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, bail};
+use axum::http::{HeaderMap, StatusCode, header};
 use url::Url;
+
+use crate::error::{ApiError, ApiResult};
 
 pub struct Config {
     pub listen: SocketAddr,
@@ -15,6 +18,8 @@ pub struct Config {
     pub github: Option<GithubKeys>,
     pub github_url: Url,
     pub github_api_url: Url,
+    /// `None` without a key. Then there is no assistant, and everything else works.
+    pub claude: Option<Claude>,
     pub nova_server: PathBuf,
     pub data_dir: PathBuf,
 }
@@ -22,6 +27,14 @@ pub struct Config {
 pub struct GithubKeys {
     pub client_id: String,
     pub client_secret: String,
+}
+
+/// How to reach Claude, who writes commands for the assistant.
+pub struct Claude {
+    pub key: String,
+    pub url: Url,
+    /// Of all people together, so that nobody can run up a large bill.
+    pub questions_per_day: i64,
 }
 
 impl Config {
@@ -46,6 +59,16 @@ impl Config {
         if web_url.scheme() != "https" && !is_local {
             bail!("WEB_URL needs https, because people sign in there");
         }
+        let claude = match setting("ANTHROPIC_API_KEY") {
+            Some(key) => Some(Claude {
+                key: key.trim().to_owned(),
+                url: or("ANTHROPIC_URL", "https://api.anthropic.com").parse()?,
+                questions_per_day: or("ASSISTANT_QUESTIONS_PER_DAY", "300")
+                    .parse()
+                    .context("ASSISTANT_QUESTIONS_PER_DAY is not a number")?,
+            }),
+            None => None,
+        };
         Ok(Self {
             listen: listen.parse().context("LISTEN or PORT is not valid")?,
             web_url,
@@ -53,6 +76,7 @@ impl Config {
             github,
             github_url: or("GITHUB_URL", "https://github.com").parse()?,
             github_api_url: or("GITHUB_API_URL", "https://api.github.com").parse()?,
+            claude,
             nova_server: or("NOVA_SERVER", "../target/release/nova-server").into(),
             data_dir: or("DATA_DIR", "data").into(),
         })
@@ -65,6 +89,21 @@ impl Config {
     /// The address of the website without a slash at the end, as browsers send it in `Origin`.
     pub fn web_origin(&self) -> String {
         self.web_url.origin().ascii_serialization()
+    }
+
+    /// Refuses what another website asks for with somebody's cookie. Browsers always say where such a request
+    /// comes from.
+    pub fn check_origin(&self, headers: &HeaderMap) -> ApiResult<()> {
+        let origin = headers.get(header::ORIGIN);
+        if origin.is_some_and(|origin| origin.as_bytes() == self.web_origin().as_bytes()) {
+            return Ok(());
+        }
+        let message = "This can only be done on the website. Programs use /v1 with an API key.";
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "WRONG_ORIGIN",
+            message,
+        ))
     }
 }
 

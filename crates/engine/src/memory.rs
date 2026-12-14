@@ -15,6 +15,8 @@ use tracing::warn;
 
 use crate::EngineError;
 
+use crate::deletions::Deletions;
+
 /// What a point can add to memory while its buffer has unused space from growing.
 const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
 /// What a late point takes on average, as a tree's nodes are partly empty.
@@ -67,6 +69,9 @@ pub struct Memory {
     disk_index_bytes: usize,
     /// What the descriptions of series take. They are kept elsewhere.
     pub description_bytes: usize,
+    /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
+    /// segments and deletions that belong together.
+    deletions: Arc<Deletions>,
     /// The series of writes that are being stored. They may not have any points yet.
     storing: Vec<SeriesId>,
     /// When the log last said that writes are refused.
@@ -141,6 +146,7 @@ impl Memory {
             disk_points: 0,
             disk_index_bytes: 0,
             description_bytes: 0,
+            deletions: Arc::default(),
             storing: Vec::new(),
             warned: None,
             limits_series: false,
@@ -148,6 +154,21 @@ impl Memory {
             warned_of_series: None,
             limits,
         }
+    }
+
+    /// Returns the deletions that apply to some of the segments.
+    pub fn deletions(&self) -> Arc<Deletions> {
+        Arc::clone(&self.deletions)
+    }
+
+    pub fn set_deletions(&mut self, deletions: Arc<Deletions>) {
+        self.deletions = deletions;
+    }
+
+    /// Records which log the next points are from. There must be none yet that aren't sealed.
+    pub fn start_log(&mut self, number: u64) {
+        debug_assert!(self.active.is_empty());
+        self.active.log = number;
     }
 
     /// Finds or creates the series of every record, adding those it creates to `created`.
@@ -339,7 +360,11 @@ impl Memory {
 
     /// Seals the active segment, even if it is empty. See [`Sealed::next_log`].
     pub fn seal(&mut self, next_log: Option<u64>) {
-        let mut segment = std::mem::take(&mut self.active);
+        let next = Segment {
+            log: next_log.unwrap_or(self.active.log),
+            ..Segment::default()
+        };
+        let mut segment = std::mem::replace(&mut self.active, next);
         segment.release_unused();
         self.sealed.push_back(Sealed {
             segment: Arc::new(segment),
@@ -462,9 +487,20 @@ pub struct Segment {
     buffer_bytes: usize,
     /// The latest timestamp of any point.
     newest: Option<i64>,
+    /// The number of the log that all points are from.
+    log: u64,
 }
 
 impl Segment {
+    /// Returns the log that all points are from.
+    pub const fn log(&self) -> u64 {
+        self.log
+    }
+
+    pub const fn set_log(&mut self, log: u64) {
+        self.log = log;
+    }
+
     fn insert(&mut self, id: SeriesId, point: &Point) {
         let buffer = self.series.entry(id).or_default();
         let bytes_before = buffer.bytes();

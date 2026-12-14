@@ -1,0 +1,114 @@
+//! Files without which a database must not be opened, because it would show or delete the wrong points.
+
+use std::{
+    fmt,
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+use nova_storage::{
+    RequiredFiles, SegmentStore, deletions_path, descriptions_path, rules_path,
+    store_no_descriptions, store_rules,
+};
+
+use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, segments::lock_existing};
+
+/// Makes sure that a database has every file that its manifest needs, without changing anything. Returns those
+/// of all files of this kind that it has.
+pub fn check(directory: &Path) -> Result<RequiredFiles, EngineError> {
+    let required = SegmentStore::read_required_files(&directory.join(SEGMENTS_DIRECTORY_NAME))?;
+    let existing = RequiredFiles::existing(directory)?;
+    let is_missing = |file| required.contains(file) && !existing.contains(file);
+    if is_missing(RequiredFiles::DELETIONS) {
+        return Err(EngineError::MissingDeletions(deletions_path(directory)));
+    }
+    for file in [LimitFile::Rules, LimitFile::Descriptions] {
+        if is_missing(file.required()) {
+            return Err(file.missing(directory));
+        }
+    }
+    Ok(existing)
+}
+
+/// A file with limits that clients set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitFile {
+    /// `RULES`, with the limits for several series.
+    Rules,
+    /// `DESCRIPTIONS`, with the limits and labels that series were created with.
+    Descriptions,
+}
+
+impl LimitFile {
+    const fn required(self) -> RequiredFiles {
+        match self {
+            Self::Rules => RequiredFiles::RULES,
+            Self::Descriptions => RequiredFiles::DESCRIPTIONS,
+        }
+    }
+
+    fn missing(self, directory: &Path) -> EngineError {
+        match self {
+            Self::Rules => EngineError::MissingRules(rules_path(directory)),
+            Self::Descriptions => EngineError::MissingDescriptions(descriptions_path(directory)),
+        }
+    }
+}
+
+impl fmt::Display for LimitFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Rules => "RULES",
+            Self::Descriptions => "DESCRIPTIONS",
+        })
+    }
+}
+
+/// A file with limits that a closed database needs, but doesn't have. The database stays closed for as long as this
+/// exists.
+#[derive(Debug)]
+pub struct MissingFile {
+    directory: PathBuf,
+    file: LimitFile,
+    _lock: File,
+}
+
+/// Returns a file if a closed database needs it and it doesn't exist. A damaged one exists.
+///
+/// # Errors
+///
+/// Returns [`EngineError::DataDirectoryLocked`] while an engine has the directory open, or another error if there is
+/// no database or its manifest can't be read.
+pub fn find_missing(
+    data_directory: impl AsRef<Path>,
+    file: LimitFile,
+) -> Result<Option<MissingFile>, EngineError> {
+    let directory = data_directory.as_ref();
+    let (segments, lock) = lock_existing(directory)?;
+    let is_needed = SegmentStore::read_required_files(&segments)?.contains(file.required());
+    let exists = RequiredFiles::existing(directory)?.contains(file.required());
+    Ok((is_needed && !exists).then(|| MissingFile {
+        directory: directory.to_owned(),
+        file,
+        _lock: lock,
+    }))
+}
+
+impl MissingFile {
+    /// Creates the file without anything in it, so that the database can be opened again. All limits that were in the
+    /// lost one are given up, so that points can be deleted that it would have kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be written. The database then still needs it, or has it already.
+    pub fn give_up(self) -> Result<(), EngineError> {
+        match self.file {
+            LimitFile::Rules => store_rules(&self.directory, &[])?,
+            LimitFile::Descriptions => store_no_descriptions(&self.directory)?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

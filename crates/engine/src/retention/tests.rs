@@ -132,7 +132,7 @@ fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
 // How an engine uses the rules.
 
 pub const HOUR: i64 = 60 * 60 * 1000;
-const DAY: i64 = 24 * HOUR;
+pub const DAY: i64 = 24 * HOUR;
 /// A time for tests to start at.
 pub const START: i64 = 1_000 * DAY;
 const DELAY: Duration = Duration::from_secs(600);
@@ -161,7 +161,7 @@ impl TestClock {
     }
 
     /// Sets the clock without any time passing.
-    fn jump(&self, millis: i64) {
+    pub fn jump(&self, millis: i64) {
         self.0.lock().unwrap().wall += millis;
     }
 }
@@ -213,7 +213,7 @@ impl Setup {
     }
 }
 
-fn key_selector(text: &str) -> Selector {
+pub fn key_selector(text: &str) -> Selector {
     text.parse().unwrap()
 }
 
@@ -249,7 +249,7 @@ pub fn let_it_run(engine: &Engine) {
     let signals = &engine.shared.signals;
     let before = signals.sweeps();
     wait_until("the background thread", || {
-        if engine.shared.rules.get().can_expire() {
+        if engine.shared.rules.get().can_expire() || !engine.shared.deletions().is_empty() {
             // The first one after this started in time, and has ended once there is another.
             signals.sweeps() >= before + 2
         } else {

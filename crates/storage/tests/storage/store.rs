@@ -223,7 +223,7 @@ fn damage_to_any_byte_of_the_manifest_is_reported() {
 fn manifests_of_newer_versions_are_refused() {
     let directory = tempdir().unwrap();
     let mut contents = layout::manifest(1, 0, &[]);
-    contents[..layout::HEADER_BYTES].copy_from_slice(&layout::header(*b"NVMF", 2));
+    contents[..layout::HEADER_BYTES].copy_from_slice(&layout::header(*b"NVMF", 3));
     fs::write(directory.path().join("MANIFEST"), contents).unwrap();
     let error = SegmentStore::open(directory.path()).unwrap_err();
     assert_eq!(error.code(), "UNSUPPORTED_VERSION");

@@ -52,6 +52,8 @@ pub struct TestSource {
     pub on_read: Box<dyn Fn()>,
     /// The first timestamp to show, for each series. All are shown if there is none.
     pub visible_from: Vec<i64>,
+    /// What to leave out of each chunk of each series. Nothing is if it is missing.
+    pub hidden: Vec<Vec<Vec<TimeRange>>>,
 }
 
 impl TestSource {
@@ -60,6 +62,7 @@ impl TestSource {
             series,
             on_read: Box::new(|| ()),
             visible_from: Vec::new(),
+            hidden: Vec::new(),
         }
     }
 
@@ -129,6 +132,11 @@ impl Source for TestSource {
                 statistics: chunk.statistics,
             })
             .collect())
+    }
+
+    fn hidden<'a>(&'a self, &(series, index): &'a (usize, usize)) -> &'a [TimeRange] {
+        let ranges = self.hidden.get(series).and_then(|chunks| chunks.get(index));
+        ranges.map_or(&[], Vec::as_slice)
     }
 
     fn read(&self, &(series, index): &(usize, usize)) -> Result<Columns<'_>, SourceError> {

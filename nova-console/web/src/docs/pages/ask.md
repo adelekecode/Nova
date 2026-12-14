@@ -24,10 +24,11 @@ Only `metric` is required. With nothing else, you get every point of the last ho
 | `from` | `"-1h"` | Where the time starts. Milliseconds since 1970, `"now"`, or a time before now such as `"-7d"` |
 | `to` | `"now"` | Where it ends. Both ends are included |
 | `show` | `"points"` | What you want to know, see below |
-| `every` | the whole time | One value for each step, such as `"30s"` or `"1h"`. [Ranges and steps](time) |
+| `every` | the whole time | One value for each step, such as `"30s"` or `"1h"`. Or `"auto"`, for a length that fits the period. [Ranges and steps](time) |
 | `by` | each series | Labels to combine series by, such as `["room"]`. An empty list `[]` combines all. [Combine series](combine) |
 | `where` | all series | Conditions on labels. [Filters](filters) |
 | `count` | `1` | With `first` and `last`, how many points of each series |
+| `format` | `"series"` | How the answer looks. `"table"` is [a list of rows](#the-answer-as-a-table) |
 
 The units of time are `ms`, `s`, `m`, `h`, `d`, and `w`.
 
@@ -82,6 +83,19 @@ The units of time are `ms`, `s`, `m`, `h`, `d`, and `w`.
 - **No data isn't an error.** `series` is then an empty list, also for a metric that doesn't exist.
 - **Steps without points are missing.** Nova doesn't fill them with zeros, because nobody measured a zero.
 - A value is `null` in the rare case that it isn't a finite number, such as a sum that is too large.
+
+## The answer as a table
+
+Some programs, such as [Grafana](grafana) and spreadsheets, want a plain list. With `"format": "table"`, the answer is one, and it has a row for each point:
+
+```json name="Answer"
+[
+  {"time": 1797238500000, "series": "cellar", "value": 12.6, "room": "cellar"},
+  {"time": 1797238500000, "series": "kitchen", "value": 21.0, "room": "kitchen"}
+]
+```
+
+`series` is a short name: the values of the labels, or the whole name if two series would have the same one. The labels are there as well, each in a field of its own. The oldest points come first. This also works with [commands](run-commands).
 
 ## Use the answer in a program
 

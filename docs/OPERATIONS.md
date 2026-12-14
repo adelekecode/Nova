@@ -62,10 +62,39 @@ again.
 
 The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
 clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. **Include both in backups:** without
-them, only the setting applies, and points that should be kept for longer are deleted. If one of them is damaged, the server doesn't
-start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the limits
-again. If you remove it, start the server with a limit that is long enough until then.
+them, only the setting applies, and points that should be kept for longer are deleted. So once a database has one of these
+files, the server doesn't start if it is missing (`MISSING_RULES` or `MISSING_DESCRIPTIONS`) or damaged. Earlier builds
+refuse to open such a database.
+
+Restore the file from a backup. If there is none, you can give up what was in it:
+
+1. If it is damaged, move it out of the data directory.
+2. Run `nova-server repair --without RULES` with the settings of the server, or `--without DESCRIPTIONS` for the other
+   file. This says what is lost and changes nothing. With `--apply`, it puts an empty file in the place of the missing one.
+3. Start the server with a `retention` that is long enough, and set the limits again. Labels of series that Redis clients
+   had created are lost with `DESCRIPTIONS`, and series that have points can't get any again.
+
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.
+
+## Deleted points
+
+Points that clients delete with [`DELETE`](COMMANDS.md#deleting-points) can't be read anymore at once. A background
+thread then writes the files that still have them again: within minutes if at least half of a file was deleted, and
+otherwise after 23 hours, so that the values are gone within 24 hours. This can take longer if
+
+- the server isn't running, or the disk is full or failing. `nova_failing` shows that.
+- a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
+
+`nova_deletions_waiting` and `deletions_waiting` in `/status` count the deletions that aren't finished. Until then,
+their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
+
+The file `DELETIONS` in the data directory holds those that wait. **Include it in backups.** Once there has been a
+deletion, the server doesn't start without it, since deleted points would be visible again. If it is lost or damaged,
+restore the data directory from a backup. Earlier builds refuse to open such a database.
+
+Deleting doesn't reach copies: older backups, and the originals that [`repair`](#repairing-damaged-segments) keeps,
+still have the points. Delete those yourself if you have to.
+[RFC 0013](rfcs/0013-deleting-points.md) has the details.
 
 ## Passwords
 
@@ -139,8 +168,21 @@ server with a [retention](#data-expiry) can recover by itself, as long as client
 rest of the space for that. Once the disk fills up, it also keeps a file `RESERVE` of up to 64 MiB, which it deletes
 when there is no space left at all.
 
-To make room, set a shorter [retention](#data-expiry), or delete files that don't belong to Nova. **Don't delete files
-from the data directory.** Merging needs up to 4 GiB for a while. With less, it waits, and `/status` says so.
+To make room:
+
+- Set a shorter [retention](#data-expiry), or [delete points](COMMANDS.md#deleting-points). Both work on a full disk.
+- Delete files that don't belong to Nova. **Don't delete files from the data directory.**
+
+A file of Nova's is removed at once if none of its points is needed anymore. If some are, it has to be written again
+without the others, which takes as much space as it has now, for a while. That can use half of what is left below
+`min_free_disk_bytes`, so up to 256 MiB by default. With less, deleted points are hidden but still take up space. If
+less than half of a file was deleted, it can also take a day. Merging needs up to 4 GiB above the limit, and otherwise
+waits. `/status` says if something waits for room.
+
+**On macOS, the last 2 to 40 MB of a disk can't be used**, although the system reports them as free. This was measured on
+APFS disks of 67 MB to 429 GB. `RESERVE` is larger than that: 5% of the disk, at most 64 MiB. Once the disk is full, all
+of these then work: storing the list of files, moving points from memory to disk, removing expired or deleted files, and
+starting the server again. This can't be promised if another program takes the space before Nova does.
 
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
 for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
@@ -204,6 +246,8 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   setting `retention`, so run the command with the same settings as the server. Check the system's clock too: if it is
   ahead, points look expired. If a limit is raised after the repair, earlier values can come back for expired points
   as well.
+- **Deleted points stay deleted.** They don't count as lost, and the new segment doesn't have them. The original still
+  does.
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.
@@ -220,8 +264,10 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   as a check. The command names each segment as soon as it is repaired.
 
 Logs and segments are repaired independently, and the exit codes are the same for both. The command locks the data
-directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The file `RULES` is never
-changed. If it is damaged, the command names it and checks only the logs, see [Data expiry](#data-expiry).
+directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The files `RULES`,
+`DESCRIPTIONS`, and `DELETIONS` are never changed. If one of them is damaged or missing, the command names it and checks
+only the logs, see
+[Data expiry](#data-expiry) and [Deleted points](#deleted-points).
 
 ## Listing segments
 

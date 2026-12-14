@@ -90,7 +90,13 @@ impl<'a, S: Source> Merge<'a, S> {
     ) -> Result<Self, QueryError> {
         budget.check()?;
         let range = source.visible_range(series, query.range());
-        let chunks = source.chunks(series, range)?;
+        let mut chunks = source.chunks(series, range)?;
+        for info in &mut chunks {
+            if !source.hidden(&info.chunk).is_empty() {
+                // They include the points to leave out.
+                info.statistics = None;
+            }
+        }
         let listed = chunks.len() as u64;
         let list_bytes = listed.saturating_mul(size_of::<PlannedChunk<S::Chunk>>() as u64);
         budget.hold_memory(list_bytes)?;
@@ -173,12 +179,33 @@ impl<'a, S: Source> Merge<'a, S> {
             series: self.series.clone(),
             problem,
         })?;
+        let columns = leave_out(columns, self.source.hidden(&info.chunk));
 
         match Cursor::new(columns, self.range, self.direction, chunk.precedence, bytes) {
             Some(cursor) => self.active.push(cursor),
             None => budget.release_memory(bytes),
         }
         Ok(())
+    }
+}
+
+/// Removes the points in some ranges, which are in order and don't overlap.
+fn leave_out<'a>(columns: Columns<'a>, hidden: &[TimeRange]) -> Columns<'a> {
+    if hidden.is_empty() {
+        return columns;
+    }
+    let is_visible = |timestamp: i64| {
+        let range = hidden.partition_point(|range| range.end() < timestamp);
+        hidden
+            .get(range)
+            .is_none_or(|range| !range.contains(timestamp))
+    };
+    let points = columns.timestamps.iter().zip(columns.values.iter());
+    let visible = points.filter(|(timestamp, _)| is_visible(**timestamp));
+    let (timestamps, values): (Vec<i64>, Vec<f64>) = visible.unzip();
+    Columns {
+        timestamps: timestamps.into(),
+        values: values.into(),
     }
 }
 

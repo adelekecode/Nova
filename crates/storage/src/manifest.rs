@@ -8,18 +8,76 @@ use std::{
 };
 
 use crate::{
-    StorageError,
+    StorageError, deletions_path, descriptions_path,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
+    rules_path,
 };
 
 const FILE_NAME: &str = "MANIFEST";
 const MAGIC: [u8; 4] = *b"NVMF";
 const VERSION: u32 = 1;
+/// Starts with the files that the database needs. Builds that only know the first version would show deleted points, or
+/// delete some too early, so they must not open it.
+const VERSION_WITH_REQUIRED_FILES: u32 = 2;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
-/// Length of a manifest that lists no segments.
-const FIXED_BYTES: usize = HEADER_BYTES + 20;
+/// Length of the longest manifest that lists no segments.
+const FIXED_BYTES: usize = HEADER_BYTES + 24;
+
+/// Files next to the segments without which a database must not be opened, because it would show or delete
+/// the wrong points.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RequiredFiles(u32);
+
+impl RequiredFiles {
+    /// The file that [`crate::store_deletions`] writes.
+    pub const DELETIONS: Self = Self(1);
+    /// The file that [`crate::store_rules`] writes.
+    pub const RULES: Self = Self(2);
+    /// The file that a [`crate::DescriptionFile`] writes.
+    pub const DESCRIPTIONS: Self = Self(4);
+
+    const KNOWN: Self = Self::DELETIONS.with(Self::RULES).with(Self::DESCRIPTIONS);
+
+    /// Returns whether all of some files are among these.
+    #[must_use]
+    pub const fn contains(self, files: Self) -> bool {
+        self.0 & files.0 == files.0
+    }
+
+    /// Returns these files and others.
+    #[must_use]
+    pub const fn with(self, files: Self) -> Self {
+        Self(self.0 | files.0)
+    }
+
+    /// Returns those that a data directory has, whatever is in them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system can't tell.
+    pub fn existing(directory: &Path) -> Result<Self, StorageError> {
+        let mut existing = Self::default();
+        for (file, path) in [
+            (Self::DELETIONS, deletions_path(directory)),
+            (Self::RULES, rules_path(directory)),
+            (Self::DESCRIPTIONS, descriptions_path(directory)),
+        ] {
+            let exists = path.try_exists();
+            if exists.map_err(|error| StorageError::io(&path, error))? {
+                existing = existing.with(file);
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Returns whether a database can be opened without any of them.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Manifest {
@@ -29,6 +87,8 @@ pub struct Manifest {
     pub first_log: u64,
     /// Numbers of the live segments. Where segments overlap, later ones win.
     pub segments: Vec<u64>,
+    /// The files that must exist.
+    pub required: RequiredFiles,
 }
 
 impl Manifest {
@@ -58,7 +118,13 @@ impl Manifest {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = format::header(MAGIC, VERSION).to_vec();
+        let mut bytes = if self.required.is_empty() {
+            // Every build can read this.
+            format::header(MAGIC, VERSION).to_vec()
+        } else {
+            let header = format::header(MAGIC, VERSION_WITH_REQUIRED_FILES);
+            [&header[..], &self.required.0.to_le_bytes()].concat()
+        };
         bytes.extend_from_slice(&self.generation.to_le_bytes());
         bytes.extend_from_slice(&self.first_log.to_le_bytes());
         for segment in &self.segments {
@@ -79,22 +145,47 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
-    format::check_header(path, *header, MAGIC, VERSION)?;
+    let has_required_files = header[4..8] == VERSION_WITH_REQUIRED_FILES.to_le_bytes();
+    let version = if has_required_files {
+        VERSION_WITH_REQUIRED_FILES
+    } else {
+        VERSION
+    };
+    format::check_header(path, *header, MAGIC, version)?;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
     if crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(damaged("checksum mismatch"));
     }
-    decode_body(body).map_err(damaged)
+    let mut reader = ByteReader::new(body);
+    let mut required = RequiredFiles::default();
+    if has_required_files {
+        required = RequiredFiles(reader.u32().map_err(damaged)?);
+        if required.is_empty() {
+            return Err(damaged("no file is required"));
+        }
+        if !RequiredFiles::KNOWN.contains(required) {
+            // Without that file, this build might do what the newer one wanted to prevent.
+            return Err(StorageError::UnsupportedVersion {
+                path: path.to_owned(),
+                version,
+            });
+        }
+    }
+    let manifest = decode_body(reader).map_err(damaged)?;
+    Ok(Manifest {
+        required,
+        ..manifest
+    })
 }
 
-fn decode_body(body: &[u8]) -> Result<Manifest, &'static str> {
-    let mut reader = ByteReader::new(body);
+fn decode_body(mut reader: ByteReader<'_>) -> Result<Manifest, &'static str> {
     let mut manifest = Manifest {
         generation: reader.u64()?,
         first_log: reader.u64()?,
         segments: Vec::new(),
+        required: RequiredFiles::default(),
     };
     let mut seen = HashSet::new();
     while !reader.is_empty() {

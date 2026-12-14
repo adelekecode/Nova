@@ -56,6 +56,14 @@ pub trait Source {
         range: TimeRange,
     ) -> Result<Vec<ChunkInfo<Self::Chunk>>, SourceError>;
 
+    /// Returns the parts of a chunk in which its points must be left out, for example because they were
+    /// deleted. They are in order and don't overlap. By default there are none.
+    ///
+    /// Such a chunk is still read and described as a whole. Its statistics are not used.
+    fn hidden<'a>(&'a self, _chunk: &'a Self::Chunk) -> &'a [TimeRange] {
+        &[]
+    }
+
     /// Reads all points of a chunk, including any outside the queried range.
     ///
     /// Deadlines and cancellation are not checked during this call, so chunks should be small.

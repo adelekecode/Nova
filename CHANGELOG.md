@@ -9,7 +9,10 @@ Nova has not had a release yet.
 ### Added
 
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
-  it. [How to run and host it](nova-console/README.md)
+  it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
+  Grafana, and has an assistant that writes queries from plain words.
+  [How to run and host it](nova-console/README.md)
+- The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
   times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
@@ -47,7 +50,15 @@ Nova has not had a release yet.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
-  expires unless you set a limit. Earlier builds ignore the limits. Metrics, `/status`, and `INFO` show them.
+  expires unless you set a limit. Metrics, `/status`, and `INFO` show them.
+- **Nova notices if the file with these limits, or with the labels and limits that Redis clients gave to series, is lost.**
+  It then doesn't start, since it could delete points too early. Restore the file, or give it up with
+  `nova-server repair --without`. Once a database has such a file, earlier builds refuse to open it.
+  [What to do](docs/OPERATIONS.md#data-expiry)
+- `DELETE cpu{host="web-01"} 1700000000000 1700000060000` deletes points, `DELETE ... ALL` a whole series, and
+  `DELETE MATCHING cpu{env="test"} ALL` every series that matches. **This can't be undone.** The points are hidden at once
+  and gone from disk within 24 hours. With the first deletion, earlier builds refuse to open the database.
+  [How to use it](docs/COMMANDS.md#deleting-points)
 - Series whose points have all expired no longer count towards the limits on series.
 - A `Dockerfile` and a Compose example build and start Nova without Rust. The process doesn't run as
   root, data is kept in a volume, and the port is only open on the local machine.
@@ -61,7 +72,7 @@ Nova has not had a release yet.
   share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
   loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
 - Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
-  Both are less on small disks. Reads go on, and Nova can still delete expired data then. If a server has that little
+  Both are less on small disks. Reads go on, and `DELETE` and expiry can still make room then. If a server has that little
   space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and
   `warn_free_disk_bytes` the warning. [What to do then](docs/OPERATIONS.md#disk-space)
 - Writes that fail because the disk is full get the error `DISK_FULL` instead of `IO`.
@@ -158,6 +169,8 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
+  happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log

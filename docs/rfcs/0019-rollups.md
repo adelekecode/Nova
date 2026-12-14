@@ -328,8 +328,8 @@ The list of segments is followed by the state of each rollup:
 It has to be in the manifest, because merges and expiry change the list that these numbers refer to.
 
 **Every rollup in the manifest must be in `RULES`.** Otherwise, the server doesn't start (`MISSING_RULES`): the
-file was lost or is from another time, and without it points would expire that a rollup still needs. This also
-notices a lost `RULES`, which RFC 0008 left open, for databases that use rollups. Rules are created in `RULES`
+file is from another time, and without the rollup points would expire that it still needs. That the file was lost is
+[noticed already](0008-data-expiry.md#a-lost-file). Rules are created in `RULES`
 first and leave it last, so a crash never leads to this.
 
 ### `DELETIONS`, next version

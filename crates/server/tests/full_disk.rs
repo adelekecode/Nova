@@ -95,6 +95,21 @@ fn a_full_disk_recovers_once_data_expires() {
         println!("skipped, since NOVA_TEST_DISK isn't set");
         return;
     };
+    recovers_once_data_expires(Path::new(&disk));
+}
+
+/// APFS reports free space that can't be used, so this shows whether enough is kept.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_full_disk_recovers_on_a_mac() {
+    if let Some(image) = image::Image::attach() {
+        recovers_once_data_expires(&image.mounted);
+    } else {
+        println!("skipped, since there is no hdiutil");
+    }
+}
+
+fn recovers_once_data_expires(disk: &Path) {
     let disk = tempfile::tempdir_in(disk).unwrap();
     let directory = disk.path().join("data");
     let (mut server, mut client) = start(&directory, "--retention=forever");
@@ -150,4 +165,79 @@ fn a_full_disk_recovers_once_data_expires() {
         files(&directory.join("segments"), "seg") == 1
     });
     server.kill();
+}
+
+#[cfg(target_os = "macos")]
+mod image {
+    use std::{
+        io::ErrorKind,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+    };
+
+    use tempfile::TempDir;
+
+    /// Waits until nobody has the other end of its input anymore, which is so however the test ends. Signals from the
+    /// terminal reach it too, but must not stop it.
+    const CLEAN_UP: &str = r#"
+        trap '' INT TERM HUP
+        cat
+        # The server outlives a test that was killed.
+        pkill -KILL -f "$1/mounted/"
+        for attempt in 1 2 3 4 5; do
+            mount | grep -qF "$1/mounted" || break
+            hdiutil detach -quiet -force "$1/mounted" && break
+            sleep 1
+        done
+        rm -f "$1/disk.dmg"
+        rmdir "$1/mounted" "$1"
+    "#;
+
+    /// A disk of 64 MB in a file. It is removed at the end, also if the test fails or is interrupted.
+    pub struct Image {
+        pub mounted: PathBuf,
+        cleaner: Child,
+    }
+
+    impl Image {
+        /// Returns `None` if the system can't do this.
+        pub fn attach() -> Option<Self> {
+            match Command::new("hdiutil").arg("info").output() {
+                Err(error) if error.kind() == ErrorKind::NotFound => return None,
+                found => drop(found.unwrap()),
+            }
+            let directory = TempDir::new().unwrap().keep().canonicalize().unwrap();
+            let cleaner = Command::new("sh")
+                .args(["-c", CLEAN_UP, "sh"])
+                .arg(&directory)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let image = Self {
+                mounted: directory.join("mounted"),
+                cleaner,
+            };
+            std::fs::create_dir(&image.mounted).unwrap();
+            let file = directory.join("disk.dmg");
+            let run = |command: &mut Command| {
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            };
+            run(Command::new("hdiutil")
+                .args(["create", "-quiet", "-size", "64m", "-fs", "APFS"])
+                .args(["-volname", "nova-test"])
+                .arg(&file));
+            run(Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .args([&image.mounted, &file]));
+            Some(image)
+        }
+    }
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            drop(self.cleaner.stdin.take());
+            let _ = self.cleaner.wait();
+        }
+    }
 }

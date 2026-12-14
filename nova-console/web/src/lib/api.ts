@@ -12,7 +12,8 @@ export async function call<T>(method: string, path: string, body?: unknown, sign
       method,
       signal,
       headers: body === undefined ? undefined : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      // Text is JSON already.
+      body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -48,10 +49,11 @@ export const messageOf = (error: unknown) =>
 export type Limits = {
   databases: number; keys: number; memory_bytes: number; disk_bytes: number; series: number; retention_ms: number;
   points_per_request: number; writes_per_second: number; reads_per_second: number; request_bytes: number;
-  query_series: number; query_points_read: number; query_points_returned: number; query_ms: number;
+  query_series: number; query_points_read: number; query_points_returned: number; query_ms: number; assistant_questions: number;
+  saved_queries: number; dashboards: number; charts: number;
 };
 export type User = { id: string; login: string; name: string | null; avatar_url: string | null };
-export type Session = { user: User | null; can_sign_in: boolean; limits: Limits };
+export type Session = { user: User | null; can_sign_in: boolean; has_assistant: boolean; limits: Limits };
 
 export type Stats = { points: number; series: number; metrics: number; memory_bytes: number; disk_bytes: number };
 export type Database = {
@@ -74,7 +76,15 @@ export type Answer = { command: string; took_us: number } & (
   | { kind: "facts"; facts: [string, string][] }
   | { kind: "text"; text: string }
 );
+/** A query that somebody gave a name. */
+export type SavedQuery = { id: string; name: string; command: string };
+export type ChartView = "chart" | "number" | "table";
+export type Chart = { title: string; command: string; view: ChartView; is_wide: boolean };
+export type Dashboard = { id: string; name: string; charts: Chart[] };
+/** What a chart of a dashboard shows at the moment. The command is the one that was saved. */
+export type ChartAnswer = { command: string; answer?: Answer; error?: string };
+
 export type Question = {
   metric: string; where?: { label: string; is: string; value: string }[]; from: string | number; to?: string | number;
-  show: string; every?: string; by?: string[];
+  show: string; count?: number; every?: string; by?: string[];
 };

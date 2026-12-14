@@ -283,9 +283,13 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
     let before = run(&engine, &query);
     let (limits, cancellation) = (Limits::default(), Cancellation::new());
     let mut execution = Execution::new(&limits, &SystemClock, &cancellation);
-    let view = View::open(&query, &mut execution, &engine.shared.visible(), || {
-        engine.shared.read_memory()
-    })
+    let view = View::open(
+        &query,
+        &mut execution,
+        &engine.shared.visible(),
+        &engine.shared.deletions(),
+        || engine.shared.read_memory(),
+    )
     .unwrap();
     assert!(!view.disk.is_empty() && view.memory.iter().any(|segment| !segment.is_empty()));
 
@@ -393,17 +397,23 @@ fn series_created_after_matching_expressions_are_still_found() {
     let (limits, cancellation) = (Limits::default(), Cancellation::new());
     let mut execution = Execution::new(&limits, &SystemClock, &cancellation);
     let locked = Cell::new(0);
-    let view = View::open(&query, &mut execution, &engine.shared.visible(), || {
-        locked.set(locked.get() + 1);
-        if locked.get() == 2 {
-            let created: Batch = vec![(1, 2, 2.0), (2, 2, 2.0), (3, 2, 2.0)];
-            let records = created
-                .iter()
-                .map(|&(series, time, value)| (key(SERIES[series]), Point::new(time, value)));
-            engine.write_batch(records).unwrap();
-        }
-        engine.shared.read_memory()
-    });
+    let view = View::open(
+        &query,
+        &mut execution,
+        &engine.shared.visible(),
+        &engine.shared.deletions(),
+        || {
+            locked.set(locked.get() + 1);
+            if locked.get() == 2 {
+                let created: Batch = vec![(1, 2, 2.0), (2, 2, 2.0), (3, 2, 2.0)];
+                let records = created
+                    .iter()
+                    .map(|&(series, time, value)| (key(SERIES[series]), Point::new(time, value)));
+                engine.write_batch(records).unwrap();
+            }
+            engine.shared.read_memory()
+        },
+    );
     let found = execution
         .run(&query, &view.unwrap().reader(&Counter::default()))
         .unwrap()
@@ -514,9 +524,13 @@ fn limits_apply_before_and_while_reading() {
     let open = |operation| {
         let query = query("cpu{!host}", recent, operation);
         let mut execution = Execution::new(&max_memory_bytes, &SystemClock, &cancellation);
-        View::open(&query, &mut execution, &engine.shared.visible(), || {
-            engine.shared.read_memory()
-        })
+        View::open(
+            &query,
+            &mut execution,
+            &engine.shared.visible(),
+            &engine.shared.deletions(),
+            || engine.shared.read_memory(),
+        )
         .map(|_| ())
     };
     assert_eq!(open(Operation::Points).unwrap_err().code(), "MEMORY_LIMIT");
@@ -537,12 +551,18 @@ fn matching_expressions_stops_at_the_time_limit() {
     let query = query(r#"cpu{host=~".*"}"#, (0, 9), Operation::Points);
     let mut execution = Execution::new(&limits, &SystemClock, &cancellation);
     let locked = Cell::new(0);
-    let view = View::open(&query, &mut execution, &engine.shared.visible(), || {
-        // Cancelled after the only check that comes earlier.
-        cancellation.cancel();
-        locked.set(locked.get() + 1);
-        engine.shared.read_memory()
-    });
+    let view = View::open(
+        &query,
+        &mut execution,
+        &engine.shared.visible(),
+        &engine.shared.deletions(),
+        || {
+            // Cancelled after the only check that comes earlier.
+            cancellation.cancel();
+            locked.set(locked.get() + 1);
+            engine.shared.read_memory()
+        },
+    );
     assert_eq!(view.err().unwrap().code(), "CANCELLED");
     assert_eq!(locked.get(), 1);
 }

@@ -1,0 +1,2 @@
+# A copy from Prometheus for a test, which should not count as a language of Nova.
+crates/promql/tests/prometheus/** linguist-vendored

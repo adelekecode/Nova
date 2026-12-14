@@ -57,6 +57,8 @@ For work on the website, `node nova-console/server/test/local.mjs` starts the se
 | `DATABASE_URL` | Address of Postgres. `compose.yaml` sets it. |
 | `WEB_URL` | Address of the website. Needs HTTPS unless it is this machine. Only this website can use the console's own API. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From the GitHub app. Without them everything works but signing in. |
+| `ANTHROPIC_API_KEY` | A key from the [Claude Console](https://platform.claude.com) for the assistant on the Query page. Without it, the assistant is hidden. A Claude subscription has no such key. |
+| `ASSISTANT_QUESTIONS_PER_DAY` | Questions that all people together can ask the assistant in a day. Default: 300. |
 | `PORT` | Listens on this port of all addresses. Railway sets it. |
 | `LISTEN` | Address and port if there is no `PORT`. Default: `127.0.0.1:4401`. |
 | `NOVA_SERVER` | The program `nova-server`. Set in the image. |
@@ -80,7 +82,7 @@ Everything happens in Railway's dashboard. [`server/.env.railway.example`](serve
 
 1. **New Project > Deploy PostgreSQL.** It creates its own password, and the service is called `Postgres`.
 2. **Create > GitHub Repo**, and choose this repository. The root directory can stay as Railway sets it. The first deployment fails until the next steps are done.
-3. **Variables > Raw Editor:** paste `server/.env.railway.example`, and fill in the client ID, the client secret, and `WEB_URL`. Seal the secret.
+3. **Variables > Raw Editor:** paste `server/.env.railway.example`, and fill in the client ID, the client secret, and `WEB_URL`. For the assistant, also fill in `ANTHROPIC_API_KEY`, and set a monthly spending limit in the Claude Console. Seal both secrets.
 4. **Add a volume** to the service (right-click the canvas, or press `⌘K`), with the mount path `/data`. Without it, every deployment deletes all databases.
 5. **Settings > Deploy:** set the healthcheck path to `/health`, and keep one replica.
 6. **Settings > Networking > Generate Domain**, with port `4401`. This is the `SERVER_URL` of the website, and the address that programs use.
@@ -109,12 +111,17 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 - What each database can use is in [`server/src/limits.rs`](server/src/limits.rs). The website shows these numbers, so they only have to change there.
 - Each database is a process with a password of its own that only listens inside the container. Requests of users are parsed and checked before they reach it.
 - Of API keys and sessions, only a hash is stored. GitHub's token is used once, to ask who somebody is.
+- The assistant sends Claude the question, the names of metrics and labels with some values of each label, and a summary of the result on the page. The server only passes on commands that read. A question costs about one cent, and each person can ask 40 a day.
+- Saved queries and dashboards are in Postgres, and belong to a database. A dashboard only has commands that read.
+- Imported files are read in the browser. Only their points reach the server, with the same checks as those of programs.
+- The Data page gets new points over a WebSocket from this server, so it only shows live what is written through this server.
 - **There are no backups.** The volume holds the only copy of all databases.
 
 ## Test
 
 ```bash
 node --test nova-console/server/test/console.test.mjs
+node --test nova-console/web/src/import/import.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.

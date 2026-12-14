@@ -111,10 +111,12 @@ All numbers are estimates in bytes, made in the same way as the limit on memory.
 ### What counts in a list
 
 Labels from `TS.CREATE` and `TS.ADD ... LABELS` are listed and can be used in the selector, and series that were created
-without points are listed. `QUERY` knows neither, so **a selector can match more series here than in `QUERY`**.
+without points are listed. `QUERY` and `DELETE MATCHING` know neither, so **a selector can match other series here than
+there**: more of them if it asks for a label from `TS.CREATE`, and fewer if it excludes one, as `!room` and `room!="hall"` do.
+So a list doesn't show what a deletion would delete. `QUERY` does.
 
-A series is listed until its last point is deleted, which is some minutes after it expired. One that was created with
-`TS.CREATE` stays.
+A series is listed until its last point is removed from disk. That is some minutes after it expired, and up to a day after it
+was deleted ([RFC 0013](0013-deleting-points.md#removing-the-points)). One that was created with `TS.CREATE` stays.
 
 ## Reading without stopping writes
 

@@ -16,7 +16,7 @@ use crate::{
     notes::{find_note, note_about_quotes},
     output::{OutputMode, colorize, is_refused, print_note, print_response},
     syntax::{Beginning, split},
-    times::{now, resolve},
+    times::{check_deletion, now, resolve},
     transfer::Transfer,
     view::View,
 };
@@ -171,6 +171,7 @@ pub async fn run_command(
                 view?.run(client, output).await?;
                 return Ok(Outcome::Done);
             }
+            check_deletion(command)?;
             return Ok(send_command(client, command, output).await?.0);
         }
     }

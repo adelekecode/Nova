@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     limits::{LIMITS, RateLimit},
+    live::Live,
     secret,
     time::DAY,
 };
@@ -51,6 +52,7 @@ pub struct Instance {
     disk: Mutex<(u64, Option<Instant>)>,
     pub writes: RateLimit,
     pub reads: RateLimit,
+    pub live: Live,
     /// Counted since the last time that they were stored.
     pub points_written: AtomicU64,
     pub queries: AtomicU64,
@@ -332,6 +334,7 @@ impl Instances {
             disk: Mutex::new((0, None)),
             writes: RateLimit::new(LIMITS.writes_per_second),
             reads: RateLimit::new(LIMITS.reads_per_second),
+            live: Live::default(),
             points_written: AtomicU64::new(0),
             queries: AtomicU64::new(0),
             answer_us: AtomicU64::new(0),

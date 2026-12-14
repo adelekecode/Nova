@@ -1,8 +1,8 @@
 //! Tests of merging segments and of replacing them in a store.
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fs, ops::RangeInclusive, sync::Arc};
 
-use nova_storage::{MAX_BLOCK_POINTS, Segment, SegmentStore, StorageError, verify_segment};
+use nova_storage::{Keep, MAX_BLOCK_POINTS, Segment, SegmentStore, StorageError, verify_segment};
 use nova_types::{Point, SeriesKey};
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -270,6 +270,78 @@ fn damage_to_points_that_are_left_out_does_not_matter() {
 }
 
 #[test]
+fn deleted_points_are_left_out_before_segments_are_combined() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let older = commit(&mut store, &one("cpu", &[(1, 1.0), (2, 1.0), (3, 1.0)]));
+    let newer = commit(&mut store, &one("cpu", &[(2, 2.0), (3, 2.0)]));
+    let keep = |from, deleted: [Vec<_>; 2]| Keep {
+        from,
+        deleted: deleted.to_vec(),
+    };
+    for (keep, expected, counts) in [
+        // A deleted value doesn't hide the older one, for example if that was restored from a copy.
+        (
+            keep(i64::MIN, [vec![], vec![2..=2]]),
+            vec![(1, 1.0), (2, 1.0), (3, 2.0)],
+            (0, 1),
+        ),
+        (
+            keep(i64::MIN, [vec![i64::MIN..=2], vec![]]),
+            vec![(2, 2.0), (3, 2.0)],
+            (0, 2),
+        ),
+        (
+            keep(i64::MIN, [vec![1..=1, 3..=9], vec![2..=3]]),
+            vec![(2, 1.0)],
+            (0, 4),
+        ),
+        // Expired points are counted as such, whether or not they were deleted.
+        (keep(3, [vec![2..=3], vec![2..=2]]), vec![(3, 2.0)], (3, 1)),
+        (
+            keep(i64::MIN, [vec![1..=3], vec![i64::MIN..=i64::MAX]]),
+            vec![],
+            (0, 5),
+        ),
+    ] {
+        let inputs = [Arc::clone(&older), Arc::clone(&newer)];
+        let mut merge = store.start_merge(&inputs).unwrap();
+        while merge.step(|_| keep.clone()).unwrap() {}
+        assert_eq!((merge.expired(), merge.deleted()), counts, "{keep:?}");
+        let merged = merge.finish().unwrap();
+        assert_eq!(merged.is_none(), expected.is_empty());
+        if let Some(merged) = merged {
+            assert_holds(&merged, &one("cpu", &expected));
+        }
+    }
+}
+
+#[test]
+fn damage_to_deleted_blocks_does_not_matter() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let end = i64::try_from(MAX_BLOCK_POINTS).unwrap();
+    let values: Vec<_> = (0..end + 2).map(|time| (time, 1.0)).collect();
+    let segment = commit(&mut store, &one("cpu", &values));
+    let mut bytes = fs::read(segment.path()).unwrap();
+    bytes[14] ^= 1;
+    fs::write(segment.path(), bytes).unwrap();
+
+    let keep = |deleted| Keep {
+        from: i64::MIN,
+        deleted: vec![vec![deleted]],
+    };
+    let mut merge = store.start_merge(&[Arc::clone(&segment)]).unwrap();
+    assert!(merge.step(|_| keep(1..=end)).is_err());
+    drop(merge);
+    let mut merge = store.start_merge(&[segment]).unwrap();
+    while merge.step(|_| keep(0..=end)).unwrap() {}
+    assert_eq!(merge.deleted(), end.unsigned_abs() + 1);
+    let cleaned = merge.finish().unwrap().unwrap();
+    assert_holds(&cleaned, &one("cpu", &[(end + 1, 1.0)]));
+}
+
+#[test]
 fn a_merge_can_only_be_finished_when_it_is_complete() {
     let directory = tempdir().unwrap();
     let mut store = SegmentStore::open(directory.path()).unwrap();
@@ -278,6 +350,22 @@ fn a_merge_can_only_be_finished_when_it_is_complete() {
     assert!(merge.step(|_| i64::MIN).unwrap());
     assert!(matches!(merge.finish(), Err(StorageError::InvalidInput(_))));
     assert_eq!(names(directory.path()).len(), 3);
+}
+
+/// Deleted ranges that don't overlap, in order. Often there are none.
+fn any_ranges() -> impl Strategy<Value = Vec<RangeInclusive<i64>>> {
+    let lengths = prop_oneof![3 => 0_i64..8, 1 => 0_i64..9_000];
+    let ranges = prop::collection::vec((0_i64..60, lengths), 0..4);
+    prop_oneof![1 => Just(Vec::new()), 1 => ranges.prop_map(|ranges| {
+        let mut start = -60;
+        let place = |(gap, length)| {
+            start += gap;
+            let range = start..=start + length;
+            start += length + 1;
+            range
+        };
+        ranges.into_iter().map(place).collect()
+    })]
 }
 
 /// Points of a few series, some of which need several blocks.
@@ -294,7 +382,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(60))]
 
     /// Merging gives what writing every input in turn to an ordered map would, without the points that
-    /// are too old.
+    /// are too old, and those that were deleted from that input.
     #[test]
     fn agrees_with_an_ordered_map(
         inputs in prop::collection::vec(any_segment(), 1..6),
@@ -305,14 +393,20 @@ proptest! {
             1 => 0_i64..20_000,
             1 => Just(i64::MAX),
         ]),
+        deleted in prop::collection::vec(prop::array::uniform4(any_ranges()), 6),
     ) {
         let keys = [key("a", &[]), key("a", &[("host", "1")]), key("b", &[]), key("c", &[])];
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let keep_from: BTreeMap<_, _> = keys.iter().cloned().zip(keep_from).collect();
         let (mut expired, mut expected) = (0, BTreeMap::<SeriesKey, BTreeMap<i64, u64>>::new());
+        let is_deleted = |input: usize, key: &SeriesKey, time: i64| {
+            let index = keys.iter().position(|other| other == key).unwrap();
+            deleted[input][index].iter().any(|range| range.contains(&time))
+        };
+        let (mut left_out, mut only_expired) = (0, 0);
         let mut segments = Vec::new();
-        for runs in inputs {
+        for (input, runs) in inputs.into_iter().enumerate() {
             let mut series: BTreeMap<SeriesKey, BTreeMap<i64, u64>> = BTreeMap::new();
             for (index, start, length, step, value) in runs {
                 let timestamps = (0..length).map(|point| start + step * i64::try_from(point).unwrap());
@@ -322,7 +416,12 @@ proptest! {
             }
             for (key, points) in &series {
                 expired += points.range(..keep_from[key]).count() as u64;
-                expected.entry(key.clone()).or_default().extend(points);
+                let too_old = points.range(..keep_from[key]);
+                only_expired += too_old.filter(|(time, _)| !is_deleted(input, key, **time)).count() as u64;
+                let kept = points.range(keep_from[key]..);
+                left_out += kept.clone().filter(|(time, _)| is_deleted(input, key, **time)).count() as u64;
+                let kept = kept.filter(|(time, _)| !is_deleted(input, key, **time));
+                expected.entry(key.clone()).or_default().extend(kept);
             }
             let series: Vec<_> = series
                 .into_iter()
@@ -335,14 +434,20 @@ proptest! {
             segments.push(commit(&mut store, &series));
         }
 
-        expected.retain(|key, points| {
-            *points = points.split_off(&keep_from[key]);
-            !points.is_empty()
-        });
+        expected.retain(|_, points| !points.is_empty());
 
         let mut merge = store.start_merge(&segments).unwrap();
-        while merge.step(|key| keep_from[key]).unwrap() {}
-        prop_assert_eq!(merge.expired(), expired);
+        let keep = |key: &SeriesKey| {
+            let index = keys.iter().position(|other| other == key).unwrap();
+            Keep {
+                from: keep_from[key],
+                deleted: deleted.iter().map(|ranges| ranges[index].clone()).collect(),
+            }
+        };
+        while merge.step(keep).unwrap() {}
+        // A point that had expired and was deleted counts as either.
+        prop_assert_eq!(merge.expired() + merge.deleted(), expired + left_out);
+        prop_assert!((only_expired..=expired).contains(&merge.expired()));
         let Some(merged) = merge.finish().unwrap() else {
             prop_assert!(expected.is_empty());
             return Ok(());

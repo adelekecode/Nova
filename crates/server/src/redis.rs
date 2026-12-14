@@ -242,6 +242,7 @@ mod tests {
             r#"BATCH cpu{host="a b"} 1 2 mem 3 4"#,
             "QUERY cpu 0 9 AVG EVERY 5",
             "RETENTION SET cpu 1d",
+            "DELETE MATCHING cpu ALL",
         ] {
             let words: Vec<_> = line.split(' ').collect();
             let expected = nova_protocol::parse(line).unwrap();
@@ -265,6 +266,36 @@ mod tests {
         let message = "ERR unknown command 'SET'. Nova only stores time series, and docs/REDIS.md lists its \
                        commands";
         assert_eq!(unknown, Err(message.to_owned()));
+    }
+
+    /// A name from elsewhere, such as `MATCHING cpu`, must not turn the deletion of one series into that of many.
+    #[test]
+    fn an_argument_never_makes_a_deletion_larger() {
+        for words in [
+            &["DELETE", "MATCHING cpu", "1", "2"][..],
+            &["DELETE", "MATCHING\ncpu", "ALL"],
+            &["DELETE", "MATCHING", "cpu ALL"],
+            &["DELETE", "cpu ALL"],
+            &["DELETE", "cpu", "1 2"],
+            &["DELETE cpu", "ALL"],
+            &["DELETE cpu ALL"],
+        ] {
+            let refusal = parse(words).unwrap_err();
+            assert!(
+                refusal.starts_with("INVALID_ARGUMENT "),
+                "{words:?}: {refusal}"
+            );
+        }
+        // A keyword in the place of a name leaves too few words.
+        for words in [
+            &["DELETE", "MATCHING", "1", "2"],
+            &["DELETE", "MATCHING", "ALL", ""],
+        ] {
+            assert!(
+                parse(words).unwrap_err().starts_with("WRONG_ARITY "),
+                "{words:?}"
+            );
+        }
     }
 
     #[test]

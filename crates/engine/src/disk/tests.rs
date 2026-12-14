@@ -2,7 +2,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
@@ -301,12 +301,14 @@ fn a_fast_writer_is_noticed_before_the_next_look() {
     sender.send(found(500)).unwrap();
     let watch = DiskWatch::start(limits(200, 100), look, || {}).unwrap();
     let watch = watch.unwrap();
-    assert!(watch.has_room_for(400) && !watch.has_room_for(401));
+    assert!(watch.has_room_for(400, false) && !watch.has_room_for(401, false));
+    // What makes the database smaller can use half of the rest.
+    assert!(watch.has_room_for(450, true) && !watch.has_room_for(451, true));
     watch.add_written(400);
     assert_eq!(watch.shortage(), None);
     watch.add_written(1);
     assert_eq!(watch.shortage(), Some(99));
-    assert!(!watch.has_room_for(0));
+    assert!(!watch.has_room_for(0, false) && watch.has_room_for(49, true));
     // The next look started before these writes, so they still count afterwards.
     thread::sleep(PERIOD * 4);
     sender.send(found(101)).unwrap();
@@ -319,7 +321,7 @@ fn a_fast_writer_is_noticed_before_the_next_look() {
     drop(sender);
     wait_until("a failure", || watch.status().1.is_some());
     assert_eq!(watch.shortage(), None);
-    assert!(watch.has_room_for(u64::MAX));
+    assert!(watch.has_room_for(u64::MAX, false));
 }
 
 #[test]
@@ -398,9 +400,10 @@ fn writes_that_really_fail_show_what_time_it_is() {
     wait_until("the removal", || files(directory.path()) == 0);
 }
 
-#[test]
-fn every_step_that_frees_space_can_use_what_was_kept() {
-    let mut failed_step = 0;
+/// Runs something on a new database again and again. Each time, the disk is full at another step that frees space, but
+/// only until the space is used that was kept. Returns how many steps there are.
+fn fill_at_each_step(run: impl Fn(&Setup, &Engine, &Path)) -> usize {
+    let mut full_at = 0;
     loop {
         let directory = tempdir().unwrap();
         let reserve = directory.path().join("RESERVE");
@@ -409,9 +412,8 @@ fn every_step_that_frees_space_can_use_what_was_kept() {
         let engine = {
             let (reserve, calls) = (reserve.clone(), Arc::clone(&calls));
             setup.open_with(directory.path(), move |stage| {
-                // One step, and only until the reserve is gone.
                 let is_full = stage == Stage::SpaceNeeded
-                    && calls.load(Relaxed) == failed_step
+                    && calls.load(Relaxed) == full_at
                     && reserve.exists();
                 if stage == Stage::SpaceNeeded && !is_full {
                     calls.fetch_add(1, Relaxed);
@@ -423,29 +425,166 @@ fn every_step_that_frees_space_can_use_what_was_kept() {
             })
         };
         std::fs::write(&reserve, b"space").unwrap();
-        write(&engine, "cpu", START..START + 4);
+        run(&setup, &engine, directory.path());
+        let metrics = engine.metrics();
+        assert_eq!(metrics.checkpoint_failures.get(), 0, "step {full_at}");
+        assert_eq!(metrics.merge_failures.get(), 0, "step {full_at}");
+        if calls.load(Relaxed) <= full_at {
+            assert!(reserve.exists());
+            return full_at;
+        }
+        assert!(!reserve.exists(), "step {full_at} didn't use it");
+        full_at += 1;
+    }
+}
+
+#[test]
+fn every_step_that_frees_space_can_use_what_was_kept() {
+    let steps = fill_at_each_step(|setup, engine, directory| {
+        write(engine, "cpu", START..START + 4);
         wait_until("a segment", || engine.disk_segment_count() == 1);
         let selector = "cpu".parse().unwrap();
         engine
             .set_retention(selector, "2h".parse().unwrap())
             .unwrap();
         setup.clock.advance(3 * HOUR);
-        write(&engine, "cpu", (0..4).map(|index| START + 3 * HOUR + index));
-        wait_until("the removal", || files(directory.path()) == 1);
-        let_it_run(&engine);
-        let metrics = engine.metrics();
-        assert_eq!(metrics.checkpoint_failures.get(), 0, "step {failed_step}");
-        assert_eq!(metrics.merge_failures.get(), 0, "step {failed_step}");
+        write(engine, "cpu", (0..4).map(|index| START + 3 * HOUR + index));
+        wait_until("the removal", || files(directory) == 1);
+        let_it_run(engine);
         assert_eq!(engine.disk_segment_count(), 1);
-        if calls.load(Relaxed) <= failed_step {
-            assert!(reserve.exists());
-            break;
-        }
-        assert!(!reserve.exists(), "step {failed_step} didn't use it");
-        failed_step += 1;
-    }
-    // Two logs, two segments, two manifests, two old logs, the rule, and the removal.
-    assert_eq!(failed_step, 10);
+    });
+    // Two logs, two segments, two manifests, two old logs, the rule with its manifest, and the removal.
+    assert_eq!(steps, 11);
+}
+
+#[test]
+fn every_step_of_a_deletion_can_use_what_was_kept() {
+    let steps = fill_at_each_step(|_, engine, directory| {
+        write(engine, "cpu", START..START + 4);
+        wait_until("a segment", || engine.disk_segment_count() == 1);
+        write(engine, "mem", [START]);
+        engine
+            .delete_series(key("cpu"), i64::MIN, i64::MAX)
+            .unwrap();
+        wait_until("the removal", || engine.shared.deletions().is_empty());
+        assert_eq!(read(engine, "cpu"), []);
+        assert_eq!(read(engine, "mem"), [START]);
+        assert_eq!(files(directory), 1);
+    });
+    // Two logs, two segments, two manifests, and two old logs. The first list of deletions, the manifest that
+    // requires it, and the deletion. The removal, and the list without the deletion.
+    assert_eq!(steps, 13);
+}
+
+#[test]
+fn deleting_makes_room_for_writes() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    let engine = open(&setup, directory.path());
+    let delete = || engine.delete_series(key("cpu"), i64::MIN, i64::MAX);
+    setup.disk.set_free(15_000);
+    let reserve = directory.path().join("RESERVE");
+    wait_until("the reserve", || reserve.exists());
+    write(&engine, "cpu", START..START + 4);
+    write(&engine, "cpu", START + 4..START + 7);
+    write(&engine, "mem", [START]);
+    wait_until("the segments", || engine.disk_segment_count() == 2);
+    // The last steps of moving points to disk would use what was kept.
+    let_it_run(&engine);
+
+    // Without any space, whole segments can go.
+    setup.disk.set_free(0);
+    wait_for_look(&engine, 0);
+    assert!(try_to_write(&engine, "new", START).is_err());
+    delete().unwrap();
+    assert!(!reserve.exists(), "it was needed for this");
+    assert_eq!(read(&engine, "cpu"), []);
+    wait_until("the first one", || files(directory.path()) == 1);
+    let_it_run(&engine);
+    assert!(engine.status().is_waiting_for_room);
+    assert!(!engine.shared.deletions().is_empty());
+
+    // Writing the other one again needs some, but less than writes of clients.
+    setup.disk.set_free(5_000);
+    wait_for_look(&engine, 5_000);
+    assert!(try_to_write(&engine, "new", START).is_err());
+    wait_until("the rest", || engine.shared.deletions().is_empty());
+    wait_until("the note", || !engine.status().is_waiting_for_room);
+    assert_eq!(read(&engine, "mem"), [START]);
+    assert_eq!(engine.metrics().merge_failures.get(), 0);
+
+    // With nothing left at all, the client gets an error, and nothing changes.
+    setup.disk.set_free(PLENTY);
+    wait_until("writes", || try_to_write(&engine, "cpu", START).is_ok());
+    setup.disk.set_free(0);
+    assert_eq!(delete().unwrap_err().code(), "DISK_FULL");
+    assert_eq!(read(&engine, "cpu"), [START]);
+}
+
+/// The rest is for the manifest, new logs, and points from memory.
+#[test]
+fn rewriting_leaves_half_of_the_space_below_the_limit() {
+    let half = LIMITS.min_free_bytes.unwrap() / 2;
+    let directory = tempdir().unwrap();
+    let segments = directory.path().join("segments");
+    let size = move || -> u64 {
+        let files = std::fs::read_dir(&segments).unwrap();
+        files
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    // How much there was when the size of all segments was the second number, and the least since then.
+    let start = Arc::new(Mutex::new(None::<(u64, u64)>));
+    let lowest = Arc::new(AtomicU64::new(u64::MAX));
+    let engine = {
+        let (disk, start, size) = (setup.disk.clone(), Arc::clone(&start), size.clone());
+        let lowest = Arc::clone(&lowest);
+        setup.open_with(directory.path(), move |stage| {
+            let is_rewriting = matches!(
+                stage,
+                Stage::Merging | Stage::MergeWritten | Stage::MergePublished
+            );
+            if let Some((free, before)) = start.lock().unwrap().filter(|_| is_rewriting) {
+                let left = free + before - size();
+                lowest.fetch_min(left, Relaxed);
+                disk.set_free(left);
+            }
+            Ok(())
+        })
+    };
+    write(&engine, "cpu", START..START + 3);
+    write(&engine, "mem", [START]);
+    wait_until("the segment", || engine.disk_segment_count() == 1);
+    let_it_run(&engine);
+    let before = size();
+    let bytes = engine.shared.lock_files().store.segments()[0].file_bytes();
+
+    let set_free = |free: u64| {
+        *start.lock().unwrap() = Some((free, before));
+        setup.disk.set_free(free);
+        wait_for_look(&engine, free);
+    };
+    set_free(half + bytes - 1);
+    engine
+        .delete_series(key("cpu"), i64::MIN, i64::MAX)
+        .unwrap();
+    wait_until("the note", || engine.status().is_waiting_for_room);
+    let_it_run(&engine);
+    assert_eq!(lowest.load(Relaxed), u64::MAX, "it doesn't even start");
+    assert_eq!(engine.disk_segment_count(), 1);
+
+    set_free(half + bytes);
+    wait_until("the removal", || engine.shared.deletions().is_empty());
+    let lowest = lowest.load(Relaxed);
+    assert!((half..half + bytes).contains(&lowest), "{lowest}");
+    assert_eq!(read(&engine, "mem"), [START]);
 }
 
 /// Such as a write that starts a new log while the background thread writes a segment.

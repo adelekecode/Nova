@@ -316,3 +316,66 @@ fn segments_that_may_be_intact_are_not_called_damaged() {
         check("Unreadable      It can't be repaired");
     }
 }
+
+/// Giving up a lost file is a decision of its own, so nothing else is repaired with it.
+#[test]
+fn a_lost_file_of_limits_can_be_given_up() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let path = directory.path().join("RULES");
+    let repair = ["repair", "--without", "RULES"];
+    let apply = ["repair", "--without", "RULES", "--apply"];
+    let run = |arguments: &[&str]| {
+        let output = run(directory.path(), arguments);
+        (output.status.code(), text(&output))
+    };
+    let (status, output) = run(&apply);
+    assert_eq!(status, Some(1), "{output}");
+    assert!(output.contains("RULES isn't missing"), "{output}");
+    assert!(!path.exists());
+
+    let logs = || fs::read(directory.path().join("nova.wal")).unwrap();
+    let damaged = logs();
+    let intact = {
+        let (status, output) = run(&["repair", "--apply"]);
+        assert_eq!(status, Some(0), "{output}");
+        let engine = Engine::open(directory.path()).unwrap();
+        let retention = "900y".parse().unwrap();
+        engine
+            .set_retention("cpu".parse().unwrap(), retention)
+            .unwrap();
+        drop(engine);
+        fs::write(directory.path().join("nova.wal"), &damaged).unwrap();
+        fs::read(&path).unwrap()
+    };
+    let (status, output) = run(&apply);
+    assert_eq!(status, Some(1), "{output}");
+    assert_eq!(fs::read(&path).unwrap(), intact);
+
+    fs::remove_file(&path).unwrap();
+    for arguments in [&[][..], &["repair"]] {
+        let (status, output) = run(arguments);
+        assert_eq!(status, Some(1), "{output}");
+        let expected = "nova-server repair --without RULES --apply";
+        assert!(output.contains(expected), "{output}");
+    }
+    let (status, output) = run(&repair);
+    assert_eq!(status, Some(2), "{output}");
+    for expected in ["restore the file", "RETENTION SET", "Nothing was changed"] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert!(!path.exists());
+    let (status, output) = run(&[&apply[..], &["--retention", "30d"]].concat());
+    assert_eq!(status, Some(0), "{output}");
+    assert!(output.contains("which is 30d here"), "{output}");
+    assert!(path.exists() && logs() == damaged);
+    assert_eq!(run(&["repair", "--apply"]).0, Some(0));
+    let engine = Engine::open(directory.path()).unwrap();
+    assert!(engine.retention_rules().is_empty());
+    drop(engine);
+
+    // Deleted points would be visible again, so there is no such way for them.
+    let (status, output) = run(&["repair", "--without", "DELETIONS", "--apply"]);
+    assert_eq!(status, Some(2), "{output}");
+    assert!(output.contains("invalid value"), "{output}");
+}

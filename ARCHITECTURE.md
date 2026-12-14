@@ -221,6 +221,13 @@ removes older versions of a point before newer ones, so no tombstones are needed
 and the limits have been steady for a while, and never relative to a time later than the newest point.
 [RFC 0008](docs/rfcs/0008-data-expiry.md) has the details.
 
+## Deleting points
+
+A deletion starts a new log, which separates everything written before it from everything after it, and is then
+stored in a file of its own. Reads hide its points in all older logs and segments. Segments that are written later
+leave them out, and their higher numbers say so. The same background thread as for expiry rewrites the remaining
+segments within a day, and then drops the deletion. [RFC 0013](docs/rfcs/0013-deleting-points.md) has the details.
+
 ## Background work
 
 Foreground execution should not perform unbounded compression, compaction, retention, snapshot,
@@ -247,6 +254,7 @@ crates/
 ├── storage       Segment files, merging, and the manifest of live segments
 ├── index         Series identity, label lookup, and limits on series
 ├── query         Query planning, aggregation, and limits
+├── promql        Reading and checking queries in the language of Prometheus
 ├── metrics       Counters, histograms, and the text format for monitoring systems
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments

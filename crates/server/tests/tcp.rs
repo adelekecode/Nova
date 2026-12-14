@@ -462,6 +462,62 @@ async fn names_are_listed() {
 }
 
 #[tokio::test]
+async fn points_are_deleted_by_series_and_by_selector() {
+    let (address, shutdown, server) = start_server().await;
+
+    let responses = send_all(
+        address,
+        &[
+            r#"BATCH cpu 1 1 cpu 2 2 cpu 3 3 cpu{host="a"} 1 4 cpu{host="b"} 1 5 mem 1 6"#,
+            // Directly after a write that it has to include.
+            "DELETE cpu 2 3",
+            "RANGE cpu 0 9",
+            "WRITE cpu 2 7",
+            "RANGE cpu 0 9",
+            r#"DELETE MATCHING cpu{host=~"a|c"} 0 5"#,
+            "QUERY cpu 0 9 COUNT",
+            "DELETE cpu ALL",
+            "delete matching mem all",
+            "QUERY cpu 0 9 COUNT",
+            "RANGE mem 0 9",
+            "DELETE unknown ALL",
+            "DELETE cpu 2 1",
+            "DELETE cpu",
+            r#"DELETE cpu{host=~"b"} ALL"#,
+            r#"DELETE MATCHING cpu{host=~"("} ALL"#,
+            "QUERY cpu 0 9 COUNT",
+        ],
+    )
+    .await;
+    assert_eq!(
+        responses,
+        [
+            "OK",
+            "OK",
+            "POINTS 1 1 1",
+            "OK",
+            "POINTS 2 1 1;2 7",
+            "OK",
+            r#"SERIES 2 cpu 1 0 2 cpu{host="b"} 1 0 1"#,
+            "OK",
+            "OK",
+            r#"SERIES 1 cpu{host="b"} 1 0 1"#,
+            "POINTS 0 ",
+            "OK",
+            "ERR INVALID_RANGE range start must be less than or equal to range end",
+            "ERR WRONG_ARITY wrong number of arguments, expected DELETE <series> <start-ms> <end-ms>, or DELETE \
+             MATCHING <selector> <start-ms> <end-ms>, with ALL in place of both times to delete all points",
+            "ERR INVALID_LABELS labels must be written as {name=\"value\",...}",
+            r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
+            r#"SERIES 1 cpu{host="b"} 1 0 1"#,
+        ]
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
 async fn invalid_batch_does_not_partially_apply() {
     let (address, shutdown, server) = start_server().await;
 

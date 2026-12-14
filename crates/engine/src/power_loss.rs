@@ -22,12 +22,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nova_index::Matcher;
 use nova_storage::sync::watch::{Synced, Watch, watch};
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
 use crate::{
-    Description, DiskLimits, Engine, EngineError, EngineOptions, checkpoint::tests::limits,
+    Description, DiskLimits, Engine, EngineError, EngineOptions, Hook, checkpoint::tests::limits,
+    retention::Moment,
 };
 
 /// Neither directory exists at first.
@@ -203,19 +205,22 @@ impl State {
         tree
     }
 
-    fn write(&self, directory: &Path) -> HashMap<u64, usize> {
-        let mut numbers = HashMap::new();
+    /// Returns which file has which number, and all of them opened. See [`Inner::open`].
+    fn write(&self, directory: &Path) -> (HashMap<u64, usize>, Vec<File>) {
+        let (mut numbers, mut open) = (HashMap::new(), Vec::new());
         for (path, node) in &self.now {
             let path = directory.join(path);
             match node {
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
                     fs::write(&path, &self.files[*file].now).unwrap();
-                    numbers.insert(fs::metadata(path).unwrap().ino(), *file);
+                    let opened = File::open(path).unwrap();
+                    numbers.insert(opened.metadata().unwrap().ino(), *file);
+                    open.push(opened);
                 }
             }
         }
-        numbers
+        (numbers, open)
     }
 }
 
@@ -285,7 +290,8 @@ struct Inner {
     state: State,
     /// Which file has which number on the disk.
     numbers: HashMap<u64, usize>,
-    /// Keeps the numbers of deleted files from being used again.
+    /// Keeps the numbers of deleted files from being used again, which Linux does at once. A new file would
+    /// otherwise get the contents of a deleted one when the power is lost.
     open: Vec<File>,
     progress: Progress,
     /// Whether to collect images.
@@ -316,13 +322,13 @@ struct Images {
 impl Disk {
     fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
         let directory = tempdir().unwrap();
-        let numbers = state.write(directory.path());
+        let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
             directory,
             inner: Mutex::new(Inner {
                 state,
                 numbers,
-                open: Vec::new(),
+                open,
                 progress,
                 images: collect.then(Images::default),
                 space,
@@ -544,6 +550,10 @@ enum Step {
     Describe(&'static str, &'static str),
     /// Sets a limit for a series. Its length is never reached.
     Keep(&'static str, u64),
+    /// Deletes a range from exactly one series.
+    Delete(&'static str, i64, i64),
+    /// Deletes everything of some series.
+    DeleteMatching(&'static str),
 }
 
 /// What a client can see.
@@ -561,7 +571,8 @@ fn series(name: &str) -> SeriesKey {
     name.parse().unwrap()
 }
 
-/// Enough for several segments, and for merging them, with overwrites and late points.
+/// Enough for several segments, and for merging them, with overwrites and late points. Some deleted points are
+/// still in the log, and others in one or several segments. Some are written again at the same time.
 fn steps() -> Vec<Step> {
     vec![
         Step::Write(vec![("cpu", 1, 1.0), ("mem.used", 5, 1.0)]),
@@ -569,15 +580,19 @@ fn steps() -> Vec<Step> {
         Step::Write(vec![("cpu", 9, 2.0), (SERIES[2], 7, 2.0), ("cpu", 3, 2.0)]),
         Step::Keep("cpu", 900),
         Step::Write(vec![("cpu", 1, 3.0), ("cpu", 7, 3.0)]),
+        Step::Delete("cpu", 3, 9),
         Step::Write(vec![
             (SERIES[2], 7, 4.0),
             ("mem.used", 2, 4.0),
             ("mem.used", 5, 4.0),
             ("cpu", 12, 4.0),
         ]),
-        Step::Write(vec![("cpu", 2, 5.0)]),
+        Step::Write(vec![("cpu", 2, 5.0), ("cpu", 7, 5.0)]),
         Step::Describe("other", "second"),
         Step::Write(vec![("cpu", 9, 6.0), ("cpu", 13, 6.0), (SERIES[2], 8, 6.0)]),
+        // Nothing is written between these two.
+        Step::DeleteMatching(r#"cpu{host=~"web.*"}"#),
+        Step::Delete("mem.used", 5, 5),
         Step::Keep("mem.used", 800),
         Step::Write(vec![
             ("mem.used", 7, 7.0),
@@ -589,11 +604,31 @@ fn steps() -> Vec<Step> {
             (SERIES[2], 3, 8.0),
             ("mem.used", 5, 8.0),
         ]),
+        Step::DeleteMatching("described"),
         Step::Write(vec![
             ("cpu", 14, 9.0),
             ("mem.used", 9, 9.0),
             ("cpu", 3, 9.0),
         ]),
+        // In the end, a segment is written again, and others are removed, while earlier deletions still wait.
+        Step::Delete("cpu", 2, i64::MAX),
+        Step::DeleteMatching("mem.used"),
+        Step::Delete("cpu", i64::MIN, 1),
+    ]
+}
+
+/// One of each kind, with a merge and deleted points in the log and in segments. They are repeated for each moment at
+/// which the disk can be full, so there are fewer.
+fn few_steps() -> Vec<Step> {
+    vec![
+        Step::Write(vec![("cpu", 1, 1.0), ("mem.used", 5, 1.0)]),
+        Step::Describe("described", "first"),
+        Step::Write(vec![("cpu", 9, 2.0), ("cpu", 3, 2.0)]),
+        Step::Keep("cpu", 900),
+        Step::Write(vec![("cpu", 1, 3.0), ("cpu", 7, 3.0), ("mem.used", 6, 3.0)]),
+        Step::Delete("cpu", 3, 9),
+        Step::Write(vec![("cpu", 7, 4.0), ("cpu", 12, 4.0), ("cpu", 13, 4.0)]),
+        Step::DeleteMatching("mem.used"),
     ]
 }
 
@@ -619,6 +654,11 @@ impl Step {
                 let set = engine.set_retention(name.parse().unwrap(), retention);
                 set.map(drop)
             }
+            Self::Delete(name, start, end) => engine.delete_series(series(name), *start, *end),
+            Self::DeleteMatching(selector) => {
+                let selector = selector.parse().unwrap();
+                engine.delete_matching(selector, i64::MIN, i64::MAX)
+            }
         }
     }
 
@@ -636,6 +676,16 @@ impl Step {
             Self::Keep(name, years) => {
                 let retention = Retention::from_millis(years * YEAR);
                 seen.limits.insert((*name).to_owned(), retention);
+            }
+            Self::Delete(name, start, end) => {
+                let points = seen.points.get_mut(*name).unwrap();
+                points.retain(|time, _| !(start..=end).contains(&time));
+                seen.points.retain(|_, points| !points.is_empty());
+            }
+            Self::DeleteMatching(selector) => {
+                let selector = Matcher::compile(selector.parse().unwrap()).unwrap();
+                seen.points
+                    .retain(|name, _| !selector.matches(&series(name)));
             }
         }
     }
@@ -663,13 +713,26 @@ fn look(engine: &Engine) -> Seen {
     seen
 }
 
-/// Waits until the background thread has nothing left to do, or only to try again what failed.
+/// Waits until the background thread has nothing left to do, not even to remove deleted points from files, or only
+/// to try again what failed.
 fn wait_until_idle(engine: &Engine) {
+    let signals = &engine.shared.signals;
     let started = Instant::now();
-    while !engine.shared.signals.is_waiting() && engine.status().checkpoint_failure.is_none() {
-        assert!(started.elapsed() < Duration::from_secs(30));
-        thread::sleep(Duration::from_millis(1));
-    }
+    let has_failed = || {
+        let status = engine.status();
+        status.checkpoint_failure.is_some() || status.merge_failure.is_some()
+    };
+    let wait_until = |is_true: &dyn Fn() -> bool| {
+        while !is_true() && !has_failed() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| signals.is_waiting());
+    // It looks for them now and then. The first time can have begun before the last deletion.
+    let sweeps = signals.sweeps();
+    wait_until(&|| engine.shared.deletions().is_empty() || signals.sweeps() >= sweeps + 2);
+    wait_until(&|| signals.is_waiting());
 }
 
 struct Test {
@@ -680,10 +743,10 @@ struct Test {
 }
 
 impl Test {
-    fn new() -> Self {
+    fn new(steps: Vec<Step>) -> Self {
         let mut seen = Seen::default();
         let mut expected = vec![seen.clone()];
-        for step in steps() {
+        for step in &steps {
             step.expect(&mut seen);
             expected.push(seen.clone());
         }
@@ -694,13 +757,22 @@ impl Test {
                 disk: DiskLimits::OFF,
                 ..EngineOptions::default()
             },
-            steps: steps(),
+            steps,
             expected,
         }
     }
 
     fn open(&self, disk: &Disk) -> Result<Engine, String> {
-        let opened = Engine::open_with_options(disk.database(), self.options);
+        // The time of a deletion is stored. If it passed, every state would be a new one.
+        let now = Moment {
+            wall: 1_700_000_000_000,
+            steady: Duration::ZERO,
+        };
+        let hook = Hook {
+            clock: Some(Box::new(move || now)),
+            ..Hook::default()
+        };
+        let opened = Engine::open_with_hook(&disk.database(), self.options, hook);
         opened.map_err(|error| {
             error
                 .to_string()
@@ -791,7 +863,7 @@ impl Test {
 
 #[test]
 fn nothing_confirmed_is_lost_with_the_power() {
-    let test = Test::new();
+    let test = Test::new(steps());
     let (disk, watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
     let mut engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
@@ -807,6 +879,8 @@ fn nothing_confirmed_is_lost_with_the_power() {
     // Otherwise, this would not test everything.
     assert!(engine.metrics().checkpoint_seconds.count() > 0);
     assert!(engine.metrics().merge_seconds.count() > 0);
+    assert!(engine.metrics().deleted_points.get() > 0);
+    assert!(engine.shared.deletions().is_empty());
     drop(engine);
     drop(watch);
 
@@ -867,7 +941,7 @@ fn fill_up(
 /// A step that fails because the disk is full leaves things that are not durable, and is repeated later.
 #[test]
 fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
-    let test = Test::new();
+    let test = Test::new(few_steps());
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
     let mut counts = [0; 2];
     for has_reserve in [false, true] {
@@ -884,6 +958,7 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
         }
     }
     assert!(counts.iter().all(|&count| count > 10), "{counts:?}");
+    println!("{} images, {counts:?}", images.len());
     let (problems, _) = test.recover_all(&images, false);
     assert!(images.len() > 500, "{}", images.len());
     assert!(problems.is_empty(), "{problems:#?}");

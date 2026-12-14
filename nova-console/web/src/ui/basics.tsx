@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
 import { Link, type LinkProps } from "react-router";
 import type { Database } from "../lib/api.ts";
 import { Icon, type IconName } from "./icons.tsx";
@@ -131,7 +131,7 @@ export function CopyButton({ text, label = "Copy", look }: { text: string; label
     : <Button look="quiet" size="small" icon={icon} onClick={copy}>{shown}</Button>;
 }
 
-export function Dialog({ title, isOpen, onClose, children }: { title: string; isOpen: boolean; onClose: () => void; children: ReactNode }) {
+export function Dialog({ title, isOpen, onClose, isWide, children }: { title: string; isOpen: boolean; onClose: () => void; isWide?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -143,7 +143,7 @@ export function Dialog({ title, isOpen, onClose, children }: { title: string; is
     if (!isOpen) dialog?.close();
   }, [isOpen]);
   return (
-    <dialog ref={ref} onClose={onClose} aria-label={title} className="m-auto w-[min(30rem,calc(100vw-2rem))] rounded-xl border border-line bg-surface p-0 shadow-float" onClick={(event) => event.target === ref.current && onClose()}>
+    <dialog ref={ref} onClose={onClose} aria-label={title} className={`m-auto ${isWide ? "w-[min(46rem,calc(100vw-2rem))]" : "w-[min(30rem,calc(100vw-2rem))]"} rounded-xl border border-line bg-surface p-0 shadow-float`} onClick={(event) => event.target === ref.current && onClose()}>
       {isOpen && (
         <div className="p-6">
           <div className="mb-5 flex items-center justify-between">
@@ -154,6 +154,20 @@ export function Dialog({ title, isOpen, onClose, children }: { title: string; is
         </div>
       )}
     </dialog>
+  );
+}
+
+/** A list to choose from, with the look of a field. */
+export function Select({ label, hint, className = "", children, ...rest }: { label: string; hint?: string } & SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <label className={`block min-w-0 ${className}`}>
+      <span className="text-sm font-semibold">{label}</span>
+      <span className="relative mt-1.5 block">
+        <select className="block h-10 w-full appearance-none truncate rounded-md border border-line-strong bg-surface pr-9 pl-3 text-[15px] outline-offset-0" {...rest}>{children}</select>
+        <Icon name="down" size={16} className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-faint" />
+      </span>
+      {hint && <span className="mt-1.5 block text-[13px] text-muted">{hint}</span>}
+    </label>
   );
 }
 

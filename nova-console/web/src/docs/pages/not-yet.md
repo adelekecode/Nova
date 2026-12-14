@@ -10,11 +10,11 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 
 | Missing | What it means for you |
 | --- | --- |
-| Backups | To keep a copy of every point, ask for them with your own program and store them. **Download as CSV** in [Explore](charts#take-it-with-you) only saves the values of the chart. |
+| Backups | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
 | Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. |
 | Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. |
 | Alerts | Nova doesn't send you a message. The [overview](charts#when-is-a-series-silent) shows which series stopped, but only while you look. |
-| Teams | A database belongs to one account. Others can only use it through a [key](keys). |
+| Teams | A database belongs to one account. Others can only use it through a [key](keys), and nobody else sees your [dashboards](dashboards). |
 | Requests from web pages | Only programs on a server or computer can use the API. [Why that is](keys#keep-a-key-out-of-web-pages) |
 
 ## Not in Nova itself yet
@@ -29,6 +29,6 @@ This matters if you [run Nova yourself](run):
 | Online backups | Stop the server and copy its data directory. |
 | More than one server | There is no replication, and no switch to a second server if one fails. |
 | Summaries made by itself | A program can write averages of each hour to a series of their own. |
-| Grafana, and queries from Prometheus | Planned. |
+| Queries from Prometheus | Planned. Until then, the console works with [Grafana in another way](grafana). |
 
 Nova has no release yet, so you build it from its source. [The security policy](https://github.com/adelekecode/Nova/blob/main/SECURITY.md) lists what Nova doesn't protect against, and how to report a problem. [The roadmap](https://github.com/adelekecode/Nova/blob/main/ROADMAP.md) has everything that is planned.

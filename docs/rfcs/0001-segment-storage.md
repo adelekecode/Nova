@@ -145,6 +145,21 @@ segment, which has a new number, can take the place of its inputs.
 
 A manifest lists at most 1,048,576 segments, each at most once.
 
+**Version 2** has one field more, directly after the header: the files that must exist next to the segments, as a `u32`
+with one bit for each. Without one of them, the database doesn't open.
+
+| Bit | File |
+| ---: | --- |
+| 0 | `DELETIONS`, see [RFC 0013](0013-deleting-points.md#files) |
+| 1 | `RULES`, see [RFC 0008](0008-data-expiry.md#a-lost-file) |
+| 2 | `DESCRIPTIONS`, see [RFC 0009](0009-redis-clients.md#the-file-descriptions) |
+
+A file is always durable before a manifest requires it, and Nova never deletes it. So a file can exist without its bit, but a
+bit without its file means that the file was lost. Every new manifest has the bits of the one before it.
+
+A bit that a build doesn't know is an error with `UNSUPPORTED_VERSION`, like a newer version, and not damage. As long as no
+file is required, version 1 is written, and version 2 without any bit is damage.
+
 ## Reading
 
 Opening a segment reads its header, footer, and index. The index stays in memory, and the file is opened
@@ -357,8 +372,9 @@ orphans.
 - A real server is killed again and again while it writes segments.
 
 - Losing power is simulated before everything that the engine synchronizes while it writes, moves points to
-  disk, and merges. Each change to a file or a name that is not synchronized yet can be there or not, in
-  combinations. Every state must open without a repair and hold all confirmed writes, labels, and limits.
+  disk, merges, and deletes points. Each change to a file or a name that is not synchronized yet can be there or
+  not, in combinations. Every state must open without a repair and hold all confirmed writes, labels, and limits,
+  but no point whose deletion was confirmed.
   Power is also lost during that recovery, and during the one after the process was killed.
 
 A write that was never confirmed can leave a gap in the log, which needs a repair. The simulation leaves that

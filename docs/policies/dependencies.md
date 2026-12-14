@@ -21,6 +21,18 @@ is committed.
   for a maintainer.
 - **Sources:** anything not from crates.io.
 
+These licenses ask for their text to be part of every copy. So the archives and the container image contain
+[`THIRD-PARTY-LICENSES.txt`](../../THIRD-PARTY-LICENSES.txt), with the licenses of everything in `nova-server` and
+`nova-cli`, and of Rust's standard library. CI fails if it isn't up to date or if a text is missing. **After changing a
+dependency, its version, or the version of Rust, write it again:**
+
+```bash
+python3 scripts/licenses.py
+```
+
+If a package doesn't contain the text of its license, look for a newer version that does, or ask its authors. For a
+kind of license that is new here, add words from its text to `KNOWN` in the script.
+
 Run it locally with `cargo install cargo-deny --locked` and `cargo deny check`.
 
 ## When an advisory appears

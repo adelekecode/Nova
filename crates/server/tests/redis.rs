@@ -288,6 +288,43 @@ async fn a_reserved_label_is_refused_on_every_way_in() {
     expect(&mut stream, &command(&words), "$9\r\nPOINTS 0 \r\n").await;
 }
 
+/// Whoever uses a list to see what a deletion would delete has to know this, so the documents warn about it.
+#[tokio::test]
+async fn deletions_only_know_the_labels_in_keys() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let text = |text: &str| format!("${}\r\n{text}\r\n", text.len());
+    let both = text(r#"SERIES 2 cpu{host="a"} 1 0 1 cpu{host="b"} 1 0 1"#);
+    for (words, expected) in [
+        (
+            r#"TS.ADD cpu{host="a"} 1 1 LABELS room hall"#,
+            ":1\r\n".to_owned(),
+        ),
+        (r#"TS.ADD cpu{host="b"} 1 1"#, ":1\r\n".to_owned()),
+        // The list has fewer series than the deletion would delete, and then more.
+        (
+            "LIST SERIES cpu{!room}",
+            text(r#"LIST 1 END cpu{host="b"}"#),
+        ),
+        ("QUERY cpu{!room} 0 9 COUNT", both.clone()),
+        (
+            r#"LIST SERIES cpu{room="hall"}"#,
+            text(r#"LIST 1 END cpu{host="a"}"#),
+        ),
+        (r#"QUERY cpu{room="hall"} 0 9 COUNT"#, text("SERIES 0")),
+        (
+            r#"DELETE MATCHING cpu{room="hall"} ALL"#,
+            "+OK\r\n".to_owned(),
+        ),
+        ("QUERY cpu 0 9 COUNT", both),
+        ("DELETE MATCHING cpu{!room} ALL", "+OK\r\n".to_owned()),
+        ("QUERY cpu 0 9 COUNT", text("SERIES 0")),
+    ] {
+        let request = command(&words.split(' ').collect::<Vec<_>>());
+        expect(&mut stream, &request, &expected).await;
+    }
+}
+
 #[tokio::test]
 async fn series_are_found_by_their_labels() {
     let server = Server::start(ServerLimits::default()).await;
