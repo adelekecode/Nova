@@ -104,3 +104,55 @@ fn says_how_to_start_a_server_if_there_is_none() {
     let error = String::from_utf8(result.stderr).unwrap();
     assert!(error.contains("Start the server"), "{error}");
 }
+
+#[test]
+fn other_programs_can_read_the_output() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path(), "127.0.0.1:0".parse().unwrap());
+    let run = |flag: &str, command: &str| {
+        let words = command.split(' ');
+        let result = nova_cli(server.address)
+            .arg(flag)
+            .args(words)
+            .output()
+            .unwrap();
+        (
+            result.status.code().unwrap(),
+            String::from_utf8(result.stdout).unwrap(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+
+    assert_eq!(run("--json", "WRITE cpu{a=\"1\"} -1h 2.5").1, "\"OK\"\n");
+    let (status, json, _) = run("--json", "QUERY cpu -2h now LAST 1");
+    assert_eq!(status, 0);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json[0]["labels"]["a"], "1");
+    assert_eq!(json[0]["points"][0]["value"], 2.5);
+    assert!(json[0]["points"][0]["timestamp"].as_i64() > Some(1_700_000_000_000));
+
+    let (_, csv, _) = run("--csv", "QUERY cpu -2h now COUNT");
+    let lines: Vec<_> = csv.lines().collect();
+    assert_eq!(lines[0], "series,timestamp,value");
+    assert!(lines[1].starts_with(r#""cpu{a=""1""}","#), "{csv}");
+    assert!(lines[1].ends_with(",1"), "{csv}");
+
+    // Errors can be told apart from data, also by the exit status.
+    let refused = "WRITE cpu yesterday 1";
+    let (status, json, _) = run("--json", refused);
+    assert_eq!(status, 1);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["error"]["code"], "INVALID_NUMBER");
+    let (status, csv, error) = run("--csv", refused);
+    assert_eq!((status, csv.as_str()), (1, ""));
+    assert!(error.starts_with("ERR INVALID_NUMBER "), "{error}");
+
+    for command in ["CLEAR", "HELP", "DOCTOR", "INFO", refused] {
+        for flag in ["--no-history", "--json", "--csv", "--raw"] {
+            let (_, output, error) = run(flag, command);
+            let is_text = |text: &str| text.chars().all(|c| c == '\n' || !c.is_control());
+            assert!(is_text(&output) && is_text(&error), "{flag} {command}");
+        }
+    }
+    server.stop();
+}

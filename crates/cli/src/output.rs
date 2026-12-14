@@ -3,21 +3,57 @@
 use std::{
     borrow::Cow,
     fmt::{Display, Write as _},
+    io::{self, IsTerminal},
     iter,
 };
 
 use nova_protocol::{parse_result, parse_retention_list};
 
-#[derive(Clone, Copy)]
+use crate::data::Answer;
+
+/// How answers are shown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Format {
+    /// For people.
+    #[default]
+    Table,
+    /// As the server sent them.
+    Raw,
+    Json,
+    Csv,
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct OutputMode {
+    pub format: Format,
     pub color: bool,
-    pub raw: bool,
     /// Whether the output goes to a terminal, and not to a file or another program.
     pub terminal: bool,
 }
 
+/// Prints an answer. An error in CSV goes to the error output, so that it can't be taken for data.
 pub fn print_response(response: &str, output: OutputMode) {
-    println!("{}", format_response(response, output));
+    let response = response.trim_end();
+    match output.format {
+        Format::Table | Format::Raw => println!("{}", format_response(response, output)),
+        Format::Json => {
+            let json = Answer::parse(response).to_json();
+            println!("{}", printable(&json, output));
+        }
+        Format::Csv => {
+            if let Some(csv) = Answer::parse(&printable(response, output)).to_csv() {
+                println!("{csv}");
+            } else {
+                let terminal = io::stderr().is_terminal();
+                eprintln!("{}", printable(response, OutputMode { terminal, ..output }));
+            }
+        }
+    }
+}
+
+/// Whether the server refused a command.
+pub fn is_refused(response: &str) -> bool {
+    response.starts_with("ERR ")
 }
 
 /// Replaces control characters in text from the server, which could otherwise change the terminal,
@@ -46,11 +82,11 @@ pub fn colorize(color: bool, code: &str, text: &str) -> String {
     }
 }
 
-/// Formats a raw protocol response for terminal display.
+/// Formats an answer for people, or leaves it as it is.
 pub fn format_response(response: &str, output: OutputMode) -> String {
     let response = printable(response.trim_end(), output);
     let response = response.as_ref();
-    if output.raw {
+    if output.format == Format::Raw {
         return response.to_owned();
     }
 
@@ -183,24 +219,20 @@ fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputMode, format_response, printable};
+    use super::{Format, OutputMode, format_response, printable};
 
     fn plain_output() -> OutputMode {
-        OutputMode {
-            color: false,
-            raw: false,
-            terminal: false,
-        }
+        OutputMode::default()
     }
 
     #[test]
     fn control_characters_do_not_reach_a_terminal() {
         let hostile = "\x1b]0a\x07\r\x7f\u{9b}31m";
-        for raw in [false, true] {
+        for format in [Format::Table, Format::Raw] {
             let terminal = OutputMode {
-                color: false,
-                raw,
+                format,
                 terminal: true,
+                ..plain_output()
             };
             for answer in [
                 hostile.to_owned(),
@@ -282,9 +314,8 @@ mod tests {
             format_response(
                 "POINTS 1 100 42",
                 OutputMode {
-                    color: false,
-                    raw: true,
-                    terminal: false,
+                    format: Format::Raw,
+                    ..plain_output()
                 },
             ),
             "POINTS 1 100 42"

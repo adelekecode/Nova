@@ -18,18 +18,12 @@ pub const COMMANDS: &[&str] = &[
 ];
 
 const FUNCTIONS: &[&str] = &["LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
-const WRITE: &[&str] = &["<series>", "<timestamp-ms>", "<value>"];
-const NEXT_WRITE: &[&str] = &["[<series> <timestamp-ms> <value> ...]"];
-const RANGE: &[&str] = &["<series>", "<start-ms>", "<end-ms>"];
-const QUERY: &[&str] = &["<selector>", "<start-ms>", "<end-ms>", "[<operation>]"];
-const EXPLAIN: &[&str] = &[
-    "QUERY",
-    "<selector>",
-    "<start-ms>",
-    "<end-ms>",
-    "[<operation>]",
-];
-const EVERY: &[&str] = &["[EVERY <ms>]", GROUPING];
+const WRITE: &[&str] = &["<series>", "<time>", "<value>"];
+const NEXT_WRITE: &[&str] = &["[<series> <time> <value> ...]"];
+const RANGE: &[&str] = &["<series>", "<start>", "<end>"];
+const QUERY: &[&str] = &["<selector>", "<start>", "<end>", "[<operation>]"];
+const EXPLAIN: &[&str] = &["QUERY", "<selector>", "<start>", "<end>", "[<operation>]"];
+const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
 
 /// What can follow the beginning of a command.
@@ -127,7 +121,9 @@ fn query(arguments: &[&str]) -> Following {
             keywords: &["EVERY", "BY", "COMBINED"],
             arguments: EVERY,
         },
-        [every] if every.eq_ignore_ascii_case("EVERY") => Following::arguments(&["<ms>", GROUPING]),
+        [every] if every.eq_ignore_ascii_case("EVERY") => {
+            Following::arguments(&["<period>", GROUPING])
+        }
         [every, _] if every.eq_ignore_ascii_case("EVERY") => Following {
             keywords: &["BY", "COMBINED"],
             arguments: &[GROUPING],
@@ -199,20 +195,17 @@ mod tests {
     fn knows_what_each_command_still_needs() {
         for (words, expected) in [
             ("PING", ""),
-            ("write", "<series> <timestamp-ms> <value>"),
+            ("write", "<series> <time> <value>"),
             ("WRITE cpu 1", "<value>"),
             ("WRITE cpu 1 2", ""),
             ("WRITE cpu 1 2 3", ""),
-            ("BATCH", "<series> <timestamp-ms> <value>"),
-            ("BATCH cpu 1 2", "[<series> <timestamp-ms> <value> ...]"),
-            ("BATCH cpu 1 2 cpu", "<timestamp-ms> <value>"),
-            ("RANGE cpu", "<start-ms> <end-ms>"),
-            ("QUERY cpu 1", "<end-ms> [<operation>]"),
-            (
-                "EXPLAIN",
-                "QUERY <selector> <start-ms> <end-ms> [<operation>]",
-            ),
-            ("EXPLAIN query cpu", "<start-ms> <end-ms> [<operation>]"),
+            ("BATCH", "<series> <time> <value>"),
+            ("BATCH cpu 1 2", "[<series> <time> <value> ...]"),
+            ("BATCH cpu 1 2 cpu", "<time> <value>"),
+            ("RANGE cpu", "<start> <end>"),
+            ("QUERY cpu 1", "<end> [<operation>]"),
+            ("EXPLAIN", "QUERY <selector> <start> <end> [<operation>]"),
+            ("EXPLAIN query cpu", "<start> <end> [<operation>]"),
             ("EXPLAIN WRITE", ""),
             ("RETENTION", "[SET <selector> <limit> | REMOVE <selector>]"),
             ("RETENTION set", "<selector> <limit>"),
@@ -234,10 +227,10 @@ mod tests {
             (" LAST 5", "", ""),
             (
                 " avg",
-                "[EVERY <ms>] [BY <label>,... | COMBINED]",
+                "[EVERY <period>] [BY <label>,... | COMBINED]",
                 "EVERY BY COMBINED",
             ),
-            (" AVG every", "<ms> [BY <label>,... | COMBINED]", ""),
+            (" AVG every", "<period> [BY <label>,... | COMBINED]", ""),
             (
                 " AVG EVERY 60000",
                 "[BY <label>,... | COMBINED]",

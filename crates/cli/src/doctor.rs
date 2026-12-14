@@ -2,7 +2,7 @@
 
 use crate::{
     connection::{Client, connection_hint},
-    output::{OutputMode, colorize, format_response, printable},
+    output::{Format, OutputMode, colorize, format_response, printable},
 };
 
 pub async fn run_doctor(address: &str, output: OutputMode) -> bool {
@@ -58,7 +58,7 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
     match client.send("INFO").await {
         Ok(response) if response.starts_with("INFO ") => {
             print_doctor_line(output, true, "INFO", "server metadata available");
-            if output.raw {
+            if output.format == Format::Raw {
                 println!("{}", format_response(&response, output));
             } else {
                 println!();

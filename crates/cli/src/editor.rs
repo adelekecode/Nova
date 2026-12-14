@@ -235,21 +235,18 @@ mod tests {
     #[test]
     fn hints_at_what_is_missing() {
         for (line, expected) in [
-            ("WRITE", " <series> <timestamp-ms> <value>"),
-            ("WRITE ", "<series> <timestamp-ms> <value>"),
-            ("WRITE cpu", " <timestamp-ms> <value>"),
-            ("WRITE cpu ", "<timestamp-ms> <value>"),
-            ("w", "rite <series> <timestamp-ms> <value>"),
+            ("WRITE", " <series> <time> <value>"),
+            ("WRITE ", "<series> <time> <value>"),
+            ("WRITE cpu", " <time> <value>"),
+            ("WRITE cpu ", "<time> <value>"),
+            ("w", "rite <series> <time> <value>"),
             ("PIN", "G"),
-            (
-                "EXPLAIN ",
-                "QUERY <selector> <start-ms> <end-ms> [<operation>]",
-            ),
+            ("EXPLAIN ", "QUERY <selector> <start> <end> [<operation>]"),
             ("QUERY cpu 0 9 ", "[<operation>]"),
             ("QUERY cpu 0 9", " [<operation>]"),
             (
                 "QUERY cpu 0 9 A",
-                "VG [EVERY <ms>] [BY <label>,... | COMBINED]",
+                "VG [EVERY <period>] [BY <label>,... | COMBINED]",
             ),
         ] {
             assert_eq!(hint(line).expect(line).display(), expected, "{line}");

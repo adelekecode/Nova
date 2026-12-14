@@ -60,6 +60,9 @@ Nova has not had a release yet.
   whose answer was lost is reported, and not sent again.
 - `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,
   and stores each command in the history before it runs.
+- `nova-cli` accepts times relative to now, such as `RANGE cpu -1h now`, and periods such as `EVERY 5m`.
+- `nova-cli --json` and `nova-cli --csv` print answers for other programs, and keep numbers exact.
+- `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
