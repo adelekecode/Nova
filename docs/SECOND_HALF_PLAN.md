@@ -1,0 +1,1245 @@
+# Plan for the second half
+
+Written on 2026-12-13, against commit `c972c6a`. This plan covers every item that is still open in
+[`ROADMAP.md`](../ROADMAP.md), and divides the work so that several agents can build it.
+
+Nova is meant to be **the Redis for time-series data**. The first half built a careful storage engine. What
+is still missing is mostly what makes Redis pleasant to use: existing clients can't connect, data never
+expires, there is nothing to install, and there are no client libraries. The issues below are therefore
+ordered by how much they help with that, and not by milestone number. An issue keeps its number when the order
+changes.
+
+N-11 was finished after this was written. Its two items and the suggested edits to the internal roadmap are done.
+
+**In short**
+
+- 80 of 161 items are open. 65 of them are in 33 issues, N-14 to N-46. The other 15 have to wait for real
+  users, long tests, special hardware, or money.
+- N-16 (packages and Docker) and N-32 (fuzzing and test gaps) can start now, next to the work on expiry.
+- A first version that others would want to try takes five issues: N-14 to N-18, two of them only in part.
+- The owner has set the next three steps, which the session on `dev` builds in this order: data expiry (N-14), Redis
+  client support (N-15), and an upgrade of `nova-cli` (N-23). Everything else is planned around them.
+- Nine decisions are still open. Five are needed before that first version.
+
+Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. Build waves](#3-build-waves) ·
+[4. Decisions for the owner](#4-decisions-for-the-owner) · [5. Not yet](#5-not-yet) ·
+[6. The first version to try](#6-the-first-version-to-try) · [7. How this was checked](#7-how-this-was-checked) ·
+[8. Suggested edits to the roadmaps](#8-suggested-edits-to-the-roadmaps)
+
+## 1. What is open
+
+The roadmap shows 79 finished items. N-11 is being finished in another session and closes two more in
+Milestone 3, so this plan counts 81 finished and 80 open. The three lines of the status legend are not
+counted. Items marked `[~]` are built as a library but not used by the server, and count as open.
+
+| Milestone | Items | Done | Open | Of these `[~]` | In issues | Not yet |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 Foundation | 15 | 11 | 4 | | 4 | |
+| 1 Durable single node | 19 | 19 | 0 | | | |
+| 2 Benchmarks and observability | 10 | 8 | 2 | | 1 | 1 |
+| 3 Memory segments | 11 | 9 | 2 | 1 | 2 | |
+| 4 Segment storage | 11 | 9 | 2 | | 2 | |
+| 5 Compression | 10 | 7 | 3 | 3 | 3 | |
+| 6 Labels and index | 10 | 4 | 6 | 3 | 6 | |
+| 7 Queries | 13 | 10 | 3 | | 3 | |
+| 8 Retention and compaction | 10 | 3 | 7 | | 7 | |
+| 9 Protocols and integrations | 11 | 1 | 10 | | 10 | |
+| 10 Production operations | 12 | 0 | 12 | | 9 | 3 |
+| 11 Replication | 10 | 0 | 10 | | 10 | |
+| 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
+| 13 Nova 1.0 | 9 | 0 | 9 | | 5 | 4 |
+| **Total** | **161** | **81** | **80** | **7** | **65** | **15** |
+
+### Where the roadmap and the code disagree
+
+The code was read to find out what really exists. No item that is marked as finished looked wrong, although they
+weren't tested again. Several open ones are partly done, and a few facts change how the work should be planned.
+
+**Partly done, although marked as open**
+
+| Item | What exists | What is missing |
+| --- | --- | --- |
+| Flame graph and allocation scripts | `scripts/flamegraph.sh` and `scripts/allocations.sh` | A recorded first run |
+| Property tests | Requests, columns, segments, merges, queries, and the index | The log, the manifest, and index snapshots |
+| Fuzz targets | `protocol`, `wal_replay`, `wal_repair` | Segments, the manifest, and index snapshots. The weekly job has never run on GitHub yet |
+| Coverage | CI reports it | A threshold |
+| Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
+| Label explosions | Three limits on series, and the memory limit includes the index | Limits on how fast series are created, and by whom |
+| Tombstones | `crates/index` has them | The server only removes a series if the write that created it failed |
+| Background work | It has a thread of its own, and checkpoints go before merges | Limits on its use of the disk and processor |
+| Segment check | `verify_segment` in `crates/storage` | A command that uses it, and repair |
+| Stable settings | Unknown names in the file are refused | Values aren't checked: `max_connections = 0` is accepted and then refuses every client. A misspelled environment variable is ignored |
+
+**Facts that matter for the plan**
+
+1. **One connection writes one thing at a time.** `handle_connection` in `crates/server/src/lib.rs` waits until a
+   write is on disk before it reads the next request. Redis clients often send thousands of commands at once and
+   then read the answers. Each would get a disk sync of its own, about 200 per second on the test machine.
+   N-15 has to put such writes in the queue together.
+2. **Idle clients are disconnected after 60 seconds.** Redis clients keep connections open in pools, and would see
+   errors.
+3. **A query has to name a metric.** `Selector` always has a metric name, but `TS.MRANGE` and `TS.MGET` select by
+   labels alone. PromQL can do so too. This is a change in `types`, `index`, and `protocol`.
+4. **A batch can't be larger than 16 KiB in the log**, which is about 600 points. Larger requests, from
+   Prometheus for example, have to be split and are then not stored as one unit.
+5. **Segments aren't divided by time, and those of 512 MiB or more are never merged again.** Expiry can't rely on
+   merging alone to free their space.
+6. **Log records don't say when they were written.** Restoring a database to a point in time isn't possible until
+   they do.
+7. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
+   Nothing stored, and nothing sent to a replica, can use an ID until N-35.
+8. **A setting is written down in eight places in the code.** The next issues add many, so N-24 comes early.
+9. **`Cargo.toml` linked to `github.com/AdelekCode/nova`, which doesn't exist.** This was fixed together with N-11.
+
+## 2. Issues
+
+An issue is done when its checks pass, its behavior is documented, the changelog has an entry, and the full
+workspace checks pass. As [the policy](policies/maintainers.md#merging-a-change) says, changes to file formats,
+guarantees, the protocol, query results, and replication need an accepted RFC first. These issues say
+**RFC**. Give an RFC its number when it is merged, so that two agents don't choose the same one.
+
+Sizes: **small** is one pull request in a few files. **Medium** is one area with a short design. **Large** is
+an RFC and several pull requests.
+
+| ID | Issue | Closes | Size | Needs |
+| --- | --- | ---: | --- | --- |
+| [N-14](#n-14-data-expires) | Data expires (**taken**) | 3 | Large | N-11 |
+| [N-15](#n-15-redis-clients-can-connect) | Redis clients can connect (**taken**) | 1 | Large | N-14 |
+| [N-23](#n-23-upgrade-nova-cli) | Upgrade `nova-cli` (**taken**) | 1 | Large | N-15 |
+| [N-16](#n-16-install-nova-in-one-step) | Install Nova in one step | 1 | Medium | |
+| [N-17](#n-17-use-nova-from-python-typescript-go-and-java) | Use Nova from Python, TypeScript, Go, and Java | 1 | Medium | N-15 |
+| [N-18](#n-18-passwords-and-encryption) | Passwords and encryption | 1 | Large | N-15 |
+| [N-19](#n-19-delete-points-and-series) | Delete points and series | 1 | Large | N-14, N-15 |
+| [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored | 3 | Medium | N-15 |
+| [N-21](#n-21-a-rust-client) | A Rust client | 1 | Medium | N-15 |
+| [N-22](#n-22-rollups) | Rollups | 2 | Large | N-14 |
+| [N-24](#n-24-settings-that-are-checked) | Settings that are checked | 1 | Medium | N-18 |
+| [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow | 3 | Medium | N-14 |
+| [N-26](#n-26-back-up-and-restore) | Back up and restore | 2 | Large | N-25 |
+| [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP | 1 | Medium | N-18, N-24 |
+| [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus | 1 | Medium | N-27 |
+| [N-29](#n-29-answer-promql-queries) | Answer PromQL queries | 1 | Large | N-20, N-27 |
+| [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana | 1 | Small | N-29 |
+| [N-31](#n-31-check-and-repair-segments) | Check and repair segments | 1 | Medium | |
+| [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing | 5 | Medium | |
+| [N-33](#n-33-segment-format-version-2) | Segment format, version 2 | 3 | Large | N-14, N-31 |
+| [N-34](#n-34-faster-reads) | Faster reads | 4 | Medium | N-33 |
+| [N-35](#n-35-store-the-index) | Store the index | 2 | Large | N-19 |
+| [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
+| [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
+| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-35, N-37 |
+| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
+| [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
+| [N-41](#n-41-the-replication-stream) | The replication stream | 2 | Large | N-19, N-26 |
+| [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica | 3 | Large | N-18, N-41 |
+| [N-43](#n-43-read-from-replicas) | Read from replicas | 2 | Medium | N-42 |
+| [N-44](#n-44-promote-a-replica) | Promote a replica | 2 | Large | N-43 |
+| [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work | 2 | Small | N-41 |
+| [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage | 2 | Large | N-33, N-38 |
+
+N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md). It closes no open item, so it isn't
+listed here, but it is part of the waves in section 3.
+
+### N-14: Data expires
+
+**Taken by the session that works on `dev`.** This entry exists so that others can plan around it.
+
+**Goal:** Old points disappear and their disk space is freed, without anyone deleting them by hand.
+
+**Closes:**
+
+- "Per-database and per-series retention policies" (Milestone 8)
+- "Expiration scheduling and tombstone semantics" (Milestone 8)
+- "Index compaction and garbage collection" (Milestone 6, `[~]`). Expiry is what removes series in normal use, so
+  this belongs here. If it is left out, it moves to N-19.
+
+**Changes:** `crates/engine` (`checkpoint.rs`, `view.rs`, `memory.rs`, `lib.rs`), `crates/storage`,
+`crates/protocol`, the server's settings. **RFC**.
+
+**Needs first:** N-11.
+
+**Done when:**
+
+- A query never returns a point that is older than its retention, even if its file still exists.
+- Expired data frees its disk space within a documented time, including in segments of 512 MiB and more.
+- A series without points leaves the index, and no longer counts towards the limits on series.
+- A crash at any step of removal brings back no expired point and loses no other.
+- Writes are not measurably slower while data is removed.
+
+**Size:** Large. **Main risk:** Segments mix points of different ages. Deleting whole files is cheap but leaves
+much behind, and rewriting files costs disk traffic.
+
+**For others:** Keep rules such as a retention period in one stored file that can later hold rollup rules (N-22)
+too. Make the choice of what to remove a separate function, as `merge_policy.rs` does for merges, so that N-36
+can show a preview.
+
+### N-15: Redis clients can connect
+
+**Taken by the session that works on `dev`,** after N-14.
+
+**Goal:** A program that uses a normal Redis client can write to and query Nova.
+
+**Scope, decided by the owner:**
+
+1. The RESP protocol, so that any Redis client can connect and send Nova's own commands.
+2. The most used time-series commands of Redis: create a series with retention and labels (`TS.CREATE`), add one
+   point or many (`TS.ADD`, `TS.MADD`), the latest value (`TS.GET`), a range (`TS.RANGE`), and a range or the latest
+   value by label (`TS.MRANGE`, `TS.MGET`).
+
+Any other command gets a clear error. General Redis commands, such as `GET`, `SET`, lists, and messages between
+clients, are out of scope. Nova's own text protocol stays the main one and keeps working.
+
+**Closes:**
+
+- "RESP3 compatibility where semantics fit Nova cleanly" (Milestone 9)
+
+**Changes:** `crates/protocol` (a new module for RESP), `crates/server` (`lib.rs`), `crates/types` and
+`crates/index` (selecting by labels alone). **RFC**.
+
+**Needs first:** N-14, and decision [1](#4-decisions-for-the-owner).
+
+**Done when:**
+
+- `redis-cli` and one Redis client library connect with RESP2 and RESP3, including what they send when they
+  connect, such as `HELLO` and `CLIENT SETINFO`.
+- Nova's own commands, such as `QUERY`, work over the same connection.
+- The seven `TS.*` commands give the documented answers, and all others fail with a clear error.
+- 10,000 writes sent at once on one connection share syncs, and take seconds instead of a minute.
+- An idle connection isn't closed as long as there is room for others.
+- A fuzz target covers the new parser, and oversized or deeply nested input is refused.
+- The present text protocol works as before.
+
+**Size:** Large. **Main risk:** Commands that look like Redis but behave differently. Every difference has to be
+documented, above all for labels and for writing the same timestamp twice.
+
+### N-23: Upgrade `nova-cli`
+
+**Taken by the session that works on `dev`,** after N-15. It is third in the order of work.
+
+**Goal:** `nova-cli` is as good to use as `redis-cli`, and shows time series better.
+
+**Closes:**
+
+- "Import/export tools for CSV and line-oriented formats" (Milestone 9)
+
+The rest of this issue has no item in the roadmap, so it isn't part of the 80. Section 8 suggests items for it.
+
+**Includes:**
+
+- Completion with the Tab key, and hints while typing
+- Reconnecting by itself
+- A live view of the server, a latency test, and a live view of one metric
+- Charts in the terminal
+- Relative times such as `-1h`
+- Import and export, with output as a table, JSON, or CSV
+
+**Changes:** `crates/cli`, whose code is now all in `main.rs`. It uses Nova's own protocol.
+
+**Needs first:** N-15, only because of the order the owner set.
+
+**Done when:**
+
+- Commands and their arguments are completed. Names of metrics and labels follow when N-20 can list them.
+- After a restart of the server, the next command works without starting the tool again. A write whose answer was
+  lost isn't repeated without saying so.
+- The live views leave the terminal as it was when they end, also after Ctrl-C.
+- Relative times work wherever a command takes a time, and are turned into milliseconds before they are sent.
+- Output that isn't going to a terminal has no colors or control characters. JSON and CSV are tested by reading them
+  back.
+- Exporting and importing a million points gives the same points, bit for bit apart from kinds of NaN. Memory stays
+  the same however large the file is, and a wrong line is reported with its number.
+- The line format of InfluxDB can be imported. The roadmap item asks for line-oriented formats, so without this it
+  stays open.
+
+**Size:** Large. **Main risk:** Many small features at once. Each should be a pull request of its own. Imports need
+batches that fit in a request of 8,192 bytes, and several at once, or every batch waits for the disk alone.
+
+### N-16: Install Nova in one step
+
+**Goal:** Someone without Rust can start Nova with one command.
+
+**Closes:**
+
+- "Docker image, Compose example, and package artifacts" (Milestone 9)
+
+**Changes:** New `Dockerfile`, `.dockerignore`, `compose.yaml`, and `.github/workflows/release.yml`.
+`crates/server/build.rs`, the quick start in `README.md`, and
+`docs/policies/releases.md`.
+
+**Needs first:** Nothing for building. Publishing needs N-14, N-15, the first part of N-18, and decision
+[3](#4-decisions-for-the-owner).
+
+**Done when:**
+
+- CI builds images for `amd64` and `arm64`, starts one, writes a point, stops it with `SIGTERM`, starts it again,
+  and reads the point.
+- The process doesn't run as root, and the data is on a volume.
+- `INFO` in the image shows the real commit. Without a `.git` directory, `build.rs` reports "unknown" today.
+- A tag produces binaries for Linux and macOS on both processors, with checksums.
+- The Compose example only opens its port on the local machine.
+- The quick start was followed on a clean machine with nothing but Docker.
+
+**Size:** Medium. **Main risk:** In a container, Nova has to listen on all addresses, and it has no password yet.
+That is why publishing waits for N-18.
+
+### N-17: Use Nova from Python, TypeScript, Go, and Java
+
+**Goal:** Developers in the four most requested languages have a tested way to use Nova.
+
+**Closes:**
+
+- "Go, Python, Java, and TypeScript clients based on demonstrated demand" (Milestone 9)
+
+**Changes:** New `clients/` directory, a new workflow file, and `examples/`. Nothing in `crates/`.
+
+**Needs first:** N-15, which lets existing Redis clients connect, and decision
+[2](#4-decisions-for-the-owner). Nothing has to be written that such a client already does.
+
+**Done when:**
+
+- In all four languages, the usual Redis client passes the same test list against a real server: connect, write,
+  write many at once, read ranges, read by label, set retention, handle errors, and reconnect.
+- Each language has a short guide whose code is run in CI.
+- Python has a small package of its own on top of its Redis client, with batching, retries, and
+  `QUERY`. Others follow when people ask.
+- Retries are documented as safe, because writing a point again doesn't change the result.
+
+**Size:** Medium. **Main risk:** The clients' own time-series helpers can expect answers that Nova doesn't give.
+Run these tests while N-15 is still being reviewed, since fixing the protocol is cheap until then.
+
+### N-18: Passwords and encryption
+
+**Goal:** Nova can be reached over a network without letting everyone in.
+
+**Closes:**
+
+- "Authentication, authorization, and TLS" (Milestone 10)
+
+**Changes:** New `auth.rs` and `tls.rs` in `crates/server/src`, its `lib.rs` and `status.rs`,
+`crates/protocol` (`AUTH`), and `crates/cli`. **RFC**.
+
+**Needs first:** N-15, so that `AUTH` and `HELLO` work as Redis clients expect. Encryption needs decision
+[8](#4-decisions-for-the-owner).
+
+**Done when:**
+
+1. First pull request, needed for the first version:
+   - Without a password, the server refuses to listen on an address that other machines can reach, unless a
+     setting with a clear name allows it.
+   - With a password, every command but `AUTH`, `HELLO`, and `QUIT` is refused until it is given.
+   - Passwords never appear in logs, errors, or the command history, and wrong ones slow down further attempts.
+2. Second pull request:
+   - Users can be limited to reading, or to reading and writing. Administration is a right of its own.
+   - Connections can be encrypted, and certificates are renewed without a restart.
+   - The status address can require a password too.
+
+**Size:** Large. **Main risk:** A mistake here exposes data. It needs a careful review, and an outside one before
+1.0 (see [Not yet](#5-not-yet)).
+
+### N-19: Delete points and series
+
+**Goal:** A user can delete a wrong value, a time range, or a whole series, and it stays deleted.
+
+**Closes:**
+
+- "Tombstones for deleted or expired series" (Milestone 6)
+
+**Changes:** `crates/wal` (a new kind of record), `crates/engine`, `crates/storage` (deletions that apply to older
+segments), `crates/protocol`, and `crates/server` (a `DELETE` command). **RFC**: it changes the log and
+the manifest.
+
+**Needs first:** N-14, whose rules for removed series it extends, and N-15.
+
+**Done when:**
+
+- Deleted points don't come back after a restart, a crash at any step, a merge, or a repair of the log.
+- A point that is written after a deletion is visible, even at the same timestamp.
+- A query that was running when the deletion arrived sees either all of the points or none of them.
+- Their disk space is freed after a documented time.
+- Random writes, deletions, merges, and restarts agree with a simple model.
+
+**Size:** Large. **Main risk:** A deletion has to apply to everything older and nothing newer. Only the order of
+segments and logs tells which is which.
+
+`TS.DEL` isn't part of the Redis commands that were decided on. Ask the owner before adding it.
+
+### N-20: See and limit what is stored
+
+**Goal:** A user can find out which metrics and labels exist and what uses memory, and one client can't fill the
+index.
+
+**Closes:**
+
+- "APIs for cardinality discovery and top label values" (Milestone 6, `[~]`)
+- "Per-series and global memory accounting" (Milestone 3, `[~]`)
+- "Protections against adversarial label explosions" (Milestone 6)
+
+**Changes:** `crates/index` (`discovery.rs`, `memory.rs`), `crates/engine` (`lib.rs`, `memory.rs`),
+`crates/protocol`, `crates/server`, and tables in `crates/cli`.
+
+**Needs first:** N-15. It belongs before N-29, which needs lists of labels and values.
+
+**Done when:**
+
+- Commands list metrics, the labels of a metric, the values of a label, and matching series, each with a limit
+  on the answer.
+- A command lists the metrics and labels with the most series, and the memory of a metric or series.
+- With 1,000,000 series, none of them keeps writes waiting for longer than a documented time. Today,
+  `label_names` visits every series of a metric.
+- A client that creates new series as fast as it can is slowed down or refused, while writes of others to existing
+  series keep their speed. A benchmark shows this.
+
+**Size:** Medium. **Main risk:** Long lists that are built while writes wait for the same lock.
+
+### N-21: A Rust client
+
+**Goal:** Rust programs can use Nova with a client that handles connections, batches, and failures.
+
+**Closes:**
+
+- "Rust client with connection pooling, batching, retries, and timeouts" (Milestone 9)
+
+**Changes:** New `crates/client`, the list of members in the root `Cargo.toml`, and examples.
+
+**Needs first:** N-15, which makes the server accept many commands at once. The client uses Nova's own protocol,
+since that is the main one, and Rust programs that prefer RESP can use a Redis client.
+
+**Done when:**
+
+- Tests against a real server cover a restart, a lost connection, a slow server, and a full pool.
+- Batches are sent by size or after a time, and never exceed the server's limits.
+- A write that may have been stored is only repeated where that is harmless. The documentation says when.
+- `nova-bench` uses the client, so that it has a real user from the start.
+
+**Size:** Medium. **Main risk:** A public interface is hard to change later. Keep it small.
+
+### N-22: Rollups
+
+**Goal:** Nova keeps summaries, such as one value per minute, for longer than the raw points, by itself.
+
+**Closes:**
+
+- "Automatic rollups such as 1 second → 1 minute → 1 hour" (Milestone 8)
+- "User-defined rollup functions and retention windows" (Milestone 8)
+
+**Changes:** `crates/engine` (a new module and the stored rules), `crates/query` (shared functions),
+`crates/protocol`, and `crates/server` (commands for the rules). **RFC**.
+
+**Needs first:** N-14. `TS.CREATERULE` isn't part of the Redis commands that were decided on, so plan for Nova's own
+command, and ask the owner before adding it.
+
+**Done when:**
+
+- For random input, a rollup has the same values as the same query over the raw points.
+- Points that arrive late correct the rollup within a documented window. Later ones are counted as a metric.
+- Raw points don't expire before they are in every rollup that needs them.
+- Averages of averages are right, because sums and counts are stored.
+- A crash at any step neither skips a period nor counts it twice.
+
+**Size:** Large. **Main risk:** Late points and replaced values. RFC 0002 defines what a query returns, and
+rollups have to match it.
+
+### N-24: Settings that are checked
+
+**Goal:** A wrong setting is reported before the server starts, and names of settings stay the same.
+
+**Closes:**
+
+- "Stable configuration schema and validation" (Milestone 10)
+
+**Changes:** `crates/server`: a new `config.rs` with what is now in `lib.rs` and `main.rs`.
+
+**Needs first:** Nothing technical. It moves code that N-15 and N-18 also change, so it comes after them.
+
+**Done when:**
+
+- A setting is declared once, and the file, the environment, the options, and the documentation follow from that.
+- Values that can't work, such as `max_connections = 0`, stop the server with the setting's name and its range.
+- Unknown environment variables that start with `NOVA_` are reported.
+- `nova-server check-config` checks a file without starting. Existing files still work.
+
+**Size:** Medium. **Main risk:** It touches code that everyone else adds to. Merge it quickly, and alone in
+`crates/server`.
+
+### N-25: Keep working when the disk is full or slow
+
+**Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
+clients.
+
+**Closes:**
+
+- "Disk-space watermarks and emergency backpressure" (Milestone 8)
+- "Compaction throttling and observable debt" (Milestone 8)
+- "Background worker scheduling isolated from foreground latency" (Milestone 3)
+
+**Changes:** `crates/engine` (`checkpoint.rs`, `merge_policy.rs`, `lib.rs`, `metrics.rs`), and metrics in
+`crates/server/src/monitor.rs`.
+
+**Needs first:** N-14, which adds more background work.
+
+**Done when:**
+
+- Free space is a metric. Below one limit a warning appears, and below a second one writes are refused with a code
+  of their own, while reads, expiry, and deletion continue.
+- Nova starts with a full disk, and can free space by expiry.
+- Merging has a limit on bytes per second, and the amount of work that waits is a metric.
+- On a slowed-down disk, the longest waits of writes with and without background work are measured and
+  published, as in RFC 0004.
+
+**Size:** Medium. **Main risk:** Slowing down merges too much lets the number of segments grow. Asking for free
+space needs a dependency, because Nova's own code doesn't use `unsafe`.
+
+### N-26: Back up and restore
+
+**Goal:** A running database can be copied, and the copy is known to work.
+
+**Closes:**
+
+- "Online backup and verified restore" (Milestone 10)
+- "Point-in-time recovery boundaries" (Milestone 10)
+
+**Changes:** New `backup.rs` in `crates/engine/src`, `crates/wal` (the time in log records), and subcommands in
+`crates/server`. **RFC**.
+
+**Needs first:** N-25, because a backup takes up disk space.
+
+**Done when:**
+
+- A backup of a server under load holds everything that was confirmed before it began, and passes a full check.
+- Writes and queries continue during a backup, with a measured effect.
+- A restore refuses a damaged or incomplete backup, and a directory that isn't empty.
+- With archived logs, a database can be restored to a chosen moment. The documentation says how exact this is.
+- CI backs up, restores, and compares in every run.
+
+**Size:** Large. **Main risk:** Files are deleted by checkpoints, merges, and expiry while they are copied.
+Segments never change, so holding on to them is enough, but logs need the same care.
+
+### N-27: Write and query over HTTP
+
+**Goal:** Any program that can send an HTTP request can write points and run queries.
+
+**Closes:**
+
+- "HTTP ingestion and query API" (Milestone 9)
+
+**Changes:** New `http.rs` in `crates/server/src`. The present `status.rs` can't read request bodies, so it either
+moves onto the same base or stays separate. **RFC**.
+
+**Needs first:** N-18 and N-24. Decision [8](#4-decisions-for-the-owner).
+
+**Done when:**
+
+- Points can be written and queries run with `curl`, and errors have the same codes as elsewhere.
+- Limits on queries, passwords, and memory apply as they do to other clients.
+- Bodies have a size limit, and slow clients are closed.
+- A write through HTTP is confirmed under the same durability rules.
+
+**Size:** Medium. **Main risk:** An HTTP library brings many dependencies, which Nova has avoided so far.
+
+### N-28: Receive data from Prometheus
+
+**Goal:** A Prometheus server can use Nova as its long-term storage.
+
+**Closes:**
+
+- "Prometheus remote write ingestion" (Milestone 9)
+
+**Changes:** New `crates/prometheus`, and one route in `crates/server/src/http.rs`.
+
+**Needs first:** N-27.
+
+**Done when:**
+
+- In CI, a real Prometheus sends its data to Nova, and the values match.
+- Restarting Nova loses nothing, because Prometheus repeats what wasn't confirmed.
+- Errors that can be repeated and those that can't have different status codes, or Prometheus would drop data or
+  repeat it forever.
+- Compressed input can't expand beyond a limit, and a fuzz target covers the decoder.
+
+**Size:** Medium. **Main risk:** Nova accepts 32 labels and 255 bytes for a value, and Prometheus can send more.
+A request larger than 16 KiB in the log is stored in parts, which is only safe because repeating it is.
+
+### N-29: Answer PromQL queries
+
+**Goal:** Dashboards made for Prometheus work with Nova, as far as a documented list says.
+
+**Closes:**
+
+- "PromQL-compatible query surface or a clearly documented supported subset" (Milestone 9)
+
+**Changes:** New `crates/promql`, which translates to `crates/query`, and routes in `crates/server/src/http.rs`.
+`crates/query` needs arithmetic between series. **RFC**.
+
+**Needs first:** N-20 and N-27, and decision [7](#4-decisions-for-the-owner).
+
+**Done when:**
+
+- The supported functions are listed, and anything else is refused by name. Nothing is approximated silently.
+- For every supported function, a real Prometheus and Nova give the same answers to the same data.
+- The limits on queries apply.
+- The Prometheus paths for queries, labels, and series work.
+
+**Size:** Large. **Main risk:** PromQL estimates rates up to the edges of a window, and Nova's `RATE` doesn't. The
+two need separate functions.
+
+### N-30: Show Nova in Grafana
+
+**Goal:** A user sees a chart of Nova's data in Grafana within minutes.
+
+**Closes:**
+
+- "Grafana data-source integration" (Milestone 9)
+
+**Changes:** New `deploy/grafana` with the settings and a dashboard, and the Compose example.
+
+**Needs first:** N-29. Grafana's own Prometheus data source then works without a plugin.
+
+**Done when:**
+
+- `docker compose up` shows a dashboard with data, and CI checks its queries.
+- A second dashboard shows Nova's own metrics.
+
+**Size:** Small. **Main risk:** Grafana can send queries outside the supported part of PromQL.
+
+There is also a Redis data source for Grafana that uses `TS.*` commands. Try it once N-15 is done. If it still
+works and is maintained, Nova has a chart much earlier.
+
+### N-31: Check and repair segments
+
+**Goal:** An operator can see what is wrong with a damaged database and save everything that is intact.
+
+**Closes:**
+
+- "Segment inspection and repair CLI" (Milestone 4)
+
+**Changes:** New `repair.rs` in `crates/storage/src`, `crates/engine` (a function next to `repair_logs`), and
+`repair_command.rs` and `main.rs` in `crates/server/src`.
+
+**Needs first:** Nothing. `verify_segment` already finds damaged blocks.
+
+**Done when:**
+
+- A command lists segments with their series, points, times, and sizes, without changing anything.
+- `repair` reports damaged blocks and, with `--apply`, writes new segments without them. Originals are kept.
+- It says which series and times are lost, and which earlier values become visible again.
+- Damage at every byte of a test segment is either repaired or clearly refused.
+
+**Size:** Medium. **Main risk:** Leaving out a damaged block can bring back older values. The order of segments
+must not change.
+
+### N-32: Close the gaps in testing
+
+**Goal:** Every parser and file format is tested with random and damaged input, automatically.
+
+**Closes:**
+
+- "Code coverage reporting with meaningful thresholds for storage and recovery code" (Milestone 0)
+- "Property-based tests for parsers and persistent formats" (Milestone 0)
+- "Fuzz targets for protocol, WAL, segment, and snapshot decoders" (Milestone 0)
+- "Sanitizer and Miri jobs for critical unsafe-free code paths" (Milestone 0)
+- "Flamegraph and allocation profiling scripts" (Milestone 2)
+
+**Changes:** `fuzz/`, `.github/workflows/ci.yml` and `scheduled.yml`, new test files in `crates/wal/tests`,
+`crates/index/tests`, and `crates/storage/tests`, and results in `benchmarks/`. No product code, except to fix what
+is found.
+
+**Needs first:** Nothing.
+
+**Done when:**
+
+- Fuzz targets exist for segments, the manifest, and index snapshots, and correct checksums let them reach the
+  code behind.
+- All targets have run once on GitHub, and what they found is fixed.
+- Random logs, manifests, and snapshots survive being written and read.
+- CI fails if the coverage of `wal`, `storage`, or the engine's checkpoints falls below its present value.
+- Miri runs on `compression`, `index`, and `types`, and a sanitizer runs on the tests that use threads.
+- Both profiling scripts were run once, and the results are in the repository.
+
+**Size:** Medium. **Main risk:** Slow or unreliable checks in CI. Anything above a few minutes belongs in the
+weekly run. On the shared 16 GB machine, only run single test files, and leave the rest to GitHub.
+
+### N-33: Segment format, version 2
+
+**Goal:** Files are smaller, and sums and averages don't have to read every point.
+
+**Closes:**
+
+- "Dictionary encoding for repeated labels and metadata" (Milestone 5, `[~]`)
+- "Optional LZ4/Zstandard compression for appropriate blocks" (Milestone 5, `[~]`)
+- "Aggregate pushdown into segment scans" (Milestone 7)
+
+**Changes:** `crates/storage` (`index.rs`, `segment.rs`, `segment_writer.rs`, `merge.rs`), `crates/compression`,
+and the statistics in `crates/engine/src/view.rs`. **RFC**: it raises the version of the segment format.
+
+**Needs first:** N-14, in case expiry changes the format too, and N-31, so that new files can be checked.
+Every reason to change the format should be collected first, because version 1 has to stay readable.
+
+**Done when:**
+
+- Files of version 1 open, and are rewritten as they are merged. A golden file of version 2 is checked in.
+- Names and labels are stored once per file, and compressed where that makes them smaller.
+- `SUM`, `AVG`, and `LAST 1` use stored values, with the order of additions that RFC 0002 defines.
+- The size of files, the memory for their indexes, and the time of queries are published before and after.
+- Corruption tests and the fuzz target cover the new version.
+
+**Size:** Large. **Main risk:** Two formats to support for a long time, and sums whose last digits differ from
+those of a full read.
+
+### N-34: Faster reads
+
+**Goal:** Reading history uses less memory and time, and measurements show which methods are worth it.
+
+**Closes:**
+
+- "Memory-mapped or buffered historical reads selected through benchmarks" (Milestone 4)
+- "Zero-copy or low-copy decoding interfaces" (Milestone 5, `[~]`)
+- "Compression-aware scans" (Milestone 7)
+- "Vectorized/SIMD execution where benchmarks justify it" (Milestone 7)
+
+**Changes:** `crates/storage/src/segment.rs`, `crates/compression`, `crates/query`, the reader in
+`crates/engine/src/view.rs`, and new benchmarks.
+
+**Needs first:** N-33, since it changes what is read.
+
+**Done when:**
+
+- A benchmark compares ways to read files, and a decision record states the result. Memory mapping needs `unsafe`
+  code, which Nova forbids, so it would need a very clear advantage.
+- Decoding reuses its buffers. The functions for that exist but are only used by benchmarks.
+- Runs of equal values are added up without being unpacked.
+- Loops are written so that the compiler can use wide instructions. More than that only follows a measurement.
+- Results stay the same as those of the reference executor.
+
+**Size:** Medium. **Main risk:** Complicated code for small gains. A result of "not worth it" closes an item too,
+if it is measured and written down.
+
+### N-35: Store the index
+
+**Goal:** A series keeps its number for good, and a restart with many series is fast.
+
+**Closes:**
+
+- "Stable internal series IDs" (Milestone 6, `[~]`)
+- "Index persistence and recovery" (Milestone 6)
+
+**Changes:** `crates/engine` (`lib.rs`, `checkpoint.rs`), `crates/index/src/snapshot.rs`, and the manifest in
+`crates/storage`. **RFC**.
+
+**Needs first:** N-19, because deletion and expiry decide when a number is given up.
+
+**Done when:**
+
+- IDs are the same after a restart and after a crash at every step, and are never used for another series.
+- Nothing stored refers to an ID that isn't safely stored itself.
+- A damaged or missing index file is rebuilt from the segments, with a warning.
+- The start with 1,000,000 series is measured before and after.
+
+**Size:** Large. **Main risk:** Two records of which series exist that can contradict each other. First measure
+how long a restart takes today. If it is short, the only strong reason is a smaller replication stream.
+
+### N-36: Preview and record administrative commands
+
+**Goal:** An operator can see what a command would remove before it does, and who ran it afterwards.
+
+**Closes:**
+
+- "Administrative dry-run and explain commands" (Milestone 8)
+- "Audit logging for administrative actions" (Milestone 10)
+
+**Changes:** `crates/server` (a new `admin.rs`), `crates/protocol`, and functions without side effects in
+`crates/engine`.
+
+**Needs first:** N-18 for who is asking, and N-14, N-19, N-25, and N-26 for what there is to preview.
+
+**Done when:**
+
+- Expiry, deletion, and merging can be previewed, with the files, points, and bytes concerned.
+- The preview uses the same code as the real run, and a test compares the two.
+- Changes to rules and users, deletions, backups, and repairs are recorded with the time, user, and address.
+- The record holds no passwords, and its size is limited.
+
+**Size:** Medium. **Main risk:** A preview that differs from what happens, because data changed in between.
+
+### N-37: Protocol versions
+
+**Goal:** Clients can find out what a server supports, and know what won't change. This is about Nova's own text
+protocol first, and RESP second.
+
+**Closes:**
+
+- "Versioned native protocol with capability negotiation" (Milestone 9)
+- "Stable protocol and client compatibility policy" (Milestone 13)
+
+**Changes:** `crates/protocol`, `crates/server`, a new policy in `docs/policies`, and the tests in `clients/`.
+**RFC**.
+
+**Needs first:** N-17 and N-27, so that the promise covers what people use.
+
+**Done when:**
+
+- A command of Nova's own protocol reports its version and a list of features, and refuses a version it doesn't know.
+  `HELLO` does the same for Redis clients.
+- The policy says which parts are stable, and for how long an old client keeps working.
+- CI runs the client tests of the last release against the new server.
+
+**Size:** Medium. **Main risk:** Promising too much too early. Until 1.0, the promise should be short.
+
+A binary protocol isn't planned. Reading a one-point write takes 82 ns, and storing it durably about 5 ms, so the text
+isn't what limits writes. Only a measurement that shows otherwise should change this.
+
+### N-38: Upgrades and format promises
+
+**Goal:** Users know that a new version opens their data, and how to go back.
+
+**Closes:**
+
+- "Upgrade, downgrade, and rollback procedures" (Milestone 10)
+- "Storage migration tooling" (Milestone 10)
+- "Stable storage format and published compatibility window" (Milestone 13)
+- "Semantic versioning and deprecation policy" (Milestone 13)
+
+**Changes:** New policy and guide in `docs/`, a `nova-server migrate` command, `crates/storage`, golden files, and
+CI.
+
+**Needs first:** N-33 and N-35, which change formats, and N-37.
+
+**Done when:**
+
+- CI opens a database of every earlier release that the policy covers, and compares its contents.
+- Opening a database with a newer format is refused with the version that is needed. Today, an earlier version
+  can call such a log damaged.
+- `migrate` rewrites all files in the newest format, can be interrupted, and shows what it would do.
+- Going back is tested for one version, with a backup where the format changed.
+
+**Size:** Medium. **Main risk:** Declaring the format stable before enough people have used it. The text can be
+ready before, and take effect with 1.0.
+
+### N-39: Cause failures on purpose
+
+**Goal:** Nova's behavior under failure is tested all the time, and not only described.
+
+**Closes:**
+
+- "Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults" (Milestone 10)
+- "Recovery, backup, upgrade, and fault-injection suites passing continuously" (Milestone 13)
+
+**Changes:** Tests in `crates/engine` and `crates/server`, a new `tests/faults` with containers, and the scheduled
+workflow.
+
+**Needs first:** N-12, whose tools it extends, N-26, and N-38.
+
+**Done when:**
+
+- Each of the five kinds of failure has a test on Linux that checks what clients see and what is stored.
+- A clock that jumps forward doesn't make fresh data expire. This one matters most, because expiry trusts the clock.
+- Losing power is simulated for checkpoints, merges, expiry, deletion, and backups.
+- All suites run every week, and a failure opens an issue.
+
+**Size:** Large. **Main risk:** Tests that fail at random and are then ignored.
+
+### N-40: Guides for operators and users
+
+**Goal:** Someone can plan, run, and repair Nova with the documentation alone.
+
+**Closes:**
+
+- "Capacity-planning guide and production runbooks" (Milestone 10)
+- "Complete operator, architecture, client, and contributor documentation" (Milestone 13)
+
+**Changes:** New `docs/guides`, `README.md`, and `ARCHITECTURE.md`.
+
+**Needs first:** N-26 and N-38, or much of it would have to be written twice.
+
+**Done when:**
+
+- The guide to capacity gives memory and disk for a number of series and points, from published measurements.
+- There is a page for each problem that `/status` and the metrics can show, and each was followed once.
+- Commands and settings have a complete reference, which CI compares with the code.
+
+**Size:** Medium. **Main risk:** Documentation that falls behind. Examples have to run in CI.
+
+### N-41: The replication stream
+
+**Goal:** There is a numbered stream of all changes that another server can follow.
+
+**Closes:**
+
+- "Ordered replication log with monotonic offsets" (Milestone 11)
+- "Cross-version replication compatibility" (Milestone 11)
+
+**Changes:** `crates/replication`, which now only has a number type, and `crates/wal` for reading a log while it
+is written. **RFC** for all of replication, N-41 to N-44.
+
+**Needs first:** N-19 and N-26, so that the log has all its kinds of records, and decision
+[6](#4-decisions-for-the-owner).
+
+**Done when:**
+
+- Every confirmed write, deletion, and change of rules has a position, also across log files and restarts.
+- A write that was rolled back never appears in the stream.
+- Two versions agree on what both understand when they connect, or refuse with a clear message.
+- The stream can be read from any position that is still kept, and reports when it isn't.
+- Tests run without a network, and a fuzz target covers the messages.
+
+**Size:** Large. **Main risk:** Logs are deleted as soon as their data is in segments. A replica that is behind
+needs them for longer, which uses disk space and needs a limit.
+
+### N-42: Copy a database to a replica
+
+**Goal:** A second server gets a full copy of the first and then follows it, also after interruptions.
+
+**Closes:**
+
+- "Full snapshot plus incremental catch-up" (Milestone 11)
+- "Primary-to-replica streaming" (Milestone 11)
+- "Reconnect and partial resynchronization" (Milestone 11)
+
+**Changes:** `crates/replication`, `crates/engine`, and `crates/server`.
+
+**Needs first:** N-41, and the passwords and encryption of N-18. The copy uses what N-26 built.
+
+**Done when:**
+
+- After random writes, deletions, disconnections, and kills of either server, both hold the same points.
+- A short interruption only transfers what was missed. A long one starts a new copy by itself.
+- Writes on the first server don't wait for the replica, however slow it is.
+- The space for logs that are kept for replicas has a limit.
+
+**Size:** Large. **Main risk:** Merging and expiry on both sides. A replica should run its own, and still give
+the same answers.
+
+### N-43: Read from replicas
+
+**Goal:** Queries can be spread over replicas, and everyone can see how current they are.
+
+**Closes:**
+
+- "Read-only replicas and documented consistency" (Milestone 11)
+- "Replica lag, health, and durability metrics" (Milestone 11)
+
+**Changes:** `crates/server` (`monitor.rs` and the handling of commands), and the documentation.
+
+**Needs first:** N-42.
+
+**Done when:**
+
+- A replica refuses writes with a code that names the first server.
+- The distance in writes and in seconds is a metric on both, and correct while nothing is written.
+- `/ready` can require a replica to be close enough.
+- The documentation says what a client can see after its own write, with a test for each statement.
+
+**Size:** Medium. **Main risk:** Promising more than a delayed copy can give.
+
+### N-44: Promote a replica
+
+**Goal:** An operator can turn a replica into the main server without two of them accepting writes.
+
+**Closes:**
+
+- "Manual promotion with fencing" (Milestone 11)
+- "Split-brain prevention" (Milestone 11)
+
+**Changes:** `crates/replication`, `crates/engine` (a stored number that rises with each promotion), and
+`crates/server`.
+
+**Needs first:** N-43.
+
+**Done when:**
+
+- A server that was replaced refuses writes as soon as it learns of its successor, also after a restart.
+- What an old server confirmed and the new one lacks is kept in a file and reported, never dropped silently.
+- The documentation says how much can be lost in each durability mode.
+- A test with interrupted connections between all servers checks these statements.
+
+**Size:** Large. **Main risk:** With two servers, one that is cut off can't know that it was replaced. The
+documentation has to say so, and how an operator makes sure.
+
+### N-45: Decide how failover should work
+
+**Goal:** There is a reviewed design for automatic failover before anyone builds it.
+
+**Closes:**
+
+- "Automated failover design and failure model" (Milestone 11)
+- "Evaluate Raft or another consensus mechanism for metadata and failover coordination" (Milestone 12)
+
+**Changes:** An RFC, and nothing else. Building it would be a new issue.
+
+**Needs first:** N-41.
+
+**Done when:**
+
+- The RFC lists the failures it covers and those it doesn't.
+- It compares a separate watcher as in Redis Sentinel, Raft, and leaving the decision to other tools.
+- It recommends one, with what it costs to run.
+
+**Size:** Small. **Main risk:** Designing for a cluster that nobody has asked for.
+
+### N-46: Move old data to object storage
+
+**Goal:** Old segments can live in cheap storage such as S3, and stay readable.
+
+**Closes:**
+
+- "Local SSD to object-storage tiering" (Milestone 12)
+- "Object immutability, checksums, caching, and lifecycle rules" (Milestone 12)
+
+**Changes:** `crates/storage` (where a segment is read from, and the manifest) and `crates/engine`. **RFC**.
+
+**Needs first:** N-33 and N-38.
+
+**Done when:**
+
+- With an S3-compatible server in a container, queries give the same results over local and remote segments.
+- A crash at any step of a move loses nothing and leaves no file that is never removed.
+- A missing, damaged, or slow object leads to an error or a wait with a limit, and never to missing points.
+- Local copies are limited in size, and expiry deletes remote files too.
+
+**Size:** Large. **Main risk:** Slow reads, and a large library for access to object storage. It is last because
+nobody has more data than a disk holds yet.
+
+## 3. Build waves
+
+At most three agents work at once, including the session on `dev`. Each has a lane, and the lanes exist because
+of which files are shared:
+
+- **Engine lane:** whoever changes `crates/engine`, the log, or the manifest. Only one agent at a time.
+- **Server lane:** whoever changes `crates/server` or `crates/protocol`. Only one agent at a time.
+- **Separate lane:** new directories, new crates, and crates that nobody else is changing.
+
+| Wave | Engine lane | Server lane | Separate lane |
+| --- | --- | --- | --- |
+| **1, now** | N-14 expiry (taken) | used by N-14 | N-16 packages, N-32 testing gaps |
+| **2** | free | N-15 Redis clients (taken) | N-31 segment check, tests for N-17 |
+| **3** | free | N-18 passwords | N-23 `nova-cli` (taken), N-17 other languages |
+| | **First version to try** | | |
+| **4** | N-12 crash matrix (taken) | N-24 settings | N-21 Rust client |
+| **5** | N-19 delete | N-27 HTTP | free |
+| **6** | used by N-20 | N-20 see and limit | N-33 segment format 2 |
+| **7** | N-22 rollups | N-28 Prometheus | N-34 faster reads |
+| **8** | N-25 full or slow disk | N-29 PromQL | free |
+| **9** | N-26 backup | N-37 protocol versions | N-30 Grafana |
+| **10** | N-35 store the index | N-36 preview and record | N-41 replication stream |
+| **11** | N-42 replica | used by N-42 | N-45 failover design |
+| **12** | used by N-43 | N-43 read from replicas | N-38 upgrades |
+| **13** | N-44 promotion | used by N-44 | N-39 failures, then N-40 guides |
+| **14** | N-46 object storage | free | free |
+
+A wave doesn't have to end everywhere before the next begins. An agent can go on when what its issue needs is
+merged and its lane is free.
+
+**Where lanes touch**
+
+- **N-17** can write its tests in wave 2, against the RFC of N-15, and run them on that branch. It ends in wave 3.
+- **N-18 and N-23** (wave 3) both change `crates/cli`. N-18 only adds a way to give a password, and leaves the rest to
+  N-23.
+- **N-31 and N-15** (wave 2) both change `crates/server/src/main.rs`. N-31 only adds to the `repair` command, and is
+  merged second. It also adds one function to the engine, which is free then.
+- **N-19, N-22, and N-26** each add commands. The engine part comes first. The few lines in `crates/protocol` and
+  `crates/server` are added at the end, after the issue in the server lane is merged.
+- **N-33 and N-34** change one function in `crates/engine/src/view.rs`. That change is a pull request of its own.
+- **N-22 and N-34** (wave 7) both change `crates/query`. N-22 only adds functions, and is merged second.
+- **N-41** reads the log, which belongs to the engine lane. It only adds a way to read, and doesn't change how
+  anything is written.
+- **Two issues in one field** have an agent each in waves 1 to 3, because another lane is free or used by the same
+  session. In wave 13, one agent does both, one after the other.
+- **Empty fields** in waves 5 and 8 are room for what the first users report.
+
+**File formats must change in this order,** so that each version is released and tested before the next:
+
+| Order | Issue | What it changes |
+| ---: | --- | --- |
+| 1 | N-14 | Stored retention rules, and perhaps the manifest |
+| 2 | N-19 | A new kind of log record, and deletions in the manifest |
+| 3 | N-33 | Segments, version 2 |
+| 4 | N-22 | Stored rollup rules |
+| 5 | N-26 | The time in log records |
+| 6 | N-35 | The index file, listed in the manifest |
+| 7 | N-46 | The location of segments in the manifest |
+
+**On the shared machine,** only one agent builds or tests at a time. The others write code and run the test of a
+single file. GitHub runs the full checks. Nobody leaves a server running.
+
+## 4. Decisions for the owner
+
+**Already decided,** and not open any more:
+
+- The next three steps, in this order: expiry (N-14), Redis clients (N-15), and `nova-cli` (N-23).
+- How far Redis support goes. [N-15](#n-15-redis-clients-can-connect) has the list.
+- Nova's own text protocol stays the main one, with Redis support next to it. There is no binary protocol unless
+  measurements show that the text limits Nova.
+
+Of the open decisions, 1 to 5 are needed before the first version. The others can wait until the issue that needs
+them.
+
+**1. What is a Redis key in Nova, and what happens when a timestamp is written twice?** (N-15)
+
+In Redis, a key names one series, and labels only describe it. In Nova, the name and the labels together are the
+identity. Recommendation: a key is the metric name, and may contain labels in Nova's own form, such as
+`temperature{room="kitchen"}`. Labels that are given with `TS.CREATE` are stored as a description of that key, and
+used for filters. This needs a small stored table, and N-14's file for rules is a good place for it. Nova's names
+allow letters, digits, `_`, `-`, `.`, and `:`, so most Redis keys work unchanged.
+
+Writing the same timestamp twice is an error in Redis by default, and replaces the value in Nova. Recommendation: keep
+Nova's rule, since it makes repeating a write safe, and document the difference.
+
+**2. Which languages come first?** (N-17)
+
+Existing Redis clients will connect, so every language has a first client without new code. Recommendation: test and
+describe all four, and write a small package for Python first, because sensors, finance, and machine learning mostly
+use it. TypeScript comes next. Go and Java get a package when people ask.
+
+**3. What is the first release called, and where is it published?** (N-16)
+
+Recommendation: version 0.1.0, described as a preview that shouldn't hold the only copy of anything. Publish on
+GitHub and in GitHub's container registry, which need no new account. Wait with crates.io and PyPI: `nova-cli` is
+taken on both and `nova-client` on PyPI. `nova-tsdb` was free on both on 2026-12-13. The owner has to create any
+accounts and publish under them.
+
+**4. Is an unsafe setting ever the default?** (N-15, N-18)
+
+Recommendation: no. Writes are on disk before they are confirmed, and the server doesn't listen to other machines
+without a password. Benchmarks against Redis will then look slower, so publish them with the equivalent Redis
+settings.
+
+**5. Does the crash matrix have to be finished before the first release?** (N-12)
+
+It comes after `nova-cli`, and so after the first version in this plan. Recommendation: don't wait for it, because that
+version is a preview, and existing tests already kill servers during writes, checkpoints, and merges. If it finds
+something that loses confirmed writes, fix that and publish again before anything else.
+
+**6. How should replication behave?** (N-41 to N-45)
+
+Recommendation: as in Redis. One server takes writes and doesn't wait for replicas. Replicas can be read and may
+be slightly behind. An operator decides when to promote one. A command to wait for a number of replicas can come
+later. This is the smallest design that protects against losing a machine, at the price that the last moments
+before a failure can be lost. Automatic failover is designed (N-45) but not built until someone needs it.
+
+**7. How much of PromQL?** (N-29)
+
+Recommendation: a documented part that covers common dashboards: selecting by labels, `rate`, `increase`, the
+`*_over_time` functions, `sum`, `avg`, `min`, `max`, and `count` with `by` and `without`, and arithmetic with
+numbers. Leave out subqueries and joins at first.
+
+**8. Are larger dependencies acceptable?** (N-18, N-27, N-28)
+
+Recommendation: yes for encryption and HTTP, where writing our own would be the greater risk, and only as options
+that can be left out of a build. The [policy](policies/dependencies.md) leaves licenses to a maintainer.
+`rustls` needs a cryptography library, and both usual ones include code under the ISC license. The common library
+for Prometheus's compression, `snap`, is under BSD-3-Clause. Both licenses are permissive, but neither is in
+`deny.toml` yet.
+
+**9. Who else can maintain Nova?**
+
+One person can merge, release, and answer security reports today. Recommendation: invite a second person once
+someone contributes regularly. Until then, RFCs that wait for the owner are the narrowest point of this plan, so
+set aside time for them, above all for N-15, N-18, N-19, and N-33.
+
+## 5. Not yet
+
+These 15 items can't be finished by writing code now. Each has a reason, and what would change that.
+
+| Item | Milestone | Why not yet | When |
+| --- | ---: | --- | --- |
+| "Soak tests lasting hours and days" | 2 | Needs a machine that runs for days without other work | With a rented or donated server |
+| "Per-tenant quotas and resource isolation where multi-tenancy is enabled" | 10 | Nova has no tenants, and nobody has asked for them | When a user wants to share one server between customers |
+| "Kubernetes manifests, Helm chart, and operator only after process semantics stabilize" | 10 | The item itself says to wait. An operator also needs failover | After N-44, when users run Nova on Kubernetes |
+| "Release candidates and long-running upgrade tests" | 10 | Needs several releases and days of running | From the second release on |
+| "Deterministic series-based partitioning" | 12 | One machine is enough for now, and splitting one machine's log made synchronized writes about three times slower | When a user outgrows one machine |
+| "Cluster metadata and membership model" | 12 | Same, and it follows N-45 | With partitioning |
+| "Rebalancing without unbounded ingestion pauses" | 12 | Same. Believable tests need several machines | With partitioning |
+| "Query fan-out, partial failure, and result merging" | 12 | Same | With partitioning |
+| "Tenant-aware placement and quotas" | 12 | Needs both tenants and a cluster | After both |
+| "Disaster recovery across failure domains" | 12 | Needs machines in several places, which cost money | After N-44 and N-46 |
+| "Multi-region architecture only with explicit latency and consistency tradeoffs" | 12 | Needs several regions, and users who can say what they would give up | After 1.0 |
+| "At least one production-proven deployment profile" | 13 | Only a real user can provide this | When someone has run Nova for months |
+| "Published performance results and honest comparison methodology" | 13 | Needs a controlled machine. A laptop in normal use varies too much | With a dedicated server. A comparison with RedisTimeSeries on the laptop can be published sooner if it is labeled as that |
+| "Security review of exposed and persistent-format surfaces" | 13 | Needs an independent expert, which costs money or goodwill | After N-18 and N-27, before 1.0 |
+| "Governance and maintainer succession documented" | 13 | There is nobody yet who could take over | With a second maintainer |
+
+## 6. The first version to try
+
+People will try Nova if this works in five minutes, on a machine that has only Docker and Python:
+
+1. Start Nova with one command.
+2. Connect with the Redis client they already use.
+3. Write points with a retention period, and read them by label.
+4. Stop and start it, and find everything still there.
+
+**This takes five issues:**
+
+| Order | Issue | What is needed of it |
+| ---: | --- | --- |
+| 1 | N-14 Data expires | All of it |
+| 2 | N-15 Redis clients can connect | All of it, including many commands at once |
+| 3 | N-18 Passwords and encryption | Only the first pull request: a password, and no open port without one |
+| 4 | N-17 Other languages | Only the tests and guide for Python and TypeScript |
+| 5 | N-16 Install in one step | Building can start now, and publishing is the last step |
+
+N-14, N-15, and N-18 have to follow each other, because each changes the server. That is the shortest possible
+path, and more agents don't shorten it. N-16 and N-17 run next to them. Waves 1 to 3 therefore lead to this version.
+
+**Good to have, but not required:** N-32 and N-31, because they find and explain damage before strangers do, and the
+upgrade of `nova-cli` (N-23), which is what many people will see first. N-23 runs next to N-18, so it doesn't make
+the path longer. If it isn't complete by then, publish with the parts that are.
+
+**Left out on purpose:** deletion, rollups, HTTP, Prometheus, Grafana, and replicas. The first people to try Nova
+should tell us which of these they miss. The waves after that can be changed by what they say.
+
+**Before the tag:** everything in the [release checklist](policies/releases.md#checklist), a first run of all fuzz
+targets, and a sentence in the README that this is a preview.
+
+## 7. How this was checked
+
+A script read every list item of `ROADMAP.md` after the status legend and joined lines that were wrapped. It then
+collected every quoted item under "Closes" in section 2 and in the table of section 5, and compared the two lists.
+
+- 161 items: 79 marked as finished, 75 as open, and 7 as `[~]`. Without the two that N-11 closes, 80 are open.
+- All 80 appear exactly once, word for word: 65 in issues and 15 in section 5. None is missing or repeated, and
+  nothing is quoted that isn't an open item.
+- The table in section 1 and the number of items for each issue in section 2 match these lists.
+
+What exists in the code was checked by reading and searching it at the commit named above. Nothing was built, run,
+or measured for this plan, so speeds quoted here come from results that were already published. The behavior
+described for N-11, and the result about four logs, come from the session that is working on them.
+
+## 8. Suggested edits to the roadmaps
+
+Another session is changing both files, so these are only suggestions.
+
+**`ROADMAP.md`**
+
+1. Mark the two items of N-11 as finished when it is merged.
+2. Extend the explanation of `[ ]` or add a mark for "partly done". Ten items are, as section 1 shows.
+3. Change "Aggregate pushdown into segment scans" to say that `min`, `max`, and `count` already work that way.
+4. Change "Go, Python, Java, and TypeScript clients based on demonstrated demand" to "Tested support for existing
+   Redis clients in Go, Python, Java, and TypeScript, and packages where there is demand". As it stands, nobody can
+   tell when it is done.
+5. Add to "Versioned native protocol with capability negotiation" that this is the text protocol, and that a binary one
+   depends on measurements.
+6. Merge "Tenant-aware placement and quotas" with the tenant item of Milestone 10, or say how they differ.
+7. Add the features that Redis users expect and that no item names: many commands at once on one connection,
+   deleting a time range, and selecting series by labels alone.
+8. Add items for the upgrade of `nova-cli` (N-23), for example to Milestone 9. They are new, and not part of the 161
+   items that are counted here:
+   - Completion, hints, and automatic reconnection in `nova-cli`
+   - Live views of the server and of a metric, and a latency test
+   - Charts in the terminal, and relative times such as `-1h`
+   - Output as a table, JSON, or CSV
+9. Change the item about RESP3 to name what was decided: RESP for Nova's own commands, and the most used time-series
+   commands of Redis.
+10. Link to this plan.
+
+**`docs/INTERNAL_ROADMAP.md`**
+
+1. Update "Path to 50%": 81 of 161 is the half that the plan aimed for.
+2. Set Milestone 3 to 9 of 11 when N-11 is merged.
+3. Add N-14 to N-46, or a link to section 2, and mark N-14, N-15, and N-23 as taken, in this order.
+4. Remove from the list of what is still open from N-01 to N-13 what has moved: fuzz targets, the coverage
+   threshold, and first runs (N-32), a command for metrics and labels (N-20), and sums in blocks (N-33).
+
+**Other files:**
+
+1. `examples/README.md` lists planned examples and has none. N-17 and N-21 should add the first ones there.
+2. `ARCHITECTURE.md` names Zstandard nowhere but the roadmap does. Only LZ4 is built. Decide in N-33 whether a
+   second method is worth it.

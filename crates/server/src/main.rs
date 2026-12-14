@@ -4,12 +4,12 @@ use std::{future::Future, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use nova_engine::Engine;
+use nova_engine::{Durability, Engine};
 use nova_server::{
     Monitor, ServerConfigOverrides, load_server_config, print_banner, serve_monitored, serve_status,
 };
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -30,6 +30,15 @@ struct Arguments {
     /// default. Anyone who can reach it can read them.
     #[arg(long)]
     status_listen: Option<String>,
+    /// When writes are acknowledged: after a disk synchronization each (always), after one that they
+    /// share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged
+    /// writes.
+    #[arg(long)]
+    durability: Option<Durability>,
+    /// How far back the writes can go that are lost with the power if the durability is unsafe, in
+    /// milliseconds.
+    #[arg(long)]
+    max_unsynced_ms: Option<u64>,
     /// Maximum number of concurrently active TCP connections.
     #[arg(long)]
     max_connections: Option<usize>,
@@ -109,6 +118,8 @@ async fn main() -> anyhow::Result<ExitCode> {
             data_dir: arguments.data_dir,
             status_listen: arguments.status_listen,
             no_banner: arguments.no_banner.then_some(true),
+            durability: arguments.durability,
+            max_unsynced_ms: arguments.max_unsynced_ms,
             max_connections: arguments.max_connections,
             max_request_bytes: arguments.max_request_bytes,
             client_idle_timeout_ms: arguments.client_idle_timeout_ms,
@@ -139,20 +150,25 @@ async fn main() -> anyhow::Result<ExitCode> {
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
-    let engine =
-        Engine::open_with_limits(&config.data_dir, config.engine_limits).map_err(|error| {
-            let damaged = error.is_log_damage();
-            let error = anyhow::Error::new(error).context("failed to open Nova engine");
-            if damaged {
-                error.context(format!(
-                    "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
+    if config.engine.durability == Durability::Unsafe {
+        warn!(
+            max_unsynced = ?config.engine.max_unsynced,
+            "the durability is unsafe: if this machine loses power, acknowledged writes are lost"
+        );
+    }
+    let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
+        let damaged = error.is_log_damage();
+        let error = anyhow::Error::new(error).context("failed to open Nova engine");
+        if damaged {
+            error.context(format!(
+                "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
                  recovered",
-                    config.data_dir.display()
-                ))
-            } else {
-                error
-            }
-        })?;
+                config.data_dir.display()
+            ))
+        } else {
+            error
+        }
+    })?;
     let engine = Arc::new(engine);
     let listener = bind(&config.listen).await?;
     let address = listener

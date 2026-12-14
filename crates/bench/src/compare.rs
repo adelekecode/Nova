@@ -32,6 +32,13 @@ pub fn compare(baseline: &Path, candidate: &Path, threshold: f64) -> anyhow::Res
         eprintln!("warning: the results come from different kinds of machines");
     }
 
+    if (&baseline.durability, baseline.shards) != (&candidate.durability, candidate.shards) {
+        eprintln!(
+            "warning: the servers worked differently: {}, {} shard(s); {}, {} shard(s)",
+            baseline.durability, baseline.shards, candidate.durability, candidate.shards
+        );
+    }
+
     let changes = changes(&baseline, &candidate, threshold)?;
     println!(
         "{:<30} {:<14} {:>12} {:>12}",

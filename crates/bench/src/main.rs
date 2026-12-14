@@ -20,7 +20,7 @@ use clap::{Args, Parser, Subcommand, value_parser};
 use client::{ServerInfo, server_info};
 use dataset::{Dataset, Order};
 use load::{Scenario, Workload};
-use local_server::LocalServer;
+use local_server::{LocalServer, ServerSettings};
 use report::{Report, ScenarioResult, ServerUsage};
 
 #[derive(Debug, Parser)]
@@ -55,15 +55,21 @@ enum Command {
     },
     /// Run the temporary server that a benchmark measures.
     #[command(hide = true)]
-    Serve { data_directory: PathBuf },
+    Serve {
+        data_directory: PathBuf,
+        #[command(flatten)]
+        settings: ServerSettings,
+    },
 }
 
 #[derive(Debug, Args)]
 struct LoadArguments {
     /// Benchmark a running server instead of a temporary one. This writes generated metrics to its
     /// database.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards"])]
     address: Option<SocketAddr>,
+    #[command(flatten)]
+    server: ServerSettings,
     /// Where to create temporary databases. Must be on the storage device being measured.
     #[arg(long, default_value = "target/nova-bench")]
     data_dir: PathBuf,
@@ -126,8 +132,11 @@ async fn main() -> anyhow::Result<ExitCode> {
             candidate,
             threshold,
         }) => compare::compare(&baseline, &candidate, threshold),
-        Some(Command::Serve { data_directory }) => {
-            local_server::serve(&data_directory).await?;
+        Some(Command::Serve {
+            data_directory,
+            settings,
+        }) => {
+            local_server::serve(&data_directory, settings).await?;
             Ok(ExitCode::SUCCESS)
         }
         None => {
@@ -167,15 +176,20 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
             };
             let (server, result) = match arguments.address {
                 Some(address) => {
-                    let (result, _) = load::run(address, scenario).await?;
-                    (server_info(address).await?, result)
+                    let (result, _) = load::run(&[address], scenario).await?;
+                    (server_info(&[address]).await?, result)
                 }
                 // A fresh database per scenario keeps earlier runs from affecting later ones.
                 None => run_on_new_server(&arguments, scenario).await?,
             };
 
             let report = report.get_or_insert_with(|| {
-                let report = Report::new(server.build, arguments.seconds, arguments.workload());
+                let report = Report::new(
+                    server.build,
+                    arguments.address.is_none().then_some(arguments.server),
+                    arguments.seconds,
+                    arguments.workload(),
+                );
                 report.print_header();
                 report
             });
@@ -198,17 +212,17 @@ async fn run_on_new_server(
     arguments: &LoadArguments,
     scenario: Scenario,
 ) -> anyhow::Result<(ServerInfo, ScenarioResult)> {
-    let mut server = LocalServer::start(&arguments.data_dir)?;
-    let (mut result, acknowledged) = load::run(server.address(), scenario).await?;
+    let mut server = LocalServer::start(&arguments.data_dir, arguments.server)?;
+    let (mut result, acknowledged) = load::run(server.addresses(), scenario).await?;
     // Read usage first, because counting points also takes processor time.
     let process = server
         .process_usage()
         .inspect_err(|error| eprintln!("warning: server usage is unknown: {error:#}"))
         .ok();
-    let info = server_with_points(server.address(), acknowledged).await?;
+    let info = server_with_points(server.addresses(), acknowledged).await?;
 
     let restart = server.restart()?;
-    server_with_points(server.address(), acknowledged)
+    server_with_points(server.addresses(), acknowledged)
         .await
         .context("after a restart")?;
     server.stop()?;
@@ -222,8 +236,11 @@ async fn run_on_new_server(
     Ok((info, result))
 }
 
-async fn server_with_points(address: SocketAddr, expected: usize) -> anyhow::Result<ServerInfo> {
-    let info = server_info(address).await?;
+async fn server_with_points(
+    addresses: &[SocketAddr],
+    expected: usize,
+) -> anyhow::Result<ServerInfo> {
+    let info = server_info(addresses).await?;
     ensure!(
         info.points == expected,
         "server holds {} points, but {expected} were acknowledged",

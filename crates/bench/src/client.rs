@@ -47,7 +47,17 @@ pub struct ServerInfo {
     pub points: usize,
 }
 
-pub async fn server_info(address: SocketAddr) -> anyhow::Result<ServerInfo> {
+/// Describes the server at the first address, with the points of all shards.
+pub async fn server_info(addresses: &[SocketAddr]) -> anyhow::Result<ServerInfo> {
+    let (&first, others) = addresses.split_first().context("there is no server")?;
+    let mut info = shard_info(first).await?;
+    for &address in others {
+        info.points += shard_info(address).await?.points;
+    }
+    Ok(info)
+}
+
+async fn shard_info(address: SocketAddr) -> anyhow::Result<ServerInfo> {
     let mut connection = Connection::open(address).await?;
     let response = connection.request("INFO\n").await?;
     let (build, counts) = response

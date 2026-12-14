@@ -1,0 +1,457 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Error,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nova_types::{Point, SeriesKey};
+use tempfile::{TempDir, tempdir};
+
+use super::{Durability, Unsynced};
+use crate::{
+    Engine, EngineOptions, PreparedWrite,
+    checkpoint::{
+        Stage,
+        tests::{copy_at_one_moment, hook, limits},
+    },
+};
+
+/// Long enough that the background thread does nothing during a test.
+const NEVER: Duration = Duration::from_secs(1_000);
+
+fn options(durability: Durability, segment_points: usize, max_unsynced: Duration) -> EngineOptions {
+    EngineOptions {
+        limits: limits(segment_points),
+        durability,
+        max_unsynced,
+    }
+}
+
+fn series() -> SeriesKey {
+    "cpu".parse().unwrap()
+}
+
+fn write(engine: &Engine, timestamp: i64) -> Result<(), crate::EngineError> {
+    engine.write(series(), &Point::new(timestamp, 1.0))
+}
+
+fn timestamps(engine: &Engine) -> Vec<i64> {
+    let points = engine.range(&series(), i64::MIN, i64::MAX).unwrap();
+    points.iter().map(|point| point.timestamp).collect()
+}
+
+fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn is_background() -> bool {
+    thread::current().name() == Some("nova-log-sync")
+}
+
+#[test]
+fn names_can_be_parsed() {
+    for durability in Durability::ALL {
+        assert_eq!(durability.to_string().parse(), Ok(durability));
+    }
+    assert!("Unsafe".parse::<Durability>().is_err());
+    assert_eq!(Durability::default(), Durability::Group);
+}
+
+#[test]
+fn the_oldest_write_counts_until_it_is_durable() {
+    let first = Instant::now();
+    let time = |seconds| first + Duration::from_secs(seconds);
+    let mut unsynced = Unsynced::default();
+    assert!(!unsynced.start());
+    unsynced.add(time(0));
+    unsynced.add(time(1));
+    assert_eq!(unsynced.oldest(), Some(time(0)));
+    assert!(unsynced.start());
+    unsynced.add(time(2));
+    assert_eq!(unsynced.oldest(), Some(time(0)));
+    unsynced.fail();
+    assert_eq!(unsynced.oldest(), Some(time(0)));
+    assert!(unsynced.start());
+    unsynced.add(time(3));
+    unsynced.in_progress = None;
+    assert_eq!(unsynced.oldest(), Some(time(3)));
+}
+
+#[test]
+fn each_mode_synchronizes_as_often_as_it_promises() {
+    for (durability, appends, unsynced) in [
+        (Durability::Always, 3, false),
+        (Durability::Group, 1, false),
+        (Durability::Unsafe, 1, true),
+    ] {
+        let directory = tempdir().unwrap();
+        let options = options(durability, 100, NEVER);
+        let engine = Engine::open_with_options(directory.path(), options).unwrap();
+        let writes = (0..3)
+            .map(|time| PreparedWrite::point(series(), Point::new(time, 1.0)).unwrap())
+            .collect();
+        let results = engine.commit(writes).unwrap();
+        assert!(results.len() == 3 && results.iter().all(Result::is_ok));
+        assert_eq!(timestamps(&engine), [0, 1, 2]);
+
+        let metrics = engine.metrics();
+        assert_eq!(metrics.log_append_seconds.count(), appends, "{durability}");
+        assert_eq!(metrics.log_sync_seconds.count(), 0);
+        assert_eq!(!engine.status().unsynced_for.is_zero(), unsynced);
+        assert!(engine.status().is_background_running);
+
+        engine.flush().unwrap();
+        assert!(engine.status().unsynced_for.is_zero());
+        let syncs = metrics.log_sync_seconds.count();
+        assert_eq!(syncs, u64::from(unsynced), "{durability}");
+    }
+}
+
+#[test]
+fn with_always_each_write_has_its_own_result() {
+    let directory = tempdir().unwrap();
+    let mut options = options(Durability::Always, 100, NEVER);
+    options.limits.series.series = 1;
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let writes = [("cpu", 0), ("mem", 1), ("cpu", 2)].map(|(key, time)| {
+        PreparedWrite::point(key.parse().unwrap(), Point::new(time, 1.0)).unwrap()
+    });
+    let results = engine.commit(writes.into()).unwrap();
+    let is_stored: Vec<_> = results.iter().map(Result::is_ok).collect();
+    assert_eq!(is_stored, [true, false, true]);
+}
+
+#[test]
+fn writes_become_durable_soon_without_more_writes() {
+    let directory = tempdir().unwrap();
+    let options = options(Durability::Unsafe, 100, Duration::from_millis(400));
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let syncs = || engine.metrics().log_sync_seconds.count();
+    for time in 0..2 {
+        write(&engine, time).unwrap();
+        let expected = syncs() + 1;
+        wait_until("the write was not synchronized", || syncs() == expected);
+        assert!(engine.status().unsynced_for.is_zero());
+    }
+    // Nothing is synchronized again without a reason.
+    let before = syncs();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(syncs(), before);
+}
+
+/// The disk takes longer than writes may stay in danger. They have to wait for it then.
+#[test]
+fn writes_wait_for_a_slow_disk_instead_of_breaking_the_promise() {
+    const LIMIT: Duration = Duration::from_millis(100);
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let background_syncs = Arc::new(AtomicUsize::new(0));
+    let foreground_syncs = Arc::new(AtomicUsize::new(0));
+    let (background, foreground) = (Arc::clone(&background_syncs), Arc::clone(&foreground_syncs));
+    let slow = hook(move |stage| {
+        if stage == Stage::LogSync {
+            if is_background() {
+                background.fetch_add(1, SeqCst);
+                let _ = held.lock().unwrap().recv();
+            } else {
+                foreground.fetch_add(1, SeqCst);
+            }
+        }
+        Ok(())
+    });
+    let options = options(Durability::Unsafe, 100, LIMIT);
+    let engine = Engine::open_with_hook(directory.path(), options, slow).unwrap();
+    // Dropped before the engine, which waits for the hook. A failure here would hang otherwise.
+    let release = release;
+    write(&engine, 0).unwrap();
+    wait_until("no synchronization started", || {
+        background_syncs.load(SeqCst) == 1
+    });
+    // Writes go on while the disk is busy.
+    write(&engine, 1).unwrap();
+    wait_until("time does not pass", || {
+        engine.status().unsynced_for >= LIMIT
+    });
+    let before = foreground_syncs.load(SeqCst);
+    write(&engine, 2).unwrap();
+    assert_eq!(foreground_syncs.load(SeqCst), before + 1);
+    // Only the last write is left.
+    assert!(engine.status().unsynced_for < LIMIT);
+    drop(release);
+    drop(engine);
+}
+
+/// After a failure, the log can't be trusted even if the next attempt succeeds. The points must reach
+/// the disk in another way, and no write is accepted before that is possible.
+#[test]
+fn a_failed_synchronization_stops_writes_and_stores_the_points_again() {
+    for in_background in [false, true] {
+        let directory = tempdir().unwrap();
+        let is_failing = Arc::new(AtomicBool::new(false));
+        let fails = Arc::clone(&is_failing);
+        let fail = hook(move |stage| {
+            if stage == Stage::LogSync && fails.load(SeqCst) {
+                return Err(Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let max_unsynced = if in_background {
+            Duration::from_millis(20)
+        } else {
+            NEVER
+        };
+        let options = options(Durability::Unsafe, 100, max_unsynced);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        let log = engine.wal_path();
+
+        is_failing.store(true, SeqCst);
+        write(&engine, 0).unwrap();
+        if in_background {
+            wait_until("the failure was not reported", || {
+                engine.status().sync_failure.is_some()
+            });
+        } else {
+            assert_eq!(engine.flush().unwrap_err().code(), "IO");
+        }
+        for _ in 0..2 {
+            assert_eq!(write(&engine, 1).unwrap_err().code(), "IO");
+        }
+        assert_eq!(timestamps(&engine), [0]);
+        assert!(engine.status().sync_failure.unwrap().contains("injected"));
+        assert!(!engine.status().unsynced_for.is_zero());
+        assert!(engine.metrics().log_sync_failures.get() >= 3);
+        assert_eq!(engine.wal_path(), log);
+
+        is_failing.store(false, SeqCst);
+        write(&engine, 2).unwrap();
+        assert_eq!(engine.status().sync_failure, None);
+        assert_ne!(engine.wal_path(), log);
+        wait_until("the points were not stored again", || {
+            engine.disk_segment_count() == 1
+        });
+        drop(engine);
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        assert_eq!(timestamps(&engine), [0, 2]);
+    }
+}
+
+#[test]
+fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
+    let directory = tempdir().unwrap();
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&syncs);
+    let count = hook(move |stage| {
+        counted.fetch_add(usize::from(stage == Stage::LogSync), SeqCst);
+        Ok(())
+    });
+    let options = options(Durability::Unsafe, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, count).unwrap();
+    write(&engine, 0).unwrap();
+    assert_eq!(syncs.load(SeqCst), 0);
+    drop(engine);
+    assert_eq!(syncs.load(SeqCst), 1);
+
+    // The process may have ended before that, and the mode may have changed since.
+    let fail = hook(|stage| match stage {
+        Stage::LogSync => Err(Error::other("injected failure")),
+        _ => Ok(()),
+    });
+    let opened = Engine::open_with_hook(directory.path(), limits(100), fail);
+    assert_eq!(opened.err().unwrap().code(), "IO");
+}
+
+fn log_sizes(directory: &Path) -> BTreeMap<PathBuf, u64> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "wal"))
+        .filter_map(|path| Some((path.clone(), fs::metadata(path).ok()?.len())))
+        .collect()
+}
+
+/// Losing power undoes what was not synchronized. What is left must be everything up to some write,
+/// including all that was promised, and the database must open without a repair.
+#[test]
+fn losing_power_at_any_stage_loses_only_the_last_writes() {
+    const WRITES: i64 = 60;
+    struct Image {
+        stage: Stage,
+        directory: TempDir,
+        written: i64,
+        promised: i64,
+    }
+    /// What would survive at the moment.
+    #[derive(Default)]
+    struct Synced {
+        sizes: BTreeMap<PathBuf, u64>,
+        writes: i64,
+    }
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().to_owned();
+    let written = Arc::new(AtomicI64::new(0));
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let synced = Mutex::new(Synced::default());
+    let (stored, captured) = (Arc::clone(&written), Arc::clone(&images));
+    let capture = hook(move |stage| {
+        let mut synced = synced.lock().unwrap();
+        let copy = copy_at_one_moment(&path);
+        for (log, size) in log_sizes(copy.path()) {
+            // The marker for log 0 is always durable.
+            if nova_storage::Wal::is_moved(&log).unwrap() {
+                continue;
+            }
+            let durable = synced.sizes.get(Path::new(log.file_name().unwrap()));
+            let file = OpenOptions::new().write(true).open(&log).unwrap();
+            file.set_len(size.min(durable.copied().unwrap_or(0)))
+                .unwrap();
+        }
+        captured.lock().unwrap().push(Image {
+            stage,
+            directory: copy,
+            written: stored.load(SeqCst),
+            promised: synced.writes,
+        });
+        if stage == Stage::LogSync {
+            // This succeeds before the next stage, and nothing is written in the meantime. It only
+            // covers the log in use, which is the last one by name unless there is only log 0.
+            let logs = log_sizes(&path).into_iter();
+            let (log, size) = logs
+                .max_by_key(|(log, _)| !log.ends_with("nova.wal"))
+                .unwrap();
+            let name = log.file_name().unwrap().into();
+            synced.sizes.insert(name, size);
+            synced.writes = stored.load(SeqCst);
+        }
+        Ok(())
+    });
+    let options = options(Durability::Unsafe, 4, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, capture).unwrap();
+    for time in 0..WRITES {
+        write(&engine, time).unwrap();
+        written.store(time + 1, SeqCst);
+        if time % 7 == 0 {
+            engine.flush().unwrap();
+        }
+    }
+    drop(engine);
+
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    assert!(images.len() > 60);
+    let mut lost = 0;
+    for image in images {
+        let context = format!("{:?}, {} writes", image.stage, image.promised);
+        let engine = Engine::open_with_options(image.directory.path(), options)
+            .unwrap_or_else(|error| panic!("{context}: {error}"));
+        let found = timestamps(&engine);
+        let count = i64::try_from(found.len()).unwrap();
+        assert_eq!(found, (0..count).collect::<Vec<_>>(), "{context}");
+        assert!(count >= image.promised, "{context}: only {count} are left");
+        lost += usize::from(count < image.written);
+    }
+    // Otherwise this would not test anything.
+    assert!(lost > 10);
+}
+
+/// Writes that wait for memory keep the log locked, so nothing else could synchronize it.
+#[test]
+fn nothing_stays_in_danger_while_writes_wait_for_memory() {
+    let directory = tempdir().unwrap();
+    let mut options = options(Durability::Unsafe, 100, NEVER);
+    options.limits.memory.total_bytes = 64 * 1024;
+    options.limits.memory.segment_bytes = 8 * 1024;
+    let fail = hook(|stage| match stage {
+        Stage::SegmentWritten => Err(Error::other("injected failure")),
+        _ => Ok(()),
+    });
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    let refused = (0..100_000).find_map(|time| write(&engine, time).err());
+    assert_eq!(refused.unwrap().code(), "MEMORY_LIMIT");
+    assert!(engine.status().unsynced_for.is_zero());
+}
+
+/// The log was synchronized and replaced while the background thread was still busy with it. What
+/// happens there no longer matters, since the points are moving to a segment.
+#[test]
+fn a_late_failure_does_not_affect_the_next_log() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let background_syncs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&background_syncs);
+    let late = hook(move |stage| {
+        if stage == Stage::LogSync && is_background() && counted.fetch_add(1, SeqCst) == 0 {
+            let _ = held.lock().unwrap().recv();
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Unsafe, 2, Duration::from_millis(500));
+    let engine = Engine::open_with_hook(directory.path(), options, late).unwrap();
+    // Dropped before the engine, which waits for the hook. A failure here would hang otherwise.
+    let release = release;
+    let log = engine.wal_path();
+    write(&engine, 0).unwrap();
+    wait_until("no synchronization started", || {
+        background_syncs.load(SeqCst) == 1
+    });
+    write(&engine, 1).unwrap();
+    assert_ne!(engine.wal_path(), log);
+    let log = engine.wal_path();
+
+    release.send(()).unwrap();
+    write(&engine, 2).unwrap();
+    wait_until("the next log was not synchronized", || {
+        background_syncs.load(SeqCst) == 2 && engine.status().unsynced_for.is_zero()
+    });
+    assert_eq!(engine.metrics().log_sync_failures.get(), 0);
+    assert_eq!(engine.wal_path(), log);
+    assert_eq!(timestamps(&engine), [0, 1, 2]);
+}
+
+/// The failure is reported late, after another synchronization of the same log has succeeded. That
+/// success proves nothing then.
+#[test]
+fn a_late_failure_replaces_the_log_and_is_forgotten() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let is_held = Arc::new(AtomicBool::new(false));
+    let holds = Arc::clone(&is_held);
+    let late = hook(move |stage| {
+        if stage == Stage::LogSync && is_background() && !holds.swap(true, SeqCst) {
+            let _ = held.lock().unwrap().recv();
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Unsafe, 100, Duration::from_millis(50));
+    let engine = Engine::open_with_hook(directory.path(), options, late).unwrap();
+    let release = release;
+    let log = engine.wal_path();
+    write(&engine, 0).unwrap();
+    wait_until("no synchronization started", || is_held.load(SeqCst));
+    engine.flush().unwrap();
+    release.send(()).unwrap();
+    wait_until("the log was not replaced", || engine.wal_path() != log);
+    assert_eq!(engine.metrics().log_sync_failures.get(), 1);
+    assert_eq!(engine.status().sync_failure, None);
+    // The new log is trusted, and not replaced again.
+    let log = engine.wal_path();
+    write(&engine, 1).unwrap();
+    assert_eq!(engine.wal_path(), log);
+    assert_eq!(timestamps(&engine), [0, 1]);
+}

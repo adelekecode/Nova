@@ -1,6 +1,7 @@
 //! Nova's single-node time-series engine.
 
 mod checkpoint;
+mod durability;
 mod logs;
 mod memory;
 mod merge_policy;
@@ -12,10 +13,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
+use durability::Unsynced;
+pub use durability::{Durability, UnknownDurability};
 pub use memory::MemoryLimits;
 use memory::{Memory, Segment};
 use metrics::Failures;
@@ -25,7 +28,7 @@ pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{
-    Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
+    LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
 };
 use nova_types::{Point, SeriesId, SeriesKey};
 use thiserror::Error;
@@ -37,12 +40,13 @@ const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 
 /// Durable time-series engine.
 ///
-/// Every write is stored in a log before it is acknowledged, and kept in memory. Once a segment of
+/// Every write is stored in a log before it is acknowledged, and kept in memory. [`Durability`] decides
+/// whether it is also synchronized before. Once a segment of
 /// memory is full, a background thread moves it to an immutable file and deletes the log. It also
 /// merges small files into larger ones.
 ///
 /// An open engine holds an exclusive lock on its data directory until it is dropped. Dropping it
-/// waits for the background thread to stop.
+/// waits for the background threads to stop.
 ///
 /// An engine can be shared between threads. Writes run one at a time, and reads continue while a
 /// write is being synchronized.
@@ -50,15 +54,20 @@ pub struct Engine {
     shared: Arc<Shared>,
     /// Set until the engine is dropped.
     checkpointer: Option<JoinHandle<()>>,
+    /// Only runs if writes are acknowledged before they are synchronized.
+    syncer: Option<JoinHandle<()>>,
 }
 
-/// What the engine shares with its background thread.
+/// What the engine shares with its background threads.
 struct Shared {
     memory: RwLock<Memory>,
     limits: EngineLimits,
+    durability: Durability,
+    max_unsynced: Duration,
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
-    /// background thread, since writers can wait for that while they hold it.
+    /// thread that moves points to disk, since writers can wait for that while they hold it.
     log: Mutex<ActiveLog>,
+    unsynced: Mutex<Unsynced>,
     directory: PathBuf,
     signals: Signals,
     metrics: EngineMetrics,
@@ -74,6 +83,9 @@ struct ActiveLog {
     wal: Wal,
     /// Whether the last attempt to replace it failed, so that this is reported only once.
     is_stuck: bool,
+    /// Whether acknowledged writes may be missing from it, because the disk failed. Writes are refused
+    /// until it is synchronized, and it is then replaced.
+    is_suspect: bool,
 }
 
 /// Lets tests observe or fail the steps of a checkpoint.
@@ -90,6 +102,37 @@ pub struct EngineLimits {
     pub series: IndexLimits,
     /// How much memory series and points can use.
     pub memory: MemoryLimits,
+}
+
+/// How to open an engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EngineOptions {
+    /// What the engine accepts.
+    pub limits: EngineLimits,
+    /// When writes are acknowledged.
+    pub durability: Durability,
+    /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
+    /// is [`Durability::Unsafe`]. Writes wait for the disk when it is too slow for this.
+    pub max_unsynced: Duration,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            limits: EngineLimits::default(),
+            durability: Durability::default(),
+            max_unsynced: Duration::from_secs(1),
+        }
+    }
+}
+
+impl From<EngineLimits> for EngineOptions {
+    fn from(limits: EngineLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -189,7 +232,21 @@ impl Engine {
         Self::open_with_limits(data_directory, EngineLimits::default())
     }
 
+    /// Opens an engine with the default durability. See [`Engine::open_with_options`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Engine::open_with_options`].
+    pub fn open_with_limits(
+        data_directory: impl AsRef<Path>,
+        limits: EngineLimits,
+    ) -> Result<Self, EngineError> {
+        Self::open_with_options(data_directory, limits.into())
+    }
+
     /// Opens an engine and rebuilds its in-memory state from the segments and the logs.
+    ///
+    /// Everything that is recovered is durable when this returns, whatever mode it was written in.
     ///
     /// The limits apply to writes from now on. Everything that is stored is recovered even if it
     /// exceeds them, so lowering a limit never prevents a restart.
@@ -198,18 +255,23 @@ impl Engine {
     ///
     /// Returns [`EngineError::DataDirectoryLocked`] when another engine has the directory open, or
     /// another error if durable storage cannot be opened or recovered.
-    pub fn open_with_limits(
+    pub fn open_with_options(
         data_directory: impl AsRef<Path>,
-        limits: EngineLimits,
+        options: EngineOptions,
     ) -> Result<Self, EngineError> {
-        Self::open_with_hook(data_directory.as_ref(), limits, Hook::default())
+        Self::open_with_hook(data_directory.as_ref(), options, Hook::default())
     }
 
     fn open_with_hook(
         directory: &Path,
-        limits: EngineLimits,
+        options: impl Into<EngineOptions>,
         hook: Hook,
     ) -> Result<Self, EngineError> {
+        let EngineOptions {
+            limits,
+            durability,
+            max_unsynced,
+        } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
@@ -232,11 +294,15 @@ impl Engine {
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
+            durability,
+            max_unsynced,
             log: Mutex::new(ActiveLog {
                 number,
                 wal,
                 is_stuck: false,
+                is_suspect: false,
             }),
+            unsynced: Mutex::default(),
             directory: directory.to_owned(),
             signals: Signals::default(),
             metrics: EngineMetrics::default(),
@@ -246,16 +312,21 @@ impl Engine {
         });
         let checkpointer =
             Checkpointer::start(Arc::clone(&shared), store).map_err(WalError::from)?;
-        let engine = Self {
+        let mut engine = Self {
             shared,
             checkpointer: Some(checkpointer),
+            syncer: None,
         };
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().index.set_limits(limits.series);
+        if durability == Durability::Unsafe {
+            let syncer = durability::start_syncer(Arc::clone(&engine.shared));
+            engine.syncer = Some(syncer.map_err(WalError::from)?);
+        }
         Ok(engine)
     }
 
-    /// Durably writes a point.
+    /// Writes a point. It is durable when this returns, unless the mode is [`Durability::Unsafe`].
     ///
     /// A write is an upsert keyed on `(series, timestamp)`: writing the same timestamp again
     /// replaces the previously visible value, and the point count does not grow. Points may be
@@ -265,22 +336,21 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the point would exceed a limit, or cannot be appended and synchronized to
-    /// the WAL.
+    /// Returns an error if the point would exceed a limit, or cannot be stored in the WAL.
     pub fn write(&self, series: SeriesKey, point: &Point) -> Result<(), EngineError> {
         self.commit_one(PreparedWrite::point(series, point.clone())?)
     }
 
-    /// Durably writes a batch of points as a single atomic WAL frame.
+    /// Writes a batch of points as a single atomic WAL frame. It is durable when this returns, unless
+    /// the mode is [`Durability::Unsafe`].
     ///
-    /// The batch becomes visible only after the full frame has been written and synchronized.
+    /// The batch becomes visible only after the full frame has been stored.
     /// Within the batch, duplicate `(series, timestamp)` pairs use the last value in command
     /// order, matching repeated [`Engine::write`] calls.
     ///
     /// # Errors
     ///
-    /// Returns an error if the batch would exceed a limit, or cannot be appended and synchronized to
-    /// the WAL.
+    /// Returns an error if the batch would exceed a limit, or cannot be stored in the WAL.
     pub fn write_batch(
         &self,
         records: impl IntoIterator<Item = (SeriesKey, Point)>,
@@ -292,29 +362,40 @@ impl Engine {
         self.commit(vec![write])?.into_iter().collect()
     }
 
-    /// Makes several independent writes durable with a single synchronization.
+    /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
+    /// [`Durability::Always`] synchronizes each on its own.
     ///
     /// Returns one result for each write, in order. A write that would exceed a limit on series or
     /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
-    /// order, and only after all of them are durable.
+    /// order, and only after all of them are stored.
     ///
     /// A crash during the call can leave some of the writes stored, but each one is stored
     /// completely or not at all.
     ///
     /// # Errors
     ///
-    /// Returns an error if the writes cannot be appended and synchronized to the WAL. None of them
-    /// is then visible or kept.
+    /// Returns an error if the writes cannot be stored in the WAL. None of them is then visible or
+    /// kept.
     pub fn commit(
+        &self,
+        writes: Vec<PreparedWrite>,
+    ) -> Result<Vec<Result<(), EngineError>>, EngineError> {
+        if self.shared.durability == Durability::Always {
+            let commit_one = |write| self.commit_group(vec![write])?.into_iter().collect();
+            return Ok(writes.into_iter().map(commit_one).collect());
+        }
+        self.commit_group(writes)
+    }
+
+    fn commit_group(
         &self,
         writes: Vec<PreparedWrite>,
     ) -> Result<Vec<Result<(), EngineError>>, EngineError> {
         let shared = &self.shared;
         let mut log = shared.lock_log();
-        shared.make_room(
-            &mut log,
-            writes.iter().map(|write| write.records.len()).sum(),
-        );
+        let points = writes.iter().map(|write| write.records.len()).sum();
+        shared.sync_if_due(&mut log, points)?;
+        shared.make_room(&mut log, points);
         let mut created = Vec::new();
         let mut frames = Vec::with_capacity(writes.len());
         let mut accepted = Vec::with_capacity(writes.len());
@@ -353,7 +434,7 @@ impl Engine {
         }
         drop(memory);
 
-        let appended = shared.append(&mut log.wal, &frames);
+        let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
         if let Err(error) = appended {
             memory.forget(created);
@@ -369,13 +450,15 @@ impl Engine {
         Ok(results)
     }
 
-    /// Flushes pending durable state before shutdown.
+    /// Makes all acknowledged writes durable, whatever the mode is.
     ///
     /// # Errors
     ///
     /// Returns an error if the WAL cannot be synchronized.
     pub fn flush(&self) -> Result<(), EngineError> {
-        self.shared.lock_log().wal.flush()?;
+        let mut log = self.shared.lock_log();
+        self.shared.sync_log(&mut log)?;
+        log.wal.flush()?;
         Ok(())
     }
 
@@ -471,10 +554,23 @@ impl Engine {
         self.shared.limits
     }
 
+    /// Returns when writes are acknowledged.
+    #[must_use]
+    pub fn durability(&self) -> Durability {
+        self.shared.durability
+    }
+
+    /// Returns how far back unsynchronized writes can go if the mode is [`Durability::Unsafe`].
+    #[must_use]
+    pub fn max_unsynced(&self) -> Duration {
+        self.shared.max_unsynced
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
+        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         EngineStatus {
@@ -485,11 +581,11 @@ impl Engine {
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
-            is_background_running: self
-                .checkpointer
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished()),
+            unsynced_for: self.shared.unsynced_for(),
+            is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
+                && self.syncer.as_ref().is_none_or(is_running),
             log_failure: failures.log,
+            sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
             merge_failure: failures.merge,
         }
@@ -538,9 +634,9 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.signals.stop();
-        if let Some(checkpointer) = self.checkpointer.take() {
+        for thread in [self.syncer.take(), self.checkpointer.take()] {
             // A panic there was already reported, and the logs still have everything.
-            let _ = checkpointer.join();
+            let _ = thread.map(JoinHandle::join);
         }
     }
 }
@@ -551,6 +647,12 @@ impl Shared {
     /// Memory is moved to disk along the way, so that logs of any size can be replayed.
     fn replay(&self, logs: &[logs::LiveLog]) -> Result<(), EngineError> {
         for (position, log) in logs.iter().enumerate() {
+            // Its last writes may not be durable if the process ended before it synchronized them. A
+            // later log must never outlive them.
+            if log.end == LogEnd::Open {
+                self.reach(Stage::LogSync)?;
+                Wal::make_durable(&log.path)?;
+            }
             let mut is_split = false;
             let mut index_error = None;
             Wal::replay_each(&log.path, log.end, |WalRecord { series, point }| {
@@ -581,18 +683,28 @@ impl Shared {
         Ok(())
     }
 
-    /// Makes frames durable.
-    fn append(&self, wal: &mut Wal, frames: &[WalFrame]) -> Result<(), WalError> {
+    /// Stores frames, and makes them durable unless the mode is unsafe.
+    fn append(&self, log: &mut ActiveLog, frames: &[WalFrame]) -> Result<(), WalError> {
         if frames.is_empty() {
             return Ok(());
         }
         let started = Instant::now();
-        let result = wal.append_frames(frames);
+        let is_unsafe = self.durability == Durability::Unsafe;
+        let result = if is_unsafe {
+            log.wal.write_frames(frames)
+        } else {
+            log.wal.append_frames(frames)
+        };
         let metrics = &self.metrics;
         if let Err(error) = &result {
+            // Rolling the frames back may have failed in a way that affects earlier ones.
+            log.is_suspect |= self.lock_unsynced().oldest().is_some();
             metrics.log_failures.increment();
             self.lock_failures().log = Some(error.to_string());
         } else {
+            if is_unsafe {
+                self.add_unsynced(started);
+            }
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
             let bytes: usize = frames.iter().map(WalFrame::size).sum();
@@ -604,10 +716,13 @@ impl Shared {
 
     /// Starts a new log and seals the points of the old one, so that they can move to disk.
     ///
-    /// If this fails, the old log stays in use, and the next commit tries again.
+    /// The old log is made durable first, because recovery relies on every log but the last being
+    /// complete. If this fails, the old log stays in use, and the next commit tries again.
     fn replace_log(&self, log: &mut ActiveLog) {
         let number = log.number + 1;
-        let created = Wal::create(logs::path(&self.directory, number))
+        let created = self
+            .sync_contents(log)
+            .and_then(|()| Wal::create(logs::path(&self.directory, number)))
             .and_then(|wal| self.reach(Stage::LogCreated).map(|()| wal));
 
         match created {
@@ -616,6 +731,7 @@ impl Shared {
                     number,
                     wal,
                     is_stuck: false,
+                    is_suspect: false,
                 };
                 self.write_memory().seal(Some(number));
                 self.signals.request();
@@ -672,10 +788,14 @@ impl Shared {
     }
 
     // A poisoned lock is safe to reuse. The log rolls back an unfinished append before the next
-    // one, and points reach memory only once they are durable.
+    // one, and points reach memory only once they are stored.
 
     fn lock_log(&self) -> MutexGuard<'_, ActiveLog> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_unsynced(&self) -> MutexGuard<'_, Unsynced> {
+        self.unsynced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_failures(&self) -> MutexGuard<'_, Failures> {

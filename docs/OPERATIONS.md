@@ -1,0 +1,118 @@
+# Running Nova
+
+How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients
+can send.
+
+## Starting and stopping
+
+Nova listens on `127.0.0.1:7422` and stores data under `./nova-data` by default. Use `--listen`
+and `--data-dir` to change those server values. Pass `--no-banner` to `nova-server` to suppress
+the startup banner.
+
+Only one server can use a data directory at a time. Nova locks it through a `nova.lock` file, and a
+second server pointed at the same directory exits with an error. The lock is released when the
+process ends, even after a crash, so a leftover `nova.lock` is harmless and never needs deleting.
+
+Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
+ones up to five seconds to finish, then performs a final flush and exits.
+
+## Durability
+
+`--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.
+The modes differ in what happens when the machine loses power:
+
+| Mode | Confirmed | After losing power |
+| --- | --- | --- |
+| `always` | after a disk sync for each write | Nothing is lost |
+| `group` (default) | after a disk sync that waiting writes share | Nothing is lost |
+| `unsafe` | before the disk sync | The last writes are lost |
+
+With `unsafe`, confirmed writes that can be lost were all made within one second, or the period that
+`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. After losing power, the log
+can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
+can afford to lose.
+
+On an Apple M4 laptop, one client that waits for each answer stores about 220 points per second with `group` and
+34,000 with `unsafe`. With 64 clients, it is 7,800 and 167,000
+([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
+mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
+
+## Monitoring
+
+Nova can answer HTTP requests about itself on a separate address. This is off by default:
+
+```bash
+cargo run -p nova-server -- --status-listen 127.0.0.1:7423
+```
+
+| Path | Answer |
+| --- | --- |
+| `/health` | 200, or 503 if the server has to be restarted |
+| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
+| `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
+| `/status` | A summary, and what is wrong at the moment |
+
+A full disk doesn't change the first two, because reads still work. To find out about it, alert on
+`nova_failing`. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+
+There is no password, so only use an address that others can't reach. Both addresses need file handles, one
+for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+
+## Repairing a damaged log
+
+If the log is damaged, the server refuses to start instead of guessing what is missing. With the
+server stopped, see what is damaged and what can be recovered. This checks every log that isn't in
+segments yet:
+
+```bash
+cargo run -p nova-server -- repair --data-dir ./nova-data
+```
+
+This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
+and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
+needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
+or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+
+If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+
+There is no repair for damaged segments yet. If part of one is damaged, reads that need that part fail
+with `CORRUPT` and name the file. If its index is damaged or the file is missing, the server doesn't
+start. Restore the data directory from a backup in both cases.
+
+## Configuration file
+
+`nova-server` can also read a TOML config file:
+
+```toml
+listen = "127.0.0.1:7422"
+data_dir = "./nova-data"
+status_listen = "127.0.0.1:7423"
+no_banner = false
+durability = "group"
+max_unsynced_ms = 1000
+max_connections = 1024
+max_request_bytes = 8192
+client_idle_timeout_ms = 60000
+max_series = 1000000
+max_series_per_metric = 100000
+max_values_per_label = 100000
+max_memory_bytes = 1073741824
+max_segment_points = 1000000
+max_segment_bytes = 67108864
+max_concurrent_queries = 4
+max_query_series = 10000
+max_query_scanned_points = 50000000
+max_query_result_points = 1000000
+max_query_memory_bytes = 268435456
+query_timeout_ms = 30000
+```
+
+Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
+defaults, then config file, then environment variables, then command-line flags. Supported
+environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`,
+`NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_MAX_CONNECTIONS`,
+`NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
+`NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
+`NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
+`NOVA_MAX_QUERY_SERIES`, `NOVA_MAX_QUERY_SCANNED_POINTS`, `NOVA_MAX_QUERY_RESULT_POINTS`,
+`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`.

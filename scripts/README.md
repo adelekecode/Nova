@@ -1,7 +1,12 @@
 # Nova development scripts
 
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
-`target/`. Building and testing only need standard Cargo commands.
+`target/` unless this page says so. Building and testing only need standard Cargo commands.
+
+## Charts in the README
+
+`python3 scripts/readme_charts.py` draws `docs/images/writes-*.svg` and `storage-*.svg` again from the published
+results that it names. It only needs Python.
 
 ## Profiling
 

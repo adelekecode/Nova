@@ -96,12 +96,15 @@ struct Reads {
 }
 
 /// Runs one scenario. Returns its result and the number of points acknowledged in total.
+///
+/// If there are several shards, each client only uses one of them. A real sharded server would also
+/// have to split up batches, so this shows the most that sharding can gain.
 pub async fn run(
-    address: SocketAddr,
+    shards: &[SocketAddr],
     scenario: Scenario,
 ) -> anyhow::Result<(ScenarioResult, usize)> {
-    let write_connections = connect(address, scenario.clients).await?;
-    let read_connections = connect(address, scenario.workload.readers).await?;
+    let write_connections = connect(shards, scenario.clients).await?;
+    let read_connections = connect(shards, scenario.workload.readers).await?;
 
     let start = Instant::now();
     let from = start + scenario.warmup;
@@ -166,9 +169,9 @@ pub async fn run(
     Ok((result, total.acknowledged * scenario.batch_size))
 }
 
-async fn connect(address: SocketAddr, count: usize) -> anyhow::Result<Vec<Connection>> {
+async fn connect(shards: &[SocketAddr], count: usize) -> anyhow::Result<Vec<Connection>> {
     let mut connections = Vec::with_capacity(count);
-    for _ in 0..count {
+    for &address in shards.iter().cycle().take(count) {
         connections.push(Connection::open(address).await?);
     }
     Ok(connections)
@@ -348,14 +351,14 @@ mod tests {
     async fn a_stall_counts_against_every_request_it_holds_up() {
         let address =
             slow_server(|number| Duration::from_millis(if number == 20 { 400 } else { 0 })).await;
-        let (result, _) = run(address, scenario()).await.unwrap();
+        let (result, _) = run(&[address], scenario()).await.unwrap();
         assert!(result.writes.p95_ms > 200.0, "{result:?}");
     }
 
     #[tokio::test]
     async fn requests_an_overloaded_server_never_received_are_counted() {
         let address = slow_server(|_| Duration::from_millis(50)).await;
-        let (result, acknowledged) = run(address, scenario()).await.unwrap();
+        let (result, acknowledged) = run(&[address], scenario()).await.unwrap();
         assert!(acknowledged <= 21, "{result:?}");
         assert!(result.unsent_requests >= 79, "{result:?}");
         assert!(result.writes.p50_ms > 200.0, "{result:?}");

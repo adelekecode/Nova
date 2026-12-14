@@ -87,7 +87,7 @@ jobs:
           path: lcov.info
           if-no-files-found: error
       # The least share of lines that tests have to run, where a mistake can lose data. The figures are
-      # those of commit c972c6a from 2026-12-13, rounded down. Raise them when coverage improves. Unit
+      # those of commit af034b3 from 2026-12-14, rounded down. Raise them when coverage improves. Unit
       # tests in the same files count too.
       - name: Check storage and recovery code
         run: |
@@ -104,7 +104,7 @@ jobs:
               }' lcov.info
           }
           failed=0
-          check /crates/wal/src/ 98.08 || failed=1
+          check /crates/wal/src/ 98.17 || failed=1
           check /crates/storage/src/ 97.68 || failed=1
-          check /crates/engine/src/checkpoint.rs 99.02 || failed=1
+          check /crates/engine/src/checkpoint.rs 99.15 || failed=1
           exit "$failed"

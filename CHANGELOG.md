@@ -8,12 +8,17 @@ Nova has not had a release yet.
 
 ### Added
 
+- A `Dockerfile` and a Compose example build and start Nova without Rust. The process doesn't run as
+  root, data is kept in a volume, and the port is only open on the local machine.
 - Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands
   and databases without labels work as before. Once labels are written, earlier builds refuse to open the
   database, and **must not be used to repair it**.
 - `QUERY` reads or aggregates every series of a metric that matches conditions on labels, such as
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
+- `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
+  share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
+  loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
 - `status_listen` sets an address that answers HTTP requests for `/health`, `/ready`, `/metrics`, and
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
@@ -41,12 +46,15 @@ Nova has not had a release yet.
 - Limits on connections, request size, metric names, and idle time.
 - Server settings from a TOML file, environment variables, and command-line options, in increasing
   order of precedence.
-- `INFO` and the startup banner show the version and commit that the server was built from.
+- `INFO` and the startup banner show the version and commit that the server was built from. Builds
+  without a `.git` directory can pass the commit in `NOVA_COMMIT`.
 - `nova-cli` has an interactive mode with command history, colors, and tables.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
 
+- The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
+  `docs/OPERATIONS.md`.
 - A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.

@@ -237,7 +237,12 @@ async fn metrics_count_what_clients_do() {
     }
     assert!(metric(server.status, "nova_memory_bytes").await > 0.0);
     let (_, summary) = get(server.status, "/status").await;
-    for line in ["state: ready", "connections: 1 of 2", "points: 3"] {
+    for line in [
+        "state: ready",
+        "connections: 1 of 2",
+        "durability: group",
+        "points: 3",
+    ] {
         assert!(summary.lines().any(|found| found == line), "{summary}");
     }
 }
@@ -332,6 +337,34 @@ async fn unfinished_requests_do_not_block_others() {
     assert_eq!(get(status, "/health").await.0, 200);
 }
 
+#[tokio::test]
+async fn unsafe_durability_is_visible_everywhere() {
+    let directory = tempdir().unwrap();
+    let mut process = support::ServerProcess::spawn_with(
+        directory.path(),
+        &[
+            "--status-listen=127.0.0.1:0",
+            "--durability=unsafe",
+            "--max-unsynced-ms=600000",
+        ],
+    );
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    assert!(client.send("INFO").await.contains(" durability=unsafe "));
+    assert_number(metric(status, "nova_unsynced_seconds").await, 0.0);
+
+    assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
+    assert!(metric(status, "nova_unsynced_seconds").await > 0.0);
+    let syncs = "nova_log_sync_duration_seconds_count";
+    assert_number(metric(status, syncs).await, 0.0);
+    assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);
+    assert_number(metric(status, r#"nova_failing{task="sync"}"#).await, 0.0);
+    let (_, summary) = get(status, "/status").await;
+    assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
+    assert!(summary.contains(" of 600000\n"), "{summary}");
+    assert!(!summary.contains("problem"), "{summary}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
@@ -368,6 +401,46 @@ async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
     assert_eq!(get(status, "/ready").await.0, 200);
     let count = client.send("QUERY cpu 0 9999 COUNT").await;
     assert_eq!(count, format!("SERIES 1 cpu 1 0 {written}"));
+}
+
+/// Undoing the failed write may have failed for earlier ones too, so they are stored again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
+    let directory = tempdir().unwrap();
+    let mut process = support::ServerProcess::spawn_limited(
+        "trap '' XFSZ; ulimit -f 8",
+        directory.path(),
+        &["--durability=unsafe", "--max-unsynced-ms=600000"],
+    );
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let mut stored = 0;
+    let mut stored_in_first_log = None;
+    loop {
+        match client.send(&format!("WRITE cpu {stored} 1")).await.as_str() {
+            "OK" => stored += 1,
+            error => {
+                assert!(error.starts_with("ERR IO "), "{error}");
+                if stored_in_first_log.is_some() {
+                    break;
+                }
+                stored_in_first_log = Some(stored);
+            }
+        }
+        assert!(stored < 1_000);
+    }
+    // The second log took about as many writes as the first.
+    let first = stored_in_first_log.unwrap();
+    assert!(
+        stored > first + first / 2,
+        "{first}, then {stored} in total"
+    );
+    process.kill();
+
+    let mut process = support::ServerProcess::spawn(directory.path());
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let count = client.send("QUERY cpu 0 9999 COUNT").await;
+    assert_eq!(count, format!("SERIES 1 cpu 1 0 {stored}"));
 }
 
 #[cfg(unix)]

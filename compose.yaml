@@ -1,0 +1,22 @@
+# Builds Nova from this directory and starts it: docker compose up --detach
+name: nova
+
+services:
+  nova:
+    build:
+      context: .
+      args:
+        # Shown by `INFO`. Set it with: export NOVA_COMMIT="$(git rev-parse HEAD)"
+        NOVA_COMMIT: ${NOVA_COMMIT:-}
+    ports:
+      # Nova has no password yet. Without 127.0.0.1, everyone who can reach this machine could read and
+      # change the data, and Docker opens the port even if a firewall such as ufw blocks it.
+      - "127.0.0.1:7422:7422"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # On SIGTERM, Nova gives clients up to five seconds and then writes everything to disk.
+    stop_grace_period: 30s
+
+volumes:
+  data:

@@ -56,6 +56,8 @@ pub enum Stage {
     MergeCommitted,
     /// Reads use the merged segment, and the files it was merged from are gone.
     MergedFilesRemoved,
+    /// Acknowledged writes are about to be synchronized.
+    LogSync,
 }
 
 /// What writers and the background thread tell each other.
@@ -106,6 +108,16 @@ impl Signals {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Waits for some time. Returns whether the engine closes.
+    pub fn wait_for_stop(&self, time: Duration) -> bool {
+        let is_running = |state: &mut State| !state.stopping;
+        self.work
+            .wait_timeout_while(self.lock(), time, is_running)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .stopping
     }
 
     fn report(&self, update: impl FnOnce(&mut State)) {
@@ -484,7 +496,7 @@ impl Drop for ReportStopped<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         fs,
@@ -527,7 +539,7 @@ mod tests {
         SERIES[index].parse().unwrap()
     }
 
-    fn limits(segment_points: usize) -> EngineLimits {
+    pub fn limits(segment_points: usize) -> EngineLimits {
         EngineLimits {
             memory: MemoryLimits {
                 segment_points,
@@ -537,7 +549,7 @@ mod tests {
         }
     }
 
-    fn hook(call: impl Fn(Stage) -> std::io::Result<()> + Send + Sync + 'static) -> Hook {
+    pub fn hook(call: impl Fn(Stage) -> std::io::Result<()> + Send + Sync + 'static) -> Hook {
         Hook {
             call: Some(Box::new(call)),
         }
@@ -601,7 +613,7 @@ mod tests {
     }
 
     /// Copies a data directory as it is at one moment, even if another thread is changing it.
-    fn copy_at_one_moment(from: &Path) -> TempDir {
+    pub fn copy_at_one_moment(from: &Path) -> TempDir {
         for _ in 0..1_000 {
             let copy = tempdir().unwrap();
             fs::create_dir(copy.path().join("segments")).unwrap();
