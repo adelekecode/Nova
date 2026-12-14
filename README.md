@@ -219,7 +219,7 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
-├── promql          Reading and checking queries in the language of Prometheus
+├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs

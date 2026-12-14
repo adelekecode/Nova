@@ -26,6 +26,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
+      # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
+      - name: Check that the engine doesn't use PromQL
+        run: |
+          tree=$(cargo tree --locked --package nova-engine --all-features --edges all --prefix none)
+          ! grep nova-promql <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features

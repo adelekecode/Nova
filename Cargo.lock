@@ -607,6 +607,7 @@ version = "0.1.0"
 name = "nova-promql"
 version = "0.1.0"
 dependencies = [
+ "nova-types",
  "proptest",
  "regex",
 ]
