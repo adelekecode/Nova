@@ -75,8 +75,8 @@ Nova has not had a release yet.
 - `INFO` and the startup banner show the version and commit that the server was built from. Builds
   without a `.git` directory can pass the commit in `NOVA_COMMIT`.
 - `nova-cli` has an interactive mode with command history, colors, and tables.
-- `nova-cli` completes commands and the words of a query with the Tab key, and shows what is missing while
-  you type.
+- `nova-cli` completes commands, the words of a query, and the names of metrics, labels, and values with the Tab key,
+  and shows what is missing while you type.
 - `nova-cli` connects again by itself after the server was restarted or closed an idle connection. A write
   whose answer was lost is reported, and not sent again.
 - `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,

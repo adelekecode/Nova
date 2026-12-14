@@ -7,6 +7,7 @@ mod data;
 mod doctor;
 mod editor;
 mod login;
+mod names;
 mod output;
 mod session;
 mod syntax;

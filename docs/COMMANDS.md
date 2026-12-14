@@ -260,6 +260,11 @@ if there are several. Gray text behind the cursor shows what is still missing. I
 a word, the right arrow key accepts that. With `--no-color` there are no hints, because they would look like
 something you typed.
 
+The Tab key also knows the names in the database: metrics, and within braces the labels and their values, such as
+`cpu{region="` and then Tab. It shows up to 50 at once, and `...` if there are more. The CLI asks the server for them with
+`LIST` over a second connection, only when you press Tab. If there is no answer within 0.3 seconds, nothing happens, and
+you can press Tab again. Labels that were given with `TS.CREATE` are among them, but `QUERY` doesn't know those.
+
 History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
 different file or `--no-history` to disable it. A command is stored there before it runs.
 

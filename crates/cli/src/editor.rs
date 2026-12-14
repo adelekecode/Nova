@@ -11,6 +11,7 @@ use rustyline::{
 };
 
 use crate::{
+    names::Names,
     output::colorize,
     syntax::{Following, following, split},
 };
@@ -19,6 +20,8 @@ use crate::{
 pub struct CommandHelper {
     /// Whether to show hints. Without colors they would look like something that was typed.
     pub hints: bool,
+    /// Knows what is in the database.
+    pub names: Names,
 }
 
 impl Helper for CommandHelper {}
@@ -39,10 +42,18 @@ impl Completer for CommandHelper {
         position: usize,
         _context: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        if following(&split(&line[..position]).words).arguments.first() == Some(&"<file>") {
+        let (before, after) = line.split_at(position);
+        let beginning = split(before);
+        if following(&beginning.words).arguments.first() == Some(&"<file>") {
             return FilenameCompleter::new().complete_path(line, position);
         }
-        Ok(complete(line, position))
+        let (word, mut candidates) = complete(line, position);
+        let Some((start, names)) = self.names.complete(&beginning, after) else {
+            return Ok((word, candidates));
+        };
+        // Where a keyword is possible too, both start with the word.
+        candidates.splice(0..0, names);
+        Ok((word + start, candidates))
     }
 }
 
@@ -224,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_names_and_numbers_to_the_user() {
+    fn knows_no_names_without_the_server() {
         for line in [
             "WRITE |",
             "WRITE c|",
