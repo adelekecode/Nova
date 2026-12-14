@@ -108,7 +108,7 @@ identifier that a client can match on without parsing the human-readable message
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
-| `CORRUPT` | A log is damaged, see [Repairing a damaged log](OPERATIONS.md#repairing-a-damaged-log), or a segment is |
+| `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client

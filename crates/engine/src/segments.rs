@@ -1,0 +1,158 @@
+//! Offline inspection and repair of the segments of a closed database.
+
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
+use nova_storage::{CheckedSegment, LiveSegment, RepairedSegment, WalError};
+
+use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, lock_data_directory, logs};
+
+/// Opens every live segment of a closed database, oldest first, without reading their points or changing
+/// anything.
+///
+/// # Errors
+///
+/// Returns [`EngineError::DataDirectoryLocked`] while an engine has the directory open, or another error
+/// if there is no database or the list of live segments cannot be read. A segment that cannot be opened is
+/// part of the result.
+pub fn list_segments(data_directory: impl AsRef<Path>) -> Result<Vec<LiveSegment>, EngineError> {
+    let (directory, _lock) = lock_existing(data_directory.as_ref())?;
+    Ok(nova_storage::live_segments(&directory)?)
+}
+
+/// The segments of a closed database, which stays closed for as long as this exists.
+#[derive(Debug)]
+pub struct SegmentInspection {
+    directory: PathBuf,
+    segments: Vec<CheckedSegment>,
+    _lock: File,
+}
+
+/// Reads every live segment of a closed database and finds what is damaged, without changing anything.
+///
+/// # Errors
+///
+/// Returns the same errors as [`list_segments`]. A segment that cannot be repaired is part of the result.
+pub fn inspect_segments(
+    data_directory: impl AsRef<Path>,
+) -> Result<SegmentInspection, EngineError> {
+    let (directory, lock) = lock_existing(data_directory.as_ref())?;
+    let segments = nova_storage::check_segments(&directory, |_| i64::MIN)?;
+    Ok(SegmentInspection {
+        directory,
+        segments,
+        _lock: lock,
+    })
+}
+
+impl SegmentInspection {
+    /// The live segments, oldest first.
+    #[must_use]
+    pub fn segments(&self) -> &[CheckedSegment] {
+        &self.segments
+    }
+
+    /// Replaces every damaged segment with a new one that holds its intact blocks, and keeps the
+    /// originals. See [`nova_storage::repair_segments`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without changing anything if a segment cannot be repaired, or another error if a
+    /// file cannot be read or written. Every segment is then either as it was or repaired.
+    pub fn repair(self) -> Result<Vec<RepairedSegment>, EngineError> {
+        let repaired = nova_storage::repair_segments(&self.directory, self.segments);
+        Ok(repaired?)
+    }
+}
+
+/// Locks a data directory only if it holds a database, so a mistyped path never creates a directory.
+fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
+    let segments = data_directory.join(SEGMENTS_DIRECTORY_NAME);
+    // Without segments, there has to be a log. Its absence doesn't prevent saving segments.
+    if !segments.is_dir() {
+        fs::metadata(logs::path(data_directory, 0)).map_err(WalError::from)?;
+    }
+    Ok((segments, lock_data_directory(data_directory)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path, sync::Arc};
+
+    use nova_storage::SegmentStore;
+    use nova_types::{Point, SeriesKey};
+    use tempfile::tempdir;
+
+    use super::{inspect_segments, list_segments};
+    use crate::{Engine, EngineError, SEGMENTS_DIRECTORY_NAME};
+
+    fn cpu() -> SeriesKey {
+        "cpu".parse().unwrap()
+    }
+
+    /// Adds a live segment to a closed database, and returns nothing that keeps its file in use.
+    fn add_segment(directory: &Path, points: &[(i64, f64)]) {
+        let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME)).unwrap();
+        let mut writer = store.create_segment().unwrap();
+        let points = points.iter().map(|&(time, value)| Point::new(time, value));
+        writer.add_series(&cpu(), points).unwrap();
+        let segment = Arc::new(writer.finish().unwrap());
+        store.commit(&[segment], 0).unwrap();
+    }
+
+    #[test]
+    fn a_closed_database_is_required() {
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        assert!(list_segments(&missing).is_err());
+        assert!(inspect_segments(&missing).is_err());
+        assert!(!missing.exists());
+
+        let engine = Engine::open(directory.path()).unwrap();
+        let locked = |error| matches!(error, EngineError::DataDirectoryLocked(_));
+        assert!(locked(list_segments(directory.path()).unwrap_err()));
+        assert!(locked(inspect_segments(directory.path()).unwrap_err()));
+        drop(engine);
+        assert!(list_segments(directory.path()).unwrap().is_empty());
+        let inspection = inspect_segments(directory.path()).unwrap();
+        assert!(inspection.segments().is_empty());
+        // It has to stay closed until the repair is done.
+        assert!(locked(Engine::open(directory.path()).err().unwrap()));
+        assert!(inspection.repair().unwrap().is_empty());
+        assert!(Engine::open(directory.path()).is_ok());
+    }
+
+    #[test]
+    fn a_repaired_database_is_readable_and_keeps_the_original_segment() {
+        let directory = tempdir().unwrap();
+        add_segment(directory.path(), &[(1, 1.0), (2, 2.0)]);
+        add_segment(directory.path(), &[(2, 20.0), (3, 30.0)]);
+        add_segment(directory.path(), &[(4, 40.0)]);
+        let path = list_segments(directory.path()).unwrap()[1].path.clone();
+        let mut damaged = fs::read(&path).unwrap();
+        // The only block follows the 12-byte header.
+        damaged[14] ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        let read = || {
+            let engine = Engine::open(directory.path()).unwrap();
+            engine.range(&cpu(), 0, 10)
+        };
+        assert_eq!(read().unwrap_err().code(), "CORRUPT");
+
+        let inspection = inspect_segments(directory.path()).unwrap();
+        let found = inspection.segments()[1].result.as_ref().unwrap();
+        assert_eq!(found.lost[0].span(), Some((2, 3)));
+        assert_eq!(found.lost[0].earlier.first, [Point::new(2, 2.0)]);
+        let repaired = inspection.repair().unwrap();
+
+        // Twice, since a start deletes the files that are no longer in use.
+        for _ in 0..2 {
+            let expected = [(1, 1.0), (2, 2.0), (4, 40.0)];
+            let expected = expected.map(|(time, value)| Point::new(time, value));
+            assert_eq!(read().unwrap(), expected);
+            assert_eq!(fs::read(&repaired[0].backup).unwrap(), damaged);
+        }
+    }
+}

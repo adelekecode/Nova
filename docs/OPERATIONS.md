@@ -75,9 +75,64 @@ or was repaired, 2 if it found damage and left it in place, and 1 on errors.
 
 If a damaged write had replaced an earlier value, the earlier value becomes visible again.
 
-There is no repair for damaged segments yet. If part of one is damaged, reads that need that part fail
-with `CORRUPT` and name the file. If its index is damaged or the file is missing, the server doesn't
-start. Restore the data directory from a backup in both cases.
+## Repairing damaged segments
+
+Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
+starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
+Stop the server first:
+
+```bash
+cargo run -p nova-server -- repair --data-dir ./nova-data
+```
+
+A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
+damaged ones, with the series, the number of points, and the time from the first to the last of them:
+
+```text
+Segments        2, of which 1 damaged
+Intact          9999 points
+
+Segment         ./nova-data/segments/00000000000000000002.seg
+Intact          4999 points in 4 of 5 blocks
+Damaged         1 block. This is lost:
+  cpu{host="web-01"}
+    3 points from 1700000000000 to 1700000020000 (bytes 12 to 55: checksum mismatch)
+    Older segments have 1 value from 1700000010000 to 1700000010000. What the lost points had
+    replaced becomes visible again:
+      1700000010000 41.5
+```
+
+This changes nothing. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
+are lost**, so restore a backup instead if you have a recent one. What else to know before using it:
+
+- **Earlier values can come back.** If a point was written twice, an older segment may still hold the first value. It
+  becomes visible again if the second one is lost. The report counts these values and shows the first ten for each
+  block. It can't tell which of them had really been replaced, and it doesn't look into the logs. A newer value in a
+  log stays in use. After the repair, `RANGE` shows every value in that time.
+- **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
+  them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
+  damaged segment.
+- **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
+  missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
+  `repair` names the file and changes no segment. Restore the data directory from a backup. The same applies if
+  the file can't be read or was written by a newer version of Nova.
+- **An interrupted repair** can be repeated. Each segment is replaced in one step, after the new one was read back
+  as a check.
+
+Logs and segments are repaired independently, and the exit codes are the same for both.
+
+## Listing segments
+
+With the server stopped, this lists every segment in use, oldest first, with its size, its number of series and
+points, and its first and last time. `--series` adds the points and times of each series:
+
+```bash
+cargo run -p nova-server -- segments --series --data-dir ./nova-data
+```
+
+Where two segments have a point for the same series and time, the one that is listed later is used. The command only
+reads the index of each segment, so it is fast but finds only damage to that. It exits with 0, with 2 if a segment
+can't be opened, and with 1 on errors.
 
 ## Configuration file
 

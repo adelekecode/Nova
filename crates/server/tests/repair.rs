@@ -4,11 +4,13 @@ mod support;
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
 };
 
-use nova_engine::Engine;
+use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
 use nova_types::{Point, SeriesKey};
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
@@ -80,4 +82,115 @@ fn damaged_database_can_be_checked_repaired_and_started() {
             .unwrap(),
         vec![Point::new(100, 1.5), Point::new(300, 1.5)]
     );
+}
+
+/// Creates a database whose second segment has a damaged block, and returns the path of that segment.
+fn database_with_damaged_segment() -> (TempDir, PathBuf) {
+    let directory = tempdir().unwrap();
+    let options = EngineLimits {
+        memory: MemoryLimits {
+            segment_points: 2,
+            ..MemoryLimits::default()
+        },
+        ..EngineLimits::default()
+    };
+    let engine = Engine::open_with_limits(directory.path(), options).unwrap();
+    let write = |name: &str, timestamp, value| {
+        let series = name.parse::<SeriesKey>().unwrap();
+        engine.write(series, &Point::new(timestamp, value)).unwrap();
+    };
+    // Every two points fill a segment.
+    for (position, value) in [1.5, 2.5].into_iter().enumerate() {
+        write("cpu", 100, value);
+        write("mem", 200, value);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.disk_segment_count() <= position {
+            assert!(Instant::now() < deadline, "no segment was written");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    drop(engine);
+
+    let path = list_segments(directory.path()).unwrap()[1].path.clone();
+    let mut contents = fs::read(&path).unwrap();
+    // The first block follows the 12-byte header. Series are sorted, so it belongs to `cpu`.
+    contents[14] ^= 1;
+    fs::write(&path, contents).unwrap();
+    (directory, path)
+}
+
+fn text(output: &Output) -> String {
+    let streams = [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+    streams.concat()
+}
+
+#[test]
+fn segments_can_be_listed_checked_and_repaired() {
+    let (directory, path) = database_with_damaged_segment();
+    let damaged = fs::read(&path).unwrap();
+
+    let list = run(directory.path(), &["segments", "--series"]);
+    let output = text(&list);
+    assert_eq!(list.status.code(), Some(0), "{output}");
+    for expected in [
+        &path.display().to_string(),
+        "Times           100 to 200",
+        "cpu: 1 point from 100 to 100",
+        "2 segments, 4 points",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let output = text(&run(directory.path(), &["segments"]));
+    assert!(!output.contains("cpu"), "{output}");
+
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    for expected in [
+        "2, of which 1 damaged",
+        "1 point in 1 of 2 blocks",
+        "1 point from 100 to 100",
+        "checksum mismatch",
+        "1 value from 100 to 100",
+        "100 1.5",
+        "Nothing was changed",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    let output = text(&repair);
+    assert_eq!(repair.status.code(), Some(0), "{output}");
+    let mut backup = path.into_os_string();
+    backup.push(".damaged-1");
+    assert!(output.contains(backup.to_str().unwrap()), "{output}");
+    assert_eq!(fs::read(&backup).unwrap(), damaged);
+    assert_eq!(run(directory.path(), &["repair"]).status.code(), Some(0));
+
+    let engine = Engine::open(directory.path()).unwrap();
+    let read = |name: &str| {
+        let series = name.parse::<SeriesKey>().unwrap();
+        engine.range(&series, 0, 400).unwrap()
+    };
+    assert_eq!(read("cpu"), [Point::new(100, 1.5)]);
+    assert_eq!(read("mem"), [Point::new(200, 2.5)]);
+}
+
+#[test]
+fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
+    let (directory, path) = database_with_damaged_segment();
+    let mut contents = fs::read(&path).unwrap();
+    contents.pop();
+    fs::write(&path, &contents).unwrap();
+
+    let list = run(directory.path(), &["segments"]);
+    assert_eq!(list.status.code(), Some(2), "{}", text(&list));
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    assert!(output.contains("can't be repaired"), "{output}");
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repair.status.code(), Some(1), "{}", text(&repair));
+    assert_eq!(fs::read(&path).unwrap(), contents);
 }

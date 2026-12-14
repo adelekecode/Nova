@@ -1,4 +1,5 @@
 mod repair_command;
+mod segments_command;
 
 use std::{future::Future, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -93,14 +94,23 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Check a stopped server's logs for damage, and optionally remove the damaged parts.
+    /// Check a stopped server's logs and segments for damage, and optionally leave out the damaged parts.
     ///
     /// Without --apply, nothing is changed. Exits with 0 if they are intact or were repaired, 2 if
     /// damage was found and left in place, and 1 on errors.
     Repair {
-        /// Keep every intact write, drop the damaged parts, and back up the original logs.
+        /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+    },
+    /// List a stopped server's segments, the files that points move to from memory, oldest first.
+    ///
+    /// Nothing is changed. This doesn't read the points, so it finds only some damage, which `repair`
+    /// finds all of. Exits with 0, with 2 if a segment can't be opened, and with 1 on errors.
+    Segments {
+        /// Also list every series with its points and times.
+        #[arg(long)]
+        series: bool,
     },
 }
 
@@ -137,8 +147,12 @@ async fn main() -> anyhow::Result<ExitCode> {
             query_timeout_ms: arguments.query_timeout_ms,
         },
     )?;
-    if let Some(Command::Repair { apply }) = arguments.command {
-        return repair_command::run(&config.data_dir, apply);
+    match arguments.command {
+        Some(Command::Repair { apply }) => return repair_command::run(&config.data_dir, apply),
+        Some(Command::Segments { series }) => {
+            return segments_command::run(&config.data_dir, series);
+        }
+        None => {}
     }
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.

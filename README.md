@@ -89,7 +89,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | --- | --- |
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
-| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair a damaged log |
+| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 

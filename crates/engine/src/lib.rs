@@ -6,6 +6,7 @@ mod logs;
 mod memory;
 mod merge_policy;
 mod metrics;
+mod segments;
 mod view;
 
 use std::{
@@ -26,11 +27,15 @@ pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
-pub use nova_storage::{DamagedRange, LogRepair, LogReport};
+pub use nova_storage::{
+    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
+    RepairedSegment, SegmentCheck,
+};
 use nova_storage::{
     LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
 };
 use nova_types::{Point, SeriesId, SeriesKey};
+pub use segments::{SegmentInspection, inspect_segments, list_segments};
 use thiserror::Error;
 use tracing::warn;
 use view::View;

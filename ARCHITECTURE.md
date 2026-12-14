@@ -197,6 +197,11 @@ can look the same as a damaged frame, so Nova stops rather than guess, and the l
 even though no acknowledged write was lost. With the durability `unsafe`, this can also affect writes that
 were acknowledged but not synchronized.
 
+Damaged segments are repaired by the same command. Their index has its own checksum and says where each block is,
+so a repair copies the intact blocks to a new segment and never searches damaged bytes. The new segment takes the
+place of the old one in the manifest, since the order of segments decides which value of a timestamp wins. Without
+a readable index, the repair is refused.
+
 The target recovery chain is:
 
 ```text

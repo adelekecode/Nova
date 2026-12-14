@@ -3,29 +3,53 @@
 use std::{path::Path, process::ExitCode};
 
 use anyhow::Context;
-use nova_engine::{LogReport, inspect_logs, repair_logs};
+use nova_engine::{
+    CheckedSegment, LogReport, LostBlock, inspect_logs, inspect_segments, repair_logs,
+};
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
 /// and from errors, which exit with 1.
-const DAMAGE_FOUND: u8 = 2;
-/// Most damaged ranges to list individually.
+pub const DAMAGE_FOUND: u8 = 2;
+/// Most damaged ranges of a log to list individually.
 const MAX_LISTED_RANGES: usize = 20;
 
-/// Reports the state of a database's logs and, with `apply`, removes any damaged parts.
+/// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
 pub fn run(data_directory: &Path, apply: bool) -> anyhow::Result<ExitCode> {
+    // Neither needs the other, so an error in one doesn't prevent saving what is in the other.
+    let logs = run_logs(data_directory, apply);
+    println!();
+    let segments = run_segments(data_directory, apply);
+    let (logs_damaged, segments_damaged) = match (logs, segments) {
+        (Ok(logs), Ok(segments)) => (logs, segments),
+        (Err(logs), Err(segments)) => {
+            // Both fail for the same reason if there is no database or it is in use.
+            if logs.root_cause().to_string() != segments.root_cause().to_string() {
+                eprintln!("Error: {segments:#}");
+            }
+            return Err(logs);
+        }
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+    };
+    if apply || !(logs_damaged || segments_damaged) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!();
+    println!(
+        "Nothing was changed. To keep everything that is intact and drop the damaged parts, run"
+    );
+    println!("the same command with --apply. Each original file is kept as a backup.");
+    Ok(ExitCode::from(DAMAGE_FOUND))
+}
+
+/// Returns whether there was damage.
+fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
     if !apply {
         let logs = inspect_logs(data_directory)
             .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
         for (log, report) in &logs {
-            print_report(log, report);
+            print_log(log, report);
         }
-        if logs.iter().all(|(_, report)| report.damage.is_empty()) {
-            return Ok(ExitCode::SUCCESS);
-        }
-        println!();
-        println!("Nothing was changed. To keep every intact write and drop the damaged parts, run");
-        println!("the same command with --apply. Each original log is kept as a backup.");
-        return Ok(ExitCode::from(DAMAGE_FOUND));
+        return Ok(logs.iter().any(|(_, report)| !report.damage.is_empty()));
     }
 
     let logs = repair_logs(data_directory).with_context(|| {
@@ -34,18 +58,148 @@ pub fn run(data_directory: &Path, apply: bool) -> anyhow::Result<ExitCode> {
             data_directory.display()
         )
     })?;
+    let mut was_damaged = false;
     for (log, repair) in logs {
-        print_report(&log, &repair.report);
+        print_log(&log, &repair.report);
         if let Some(backup) = repair.backup {
+            was_damaged = true;
             println!();
             println!("Repaired. The log now holds only the intact writes.");
             println!("Original log kept at {}", backup.display());
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(was_damaged)
 }
 
-fn print_report(log: &Path, report: &LogReport) {
+/// Returns whether there was damage.
+fn run_segments(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
+    let inspection = inspect_segments(data_directory).with_context(|| {
+        format!(
+            "failed to check the segments in {}; they were not changed",
+            data_directory.display()
+        )
+    })?;
+    let segments = inspection.segments();
+    let is_damaged =
+        |segment: &&CheckedSegment| !matches!(&segment.result, Ok(check) if check.lost.is_empty());
+    let damaged = segments.iter().filter(is_damaged).count();
+    let intact = segments
+        .iter()
+        .filter_map(|found| found.result.as_ref().ok());
+    println!(
+        "Segments        {}, of which {damaged} damaged",
+        segments.len()
+    );
+    println!(
+        "Intact          {}",
+        counted(intact.map(|check| check.points).sum(), "point")
+    );
+    for segment in segments.iter().filter(is_damaged) {
+        println!();
+        print_segment(segment);
+    }
+    if segments.iter().any(|segment| segment.result.is_err()) {
+        println!();
+        println!("A segment that can't be repaired has to be restored from a backup. Until then,");
+        println!("--apply leaves every segment as it is.");
+    }
+    if !apply {
+        return Ok(damaged > 0);
+    }
+
+    let repaired = inspection.repair().with_context(|| {
+        format!(
+            "failed to repair the segments in {}; everything intact in them is still there",
+            data_directory.display()
+        )
+    })?;
+    for segment in repaired {
+        println!();
+        match segment.replacement {
+            Some(replacement) => println!(
+                "Repaired. The intact points are now in {}",
+                replacement.display()
+            ),
+            None => println!("Repaired. No point was intact, so nothing takes its place."),
+        }
+        println!("Original segment kept at {}", segment.backup.display());
+    }
+    Ok(damaged > 0)
+}
+
+fn print_segment(segment: &CheckedSegment) {
+    println!("Segment         {}", segment.path.display());
+    let check = match &segment.result {
+        Ok(check) => check,
+        Err(error) => {
+            println!("Damaged         It can't be repaired: {error}");
+            return;
+        }
+    };
+    let lost = check.lost.len() as u64;
+    println!(
+        "Intact          {} in {} of {}",
+        counted(check.points, "point"),
+        check.blocks - lost,
+        counted(check.blocks, "block")
+    );
+    println!("Damaged         {}. This is lost:", counted(lost, "block"));
+    for lost in &check.lost {
+        print_lost(lost);
+    }
+}
+
+/// Writes a number with its unit.
+pub fn counted(number: u64, unit: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {unit}{plural}")
+}
+
+fn print_lost(lost: &LostBlock) {
+    let LostBlock {
+        damage,
+        stats,
+        earlier,
+        ..
+    } = lost;
+    println!("  {}", damage.series);
+    let points = counted(u64::from(stats.count), "point");
+    let Some((start, end)) = lost.span() else {
+        println!(
+            "    nothing, since {points} had expired already (bytes {} to {}: {})",
+            damage.bytes.start,
+            damage.bytes.end - 1,
+            damage.fault
+        );
+        return;
+    };
+    println!(
+        "    {}{points} from {start} to {end} (bytes {} to {}: {})",
+        // Some of them may have expired.
+        if start > stats.start { "at most " } else { "" },
+        damage.bytes.start,
+        damage.bytes.end - 1,
+        damage.fault
+    );
+    let (Some(first), Some(last)) = (earlier.first.first(), earlier.last) else {
+        return;
+    };
+    println!(
+        "    Older segments have {} from {} to {last}. What the lost points had",
+        counted(earlier.points, "value"),
+        first.timestamp
+    );
+    println!("    replaced becomes visible again:");
+    for point in &earlier.first {
+        println!("      {} {}", point.timestamp, point.value);
+    }
+    let more = earlier.points - earlier.first.len() as u64;
+    if more > 0 {
+        println!("      and {more} more");
+    }
+}
+
+fn print_log(log: &Path, report: &LogReport) {
     println!("Log             {}", log.display());
     println!("Log size        {} bytes", report.len);
     println!(

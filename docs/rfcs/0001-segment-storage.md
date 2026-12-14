@@ -296,7 +296,7 @@ accidents, not tampering.
 
 Errors have stable codes: `IO`, `CORRUPT`, `UNSUPPORTED_VERSION`, `MISSING_SEGMENT`,
 `MISSING_MANIFEST`, and `INVALID_INPUT`. `verify_segment` reads a whole segment and lists every
-damaged block, for a later inspection command. The store exposes its generation, first log, live segments, and
+damaged block, and `nova-server repair` does that for every live one. The store exposes its generation, first log, live segments, and
 orphans.
 
 ## Testing
@@ -321,7 +321,7 @@ synchronize before they rely on anything, but no test cuts the power yet.
 
 1. The formats and the store, as a library. This is done.
 2. Numbered logs, and checkpoints in the engine. This is done.
-3. An inspection command that uses `verify_segment`.
+3. Commands that list, check, and repair segments: `nova-server segments` and `nova-server repair`. This is done.
 
 An existing database has only `nova.wal` and no `segments` directory. Opening the store creates an
 empty manifest with 0 as its first log, so the existing log is replayed in full once and moved to
