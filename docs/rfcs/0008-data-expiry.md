@@ -133,14 +133,29 @@ The default limit isn't stored, so it is whatever the server was started with.
 | A limit is too short by mistake | Points are hidden. Raising it within the delay loses nothing |
 | `retention` is missing at a restart | Points that still exist are visible again, and nothing expires except by rules |
 | The disk is full | Whole segments are deleted, also with [no space left](0012-full-and-slow-disks.md#the-reserve). Writing others again waits until there is room |
-| `RULES` is lost | Only the default limit applies. Points that a rule kept for longer are deleted after the delay |
+| `RULES` is lost | The server doesn't start, with `MISSING_RULES`, [see below](#a-lost-file) |
 | A change of a rule can't be stored | The command fails, and the earlier rules stay. If even that can't be made certain, either may be found after a restart |
 | A segment is damaged | It can't be written again, and is deleted once every point in it has expired |
 
+### A lost file
+
+Without `RULES`, only the default limit would apply, and points that a rule kept for longer would be deleted after the
+delay. So the manifest says that the file must exist, and `DESCRIPTIONS` too, which has the limits of single series.
+Everything that uses limits checks this before it changes anything, including `nova-server repair`.
+
+- **The first change of a rule** writes the file first, and then the manifest. If that fails, the rule still counts, since
+  it is durable. The next manifest records it then, and until that, a loss wouldn't be noticed.
+- **Databases that have the files already** get it with the next manifest that is written anyway. Opening one changes
+  nothing.
+- **The only way to start without the file** is `nova-server repair --without RULES --apply`, which puts an empty one in its
+  place. A setting of the server would stay in the configuration and hide the next loss. A file that exists is never replaced,
+  even if it is damaged. There is no such option for `DELETIONS`, since deleted points would be visible again.
+
 ## Compatibility
 
-Nothing expires unless a limit is set. Databases without `RULES` work as before, and segments and the manifest don't
-change. **Earlier builds ignore the rules**: they show expired points that weren't deleted yet, and delete nothing.
+Nothing expires unless a limit is set. Databases without `RULES` work as before, and segments don't change. With the first
+rule, the manifest gets [version 2](0001-segment-storage.md#manifest), so **earlier builds refuse to open the database**.
+They would show expired points that weren't deleted yet.
 `INFO` has the new fields `retention` and `retention_rules` after `durability`.
 
 ## Observability
@@ -200,5 +215,3 @@ three times as much with a million.
 
 - How a large index can be cleaned up in smaller steps. Issue N-20 already has to shorten what writes wait for in the
   index, so it belongs there.
-- Whether the manifest should record that `RULES` has to exist, so that a lost file is noticed. That needs a new
-  version of the manifest, which deleting points (N-19) may need too.

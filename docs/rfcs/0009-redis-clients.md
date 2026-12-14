@@ -73,8 +73,8 @@ before the next one is written. Descriptions that are stored together are one re
 last one incomplete, and it was never confirmed. The next start removes it.
 
 **Any other damage keeps the server from starting.** A missing limit could delete points that a client wants to keep, as
-with `RULES` in [RFC 0008](0008-data-expiry.md). Descriptions are in memory as a whole, and can't be changed or
-removed yet, so the file never has to be rewritten.
+with `RULES` in [RFC 0008](0008-data-expiry.md#a-lost-file), and the server doesn't start either if the file is lost.
+Descriptions are in memory as a whole, and can't be changed or removed yet, so the file never has to be rewritten.
 
 ## Differences that were chosen
 
@@ -113,8 +113,9 @@ tell that they belong to it without remembering a state that Redis doesn't have.
 ## Compatibility
 
 Programs that use Nova's own protocol don't notice a difference, except that requests can be 256 KiB instead of 8, and
-idle connections stay open. An earlier version of Nova that opens the database ignores `DESCRIPTIONS`: limits of
-series don't apply, and points that a rule covers can expire although the series has a longer limit.
+idle connections stay open. With the first description, the manifest gets [version
+2](0001-segment-storage.md#manifest), so earlier builds refuse to open the database. They would ignore `DESCRIPTIONS`, and
+points that a rule covers could expire although the series has a longer limit.
 
 ## Security
 

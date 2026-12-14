@@ -38,7 +38,7 @@ pub struct StoredRule {
 /// Returns an error if the file is damaged, has an unsupported version, or cannot be read. Guessing the
 /// rules could delete data.
 pub fn load_rules(directory: &Path) -> Result<Vec<StoredRule>, StorageError> {
-    let path = path(directory);
+    let path = rules_path(directory);
     let len = match fs::metadata(&path) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -61,12 +61,14 @@ pub fn store_rules(directory: &Path, rules: &[StoredRule]) -> Result<(), Storage
     let bytes = encode(rules)
         .filter(|bytes| bytes.len() as u64 <= MAX_FILE_BYTES)
         .ok_or(StorageError::InvalidInput("the rules are too large"))?;
-    let mut file = UnpublishedFile::create(path(directory))?;
+    let mut file = UnpublishedFile::create(rules_path(directory))?;
     file.write(&bytes)?;
     file.publish()
 }
 
-fn path(directory: &Path) -> PathBuf {
+/// Returns where the rules of a database are.
+#[must_use]
+pub fn rules_path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 

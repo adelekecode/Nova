@@ -17,7 +17,7 @@ use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
     RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, WalError,
-    deletions_path, load_deletions, segment_number, store_deletions,
+    load_deletions, segment_number, store_deletions,
 };
 use nova_types::{MatchKind, MetricName, Selector, SeriesKey};
 use tracing::info;
@@ -191,17 +191,11 @@ impl Deletions {
         }
     }
 
-    /// Reads the deletions of a database. `required` is what its manifest needs.
+    /// Reads the deletions of a database, after [`required::check`](crate::required::check).
     ///
     /// Nothing is checked against the limits, so that lowering one never prevents a restart.
-    pub fn load(directory: &Path, required: RequiredFiles) -> Result<Self, EngineError> {
-        let stored = match load_deletions(directory)? {
-            Some(stored) => stored,
-            None if required.contains(RequiredFiles::DELETIONS) => {
-                return Err(EngineError::MissingDeletions(deletions_path(directory)));
-            }
-            None => Vec::new(),
-        };
+    pub fn load(directory: &Path) -> Result<Self, EngineError> {
+        let stored = load_deletions(directory)?.unwrap_or_default();
         let invalid = |text: &str, error: &dyn fmt::Display| {
             EngineError::StoredDeletion(format!("`{text}` was stored, but {error}"))
         };

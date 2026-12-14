@@ -74,8 +74,13 @@ fuzz_target!(|input: &[u8]| {
         (store.generation(), store.first_log()),
         (generation, first_log)
     );
-    let needs_deletions = store.required_files().contains(RequiredFiles::DELETIONS);
-    assert_eq!(u32::from(needs_deletions), files);
+    for (bit, file) in [
+        (1, RequiredFiles::DELETIONS),
+        (2, RequiredFiles::RULES),
+        (4, RequiredFiles::DESCRIPTIONS),
+    ] {
+        assert_eq!(store.required_files().contains(file), files & bit != 0);
+    }
     let found: Vec<_> = store
         .segments()
         .iter()
@@ -91,11 +96,13 @@ fuzz_target!(|input: &[u8]| {
 fn read(manifest: &[u8]) -> Option<State> {
     let body_of = |version| manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
     let (body, checksum) = body_of(1).or_else(|| body_of(2))?.split_last_chunk()?;
-    // The second version starts with the files that the database needs. Only the one with its deletions is known.
+    // The second version starts with the files that the database needs. There are three, and it needs at least one.
     let (files, fields) = if body_of(1).is_some() {
         (0, body)
     } else {
-        (1, body.strip_prefix(&1_u32.to_le_bytes())?)
+        let (files, fields) = body.split_first_chunk()?;
+        let files = u32::from_le_bytes(*files);
+        (1..8).contains(&files).then_some((files, fields))?
     };
     let (numbers, rest) = fields.as_chunks();
     let numbers: Vec<_> = numbers

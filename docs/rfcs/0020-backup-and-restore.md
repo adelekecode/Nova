@@ -200,9 +200,8 @@ Checksums find accidents. They don't protect from someone who changes a backup o
 ### Files that are missing
 
 A database without `RULES` looks the same whether it never had limits, or the file was lost. The second would show
-points that have expired, or delete points too early. So the manifest says which files must exist. [RFC
-0019](0019-rollups.md#manifest-next-version) needs this for `RULES` if there are rollups, deletions need it for
-`DELETIONS`, and it should say it for `RULES` and `DESCRIPTIONS` in every database that has them.
+points that have expired, or delete points too early. So [the manifest](0001-segment-storage.md#manifest) says which of
+`RULES`, `DESCRIPTIONS`, and `DELETIONS` must exist.
 
 | Case | Backup | Restore |
 | --- | --- | --- |

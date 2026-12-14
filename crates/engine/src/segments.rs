@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_storage::{
-    CheckedSegment, DeletedPoints, LiveSegment, RepairedSegment, Segment, SegmentStore, WalError,
+    CheckedSegment, DeletedPoints, LiveSegment, RepairedSegment, Segment, WalError,
 };
 use nova_types::{Retention, SeriesKey};
 
@@ -15,7 +15,7 @@ use crate::{
     EngineError, SEGMENTS_DIRECTORY_NAME,
     deletions::{Deletions, Hidden},
     descriptions::Descriptions,
-    lock_data_directory, logs,
+    lock_data_directory, logs, required,
     retention::{Cutoffs, SharedRules},
     system_time,
 };
@@ -50,19 +50,18 @@ pub struct SegmentInspection {
 /// # Errors
 ///
 /// Returns the same errors as [`list_segments`], or another error if the stored limits, rules, or deletions are
-/// damaged. A
-/// segment that cannot be repaired is part of the result.
+/// damaged or missing. A segment that cannot be repaired is part of the result.
 pub fn inspect_segments(
     data_directory: impl AsRef<Path>,
     retention: Retention,
 ) -> Result<SegmentInspection, EngineError> {
     let data_directory = data_directory.as_ref();
     let (directory, lock) = lock_existing(data_directory)?;
+    required::check(data_directory)?;
     let descriptions = Arc::new(Descriptions::load_unchangeable(data_directory)?);
     let rules = SharedRules::load(data_directory, retention, descriptions)?;
     let cutoffs = Cutoffs::new(rules.get(), system_time());
-    let required = SegmentStore::read_required_files(&directory)?;
-    let deletions = Deletions::load(data_directory, required)?;
+    let deletions = Deletions::load(data_directory)?;
     let segments = with_deleted_points(&deletions, |deleted| {
         nova_storage::check_segments(&directory, |key| cutoffs.of(key), deleted)
     })?;
@@ -109,7 +108,7 @@ fn with_deleted_points<T>(deletions: &Deletions, call: impl FnOnce(DeletedPoints
 }
 
 /// Locks a data directory only if it holds a database, so a mistyped path never creates a directory.
-fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
+pub fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> {
     let segments = data_directory.join(SEGMENTS_DIRECTORY_NAME);
     // Without segments, there has to be a log. Its absence doesn't prevent saving segments.
     if !segments.is_dir() {

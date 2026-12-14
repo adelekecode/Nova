@@ -14,6 +14,7 @@ mod metrics;
 #[cfg(all(test, unix))]
 mod power_loss;
 mod removal_policy;
+mod required;
 mod reserve;
 mod retention;
 mod segments;
@@ -25,7 +26,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicI64, Ordering::Relaxed},
     },
     thread::JoinHandle,
@@ -55,10 +56,11 @@ pub use nova_storage::{
     MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
-    LogEnd, OpenFiles, Segment as DiskSegment, SegmentBlock, SegmentStore, StoredRule, Wal,
-    WalError, WalFrame, WalRecord, store_rules, sync,
+    LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
+    StoredRule, Wal, WalError, WalFrame, WalRecord, store_rules, sync,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
+pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
@@ -100,6 +102,8 @@ struct Shared {
     max_unsynced: Duration,
     rules: SharedRules,
     descriptions: Arc<Descriptions>,
+    /// Set once a description was added and the manifest was asked to say that they have to exist.
+    has_described: OnceLock<()>,
     expiry_delay: Duration,
     opened: Instant,
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
@@ -382,6 +386,21 @@ pub enum EngineError {
     /// The file of deletions does not exist, although there was one. Deleted points could be visible again.
     #[error("{} is missing, so deleted points could be visible again; restore it from a backup", .0.display())]
     MissingDeletions(PathBuf),
+    /// The file of rules does not exist, although there was one. Points that they kept for longer could be deleted.
+    #[error(
+        "{} is missing, so points could be deleted too early; restore it from a backup, or give up the limits in it \
+         with `nova-server repair --without RULES --apply`",
+        .0.display()
+    )]
+    MissingRules(PathBuf),
+    /// The file of descriptions does not exist, although there was one. It can have limits, like
+    /// [`EngineError::MissingRules`].
+    #[error(
+        "{} is missing, so points could be deleted too early; restore it from a backup, or give up the limits and \
+         labels in it with `nova-server repair --without DESCRIPTIONS --apply`",
+        .0.display()
+    )]
+    MissingDescriptions(PathBuf),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -414,6 +433,8 @@ impl EngineError {
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
+            Self::MissingRules(_) => "MISSING_RULES",
+            Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -486,6 +507,7 @@ impl Engine {
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        let existing = required::check(directory)?;
         let descriptions = Arc::new(Descriptions::load(
             directory,
             limits.series.series,
@@ -496,7 +518,8 @@ impl Engine {
         // the last process can have ended before that. Opening the store takes care of it. So does everything that
         // the engine does to the logs below, before anyone can rely on them.
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
-        let deletions = Deletions::load(directory, store.required_files())?;
+        store.require_next(existing);
+        let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
@@ -542,6 +565,7 @@ impl Engine {
             max_unsynced,
             rules,
             descriptions,
+            has_described: OnceLock::new(),
             expiry_delay,
             opened: Instant::now(),
             log: Mutex::new(ActiveLog {
@@ -951,6 +975,9 @@ impl Engine {
             self.shared.with_reserve(store)
         };
         let is_changed = self.shared.rules.change(store, change)?;
+        if is_changed {
+            self.shared.require(RequiredFiles::RULES);
+        }
         // There can be something to remove for the first time.
         self.shared.signals.request();
         Ok(is_changed)
@@ -1026,6 +1053,10 @@ impl Engine {
         }
         if could_expire != self.shared.rules.get().can_expire() {
             self.shared.signals.request();
+        }
+        if results.iter().any(Result::is_ok) {
+            let require = || self.shared.require(RequiredFiles::DESCRIPTIONS);
+            self.shared.has_described.get_or_init(require);
         }
         results
     }
@@ -1441,6 +1472,15 @@ impl Shared {
             // Another step can have given it up in the meantime, which made room for this one too.
             Err(error) if error.is_disk_full() && (self.reserve.release() || was_kept) => attempt(),
             result => result,
+        }
+    }
+
+    /// Records that the database can't be opened anymore without a file, which is durable already. Something that has
+    /// just been stored counts even if this fails, so it doesn't report an error.
+    fn require(&self, files: RequiredFiles) {
+        let require = || Ok(self.lock_files().store.require(files)?);
+        if let Err(error) = self.with_reserve(require) {
+            warn!(%error, "losing the file of limits would not be noticed until the manifest can be written");
         }
     }
 
