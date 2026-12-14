@@ -1,7 +1,11 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
-use nova_types::{LabelFilter, Point, SeriesKey};
+use nova_types::{
+    LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES,
+    Point, Retention, SeriesKey,
+};
+use proptest::{collection::vec, option, prelude::*, sample::Index, sample::select};
 use tempfile::tempdir;
 
 use super::Description;
@@ -345,4 +349,165 @@ fn many_series_are_found_in_parts_and_up_to_a_limit() {
     let filters = ["env=full,more", "env!=more"].map(filter);
     let found = engine.find_series(&filters, 2 * SERIES_PER_LOCK + 1);
     assert_eq!(found.len(), 2 * SERIES_PER_LOCK);
+}
+
+/// Names that are short, or as long as they may be, in one byte or several.
+fn name(max_bytes: usize) -> impl Strategy<Value = String> {
+    let long = |text: &str| text.repeat(max_bytes / text.len());
+    let names = ["a", "b", "host", "sensor id", "\u{1F980}", "\\\"{},="];
+    let mut names = names.map(ToOwned::to_owned).to_vec();
+    names.extend([
+        long("x"),
+        long("\u{1F980}"),
+        format!("{}y", "x".repeat(max_bytes - 1)),
+    ]);
+    select(names)
+}
+
+/// Few enough that many are created twice, with labels in their keys that descriptions can repeat.
+fn series() -> impl Strategy<Value = SeriesKey> {
+    let mut all: Vec<_> = [
+        "a",
+        "b",
+        "c",
+        "d.e-f:g",
+        r#"a{host="a"}"#,
+        r#"b{host="b",a="são \"x\\"}"#,
+    ]
+    .map(key)
+    .to_vec();
+    all.push(key(&"m".repeat(MAX_METRIC_NAME_BYTES)));
+    let labels = (0..MAX_LABELS).map(|index| {
+        let name = format!("{index:x>MAX_LABEL_NAME_BYTES$}");
+        format!("{name}=\"{}\"", "v".repeat(MAX_LABEL_VALUE_BYTES))
+    });
+    let labels: Vec<_> = labels.collect();
+    all.push(key(&format!(
+        "{}{{{}}}",
+        "n".repeat(MAX_METRIC_NAME_BYTES),
+        labels.join(",")
+    )));
+    select(all)
+}
+
+fn description() -> impl Strategy<Value = Description> {
+    let labels = vec(
+        (name(MAX_LABEL_NAME_BYTES), name(MAX_LABEL_VALUE_BYTES)),
+        0..4,
+    );
+    let millis = prop_oneof![Just(0), Just(u64::MAX), any::<u64>()];
+    (option::of(millis), labels).prop_map(|(millis, labels)| Description {
+        retention: millis.map(Retention::from_millis),
+        labels,
+    })
+}
+
+/// Returns whether the labels can be stored with a series.
+fn is_allowed(series: &SeriesKey, description: &Description) -> bool {
+    let mut names: Vec<_> = description.labels.iter().map(|(name, _)| name).collect();
+    names.sort_unstable();
+    names.is_sorted_by(|earlier, later| earlier < later)
+        && names.iter().all(|name| series.labels.get(name).is_none())
+}
+
+/// Every description has to be as it was created, and lead to its series by each label.
+fn check_descriptions(engine: &Engine, expected: &[(SeriesKey, Description)]) {
+    let mut by_label = BTreeMap::<_, Vec<_>>::new();
+    for (series, description) in expected {
+        assert_eq!(engine.description(series).as_deref(), Some(description));
+        let described = description
+            .labels
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()));
+        for label in series.labels.iter().chain(described) {
+            by_label.entry(label).or_default().push(series.clone());
+        }
+    }
+    for ((name, value), mut series) in by_label {
+        series.sort();
+        let filter = LabelFilter {
+            name: name.to_owned(),
+            values: vec![value.to_owned()],
+            is_negated: false,
+        };
+        assert_eq!(engine.find_series(&[filter], usize::MAX), series);
+    }
+}
+
+proptest! {
+    // Every step waits for the disk.
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn descriptions_are_kept_as_they_were_created(
+        steps in vec((vec((series(), description()), 1..4), any::<bool>()), 1..8),
+        max_series in 1_usize..8,
+        cut in any::<Index>(),
+        position in any::<Index>(),
+        mask in 1_u8..,
+    ) {
+        let directory = tempdir().unwrap();
+        let options = || {
+            let mut limits = EngineLimits::default();
+            limits.series.series = max_series;
+            EngineOptions::from(limits)
+        };
+        let open = || Engine::open_with_options(directory.path(), options());
+        let mut engine = open().unwrap();
+        let mut created = Vec::<(SeriesKey, Description)>::new();
+        // How many there are after each time that something was stored.
+        let mut counts = vec![0];
+        for (batch, is_opened_again) in steps {
+            if is_opened_again {
+                drop(engine);
+                engine = open().unwrap();
+            }
+            let results = engine.create_many_series(batch.clone());
+            prop_assert_eq!(results.len(), batch.len());
+            for (result, (series, description)) in results.into_iter().zip(batch) {
+                let expected = if !is_allowed(&series, &description) {
+                    Some("INVALID_LABELS")
+                } else if created.iter().any(|(other, _)| *other == series) {
+                    // The first description stays.
+                    Some("SERIES_EXISTS")
+                } else if created.len() >= max_series {
+                    Some("SERIES_LIMIT")
+                } else {
+                    created.push((series, description));
+                    None
+                };
+                prop_assert_eq!(result.err().map(|error| error.code()), expected);
+            }
+            if created.len() > counts[counts.len() - 1] {
+                counts.push(created.len());
+            }
+            check_descriptions(&engine, &created);
+        }
+        drop(engine);
+        check_descriptions(&open().unwrap(), &created);
+
+        // A damaged file has the first ones, as they were, or keeps the database closed.
+        if created.is_empty() {
+            return Ok(());
+        }
+        let path = directory.path().join("DESCRIPTIONS");
+        let intact = fs::read(&path).unwrap();
+        let mut changed = intact.clone();
+        changed[position.index(intact.len())] ^= mask;
+        for damaged in [intact[..cut.index(intact.len())].to_vec(), changed] {
+            fs::write(&path, &damaged).unwrap();
+            match open() {
+                Ok(engine) => {
+                    let exist = |(series, _): &&(SeriesKey, Description)| engine.has_series(series);
+                    let count = created.iter().filter(exist).count();
+                    prop_assert!(counts.contains(&count) && count < created.len());
+                    check_descriptions(&engine, &created[..count]);
+                }
+                Err(error) => {
+                    prop_assert_eq!(error.code(), "CORRUPT");
+                    prop_assert_eq!(fs::read(&path).unwrap(), damaged);
+                }
+            }
+        }
+    }
 }

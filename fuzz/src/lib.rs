@@ -42,6 +42,14 @@ impl Input<'_> {
         u64::from_le_bytes(self.array())
     }
 
+    /// Takes one byte as a length, and then up to that many bytes.
+    pub fn bytes(&mut self) -> &[u8] {
+        let length = self.byte().into();
+        let (taken, rest) = self.0.split_at(self.0.len().min(length));
+        self.0 = rest;
+        taken
+    }
+
     fn array<const N: usize>(&mut self) -> [u8; N] {
         let mut array = [0; N];
         let (taken, rest) = self.0.split_at(self.0.len().min(N));

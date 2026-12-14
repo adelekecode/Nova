@@ -60,8 +60,8 @@ work should be planned.
 | Item | What exists | What is missing |
 | --- | --- | --- |
 | Flame graph and allocation scripts | Both scripts, and [the first allocation profiles](../benchmarks/results/2026-12-14-profiling/README.md) | A recorded flame graph |
-| Property tests | Requests of both protocols, columns, the log, segments, the manifest, expiry rules, merges, queries, and the index | `DESCRIPTIONS`, the file with what `TS.CREATE` stores |
-| Fuzz targets | Eight, for both protocols and every other file format of a database. CI checks that they compile | `DESCRIPTIONS`, and a first run on GitHub |
+| Property tests | Requests of both protocols, columns, the log, segments, the manifest, expiry rules, descriptions of series, merges, queries, and the index | Nothing |
+| Fuzz targets | Nine, for both protocols and every file format of a database. CI checks that they compile | A first run on GitHub |
 | Sanitizer and Miri | A weekly job for each | A first run on GitHub |
 | Passwords, rights, and encryption | A password | Users with different rights, and encryption |
 | Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
@@ -660,7 +660,6 @@ must not change.
 - A first run of the weekly checks on GitHub, with all fuzz targets, Miri, and the sanitizer, and repairs of what it
   finds
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
-- Random tests and a fuzz target for `DESCRIPTIONS`, which came with N-15
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
 
@@ -1047,7 +1046,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | What | Issue | Lane | Builds here |
 | --- | --- | --- | --- |
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
-| Random tests and a fuzz target for `DESCRIPTIONS` | N-32 | Separate | Few |
 | Try the Redis data source in Grafana | N-30 | Separate | One |
 | Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
 | Write the first programs for [examples](../examples/README.md) | N-40 | Separate | Few |
