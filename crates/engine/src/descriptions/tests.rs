@@ -275,3 +275,34 @@ fn threads_that_create_series_wait_for_each_other_only_once() {
     assert_eq!(find(&engine, &["x=1"]).len(), 160);
     assert!((0..20).all(|index| engine.has_series(&key(&format!("b{index}")))));
 }
+
+/// Also if they are created together, and if their labels are in the key.
+#[test]
+fn descriptions_use_a_limited_part_of_memory() {
+    const TOTAL: usize = 800_000;
+    let directory = tempdir().unwrap();
+    let options = || {
+        let mut limits = EngineLimits::default();
+        limits.memory.total_bytes = TOTAL;
+        EngineOptions::from(limits)
+    };
+    let engine = Engine::open_with_options(directory.path(), options()).unwrap();
+    let before = engine.memory_bytes();
+    let series = (0..1000).map(|index| {
+        let names = (0..10).map(|label| format!("label{label}=\"value-{index}\""));
+        let names: Vec<_> = names.collect();
+        (key(&format!("a{{{}}}", names.join(","))), labels(&[]))
+    });
+    let results = engine.create_many_series(series.collect());
+    let created = results.iter().filter(|result| result.is_ok()).count();
+    // Each takes about 3 KiB.
+    assert!((25..50).contains(&created), "{created}");
+    let refused = results.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(refused.code(), "SERIES_LIMIT");
+    let used = engine.memory_bytes() - before;
+    assert!((TOTAL / 8..TOTAL / 7).contains(&used), "{used}");
+    assert_eq!(engine.status().memory_bytes, before + used);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options()).unwrap();
+    assert_eq!(engine.memory_bytes(), before + used);
+}

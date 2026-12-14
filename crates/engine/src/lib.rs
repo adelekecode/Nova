@@ -343,6 +343,7 @@ impl Engine {
         logs::remove_before(directory, store.first_log())?;
 
         let mut memory = Memory::new(limits.memory);
+        memory.description_bytes = descriptions.bytes();
         for segment in store.segments() {
             for series in segment.series() {
                 memory.index.get_or_create(series.key())?;
@@ -723,6 +724,9 @@ impl Engine {
         });
         let limited: Vec<_> = limited.collect();
         let results = self.shared.descriptions.add(series, &has_points);
+        let mut memory = self.shared.write_memory();
+        memory.description_bytes = self.shared.descriptions.bytes();
+        drop(memory);
         let mut created = limited.iter().zip(&results).filter_map(|(series, result)| {
             let series = series.as_ref();
             series.filter(|_| result.is_ok())
@@ -850,7 +854,7 @@ impl Engine {
         self.shared.read_memory().index.metric_count()
     }
 
-    /// Estimates the memory used by all series and points, in bytes.
+    /// Estimates the memory used by all series, their descriptions, and points, in bytes.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
         self.shared.read_memory().bytes()

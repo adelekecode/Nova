@@ -20,8 +20,8 @@ const LATE_POINT_BYTES: usize = 32;
 /// Sizes are estimates that don't include the allocator's own overhead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
-    /// Bytes for all series, the points in memory, and the indexes of segments on disk. Writes wait
-    /// for points to be moved to disk when this is reached, and are refused if that doesn't help. A
+    /// Bytes for all series and their descriptions, the points in memory, and the indexes of segments on
+    /// disk. Writes wait for points to be moved to disk when this is reached, and are refused if that doesn't help. A
     /// growing buffer can exceed this by up to the size of one segment.
     pub total_bytes: usize,
     /// Points after which a segment is sealed.
@@ -56,6 +56,8 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
+    /// What the descriptions of series take. They are kept elsewhere.
+    pub description_bytes: usize,
     /// The series of writes that are being stored. They may not have any points yet.
     storing: Vec<SeriesId>,
     limits: MemoryLimits,
@@ -79,6 +81,7 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
+            description_bytes: 0,
             storing: Vec::new(),
             limits,
         }
@@ -268,9 +271,10 @@ impl Memory {
         self.disk_points + self.segments().map(|segment| segment.points).sum::<usize>()
     }
 
-    /// Estimates the memory used by all series, points, and segment indexes, in bytes.
+    /// Estimates the memory used by all series, their descriptions, points, and segment indexes, in bytes.
     pub fn bytes(&self) -> usize {
         self.index.approximate_bytes()
+            + self.description_bytes
             + self.disk_index_bytes
             + self.segments().map(Segment::bytes).sum::<usize>()
     }

@@ -510,7 +510,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
     text.gauge(
         "nova_memory_bytes",
-        "Estimated memory for series, points, and the indexes of segments.",
+        "Estimated memory for series, their descriptions, points, and the indexes of segments.",
         status.memory_bytes,
     );
     text.gauge(

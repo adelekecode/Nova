@@ -157,7 +157,7 @@ impl Descriptions {
         requests: &[Arc<Request>],
         has_points: &dyn Fn(&SeriesKey) -> bool,
     ) {
-        let (count, bytes) = {
+        let (count, mut bytes) = {
             let state = self.read();
             (state.by_series.len(), state.bytes)
         };
@@ -179,6 +179,7 @@ impl Descriptions {
                 } else if count + accepted.len() >= self.max_series || bytes >= self.max_bytes {
                     Err(EngineError::DescriptionLimit)
                 } else {
+                    bytes += memory_bytes(&series, &description);
                     names.insert(series.clone());
                     accepted.push((results.len(), series, description));
                     Ok(())
@@ -243,6 +244,11 @@ impl Descriptions {
         self.read().shortest
     }
 
+    /// Estimates the memory that all descriptions use, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.read().bytes
+    }
+
     /// Adds the series to `found` that have one of the values that a filter requires.
     pub fn find(&self, filter: &LabelFilter, found: &mut HashSet<Arc<SeriesKey>>) {
         let state = self.read();
@@ -290,10 +296,7 @@ impl State {
         let Entry::Vacant(entry) = self.by_series.entry(Arc::clone(&series)) else {
             return;
         };
-        let labels = description.labels.iter();
-        let text: usize = labels.map(|(name, value)| name.len() + value.len()).sum();
-        // Text exists twice, and every label also has an entry in a list, and perhaps in a map.
-        self.bytes += series.to_string().len() + 2 * text + 250 * (1 + description.labels.len());
+        self.bytes += memory_bytes(&series, &description);
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));
@@ -307,6 +310,18 @@ impl State {
         }
         entry.insert(Arc::new(description));
     }
+}
+
+/// Estimates the memory that the description of a series takes, in bytes.
+fn memory_bytes(series: &SeriesKey, description: &Description) -> usize {
+    // The text of all labels exists twice: with the series or its description, and where series are found by
+    // their labels. Every label also has an entry in a list there, and perhaps in a map.
+    let length = |(name, value): (&str, &str)| name.len() + value.len();
+    let in_key: usize = series.labels.iter().map(length).sum();
+    let described = description.labels.iter();
+    let described: usize = described.map(|(name, value)| length((name, value))).sum();
+    let labels = series.labels.iter().count() + description.labels.len();
+    series.to_string().len() + in_key + 2 * described + 250 * (1 + labels)
 }
 
 #[cfg(test)]
