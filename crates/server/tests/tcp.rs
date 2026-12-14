@@ -206,6 +206,34 @@ async fn reports_structured_errors_over_tcp() {
     server.await.expect("server task");
 }
 
+/// Otherwise, a web page could make a browser carry out commands, which it sends as the text of a form.
+#[tokio::test]
+async fn nothing_in_an_http_request_is_carried_out() {
+    let (address, shutdown, server) = start_server().await;
+    let body = "WRITE planted 1 1\nAUTH x\n";
+    for start in [
+        "POST / HTTP/1.1",
+        "GET /a?b=c HTTP/1.0",
+        "OPTIONS * http/1.1",
+    ] {
+        let request = format!("{start}\r\nHost: 127.0.0.1:7422\r\n\r\n{body}");
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        // The connection can also be reset, since the server doesn't read the rest.
+        let _ = stream.read_to_string(&mut answer).await;
+        assert!(answer.is_empty() || answer.starts_with("ERR HTTP_NOT_SUPPORTED "));
+        assert!(answer.lines().count() <= 1, "{answer}");
+    }
+    assert_eq!(send(address, "RANGE planted 0 9").await, "POINTS 0");
+    // This is no such request.
+    let limit = r#"RETENTION REMOVE a{b="GET / HTTP/1.1"}"#;
+    assert!(!send(address, limit).await.contains("HTTP_NOT"));
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
 #[tokio::test]
 async fn labels_select_separate_series() {
     let (address, shutdown, server) = start_server().await;

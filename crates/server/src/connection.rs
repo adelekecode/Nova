@@ -347,6 +347,12 @@ impl<'a> Session<'a> {
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     let line = std::str::from_utf8(line)
                         .map_err(|_| Refusal::new("INVALID_TEXT", "the line is not valid UTF-8"))?;
+                    if is_http(line) {
+                        return Err(Refusal::new(
+                            "HTTP_NOT_SUPPORTED",
+                            "this address is for Nova and Redis clients, not for HTTP",
+                        ));
+                    }
                     let command = match parse_auth(line) {
                         Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
                         None if is_guest => Err(login_needed()),
@@ -788,6 +794,19 @@ fn login_needed() -> Refusal {
         "NOAUTH",
         "Authentication required. Send AUTH <password> first",
     )
+}
+
+/// Returns whether a line starts an HTTP request, such as `GET / HTTP/1.1`.
+///
+/// Nothing after it may be taken for a command. A web page can make a browser send any text to a server on the
+/// same computer, where it would come after this line.
+fn is_http(line: &str) -> bool {
+    let last = line.split_ascii_whitespace().next_back();
+    let Some((name, version)) = last.and_then(|word| word.split_once('/')) else {
+        return false;
+    };
+    let is_version = |byte: u8| byte.is_ascii_digit() || byte == b'.';
+    name.eq_ignore_ascii_case("HTTP") && version.bytes().all(is_version)
 }
 
 fn too_large(max_bytes: usize) -> Refusal {
