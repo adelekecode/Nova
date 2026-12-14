@@ -1,0 +1,531 @@
+# RFC 0020: Backup and restore
+
+- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
+- Roadmap: Milestone 10 (issue N-26)
+
+## Problem
+
+There is no safe way to copy a running database. Files are replaced and deleted while they are copied, so a copy
+made with `cp` or `tar` can miss points or not open at all. The only way is to stop the server. Nobody knows
+whether a copy works until it is needed.
+
+## Goals
+
+- A running server writes a copy that holds everything that was confirmed before the command, and each batch
+  completely or not at all.
+- Writes and queries go on meanwhile. A backup never takes the last space or memory from the database.
+- A backup that is damaged or incomplete is never restored by accident. It can be checked at any time.
+- A restore doesn't bring back points that have expired, or that were deleted before the backup.
+- Later: a database can be restored to a chosen moment.
+
+## Non-goals
+
+- Running backups on a schedule, deleting old ones, encrypting them, and sending them elsewhere. Tools such as
+  `cron` and `restic` do this well, and a backup is an ordinary directory.
+- Saving the server's settings, passwords, and certificates.
+- Copying to another server over the network.
+
+## Parts
+
+1. **Back up, check, and restore.** This is useful on its own, and the smallest part that is.
+2. **Faster backups** that only copy what is new.
+3. **Restoring to a chosen moment,** by keeping the logs.
+
+## Part 1: Back up, check, and restore
+
+### Commands
+
+The setting `backup_dir` names a directory for all backups. Without it, backups are refused with
+`NO_BACKUP_DIRECTORY`.
+
+| Command for a running server | Answer |
+| --- | --- |
+| `BACKUP START [<name>]` | `BACKUP <name> <points> <bytes> <damaged blocks>`, once it is complete |
+| `BACKUP STATUS` | Whether one is running and how far it is, and how the last one ended |
+
+| Command without a server | What it does |
+| --- | --- |
+| `nova-server check-backup <path>` | Reads every byte and says whether it is complete and intact. Shows its time, points, damaged blocks, and how many limits, rollups, deletions, and descriptions of series it has |
+| `nova-server restore <path> --data-dir <directory>` | Checks it and creates a database from it |
+
+A backup for every night is then one line for `cron`:
+
+```bash
+nova-cli BACKUP START
+```
+
+- **The name** is the time in UTC if it isn't given, such as `2026-12-14T021500Z`. It can have letters, digits,
+  `-`, `_`, and `.`, but can't start with a dot or end with `.partial`. If there is one with that name, it is
+  refused with `BACKUP_EXISTS`.
+- **Clients can't choose the path,** only the name. Otherwise, whoever can connect could write files anywhere.
+- **Only one backup runs at a time.** Another one is refused with `BACKUP_RUNNING`. A lock on a file in
+  `backup_dir` makes sure of this, also if two servers were given the same directory by mistake. Each database
+  should have its own.
+- **The answer can take hours.** `nova-cli` waits for it. Client libraries give up earlier, the one for Rust after
+  60 seconds, so their documentation says to set a longer limit for this command or to ask for `BACKUP STATUS`. If
+  the connection is lost, the backup goes on, and `nova-cli` says so.
+- **Nova never deletes a backup.** The guide has a ready example that keeps those of the last 7 days, and never
+  deletes the last one without damage.
+- `backup_dir` must not be in the data directory. It should be on another disk, or be copied to one, because a
+  backup on the same disk is lost with it.
+
+`nova-cli` exits with 0 for a backup without damage, with 3 for [one with damage](#damage), and with 1 if there is
+none. It isn't 2, because that also stands for a mistake in the command line, and nobody should take that for a
+backup.
+
+### Free space
+
+A backup that fails after two hours because the disk is full helps nobody. So Nova checks first:
+
+1. **At the start,** before anything is changed: the size of all segments and logs must fit.
+2. **Again after step 3 below,** when the exact size is known.
+3. **Every second while copying,** since other programs use the disk too.
+
+It must fit in such a way that the free space stays above `min_free_disk_bytes`, as for a merge ([RFC
+0012](0012-full-and-slow-disks.md#two-limits)). With the default, that is 512 MiB, but at most 5% of the disk with
+the backups. Otherwise, the command is refused with `BACKUP_DISK_FULL`:
+
+> the backup needs 48 GiB, and /backups has only 31 GiB that it can use; nothing was written. Delete old backups,
+> or make room
+
+The code isn't `DISK_FULL`, which tells clients that a write was refused. If the system doesn't say how much is
+free, there is no check, and the answer is the error of the failed write.
+
+`nova-server restore` does the same with the disk of the new database.
+
+### What is copied
+
+A backup has no logs. They are the only large files that change, and the hardest to copy. Instead, the server first
+moves everything in them to segments, which it does all the time anyway:
+
+1. **Cut.** Make the active log durable, start the next one, and seal the points in memory. Everything that was
+   confirmed so far is now before this log, which has number N. If the log has no points, this step changes
+   nothing.
+2. **Wait** until the background thread has moved the sealed points to disk, and the manifest covers all logs
+   before N.
+3. **Capture.** The background thread notes the manifest, the files of all segments with their lengths, the rules,
+   the deletions, and how many descriptions of series there are. It holds the locks with which rules, deletions,
+   and the list of segments change, so all of them belong together. Nothing is read from a disk here, since the
+   server has all of it in memory.
+4. **Copy.** Another thread copies the segments. They never change. If merges or expiry replace some of them
+   meanwhile, their files stay until they are copied.
+5. **Finish.** Write the small files and `BACKUP`, which lists every file. Then synchronize everything, and give
+   the directory its final name.
+
+```text
+<backup_dir>/2026-12-14T021500Z/
+├── BACKUP
+├── RULES              if there are rules
+├── DELETIONS          if there is one
+├── DESCRIPTIONS       if there is one
+└── segments/
+    ├── MANIFEST
+    └── 00000000000000000042.seg
+```
+
+If something else starts a new log during step 2, the backup holds these writes too. Its points are always those at
+the start of some log, so it never has a part of a batch.
+
+**The small files are written from memory, not copied.** So damage to them on the disk doesn't get into the backup.
+The captured descriptions can be read in small parts without holding up writes, because descriptions are only ever
+added. Some may belong to series whose first point came too late for this backup. That is nothing new: a crash
+between a description and its point has the same result ([RFC 0009](0009-redis-clients.md#the-file-descriptions)).
+
+Until step 5, the directory is called `<name>.partial`. If the server stops or a step fails, it is removed, or else
+by the next backup. The lock shows that no other server is still writing it, and nothing is removed if it has files
+that Nova didn't write. So a directory without `.partial` is complete. On Unix, only the user that runs the server
+can read it.
+
+`nova-server` refuses to use a backup as its data directory, because it would change it. A build that doesn't know
+backups refuses as well, because the log that the manifest expects is missing.
+
+### What belongs together
+
+Without logs, one thing needs care: **nothing in the captured files may rely on something that is only in a log.**
+
+**Values of rollups** ([RFC 0019](0019-rollups.md)) are written like any other points, so they are first in a log.
+Once they are durable there, the manifest records that their segments are done. If this happened between steps 1
+and 3, the backup would have the record but not the values. After a restore, they would never be calculated again,
+and the points that they come from would expire. So between these steps, the server doesn't record that segments
+are done, or that a deletion has nothing left to calculate again. This takes seconds, and the next round goes on as
+usual. If the backup is given up, so is this.
+
+**A deletion can be newer than the points.** Someone may delete points between steps 1 and 3. The deletion is then
+in the backup, because segments may already have been written again without these points. But the writes right
+before it are in a log, and may be missing. This is fine for the backup, since they came after the command. It
+matters for the restore: a deletion holds for all logs and segments [before certain numbers](#restoring).
+
+**Limits can be newer too,** by the same few seconds.
+
+### Damage
+
+While a segment is copied, the checksum of each block is compared. So damage is found when the backup is made, not
+a year later.
+
+**A damaged database can still be backed up.** Refusing would leave someone whose disk is failing without any
+backup.
+
+| What is damaged | What the backup has |
+| --- | --- |
+| A block | The block as it is. Nothing is repaired |
+| A block that the disk can't read at all | Zeros in its place, so that all others keep theirs. Its checksum doesn't match, so every reader treats it as damaged |
+| The index or the length of a segment | An intact one, written from memory. The file on the disk couldn't be opened anymore: **after a restart, this server wouldn't start, and `repair` couldn't help.** The warning says so, and that the server must not be stopped before this backup is complete |
+| The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
+| `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
+
+As for `nova-server repair`, blocks in which everything has expired don't count. Otherwise, there would be a
+warning every night for something that nobody misses.
+
+The answer, the log, `/status`, and `BACKUP` say how many blocks are damaged. `nova-cli` prints more:
+
+> WARNING: 3 damaged blocks are in this backup as well. **Keep your older backups:** they may have these blocks
+> intact. Don't let a script delete them before you have checked. `nova-server repair` shows what is affected.
+
+| Damage | Restore |
+| --- | --- |
+| Was already there when the backup was made, and is listed in `BACKUP` | Goes ahead, with the same warning. The database is as good as the original was, and `nova-server repair` works on it |
+| Happened since. The checksum of a file differs, or a file is missing or has another length | Refused. Nothing is written. The message names the files, and says to try another backup |
+
+Checksums find accidents. They don't protect from someone who changes a backup on purpose.
+
+### Files that are missing
+
+A database without `RULES` looks the same whether it never had limits, or the file was lost. The second would show
+points that have expired, or delete points too early. So the manifest says which files must exist. [RFC
+0019](0019-rollups.md#manifest-next-version) needs this for `RULES` if there are rollups, deletions need it for
+`DELETIONS`, and it should say it for `RULES` and `DESCRIPTIONS` in every database that has them.
+
+| Case | Backup | Restore |
+| --- | --- | --- |
+| The database never had the file | `BACKUP` doesn't list it, and the manifest doesn't ask for it. Complete | Goes ahead without it |
+| The file disappeared while the server runs | The server still has the contents in memory, so the backup has the file. The log warns that it is missing in the data directory | Goes ahead |
+| The file disappeared while the server was stopped | The server doesn't start, so there is no backup | The last backup has it |
+| The same, but the manifest is from before it named these files | **Nobody can notice this.** The server starts without limits, and so does the backup | Goes ahead. `check-backup` shows how many limits and descriptions there are, so that a zero can be noticed |
+| The backup has lost the file since | Not affected | Refused, as for any file. The list and the manifest of the backup both name it, and have to agree |
+
+**A restored database names all of its files in the manifest,** even if the original didn't.
+
+### `BACKUP`
+
+The conventions are those of [RFC 0001](0001-segment-storage.md#conventions).
+
+| Part | Contents |
+| --- | --- |
+| Header, 12 bytes | `NVBK`, the version 1, and the checksum of both |
+| 8 | When step 1 happened, in Unix milliseconds, `i64` |
+| 8 | The default limit for expiry that was in effect, `u64`, where 0 means forever |
+| `text` | Nova's version |
+| 8 | Number of points, `u64` |
+| 4 | Number of files, `u32` |
+| For each file | Its path as `text`, its length as `u64`, the checksum of its contents, and the number of damaged blocks as a `u32` |
+| End, 4 bytes | Checksum of everything after the header |
+
+Paths are relative, and only the names shown above are valid. Otherwise, a prepared backup could write outside of
+the directory. The file is at most 64 MiB long, which is enough for as many segments as a manifest can have.
+
+### Restoring
+
+`nova-server restore` needs a directory that doesn't exist or is empty. It never changes the backup.
+
+1. Check the list, the length and checksum of every file, whether this build knows the version of each, and the
+   free space.
+2. Create the directory with an empty file `RESTORING`. A server refuses to open a directory that has it, and says
+   that the restore didn't finish.
+3. Copy the segments, and [leave out what has expired](#points-that-have-expired).
+4. Write `RULES`, `DELETIONS`, `DESCRIPTIONS`, the marker that replaces log 0, an empty log with the number that
+   the manifest expects, and the manifest last. Earlier builds don't know `RESTORING`, but refuse segments without
+   a manifest.
+5. Synchronize everything, and remove `RESTORING`.
+
+If it is interrupted, it has to be repeated with an empty directory. The check in step 1 reads every file before
+anything is written. This doubles the reading, but means that a damaged backup is noticed at once and not after an
+hour.
+
+**The new log and new segments need numbers that no deletion knows.** A deletion holds for every log and every
+segment before the numbers that it names. If the first log of the restored database had a lower one, the deletion
+would remove new points too, long after the restore and without a message. So the log gets the highest number that
+the manifest or a deletion names. Segments that are written again continue after the highest number in use, as in
+`nova-server repair`, and points that deletions concern are left out. Their place in the list stays the same,
+because later segments win.
+
+At the end, the command shows the time of the backup, the number of points, and how many were left out. It reminds
+of what a backup doesn't have: settings, passwords, and certificates. And it warns of [what came
+back](#what-comes-back).
+
+### Points that have expired
+
+A backup is a copy of files, and points that have expired stay in files for up to a day ([RFC
+0008](0008-data-expiry.md)). More expire between the backup and the restore. They could come back in three ways:
+
+| How | What prevents it |
+| --- | --- |
+| A limit is missing in the copy | `RULES` and `DESCRIPTIONS` are part of every backup. The second also has limits, those that Redis clients gave with `TS.CREATE`, and they come before all rules |
+| The default limit isn't stored in the database, so a server that is started without it would show everything | The backup holds it, and the restore writes it to `RULES`. It applies if the setting `retention` isn't given. If it is given, that counts, as always |
+| Someone raises the limit after the restore | The restore leaves out expired points. They aren't in the new database, so no setting can bring them back |
+
+For the last one, a restore decides in the same way as a running server, with the same code: the limits from the
+backup and the current time, but never later than the newest point in the backup. Segments in which everything has
+expired aren't copied. Those in which some points have are written again without them. Since every block is read
+anyway, this costs little.
+
+With rollups, the same code also keeps what they need: whole periods only, and no points of segments that aren't
+done. If a segment isn't copied, the number of done segments changes with the list, and the frozen time is raised.
+
+Two kinds of expired points are still copied, as they also stay on a running server. Reads hide them, but a longer
+limit would show them until they are removed. The restore says how many there are:
+
+- Points in a segment with a damaged block, which can't be written again, and newer values of the same points. They
+  go once everything in that segment has expired, or after a repair.
+- Points that a rollup still needs. They go once it has them.
+
+**A wrong clock** can't do harm, because the backup stays as it is. The restore shows how many points it left out,
+and can be repeated.
+
+**`--keep-expired` copies everything.** It is for someone who set a limit that was too short, or wants to look at
+old data. The limits are copied too, though. So these points stay hidden, and **the server deletes them for good 10
+minutes after its start,** or whatever `expiry_delay_ms` says. The restore therefore ends with the limits that
+concern them, and what to do: set `retention` to a longer time before the server starts, and change rules with
+`RETENTION SET` in the first minutes. For limits of single series, which can't be changed yet, it advises a higher
+`expiry_delay_ms`, and to export what is needed.
+
+### What comes back
+
+Anything that was changed after the backup is as it was before. That includes points that were removed with
+`DELETE` since then, and limits that were shortened. A backup can't know about them.
+
+The documentation says this clearly, because someone may have deleted points for legal reasons. It advises to
+
+- write down each deletion that must last, outside of the database,
+- repeat these before clients can reach the restored server,
+- keep backups for no longer than necessary, since the deleted points also stay in them.
+
+A `DELETE` that was confirmed before the backup stays in effect. Until its points are removed from the files, which
+takes up to a day, they are still in the backup, but never visible.
+
+### On a full or slow disk
+
+Backups are most needed when a disk is about to fail or is full. But they must not make it worse.
+
+**The database goes first.** If the disk of the database falls below `min_free_disk_bytes`, writes are refused, and
+only deleting files helps. Three rules follow:
+
+- A backup on the same disk is given up at that moment, and its files are removed.
+- Files of segments that were replaced or have expired are copied before all others, and are deleted as soon as
+  they are. If the limit is reached while some of them still wait, a backup on another disk is given up too.
+  Otherwise, it would keep a database from recovering, which RFC 0012 promises.
+- A backup never uses the `RESERVE`. Only steps 1 and 2 may, as for every other log and segment.
+
+**A backup can start while writes are refused.** Steps 1 and 2 only need little space, and RFC 0012 keeps it for
+them. This is a good moment for a backup on another disk.
+
+**If points can't be moved to disk,** step 2 can't finish. The backup waits for as long as this is only slow:
+before a large merge is done, its file has to be synchronized, which can take minutes. If an attempt to move points
+fails, and none succeeds within a minute, the backup fails with the reason. Nothing is left out silently. The
+database is then only complete together with its logs, so the message and the guide name the other way: stop the
+server, and [copy the whole directory](#other-ways-to-copy).
+
+**Memory.** When memory is short, segments are [merged
+earlier](0004-merging-segments.md#merging-earlier-when-memory-is-short), to free their indexes. A backup would
+prevent this if it held on to the replaced segments as a query does, for hours and not for seconds. So it only
+holds on to their files, and reads each index again when it copies the segment. This needs a small change first:
+today, a segment's file and its index live equally long.
+
+**Speed.** Copying has no limit at first. If the [measurements](#cost) show a large effect on writes or queries, it
+gets one, as RFC 0012 plans it for merges.
+
+### Other ways to copy
+
+The documentation explains which of them are safe:
+
+| | Safe? |
+| --- | --- |
+| Copying the directory while the server is stopped | Yes, if everything is copied |
+| A snapshot of the whole file system, as ZFS, LVM, or cloud disks make it | Yes, if it covers the data directory at one moment. It is like losing power: with `unsafe`, the last writes can be missing |
+| `cp`, `tar`, or `rsync` while the server is running | No |
+
+## Part 2: Faster backups
+
+Most of a large database is in segments that never change. If an earlier backup in `backup_dir` has the same
+segment, the new one uses a second name for the same file (a hard link) instead of a copy. Each backup is still
+complete, and each can be deleted without affecting others. If the file system can't do that, the file is copied.
+
+- **The number of a segment isn't enough to recognize it,** because numbers can be used again after a restart. The
+  length and the whole index have to be equal. The index holds the checksum of every block.
+- The linked file is read and compared with its checksum first. Otherwise, damage in one backup would spread to all
+  later ones unnoticed. Reading is faster than copying, and doesn't use up space.
+- **An earlier backup can have a block intact that is damaged in the database.** Since the index is equal, it is
+  certainly the same block. The new backup then uses the intact file, and says so.
+- It has a disadvantage: damage to a shared file affects all backups that use it. So `BACKUP START … FULL` copies
+  everything, and the documentation recommends doing that regularly, and copying backups to another disk.
+- The check of the free space only counts what has to be copied.
+
+## Part 3: Restoring to a chosen moment
+
+With the setting `archive_dir`, logs aren't deleted once their points are in segments, but first copied there. A
+backup and all logs since then are enough to restore any moment in between:
+
+```bash
+nova-server restore <backup> --archive <directory> --until 2026-12-14T13:59:00Z --data-dir <directory>
+```
+
+- **Time in the log.** Log records have no time today. While logs are archived, the server adds a new kind of
+  record with the current time before the next write, at most once per second. It gets a marker of its own ([RFC
+  0003](0003-labels.md)). Earlier builds refuse a log with it instead of misreading it.
+- **How exact it is.** The restore stops at the first time that is later than the chosen one. So it is exact to one
+  second by the server's clock, and never cuts a write or a batch. If the clock was set back, it stops at the first
+  such record.
+- **Rules, deletions, and descriptions aren't in the log.** Each change of them is archived as well, with the
+  number of the log that was active. Deletions start a new log, so their exact place is known. Limits are those of
+  the chosen moment.
+- **A deletion can be left out on purpose.** Restoring to the moment before a mistaken `DELETE` is the most likely
+  reason to use this.
+- **What can be lost** if the whole machine is lost are the writes in the log that is still in use. It is closed at
+  least every 5 minutes while logs are archived.
+- **If the archive is full or can't be reached,** logs are kept in the data directory and it is tried again.
+  `nova_failing{task="archive"}` is 1. A gap in the archive would only be noticed when it is too late. But on a
+  full disk, logs that can't be deleted keep it full. What goes first then has to be decided before this is built.
+- A restore refuses a gap between logs, and says up to which moment it can go.
+
+This needs its own details before it is built, above all together with replication, which also has to keep logs.
+
+## Failure modes
+
+| What happens | Result |
+| --- | --- |
+| `backup_dir` has too little space | Refused [before anything is written](#free-space) |
+| It fills up while copying, or can't be written | The command fails with `BACKUP_DISK_FULL` or `IO`. The partial directory is removed. The database isn't affected |
+| The disk of the database is full | [See above](#on-a-full-or-slow-disk) |
+| The server is stopped | The backup ends, and its partial directory is removed |
+| The server crashes or power fails | `<name>.partial` is left and never counts as a backup. The next one removes it |
+| A segment is damaged | [See above](#damage) |
+| Power fails during a restore | `RESTORING` is left, and the server refuses the directory |
+| The backup was made by a newer Nova | If it has a file of a version that this build doesn't know, the check and the restore refuse it. They name the file, and the version of Nova that made the backup |
+
+## Compatibility
+
+- A backup can be restored by the same version of Nova and by later ones. The formats of its files are those of the
+  database, so larger names, new versions of segments, and new versions of the small files need nothing here: all
+  of them are read and written by the same code as in the database.
+- A segment that is written again without expired points gets the version that merges write at that time, so a
+  build before that can't open the restored database. The backup itself stays as it is.
+- Nothing changes for databases without `backup_dir`. Their files stay the same.
+- The restored `RULES` holds the default limit as entry of kind 3, after the kinds 1 and 2 of [RFC
+  0019](0019-rollups.md#rules-next-version). This needs the same next version of that file. If backups are built
+  first, they add that version. An earlier build refuses it. If the default limit was `forever`, nothing is stored,
+  and the file stays as it was.
+
+## Observability
+
+- `nova_backup_last_success_timestamp_seconds`. **This is the one to alert on,** because backups that stop working
+  are rarely noticed.
+- `nova_backup_damaged_blocks`, of the last backup.
+- `nova_backup_duration_seconds`, `nova_backup_bytes_total`, and `nova_backup_failures_total`.
+- `/status` shows the last backup, and warns if it failed or held damage.
+
+After a restart, the time of the last success is read from the newest complete backup in `backup_dir`.
+
+## Security
+
+`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md). A backup holds all data, so it
+needs the same protection as the database. It has no passwords, and the documentation says that the file with the
+users has to be saved separately. Deleted and expired points stay in old backups until those are deleted.
+
+A restore doesn't trust what it reads: lengths are checked before memory is reserved, names of files before
+anything is written, and the contents by the same code that opens a database.
+
+## Cost
+
+To be measured before part 1 is merged, on one disk and on two:
+
+- Writes per second and the slowest writes, and the time of queries, with and without a running backup.
+- The pause for writes in step 1. It is the one that happens whenever memory is full, and should be as short.
+- The memory of the server during a backup with 1,000,000 series, while segments are merged to free it.
+- The time for a backup, a check, and a restore of 1, 10, and 50 GiB.
+
+Each backup makes one more small segment, which is merged as usual.
+
+## Testing
+
+- **Under load:** clients write numbered points while backups are made. Each restored database must hold every
+  write that was confirmed before the command, and the writes after that up to one point and no further. No batch
+  may be cut.
+- Merges, expiry, deletions, descriptions, rounds of rollups, and changes of rules happen in the middle of each
+  step. After the restore, each value of a rollup must be what a query over the original points returns.
+- **After a restore with deletions in every state,** new points are written for the same series and times. All of
+  them must stay, also after a day and a restart.
+- **Expired points:** random limits, rules, descriptions, and times for backup and restore are compared with a
+  model. No point that had expired at the time of the restore may be visible, also with a longer limit afterwards
+  or without any setting, except for the two kinds above. No other point may be missing.
+- The server is killed at each step of a backup, and the restore at each of its own. Nothing incomplete may be
+  accepted.
+- **Disks that are really full,** as RFC 0012 tests them: the one with the backups before and while it is copied,
+  and the one of the database. It must recover during a backup as it does without one.
+- Every file of a backup is damaged, shortened, extended, removed, and exchanged with one from another backup.
+  Every byte of `BACKUP` is changed, and it gets a fuzz target. Prepared paths such as `../x` are refused.
+- A database with a damaged block, with a block that can't be read, and with a damaged index is backed up,
+  restored, and repaired. Each of the small files is removed while the server runs.
+- CI makes a backup of a real server, restores it, and compares every query, in each run.
+- Things are broken on purpose, to see whether a test notices: capturing the rules at another time, skipping step
+  2, recording rollups as done between the steps, too low a number for the first log, not holding on to files, and
+  the name without `.partial` before the files are synchronized.
+
+## Rollout of part 1
+
+1. `crates/storage`: writing and checking a backup, and restoring one. This can be tested with directories alone.
+2. `crates/engine`: separating the files of segments from their indexes, then cutting, waiting, and capturing.
+3. `crates/protocol`, `crates/server`, and `crates/cli`: the commands, the setting, metrics, the test in CI, and a
+   guide with examples for `cron`, for Docker, and for keeping the last 7 days.
+
+Deleting points should be merged before step 1, because the restore depends on its numbers. Rollups can come before
+or after. Whichever is second adds the rule that [nothing is recorded between the steps](#what-belongs-together).
+
+## Alternatives
+
+**Copying the logs as well.** The copy could begin at once, without waiting for memory to be written, and would
+also work if points can't be moved to disk. But the last log grows while it is copied, it has to be cut at the
+right place, and a restore would have to replay it. The wait is a few seconds.
+
+**Hard links to the live segments** instead of copies. A backup would take no time and no space. But it would be
+the same data on the same disk, so it protects from mistakes and not from a broken disk, and looks like a real
+backup. Part 2 only links between backups.
+
+**Sending the backup over the connection to `nova-cli`.** Convenient, and needs no space on the server. But a lost
+connection would end it, and it needs its own format for the transfer. Replication has to solve this anyway.
+
+**Leaving it to snapshots of the file system.** They work, but not everyone has them, and they can't be checked.
+
+**Exporting points as text.** `nova-cli` can do this. It is slow for large databases, and has no rules or
+deletions. It is good for moving a part of the data.
+
+**Filtering expired points when the backup is made.** It would be smaller. But every segment would have to be
+rewritten, and points that expire later have to be handled during the restore anyway.
+
+**Leaving out damaged blocks.** The backup would look intact. But nobody would know later what was lost, and a file
+that can still be read in part would be gone.
+
+## Decisions
+
+The owner decided these on 14 December 2026:
+
+1. **Backups are only written to one directory that the settings name.** Clients that can name any path could write
+   anywhere on the server.
+2. **A restore leaves out points that have expired by the rules,** and says how many. `--keep-expired` brings back
+   everything. The backup isn't changed, so nothing is lost.
+3. **A damaged database is backed up anyway,** with a clear warning, the number of damaged blocks, and an exit code
+   of its own. The warning also says to keep older backups, since they may have the damaged part intact.
+4. **Nova never deletes a backup,** only the user does. The guide has a ready example, such as keeping the last 7
+   days. Nova checks the free space before it starts, and refuses clearly.
+5. **A restore brings back what was deleted after the backup,** with a clear warning. The guide explains it for
+   people who must delete data by law.
+6. **Restoring to a chosen moment (part 3) is built after part 1 is in use.** It is the largest part, and
+   replication has to solve some of it.
+
+## Open questions
+
+- **Whether a backup that was damaged later can be restored in part.** For now, it is refused as a whole, even if
+  one block of thousands is damaged. If it is the only backup, its owner wants the rest. An option such as
+  `--allow-damage` could copy damaged segments for `nova-server repair`. A missing `RULES` or `DESCRIPTIONS` would
+  have to be named on purpose, and nothing be left out as expired then. A missing `DELETIONS` is harder, because
+  deleted points would be visible again. This needs a decision by the owner, and can be added later.
+- Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
+- Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.
