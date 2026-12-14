@@ -4,5 +4,6 @@ mod golden;
 mod layout;
 mod manifest;
 mod merge;
+mod repair;
 mod segments;
 mod store;

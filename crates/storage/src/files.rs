@@ -2,8 +2,8 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, File},
-    io::{self, BufWriter, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -26,9 +26,7 @@ pub struct UnpublishedFile {
 
 impl UnpublishedFile {
     pub fn create(path: PathBuf) -> Result<Self, StorageError> {
-        let mut temporary = OsString::from(&path);
-        temporary.push(TEMPORARY_SUFFIX);
-        let temporary = PathBuf::from(temporary);
+        let temporary = with_suffix(&path, TEMPORARY_SUFFIX);
         let file = File::create(&temporary).map_err(|error| StorageError::io(&temporary, error))?;
         Ok(Self {
             path,
@@ -72,6 +70,46 @@ impl Drop for UnpublishedFile {
     }
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
+/// Durably gives a file a second name that is not in use yet and that nothing reads or deletes, and
+/// returns it. The file is copied only where the filesystem doesn't support that.
+pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
+    let mut number = 1;
+    loop {
+        let backup = with_suffix(path, &format!(".damaged-{number}"));
+        let kept = match fs::hard_link(path, &backup) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => copy_new(path, &backup),
+            result => result,
+        };
+        match kept {
+            Ok(()) => {
+                sync_parent(&backup)?;
+                return Ok(backup);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(StorageError::io(&backup, error)),
+        }
+    }
+}
+
+/// Copies a file without ever replacing an existing one.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    // Opened first, so that nothing is created if this fails.
+    let mut input = File::open(from)?;
+    let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    if copied.is_err() {
+        // What is left is not a copy.
+        let _ = fs::remove_file(to);
+    }
+    copied
+}
+
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
@@ -110,4 +148,42 @@ pub fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::{copy_new, keep_original};
+
+    #[test]
+    fn originals_are_kept_under_names_that_are_free() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("1.seg");
+        assert!(keep_original(&path).is_err());
+        for number in 1..3 {
+            fs::write(&path, [number]).unwrap();
+            let backup = keep_original(&path).unwrap();
+            assert!(backup.ends_with(format!("1.seg.damaged-{number}")));
+            assert_eq!(fs::read(&backup).unwrap(), [number]);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file_or_stays_incomplete() {
+        let directory = tempdir().unwrap();
+        let [from, to, other] = ["a", "b", "c"].map(|name| directory.path().join(name));
+        fs::write(&from, b"a").unwrap();
+        copy_new(&from, &to).unwrap();
+        fs::write(&from, b"changed").unwrap();
+        assert!(copy_new(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"a");
+
+        // A directory can be opened on some systems, but never copied.
+        assert!(copy_new(directory.path(), &other).is_err());
+        assert!(!other.exists());
+    }
 }
