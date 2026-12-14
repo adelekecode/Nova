@@ -25,7 +25,9 @@ _MAX_BATCHES = 64
 _FIRST_PAUSE = 0.1
 _LAST_PAUSE = 5.0
 # Reasons that can go away by themselves. All others stay the same for the same points.
-_TEMPORARY = ("MEMORY_LIMIT", "IO")
+_TEMPORARY = ("MEMORY_LIMIT", "DISK_FULL", "IO")
+# Prometheus uses this label for the name of the metric, so Nova doesn't store it.
+_RESERVED_LABEL = "__name__"
 
 
 class NewPoint(NamedTuple):
@@ -64,9 +66,10 @@ class Writer:
     written before. After ``write`` alone, it is only in the memory of this program. Use a ``with`` block, which calls
     ``close`` at its end. If the program ends without that, points that still wait are lost.
 
-    While the server can't be reached, the points are kept and written again and again. This is safe, because a point
-    with the same series and time replaces the one before. The only exception: if something else writes another value for
-    the same series and time, or deletes it, in the meantime, then repeating brings back the value from here.
+    While the server can't be reached or has no room, the points are kept and written again and again. This is safe,
+    because a point with the same series and time replaces the one before. The only exception: if something else writes
+    another value for the same series and time, or deletes it, in the meantime, then repeating brings back the value
+    from here.
 
     Threads can share a writer. A process that was forked needs a new one.
 
@@ -308,6 +311,9 @@ def _encode(series: str, timestamp: int, value: float) -> _Waiting:
 def _encode_name(series: str) -> tuple[bytes, int, int]:
     """Returns the name, and what a point of this series takes: the name in a request, and all of it in the log."""
     metric, labels = parse_series(series)
+    # Only for writing. Older databases can have such series, and reading them has to work.
+    if _RESERVED_LABEL in labels:
+        raise ValueError(f"the label {_RESERVED_LABEL} is reserved for the name of the metric")
     name = series.encode()
     log_bytes = 19 + len(metric) + sum(2 + len(label) + len(value.encode()) for label, value in labels.items())
     return name, _argument_bytes(name), log_bytes

@@ -5,6 +5,7 @@ mod config;
 mod connection;
 mod logins;
 mod monitor;
+mod new_series;
 mod password;
 mod queries;
 mod redis;
@@ -20,6 +21,7 @@ pub use config::{ServerConfig, add_options, load_config};
 use connection::Unsent;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
+use new_series::NewSeries;
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
@@ -63,6 +65,8 @@ pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// Maximum time shutdown waits for active connections to finish, in milliseconds.
 pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
 
+/// How many series one address can create per second once it has created many at once.
+pub const MAX_NEW_SERIES_PER_SECOND: usize = 1_000;
 /// Maximum number of queries that run at the same time.
 pub const MAX_CONCURRENT_QUERIES: usize = 4;
 
@@ -81,6 +85,9 @@ pub struct ServerLimits {
     /// Maximum number of queries that run at the same time, which is at least one. Others wait for
     /// up to the time limit of a query.
     pub max_concurrent_queries: usize,
+    /// How many series one address can create per second once it has created 100,000 at once. Its writes that
+    /// create more have to wait. There is no limit if this is 0.
+    pub max_new_series_per_second: usize,
     /// What a single query may use.
     pub query: Limits,
 }
@@ -93,6 +100,7 @@ impl Default for ServerLimits {
             client_idle_timeout: Duration::from_millis(CLIENT_IDLE_TIMEOUT_MS),
             shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
             max_concurrent_queries: MAX_CONCURRENT_QUERIES,
+            max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
         }
     }
@@ -206,7 +214,12 @@ pub async fn serve_monitored(
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let (queue, write_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+    let new_series = Arc::new(NewSeries::new(limits.max_new_series_per_second));
+    let (queue, write_task) = WriteQueue::start(
+        Arc::clone(&engine),
+        Arc::clone(&monitor),
+        Arc::clone(&new_series),
+    );
     monitor.start(&engine, limits, logins.is_some());
     let services = Services {
         engine: Arc::clone(&engine),
@@ -219,6 +232,7 @@ pub async fn serve_monitored(
         ),
         monitor: Arc::clone(&monitor),
         unsent: Arc::default(),
+        new_series,
         logins,
     };
     let address = listener
@@ -297,6 +311,8 @@ struct Services {
     monitor: Arc<Monitor>,
     /// Answers that wait for clients.
     unsent: Arc<Unsent>,
+    /// How many series each address can still create without waiting.
+    new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
 }

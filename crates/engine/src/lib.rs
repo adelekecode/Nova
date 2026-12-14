@@ -38,8 +38,8 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
-pub use memory::MemoryLimits;
 use memory::{Memory, Segment};
+pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
 pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
@@ -226,6 +226,17 @@ impl PreparedWrite {
         let frame = WalFrame::batch(&records)?;
         Ok(Self { records, frame })
     }
+
+    /// Returns the number of points.
+    #[must_use]
+    pub const fn points(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Returns the series of each point. They can occur several times.
+    pub fn series(&self) -> impl Iterator<Item = &SeriesKey> {
+        self.records.iter().map(|record| &record.series)
+    }
 }
 
 /// Replaying a log doesn't check this, since a database can have such series already.
@@ -256,8 +267,18 @@ pub enum EngineError {
     #[error("the disk is almost full, with only {0} bytes left; nothing was written")]
     DiskFull(u64),
     /// Memory is full. Nothing was written.
-    #[error("the memory limit of {0} bytes is reached")]
-    MemoryLimit(usize),
+    #[error("{0}")]
+    MemoryLimit(MemoryFull),
+    /// The write would create a series, and the existing ones leave only enough memory for their points.
+    /// Nothing was written.
+    #[error(
+        "there is no memory for more series: those that exist need most of the limit of {limit} bytes. Raise \
+         max_memory_bytes, or use fewer or shorter labels"
+    )]
+    SeriesMemoryLimit {
+        /// The limit on all memory.
+        limit: usize,
+    },
     /// A rule is malformed. The message says how.
     #[error("invalid retention rule: {0}")]
     InvalidRule(String),
@@ -301,6 +322,7 @@ impl EngineError {
             Self::MissingLog(_) => "MISSING_LOG",
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
+            Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::SeriesExists => "SERIES_EXISTS",
@@ -451,7 +473,7 @@ impl Engine {
             syncer: None,
         };
         engine.shared.replay(&logs)?;
-        engine.shared.write_memory().index.set_limits(limits.series);
+        engine.shared.write_memory().limit_series(limits.series);
         if durability == Durability::Unsafe {
             let syncer = durability::start_syncer(Arc::clone(&engine.shared));
             engine.syncer = Some(syncer.map_err(WalError::from)?);
@@ -492,13 +514,15 @@ impl Engine {
     }
 
     fn commit_one(&self, write: PreparedWrite) -> Result<(), EngineError> {
-        self.commit(vec![write])?.into_iter().collect()
+        let results = self.commit(vec![write])?;
+        results.into_iter().try_for_each(|result| result.map(drop))
     }
 
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order. A write that would exceed a limit on series or
+    /// Returns one result for each write, in order, with the number of series that it created. Those that
+    /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
     /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
     /// order, and only after all of them are stored.
     ///
@@ -512,9 +536,9 @@ impl Engine {
     pub fn commit(
         &self,
         writes: Vec<PreparedWrite>,
-    ) -> Result<Vec<Result<(), EngineError>>, EngineError> {
+    ) -> Result<Vec<Result<usize, EngineError>>, EngineError> {
         if self.shared.durability == Durability::Always {
-            let commit_one = |write| self.commit_group(vec![write])?.into_iter().collect();
+            let commit_one = |write| self.commit_group(vec![write])?.into_iter().sum();
             return Ok(writes.into_iter().map(commit_one).collect());
         }
         self.commit_group(writes)
@@ -523,22 +547,23 @@ impl Engine {
     fn commit_group(
         &self,
         writes: Vec<PreparedWrite>,
-    ) -> Result<Vec<Result<(), EngineError>>, EngineError> {
+    ) -> Result<Vec<Result<usize, EngineError>>, EngineError> {
         let shared = &self.shared;
         let mut log = shared.lock_log();
         let points = writes.iter().map(|write| write.records.len()).sum();
-        shared.sync_if_due(&mut log, points)?;
+        shared.sync_if_due(&mut log)?;
         if let Some(free) = shared.disk_shortage() {
             let records = writes.iter().flat_map(|write| &write.records);
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
         }
-        shared.make_room(&mut log, points);
+        shared.make_room(&mut log, points)?;
         let mut created = Vec::new();
         let mut frames = Vec::with_capacity(writes.len());
         let mut accepted = Vec::with_capacity(writes.len());
         let mut results = Vec::with_capacity(writes.len());
         let mut accepted_points = 0;
+        let mut is_refused = false;
 
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
@@ -546,32 +571,43 @@ impl Engine {
         for write in writes {
             let created_before = created.len();
             let expected_points = accepted_points + write.records.len();
-            let full = || EngineError::MemoryLimit(shared.limits.memory.total_bytes);
             // Checked before creating any series, since the index keeps a trace of removed ones for
             // a while, and afterwards to include the size of the new series.
             let resolved = if memory.has_room_for(expected_points) {
                 match memory.resolve(write.records, &mut created) {
-                    Ok(_) if !memory.has_room_for(expected_points) => Err(full()),
-                    resolved => resolved.map_err(EngineError::from),
+                    Ok(_) if !memory.has_room_for(expected_points) => {
+                        Err(EngineError::MemoryLimit(memory.refuse()))
+                    }
+                    resolved => resolved,
                 }
             } else {
-                Err(full())
+                Err(EngineError::MemoryLimit(memory.refuse()))
             };
             results.push(match resolved {
                 Ok(points) => {
                     accepted_points = expected_points;
                     frames.push(write.frame);
                     accepted.push(points);
-                    Ok(())
+                    Ok(created.len() - created_before)
                 }
                 Err(error) => {
                     memory.forget(created.drain(created_before..));
+                    is_refused |= matches!(error, EngineError::MemoryLimit(_));
                     Err(error)
                 }
             });
         }
         memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
+        let new_keys: Vec<_> = created
+            .iter()
+            .map(|id| memory.index.shared_key(*id))
+            .collect();
+        // New series can need more room than there was. If some can be made, a later attempt succeeds.
+        let needs_relief = is_refused && memory.is_short();
         drop(memory);
+        if needs_relief {
+            shared.signals.request_relief();
+        }
 
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
@@ -594,6 +630,15 @@ impl Engine {
         drop(memory);
         if is_full {
             shared.replace_log(&mut log);
+        }
+        drop(log);
+        // Those that were described have been counted already.
+        let mut new_keys = new_keys.into_iter();
+        for created in results.iter_mut().flatten() {
+            let keys = new_keys.by_ref().take(*created).flatten();
+            *created = keys
+                .filter(|key| shared.descriptions.get(key).is_none())
+                .count();
         }
         Ok(results)
     }
@@ -791,6 +836,19 @@ impl Engine {
     ) -> Vec<Result<(), EngineError>> {
         if let Some(free) = self.shared.disk_shortage() {
             let refuse = |_| Err(EngineError::DiskFull(free));
+            return series.into_iter().map(refuse).collect();
+        }
+        let has_room = self.shared.read_memory().check_room_for_series().is_ok();
+        if !has_room {
+            let limit = self.shared.limits.memory.total_bytes;
+            let refuse = |(series, _): (SeriesKey, Description)| {
+                let exists = self.has_series(&series);
+                Err(if exists {
+                    EngineError::SeriesExists
+                } else {
+                    EngineError::SeriesMemoryLimit { limit }
+                })
+            };
             return series.into_iter().map(refuse).collect();
         }
         let could_expire = self.shared.rules.get().can_expire();
@@ -1045,7 +1103,7 @@ impl Shared {
                     drop(memory);
                     is_split = true;
                     self.signals.request();
-                    self.wait_for_room(1);
+                    self.wait_for_room(1, false);
                 }
             })?;
             if let Some(error) = index_error {
@@ -1134,25 +1192,43 @@ impl Shared {
         }
     }
 
-    /// Tries to make room for a number of points by waiting for others to move to disk.
-    fn make_room(&self, log: &mut ActiveLog, points: usize) {
-        self.wait_for_room(points);
+    /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
+    /// because the indexes of segments take up the memory, waits for segments to be merged.
+    ///
+    /// Fails if the log can't be synchronized before that.
+    fn make_room(&self, log: &mut ActiveLog, points: usize) -> Result<(), WalError> {
+        if self.read_memory().has_room_for(points) {
+            return Ok(());
+        }
+        // This can take long and keeps the log locked, so nothing else could synchronize it.
+        self.sync_log(log)?;
+        self.wait_for_room(points, false);
         let memory = self.read_memory();
         let is_worth_sealing = !memory.has_room_for(points) && memory.is_worth_sealing();
         drop(memory);
         if is_worth_sealing {
             self.replace_log(log);
-            self.wait_for_room(points);
+            self.wait_for_room(points, false);
         }
+        let memory = self.read_memory();
+        let needs_relief = !memory.has_room_for(points) && memory.is_short();
+        drop(memory);
+        if needs_relief {
+            self.signals.request_relief();
+            self.wait_for_room(points, true);
+        }
+        Ok(())
     }
 
-    /// Waits until there is room for a number of points, or no sealed segment is left to release.
-    fn wait_for_room(&self, points: usize) {
-        let is_done = || {
+    /// Waits until there is room for a number of points, or no sealed segment is left to release. With
+    /// `includes_merges`, also waits for everything else that the background thread has to do.
+    fn wait_for_room(&self, points: usize, includes_merges: bool) {
+        let is_done = |is_busy: bool| {
             let memory = self.read_memory();
-            memory.has_room_for(points) || memory.oldest_sealed().is_none()
+            let can_wait = memory.oldest_sealed().is_some() || (includes_merges && is_busy);
+            memory.has_room_for(points) || !can_wait
         };
-        if !is_done() {
+        if !is_done(true) {
             let started = Instant::now();
             self.signals.wait_for_progress(is_done);
             self.metrics.memory_wait.add(started.elapsed());
@@ -1197,8 +1273,10 @@ impl Shared {
             self.reach(Stage::SpaceNeeded)?;
             step()
         };
+        let was_kept = self.reserve.exists();
         match attempt() {
-            Err(error) if error.is_disk_full() && self.reserve.release() => attempt(),
+            // Another step can have given it up in the meantime, which made room for this one too.
+            Err(error) if error.is_disk_full() && (self.reserve.release() || was_kept) => attempt(),
             result => result,
         }
     }

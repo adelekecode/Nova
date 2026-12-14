@@ -80,7 +80,7 @@ Nova has not had a release yet.
 - Small segment files are merged into larger ones in the background, which keeps their number, and the
   memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.
-- A limit on memory, 1 GiB by default, set with `max_memory_bytes`. Writes that reach it wait for points
+- A limit on memory, set with `max_memory_bytes`. Writes that reach it wait for points
   to move to disk, and are refused with `MEMORY_LIMIT` if that doesn't free enough.
 - A TCP server with a line protocol: `PING`, `WRITE`, `BATCH`, `RANGE`, and `INFO`. A batch is stored
   completely or not at all.
@@ -135,6 +135,13 @@ Nova has not had a release yet.
 - A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
+- `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
+- One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
+  others don't. `max_new_series_per_second` changes this, and 0 turns it off.
+- Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
+  that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
+- With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
+  for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 
 ### Fixed
 

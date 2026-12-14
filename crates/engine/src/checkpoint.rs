@@ -1,6 +1,6 @@
 //! Moves sealed memory segments to disk in the background, then deletes the logs they came from.
 //! When nothing is waiting for that, it removes expired points and merges small segments on disk into
-//! larger ones.
+//! larger ones. It merges earlier when their indexes take up too much memory.
 //!
 //! RFC 0001 and RFC 0004 describe why the order of steps loses nothing when a crash interrupts it, and
 //! RFC 0008 how points expire.
@@ -8,6 +8,7 @@
 use std::{
     collections::HashSet,
     io,
+    ops::Range,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
     thread::{self, JoinHandle},
@@ -23,7 +24,7 @@ use crate::{
     disk::DiskWatch,
     logs,
     memory::{self, Sealed},
-    merge_policy::{FINISHED_BYTES, next_merge},
+    merge_policy::{FINISHED_BYTES, next_merge, next_relief},
     removal_policy::Plan,
     retention::{Cutoffs, Settling},
 };
@@ -101,9 +102,9 @@ pub struct Signals {
 }
 
 #[derive(Default)]
-#[cfg_attr(
-    test,
-    expect(clippy::struct_excessive_bools, reason = "two are only for tests")
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is independent of the others"
 )]
 struct State {
     /// There are sealed segments that the thread may not have seen.
@@ -113,6 +114,10 @@ struct State {
     failing: bool,
     /// The engine is closing.
     stopping: bool,
+    /// The thread has something to do, or may have. It can free memory.
+    busy: bool,
+    /// Merging segments can't free any more memory until something changes.
+    exhausted: bool,
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
@@ -127,8 +132,17 @@ struct State {
 impl Signals {
     /// Asks for sealed segments to be moved to disk.
     pub fn request(&self) {
-        self.lock().requested = true;
+        let mut state = self.lock();
+        state.requested = true;
+        state.busy = true;
         self.work.notify_all();
+    }
+
+    /// Asks for memory to be freed by merging segments, unless that was tried already.
+    pub fn request_relief(&self) {
+        if !self.lock().exhausted {
+            self.request();
+        }
     }
 
     pub fn stop(&self) {
@@ -137,10 +151,11 @@ impl Signals {
         self.progress.notify_all();
     }
 
-    /// Waits until `is_done` returns true. Gives up when checkpoints fail or the engine closes.
-    pub fn wait_for_progress(&self, mut is_done: impl FnMut() -> bool) {
+    /// Waits until `is_done` returns true, which is told whether the thread has something to do. Gives up when
+    /// checkpoints fail or the engine closes.
+    pub fn wait_for_progress(&self, mut is_done: impl FnMut(bool) -> bool) {
         let mut state = self.lock();
-        while !(state.failing || state.stopping || is_done()) {
+        while !(state.failing || state.stopping || is_done(state.busy)) {
             state = self
                 .progress
                 .wait(state)
@@ -175,6 +190,8 @@ impl Signals {
     /// Waits for something to do. Returns false when the engine closes.
     fn wait_for_work(&self, wait: Wait) -> bool {
         let mut state = self.lock();
+        state.busy = state.requested;
+        self.progress.notify_all();
         #[cfg(test)]
         {
             state.idle = matches!(wait, Wait::Request) && !state.requested;
@@ -206,6 +223,7 @@ impl Signals {
             state.waiting = false;
         }
         state.requested = false;
+        state.busy = true;
         !state.stopping
     }
 
@@ -327,6 +345,8 @@ pub struct Checkpointer {
     is_waiting_for_room: bool,
     /// Whether segments were deleted since the last attempt to move points to disk.
     has_made_room: bool,
+    /// Whether memory was short when the last decision about merging was made.
+    was_short: bool,
     /// When to look for expired points next.
     expiry_at: Instant,
     settling: Settling,
@@ -355,6 +375,7 @@ impl Checkpointer {
             merge_at: None,
             is_waiting_for_room: false,
             has_made_room: false,
+            was_short: false,
             expiry_at: Instant::now(),
             settling,
             memory_since: None,
@@ -372,6 +393,7 @@ impl Checkpointer {
             let is_merge_due = self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
             self.keep_reserve();
+            self.was_short = shared.read_memory().is_short();
             // Also after a failure. Deleting expired segments can make the room that was missing.
             if is_merge_due {
                 self.try_merge();
@@ -379,6 +401,10 @@ impl Checkpointer {
             if self.is_failing() && self.has_made_room {
                 self.try_checkpoint();
             }
+            let is_exhausted = self.was_short;
+            shared
+                .signals
+                .report(|state| state.exhausted = is_exhausted);
         }
     }
 
@@ -708,7 +734,8 @@ impl Checkpointer {
                     segment.file_bytes()
                 }
             });
-            let next = next_merge(&sizes.collect::<Vec<_>>());
+            let sizes: Vec<_> = sizes.collect();
+            let next = self.next_relief(&sizes).or_else(|| next_merge(&sizes));
             let inputs = next
                 .clone()
                 .map(|range| self.store.segments()[range].to_vec());
@@ -728,6 +755,29 @@ impl Checkpointer {
                 return Ok(());
             }
         }
+    }
+
+    /// Returns the positions of segments whose indexes take up memory that writes may need soon.
+    fn next_relief(&mut self, sizes: &[u64]) -> Option<Range<usize>> {
+        let memory = self.shared.read_memory();
+        self.was_short = memory.is_short();
+        let least = memory.least_relief();
+        drop(memory);
+        if !self.was_short {
+            return None;
+        }
+        let pairs = self.store.segments().windows(2).zip(sizes.windows(2));
+        let freed: Vec<_> = pairs
+            .map(|(pair, sizes)| {
+                let can_merge = sizes.iter().all(|&size| size < FINISHED_BYTES);
+                if can_merge && !self.shared.signals.is_stopping() {
+                    common_key_bytes(&pair[0], &pair[1])
+                } else {
+                    0
+                }
+            })
+            .collect();
+        next_relief(sizes, &freed, least)
     }
 
     /// Lets a merged segment replace its inputs, or remembers that one of them is damaged. Returns false
@@ -827,6 +877,8 @@ impl Checkpointer {
         self.shared
             .write_memory()
             .replace_disk_segments(&merged.inputs, merged.segment.clone());
+        // Writes may wait for the memory that this freed.
+        self.shared.signals.report(|_| ());
         if merged.expired > 0 {
             self.remove_unused_series(&merged.inputs);
         }
@@ -898,6 +950,22 @@ impl Checkpointer {
     }
 }
 
+/// Returns the size of the keys that are in the indexes of both segments.
+fn common_key_bytes(one: &DiskSegment, other: &DiskSegment) -> usize {
+    let mut others = other.series().peekable();
+    let mut bytes = 0;
+    for series in one.series() {
+        while others.next_if(|other| other.key() < series.key()).is_some() {}
+        if others
+            .next_if(|other| other.key() == series.key())
+            .is_some()
+        {
+            bytes += series.key_bytes();
+        }
+    }
+    bytes
+}
+
 struct ReportStopped<'a>(&'a Signals);
 
 impl Drop for ReportStopped<'_> {
@@ -905,6 +973,9 @@ impl Drop for ReportStopped<'_> {
         self.0.report(|state| state.failing = true);
     }
 }
+
+#[cfg(test)]
+mod relief_tests;
 
 #[cfg(test)]
 pub mod tests {
@@ -992,7 +1063,7 @@ pub mod tests {
 
     /// Waits until the background thread has nothing left to do. Only the active log is left then, next
     /// to the marker for log 0.
-    fn wait_until_idle(engine: &Engine) {
+    pub fn wait_until_idle(engine: &Engine) {
         let directory = &engine.shared.directory;
         let mut waited = 0;
         while !engine.shared.signals.is_idle() {

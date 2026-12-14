@@ -22,6 +22,9 @@ class Names(unittest.TestCase):
         # The server accepts these too.
         self.assertEqual(parse_series("cpu{}"), ("cpu", {}))
         self.assertEqual(parse_series('cpu{ b = "1" , a="2" }'), ("cpu", {"b": "1", "a": "2"}))
+        # Such a series can't be written any more, but still be found.
+        self.assertEqual(series_name("cpu", __name__="a"), 'cpu{__name__="a"}')
+        self.assertEqual(parse_query('SERIES 1 cpu{__name__="a"} 0')[0].labels, {"__name__": "a"})
 
     def test_random_values_come_back(self):
         choose = random.Random(1)

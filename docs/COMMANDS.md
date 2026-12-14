@@ -185,19 +185,29 @@ response for 60 seconds. Idle clients stay connected, but those idle for more th
 all connections are in use and another client needs one.
 
 By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
-values for one label name. A write that would create a series beyond that is refused, while existing
-series stay writable. This stops a label holding something unique, such as a request ID, from using
+values for one label name. All series together can also take at most three quarters of the memory below, where each
+counts twice, because files need an index of them too. A write that would create a series beyond that is refused,
+while existing series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
+
+One client address can create 100,000 series at once, and then 1,000 per second (`max_new_series_per_second`).
+Writes that create more wait, and nothing is refused. Writes to existing series don't wait, unless they follow one
+that does on the same connection. All clients behind one proxy count as one address. Set it to 0 for a large import.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
 an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB.
 
-Memory for points and series is limited to about 1 GiB (`max_memory_bytes`). Writes that reach the limit
-wait for points to move to disk. They are refused with `MEMORY_LIMIT` if the disk is failing, or if
-series and segment indexes alone fill the memory. The limit doesn't cover responses being built, so
-reading millions of points at once needs extra memory.
+Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
+20% more, and queries need memory too. **Set a lower limit if the machine or container has less than 4 GiB**, or the
+system can end Nova when many series or points arrive. Writes that reach the limit
+wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
+and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
+Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
+nothing is left to merge. The message and the log say how much each takes. Then raise `max_memory_bytes`, or
+[keep points for a shorter time](#retention). The limit doesn't cover responses being built, so reading millions of
+points at once needs extra memory.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -230,6 +240,7 @@ identifier that a client can match on without parsing the human-readable message
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
+| `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |

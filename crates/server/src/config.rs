@@ -171,6 +171,12 @@ fn settings() -> Vec<Setting> {
         )
         .at_least(1),
         setting(
+            "max_new_series_per_second",
+            "How many series one client address can create per second once it has created 100000 at once. Writes \
+             that create more wait, and others don't. 0 turns this off, for example for a large import",
+            |config| &mut config.limits.max_new_series_per_second,
+        ),
+        setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
              is reached",

@@ -22,7 +22,8 @@ Points that were replaced by later writes also stay on disk forever.
 - Each point is rewritten only a few times.
 - A crash or a failure at any moment loses no acknowledged write and never brings back a replaced
   value.
-- Merging never refuses or holds up writes. Reads that started before a merge finish correctly.
+- Merging never refuses or holds up writes, except that they wait for a merge instead of being refused when
+  memory is full. Reads that started before a merge finish correctly.
 
 ## Non-goals
 
@@ -48,6 +49,24 @@ there are at most 7 segments for each level.
 
 Segments of at least 512 MiB are finished. They are not merged again, and separate the segments on
 either side of them. This limits a merged segment to 4 GiB.
+
+### Merging earlier when memory is short
+
+The index of every segment is in memory, with the key of each of its series. With many series, the 7 segments of
+each level can take up more memory than there is, and nothing but a merge frees it.
+
+So segments are merged earlier once the index of all series and the indexes of segments take up three quarters of
+`max_memory_bytes`. The rest has to be enough for the points of one segment and for its index. Any 2 to 8 segments
+that follow each other can then be merged, unless one is finished. A merge keeps the key of a series once, so it
+frees at least the keys that neighboring segments have in common. Nova chooses the merge that frees the most memory
+for each byte that it writes. It doesn't start one that frees less than 1/64 of the limit.
+
+A write that finds no room waits for this. It is refused once there is nothing left to merge, or merging fails.
+Until something changes, further writes are refused at once and start no work. Every merge leaves at least one segment
+less, so this always ends.
+
+Points are rewritten more often this way: about 3 to 6 times instead of once or less, by a calculation with
+100,000 to 500,000 series.
 
 ### Writing the merged segment
 
@@ -101,7 +120,8 @@ Builds since RFC 0001 was implemented can open a database with merged segments.
 ## Observability
 
 `INFO` reports the number of segments. Each merge is logged at the `debug` level, and each failure as a
-warning.
+warning. While writes are refused because memory is full, a warning once per minute says how much the series, the
+indexes of segments, and the points take. The error says the same.
 
 ## Testing
 
@@ -110,6 +130,8 @@ warning.
   exactly the acknowledged writes, and so must copies taken during that recovery.
 - Every step is made to fail, and must succeed when repeated.
 - A merge is paused while points move to disk, and a read is held open across a merge.
+- With little memory, writes go on far beyond the point where the indexes of unmerged segments would fill it, and
+  answers are those of an engine with much memory. With too many series, writes are refused without endless work.
 - A real server is killed again and again while it merges, and must catch up afterwards.
 
 The simulated loss of power in RFC 0001 covers merges too.

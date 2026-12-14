@@ -3,18 +3,24 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
+    fmt,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use nova_index::{IndexError, IndexLimits, SeriesIndex};
+use nova_index::{IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, WalRecord};
 use nova_types::{Point, SeriesId, SeriesKey};
+use tracing::warn;
+
+use crate::EngineError;
 
 /// What a point can add to memory while its buffer has unused space from growing.
 const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
 /// What a late point takes on average, as a tree's nodes are partly empty.
 const LATE_POINT_BYTES: usize = 32;
+/// How often the log says that writes are refused, as long as they are.
+const WARNING_PERIOD: Duration = Duration::from_secs(60);
 
 /// How much memory an engine uses for its data.
 ///
@@ -22,8 +28,8 @@ const LATE_POINT_BYTES: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
     /// Bytes for all series and their descriptions, the points in memory, and the indexes of segments on
-    /// disk. Writes wait for points to be moved to disk when this is reached, and are refused if that doesn't help. A
-    /// growing buffer can exceed this by up to the size of one segment.
+    /// disk. Writes wait for points to be moved to disk and for segments to be merged when this is reached, and are
+    /// refused if that doesn't help. A growing buffer can exceed this by up to the size of one segment.
     pub total_bytes: usize,
     /// Points after which a segment is sealed.
     pub segment_points: usize,
@@ -32,10 +38,10 @@ pub struct MemoryLimits {
 }
 
 impl Default for MemoryLimits {
-    /// 1 GiB in total, in segments of one million points or 64 MiB.
+    /// 2 GiB in total, in segments of one million points or 64 MiB.
     fn default() -> Self {
         Self {
-            total_bytes: 1024 * 1024 * 1024,
+            total_bytes: 2 * 1024 * 1024 * 1024,
             segment_points: 1_000_000,
             segment_bytes: 64 * 1024 * 1024,
         }
@@ -61,7 +67,52 @@ pub struct Memory {
     pub description_bytes: usize,
     /// The series of writes that are being stored. They may not have any points yet.
     storing: Vec<SeriesId>,
+    /// When the log last said that writes are refused.
+    warned: Option<Instant>,
+    /// Whether new series have to leave room for points. Those that were stored earlier don't.
+    pub limits_series: bool,
     limits: MemoryLimits,
+}
+
+/// What fills the memory when a write is refused, in bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryFull {
+    /// The limit. See [`MemoryLimits::total_bytes`].
+    pub limit: usize,
+    /// All series and their descriptions.
+    pub series: usize,
+    /// The indexes of segments on disk.
+    pub segment_indexes: usize,
+    /// The points that aren't on disk yet.
+    pub points: usize,
+}
+
+impl fmt::Display for MemoryFull {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            limit,
+            series,
+            segment_indexes,
+            points,
+        } = self;
+        write!(
+            formatter,
+            "the memory limit of {limit} bytes is reached: series take {series}, the indexes of segments \
+             {segment_indexes}, and points {points}"
+        )?;
+        if is_short(series + segment_indexes, *limit) {
+            formatter.write_str(". Raise max_memory_bytes, or shorten the retention")?;
+        }
+        Ok(())
+    }
+}
+
+/// Returns whether so little memory is left for points that writes may soon be refused, although points can be
+/// moved to disk.
+///
+/// The rest has to be enough for the points of one segment and, once they are on disk, for its index.
+const fn is_short(lasting: usize, limit: usize) -> bool {
+    lasting >= limit / 4 * 3
 }
 
 /// A segment that is waiting to be written to disk.
@@ -86,6 +137,8 @@ impl Memory {
             disk_index_bytes: 0,
             description_bytes: 0,
             storing: Vec::new(),
+            warned: None,
+            limits_series: false,
             limits,
         }
     }
@@ -95,13 +148,14 @@ impl Memory {
         &mut self,
         records: Vec<WalRecord>,
         created: &mut Vec<SeriesId>,
-    ) -> Result<Vec<(SeriesId, Point)>, IndexError> {
+    ) -> Result<Vec<(SeriesId, Point)>, EngineError> {
         records
             .into_iter()
             .map(|WalRecord { series, point }| {
                 let id = if let Some(id) = self.index.id(&series) {
                     id
                 } else {
+                    self.check_room_for_series()?;
                     let id = self.index.get_or_create(&series)?;
                     created.push(id);
                     id
@@ -109,6 +163,25 @@ impl Memory {
                 Ok((id, point))
             })
             .collect()
+    }
+
+    /// Refuses new series from now on if they don't leave enough room for points.
+    pub fn limit_series(&mut self, limits: IndexLimits) {
+        self.index.set_limits(limits);
+        self.limits_series = true;
+    }
+
+    /// Returns an error if there are so many series that points would soon have no room.
+    ///
+    /// Series can take three quarters of the memory. Each counts twice, because the index of a segment on disk
+    /// has an entry of about the same size for every series in it.
+    pub fn check_room_for_series(&self) -> Result<(), EngineError> {
+        let series = 2 * self.index.approximate_bytes() + self.description_bytes;
+        let limit = self.limits.total_bytes;
+        if self.limits_series && series > limit / 4 * 3 {
+            return Err(EngineError::SeriesMemoryLimit { limit });
+        }
+        Ok(())
     }
 
     /// Removes series that were created for writes that did not happen.
@@ -163,6 +236,35 @@ impl Memory {
     /// Returns whether there is room for a number of points that were not inserted yet.
     pub fn has_room_for(&self, points: usize) -> bool {
         self.bytes() + points * POINT_BYTES <= self.limits.total_bytes
+    }
+
+    /// Returns whether so little memory is left that segments should be merged to free some of it.
+    pub fn is_short(&self) -> bool {
+        is_short(
+            self.series_bytes() + self.disk_index_bytes,
+            self.limits.total_bytes,
+        )
+    }
+
+    /// Returns the fewest bytes that a merge has to free for being worthwhile when memory is short.
+    pub const fn least_relief(&self) -> usize {
+        self.limits.total_bytes / 64
+    }
+
+    /// Returns why a write is refused when there is no room. The log says so as well, but not for every write.
+    pub fn refuse(&mut self) -> MemoryFull {
+        let full = MemoryFull {
+            limit: self.limits.total_bytes,
+            series: self.series_bytes(),
+            segment_indexes: self.disk_index_bytes,
+            points: self.point_bytes(),
+        };
+        let is_due = |warned: Instant| warned.elapsed() >= WARNING_PERIOD;
+        if self.warned.is_none_or(is_due) {
+            warn!("writes are refused because {full}");
+            self.warned = Some(Instant::now());
+        }
+        full
     }
 
     /// Inserts points in order.
@@ -277,10 +379,12 @@ impl Memory {
 
     /// Estimates the memory used by all series, their descriptions, points, and segment indexes, in bytes.
     pub fn bytes(&self) -> usize {
-        self.index.approximate_bytes()
-            + self.description_bytes
-            + self.disk_index_bytes
-            + self.point_bytes()
+        self.series_bytes() + self.disk_index_bytes + self.point_bytes()
+    }
+
+    /// Estimates the memory used by all series and their descriptions, in bytes.
+    fn series_bytes(&self) -> usize {
+        self.index.approximate_bytes() + self.description_bytes
     }
 
     /// Estimates the memory used by the points that aren't on disk yet, in bytes.
