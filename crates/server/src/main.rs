@@ -55,8 +55,8 @@ struct Arguments {
     /// Maximum accepted request line length, in bytes.
     #[arg(long)]
     max_request_bytes: Option<usize>,
-    /// Maximum time a client can stay connected without completing a request line or accepting
-    /// response data, in milliseconds.
+    /// How long a client can be idle before its connection can be closed to make room for another, and how
+    /// long it can take no response data, in milliseconds
     #[arg(long)]
     client_idle_timeout_ms: Option<u64>,
     /// Maximum number of series. Writes that would create more are refused.

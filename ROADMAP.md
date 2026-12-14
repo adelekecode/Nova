@@ -250,7 +250,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 9 — stable protocols and ecosystem integrations
 
 - [ ] Versioned native protocol with capability negotiation
-- [ ] RESP3 compatibility where semantics fit Nova cleanly
+- [x] RESP3 compatibility where semantics fit Nova cleanly
 - [ ] HTTP ingestion and query API
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset

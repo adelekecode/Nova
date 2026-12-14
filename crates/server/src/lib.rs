@@ -61,7 +61,8 @@ pub type SharedEngine = Arc<Engine>;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
-/// Maximum time a client can stay connected without completing a request line, in milliseconds.
+/// How long a client can be idle before its connection can be closed to make room for another, in
+/// milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// Maximum time shutdown waits for active connections to finish, in milliseconds.
 pub const SHUTDOWN_GRACE_MS: u64 = 5_000;

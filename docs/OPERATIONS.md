@@ -59,9 +59,10 @@ again.
 - Series without any points left no longer count towards the limits.
 - The setting isn't stored. If you leave it out at the next start, points that still exist are visible again.
 
-The file `RULES` in the data directory holds the limits that clients set. **Include it in backups:** without it, only
-the setting applies, and points that a rule kept for longer are deleted. If it is damaged, the server doesn't
-start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the rules
+The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
+clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. **Include both in backups:** without
+them, only the setting applies, and points that should be kept for longer are deleted. If one of them is damaged, the server doesn't
+start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the limits
 again. If you remove it, start the server with a limit that is long enough until then.
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.
 

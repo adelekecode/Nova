@@ -87,8 +87,9 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
 frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
-allows up to 1,024 active TCP connections, and clients are closed after 60 seconds without a
-complete request line or without accepting any of a pending response.
+allows up to 1,024 active TCP connections, and clients are closed if they don't accept any of a pending
+response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
+all connections are in use and another client needs one.
 
 By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
 values for one label name. A write that would create a series beyond that is refused, while existing
@@ -132,13 +133,14 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
+| `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
-| `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
+| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A log is damaged, see [Repairing a damaged log](OPERATIONS.md#repairing-a-damaged-log), or a segment is |
 | `IO` | A durable-storage I/O operation failed |
 

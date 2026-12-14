@@ -11,6 +11,9 @@ Nova has not had a release yet.
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
   the most common time-series commands of Redis, such as `TS.ADD` and `TS.MRANGE`. [REDIS.md](docs/REDIS.md) lists
   these and every difference from Redis.
+- Clients can send requests without waiting for the answers to earlier ones. Writes that arrive together wait for
+  the disk together, so one connection can write many thousand points per second.
+- `QUERY ... FIRST <count>` returns the oldest points of each series.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
@@ -68,6 +71,9 @@ Nova has not had a release yet.
 
 ### Changed
 
+- Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
+- A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
+- A command is ignored if the connection ends before its line does, because a part of it may be missing.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
 - A batch can take 16 KiB in the log instead of 1 KiB.
