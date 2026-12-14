@@ -52,7 +52,7 @@ either side of them. This limits a merged segment to 4 GiB.
 
 ### Merging earlier when memory is short
 
-The index of every segment is in memory. It takes 32 bytes for each of its series, and 64 for each block. The keys are
+The index of every segment is in memory. It takes 32 bytes for each of its series, and 80 for each block. The keys are
 shared with the index of all series, so they don't take up memory for every segment. With many series, the 7 segments
 of each level can still take up more memory than there is, and nothing but a merge frees it.
 

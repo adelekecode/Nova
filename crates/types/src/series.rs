@@ -14,6 +14,21 @@ pub const MAX_LABELS: usize = 32;
 /// this rule can, so only writes are checked.
 pub const RESERVED_LABEL: &str = "__name__";
 
+/// Most bytes that the names and values of one series may have together when a client writes it, with
+/// [`STORED_LABEL_BYTES`] more for each label.
+///
+/// Nothing accepts that much yet. The limits above are still the ones that apply.
+pub const MAX_WRITTEN_SERIES_BYTES: usize = 12_288;
+/// How much longer Nova itself may make the names of a series, as in `cpu:1m:count` for a summary of `cpu`.
+pub const ADDED_SERIES_BYTES: usize = 512;
+/// Most bytes that the names and values of one series can have together in a file, counted like
+/// [`MAX_WRITTEN_SERIES_BYTES`]. Everything that reads has to accept this much. See [`SeriesKey::from_stored`].
+pub const MAX_STORED_SERIES_BYTES: usize = MAX_WRITTEN_SERIES_BYTES + ADDED_SERIES_BYTES;
+/// Most labels that one series can have in a file.
+pub const MAX_STORED_LABELS: usize = 256;
+/// What each label counts in addition to its name and value, for the `=` and `,` around them.
+pub const STORED_LABEL_BYTES: usize = 2;
+
 /// Identifies a series inside one database. Identifiers are never reused.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SeriesId(pub u64);
@@ -81,11 +96,22 @@ impl LabelSet {
             }
             sorted.push((name, value));
         }
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        Self::sorted(sorted)
+    }
+
+    fn sorted(mut labels: Vec<(String, String)>) -> Result<Self, InvalidLabels> {
+        labels.sort_unstable();
+        if labels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(InvalidLabels::Duplicate);
         }
-        Ok(Self(sorted.into_boxed_slice()))
+        Ok(Self(labels.into_boxed_slice()))
+    }
+
+    /// Returns only the labels with some names.
+    #[must_use]
+    pub fn only(&self, is_kept: impl Fn(&str) -> bool) -> Self {
+        let labels = self.0.iter().filter(|(name, _)| is_kept(name));
+        Self(labels.cloned().collect())
     }
 
     /// Returns the value of a label.
@@ -158,6 +184,54 @@ impl SeriesKey {
     pub const fn new(metric: MetricName, labels: LabelSet) -> Self {
         Self { metric, labels }
     }
+
+    /// Creates a key from a file, with a more generous rule than [`MetricName::new`] and [`LabelSet::new`] have
+    /// for what clients send. So a later version can accept longer names without a new format of the file.
+    ///
+    /// - The metric name, all label names, and all values have at most [`MAX_STORED_SERIES_BYTES`] together.
+    ///   Each label counts [`STORED_LABEL_BYTES`] more.
+    /// - There are at most [`MAX_STORED_LABELS`] labels.
+    /// - Names and values of labels can be any text that isn't empty. Metric names have the same characters as
+    ///   always.
+    ///
+    /// Nothing is copied before all of this is known, except if a name is used twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSeries`] if the key doesn't follow this rule.
+    pub fn from_stored(metric: &str, labels: &[(&str, &str)]) -> Result<Self, InvalidSeries> {
+        if labels.len() > MAX_STORED_LABELS {
+            return Err(InvalidSeries::Labels(InvalidLabels::TooMany));
+        }
+        if stored_bytes(metric, labels.iter().copied()) > MAX_STORED_SERIES_BYTES {
+            return Err(InvalidSeries::TooLong);
+        }
+        if !MetricName::has_valid_characters(metric) {
+            return Err(InvalidSeries::Metric(InvalidMetricName));
+        }
+        if labels.iter().any(|(name, _)| name.is_empty()) {
+            return Err(InvalidSeries::Labels(InvalidLabels::Name));
+        }
+        if labels.iter().any(|(_, value)| value.is_empty()) {
+            return Err(InvalidSeries::Labels(InvalidLabels::Value));
+        }
+        let copied = labels
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let labels = LabelSet::sorted(copied.collect()).map_err(InvalidSeries::Labels)?;
+        Ok(Self::new(MetricName(metric.to_owned()), labels))
+    }
+
+    /// Returns the size that [`MAX_STORED_SERIES_BYTES`] limits.
+    #[must_use]
+    pub fn stored_bytes(&self) -> usize {
+        stored_bytes(self.metric.as_str(), self.labels.iter())
+    }
+}
+
+fn stored_bytes<'a>(metric: &str, labels: impl Iterator<Item = (&'a str, &'a str)>) -> usize {
+    let labels = labels.map(|(name, value)| name.len() + value.len() + STORED_LABEL_BYTES);
+    metric.len() + labels.sum::<usize>()
 }
 
 impl From<MetricName> for SeriesKey {
@@ -175,6 +249,8 @@ pub enum InvalidSeries {
     Syntax,
     /// The labels are written correctly but are not valid.
     Labels(InvalidLabels),
+    /// All names and values together are longer than [`MAX_STORED_SERIES_BYTES`].
+    TooLong,
 }
 
 impl fmt::Display for InvalidSeries {
@@ -183,6 +259,7 @@ impl fmt::Display for InvalidSeries {
             Self::Metric(error) => error.fmt(formatter),
             Self::Syntax => formatter.write_str(r#"labels must be written as {name="value",...}"#),
             Self::Labels(error) => error.fmt(formatter),
+            Self::TooLong => formatter.write_str("the names and labels of the series are too long"),
         }
     }
 }
@@ -557,10 +634,86 @@ fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MatchKind, Selector,
-        SeriesKey,
+        InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABEL_NAME_BYTES,
+        MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES,
+        MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES, Selector, SeriesKey,
     };
-    use crate::MetricName;
+    use crate::{InvalidMetricName, MAX_METRIC_NAME_BYTES, MetricName};
+
+    #[test]
+    fn files_can_have_everything_that_clients_can_send() {
+        let longest_label = MAX_LABEL_NAME_BYTES + MAX_LABEL_VALUE_BYTES + STORED_LABEL_BYTES;
+        let longest = MAX_METRIC_NAME_BYTES + MAX_LABELS * longest_label;
+        assert!(longest <= MAX_WRITTEN_SERIES_BYTES && MAX_LABELS <= MAX_STORED_LABELS);
+        // Files depend on these numbers, so they can't be lowered.
+        assert_eq!(MAX_WRITTEN_SERIES_BYTES, 12_288);
+        assert_eq!(MAX_STORED_SERIES_BYTES, 12_800);
+        assert_eq!(MAX_STORED_LABELS, 256);
+
+        let key: SeriesKey = r#"cpu{region="lagos",host="web-01"}"#.parse().unwrap();
+        let labels = [("region", "lagos"), ("host", "web-01")];
+        assert_eq!(SeriesKey::from_stored("cpu", &labels), Ok(key.clone()));
+        assert_eq!(key.stored_bytes(), 3 + (6 + 5 + 2) + (4 + 6 + 2));
+    }
+
+    #[test]
+    fn files_can_have_longer_names_up_to_a_limit() {
+        let error = |metric: &str, labels: &[(&str, &str)]| {
+            SeriesKey::from_stored(metric, labels).expect_err("the key is invalid")
+        };
+        let room = MAX_STORED_SERIES_BYTES;
+        let text = "x".repeat(room + 1);
+        assert!(SeriesKey::from_stored(&text[..room], &[]).is_ok());
+        assert_eq!(error(&text, &[]), InvalidSeries::TooLong);
+        // The metric, the name, and the value count alike, and the label two more.
+        let key = SeriesKey::from_stored("m", &[("n", &text[..room - 4])]).unwrap();
+        assert_eq!(key.stored_bytes(), room);
+        for (metric, name, rest) in [("m", "n", 3), ("mm", "n", 4), ("m", "nn", 4)] {
+            let labels = [(name, &text[..room - rest])];
+            assert_eq!(error(metric, &labels), InvalidSeries::TooLong);
+        }
+
+        let names: Vec<_> = (0..=MAX_STORED_LABELS).map(|n| n.to_string()).collect();
+        let labels: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
+        let key = SeriesKey::from_stored("m", &labels[1..]).unwrap();
+        assert_eq!(key.labels.len(), MAX_STORED_LABELS);
+        let too_many = InvalidSeries::Labels(InvalidLabels::TooMany);
+        assert_eq!(error("m", &labels), too_many);
+
+        let any_text = [("service.name", "two\nlines\0"), ("\n", "\u{85}")];
+        let key = SeriesKey::from_stored("m", &any_text).unwrap();
+        assert_eq!(key.labels.get("service.name"), Some("two\nlines\0"));
+        assert_eq!(key.labels.iter().next(), Some(("\n", "\u{85}")));
+        for (metric, labels, expected) in [
+            ("", &[][..], InvalidSeries::Metric(InvalidMetricName)),
+            ("a b", &[], InvalidSeries::Metric(InvalidMetricName)),
+            (
+                "m",
+                &[("", "v")],
+                InvalidSeries::Labels(InvalidLabels::Name),
+            ),
+            (
+                "m",
+                &[("n", "")],
+                InvalidSeries::Labels(InvalidLabels::Value),
+            ),
+            (
+                "m",
+                &[("n", "a"), ("n", "b")],
+                InvalidSeries::Labels(InvalidLabels::Duplicate),
+            ),
+        ] {
+            assert_eq!(error(metric, labels), expected);
+        }
+    }
+
+    #[test]
+    fn some_labels_can_be_taken_from_any_set() {
+        let labels = [("a", "1"), ("b.c", "two\nlines"), ("d", "3")];
+        let key = SeriesKey::from_stored("m", &labels).unwrap();
+        let only = key.labels.only(|name| name != "a");
+        assert_eq!(only.iter().collect::<Vec<_>>(), labels[1..]);
+    }
 
     #[test]
     fn label_order_does_not_affect_identity() {

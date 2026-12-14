@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File},
     iter,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,11 +17,13 @@ use nova_types::{Point, SeriesKey};
 use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, files,
     format::{self, HEADER_BYTES},
-    index::{self, BlockEntry, MAX_BLOCK_POINTS, SeriesEntry},
+    index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
+    index_v2::{self, Header},
 };
 
 pub const MAGIC: [u8; 4] = *b"NVSG";
-pub const VERSION: u32 = 1;
+/// The first version, which this can only read.
+pub const VERSION_1: u32 = 1;
 const END_MAGIC: [u8; 4] = *b"NVSF";
 const FOOTER_BYTES: usize = 16;
 /// The timestamps and the values of a block.
@@ -73,9 +76,9 @@ impl Segment {
         let file = open_file(&path)?;
         let (series, file_bytes) = read_index(&path, &file, share)?;
         let blocks = || series.iter().flat_map(|entry| &entry.blocks);
-        let points = blocks().map(|block| u64::from(block.stats.count)).sum();
-        let first = blocks().map(|block| block.stats.start).min();
-        let last = blocks().map(|block| block.stats.end).max();
+        let points = blocks().map(|block| u64::from(block.count())).sum();
+        let first = blocks().map(BlockEntry::start).min();
+        let last = blocks().map(BlockEntry::end).max();
         Ok(Self {
             path,
             series,
@@ -121,6 +124,13 @@ impl Segment {
         &self.series
     }
 
+    /// Whether this has the first version of the format. Only that one can have no blocks.
+    pub(crate) fn is_version_1(&self) -> bool {
+        let mut blocks = self.series.iter().flat_map(|entry| &entry.blocks);
+        let first = blocks.next();
+        first.is_none_or(|block| matches!(block.checksums, Checksums::Block(_)))
+    }
+
     /// Returns the key of the series at a position in key order.
     pub(crate) fn key_at(&self, series: usize) -> Option<&Arc<SeriesKey>> {
         self.series.get(series).map(|entry| &entry.key)
@@ -130,12 +140,9 @@ impl Segment {
     /// position in key order.
     pub(crate) fn blocks_before(&self, series: usize, timestamp: i64) -> (usize, u64) {
         let blocks = &self.series[series].blocks;
-        let count = blocks.partition_point(|block| block.stats.end < timestamp);
+        let count = blocks.partition_point(|block| block.end() < timestamp);
         let points = blocks[..count].iter();
-        (
-            count,
-            points.map(|block| u64::from(block.stats.count)).sum(),
-        )
+        (count, points.map(|block| u64::from(block.count())).sum())
     }
 
     /// Reads a block of the series at a position in key order. Returns `None` if the series has no
@@ -226,7 +233,7 @@ impl<'a> SegmentSeries<'a> {
         let unused = |series: &Self| -> usize {
             let blocks = series.entry.blocks.iter();
             blocks
-                .map(|block| MAX_BLOCK_POINTS - block.stats.count as usize)
+                .map(|block| MAX_BLOCK_POINTS - block.count() as usize)
                 .sum()
         };
         let unused = unused(self).min(unused(other));
@@ -246,8 +253,8 @@ impl<'a> SegmentSeries<'a> {
     ) -> impl ExactSizeIterator<Item = SegmentBlock<'a>> + Clone + use<'a> {
         let series = *self;
         let blocks = &self.entry.blocks;
-        let first = blocks.partition_point(|block| block.stats.end < start);
-        let last = blocks.partition_point(|block| block.stats.start <= end);
+        let first = blocks.partition_point(|block| block.end() < start);
+        let last = blocks.partition_point(|block| block.start() <= end);
         (first..last).map(move |position| SegmentBlock { series, position })
     }
 
@@ -288,15 +295,21 @@ pub struct SegmentBlock<'a> {
 impl<'a> SegmentBlock<'a> {
     /// Describes the block without reading it.
     #[must_use]
-    pub fn stats(&self) -> &'a BlockStats {
-        &self.entry().stats
+    pub fn stats(&self) -> BlockStats {
+        self.entry().stats()
     }
 
     /// Returns the size of the block in the file.
     #[must_use]
     pub fn file_bytes(&self) -> u64 {
-        let bytes = &self.entry().bytes;
+        let bytes = self.file_range();
         bytes.end - bytes.start
+    }
+
+    /// Returns where the block is in the file.
+    #[must_use]
+    pub fn file_range(&self) -> Range<u64> {
+        self.entry().bytes()
     }
 
     /// Reads all points of the block, in time order.
@@ -311,18 +324,23 @@ impl<'a> SegmentBlock<'a> {
 
     /// Reads all points of the block as separate columns of timestamps and values, in time order.
     ///
+    /// This is for queries, so it doesn't compare the sum in the index with the values, which would make
+    /// reading about 8% slower.
+    ///
     /// # Errors
     ///
-    /// Returns the same errors as [`SegmentBlock::read`].
-    pub fn read_columns(
-        &self,
-        files: &mut OpenFiles<'a>,
-    ) -> Result<(Vec<i64>, Vec<f64>), StorageError> {
-        self.read_columns_from(files.get(self.series.segment)?)
+    /// Returns the same errors as [`SegmentBlock::read`], except for a wrong sum.
+    pub fn read_columns(&self, files: &mut OpenFiles<'a>) -> Result<Columns, StorageError> {
+        self.read_columns_from(files.get(self.series.segment)?, false)
+    }
+
+    /// Like [`SegmentBlock::read_columns`], but compares everything.
+    pub(crate) fn check_columns(&self, files: &mut OpenFiles<'a>) -> Result<Columns, StorageError> {
+        self.read_columns_from(files.get(self.series.segment)?, true)
     }
 
     fn read_from(&self, file: &File) -> Result<Vec<Point>, StorageError> {
-        let (timestamps, values) = self.read_columns_from(file)?;
+        let (timestamps, values) = self.read_columns_from(file, true)?;
         Ok(timestamps
             .into_iter()
             .zip(values)
@@ -330,11 +348,12 @@ impl<'a> SegmentBlock<'a> {
             .collect())
     }
 
-    fn read_columns_from(&self, file: &File) -> Result<(Vec<i64>, Vec<f64>), StorageError> {
+    fn read_columns_from(&self, file: &File, compare_sum: bool) -> Result<Columns, StorageError> {
         let path = &self.series.segment.path;
         let entry = self.entry();
-        let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
-        decode_block(&bytes, entry).map_err(|fault| self.damaged(fault).into())
+        let range = entry.bytes();
+        let bytes = read_bytes(path, file, range.start, range.end)?;
+        decode_block(&bytes, entry, compare_sum).map_err(|fault| self.damaged(fault).into())
     }
 
     /// Reads the points of a block whose index entry describes them wrongly, or returns `None` if they can't be
@@ -350,14 +369,16 @@ impl<'a> SegmentBlock<'a> {
         let path = &self.series.segment.path;
         let entry = self.entry();
         let file = files.get(self.series.segment)?;
-        let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
-        if crc32fast::hash(&bytes) != entry.checksum {
+        let range = entry.bytes();
+        let bytes = read_bytes(path, file, range.start, range.end)?;
+        let Ok(columns) = intact_columns(&bytes, entry) else {
             return Ok(None);
-        }
+        };
+        let stats = entry.stats();
         // The stored number is right more often than not.
-        let counts = iter::once(entry.stats.count as usize).chain(1..=MAX_BLOCK_POINTS);
+        let counts = iter::once(stats.count as usize).chain(1..=MAX_BLOCK_POINTS);
         for count in counts {
-            let (timestamps, values) = match decode_columns(&bytes, entry, count) {
+            let (timestamps, values) = match decode_columns(columns, count) {
                 Ok(columns) => columns,
                 Err(BlockFault::Column(CodecError::UnknownCodec)) => {
                     let fault = BlockFault::Column(CodecError::UnknownCodec);
@@ -365,9 +386,8 @@ impl<'a> SegmentBlock<'a> {
                 }
                 Err(_) => continue,
             };
-            let has_same_times = |found: BlockStats| {
-                (found.start, found.end) == (entry.stats.start, entry.stats.end)
-            };
+            let has_same_times =
+                |found: BlockStats| (found.start, found.end) == (stats.start, stats.end);
             if BlockStats::of(&timestamps, &values).is_some_and(has_same_times) {
                 return Ok(Some((timestamps, values)));
             }
@@ -381,7 +401,7 @@ impl<'a> SegmentBlock<'a> {
             path: self.series.segment.path.clone(),
             series: self.series.key().clone(),
             block: self.position,
-            bytes: self.entry().bytes.clone(),
+            bytes: self.entry().bytes(),
             fault,
         }
     }
@@ -454,7 +474,7 @@ pub fn verify_segment(path: &Path) -> Result<SegmentReport, StorageError> {
     Ok(report)
 }
 
-/// Encodes the footer, which lets a reader find and check the index from the end of the file.
+/// Encodes the footer of version 1, which lets a reader find and check the index from the end of the file.
 ///
 /// Returns `None` if the index is too long.
 pub fn footer(index: &[u8]) -> Option<[u8; FOOTER_BYTES]> {
@@ -482,15 +502,43 @@ fn read_index(
     let read_error = |error| StorageError::io(path, error);
 
     let len = file.metadata().map_err(read_error)?.len();
+    let too_short = || damaged("file is too short to be a segment");
+    if len < HEADER_BYTES as u64 {
+        return Err(too_short());
+    }
+    let mut start = [0; HEADER_BYTES];
+    files::read_exact_at(file, &mut start, 0).map_err(read_error)?;
+    let versions = [VERSION_1, index_v2::VERSION];
+    let series = if format::check_header(path, start, MAGIC, &versions)? == VERSION_1 {
+        read_index_v1(path, file, len, share)?
+    } else {
+        if len < index_v2::HEADER_BYTES as u64 {
+            return Err(too_short());
+        }
+        let mut header = [0; index_v2::HEADER_BYTES];
+        files::read_exact_at(file, &mut header, 0).map_err(read_error)?;
+        let header = Header::decode(&header, len).map_err(damaged)?;
+        let sections = read_bytes(path, file, header.blocks_end(), len)?;
+        index_v2::decode(&header, &sections, share).map_err(damaged)?
+    };
+    Ok((series, len))
+}
+
+/// Returns the index of a segment of version 1, whose file has this length.
+fn read_index_v1(
+    path: &Path,
+    file: &File,
+    len: u64,
+    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+) -> Result<Vec<SeriesEntry>, StorageError> {
+    let damaged = |reason| StorageError::damaged(path, reason);
+    let read_error = |error| StorageError::io(path, error);
+
     // Everything between the header and the footer: the blocks, then the index.
     let body_len = len
         .checked_sub((HEADER_BYTES + FOOTER_BYTES) as u64)
         .ok_or_else(|| damaged("file is too short to be a segment"))?;
     let index_end = HEADER_BYTES as u64 + body_len;
-
-    let mut header = [0; HEADER_BYTES];
-    files::read_exact_at(file, &mut header, 0).map_err(read_error)?;
-    format::check_header(path, header, MAGIC, VERSION)?;
 
     let mut found = [0; FOOTER_BYTES];
     files::read_exact_at(file, &mut found, index_end).map_err(read_error)?;
@@ -511,8 +559,7 @@ fn read_index(
     if footer(&index) != Some(found) {
         return Err(damaged("index checksum mismatch"));
     }
-    let series = index::decode(&index, index_start, share).map_err(damaged)?;
-    Ok((series, len))
+    index::decode(&index, index_start, share).map_err(damaged)
 }
 
 pub fn open_file(path: &Path) -> Result<File, StorageError> {
@@ -528,26 +575,47 @@ fn read_bytes(path: &Path, file: &File, start: u64, end: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<(Vec<i64>, Vec<f64>), BlockFault> {
-    if crc32fast::hash(bytes) != entry.checksum {
-        return Err(BlockFault::Checksum);
-    }
-    let (timestamps, values) = decode_columns(bytes, entry, entry.stats.count as usize)?;
+fn decode_block(
+    bytes: &[u8],
+    entry: &BlockEntry,
+    compare_sum: bool,
+) -> Result<Columns, BlockFault> {
+    let columns = intact_columns(bytes, entry)?;
+    let stats = entry.stats();
+    let (timestamps, values) = decode_columns(columns, stats.count as usize)?;
     // Range reads and aggregates rely on the statistics, so they have to describe these points.
-    if !BlockStats::of(&timestamps, &values).is_some_and(|stats| stats.same_as(&entry.stats)) {
+    if !stats.describe(&timestamps, &values, compare_sum) {
         return Err(BlockFault::Points);
     }
     Ok((timestamps, values))
 }
 
-fn decode_columns(
-    bytes: &[u8],
+/// Divides a block into its two encoded columns, if they match their checksums.
+pub fn intact_columns<'a>(
+    bytes: &'a [u8],
     entry: &BlockEntry,
-    count: usize,
-) -> Result<(Vec<i64>, Vec<f64>), BlockFault> {
+) -> Result<(&'a [u8], &'a [u8]), BlockFault> {
     let (timestamps, values) = bytes
         .split_at_checked(entry.timestamps_len as usize)
         .ok_or(BlockFault::Points)?;
+    let is_intact = match entry.checksums {
+        Checksums::Block(checksum) => crc32fast::hash(bytes) == checksum,
+        Checksums::Columns {
+            timestamps: expected,
+            values: expected_values,
+        } => crc32fast::hash(timestamps) == expected && crc32fast::hash(values) == expected_values,
+    };
+    if is_intact {
+        Ok((timestamps, values))
+    } else {
+        Err(BlockFault::Checksum)
+    }
+}
+
+fn decode_columns(
+    (timestamps, values): (&[u8], &[u8]),
+    count: usize,
+) -> Result<Columns, BlockFault> {
     let timestamps = decode_timestamps(timestamps, count).map_err(BlockFault::Column)?;
     let values = decode_values(values, count).map_err(BlockFault::Column)?;
     Ok((timestamps, values))

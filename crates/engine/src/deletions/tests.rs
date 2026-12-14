@@ -27,7 +27,10 @@ use super::{
 };
 use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite,
-    checkpoint::{Stage, tests::copy_at_one_moment},
+    checkpoint::{
+        Stage,
+        tests::{copy_at_one_moment, damage_block},
+    },
     logs, repair_logs,
     retention::tests::{
         DAY, HOUR, START, Setup, TestClock, files, key, key_selector, let_it_run, read, wait_until,
@@ -638,6 +641,125 @@ fn statistics_do_not_count_deleted_points() {
     assert_eq!(aggregate(&engine, "cpu", Function::Max), [89.0]);
     assert_eq!(aggregate(&engine, "cpu", Function::Min), [5.0]);
     assert_eq!(aggregate(&engine, "cpu", Function::Count), [84.0]);
+}
+
+/// Returns the answers to queries that can use what segments store about their blocks, and how many blocks
+/// they didn't have to read for that.
+fn answers(engine: &Engine) -> (Vec<String>, u64) {
+    let functions = [
+        Function::Min,
+        Function::Max,
+        Function::Sum,
+        Function::Count,
+        Function::Avg,
+        Function::Rate,
+    ];
+    let aggregates = functions.into_iter().flat_map(|function| {
+        [None, Some(6_000)].map(|bucket_width| {
+            Operation::Aggregate(Aggregation {
+                function,
+                bucket_width,
+                group_by: None,
+            })
+        })
+    });
+    let range = TimeRange::new(0, 1_000_000).unwrap();
+    let mut from_statistics = 0;
+    let operations = [Operation::First(1), Operation::Last(1)];
+    let answers = operations.into_iter().chain(aggregates).map(|operation| {
+        let name = format!("{operation:?}");
+        let query = Query::new(key_selector("cpu"), range, operation).unwrap();
+        let result = engine.query(&query, &Limits::default(), &Cancellation::default());
+        let result = result.unwrap();
+        from_statistics += result.explain.chunks_from_statistics;
+        format!("{name}: {:?}", result.series)
+    });
+    (answers.collect(), from_statistics)
+}
+
+/// What a segment stores about a block must never include deleted points, whether they were deleted before
+/// or after it was written by a merge.
+#[test]
+fn no_aggregate_includes_deleted_points() {
+    // Whole numbers, so the order of additions doesn't matter. The smallest and the largest are deleted.
+    let value = |time: i64| match time {
+        5_000 => -5_000.0,
+        5_001 => 5_000.0,
+        _ => f64::from(i32::try_from(time * 7_919 % 1_009).unwrap()),
+    };
+    let segment =
+        |number: i64| (number * 5_000..(number + 1) * 5_000).map(move |time| (time, value(time)));
+    for is_deleted_first in [true, false] {
+        let directory = tempdir().unwrap();
+        let setup = Setup {
+            segment_points: 5_000,
+            ..setup()
+        };
+        let engine = setup.open(directory.path());
+        let mut model = BTreeMap::new();
+        // Ten batches fill a segment of the first engine.
+        let add = |engine: &Engine, points: Vec<(i64, f64)>| {
+            for points in points.chunks(500) {
+                let records = points
+                    .iter()
+                    .map(|(time, value)| (key("cpu"), Point::new(*time, *value)));
+                engine.write_batch(records.collect::<Vec<_>>()).unwrap();
+            }
+        };
+        // An engine that never had the deleted points has to give the same answers.
+        let check = |engine: &Engine, model: &BTreeMap<i64, f64>| {
+            let directory = tempdir().unwrap();
+            let other = Setup {
+                segment_points: 1_000_000,
+                ..self::setup()
+            };
+            let other = other.open(directory.path());
+            add(
+                &other,
+                model.iter().map(|(time, value)| (*time, *value)).collect(),
+            );
+            let (found, from_statistics) = answers(engine);
+            assert_eq!(
+                found,
+                answers(&other).0,
+                "deleted first: {is_deleted_first}"
+            );
+            from_statistics
+        };
+        let delete_some = |model: &mut BTreeMap<i64, f64>| {
+            // A whole block, parts of two, the end of a segment, and the newest points.
+            for (start, end) in [(0, 4_095), (4_990, 5_009), (9_990, 9_999), (14_990, 20_000)] {
+                delete(&engine, "cpu", (start, end)).unwrap();
+                model.retain(|time, _| !(start..=end).contains(time));
+            }
+        };
+
+        for number in 0..2 {
+            add(&engine, segment(number).collect());
+            model.extend(segment(number));
+        }
+        wait_until("both segments", || engine.disk_segment_count() == 2);
+        assert!(check(&engine, &model) > 0);
+        if is_deleted_first {
+            delete_some(&mut model);
+            check(&engine, &model);
+        }
+        add(&engine, segment(2).collect());
+        model.extend(segment(2));
+        wait_until("a merge", || {
+            engine.metrics().merge_bytes.get() > 0 && engine.disk_segment_count() == 1
+        });
+        assert!(check(&engine, &model) > 0);
+        if !is_deleted_first {
+            delete_some(&mut model);
+            check(&engine, &model);
+        }
+        setup.clock.advance(DUE_AFTER_MS);
+        wait_until_erased(&engine);
+        assert!(check(&engine, &model) > 0);
+        drop(engine);
+        assert!(check(&setup.open(directory.path()), &model) > 0);
+    }
 }
 
 #[test]
@@ -1251,9 +1373,7 @@ fn damage_delays_a_deletion_but_never_undoes_it() {
     write(&engine, "mem", 0..4);
     wait_until("the segments", || engine.disk_segment_count() == 2);
     let first = engine.shared.read_memory().disk()[0].path().to_owned();
-    let mut bytes = fs::read(&first).unwrap();
-    bytes[14] ^= 1;
-    fs::write(&first, bytes).unwrap();
+    damage_block(&first, 0);
 
     delete(&engine, "*cpu", (1, 1)).unwrap();
     delete(&engine, "*mem", (1, 1)).unwrap();
@@ -1366,13 +1486,8 @@ fn a_rewrite_for_a_deletion_keeps_expired_points_that_hide_older_values() {
     write(&engine, "cpu", [old, START - 1, START - 2, START - 3]);
     wait_until("a segment", || engine.disk_segment_count() == 1);
     let first = engine.shared.read_memory().disk()[0].path().to_owned();
-    let damaged = {
-        let mut bytes = fs::read(&first).unwrap();
-        bytes[14] ^= 1;
-        std::mem::replace(&mut bytes, fs::read(&first).unwrap())
-    };
     let intact = fs::read(&first).unwrap();
-    fs::write(&first, damaged).unwrap();
+    damage_block(&first, 0);
     let records = [
         (old, 2.0),
         (START + 1, 2.0),

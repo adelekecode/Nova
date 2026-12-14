@@ -250,6 +250,10 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   as well.
 - **Deleted points stay deleted.** They don't count as lost, and the new segment doesn't have them. The original still
   does.
+- **A query that works doesn't show that a block is intact.** Queries such as `SUM` or `MAX` can often use what the file
+  says about a block without reading it. Only this command reads every block.
+- **There is no way back to an earlier version of Nova after a repair.** `--apply` writes the newest format of segments,
+  which earlier versions refuse to open. If you may want to go back, copy the data directory first.
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.

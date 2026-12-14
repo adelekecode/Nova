@@ -10,7 +10,7 @@ use nova_storage::{
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::{TempDir, tempdir};
 
-use crate::layout::{self, HEADER_BYTES, PLAIN, sample};
+use crate::layout::{self, NEWEST, PLAIN, sample};
 
 /// Writes the list of a backup with these files, as they are now.
 fn list(directory: &Path, files: &[(BackupFile, u32)]) -> Backup {
@@ -80,9 +80,10 @@ fn backup() -> (TempDir, Backup) {
         BackupFile::Manifest,
         &layout::manifest_requiring(7, 5, 9, &[3, 1]),
     );
-    let mut segment = layout::segment(&sample(), &PLAIN);
+    let mut segment = layout::segment(NEWEST, &sample(), &PLAIN);
     write(BackupFile::Segment(3), &segment);
-    segment[HEADER_BYTES + 3] ^= 1;
+    let start = layout::blocks_range(&segment).start;
+    segment[start + 3] ^= 1;
     write(BackupFile::Segment(1), &segment);
     let backup = list(path, &files());
     (directory, backup)

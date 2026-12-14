@@ -92,6 +92,13 @@ Nova has not had a release yet.
 - Numbers with a few decimal places, such as 42.7, and counters take less space on disk. Points of sensors and
   prices need about half to a quarter of what they did. Earlier builds still open the database, but **can't read
   such points**. If you may want to go back, copy the data directory before you upgrade.
+- Segment files have a new format. It stores each name and label once per file, which makes files with many series or few
+  points much smaller, and queries for `SUM`, `AVG`, and `LAST 1` read far fewer points. Existing files stay
+  readable and are converted when they are merged. Earlier builds refuse to open the database soon after the upgrade,
+  and at once after `nova-server repair --apply`.
+  **If you may want to go back, copy the data directory before you upgrade.** The last digits of `SUM` and `AVG` can
+  change when points move to disk or files are merged. Stored points never change.
+  [How much](docs/COMMANDS.md#queries)
 - Small segment files are merged into larger ones in the background, which keeps their number, and the
   memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.

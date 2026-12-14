@@ -8,6 +8,7 @@ pub fn len(value: u64) -> usize {
     (64 - value.leading_zeros()).max(1).div_ceil(7) as usize
 }
 
+/// Appends a value as a variable-length integer.
 pub fn write(mut value: u64, encoded: &mut Vec<u8>) {
     while value >= 0x80 {
         encoded.push(value.to_le_bytes()[0] | 0x80);
@@ -16,7 +17,11 @@ pub fn write(mut value: u64, encoded: &mut Vec<u8>) {
     encoded.push(value.to_le_bytes()[0]);
 }
 
-/// Reads a value and moves `encoded` past it. Only the shortest form of a value is accepted.
+/// Reads a variable-length integer and moves `encoded` past it. Only the shortest form is accepted.
+///
+/// # Errors
+///
+/// Returns [`CodecError::Corrupt`] if there is none, or it doesn't fit.
 pub fn read(encoded: &mut &[u8]) -> Result<u64, CodecError> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {

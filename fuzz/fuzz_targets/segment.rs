@@ -8,50 +8,67 @@ use libfuzzer_sys::fuzz_target;
 use nova_compression::{TimestampCodec, ValueCodec};
 use nova_fuzz::{
     Edits, Input, contents,
-    layout::{self, Columns, HEADER_BYTES, PLAIN, Series, bits, key},
+    layout::{
+        self, Columns, HEADER_FIELDS, PLAIN, SMALLEST, STALE_MARKER, Series, VERSIONS, bits, key,
+        stored_key,
+    },
     write_file,
 };
 use nova_storage::{
     BlockFault, BlockStats, MAX_BLOCK_POINTS, Segment, SegmentReport, SegmentSeries, SegmentStore,
     StorageError, verify_segment,
 };
-use nova_types::{Point, SeriesKey};
+use nova_types::{
+    LabelSet, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, Point, STORED_LABEL_BYTES, SeriesKey, Sum,
+};
 
 const COLUMNS: [Columns; 5] = [
     PLAIN,
     Columns {
         timestamps: |timestamps| TimestampCodec::Delta.encode(timestamps),
         values: |values| ValueCodec::Xor.encode(values),
+        ..SMALLEST
     },
     Columns {
         timestamps: |timestamps| TimestampCodec::DeltaOfDelta.encode(timestamps),
         values: |values| ValueCodec::Runs.encode(values),
+        ..SMALLEST
     },
     Columns {
         timestamps: |timestamps| TimestampCodec::DeltaRuns.encode(timestamps),
         values: |values| ValueCodec::Xor.encode(values),
+        ..SMALLEST
     },
     Columns {
         timestamps: |timestamps| TimestampCodec::DeltaRuns.encode(timestamps),
         values: |values| ValueCodec::Decimal.encode(values),
+        ..SMALLEST
     },
 ];
-/// Length of the entry of one block in the index. It ends with the block's checksum.
-const ENTRY_BYTES: usize = 48;
+
+/// The byte that stands for a series with many blocks.
+const MANY_BLOCKS: u8 = 0x8E;
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
-    let columns = &COLUMNS[usize::from(input.byte()) % COLUMNS.len()];
-    let (block_edits, index_edits) = (input.edits(), input.edits());
+    let choice = usize::from(input.byte());
+    let columns = &COLUMNS[choice % COLUMNS.len()];
+    let version = VERSIONS[choice / 64 % VERSIONS.len()];
+    let edits = [input.edits(), input.edits(), input.edits()];
     let mut range = [input.byte(), input.byte()].map(|byte| i64::from(byte.cast_signed()) * 4);
     // The engine and the query layer refuse ranges that end before they start.
     range.sort_unstable();
     let [start, end] = range;
     let series = series(&mut input);
-    let (segment, is_changed) = encode(&series, columns, &block_edits, &index_edits);
+    let (segment, is_changed) = encode(version, &series, columns, &edits);
     let path = write_file("sample.seg", &segment);
 
-    let is_valid = has_valid_index(&series);
+    // Only version 1 can have no series.
+    let is_valid = has_valid_index(&series)
+        && match version {
+            1 => series.iter().all(|(key, _)| is_accepted_today(key)),
+            _ => !series.is_empty(),
+        };
     match Segment::open(&path) {
         Ok(opened) => {
             assert!(is_changed || is_valid, "{series:?}");
@@ -91,16 +108,35 @@ fn series(input: &mut Input) -> Vec<Series> {
         let choices = input.byte();
         // Mostly the next name, and sometimes the same one again.
         name += u16::from(choices % 16 != 15);
-        let labels: &[_] = match name % 4 {
-            0 => &[],
-            1 => &[("host", "a")],
-            2 => &[("host", "a"), ("region", "são")],
-            _ => &[("host", "b")],
+        let metric = format!("m{:05}", name / 8);
+        let key = match name % 8 {
+            0 => key(&metric, &[]),
+            1 => key(&metric, &[("host", "a")]),
+            2 => key(&metric, &[("host", "a"), ("region", "são")]),
+            3 => key(&metric, &[("host", "b")]),
+            // The rest only fits into version 2, up to the limits that it has.
+            4 => stored_key(&metric, &[("host", "b\n")]),
+            5 => stored_key(&metric, &[("service.name", "\0"), ("é", "\u{85}")]),
+            6 => {
+                let room = MAX_STORED_SERIES_BYTES - metric.len() - "t".len() - STORED_LABEL_BYTES;
+                stored_key(&metric, &[("t", &"x".repeat(room))])
+            }
+            _ => {
+                let names: Vec<_> = (0..MAX_STORED_LABELS).map(|n| format!("u{n:03}")).collect();
+                let labels: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
+                stored_key(&metric, &labels)
+            }
         };
-        let key = key(&format!("m{:05}", name / 4), labels);
         let mut timestamp = i64::from(input.byte().cast_signed());
-        let blocks = (0..(choices >> 4) % 4).map(|_| block(input, &mut timestamp));
-        series.push((key, blocks.collect()));
+        let blocks = if choices == MANY_BLOCKS {
+            // Enough for two pages of the index, which would hardly ever happen otherwise.
+            let times = (0..600).map(|step| timestamp.wrapping_add(step));
+            times.map(|time| vec![Point::new(time, 1.5)]).collect()
+        } else {
+            let blocks = (0..(choices >> 4) % 4).map(|_| block(input, &mut timestamp));
+            blocks.collect()
+        };
+        series.push((key, blocks));
     }
     series
 }
@@ -111,6 +147,7 @@ fn block(input: &mut Input, timestamp: &mut i64) -> Vec<Point> {
     let points = (0..count).map(|_| {
         let value = match input.byte() {
             0xFF => f64::from_bits(input.number()),
+            0x80 => STALE_MARKER,
             small => f64::from(small.cast_signed()) / 4.0,
         };
         let point = Point::new(*timestamp, value);
@@ -135,52 +172,42 @@ fn has_valid_index(series: &[Series]) -> bool {
         })
 }
 
+/// Returns whether clients can send a key, which version 1 depends on.
+fn is_accepted_today(key: &SeriesKey) -> bool {
+    LabelSet::new(key.labels.iter()).is_ok()
+}
+
 fn is_ascending(points: &[Point]) -> bool {
     points.is_sorted_by(|earlier, later| earlier.timestamp < later.timestamp)
 }
 
-/// Encodes a segment with correct checksums for whatever the edits leave. Returns whether they
-/// changed anything.
+/// Encodes a segment with correct checksums for whatever the edits to its blocks, its index, and its
+/// header leave. Returns whether they changed anything.
 fn encode(
+    version: u32,
     series: &[Series],
     columns: &Columns,
-    block_edits: &Edits,
-    index_edits: &Edits,
+    [block_edits, index_edits, header_edits]: &[Edits; 3],
 ) -> (Vec<u8>, bool) {
-    let segment = layout::segment(series, columns);
-    let index_range = layout::index_range(&segment);
-    let mut blocks = segment[HEADER_BYTES..index_range.start].to_vec();
-    let mut index = segment[index_range].to_vec();
-    let mut is_changed = block_edits.apply(&mut blocks);
-
-    let (mut entry, mut block) = (0, 0);
-    for (key, series_blocks) in series {
-        entry += key_bytes(key) + 4;
-        for _ in series_blocks {
-            let field = |start: usize| {
-                let bytes = index[entry + start..]
-                    .first_chunk()
-                    .expect("the entry is complete");
-                u32::from_le_bytes(*bytes) as usize
-            };
-            let len = field(36) + field(40);
-            let checksum = crc32fast::hash(&blocks[block..block + len]);
-            index[entry + 44..entry + ENTRY_BYTES].copy_from_slice(&checksum.to_le_bytes());
-            block += len;
-            entry += ENTRY_BYTES;
-        }
+    let mut blocks = layout::encode_blocks(series, columns);
+    let mut bytes = blocks.concat().concat();
+    let mut is_changed = block_edits.apply(&mut bytes);
+    let mut rest = &bytes[..];
+    for column in blocks.iter_mut().flatten() {
+        let (changed, others) = rest.split_at(column.len());
+        column.copy_from_slice(changed);
+        rest = others;
     }
-    is_changed |= index_edits.apply(&mut index);
-    (layout::assemble(&blocks, &index), is_changed)
-}
-
-/// Returns how much of the index the name and labels of a series take.
-fn key_bytes(key: &SeriesKey) -> usize {
-    let labels = key.labels.iter();
-    let labels: usize = labels
-        .map(|(name, value)| 4 + name.len() + value.len())
-        .sum();
-    2 + key.metric.as_str().len() + 2 + labels
+    let mut segment = layout::segment_with(version, series, &blocks, columns);
+    for section in layout::sections(&segment) {
+        is_changed |= index_edits.apply(&mut segment[section]);
+    }
+    layout::reseal(&mut segment);
+    if version > 1 {
+        is_changed |= header_edits.apply(&mut segment[HEADER_FIELDS]);
+        layout::reseal_header(&mut segment);
+    }
+    (segment, is_changed)
 }
 
 /// Compares every way to read a segment with each other.
@@ -205,7 +232,7 @@ fn check(segment: &Segment, start: i64, end: i64) -> SegmentReport {
             blocks += 1;
             match block.read() {
                 Ok(points) => {
-                    check_stats(&points, stats);
+                    check_stats(&points, &stats);
                     intact += points.len() as u64;
                 }
                 Err(StorageError::DamagedBlock(found)) => {
@@ -243,6 +270,17 @@ fn check_stats(points: &[Point], stats: &BlockStats) {
         _ => (0x7FF8_0000_0000_0000, 0x7FF8_0000_0000_0000),
     };
     assert_eq!((stats.min.to_bits(), stats.max.to_bits()), expected);
+
+    let is_marker = |point: &&Point| point.value.to_bits() == STALE_MARKER.to_bits();
+    let markers = points.iter().filter(is_marker).count();
+    let is_count = |found: u32| found as usize == markers;
+    assert!(stats.markers.is_none_or(is_count));
+    let mut sum = Sum::default();
+    let values = points.iter().filter(|point| !is_marker(point));
+    sum.extend(values.map(|point| point.value));
+    let is_sum = |found: f64| found.to_bits() == sum.value().to_bits();
+    let is_last = |found: f64| found.to_bits() == points[points.len() - 1].value.to_bits();
+    assert!(stats.sum.is_none_or(is_sum) && stats.last.is_none_or(is_last));
 }
 
 /// Reading a range must give the same points as reading the whole blocks and leaving out the rest.

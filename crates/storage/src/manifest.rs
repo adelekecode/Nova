@@ -153,13 +153,9 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
-    let has_required_files = header[4..8] == VERSION_WITH_REQUIRED_FILES.to_le_bytes();
-    let version = if has_required_files {
-        VERSION_WITH_REQUIRED_FILES
-    } else {
-        VERSION
-    };
-    format::check_header(path, *header, MAGIC, version)?;
+    let versions = [VERSION, VERSION_WITH_REQUIRED_FILES];
+    let version = format::check_header(path, *header, MAGIC, &versions)?;
+    let has_required_files = version == VERSION_WITH_REQUIRED_FILES;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;

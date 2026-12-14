@@ -1,7 +1,7 @@
 //! Each rule in `docs/rfcs/0002-query-semantics.md`, with the values worked out by hand.
 
 use nova_query::{Aggregation, Function, Operation, Query, QueryError, TimeRange};
-use nova_types::{LabelMatcher, MatchKind, Selector};
+use nova_types::{LabelMatcher, MatchKind, Selector, SeriesKey};
 
 use crate::support::{
     TestChunk, TestSource, aggregation, grouped, key, only_points, pairs, printed, query, run,
@@ -304,6 +304,29 @@ fn groups_combine_series_by_the_labels_they_have() {
         groups(Function::Max, None, &["region", "host"])[0],
         (key(&[("host", "a"), ("region", "eu")]), vec![(0, 3.0)])
     );
+}
+
+/// Segments can have names that clients can't send yet. Grouping takes some of their labels.
+#[test]
+fn series_with_longer_names_can_be_grouped() {
+    let long = "x".repeat(10_000);
+    let stored = |labels: &[(&str, &str)]| SeriesKey::from_stored("requests", labels).unwrap();
+    let chunk = || vec![TestChunk::new(&[(1, 2.0)])];
+    let source = TestSource::new(vec![
+        (stored(&[("a.b", "1"), ("host", &long)]), chunk()),
+        (stored(&[("a.b", "2"), ("host", &long)]), chunk()),
+        (stored(&[("a.b", "2"), ("host", "two\nlines")]), chunk()),
+    ]);
+    let query = query((0, 9), grouped(Function::Sum, None, &["host"]));
+    let found = run(&query, &source).series.into_iter();
+    let found: Vec<_> = found
+        .map(|series| (series.key, pairs(&series.points)))
+        .collect();
+    let expected = [
+        (stored(&[("host", "two\nlines")]), vec![(0, 2.0)]),
+        (stored(&[("host", &long)]), vec![(0, 4.0)]),
+    ];
+    assert_eq!(found, expected);
 }
 
 #[test]

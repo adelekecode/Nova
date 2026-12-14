@@ -231,7 +231,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<(Vec<StoredDescription>, usize), 
     let (header, _) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to hold descriptions"))?;
-    format::check_header(path, *header, MAGIC, VERSION)?;
+    format::check_header(path, *header, MAGIC, &[VERSION])?;
     let mut descriptions = Vec::new();
     let mut position = HEADER_BYTES;
     while position < bytes.len() {

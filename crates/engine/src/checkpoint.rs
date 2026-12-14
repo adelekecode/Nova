@@ -1158,7 +1158,7 @@ pub mod tests {
     use proptest::prelude::*;
     use tempfile::{TempDir, tempdir};
 
-    use super::Stage;
+    use super::{DiskSegment, Stage};
     use crate::{
         Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, inspect_logs, logs,
         repair_logs,
@@ -1194,6 +1194,18 @@ pub mod tests {
             },
             ..EngineLimits::default()
         }
+    }
+
+    /// Flips a bit in one block of the first series of a segment. The format says where the block is, so a
+    /// test never damages something else by mistake.
+    pub fn damage_block(path: &Path, block: usize) {
+        let segment = DiskSegment::open(path).unwrap();
+        let series = segment.series().next().unwrap();
+        let found = series.blocks(i64::MIN, i64::MAX).nth(block).unwrap();
+        let position = usize::try_from(found.file_range().start).unwrap();
+        let mut bytes = fs::read(path).unwrap();
+        bytes[position] ^= 1;
+        fs::write(path, bytes).unwrap();
     }
 
     pub fn hook(call: impl Fn(Stage) -> std::io::Result<()> + Send + Sync + 'static) -> Hook {
@@ -1828,10 +1840,8 @@ pub mod tests {
             }
         }
         let first = engine.shared.read_memory().disk()[0].path().to_owned();
-        let mut bytes = fs::read(&first).unwrap();
-        // The first block follows the 12-byte header. Series are sorted, so it belongs to `cpu`.
-        bytes[14] ^= 1;
-        fs::write(&first, bytes).unwrap();
+        // Series are sorted, so the block belongs to `cpu`.
+        damage_block(&first, 0);
 
         // Merging leaves the damaged segment alone, and the others are still merged.
         for operation in operations().iter().skip(2).cycle().take(20) {

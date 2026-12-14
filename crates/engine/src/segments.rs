@@ -44,8 +44,8 @@ pub struct SegmentInspection {
 
 /// Reads every live segment of a closed database and finds what is damaged, without changing anything.
 ///
-/// Points that were deleted or have expired don't count as lost. This uses the stored limits of series, the stored rules, and
-/// `retention` for series that have neither.
+/// Points that were deleted or have expired don't count as lost. This uses the stored limits of series, the
+/// stored rules, and `retention` for series that have neither.
 ///
 /// # Errors
 ///
@@ -126,7 +126,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{SegmentInspection, inspect_segments, list_segments};
-    use crate::{Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME, system_time};
+    use crate::{
+        Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME, checkpoint::tests::damage_block,
+        system_time,
+    };
 
     const FOREVER: Retention = Retention::FOREVER;
 
@@ -152,14 +155,7 @@ mod tests {
         assert_eq!(engine.range(&cpu(), range.0, range.1).unwrap(), newest);
         drop(engine);
         for segment in list_segments(directory.path()).unwrap() {
-            let mut contents = fs::read(&segment.path).unwrap();
-            let opened = segment.segment.unwrap();
-            let blocks = opened.get(&cpu()).unwrap().blocks(i64::MIN, i64::MAX);
-            // The third one follows the 12-byte header and the first two.
-            let before: u64 = blocks.take(2).map(|block| block.file_bytes()).sum();
-            let position = usize::try_from(before).unwrap() + 14;
-            contents[position] ^= 1;
-            fs::write(&segment.path, contents).unwrap();
+            damage_block(&segment.path, 2);
         }
         let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         let lost = &inspection.segments()[1].result.as_ref().unwrap().lost[0];
@@ -224,10 +220,8 @@ mod tests {
         add_segment(directory.path(), &[(2, 20.0), (3, 30.0)]);
         add_segment(directory.path(), &[(4, 40.0)]);
         let path = list_segments(directory.path()).unwrap()[1].path.clone();
-        let mut damaged = fs::read(&path).unwrap();
-        // The only block follows the 12-byte header.
-        damaged[14] ^= 1;
-        fs::write(&path, &damaged).unwrap();
+        damage_block(&path, 0);
+        let damaged = fs::read(&path).unwrap();
         let read = || {
             let engine = Engine::open(directory.path()).unwrap();
             engine.range(&cpu(), 0, 10)
@@ -256,9 +250,7 @@ mod tests {
         add_segment(directory.path(), &[(1, 1.0), (recent, 2.0)]);
         add_segment(directory.path(), &[(1, 3.0), (2, 4.0)]);
         for segment in list_segments(directory.path()).unwrap() {
-            let mut contents = fs::read(&segment.path).unwrap();
-            contents[14] ^= 1;
-            fs::write(&segment.path, contents).unwrap();
+            damage_block(&segment.path, 0);
         }
         let spans = |retention| -> Vec<_> {
             let inspection = inspect_segments(directory.path(), retention).unwrap();
@@ -308,9 +300,7 @@ mod tests {
         drop(engine);
         add_segment(directory.path(), &[(1, 1.0)]);
         let path = list_segments(directory.path()).unwrap()[0].path.clone();
-        let mut damaged = fs::read(&path).unwrap();
-        damaged[14] ^= 1;
-        fs::write(&path, &damaged).unwrap();
+        damage_block(&path, 0);
         // An incomplete end, which the next start removes, but not a check.
         let descriptions = directory.path().join("DESCRIPTIONS");
         let mut stored = fs::read(&descriptions).unwrap();
