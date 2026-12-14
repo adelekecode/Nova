@@ -6,7 +6,7 @@ use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, add_options, did_you_mean,
+    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options, did_you_mean,
     load_config, settings,
 };
 
@@ -69,7 +69,9 @@ fn load_all(
     if let Some(file) = file {
         std::fs::write(&path, file).unwrap();
     }
-    let program = add_options(Command::new("test").no_binary_name(true));
+    let program = Command::new("test").no_binary_name(true);
+    let program = program.subcommands(["check-config", "other"].map(Command::new));
+    let program = add_options(program);
     let options = program.try_get_matches_from(options)?;
     let variables = variables.iter();
     let variables = variables.map(|(name, value)| (name.into(), value.into()));
@@ -204,6 +206,105 @@ fn values_can_be_written_in_the_usual_ways() {
 }
 
 #[test]
+fn sizes_can_have_a_unit() {
+    let bytes = |config: ServerConfig| config.engine.limits.memory.total_bytes;
+    for (text, expected) in [
+        ("1000", 1_000),
+        ("64KiB", 65_536),
+        ("3MiB", 3 << 20),
+        ("2 GiB", 2 << 30),
+        ("1kb", 1_000),
+        ("5MB", 5_000_000),
+        ("1GB", 1_000_000_000),
+    ] {
+        let file = format!("max_memory_bytes = {text:?}");
+        assert_eq!(bytes(load(Some(&file), &[], &[]).unwrap()), expected);
+        let variable = [("NOVA_MAX_MEMORY_BYTES", text)];
+        assert_eq!(bytes(load(None, &variable, &[]).unwrap()), expected);
+        let options = ["--max-memory-bytes", text];
+        assert_eq!(bytes(load(None, &[], &options).unwrap()), expected);
+    }
+    for text in [
+        "",
+        "GiB",
+        "1G",
+        "1g",
+        "1 B",
+        "-1KB",
+        "1.5GiB",
+        "1  KB",
+        " 1KB",
+        "1KB ",
+        "1_0KB",
+        "1KBKB",
+        "99999999999GiB",
+    ] {
+        let option = format!("--max-memory-bytes={text}");
+        let file = format!("max_memory_bytes = {text:?}");
+        for result in [load(None, &[], &[&option]), load(Some(&file), &[], &[])] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("also with a unit: KiB, MiB"), "{error}");
+        }
+    }
+    // The number is what counts for the checks.
+    assert!(load(None, &[], &["--max-request-bytes", "0KiB"]).is_err());
+    // Other numbers have no units.
+    assert!(load(None, &[], &["--max-series", "1KB"]).is_err());
+    assert!(load(Some("max_series = \"1\""), &[], &[]).is_err());
+}
+
+#[test]
+fn paths_can_start_in_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let variables = [("HOME", home.path().to_str().unwrap())];
+    let path = |path: &str| {
+        let options = ["--data-dir", path, "--password-file", path];
+        let config = load(None, &variables, &options).unwrap();
+        assert_eq!(config.password_file.as_ref(), Some(&config.data_dir));
+        config.data_dir
+    };
+    assert_eq!(path("~/nova/data"), home.path().join("nova/data"));
+    assert_eq!(path("~"), home.path());
+    for other in ["./~/nova", "a/~", "~other/nova", "/a"] {
+        assert_eq!(path(other), PathBuf::from(other));
+    }
+    // The file can be there as well.
+    std::fs::write(home.path().join("nova.toml"), "data_dir = \"~/a\"").unwrap();
+    let options = add_options(Command::new("test")).get_matches_from(["test"]);
+    let variables = variables.map(|(name, value)| (name.into(), value.into()));
+    let file = Some("~/nova.toml".as_ref());
+    let (config, _) = load_config(file, &variables.into(), &options).unwrap();
+    assert_eq!(config.data_dir, home.path().join("a"));
+}
+
+/// Whoever runs it adds its name to a command that works, wherever that is easiest.
+#[test]
+fn every_option_can_follow_check_config() {
+    for (setting, other, value, change) in SETTINGS {
+        let mut expected = ServerConfig::default();
+        change(&mut expected);
+        let (_, option) = names(setting);
+        let is_switch = value == "true";
+        let after = if is_switch {
+            vec!["check-config", &option]
+        } else {
+            vec!["check-config", &option, value]
+        };
+        assert_eq!(load(None, &[], &after).unwrap(), expected, "{setting}");
+        if !is_switch {
+            let both = [&[&*option, other][..], &after].concat();
+            assert_eq!(load(None, &[], &both).unwrap(), expected, "{setting}");
+        }
+    }
+    let wrong = ["check-config", "--max-connections", "0"];
+    let error = load(None, &[], &wrong).unwrap_err().to_string();
+    assert_eq!(error.lines().count(), 1, "{error}");
+    // Options that have no effect on the others stay errors.
+    assert!(load(None, &[], &["other", "--max-series", "1"]).is_err());
+    assert!(load(None, &[], &["other", "--data-dir", "/a"]).is_ok());
+}
+
+#[test]
 fn values_that_cannot_work_are_refused() {
     let file = "max_connections = 0\nno_banner = \"true\"\nlisten = 7422\n\nmax_conections = 5";
     let variables = [
@@ -229,10 +330,10 @@ NOVA_DATA_DIR must be a path
 NOVA_DURABILITY must be always, group, or unsafe
 NOVA_MAX_SERIES must be a whole number
 --retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y
---max-memory-bytes must be a whole number
+--max-memory-bytes must be a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB
 --max-unsynced-ms must be a whole number of at least 1
 max_connections in line 1 of nova.toml must be a whole number of at least 1
-NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5";
+NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB";
     // Without the directory, which is another one each time.
     let error = format!("{error:#}");
     let words = error
@@ -368,7 +469,15 @@ fn the_documentation_has_every_setting() {
     let mut defaults = ServerConfig::default();
     for setting in settings() {
         let (name, values, help) = (setting.name, setting.values(), setting.help);
-        let default = setting.field.show(&mut defaults);
+        let mut default = setting.field.show(&mut defaults);
+        if setting.is_size
+            && let Ok(bytes) = default.parse::<u64>()
+        {
+            // The largest one that has no fraction.
+            let units = UNITS.iter().filter(|(_, size)| bytes.is_multiple_of(*size));
+            let (unit, size) = units.max_by_key(|(_, size)| size).unwrap();
+            default = format!("{}{unit}", bytes / size);
+        }
         // Between these marks, it would look like something that one can write.
         let mark = if default == "not set" { "" } else { "`" };
         let _ = writeln!(

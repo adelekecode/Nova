@@ -94,6 +94,13 @@ fn settings_can_be_checked_without_starting() {
     );
     assert!(text.ends_with(good) && !text.contains("hunter2"), "{text}");
 
+    let output = run(
+        &data,
+        &[],
+        &["check-config", "--max-memory-bytes=1GiB", "--no-banner"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+
     for (contents, variables, expected) in [
         (
             "max_connections = 0",
@@ -136,6 +143,27 @@ fn settings_can_be_checked_without_starting() {
             "{text}"
         );
     }
+}
+
+/// Earlier versions created a directory with this name in the working directory.
+#[test]
+fn data_in_a_directory_with_the_name_of_home_is_not_lost() {
+    let directory = tempdir().unwrap();
+    let check = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_nova-server"))
+            .env_clear()
+            .env("HOME", directory.path().join("home"))
+            .args(["check-config", "--data-dir", "~/data"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        (output.status.code(), text(&output))
+    };
+    assert_eq!(check().0, Some(0));
+    std::fs::create_dir_all(directory.path().join("~/data")).unwrap();
+    let (code, text) = check();
+    assert_eq!(code, Some(1));
+    assert!(text.contains("--data-dir starts with ~"), "{text}");
 }
 
 #[test]

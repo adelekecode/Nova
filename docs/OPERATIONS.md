@@ -245,6 +245,7 @@ listen = "127.0.0.1:7422"
 data_dir = "/var/lib/nova"
 retention = "30d"
 max_series = 2_000_000
+max_memory_bytes = "4GiB"
 ```
 
 Start the server with `--config nova.toml`, or set `NOVA_CONFIG` to the path. The server creates the directory in
@@ -254,6 +255,23 @@ The names of environment variables and options follow from those in the file: `m
 `--max-series`. **Options win over environment variables, which win over the file.** In environment variables, `true`
 and `false` can also be `1` and `0`, `yes` and `no`, or `on` and `off`. As options, they have no value: `--no-banner`
 turns the setting on.
+
+Settings that count bytes can have a unit, in upper or lower case. In a file, they need quotes then. Numbers without a
+unit are bytes:
+
+| Unit | Bytes | Unit | Bytes |
+| --- | --- | --- | --- |
+| `KiB` | 1024 | `KB` | 1000 |
+| `MiB` | 1024² = 1,048,576 | `MB` | 1000² = 1,000,000 |
+| `GiB` | 1024³ = 1,073,741,824 | `GB` | 1000³ = 1,000,000,000 |
+
+In the configuration of Redis, `1gb` is what Nova calls `1GiB`, and `1g` is what Nova calls `1GB`. Nova doesn't accept a
+single letter.
+
+`~/` at the start of a path stands for the home directory of the user that runs the server. Other names after `~`, as in
+`~nova/data`, have no special meaning. Nova didn't know `~` before and created a directory with that name in the
+directory it was started in. If it finds one, it doesn't start, so that nobody uses an empty database by mistake. Rename
+the directory, or write `./~/` to use it.
 
 | Setting | Default | Values | Meaning |
 | --- | --- | --- | --- |
@@ -266,22 +284,22 @@ turns the setting on.
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
-| `warn_free_disk_bytes` | `automatic` | a whole number | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
-| `min_free_disk_bytes` | `automatic` | a whole number | Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk |
+| `warn_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
+| `min_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk |
 | `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
-| `max_request_bytes` | `262144` | a whole number of at least 5 | Maximum accepted request line length, in bytes |
+| `max_request_bytes` | `256KiB` | a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
 | `max_series` | `1000000` | a whole number | Maximum number of series. Writes that would create more are refused |
 | `max_series_per_metric` | `100000` | a whole number | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number | Maximum number of distinct values of one label name |
-| `max_memory_bytes` | `1073741824` | a whole number | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached |
+| `max_memory_bytes` | `1GiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached |
 | `max_segment_points` | `1000000` | a whole number | Points after which a memory segment moves to disk |
-| `max_segment_bytes` | `67108864` | a whole number | Bytes after which a memory segment moves to disk |
+| `max_segment_bytes` | `64MiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
 | `max_concurrent_queries` | `4` | a whole number | Maximum number of queries that run at once. Others wait |
 | `max_query_series` | `10000` | a whole number | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number | Maximum number of points one query can return |
-| `max_query_memory_bytes` | `268435456` | a whole number | Approximate bytes of memory one query can use |
+| `max_query_memory_bytes` | `256MiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use |
 | `query_timeout_ms` | `30000` | a whole number | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
@@ -304,5 +322,5 @@ cargo run --release -p nova-server -- check-config --config nova.toml
 This does everything that the server does before it opens the database, such as reading the password and looking up the
 addresses. So run it on the same machine, as the same user, and with the same environment variables. It changes nothing,
 also works while the server runs, and doesn't look at the database or at whether an address is in use. It exits with 0 if
-the settings are valid, even if there are warnings, and with 1 if not. Most options have to come before the word
-`check-config`, as in `nova-server --listen 127.0.0.1:7500 check-config`.
+the settings are valid, even if there are warnings, and with 1 if not. Options can be before or after the word
+`check-config`.
