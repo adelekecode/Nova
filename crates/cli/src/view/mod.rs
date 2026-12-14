@@ -55,8 +55,8 @@ impl View {
         match name.to_ascii_uppercase().as_str() {
             "CHART" => Some(parse_chart(arguments, now)),
             "LIVE" => Some(parse_live(arguments)),
+            // With anything after it, it is a question for the server.
             "TOP" if arguments.is_empty() => Some(Ok(Self::Top)),
-            "TOP" => Some(Err(anyhow::anyhow!("usage: TOP"))),
             "LATENCY" => Some(parse_latency(arguments)),
             _ => None,
         }
@@ -268,6 +268,7 @@ mod tests {
             assert_eq!(parse(command), Some(Ok(expected)), "{command}");
         }
         assert_eq!(parse("QUERY cpu 1 2"), None);
+        assert_eq!(parse("TOP METRICS"), None);
     }
 
     #[test]
@@ -279,7 +280,6 @@ mod tests {
             ("CHART cpu{ 1 2", ""),
             ("LIVE", "usage: LIVE"),
             ("LIVE cpu 0s", "longer than 0"),
-            ("TOP 5", "usage: TOP"),
             ("LATENCY 0s", "usage: LATENCY"),
             ("LATENCY 5", "usage: LATENCY"),
         ] {

@@ -17,8 +17,8 @@ use std::{
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind,
-    MetricName, Retention, Selector, SeriesKey,
+    Counted, InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
+    MatchKind, MetricName, NameKind, Retention, Selector, SeriesKey,
 };
 use tracing::warn;
 
@@ -91,11 +91,29 @@ struct State {
     /// In order, like labels and their values, so that they can be listed in parts. Nothing is ever removed
     /// from these lists, so a position in one keeps its meaning.
     by_metric: BTreeMap<MetricName, Vec<Arc<SeriesKey>>>,
-    by_label: BTreeMap<String, BTreeMap<String, Vec<Arc<SeriesKey>>>>,
+    by_label: BTreeMap<String, DescribedLabel>,
     /// The shortest limit of any.
     shortest: Retention,
     /// Roughly how much memory all of them use.
     bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct DescribedLabel {
+    values: BTreeMap<String, DescribedValue>,
+    /// How many series have the label from their description. Others in the list have it in their key, so
+    /// that the index counts them when they have points.
+    series: usize,
+    /// How many values are in some description.
+    described_values: usize,
+}
+
+#[derive(Debug, Default)]
+struct DescribedValue {
+    /// All described series with the value, whether it is in their key or their description.
+    list: Vec<Arc<SeriesKey>>,
+    /// How many of them have it from their description.
+    series: usize,
 }
 
 impl Descriptions {
@@ -188,7 +206,7 @@ impl Descriptions {
                 } else if count + accepted.len() >= self.max_series || bytes >= self.max_bytes {
                     Err(EngineError::DescriptionLimit)
                 } else {
-                    bytes += memory_bytes(&series, &description);
+                    bytes += description_bytes(&series, &description);
                     names.insert(series.clone());
                     accepted.push((results.len(), series, description));
                     Ok(())
@@ -286,23 +304,39 @@ impl Descriptions {
         })
     }
 
-    /// Returns up to `limit` metrics of described series in ascending order, starting after a name.
-    pub fn metrics_after(&self, after: Option<&str>, limit: usize) -> Vec<String> {
-        names_after(&self.read().by_metric, after, limit)
-    }
-
-    /// Returns up to `limit` names of labels of described series, like
-    /// [`metrics_after`](Self::metrics_after).
-    pub fn labels_after(&self, after: Option<&str>, limit: usize) -> Vec<String> {
-        names_after(&self.read().by_label, after, limit)
-    }
-
-    /// Returns up to `limit` values of a label of described series, like
-    /// [`metrics_after`](Self::metrics_after).
-    pub fn values_after(&self, label: &str, after: Option<&str>, limit: usize) -> Vec<String> {
+    /// Returns up to `limit` names of described series in ascending order, starting after one of them.
+    ///
+    /// The numbers only count what is in descriptions. They are 0 for names that are only in the keys.
+    pub fn names_after(&self, kind: &NameKind, after: Option<&str>, limit: usize) -> Vec<Counted> {
         let state = self.read();
-        let values = state.by_label.get(label);
-        values.map_or_else(Vec::new, |values| names_after(values, after, limit))
+        match kind {
+            NameKind::Metric => names_after(&state.by_metric, after, limit, |_| (0, 0)),
+            NameKind::Label => names_after(&state.by_label, after, limit, DescribedLabel::count),
+            NameKind::ValueOf(label) => state.by_label.get(label).map_or_else(Vec::new, |label| {
+                names_after(&label.values, after, limit, |value| (value.series, 0))
+            }),
+        }
+    }
+
+    /// Adds what is in descriptions to the numbers of names.
+    pub fn count(&self, kind: &NameKind, names: &mut [Counted]) {
+        let state = self.read();
+        for counted in names {
+            let (series, values) = match kind {
+                NameKind::Metric => (0, 0),
+                NameKind::Label => {
+                    let label = state.by_label.get(&counted.name);
+                    label.map_or((0, 0), DescribedLabel::count)
+                }
+                NameKind::ValueOf(label) => {
+                    let label = state.by_label.get(label);
+                    let value = label.and_then(|label| label.values.get(&counted.name));
+                    value.map_or((0, 0), |value| (value.series, 0))
+                }
+            };
+            counted.series += series;
+            counted.values += values;
+        }
     }
 
     /// Returns up to `limit` described series, starting at a position. All that satisfy the selector are at
@@ -319,7 +353,8 @@ impl Descriptions {
         let list = match conditions.find(|matcher| matcher.kind == MatchKind::Equal) {
             Some(matcher) => {
                 let values = state.by_label.get(&matcher.name);
-                values.and_then(|values| values.get(&matcher.value))
+                let value = values.and_then(|label| label.values.get(&matcher.value));
+                value.map(|value| &value.list)
             }
             None => state.by_metric.get(&selector.metric),
         };
@@ -338,12 +373,25 @@ fn names_after<K: Borrow<str> + Ord, V>(
     names: &BTreeMap<K, V>,
     after: Option<&str>,
     limit: usize,
-) -> Vec<String> {
+    count: impl Fn(&V) -> (usize, usize),
+) -> Vec<Counted> {
     let after = after.map_or(Unbounded, Excluded);
     let following = names.range::<str, _>((after, Unbounded)).take(limit);
-    following
-        .map(|(name, _)| name.borrow().to_owned())
-        .collect()
+    let counted = following.map(|(name, entry)| {
+        let (series, values) = count(entry);
+        Counted {
+            name: name.borrow().to_owned(),
+            series,
+            values,
+        }
+    });
+    counted.collect()
+}
+
+impl DescribedLabel {
+    const fn count(&self) -> (usize, usize) {
+        (self.series, self.described_values)
+    }
 }
 
 impl State {
@@ -366,8 +414,8 @@ impl State {
     fn with_label(&self, name: &str, value: &str) -> &[Arc<SeriesKey>] {
         let values = self.by_label.get(name);
         values
-            .and_then(|values| values.get(value))
-            .map_or(&[], Vec::as_slice)
+            .and_then(|label| label.values.get(value))
+            .map_or(&[], |value| value.list.as_slice())
     }
 
     /// Adds a description. If there is one for the series already, that stays.
@@ -376,26 +424,32 @@ impl State {
         let Entry::Vacant(entry) = self.by_series.entry(Arc::clone(&series)) else {
             return;
         };
-        self.bytes += memory_bytes(&series, &description);
+        self.bytes += description_bytes(&series, &description);
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));
         let same_metric = self.by_metric.entry(series.metric.clone());
         same_metric.or_default().push(Arc::clone(&series));
         // The index only knows the labels of series that have points.
+        let in_key = series.labels.iter().map(|label| (label, false));
         let described = description.labels.iter();
-        let described = described.map(|(name, value)| (name.as_str(), value.as_str()));
-        for (name, value) in series.labels.iter().chain(described) {
-            let values = self.by_label.entry(name.to_owned()).or_default();
-            let series = Arc::clone(&series);
-            values.entry(value.to_owned()).or_default().push(series);
+        let described = described.map(|(name, value)| ((name.as_str(), value.as_str()), true));
+        for ((name, value), is_described) in in_key.chain(described) {
+            let label = self.by_label.entry(name.to_owned()).or_default();
+            let value = label.values.entry(value.to_owned()).or_default();
+            value.list.push(Arc::clone(&series));
+            if is_described {
+                label.series += 1;
+                label.described_values += usize::from(value.series == 0);
+                value.series += 1;
+            }
         }
         entry.insert(Arc::new(description));
     }
 }
 
 /// Estimates the memory that the description of a series takes, in bytes.
-fn memory_bytes(series: &SeriesKey, description: &Description) -> usize {
+pub fn description_bytes(series: &SeriesKey, description: &Description) -> usize {
     // The text of all labels exists twice: with the series or its description, and where series are found by
     // their labels. Every label also has an entry in a list there, and perhaps in a map.
     let length = |(name, value): (&str, &str)| name.len() + value.len();

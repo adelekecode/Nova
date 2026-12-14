@@ -1,12 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use nova_query::{Cancellation, Limits};
-use nova_types::{Listed, Point, Selector, SeriesKey};
+use nova_types::{Counted, Listed, NameKind, Point, Selector, SeriesKey};
 use proptest::{collection::vec, option, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
-use super::{Names, PER_PART};
-use crate::{Description, Engine, PreparedWrite};
+use super::{MemoryUse, Names, PER_PART};
+use crate::{Description, Engine, EngineLimits, MemoryLimits, PreparedWrite};
 
 fn engine() -> (Engine, TempDir) {
     let directory = tempdir().unwrap();
@@ -158,6 +161,17 @@ fn the_limits_of_queries_apply() {
     };
     let (running, stopped) = (Cancellation::new(), Cancellation::new());
     stopped.cancel();
+    let largest = |max_memory_bytes| {
+        let limits = Limits {
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let kind = NameKind::ValueOf("host".to_owned());
+        let found = engine.largest(&kind, 10, &limits, &running);
+        found.map_err(|error| error.code())
+    };
+    assert_eq!(largest(1_000).map(|names: Vec<Counted>| names.len()), Ok(2));
+    assert_eq!(largest(60), Err("MEMORY_LIMIT"));
     for listed in [values("host", None), Listed::Series(selector("cpu"))] {
         assert!(code(&listed, 1_000, &running).is_ok());
         assert_eq!(code(&listed, 40, &running), Err("MEMORY_LIMIT"));
@@ -165,6 +179,135 @@ fn the_limits_of_queries_apply() {
     }
     let broken = Listed::Labels(Some(selector(r#"cpu{host=~"("}"#)));
     assert_eq!(code(&broken, 1_000, &running), Err("INVALID_REGEX"));
+}
+
+fn largest(engine: &Engine, kind: &NameKind, limit: usize) -> Vec<(String, usize, usize)> {
+    let found = engine.largest(kind, limit, &Limits::default(), &Cancellation::new());
+    let found = found.unwrap().into_iter();
+    let found = found.map(|name| (name.name, name.series, name.values));
+    found.collect()
+}
+
+#[test]
+fn the_largest_names_come_first() {
+    let (engine, _directory) = engine();
+    // `m0` has one series, `m1` two, and so on. That is more than one part of everything.
+    let count = PER_PART + 20;
+    for metric in 0..count {
+        let points = (0..=metric).map(|pod| {
+            let series = format!(r#"m{metric}{{pod="{pod}",zone="z{}"}}"#, pod % 3);
+            (key(&series), Point::new(1, 1.0))
+        });
+        for points in points.collect::<Vec<_>>().chunks(100) {
+            let write = PreparedWrite::batch(points.iter().cloned()).unwrap();
+            engine.commit(vec![write]).unwrap();
+        }
+    }
+    for series in ["m0", "x", "y"] {
+        let labels = describe(&[("zone", "z0"), ("room", series)]);
+        assert!(engine.create_series(key(series), labels).is_ok());
+    }
+
+    let owned = |names: &[(&str, usize, usize)]| {
+        let names = names.iter();
+        let names = names.map(|&(name, series, values)| (name.to_owned(), series, values));
+        names.collect::<Vec<_>>()
+    };
+    let metric = |number: usize| (format!("m{}", number - 1), number, 0);
+    let expected: Vec<_> = (count - 2..=count).rev().map(metric).collect();
+    assert_eq!(largest(&engine, &NameKind::Metric, 3), expected);
+    // Series without points don't count.
+    assert_eq!(largest(&engine, &NameKind::Metric, usize::MAX).len(), count);
+
+    let total = count * (count + 1) / 2;
+    assert_eq!(
+        largest(&engine, &NameKind::Label, 10),
+        owned(&[
+            ("zone", total + 3, 4),
+            ("pod", total, count),
+            ("room", 3, 3)
+        ])
+    );
+    let zones = largest(&engine, &NameKind::ValueOf("zone".to_owned()), 2);
+    assert_eq!(zones[0].0, "z0");
+    assert_eq!(zones.len(), 2);
+    let pods = NameKind::ValueOf("pod".to_owned());
+    assert_eq!(largest(&engine, &pods, 1), owned(&[("0", count, 0)]));
+    let rooms = NameKind::ValueOf("room".to_owned());
+    assert_eq!(
+        largest(&engine, &rooms, 2),
+        owned(&[("m0", 1, 0), ("x", 1, 0)])
+    );
+}
+
+#[test]
+fn memory_is_divided_among_series() {
+    let directory = tempdir().unwrap();
+    let limits = EngineLimits {
+        memory: MemoryLimits {
+            segment_points: 5_000,
+            ..MemoryLimits::default()
+        },
+        ..EngineLimits::default()
+    };
+    let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+    let hosts = PER_PART + 50;
+    let series = |host: usize| {
+        let metric = if host < 10 { "cpu" } else { "mem" };
+        key(&format!(r#"{metric}{{host="web-{host}"}}"#))
+    };
+    for time in 0..40 {
+        let points = (0..hosts).map(|host| (series(host), Point::new(time, 1.0)));
+        for points in points.collect::<Vec<_>>().chunks(200) {
+            let write = PreparedWrite::batch(points.iter().cloned()).unwrap();
+            engine.commit(vec![write]).unwrap();
+        }
+    }
+    engine.flush().unwrap();
+    engine
+        .create_series(key("cpu"), describe(&[("room", "hall")]))
+        .unwrap();
+    let use_of = |selector: Option<&str>| {
+        let selector = selector.map(|text| text.parse().unwrap());
+        let (limits, cancellation) = (Limits::default(), Cancellation::new());
+        let found = engine.memory_use(selector.as_ref(), &limits, &cancellation);
+        found.unwrap()
+    };
+
+    let (cpu, mem, all) = (use_of(Some("cpu")), use_of(Some("mem")), use_of(None));
+    assert_eq!(
+        (cpu.series, mem.series, all.series),
+        (11, hosts - 10, hosts)
+    );
+    assert!(all.point_bytes > 0 && all.segment_index_bytes > 0);
+    for (part, whole) in [
+        (cpu.index_bytes + mem.index_bytes, all.index_bytes),
+        (cpu.point_bytes + mem.point_bytes, all.point_bytes),
+    ] {
+        assert!(
+            (whole / 2..=whole * 3 / 2).contains(&part),
+            "{part} of {whole}"
+        );
+    }
+    assert_eq!(
+        cpu.segment_index_bytes + mem.segment_index_bytes,
+        all.segment_index_bytes
+    );
+    assert_eq!(cpu.description_bytes, all.description_bytes);
+    let memory = all.index_bytes + all.point_bytes + all.segment_index_bytes;
+    assert_eq!(memory + all.description_bytes, engine.memory_bytes());
+
+    let one = use_of(Some(r#"cpu{host="web-1"}"#));
+    assert_eq!((one.series, one.description_bytes), (1, 0));
+    assert!(one.index_bytes > 100 && one.index_bytes < cpu.index_bytes / 5);
+    let created = use_of(Some(r#"cpu{room="hall"}"#));
+    let only_description = MemoryUse {
+        series: 1,
+        description_bytes: all.description_bytes,
+        ..MemoryUse::default()
+    };
+    assert_eq!(created, only_description);
+    assert_eq!(use_of(Some("none")), MemoryUse::default());
 }
 
 /// What a client did to a series.
@@ -221,21 +364,49 @@ proptest! {
     ) {
         let (engine, _directory) = engine();
         let mut series = BTreeMap::new();
+        let mut metrics = BTreeMap::<_, usize>::new();
+        let mut labels_with = BTreeMap::<_, usize>::new();
+        let mut values_of_d = BTreeMap::<_, usize>::new();
         for (metric, labels, described, origin) in created {
             let key = key_of(metric, &labels);
             if series.contains_key(&key) {
                 continue;
             }
+            let written = (!matches!(origin, Origin::Created)).then(|| labels.clone());
+            let mut counted_as = Vec::from_iter(written);
             let mut found_by = labels;
             if !matches!(origin, Origin::Written) {
                 let described_as: Vec<_> = described.iter().map(|(a, b)| (*a, *b)).collect();
                 engine.create_series(key.clone(), describe(&described_as)).unwrap();
-                found_by.extend(described);
+                found_by.extend(described.clone());
+                counted_as.push(described);
             }
             if !matches!(origin, Origin::Created) {
                 engine.write(key.clone(), &Point::new(1, 1.0)).unwrap();
             }
+            *metrics.entry(metric).or_default() += usize::from(!matches!(origin, Origin::Created));
+            for (name, value) in counted_as.iter().flatten() {
+                *labels_with.entry(*name).or_default() += 1;
+                if *name == "d" {
+                    *values_of_d.entry(*value).or_default() += 1;
+                }
+            }
             series.insert(key, found_by);
+        }
+
+        for (kind, expected) in [
+            (NameKind::Metric, metrics),
+            (NameKind::Label, labels_with),
+            (NameKind::ValueOf("d".to_owned()), values_of_d),
+        ] {
+            let mut expected: Vec<_> = expected.into_iter().filter(|(_, series)| *series > 0).collect();
+            expected.sort_by_key(|(_, series)| Reverse(*series));
+            let found = largest(&engine, &kind, usize::MAX);
+            // Labels with equally many series are in the order of their values, which the other test checks.
+            let mut found: Vec<_> = found.iter().map(|(name, series, _)| (name.as_str(), *series)).collect();
+            prop_assert!(found.is_sorted_by_key(|(_, series)| Reverse(*series)));
+            found.sort_by_key(|(name, series)| (Reverse(*series), *name));
+            prop_assert_eq!(found, expected, "{:?}", kind);
         }
 
         let every = || series.iter();

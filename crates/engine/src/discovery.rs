@@ -4,13 +4,17 @@
 //! a lock between them, and compared, sorted, and copied outside of it. The price is that a list isn't taken
 //! at one moment: series that are created or removed meanwhile can be in it or not.
 
-use std::collections::BTreeSet;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use nova_index::{Matcher, Part};
 use nova_query::{Cancellation, Execution, Limits, QueryError, SystemClock};
-use nova_types::{Listed, Selector, SeriesKey};
+use nova_types::{Counted, Listed, NameKind, Selector, SeriesKey};
 
-use crate::{Description, Engine, view::index_error};
+use crate::{Description, Engine, descriptions::description_bytes, view::index_error};
 
 /// How many names or series to look at before writes get a turn.
 const PER_PART: usize = 256;
@@ -22,6 +26,21 @@ pub struct Names {
     pub names: Vec<String>,
     /// Whether there are more after these.
     pub has_more: bool,
+}
+
+/// How much memory some series use, in bytes. All numbers are estimates.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MemoryUse {
+    /// How many series these are.
+    pub series: usize,
+    /// The names, labels, and tables to find series by.
+    pub index_bytes: usize,
+    /// Points that aren't on disk yet.
+    pub point_bytes: usize,
+    /// Where the points on disk are.
+    pub segment_index_bytes: usize,
+    /// What the series were described with when they were created. The limit on memory doesn't include this.
+    pub description_bytes: usize,
 }
 
 impl Engine {
@@ -45,36 +64,16 @@ impl Engine {
         cancellation: &Cancellation,
     ) -> Result<Names, QueryError> {
         let execution = Execution::new(limits, &SystemClock, cancellation);
-        let mut found = Smallest::new(after, limit, limits.max_memory_bytes);
-        let descriptions = &self.shared.descriptions;
-        let index = || self.shared.read_memory();
+        let mut found = Smallest::new(after, limit, limits);
         match listed {
-            Listed::Metrics => {
-                add_names(&mut found, &execution, |after, count| {
-                    index().index.metrics_after(after, count)
-                })?;
-                add_names(&mut found, &execution, |after, count| {
-                    part_of(descriptions.metrics_after(after, count), count)
-                })?;
-            }
-            Listed::Labels(None) => {
-                add_names(&mut found, &execution, |after, count| {
-                    index().index.labels_after(after, count)
-                })?;
-                add_names(&mut found, &execution, |after, count| {
-                    part_of(descriptions.labels_after(after, count), count)
-                })?;
-            }
+            Listed::Metrics => self.add_names(&mut found, &execution, &NameKind::Metric)?,
+            Listed::Labels(None) => self.add_names(&mut found, &execution, &NameKind::Label)?,
             Listed::Values {
                 label,
                 selector: None,
             } => {
-                add_names(&mut found, &execution, |after, count| {
-                    index().index.values_after(label, after, count)
-                })?;
-                add_names(&mut found, &execution, |after, count| {
-                    part_of(descriptions.values_after(label, after, count), count)
-                })?;
+                let kind = NameKind::ValueOf(label.clone());
+                self.add_names(&mut found, &execution, &kind)?;
             }
             Listed::Labels(Some(selector)) => {
                 self.for_each_match(selector, &execution, |series, description| {
@@ -104,35 +103,191 @@ impl Engine {
         Ok(found.finish())
     }
 
-    /// Calls a function at least once for every series that matches, whether it has points or was only
-    /// created.
+    /// Returns the `limit` names that most series have, and of those with equally many the ones with the most
+    /// values, starting with the largest.
+    ///
+    /// This counts series with points, like the limits on series do. It also counts labels in descriptions,
+    /// whether or not the series has points. A value that is in descriptions and in keys counts twice as a
+    /// value of its label.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this needs more memory than a query may use, takes too long, or is cancelled.
+    pub fn largest(
+        &self,
+        kind: &NameKind,
+        limit: usize,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<Counted>, QueryError> {
+        let execution = Execution::new(limits, &SystemClock, cancellation);
+        let mut found = Largest {
+            limit,
+            names: BTreeSet::new(),
+            memory: NameBytes::new(limits),
+        };
+        let descriptions = &self.shared.descriptions;
+        let mut after = None;
+        loop {
+            execution.check()?;
+            let mut part = self.indexed_names(kind, after.as_deref(), PER_PART);
+            descriptions.count(kind, &mut part.items);
+            part.items
+                .into_iter()
+                .try_for_each(|name| found.add(name))?;
+            if part.next.is_none() {
+                break;
+            }
+            after = part.next;
+        }
+        after = None;
+        loop {
+            execution.check()?;
+            let part = part_of(
+                descriptions.names_after(kind, after.as_deref(), PER_PART),
+                PER_PART,
+            );
+            let mut items = part.items;
+            items.retain(|name| name.series > 0);
+            // The others were counted together with the index.
+            let memory = self.shared.read_memory();
+            items.retain(|name| !memory.index.has_name(kind, &name.name));
+            drop(memory);
+            items.into_iter().try_for_each(|name| found.add(name))?;
+            if part.next.is_none() {
+                return Ok(found.finish());
+            }
+            after = part.next;
+        }
+    }
+
+    /// Estimates how much memory the whole database uses, or only the series that match.
+    ///
+    /// What several series have in common, such as the text of a label, is divided among them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a regular expression is invalid, this takes too long, or it is cancelled.
+    pub fn memory_use(
+        &self,
+        selector: Option<&Selector>,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<MemoryUse, QueryError> {
+        let Some(selector) = selector else {
+            let memory = self.shared.read_memory();
+            return Ok(MemoryUse {
+                series: memory.index.len(),
+                index_bytes: memory.index.approximate_bytes(),
+                point_bytes: memory.point_bytes(),
+                segment_index_bytes: memory.disk_index_bytes(),
+                description_bytes: memory.description_bytes,
+            });
+        };
+        let execution = Execution::new(limits, &SystemClock, cancellation);
+        let mut total = MemoryUse::default();
+        let mut waiting = Vec::with_capacity(PER_PART);
+        self.for_each_match(selector, &execution, |series, description| {
+            total.series += 1;
+            total.description_bytes +=
+                description.map_or(0, |description| description_bytes(series, description));
+            waiting.push(Arc::clone(series));
+            if waiting.len() == PER_PART {
+                self.add_memory(&waiting, &mut total);
+                waiting.clear();
+            }
+            Ok(())
+        })?;
+        self.add_memory(&waiting, &mut total);
+        Ok(total)
+    }
+
+    /// Adds the memory that some series use, except for their descriptions.
+    fn add_memory(&self, series: &[Arc<SeriesKey>], total: &mut MemoryUse) {
+        let memory = self.shared.read_memory();
+        let mut ids = Vec::with_capacity(series.len());
+        for key in series {
+            let Some(id) = memory.index.id(key) else {
+                continue;
+            };
+            ids.push(id);
+            total.index_bytes += memory.index.series_bytes(key).unwrap_or(0);
+            total.point_bytes += memory.active().series_bytes(id);
+        }
+        let (sealed, disk) = (memory.sealed(), memory.disk());
+        drop(memory);
+        // These never change.
+        for segment in sealed {
+            total.point_bytes += ids
+                .iter()
+                .map(|id| segment.series_bytes(*id))
+                .sum::<usize>();
+        }
+        for segment in disk.iter() {
+            let found = series.iter().filter_map(|key| segment.get(key));
+            total.segment_index_bytes += found.map(|series| series.index_bytes()).sum::<usize>();
+        }
+    }
+
+    fn indexed_names(
+        &self,
+        kind: &NameKind,
+        after: Option<&str>,
+        count: usize,
+    ) -> Part<Counted, String> {
+        self.shared
+            .read_memory()
+            .index
+            .names_after(kind, after, count)
+    }
+
+    /// Adds names that some series have, until there are enough.
+    fn add_names(
+        &self,
+        found: &mut Smallest,
+        execution: &Execution,
+        kind: &NameKind,
+    ) -> Result<(), QueryError> {
+        let descriptions = &self.shared.descriptions;
+        add_names(found, execution, |after, count| {
+            self.indexed_names(kind, after, count)
+        })?;
+        add_names(found, execution, |after, count| {
+            part_of(descriptions.names_after(kind, after, count), count)
+        })
+    }
+
+    /// Calls a function for every series that matches, whether it has points or was only created. It is
+    /// called once for each, unless the series is removed and created again meanwhile.
     fn for_each_match(
         &self,
         selector: &Selector,
         execution: &Execution,
-        mut found: impl FnMut(&SeriesKey, Option<&Description>) -> Result<(), QueryError>,
+        mut found: impl FnMut(&Arc<SeriesKey>, Option<&Description>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let matcher = Matcher::compile(selector.clone()).map_err(index_error)?;
         let descriptions = &self.shared.descriptions;
-        let mut check = |series: &SeriesKey| -> Result<(), QueryError> {
-            if series.metric != selector.metric {
-                return Ok(());
-            }
-            let description = descriptions.get(series);
-            let description = description.as_deref();
-            if matcher.matches_labels(|name| label_of(series, description, name)) {
-                found(series, description)?;
-            }
-            Ok(())
+        let is_match = |series: &SeriesKey, description: Option<&Description>| {
+            series.metric == selector.metric
+                && matcher.matches_labels(|name| label_of(series, description, name))
         };
 
+        let mut described = HashSet::new();
         let mut after = None;
         loop {
             execution.check()?;
-            let index = self.shared.read_memory();
-            let part = index.index.candidates(selector, after, PER_PART);
-            drop(index);
-            part.items.iter().try_for_each(|series| check(series))?;
+            let memory = self.shared.read_memory();
+            let part = memory.index.candidates(selector, after, PER_PART);
+            drop(memory);
+            for series in &part.items {
+                let description = descriptions.get(series);
+                if is_match(series, description.as_deref()) {
+                    found(series, description.as_deref())?;
+                    if description.is_some() {
+                        described.insert(Arc::clone(series));
+                    }
+                }
+            }
             if part.next.is_none() {
                 break;
             }
@@ -143,7 +298,12 @@ impl Engine {
         loop {
             execution.check()?;
             let part = descriptions.candidates(selector, position, PER_PART);
-            part.iter().try_for_each(|series| check(series))?;
+            for series in &part {
+                let description = descriptions.get(series);
+                if is_match(series, description.as_deref()) && !described.contains(series) {
+                    found(series, description.as_deref())?;
+                }
+            }
             if part.len() < PER_PART {
                 return Ok(());
             }
@@ -166,14 +326,16 @@ fn label_of<'a>(
 fn add_names(
     found: &mut Smallest,
     execution: &Execution,
-    part: impl Fn(Option<&str>, usize) -> Part<String, String>,
+    part: impl Fn(Option<&str>, usize) -> Part<Counted, String>,
 ) -> Result<(), QueryError> {
     let mut after = found.after.clone();
     let mut needed = found.limit.saturating_add(1);
     loop {
         execution.check()?;
         let Part { items, next } = part(after.as_deref(), needed.min(PER_PART));
-        items.iter().try_for_each(|name| found.add(name))?;
+        items
+            .iter()
+            .try_for_each(|found_name| found.add(&found_name.name))?;
         needed = needed.saturating_sub(items.len());
         if next.is_none() || needed == 0 {
             return Ok(());
@@ -183,9 +345,41 @@ fn add_names(
 }
 
 /// A part that ends the list if it has fewer names than it could have.
-fn part_of(items: Vec<String>, count: usize) -> Part<String, String> {
-    let next = items.last().filter(|_| items.len() == count).cloned();
+fn part_of(items: Vec<Counted>, count: usize) -> Part<Counted, String> {
+    let next = items.last().filter(|_| items.len() == count);
+    let next = next.map(|last| last.name.clone());
     Part { items, next }
+}
+
+/// How much memory the names of an answer use.
+struct NameBytes {
+    bytes: u64,
+    max_bytes: u64,
+}
+
+impl NameBytes {
+    const fn new(limits: &Limits) -> Self {
+        Self {
+            bytes: 0,
+            max_bytes: limits.max_memory_bytes,
+        }
+    }
+
+    const fn add(&mut self, name: &str) -> Result<(), QueryError> {
+        self.bytes += Self::size(name);
+        if self.bytes > self.max_bytes {
+            return Err(QueryError::MemoryLimit(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    const fn remove(&mut self, name: &str) {
+        self.bytes -= Self::size(name);
+    }
+
+    const fn size(name: &str) -> u64 {
+        (size_of::<Counted>() + name.len()) as u64
+    }
 }
 
 /// Keeps the smallest names after one of them, and one more than the limit to know whether there are more.
@@ -193,19 +387,16 @@ struct Smallest {
     after: Option<String>,
     limit: usize,
     names: BTreeSet<String>,
-    /// How long all of them are.
-    bytes: u64,
-    max_bytes: u64,
+    memory: NameBytes,
 }
 
 impl Smallest {
-    fn new(after: Option<&str>, limit: usize, max_bytes: u64) -> Self {
+    fn new(after: Option<&str>, limit: usize, limits: &Limits) -> Self {
         Self {
             after: after.map(str::to_owned),
             limit,
             names: BTreeSet::new(),
-            bytes: 0,
-            max_bytes,
+            memory: NameBytes::new(limits),
         }
     }
 
@@ -216,15 +407,11 @@ impl Smallest {
         if is_late || is_early || self.names.contains(name) {
             return Ok(());
         }
-        self.bytes += entry_bytes(name);
-        self.names.insert(name.to_owned());
         if is_full && let Some(last) = self.names.pop_last() {
-            self.bytes -= entry_bytes(&last);
+            self.memory.remove(&last);
         }
-        if self.bytes > self.max_bytes {
-            return Err(QueryError::MemoryLimit(self.max_bytes));
-        }
-        Ok(())
+        self.names.insert(name.to_owned());
+        self.memory.add(name)
     }
 
     fn finish(mut self) -> Names {
@@ -239,8 +426,36 @@ impl Smallest {
     }
 }
 
-const fn entry_bytes(name: &str) -> u64 {
-    (size_of::<String>() + name.len()) as u64
+/// Keeps the names that most series have.
+struct Largest {
+    limit: usize,
+    /// In the order of the answer: by series, values, and then the name.
+    names: BTreeSet<(Reverse<usize>, Reverse<usize>, String)>,
+    memory: NameBytes,
+}
+
+impl Largest {
+    fn add(&mut self, found: Counted) -> Result<(), QueryError> {
+        self.memory.add(&found.name)?;
+        self.names
+            .insert((Reverse(found.series), Reverse(found.values), found.name));
+        if self.names.len() > self.limit
+            && let Some((_, _, name)) = self.names.pop_last()
+        {
+            self.memory.remove(&name);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<Counted> {
+        let names = self.names.into_iter();
+        let names = names.map(|(Reverse(series), Reverse(values), name)| Counted {
+            name,
+            series,
+            values,
+        });
+        names.collect()
+    }
 }
 
 #[cfg(test)]

@@ -63,6 +63,8 @@ Server commands:
   LIST LABELS [<selector>]
   LIST VALUES <label> [<selector>]
   LIST SERIES <selector>
+  TOP METRICS | LABELS | VALUES <label> [LIMIT <count>]
+  MEMORY [<selector>]
   INFO
 
 Files:

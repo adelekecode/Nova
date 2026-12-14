@@ -347,6 +347,28 @@ pub enum Listed {
     Series(Selector),
 }
 
+/// A kind of name that series have.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NameKind {
+    /// The names of metrics.
+    Metric,
+    /// The names of labels.
+    Label,
+    /// The values of the label with this name.
+    ValueOf(String),
+}
+
+/// A name that some series have.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Counted {
+    /// The name.
+    pub name: String,
+    /// How many series have it.
+    pub series: usize,
+    /// How many different values a label has. For other kinds of names, this is 0.
+    pub values: usize,
+}
+
 /// Selects the series of one metric that satisfy every matcher.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Selector {

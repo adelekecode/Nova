@@ -369,12 +369,27 @@ async fn names_are_listed() {
             r#"LIST 1 END cpu{host="web 1"}"#,
         ),
         ("LIST", "ERR WRONG_ARITY wrong number of arguments"),
+        ("TOP METRICS LIMIT 2", "TOP 2 cpu 2 disk 1"),
+        ("TOP METRICS", "TOP 3 cpu 2 disk 1 mem 1"),
+        ("TOP LABELS", "TOP 2 host 2 2 az 1 1"),
+        ("TOP VALUES host", r#"TOP 2 a 1 "web 1" 1"#),
+        (
+            "MEMORY none",
+            "MEMORY series=0 total_bytes=0 index_bytes=0 point_bytes=0 segment_index_bytes=0 description_bytes=0",
+        ),
         (
             r#"LIST SERIES cpu{host=~"("}"#,
             r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
         ),
     ] {
         assert_eq!(send(address, command).await, expected, "{command}");
+    }
+    for (command, series) in [("MEMORY", 5), ("MEMORY cpu", 2), ("MEMORY cpu{az}", 1)] {
+        let answer = send(address, command).await;
+        assert!(
+            answer.starts_with(&format!("MEMORY series={series} total_bytes=")),
+            "{answer}"
+        );
     }
 
     shutdown.send(()).expect("send shutdown");

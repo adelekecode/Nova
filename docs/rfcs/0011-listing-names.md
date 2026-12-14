@@ -1,24 +1,29 @@
-# RFC 0011: Listing metrics, labels, and series
+# RFC 0011: Seeing what a database contains
 
 - Status: implemented in `crates/index`, `crates/engine`, `crates/protocol`, `crates/server`, and `crates/cli`
-- Roadmap: Milestone 6
+- Roadmap: Milestones 3 and 6
 
 ## Problem
 
 Nobody can ask a database what is in it. You have to know the name of a metric to query it, and its labels to choose
 between its series. Dashboards, completion of names while typing, and PromQL (N-29) all need lists of names.
 
+Somebody whose database reaches its limit on series or memory has another question: where do they come from? `INFO` only
+has the totals.
+
 ## Goals
 
 - A client can list metrics, the labels of a metric, the values of a label, and the series that match.
 - Every answer has a limit and says whether it is complete. A client can read a longer list in parts.
 - Labels that were given with `TS.CREATE` are found like those in the key of a series.
-- Writes don't wait long for a list, however many series there are.
+- A client can see which metrics, labels, and values have the most series, and how much memory a metric or series uses.
+- Writes don't wait long for any of this, however many series there are.
 
 ## Non-goals
 
 - Searching for part of a name. `AFTER` finds the names that start with some text, see below.
 - Selecting series of several metrics at once. `QUERY` can't do this either.
+- The memory of queries, connections, and the process. This is about stored data.
 
 ## Commands
 
@@ -59,7 +64,49 @@ A new code, `INVALID_NAME`, says that a name starts with a quote but isn't writt
 words between quotes together if an argument starts with one. No argument of an earlier command can, so only the code of
 some errors changes.
 
-### What counts
+### The largest
+
+```text
+TOP METRICS        [LIMIT <count>]
+TOP LABELS         [LIMIT <count>]
+TOP VALUES <label> [LIMIT <count>]
+```
+
+```text
+TOP <count> (<name> <series> [<values>])*
+```
+
+```text
+TOP 2 http.requests 98210 cpu.usage 1200
+TOP 2 host 99410 1200 request 98210 98210
+```
+
+The names with the most series come first. Only labels have the second number, how many different values they have. Of
+labels with equally many series, the one with the most values comes first, since that is the one that makes new series. Of
+names that are equal in both, the order is that of a list. `LIMIT` is 10 if it is left out.
+
+Series count if they have points, as they do for the limits. Labels from `TS.CREATE` count whether the series has points
+or not. A value that is used in keys and in descriptions counts twice among the values of its label, because finding these
+would mean comparing all of them.
+
+### Memory
+
+```text
+MEMORY [<selector>]
+```
+
+```text
+MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segment_index_bytes=63000 description_bytes=0
+```
+
+All numbers are estimates in bytes, made in the same way as the limit on memory. More numbers can be added later.
+
+- Without a selector, they are those of the whole database, and they add up to `memory_bytes` in `INFO`, which
+  `max_memory_bytes` limits.
+- With one, they are those of the series that match. Text and tables that series share are divided among them. So the
+  metrics together use about as much as the database does, and a label that only one series has shows in that series.
+
+### What counts in a list
 
 Labels from `TS.CREATE` and `TS.ADD ... LABELS` are listed and can be used in the selector, and series that were created
 without points are listed. `QUERY` knows neither, so **a selector can match more series here than in `QUERY`**.
@@ -80,8 +127,13 @@ lock back after each. Comparing, sorting, and writing the answer happen without 
 The price is that **a list isn't taken at one moment**. A name that exists the whole time is always in it. One that is
 created or removed meanwhile can be missing or not.
 
-Lists count as queries. They share `max_concurrent_queries`, stop after `query_timeout_ms`, and are refused with
-`MEMORY_LIMIT` if the answer needs more than `max_query_memory_bytes`.
+`TOP METRICS`, `TOP LABELS`, and `TOP VALUES` go through all names in the same way, and keep the largest so far. They don't look
+at series, because the index knows how many each name has. `MEMORY` with a selector goes through series as a list does.
+Finding the points of 256 series that are still being written needs the lock too. What it reads from finished segments
+doesn't, as they never change.
+
+All of these count as queries. They share `max_concurrent_queries`, stop after `query_timeout_ms`, and are refused with
+`MEMORY_LIMIT` if a list needs more than `max_query_memory_bytes`.
 
 ## Failure modes
 
@@ -91,11 +143,11 @@ Lists count as queries. They share `max_concurrent_queries`, stop after `query_t
 
 ## Compatibility
 
-The command is new, and nothing changes in files.
+The commands are new, and nothing changes in files.
 
 ## Observability and security
 
-`nova_command_duration_seconds` and the other metrics of commands have lists under `command="list"`. Everyone who can connect can read all names, as
+`nova_command_duration_seconds` and the other metrics of commands have these commands under `list`, `top`, and `memory`. Everyone who can connect can read all names, as
 they could read all points before if they knew the names.
 
 ## Testing
@@ -103,6 +155,7 @@ they could read all points before if they knew the names.
 - Random series, with points, descriptions, or both, are listed with random selectors, limits, and `AFTER`, and compared
   with looking at each series.
 - The parts of the index are compared with its model, also after series were removed.
+- The numbers of `TOP` are compared with counting each series. The memory of all metrics is compared with the total.
 - Commands and answers are read back from random names, including quotes, braces, and spaces.
 
 ## Alternatives
@@ -113,4 +166,7 @@ they could read all points before if they knew the names.
   that means nothing to people. The last name does the same.
 - **Refusing a list that is too long**, as `QUERY` does. Part of a sum is wrong, but the first 1,000 names are useful, as
   long as the answer says that there are more.
+- **`TOP` with a selector**, for the labels of one metric. The index doesn't have these numbers, so every series would be
+  counted. `TOP LABELS` usually shows the label anyway, because a metric only gets large with one that has many values.
+- **Exact memory for each series**, counted while writing. Every write would pay for a number that is rarely read.
 - **Copying all names at one moment.** The copy of a million values takes long enough to notice in other clients' writes.

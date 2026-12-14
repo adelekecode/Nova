@@ -252,6 +252,9 @@ async fn series_are_found_by_their_labels() {
         ("LIST METRICS", "LIST 3 END a b c"),
         ("LIST LABELS", "LIST 2 END room x"),
         ("LIST VALUES room", "LIST 2 END hall roof"),
+        ("TOP METRICS", "TOP 2 b 1 c 1"),
+        ("TOP LABELS", "TOP 2 room 3 2 x 1 1"),
+        ("TOP VALUES room", "TOP 2 hall 2 roof 1"),
         ("LIST SERIES b{room=\"hall\"}", "LIST 1 END b{x=\"1\"}"),
     ] {
         let request = command(&words.split(' ').collect::<Vec<_>>());

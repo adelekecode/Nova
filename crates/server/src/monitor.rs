@@ -257,6 +257,8 @@ pub enum RequestKind {
     Explain,
     Retention,
     List,
+    Top,
+    Memory,
     Info,
     /// A series was created without points.
     Create,
@@ -270,7 +272,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 15] = [
         "ping",
         "write",
         "batch",
@@ -279,6 +281,8 @@ impl RequestKind {
         "explain",
         "retention",
         "list",
+        "top",
+        "memory",
         "info",
         "create",
         "connection",
@@ -302,6 +306,8 @@ impl From<&Command> for RequestKind {
             Command::Explain(_) => Self::Explain,
             Command::Retention(_) => Self::Retention,
             Command::List(_) => Self::List,
+            Command::Top(_) => Self::Top,
+            Command::Memory(_) => Self::Memory,
             Command::Info => Self::Info,
         }
     }
@@ -641,6 +647,8 @@ mod tests {
             ("EXPLAIN QUERY cpu 1 1", "explain"),
             ("RETENTION", "retention"),
             ("LIST METRICS", "list"),
+            ("TOP METRICS", "top"),
+            ("MEMORY", "memory"),
             ("INFO", "info"),
         ] {
             assert_eq!(kind(text), name);

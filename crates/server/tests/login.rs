@@ -18,7 +18,7 @@ const NOAUTH: &str = "NOAUTH Authentication required. Send AUTH <password> first
 const WRONGPASS: &str = "WRONGPASS the user or the password is wrong";
 
 /// Every command in Nova's own protocol, with arguments that it accepts.
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 16] = [
     "PING",
     "INFO",
     "WRITE cpu 1 2",
@@ -26,6 +26,8 @@ const COMMANDS: [&str; 14] = [
     "RANGE cpu 0 9",
     "QUERY cpu 0 9",
     "LIST METRICS",
+    "TOP METRICS",
+    "MEMORY",
     "EXPLAIN QUERY cpu 0 9",
     "RETENTION",
     "RETENTION SET cpu 1d",

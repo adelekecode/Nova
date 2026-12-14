@@ -5,11 +5,16 @@
 
 use std::fmt::{self, Write as _};
 
-use nova_protocol::{NameList, RetentionList, parse_list, parse_result, parse_retention_list};
+use nova_protocol::{
+    NameList, RetentionList, parse_list, parse_result, parse_retention_list, parse_top_answer,
+};
 use nova_query::SeriesResult;
 use nova_types::{Point, SeriesKey};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::json;
+
+/// What the numbers in an answer to `TOP` count. The second is only there for labels.
+pub const TOP_NUMBERS: [&str; 2] = ["series", "values"];
 
 /// What a server answered.
 #[derive(Debug, PartialEq)]
@@ -26,6 +31,8 @@ pub enum Answer<'a> {
     Retention(RetentionList),
     /// What `LIST` found.
     Names(NameList),
+    /// What `TOP` found, with one or two numbers each.
+    Top(Vec<(String, Vec<usize>)>),
     /// Anything else, such as `OK`.
     Text(&'a str),
 }
@@ -40,13 +47,14 @@ impl<'a> Answer<'a> {
             }
             "POINTS" => parse_points(rest).map(Self::Points),
             "SERIES" => parse_result(answer).ok().map(Self::Series),
-            "INFO" | "EXPLAIN" => rest
+            "INFO" | "EXPLAIN" | "MEMORY" => rest
                 .split_ascii_whitespace()
                 .map(|field| field.split_once('='))
                 .collect::<Option<_>>()
                 .map(Self::Fields),
             "RETENTION" => parse_retention_list(answer).ok().map(Self::Retention),
             "LIST" => parse_list(answer).ok().map(Self::Names),
+            "TOP" => parse_top_answer(answer).ok().map(Self::Top),
             _ => None,
         };
         parsed.unwrap_or(Self::Text(answer))
@@ -84,6 +92,16 @@ impl<'a> Answer<'a> {
             }
             Self::Names(list) => {
                 Ok(json!({"more": list.has_more, "names": list.names}).to_string())
+            }
+            Self::Top(names) => {
+                let names = names.iter().map(|(name, numbers)| {
+                    let mut entry = json!({"name": name});
+                    for (title, number) in TOP_NUMBERS.iter().zip(numbers) {
+                        entry[title] = json!(number);
+                    }
+                    entry
+                });
+                serde_json::to_string(&names.collect::<Vec<_>>())
             }
             Self::Text(text) => serde_json::to_string(text),
         };
@@ -139,6 +157,19 @@ impl<'a> Answer<'a> {
                 csv.push_str("name");
                 for name in &list.names {
                     write_to(&mut csv, format_args!("\n{}", csv_field(name)));
+                }
+            }
+            Self::Top(names) => {
+                let columns = names.first().map_or(1, |(_, numbers)| numbers.len());
+                csv.push_str("name");
+                for title in &TOP_NUMBERS[..columns] {
+                    write_to(&mut csv, format_args!(",{title}"));
+                }
+                for (name, numbers) in names {
+                    write_to(&mut csv, format_args!("\n{}", csv_field(name)));
+                    for number in numbers {
+                        write_to(&mut csv, format_args!(",{number}"));
+                    }
                 }
             }
             Self::Text(text) => csv = csv_field(text),
@@ -363,6 +394,22 @@ mod tests {
                 Some("name\ncpu\n\"room 1, left\""),
             ),
             ("LIST 0 END", r#"{"more":false,"names":[]}"#, Some("name")),
+            (
+                r#"TOP 2 host 12 3 "a b" 1 1"#,
+                r#"[{"name":"host","series":12,"values":3},{"name":"a b","series":1,"values":1}]"#,
+                Some("name,series,values\nhost,12,3\na b,1,1"),
+            ),
+            (
+                "TOP 1 cpu 5",
+                r#"[{"name":"cpu","series":5}]"#,
+                Some("name,series\ncpu,5"),
+            ),
+            ("TOP 0", "[]", Some("name,series")),
+            (
+                "MEMORY series=1",
+                r#"{"series":1}"#,
+                Some("name,value\nseries,1"),
+            ),
             // What this version doesn't know is still passed on.
             ("POINTS 2 1 2", r#""POINTS 2 1 2""#, Some("POINTS 2 1 2")),
             ("INFO hello", r#""INFO hello""#, Some("INFO hello")),

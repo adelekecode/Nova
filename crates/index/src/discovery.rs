@@ -10,9 +10,9 @@ use std::{
     sync::Arc,
 };
 
-use nova_types::{MetricName, Selector, SeriesId, SeriesKey};
+use nova_types::{Counted, NameKind, Selector, SeriesId, SeriesKey};
 
-use crate::SeriesIndex;
+use crate::{SeriesIndex, index::Label, postings::Postings};
 
 /// Part of a list.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,35 +30,36 @@ impl SeriesIndex {
         self.live_metrics
     }
 
-    /// Returns metrics in ascending order, starting after a name. Looks at no more than `limit` of them.
+    /// Returns names in ascending order, starting after one of them. Looks at no more than `limit`.
     #[must_use]
-    pub fn metrics_after(&self, after: Option<&str>, limit: usize) -> Part<String, String> {
-        part(&self.metrics, after, limit, |metric| metric.live() > 0)
-    }
-
-    /// Returns the names of labels in ascending order, starting after a name. Looks at no more than `limit`
-    /// of them.
-    #[must_use]
-    pub fn labels_after(&self, after: Option<&str>, limit: usize) -> Part<String, String> {
-        part(&self.labels, after, limit, |label| label.live_values > 0)
-    }
-
-    /// Returns the values of a label in ascending order, starting after one. Looks at no more than `limit`
-    /// of them.
-    #[must_use]
-    pub fn values_after(
+    pub fn names_after(
         &self,
-        label: &str,
+        kind: &NameKind,
         after: Option<&str>,
         limit: usize,
-    ) -> Part<String, String> {
-        let Some(label) = self.labels.get(label) else {
-            return Part {
-                items: Vec::new(),
-                next: None,
-            };
+    ) -> Part<Counted, String> {
+        match kind {
+            NameKind::Metric => part(&self.metrics, after, limit),
+            NameKind::Label => part(&self.labels, after, limit),
+            NameKind::ValueOf(label) => match self.labels.get(label) {
+                Some(label) => part(&label.values, after, limit),
+                None => part(&BTreeMap::<String, Postings>::new(), after, limit),
+            },
+        }
+    }
+
+    /// Returns whether some series has a name.
+    #[must_use]
+    pub fn has_name(&self, kind: &NameKind, name: &str) -> bool {
+        let found = match kind {
+            NameKind::Metric => self.metrics.get(name),
+            NameKind::Label => self.labels.get(name).map(|label| &label.series),
+            NameKind::ValueOf(label) => {
+                let label = self.labels.get(label);
+                label.and_then(|label| label.values.get(name))
+            }
         };
-        part(&label.values, after, limit, |value| value.live() > 0)
+        found.is_some_and(|series| series.live() > 0)
     }
 
     /// Returns series in ascending order of identifier, starting after one. Looks at no more than `limit`
@@ -83,64 +84,45 @@ impl SeriesIndex {
             next: found.last().copied().filter(|_| found.len() < ids.len()),
         }
     }
+}
 
-    /// Returns every metric with its number of series, starting with the most.
-    #[must_use]
-    pub fn series_per_metric(&self) -> Vec<(&MetricName, usize)> {
-        most_first(
-            self.metrics
-                .iter()
-                .map(|(metric, postings)| (metric, postings.live())),
-        )
-    }
+/// What has a name.
+trait Named {
+    /// Returns how many series there are, and how many different values they have.
+    fn count(&self) -> (usize, usize);
+}
 
-    /// Returns every label name with its number of distinct values, starting with the most.
-    #[must_use]
-    pub fn values_per_label(&self) -> Vec<(&str, usize)> {
-        most_first(
-            self.labels
-                .iter()
-                .map(|(name, label)| (name.as_str(), label.live_values)),
-        )
-    }
-
-    /// Returns the `limit` most common values of a label across all metrics, each with its number
-    /// of series, starting with the most.
-    #[must_use]
-    pub fn top_label_values(&self, name: &str, limit: usize) -> Vec<(&str, usize)> {
-        let Some(label) = self.labels.get(name) else {
-            return Vec::new();
-        };
-        let values = label.values.iter();
-        let mut counts =
-            most_first(values.map(|(value, postings)| (value.as_str(), postings.live())));
-        counts.truncate(limit);
-        counts
+impl Named for Postings {
+    fn count(&self) -> (usize, usize) {
+        (self.live(), 0)
     }
 }
 
-/// Sorts by descending count and then by name, leaving out what only removed series had.
-fn most_first<T: Ord>(counts: impl Iterator<Item = (T, usize)>) -> Vec<(T, usize)> {
-    let mut counts: Vec<_> = counts.filter(|(_, count)| *count > 0).collect();
-    counts.sort_unstable_by(|(a, a_count), (b, b_count)| b_count.cmp(a_count).then(a.cmp(b)));
-    counts
+impl Named for Label {
+    fn count(&self) -> (usize, usize) {
+        (self.series.live(), self.live_values)
+    }
 }
 
 /// Returns the names in a map after one of them, without those that only removed series had.
-fn part<K: Borrow<str> + Ord, V>(
+fn part<K: Borrow<str> + Ord, V: Named>(
     names: &BTreeMap<K, V>,
     after: Option<&str>,
     limit: usize,
-    is_live: impl Fn(&V) -> bool,
-) -> Part<String, String> {
+) -> Part<Counted, String> {
     let after = after.map_or(Unbounded, Excluded);
     let mut following = names.range::<str, _>((after, Unbounded));
     let mut items = Vec::new();
     let mut last = None;
     for (name, entry) in following.by_ref().take(limit) {
         last = Some(name);
-        if is_live(entry) {
-            items.push(name.borrow().to_owned());
+        let (series, values) = entry.count();
+        if series > 0 {
+            items.push(Counted {
+                name: name.borrow().to_owned(),
+                series,
+                values,
+            });
         }
     }
     Part {

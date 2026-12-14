@@ -25,7 +25,7 @@ use std::{
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use descriptions::Description;
 use descriptions::Descriptions;
-pub use discovery::Names;
+pub use discovery::{MemoryUse, Names};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
 pub use memory::MemoryLimits;

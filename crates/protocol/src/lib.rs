@@ -7,18 +7,20 @@ mod properties;
 mod query;
 pub mod resp;
 mod retention;
+mod size;
 pub mod timeseries;
 
 use std::str::FromStr;
 
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
-use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, SeriesKey};
+use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Selector, SeriesKey};
 pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
 pub use retention::{
     MalformedRetentionList, RetentionCommand, RetentionList, parse_retention_list,
     write_retention_list,
 };
+pub use size::{MalformedTop, TopCommand, parse_top_answer, write_top};
 use thiserror::Error;
 
 /// One parsed write operation.
@@ -68,6 +70,10 @@ pub enum Command {
     Retention(RetentionCommand),
     /// List metrics, labels, their values, or series.
     List(ListCommand),
+    /// Show the metrics, labels, or values that most series have.
+    Top(TopCommand),
+    /// Show how much memory the database uses, or only the series that match.
+    Memory(Option<Selector>),
     /// Engine statistics.
     Info,
 }
@@ -197,6 +203,8 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         },
         "RETENTION" => retention::parse(arguments).map(Command::Retention),
         "LIST" => list::parse(arguments).map(Command::List),
+        "TOP" => size::parse_top(arguments).map(Command::Top),
+        "MEMORY" => size::parse_memory(arguments).map(Command::Memory),
         _ => Err(ParseError::UnknownCommand),
     }
 }

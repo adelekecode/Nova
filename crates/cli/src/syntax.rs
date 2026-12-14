@@ -10,12 +10,13 @@ pub const COMMANDS: &[&str] = &[
     "EXPLAIN",
     "RETENTION",
     "LIST",
+    "TOP",
+    "MEMORY",
     "INFO",
     "IMPORT",
     "EXPORT",
     "CHART",
     "LIVE",
-    "TOP",
     "LATENCY",
     "AUTH",
     "HELP",
@@ -145,6 +146,8 @@ pub fn following(words: &[&str]) -> Following {
             _ => Following::arguments(&EXPORT[arguments.len()..]),
         },
         "LIST" => list(arguments),
+        "TOP" => top(arguments),
+        "MEMORY" => positional(&["[<selector>]"], arguments),
         _ => Following::default(),
     }
 }
@@ -212,6 +215,28 @@ fn list(arguments: &[&str]) -> Following {
             arguments: &[LIMIT],
         },
         [limit] | [_, _, limit] if is(limit, "LIMIT") => Following::arguments(&["<count>"]),
+        _ => Following::default(),
+    }
+}
+
+fn top(arguments: &[&str]) -> Following {
+    let Some((what, arguments)) = arguments.split_first() else {
+        return Following {
+            keywords: &["METRICS", "LABELS", "VALUES"],
+            arguments: &["METRICS | LABELS | VALUES <label>", LIMIT],
+        };
+    };
+    let rest = match (what.to_ascii_uppercase().as_str(), arguments) {
+        ("METRICS" | "LABELS", rest) | ("VALUES", [_, rest @ ..]) => rest,
+        ("VALUES", []) => return Following::arguments(&["<label>", LIMIT]),
+        _ => return Following::default(),
+    };
+    match rest {
+        [] => Following {
+            keywords: &["LIMIT"],
+            arguments: &[LIMIT],
+        },
+        [limit] if limit.eq_ignore_ascii_case("LIMIT") => Following::arguments(&["<count>"]),
         _ => Following::default(),
     }
 }
@@ -381,7 +406,6 @@ mod tests {
                 "[EVERY <period>] [BY <label>,... | COMBINED]",
             ),
             ("LIVE cpu AVG BY", "<label>,..."),
-            ("TOP", ""),
             ("LATENCY", "[<period>]"),
             ("LATENCY 5m", ""),
             (
@@ -409,6 +433,15 @@ mod tests {
             ("LIST SERIES cpu LIMIT", "<count>"),
             ("LIST SERIES cpu LIMIT 1", ""),
             ("LIST THINGS", ""),
+            ("TOP", "METRICS | LABELS | VALUES <label> [LIMIT <count>]"),
+            ("TOP metrics", "[LIMIT <count>]"),
+            ("TOP VALUES", "<label> [LIMIT <count>]"),
+            ("TOP VALUES limit", "[LIMIT <count>]"),
+            ("TOP LABELS LIMIT", "<count>"),
+            ("TOP LABELS LIMIT 5", ""),
+            ("TOP THINGS", ""),
+            ("MEMORY", "[<selector>]"),
+            ("MEMORY cpu", ""),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
@@ -472,6 +505,10 @@ mod tests {
             "LIST LABELS LIMIT 5",
             "LIST VALUES host cpu AFTER a LIMIT 5",
             "LIST SERIES cpu AFTER cpu",
+            "TOP METRICS",
+            "TOP VALUES host LIMIT 5",
+            "MEMORY",
+            "MEMORY cpu",
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }

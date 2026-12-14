@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 
 use nova_query::{Aggregation, Function, Operation, SeriesResult};
 use nova_types::{
-    LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, Point, Retention,
-    Selector, SeriesKey, quote,
+    LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, NameKind, Point,
+    Retention, Selector, SeriesKey, quote,
 };
 use proptest::{
     collection::{btree_map, vec},
@@ -15,8 +15,8 @@ use proptest::{
 };
 
 use crate::{
-    Command, ListCommand, NameList, QueryCommand, RetentionCommand, RetentionList, WriteCommand,
-    parse, parse_list, parse_result, parse_retention_list, write_list, write_result,
+    Command, ListCommand, NameList, QueryCommand, RetentionCommand, RetentionList, TopCommand,
+    WriteCommand, parse, parse_list, parse_result, parse_retention_list, write_list, write_result,
     write_retention_list,
 };
 
@@ -158,6 +158,16 @@ fn list() -> impl Strategy<Value = ListCommand> {
     })
 }
 
+fn top() -> impl Strategy<Value = TopCommand> {
+    let kind = prop_oneof![
+        Just(NameKind::Metric),
+        Just(NameKind::Label),
+        label_value().prop_map(NameKind::ValueOf),
+    ];
+    let limit = option::of(any::<NonZeroUsize>());
+    (kind, limit).prop_map(|(kind, limit)| TopCommand { kind, limit })
+}
+
 fn query() -> impl Strategy<Value = QueryCommand> {
     (selector(), any::<i64>(), any::<i64>(), operation()).prop_map(
         |(selector, start, end, operation)| QueryCommand {
@@ -197,6 +207,8 @@ fn command() -> impl Strategy<Value = Command> {
         query().prop_map(Command::Explain),
         retention_command().prop_map(Command::Retention),
         list().prop_map(Command::List),
+        top().prop_map(Command::Top),
+        option::of(selector()).prop_map(Command::Memory),
     ]
 }
 
@@ -254,6 +266,23 @@ fn words(command: &Command) -> Vec<String> {
                 .collect()
         }
         Command::List(list) => list_words(list),
+        Command::Top(TopCommand { kind, limit }) => {
+            let mut words = vec!["TOP".to_owned()];
+            match kind {
+                NameKind::Metric => words.push("METRICS".to_owned()),
+                NameKind::Label => words.push("Labels".to_owned()),
+                NameKind::ValueOf(label) => {
+                    words.extend(["VALUES".to_owned(), quote(label).into_owned()]);
+                }
+            }
+            if let Some(limit) = limit {
+                words.extend(["limit".to_owned(), limit.to_string()]);
+            }
+            words
+        }
+        Command::Memory(selector) => std::iter::once("MEMORY".to_owned())
+            .chain(selector.as_ref().map(selector_text))
+            .collect(),
     }
 }
 
@@ -355,6 +384,8 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "COMBINED",
         "RETENTION",
         "LIST",
+        "TOP",
+        "MEMORY",
         "metrics",
         "LABELS",
         "values",

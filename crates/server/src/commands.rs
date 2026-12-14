@@ -7,10 +7,10 @@ use std::{
 
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
-    Command, ListCommand, ParseError, QueryCommand, RetentionCommand, RetentionList, resp::Reply,
-    timeseries::TimeSeriesError, write_retention_list,
+    Command, ListCommand, ParseError, QueryCommand, RetentionCommand, RetentionList, TopCommand,
+    resp::Reply, timeseries::TimeSeriesError, write_retention_list,
 };
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, Selector, SeriesKey};
 use tokio::task;
 
 use crate::{
@@ -93,6 +93,8 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Explain(query) => Prepared::Read(Read::Query(query, Answer::Explanation)),
         Command::Retention(command) => Prepared::Read(Read::Retention(command)),
         Command::List(list) => Prepared::Read(Read::List(list)),
+        Command::Top(top) => Prepared::Read(Read::Top(top)),
+        Command::Memory(selector) => Prepared::Read(Read::Memory(selector)),
         Command::Ping => Prepared::Read(Read::Ping),
         Command::Info => Prepared::Read(Read::Info),
     })
@@ -124,6 +126,8 @@ pub enum Read {
     Query(QueryCommand, Answer),
     Retention(RetentionCommand),
     List(ListCommand),
+    Top(TopCommand),
+    Memory(Option<Selector>),
     Info,
 }
 
@@ -146,6 +150,8 @@ pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusa
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Retention(command) => return execute_retention(command, engine).await,
         Read::List(list) => queries.list(list).await?,
+        Read::Top(top) => queries.top(top).await?,
+        Read::Memory(selector) => queries.memory(selector).await?,
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));

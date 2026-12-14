@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use nova_types::{SeriesId, SeriesKey};
+use nova_types::{MetricName, SeriesId, SeriesKey};
 
-use crate::{SeriesIndex, postings::Postings};
+use crate::{SeriesIndex, index::Label, postings::Postings};
 
 /// Allocators hand out memory in steps of about this many bytes.
 const ALLOCATION_STEP: usize = 16;
@@ -49,6 +49,33 @@ impl SeriesIndex {
     #[must_use]
     pub fn approximate_bytes(&self) -> usize {
         self.content_bytes + self.own_table_bytes()
+    }
+
+    /// Estimates the memory that one series uses, in bytes, or returns `None` if it isn't in the index.
+    ///
+    /// What several series have in common, such as the name of their metric, is divided among them, so that all
+    /// series together use about as much as the index does.
+    #[must_use]
+    pub fn series_bytes(&self, key: &SeriesKey) -> Option<usize> {
+        self.ids.get(key)?;
+        let share = |entry: usize, name: &str, postings: &Postings| {
+            (entry + entry_bytes(name, postings)) / postings.live().max(1)
+        };
+        let metric = self.metrics.get(&key.metric).map_or(0, |postings| {
+            let entry = tree_entry_bytes::<MetricName, Postings>();
+            share(entry, key.metric.as_str(), postings)
+        });
+        let labels = key.labels.iter().filter_map(|(name, value)| {
+            let label = self.labels.get(name)?;
+            let postings = label.values.get(value)?;
+            let entry = tree_entry_bytes::<String, Label>();
+            Some(
+                share(entry, name, &label.series)
+                    + share(tree_entry_bytes::<String, Postings>(), value, postings),
+            )
+        });
+        let tables = (table_bytes(&self.ids) + table_bytes(&self.keys)) / self.len();
+        Some(key_bytes(key) + tables + metric + labels.sum::<usize>())
     }
 
     /// Estimates what adding a series does to `content_bytes`.
@@ -155,6 +182,37 @@ mod tests {
         index.compact();
         let compacted = index.memory_bytes();
         assert!(compacted < full / 5, "{compacted} of {full}");
+    }
+
+    #[test]
+    fn the_memory_of_all_series_adds_up_to_that_of_the_index() {
+        let metric = |name: &str| MetricName::new(name).unwrap();
+        let mut index = SeriesIndex::default();
+        let mut keys = Vec::new();
+        for series in 0..5_000 {
+            let labels = LabelSet::new([
+                ("host", format!("web-{}", series / 10)),
+                ("pod", series.to_string()),
+            ]);
+            keys.push(SeriesKey::new(metric("cpu"), labels.unwrap()));
+            index.get_or_create(&keys[series]).unwrap();
+        }
+        let bytes = |index: &SeriesIndex, key| index.series_bytes(key).unwrap();
+        let sum: usize = keys.iter().map(|key| bytes(&index, key)).sum();
+        let exact = index.memory_bytes();
+        assert!(
+            (exact * 9 / 10..=exact * 11 / 10).contains(&sum),
+            "{sum} of {exact}"
+        );
+
+        // A value that no other series has costs more than one that is shared.
+        let labels = |host| LabelSet::new([("host", host), ("pod", "x")]).unwrap();
+        let (shared, alone) = (labels("web-1"), labels("alone"));
+        let [shared, alone] = [shared, alone].map(|labels| SeriesKey::new(metric("cpu"), labels));
+        assert_eq!(index.series_bytes(&shared), None);
+        index.get_or_create(&shared).unwrap();
+        index.get_or_create(&alone).unwrap();
+        assert!(bytes(&index, &alone) > bytes(&index, &shared) + 50);
     }
 
     #[test]

@@ -7,9 +7,9 @@ use std::{borrow::Borrow, fmt};
 
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
-    InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet, Listed,
-    MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId,
-    SeriesKey, is_valid_label_name, quote, unquote,
+    Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet,
+    Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, NameKind, Selector,
+    SeriesId, SeriesKey, is_valid_label_name, quote, unquote,
 };
 
 /// Maximum accepted metric-name length, in bytes.
