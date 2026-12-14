@@ -156,9 +156,19 @@ OK
 ```
 
 The interactive CLI keeps one server connection open, supports line editing and command history,
-and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`. History is
-stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
-different file or `--no-history` to disable it.
+and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`.
+
+The Tab key completes commands and the words of a query, such as `AVG`, `EVERY`, and `BY`, or lists them
+if there are several. Gray text behind the cursor shows what is still missing. If it starts with the rest of
+a word, the right arrow key accepts that. With `--no-color` there are no hints, because they would look like
+something you typed.
+
+History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
+different file or `--no-history` to disable it. A command is stored there before it runs.
+
+In a terminal, control characters in an answer are shown as symbols, such as `␛`, so that they can't change the
+terminal. Output that goes elsewhere has them unchanged. A command can't contain a line break, because the server
+reads each line as a command of its own.
 
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
@@ -178,6 +188,26 @@ The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTOR
 ```bash
 printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
 ```
+
+If the server was restarted, or closed the connection because nothing was sent for a while, the next command
+connects again by itself. When there is no server, the prompt changes to `not connected>`, and each command
+tries again.
+
+The connection can also be lost after a command was sent, but before its answer arrived. Then:
+
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, and `RETENTION` without a rule are sent once more, since they
+  don't change anything.
+- Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
+  carried out. Read the data to find out, or send the same points again. That replaces them with
+  themselves, unless another client wrote to the same timestamps since.
+
+Commands from a pipe stop at the first one without an answer. The CLI then reports the number of its line, and
+exits with status 1. Several lines that were pasted into the interactive session stop there as well, but the
+session goes on.
+
+Connecting fails after 10 seconds. There is no time limit for answers, since a query can take long. Ctrl-C stops
+waiting: the interactive session goes on with a new connection, and any other use of the CLI ends. A write may
+then have been carried out or not.
 
 For connection diagnostics, run:
 

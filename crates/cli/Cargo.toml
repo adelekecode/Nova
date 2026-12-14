@@ -16,7 +16,13 @@ anyhow.workspace = true
 clap.workspace = true
 nova-protocol.workspace = true
 rustyline.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+nova-engine.workspace = true
+nova-server.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -491,8 +491,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nova-engine",
  "nova-protocol",
+ "nova-server",
  "rustyline",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 
