@@ -64,8 +64,11 @@ jobs:
         with:
           distribution: temurin
           java-version: 17.0.21+9
+          cache: maven
       - name: Java
         if: ${{ !cancelled() }}
         run: |
-          mvn --batch-mode --no-transfer-progress -f clients/java dependency:build-classpath
+          # With its full name, Maven doesn't have to look for the plugin, which takes many more downloads.
+          mvn --batch-mode --no-transfer-progress -f clients/java \
+            org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
           python clients/check.py java
