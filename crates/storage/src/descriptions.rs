@@ -57,13 +57,34 @@ struct Output {
     length: u64,
 }
 
+/// Returns where the descriptions of a database are.
+#[must_use]
+pub fn descriptions_path(directory: &Path) -> PathBuf {
+    directory.join(FILE_NAME)
+}
+
+/// Atomically and durably creates a file without any descriptions, in place of any that is there.
+///
+/// # Errors
+///
+/// Returns an error if it can't be written.
+pub fn store_no_descriptions(directory: &Path) -> Result<(), StorageError> {
+    create(&descriptions_path(directory))
+}
+
+fn create(path: &Path) -> Result<(), StorageError> {
+    let mut file = UnpublishedFile::create(path.to_owned())?;
+    file.write(&format::header(MAGIC, VERSION))?;
+    file.publish()
+}
+
 /// Returns what the file in a directory holds, from oldest to newest, without changing it.
 ///
 /// # Errors
 ///
 /// Returns an error if the file is damaged, has an unsupported version, or can't be read.
 pub fn read_descriptions(directory: &Path) -> Result<Vec<StoredDescription>, StorageError> {
-    let path = directory.join(FILE_NAME);
+    let path = descriptions_path(directory);
     match fs::read(&path) {
         Ok(bytes) => Ok(decode(&path, &bytes)?.0),
         Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(Vec::new()),
@@ -79,7 +100,7 @@ impl DescriptionFile {
     ///
     /// Returns an error if the file is damaged, has an unsupported version, or can't be read or repaired.
     pub fn open(directory: &Path) -> Result<(Self, Vec<StoredDescription>, u64), StorageError> {
-        let path = directory.join(FILE_NAME);
+        let path = descriptions_path(directory);
         let error = |error| StorageError::io(&path, error);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -127,9 +148,7 @@ impl DescriptionFile {
             return Err(StorageError::InvalidInput("the description is too long"));
         }
         if self.output.is_none() {
-            let mut file = UnpublishedFile::create(self.path.clone())?;
-            file.write(&format::header(MAGIC, VERSION))?;
-            file.publish()?;
+            create(&self.path)?;
         }
         let error = |error| StorageError::io(&self.path, error);
         let output = match &mut self.output {

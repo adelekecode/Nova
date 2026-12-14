@@ -4,8 +4,8 @@ use std::{path::Path, process::ExitCode};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    CheckedSegment, LogReport, LostBlock, MisdescribedBlock, RepairedSegment, StorageError,
-    inspect_logs, inspect_segments, repair_logs,
+    CheckedSegment, LimitFile, LogReport, LostBlock, MisdescribedBlock, RepairedSegment,
+    StorageError, find_missing, inspect_logs, inspect_segments, repair_logs,
 };
 use nova_types::Retention;
 
@@ -99,6 +99,52 @@ pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::
         println!("Nothing was changed.");
     }
     Ok(ExitCode::from(DAMAGE_FOUND))
+}
+
+/// Reports what is lost with a missing file of limits and, with `apply`, puts an empty one in its place.
+///
+/// `retention` is the limit of series that no other one applies to.
+pub fn run_without(
+    data_directory: &Path,
+    retention: Retention,
+    file: LimitFile,
+    apply: bool,
+) -> anyhow::Result<ExitCode> {
+    let missing = find_missing(data_directory, file)
+        .with_context(|| format!("failed to look for {file} in {}", data_directory.display()))?;
+    let Some(missing) = missing else {
+        bail!(
+            "{file} isn't missing in {}, so nothing was changed. If it is damaged, restore it from a backup, or move \
+             it somewhere else first",
+            data_directory.display()
+        );
+    };
+    let lost = match file {
+        LimitFile::Rules => "all limits set with RETENTION SET",
+        LimitFile::Descriptions => {
+            "all limits and labels that series were given with TS.CREATE or TS.ADD"
+        }
+    };
+    println!("{file} is missing in {}.", data_directory.display());
+    println!();
+    if !apply {
+        println!("If you have a backup, restore the file from there.");
+        println!("Otherwise, run the same command with --apply. This gives up {lost}.");
+        println!("Nothing was changed.");
+        return Ok(ExitCode::from(DAMAGE_FOUND));
+    }
+    missing
+        .give_up()
+        .with_context(|| format!("failed to write an empty {file}"))?;
+    println!("There is an empty one now. This gave up {lost}.");
+    println!();
+    println!(
+        "The setting `retention` applies instead, which is {retention} here. Check that it is long enough"
+    );
+    println!(
+        "before you start the server, since it deletes older points, and then set the limits again."
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<Found> {

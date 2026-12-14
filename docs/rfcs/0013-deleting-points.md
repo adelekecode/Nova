@@ -159,8 +159,8 @@ It is replaced like the manifest: written under another name, synchronized, rena
 The numbers of logs and segments never decrease from one deletion to the next. Anything else is damage.
 
 **The manifest gets [version 2](0001-segment-storage.md#manifest)** when a database has its first deletion. It names the
-files that must exist, which is only `DELETIONS` so far. The file is written first, so there is never a manifest that
-needs a missing one. It stays required even if no deletion waits anymore, since the file then exists and is empty.
+files that must exist, as it does [for limits](0008-data-expiry.md#a-lost-file). The file is written first, so there is
+never a manifest that needs a missing one. It stays required even if no deletion waits anymore, since the file then exists and is empty.
 
 ## Failure modes
 

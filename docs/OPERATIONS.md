@@ -62,9 +62,18 @@ again.
 
 The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
 clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. **Include both in backups:** without
-them, only the setting applies, and points that should be kept for longer are deleted. If one of them is damaged, the server doesn't
-start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the limits
-again. If you remove it, start the server with a limit that is long enough until then.
+them, only the setting applies, and points that should be kept for longer are deleted. So once a database has one of these
+files, the server doesn't start if it is missing (`MISSING_RULES` or `MISSING_DESCRIPTIONS`) or damaged. Earlier builds
+refuse to open such a database.
+
+Restore the file from a backup. If there is none, you can give up what was in it:
+
+1. If it is damaged, move it out of the data directory.
+2. Run `nova-server repair --without RULES` with the settings of the server, or `--without DESCRIPTIONS` for the other
+   file. This says what is lost and changes nothing. With `--apply`, it puts an empty file in the place of the missing one.
+3. Start the server with a `retention` that is long enough, and set the limits again. Labels of series that Redis clients
+   had created are lost with `DESCRIPTIONS`, and series that have points can't get any again.
+
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.
 
 ## Deleted points
@@ -255,8 +264,9 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   as a check. The command names each segment as soon as it is repaired.
 
 Logs and segments are repaired independently, and the exit codes are the same for both. The command locks the data
-directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The files `RULES`
-and `DELETIONS` are never changed. If one of them is damaged, the command names it and checks only the logs, see
+directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The files `RULES`,
+`DESCRIPTIONS`, and `DELETIONS` are never changed. If one of them is damaged or missing, the command names it and checks
+only the logs, see
 [Data expiry](#data-expiry) and [Deleted points](#deleted-points).
 
 ## Listing segments

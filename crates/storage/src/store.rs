@@ -31,6 +31,8 @@ pub struct SegmentStore {
     segments: Vec<Arc<Segment>>,
     orphans: Vec<PathBuf>,
     next_number: u64,
+    /// What the next manifest needs, besides what this one does.
+    required_next: RequiredFiles,
     /// The last attempt to replace the manifest failed, so the one on disk may be that one.
     is_uncertain: bool,
 }
@@ -98,6 +100,7 @@ impl SegmentStore {
             segments,
             orphans,
             next_number,
+            required_next: RequiredFiles::default(),
             is_uncertain: false,
         })
     }
@@ -148,22 +151,23 @@ impl SegmentStore {
         self.manifest.required
     }
 
-    /// Records that the database can't be used without some files, which must exist already. Builds that don't
+    /// Records that the database can't be used without some files, which must be durable already. Builds that don't
     /// know one of them then refuse to open it. This can't be undone.
     ///
     /// # Errors
     ///
-    /// Returns an error if the manifest cannot be written. The call can be repeated.
+    /// Returns an error if the manifest cannot be written. The next one that is written records it then.
     pub fn require(&mut self, files: RequiredFiles) -> Result<(), StorageError> {
-        let required = self.manifest.required.with(files);
-        if required == self.manifest.required {
+        self.require_next(files);
+        if self.manifest.required.contains(files) {
             return Ok(());
         }
-        let manifest = Manifest {
-            required,
-            ..self.next_manifest(self.manifest.first_log, self.manifest.segments.clone())?
-        };
-        self.use_manifest(manifest)
+        self.store_manifest(self.manifest.first_log, self.manifest.segments.clone())
+    }
+
+    /// Does the same as [`SegmentStore::require`], but only once another change replaces the manifest.
+    pub fn require_next(&mut self, files: RequiredFiles) {
+        self.required_next = self.required_next.with(files);
     }
 
     /// Returns the number of the next segment. Every segment that is started from now on has at least this
@@ -330,12 +334,7 @@ impl SegmentStore {
 
     /// Replaces the manifest, here only if that succeeds on disk.
     fn store_manifest(&mut self, first_log: u64, segments: Vec<u64>) -> Result<(), StorageError> {
-        let manifest = self.next_manifest(first_log, segments)?;
-        self.use_manifest(manifest)
-    }
-
-    fn next_manifest(&self, first_log: u64, segments: Vec<u64>) -> Result<Manifest, StorageError> {
-        Ok(Manifest {
+        let manifest = Manifest {
             generation: self
                 .manifest
                 .generation
@@ -343,11 +342,8 @@ impl SegmentStore {
                 .ok_or(StorageError::InvalidInput("generations are used up"))?,
             first_log,
             segments,
-            required: self.manifest.required,
-        })
-    }
-
-    fn use_manifest(&mut self, manifest: Manifest) -> Result<(), StorageError> {
+            required: self.manifest.required.with(self.required_next),
+        };
         self.is_uncertain = true;
         manifest.store(&self.directory)?;
         self.is_uncertain = false;

@@ -23,8 +23,8 @@ enum Step {
     /// Replaces the live segments between two positions with one, or removes them.
     Merge(Index, Index, bool),
     Reopen,
-    /// Records that the database needs its deletions.
-    RequireDeletions,
+    /// Records that the database needs some files, at once or with the next manifest.
+    Require(u32, bool),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -33,15 +33,18 @@ fn step() -> impl Strategy<Value = Step> {
         2 => any::<(Index, Index, bool)>()
             .prop_map(|(from, to, is_empty)| Step::Merge(from, to, is_empty)),
         1 => Just(Step::Reopen),
-        1 => Just(Step::RequireDeletions),
+        2 => (1_u32..8, any::<bool>()).prop_map(|(files, at_once)| Step::Require(files, at_once)),
     ]
 }
 
 fn required(files: u32) -> RequiredFiles {
-    match files {
-        0 => RequiredFiles::default(),
-        _ => RequiredFiles::DELETIONS,
-    }
+    let known = [
+        (1, RequiredFiles::DELETIONS),
+        (2, RequiredFiles::RULES),
+        (4, RequiredFiles::DESCRIPTIONS),
+    ];
+    let required = known.into_iter().filter(|(bit, _)| files & bit != 0);
+    required.fold(RequiredFiles::default(), |all, (_, file)| all.with(file))
 }
 
 fn file_name(number: u64) -> String {
@@ -79,8 +82,9 @@ proptest! {
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let (mut generation, mut first_log, mut live) = (0, 0, Vec::new());
-        let mut files = 0;
+        let (mut files, mut next_files) = (0, 0);
         for step in steps {
+            let before = store.generation();
             let new_segment = |store: &mut SegmentStore| {
                 let series = [(key("cpu", &[]), vec![points(&[(1, 1.0)])])];
                 Arc::new(write_segment(store, &series))
@@ -106,12 +110,23 @@ proptest! {
                     generation += 1;
                 }
                 Step::Merge(..) => {}
-                Step::Reopen => store = SegmentStore::open(directory.path()).unwrap(),
-                Step::RequireDeletions => {
-                    store.require(RequiredFiles::DELETIONS).unwrap();
-                    generation += u64::from(files == 0);
-                    files = 1;
+                Step::Reopen => {
+                    store = SegmentStore::open(directory.path()).unwrap();
+                    next_files = files;
                 }
+                Step::Require(more, true) => {
+                    store.require(required(more)).unwrap();
+                    next_files |= more;
+                    generation += u64::from(files & more != more);
+                }
+                Step::Require(more, false) => {
+                    store.require_next(required(more));
+                    next_files |= more;
+                }
+            }
+            // Every new manifest has them, whatever it was written for.
+            if store.generation() != before {
+                files = next_files;
             }
 
             prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
@@ -139,7 +154,7 @@ proptest! {
         first_log in any::<u64>(),
         segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
         missing in any::<Index>(),
-        files in 0_u32..=1,
+        files in 0_u32..8,
         skipped in any::<u64>(),
     ) {
         let directory = tempdir().unwrap();
@@ -191,7 +206,7 @@ proptest! {
         masks in vec(any::<u8>(), 1..=4),
         cut in any::<Index>(),
         repeated in any::<Index>(),
-        files in 0_u32..=1,
+        files in 0_u32..8,
     ) {
         let segments = Vec::from_iter(segments);
         let intact = layout::manifest_requiring(files, generation, first_log, &segments);
@@ -225,7 +240,7 @@ proptest! {
 fn unknown_required_files_need_a_newer_version() {
     let directory = tempdir().unwrap();
     let path = directory.path();
-    for files in (1..32).map(|bit| 1 << bit).chain([3, u32::MAX]) {
+    for files in (3..32).map(|bit| 1 << bit).chain([9, u32::MAX]) {
         let manifest = layout::manifest_requiring(files, 7, 3, &[]);
         write_store(path, &manifest, &[]);
         for error in [

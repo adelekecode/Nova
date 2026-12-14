@@ -22,7 +22,9 @@ mod store;
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
 };
-pub use descriptions::{DescriptionFile, StoredDescription, read_descriptions};
+pub use descriptions::{
+    DescriptionFile, StoredDescription, descriptions_path, read_descriptions, store_no_descriptions,
+};
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
@@ -36,7 +38,7 @@ pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
     RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
-pub use rules::{StoredRule, load_rules, store_rules};
+pub use rules::{StoredRule, load_rules, rules_path, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, segment_number};
