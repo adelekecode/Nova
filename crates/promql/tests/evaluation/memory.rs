@@ -50,10 +50,13 @@ impl Allowed {
     };
 }
 
+/// What fits a selector, the place of each in the stored series, and the times that are wanted.
+type Selected = (Vec<Arc<SeriesKey>>, Vec<usize>, (i64, i64));
+
 pub struct Memory<'a> {
     stored: &'a [StoredSeries],
-    /// For each selector, what fits it, the place of each in `stored`, and the times that are wanted.
-    selected: Vec<(Vec<Arc<SeriesKey>>, Vec<usize>, (i64, i64))>,
+    /// One for each selector.
+    selected: Vec<Selected>,
     /// The rest of the series that is open.
     open: Option<&'a [(i64, f64)]>,
     end: i64,

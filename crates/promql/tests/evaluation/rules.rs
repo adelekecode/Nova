@@ -230,6 +230,7 @@ fn irate_uses_the_last_two_points() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "these are exact")]
 fn functions_over_windows() {
     let stored = single(&[(1, 2.0), (2, 8.0), (3, f64::NAN), (4, 5.0)]);
     let found = |function: &str| value(&format!("{function}(x[1m])"), 4_000, &stored).unwrap();

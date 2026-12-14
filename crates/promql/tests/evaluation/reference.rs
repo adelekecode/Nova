@@ -22,6 +22,10 @@ pub enum Value {
 /// The query fails, and this says why.
 pub type Failure = &'static str;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "there is one part for each kind of expression"
+)]
 pub fn compute(
     expression: &Expression,
     time: i64,
@@ -318,9 +322,7 @@ fn over_time(
                     let rank = quantile * count(all.len() - 1);
                     let below = (0..all.len()).rfind(|&index| count(index) <= rank).unwrap();
                     let share = rank - count(below);
-                    if share == 0.0 {
-                        all[below]
-                    } else if all[below].to_bits() == all[below + 1].to_bits() {
+                    if share == 0.0 || all[below].to_bits() == all[below + 1].to_bits() {
                         all[below]
                     } else {
                         all[below] * (1.0 - share) + all[below + 1] * share

@@ -186,6 +186,10 @@ fn steps() -> impl Strategy<Value = Steps> {
     ]
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "infinite values are only close to themselves"
+)]
 fn is_close(a: f64, b: f64) -> bool {
     a == b || a.is_nan() && b.is_nan() || (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
