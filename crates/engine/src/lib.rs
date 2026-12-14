@@ -720,7 +720,7 @@ impl Engine {
     ) -> Result<Vec<Result<usize, EngineError>>, EngineError> {
         let shared = &self.shared;
         let mut log = shared.lock_log();
-        let points = writes.iter().map(|write| write.records.len()).sum();
+        let points: usize = writes.iter().map(|write| write.records.len()).sum();
         shared.sync_if_due(&mut log)?;
         if let Some(free) = shared.disk_shortage() {
             let records = writes.iter().flat_map(|write| &write.records);
