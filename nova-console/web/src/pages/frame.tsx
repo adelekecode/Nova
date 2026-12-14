@@ -39,6 +39,7 @@ export function PublicFooter() {
         <span className="flex items-center gap-3"><Logo size={16} />Open source under the MIT License</span>
         <nav aria-label="More pages" className="flex flex-wrap gap-x-6 gap-y-2 font-semibold sm:ml-auto">
           <Link to="/docs" className={link}>Docs</Link>
+          <Link to="/docs/benchmarks" className={link}>Benchmarks</Link>
           <a href={REPOSITORY} className={link}>GitHub</a>
           <a href={`${REPOSITORY}/blob/main/ROADMAP.md`} className={link}>Roadmap</a>
           <a href={`${REPOSITORY}/blob/main/SECURITY.md`} className={link}>Security</a>

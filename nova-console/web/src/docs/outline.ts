@@ -33,6 +33,7 @@ export const OUTLINE = [
   ]],
   ["Run Nova yourself", [
     ["run", "Install and start", "From the source, or with Docker"],
+    ["benchmarks", "Benchmarks", "How fast Nova is, and how that was measured"],
     ["configuration", "Configuration", "Every setting, its default, and what it does"],
     ["passwords", "Passwords", "Let other machines connect"],
     ["retention", "How long points are kept", "Limits for everything, or for some series"],
