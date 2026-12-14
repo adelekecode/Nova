@@ -121,6 +121,30 @@ fn gives_the_password_to_the_server() {
     server.stop();
 }
 
+/// Someone can confuse the two variables. `run` checks that the password doesn't show up.
+#[test]
+fn a_password_in_place_of_its_file_is_not_shown() {
+    let address = "127.0.0.1:1".parse().unwrap();
+    for words in [&["PING"][..], &["DOCTOR"], &["--help"], &["--port", "x"]] {
+        let mut command = nova_cli(address);
+        command.args(words).env("NOVA_PASSWORD_FILE", RIGHT);
+        let (status, output, error) = run(&mut command, "");
+        let found = format!("{output}{error}");
+        if words == ["--help"] {
+            assert_eq!(status, 0);
+            assert!(found.contains("[env: NOVA_PASSWORD_FILE]"), "{found}");
+        } else {
+            assert_ne!(status, 0, "{found}");
+        }
+        if words == ["PING"] {
+            assert!(found.contains("belongs in NOVA_PASSWORD"), "{found}");
+        }
+    }
+    let mut command = nova_cli(address);
+    command.args(["--password-file", RIGHT, "PING"]);
+    assert_eq!(run(&mut command, "").0, 1);
+}
+
 /// The health check of the container depends on the exit status.
 #[test]
 fn doctor_tells_a_missing_password_from_a_wrong_one() {

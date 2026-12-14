@@ -108,14 +108,19 @@ fn settings_can_be_checked_without_starting() {
         ),
         ("listen = \"0.0.0.0:7422\"", &[], "has no password"),
         (
-            "password_file = \"/nonexistent\"",
+            "password_file = \"/hunter2\"",
             &[],
-            "the password file /nonexistent",
+            "of its path, only / can be found",
         ),
         (
             "",
             &[("NOVA_PASSWORD", "hunter2")],
             "NOVA_PASSWORD is invalid",
+        ),
+        (
+            "",
+            &[("NOVA_PASSWORD_FILE", "hunter2")],
+            "which belongs in NOVA_PASSWORD",
         ),
     ] {
         let (code, text) = check(contents, variables);

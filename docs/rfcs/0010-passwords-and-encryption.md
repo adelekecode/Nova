@@ -345,6 +345,7 @@ HTTP's `Authorization: Basic`, which Prometheus supports. The user needs the rig
 | What happens | Result |
 | --- | --- |
 | The password file is missing, empty, too short, or can't be read | The server doesn't start, and says why without showing the contents. It never continues without a password |
+| `password_file` is the password itself instead of a path | The same. The error only shows the part of a path that exists |
 | `users_file` is invalid or has no users | The same |
 | The system has no random bytes | The server doesn't start |
 | The password is lost | Put a new one in the file. The data doesn't depend on it |

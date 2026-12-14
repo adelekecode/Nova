@@ -35,7 +35,13 @@ pub struct Arguments {
     pub port: u16,
     /// File that contains the password, if the server has one. It can also be in the environment variable
     /// `NOVA_PASSWORD`, but not in an option, since other users could see it there.
-    #[arg(long, value_name = "FILE", env = "NOVA_PASSWORD_FILE")]
+    // The help doesn't show the value, because it could be the password by mistake.
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "NOVA_PASSWORD_FILE",
+        hide_env_values = true
+    )]
     pub password_file: Option<PathBuf>,
     /// Print raw server responses without terminal formatting.
     #[arg(long, group = "format")]

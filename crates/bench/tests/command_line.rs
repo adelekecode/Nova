@@ -15,6 +15,8 @@ use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+const PASSWORD: &str = "correct-horse-battery";
+
 fn nova_bench(directory: &Path, arguments: &[&str]) -> Output {
     nova_bench_with_password(directory, arguments, None)
 }
@@ -176,7 +178,6 @@ fn a_running_server_keeps_its_own_settings() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn logs_in_to_a_running_server_without_showing_the_password() {
-    const PASSWORD: &str = "correct-horse-battery";
     let directory = tempdir().unwrap();
     let engine = Arc::new(Engine::open(directory.path().join("database")).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -213,6 +214,21 @@ async fn logs_in_to_a_running_server_without_showing_the_password() {
         assert!(!shown.contains("horse"), "{shown}");
     }
     assert!(engine.status().points > 0);
+}
+
+/// Someone can confuse the two variables.
+#[test]
+fn a_password_in_place_of_its_file_is_not_shown() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nova-bench"))
+        .env_remove("NOVA_PASSWORD")
+        .env("NOVA_PASSWORD_FILE", PASSWORD)
+        .arg("--address=127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let shown = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(shown.contains("belongs in NOVA_PASSWORD"), "{shown}");
+    assert!(!shown.contains(PASSWORD), "{shown}");
 }
 
 /// Connecting again or repeating the write would hide that the server failed.
