@@ -362,14 +362,12 @@ Prometheus opens up to 50 connections if Nova is slow. They count towards `max_c
 
 | What | Proposal | License | Brings along |
 | --- | --- | --- | --- |
-| Snappy | `snap` 1.1.2 | **BSD-3-Clause**, which `deny.toml` doesn't allow yet. [Open](#open-questions) | Nothing |
+| Snappy | `snap` 1.1.2 | BSD-3-Clause, which `deny.toml` has to allow | Nothing |
 | Protocol Buffers | Our own reader | | Nothing |
 
 - **`snap`** is the common implementation in Rust. It reads the announced size without expanding anything, and expands
   into memory that the caller provides, which is exactly what is needed here. It contains `unsafe` code. The license
   asks for its text to be included with released programs. The library for encryption needs the same license.
-- **If the license isn't wanted,** our own decoder is a good second choice. Snappy has four kinds of elements, so it
-  would take about 100 lines without `unsafe`. A fuzz target can compare it with `snap`, outside of what is released.
 - **Our own reader** for seven fields has about 200 lines. The common library, `prost` (Apache-2.0), would copy every
   name and value into a string of its own. That is most of the work for such requests, and memory that is hard to
   predict.
@@ -520,11 +518,10 @@ The owner decided these on 14 December 2026:
    RFC 0016 has the numbers.
 6. **Nova isn't tied to Prometheus.** It gets an area of its own, like every other system, and the core never depends on
    it.
+7. **The license BSD-3-Clause is allowed,** so that Nova can use `snap`. Its text comes along with every release.
 
 ## Open questions
 
-- **`snap` needs the license BSD-3-Clause in `deny.toml`,** which is a decision for a maintainer. Recommendation: allow
-  it. If not, our own decoder takes about 100 lines.
 - Whether Nova should keep the data of only one of two Prometheus servers.
 - Whether descriptions and types of metrics are worth storing, which Grafana shows next to a name.
 - Whether 64 parts in the queue for each request are the right number.
