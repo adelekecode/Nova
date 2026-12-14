@@ -1,12 +1,35 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, Outlet, useNavigate, useOutletContext, useParams } from "react-router";
-import { call, get, messageOf, type Database, type Metric, type User } from "../lib/api.ts";
+import {
+  Link,
+  NavLink,
+  Outlet,
+  useNavigate,
+  useOutletContext,
+  useParams,
+} from "react-router";
+import {
+  call,
+  get,
+  messageOf,
+  type Database,
+  type Metric,
+  type User,
+} from "../lib/api.ts";
 import { useResource, useTheme, type Resource } from "../lib/hooks.ts";
-import { Button, IconButton, Menu, menuItem, Problem, StateLabel } from "../ui/basics.tsx";
+import {
+  Button,
+  IconButton,
+  Menu,
+  menuItem,
+  Problem,
+  StateLabel,
+} from "../ui/basics.tsx";
 import { Icon, Logo, Wordmark, type IconName } from "../ui/icons.tsx";
 import { NotFound } from "../pages/not-found.tsx";
+import { isImporting, stopAll } from "../import/jobs.ts";
 import { NewDatabaseDialog } from "./new-database.tsx";
 import { Palette } from "./palette.tsx";
+import { RunningImports } from "./running-imports.tsx";
 
 export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
@@ -24,7 +47,11 @@ export const useShell = () => useOutletContext<ShellContext>();
 /** The sidebar, and everything that can be reached from anywhere. */
 export function Shell({ user }: { user: User }) {
   const { id } = useParams();
-  const databases = useResource("databases", (signal) => get<Database[]>("/databases", signal), 4000);
+  const databases = useResource(
+    "databases",
+    (signal) => get<Database[]>("/databases", signal),
+    4000,
+  );
   const [isNewOpen, setNewOpen] = useState(false);
   const [isPaletteOpen, setPaletteOpen] = useState(false);
   const [theme, toggleTheme] = useTheme();
@@ -32,7 +59,8 @@ export function Shell({ user }: { user: User }) {
 
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey)) (event.preventDefault(), setPaletteOpen((isOpen) => !isOpen));
+      if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey))
+        (event.preventDefault(), setPaletteOpen((isOpen) => !isOpen));
     };
     addEventListener("keydown", press);
     return () => removeEventListener("keydown", press);
@@ -40,85 +68,232 @@ export function Shell({ user }: { user: User }) {
 
   const openNew = () => setNewOpen(true);
   const signOut = async () => {
+    if (
+      isImporting() &&
+      !confirm("An import is still running. Sign out and stop it?")
+    )
+      return;
+    stopAll();
     await call("DELETE", "/session").catch(() => {});
     location.href = "/";
   };
 
   return (
     <div className="min-h-svh lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
-      <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
-        <Link to="/app" aria-label="All databases" className="justify-self-start rounded-md lg:px-2">
-          <span className="max-lg:hidden"><Wordmark /></span>
-          <span className="lg:hidden"><Logo size={20} /></span>
+      <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
+        <Link
+          to="/app"
+          aria-label="All databases"
+          className="justify-self-start rounded-md lg:px-2"
+        >
+          <span className="max-lg:hidden">
+            <Wordmark />
+          </span>
+          <span className="lg:hidden">
+            <Logo size={20} />
+          </span>
         </Link>
         <div className="min-w-0 lg:col-span-full lg:row-start-2">
-          <Menu label="Choose a database" button={
-            <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
-              <span className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`} />
-              <span className="min-w-0 flex-1 truncate text-sm font-semibold">{current?.name ?? "All databases"}</span>
-              <Icon name="down" size={16} className="shrink-0 text-faint" />
-            </span>
-          }>
+          <Menu
+            label="Choose a database"
+            button={
+              <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
+                <span
+                  className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
+                />
+                <span className="min-w-0 flex-1 truncate text-sm font-semibold">
+                  {current?.name ?? "All databases"}
+                </span>
+                <Icon name="down" size={16} className="shrink-0 text-faint" />
+              </span>
+            }
+          >
             <div className="w-64 max-w-[70vw]">
               {databases.data?.map((database) => (
-                <Link key={database.id} to={`/app/${database.id}`} aria-current={database.id === id || undefined} className={menuItem}>
-                  <span className="min-w-0 flex-1 truncate">{database.name}</span>
-                  {database.id === id && <Icon name="check" size={16} className="shrink-0 text-accent" />}
+                <Link
+                  key={database.id}
+                  to={`/app/${database.id}`}
+                  aria-current={database.id === id || undefined}
+                  className={menuItem}
+                >
+                  <span className="min-w-0 flex-1 truncate">
+                    {database.name}
+                  </span>
+                  {database.id === id && (
+                    <Icon
+                      name="check"
+                      size={16}
+                      className="shrink-0 text-accent"
+                    />
+                  )}
                 </Link>
               ))}
-              {Boolean(databases.data?.length) && <div className="my-1 border-t border-line" />}
-              <Link to="/app" className={menuItem}>All databases</Link>
-              <button type="button" className={menuItem} onClick={openNew}><Icon name="plus" size={16} />New database</button>
+              {Boolean(databases.data?.length) && (
+                <div className="my-1 border-t border-line" />
+              )}
+              <Link to="/app" className={menuItem}>
+                All databases
+              </Link>
+              <button type="button" className={menuItem} onClick={openNew}>
+                <Icon name="plus" size={16} />
+                New database
+              </button>
             </div>
           </Menu>
         </div>
         <div className="flex items-center lg:col-start-2 lg:row-start-1">
-          <IconButton icon="search" label={`Search and jump (${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "}K)`} onClick={() => setPaletteOpen(true)} />
-          <span className="lg:hidden"><Account user={user} theme={theme} toggleTheme={toggleTheme} signOut={signOut} side="below" /></span>
+          <IconButton
+            icon="search"
+            label={`Search and jump (${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "}K)`}
+            onClick={() => setPaletteOpen(true)}
+          />
+          <span className="lg:hidden">
+            <Account
+              user={user}
+              theme={theme}
+              toggleTheme={toggleTheme}
+              signOut={signOut}
+              side="below"
+            />
+          </span>
         </div>
 
-        <nav aria-label="Database" className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0">
-          {id && current && PAGES.map(([path, name, icon]) => (
-            <NavLink key={path} end={!path} to={`/app/${id}${path && `/${path}`}`} className={({ isActive }) => `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`}>
-              <Icon name={icon} className="shrink-0 max-sm:hidden" />{name}
-            </NavLink>
-          ))}
+        <nav
+          aria-label="Database"
+          className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0"
+        >
+          {id &&
+            current &&
+            PAGES.map(([path, name, icon]) => (
+              <NavLink
+                key={path}
+                end={!path}
+                to={`/app/${id}${path && `/${path}`}`}
+                className={({ isActive }) =>
+                  `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`
+                }
+              >
+                <Icon name={icon} className="shrink-0 max-sm:hidden" />
+                {name}
+              </NavLink>
+            ))}
         </nav>
 
-        <div className="col-span-full -mx-3 hidden border-t border-line p-3 lg:row-start-4 lg:block">
-          <Link to="/docs" className={`${menuItem} text-muted`}><Icon name="book" />Docs</Link>
-          <Account user={user} theme={theme} toggleTheme={toggleTheme} signOut={signOut} side="above" />
+        <RunningImports current={id} />
+
+        <div className="col-span-full -mx-3 hidden border-t border-line p-3 lg:row-start-5 lg:block">
+          <Link to="/docs" className={`${menuItem} text-muted`}>
+            <Icon name="book" />
+            Docs
+          </Link>
+          <Account
+            user={user}
+            theme={theme}
+            toggleTheme={toggleTheme}
+            signOut={signOut}
+            side="above"
+          />
         </div>
       </aside>
 
       <main className="min-w-0">
-        {Boolean(databases.error) && databases.data && <div className="px-5 pt-5 sm:px-8"><Problem>{messageOf(databases.error)} What you see may be old.</Problem></div>}
+        {Boolean(databases.error) && databases.data && (
+          <div className="px-5 pt-5 sm:px-8">
+            <Problem>
+              {messageOf(databases.error)} What you see may be old.
+            </Problem>
+          </div>
+        )}
         <Outlet context={{ databases, openNew } satisfies ShellContext} />
       </main>
-      <NewDatabaseDialog isOpen={isNewOpen} onClose={() => setNewOpen(false)} onCreated={databases.reload} />
-      <Palette isOpen={isPaletteOpen} onClose={() => setPaletteOpen(false)} databases={databases.data ?? []} current={current} openNew={openNew} toggleTheme={toggleTheme} />
+      <NewDatabaseDialog
+        isOpen={isNewOpen}
+        onClose={() => setNewOpen(false)}
+        onCreated={databases.reload}
+      />
+      <Palette
+        isOpen={isPaletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        databases={databases.data ?? []}
+        current={current}
+        openNew={openNew}
+        toggleTheme={toggleTheme}
+      />
     </div>
   );
 }
 
-function Account({ user, theme, toggleTheme, signOut, side }: { user: User; theme: "light" | "dark"; toggleTheme: () => void; signOut: () => void; side: "above" | "below" }) {
+function Account({
+  user,
+  theme,
+  toggleTheme,
+  signOut,
+  side,
+}: {
+  user: User;
+  theme: "light" | "dark";
+  toggleTheme: () => void;
+  signOut: () => void;
+  side: "above" | "below";
+}) {
   return (
-    <Menu label="Your account" side={side} align={side === "above" ? "left" : "right"} button={
-      <span className={side === "above" ? `${menuItem} h-11` : "grid size-9 place-items-center"}>
-        {user.avatar_url ? <img src={user.avatar_url} alt="" className="size-6 shrink-0 rounded-full bg-sunken" /> : <span className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-soft text-[11px] font-bold text-accent uppercase">{user.login[0]}</span>}
-        {side === "above" && <span className="min-w-0 flex-1 truncate">{user.name ?? user.login}</span>}
-      </span>
-    }>
-      <div className="px-2.5 py-2 text-[13px] text-muted">Signed in as <b className="font-semibold text-ink">{user.login}</b></div>
-      <button type="button" className={menuItem} onClick={toggleTheme}><Icon name={theme === "dark" ? "sun" : "moon"} />{theme === "dark" ? "Light colors" : "Dark colors"}</button>
-      {side === "below" && <Link to="/docs" className={menuItem}><Icon name="book" />Docs</Link>}
-      <button type="button" className={menuItem} onClick={signOut}><Icon name="out" />Sign out</button>
+    <Menu
+      label="Your account"
+      side={side}
+      align={side === "above" ? "left" : "right"}
+      button={
+        <span
+          className={
+            side === "above"
+              ? `${menuItem} h-11`
+              : "grid size-9 place-items-center"
+          }
+        >
+          {user.avatar_url ? (
+            <img
+              src={user.avatar_url}
+              alt=""
+              className="size-6 shrink-0 rounded-full bg-sunken"
+            />
+          ) : (
+            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-soft text-[11px] font-bold text-accent uppercase">
+              {user.login[0]}
+            </span>
+          )}
+          {side === "above" && (
+            <span className="min-w-0 flex-1 truncate">
+              {user.name ?? user.login}
+            </span>
+          )}
+        </span>
+      }
+    >
+      <div className="px-2.5 py-2 text-[13px] text-muted">
+        Signed in as <b className="font-semibold text-ink">{user.login}</b>
+      </div>
+      <button type="button" className={menuItem} onClick={toggleTheme}>
+        <Icon name={theme === "dark" ? "sun" : "moon"} />
+        {theme === "dark" ? "Light colors" : "Dark colors"}
+      </button>
+      {side === "below" && (
+        <Link to="/docs" className={menuItem}>
+          <Icon name="book" />
+          Docs
+        </Link>
+      )}
+      <button type="button" className={menuItem} onClick={signOut}>
+        <Icon name="out" />
+        Sign out
+      </button>
     </Menu>
   );
 }
 
 type Found = { metrics: Metric[]; has_more: boolean };
-type FrameContext = ShellContext & { database: Database; metrics: Resource<Found> };
+type FrameContext = ShellContext & {
+  database: Database;
+  metrics: Resource<Found>;
+};
 export const useDatabase = () => useOutletContext<FrameContext>();
 
 /** Loads what all pages of a database need. A new database starts with nothing from the one before. */
@@ -127,73 +302,169 @@ export function DatabaseFrame() {
   const { id } = useParams();
   const database = shell.databases.data?.find((database) => database.id === id);
   if (!database) {
-    if (!shell.databases.data) return shell.databases.error ? <div className="p-8"><Problem onRetry={shell.databases.reload}>{messageOf(shell.databases.error)}</Problem></div> : <Page><Waiting /></Page>;
+    if (!shell.databases.data)
+      return shell.databases.error ? (
+        <div className="p-8">
+          <Problem onRetry={shell.databases.reload}>
+            {messageOf(shell.databases.error)}
+          </Problem>
+        </div>
+      ) : (
+        <Page>
+          <Waiting />
+        </Page>
+      );
     return <NotFound home="/app" name="list of databases" />;
   }
   return <Loaded key={database.id} shell={shell} database={database} />;
 }
 
-function Loaded({ shell, database }: { shell: ShellContext; database: Database }) {
-  const metrics = useResource(database.state === "running" ? "metrics" : null, (signal) => get<Found>(`/databases/${database.id}/metrics`, signal), 10_000);
+function Loaded({
+  shell,
+  database,
+}: {
+  shell: ShellContext;
+  database: Database;
+}) {
+  const metrics = useResource(
+    database.state === "running" ? "metrics" : null,
+    (signal) => get<Found>(`/databases/${database.id}/metrics`, signal),
+    10_000,
+  );
   // The first points of an empty database should appear at once, not with the next full look.
   const count = database.stats?.metrics;
-  useEffect(() => { if (count) metrics.reload(); }, [count, metrics.reload]);
-  return <Outlet context={{ ...shell, database, metrics } satisfies FrameContext} />;
+  useEffect(() => {
+    if (count) metrics.reload();
+  }, [count, metrics.reload]);
+  return (
+    <Outlet context={{ ...shell, database, metrics } satisfies FrameContext} />
+  );
 }
 
 /** The top of a page, with the name of the page and what can be done on it. */
-export function PageHeader({ title, children }: { title: React.ReactNode; children?: React.ReactNode }) {
+export function PageHeader({
+  title,
+  children,
+}: {
+  title: React.ReactNode;
+  children?: React.ReactNode;
+}) {
   return (
     <header className="mb-7 flex min-h-9.5 flex-wrap items-center justify-between gap-x-6 gap-y-3">
       <h1 className="display-small text-[1.75rem]">{title}</h1>
-      {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
+      {children && (
+        <div className="flex flex-wrap items-center gap-2">{children}</div>
+      )}
     </header>
   );
 }
 
-export const Page = ({ children, className = "" }: { children: React.ReactNode; className?: string }) => (
-  <div className={`mx-auto w-full max-w-[1180px] px-5 pt-7 pb-16 sm:px-8 lg:pt-9 ${className}`}>{children}</div>
+export const Page = ({
+  children,
+  className = "",
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) => (
+  <div
+    className={`mx-auto w-full max-w-[1180px] px-5 pt-7 pb-16 sm:px-8 lg:pt-9 ${className}`}
+  >
+    {children}
+  </div>
 );
 
 /** Stands where something will be. It only appears if that takes a while, so fast answers don't flicker. */
 export const Waiting = ({ rows = 3 }: { rows?: number }) => (
-  <div role="status" aria-label="Loading" className="arrive" style={{ animationDelay: "300ms" }}>
+  <div
+    role="status"
+    aria-label="Loading"
+    className="arrive"
+    style={{ animationDelay: "300ms" }}
+  >
     <div className="breathing mb-9 h-8 w-52 rounded-md bg-line" />
     <div className="breathing divide-y divide-line rounded-xl border border-line bg-surface">
-      {Array.from({ length: rows }, (_, row) => <div key={row} className="flex h-[5.25rem] items-center px-6"><div className="h-4 rounded bg-line" style={{ width: `${44 - row * 9}%` }} /></div>)}
+      {Array.from({ length: rows }, (_, row) => (
+        <div key={row} className="flex h-[5.25rem] items-center px-6">
+          <div
+            className="h-4 rounded bg-line"
+            style={{ width: `${44 - row * 9}%` }}
+          />
+        </div>
+      ))}
     </div>
   </div>
 );
 
 /** The lines of a chart that isn't there yet, as high as the chart will be. */
 export const ChartSpace = ({ height }: { height: number }) => (
-  <div role="status" aria-label="Loading" className="arrive" style={{ height, animationDelay: "300ms" }}>
-    <div className="breathing flex h-full flex-col justify-between pt-14 pb-8">{Array.from({ length: 5 }, (_, line) => <div key={line} className="border-t border-line" />)}</div>
+  <div
+    role="status"
+    aria-label="Loading"
+    className="arrive"
+    style={{ height, animationDelay: "300ms" }}
+  >
+    <div className="breathing flex h-full flex-col justify-between pt-14 pb-8">
+      {Array.from({ length: 5 }, (_, line) => (
+        <div key={line} className="border-t border-line" />
+      ))}
+    </div>
   </div>
 );
 
 /** Shown instead of a page that needs a running database. */
-export function NotRunning({ database, onStarted }: { database: Database; onStarted: () => void }) {
+export function NotRunning({
+  database,
+  onStarted,
+}: {
+  database: Database;
+  onStarted: () => void;
+}) {
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const navigate = useNavigate();
   const start = async () => {
     setBusy(true);
     setError(undefined);
-    try { await call("POST", `/databases/${database.id}/start`); } catch (error) { setError(error); }
+    try {
+      await call("POST", `/databases/${database.id}/start`);
+    } catch (error) {
+      setError(error);
+    }
     onStarted();
     setBusy(false);
   };
   return (
     <section className="max-w-xl rounded-xl border border-line bg-surface p-7">
       <StateLabel state={database.state} />
-      <h2 className="title mt-3 text-xl">{database.state === "starting" ? "The database is starting" : database.state === "failed" ? "The database has stopped working" : "The database is stopped"}</h2>
-      <p className="mt-2 text-muted">{database.state === "starting" ? "This takes a moment." : database.problem ?? "Its data is kept. Programs can't write or ask until it is started again."}</p>
-      {Boolean(error) && <div className="mt-4"><Problem>{messageOf(error)}</Problem></div>}
+      <h2 className="title mt-3 text-xl">
+        {database.state === "starting"
+          ? "The database is starting"
+          : database.state === "failed"
+            ? "The database has stopped working"
+            : "The database is stopped"}
+      </h2>
+      <p className="mt-2 text-muted">
+        {database.state === "starting"
+          ? "This takes a moment."
+          : (database.problem ??
+            "Its data is kept. Programs can't write or ask until it is started again.")}
+      </p>
+      {Boolean(error) && (
+        <div className="mt-4">
+          <Problem>{messageOf(error)}</Problem>
+        </div>
+      )}
       {database.state !== "starting" && (
         <div className="mt-6 flex gap-2">
-          <Button icon="play" isBusy={isBusy} onClick={start}>{isBusy ? "Starting…" : "Start it"}</Button>
-          <Button look="quiet" onClick={() => navigate(`/app/${database.id}/settings`)}>Settings</Button>
+          <Button icon="play" isBusy={isBusy} onClick={start}>
+            {isBusy ? "Starting…" : "Start it"}
+          </Button>
+          <Button
+            look="quiet"
+            onClick={() => navigate(`/app/${database.id}/settings`)}
+          >
+            Settings
+          </Button>
         </div>
       )}
     </section>

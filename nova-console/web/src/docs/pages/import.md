@@ -40,9 +40,15 @@ A column that is different in almost every row, such as a number for each row or
 
 Under the table, you see how many points there are, from when to when, and what can't be stored. Nothing is stored before you choose **Import**.
 
+## While it runs
+
+You can go to other pages, and start an import into another database. The progress stays at the side, and a click on it brings you back. Only keep the tab open, because the file is in your browser. If you close it too early, your browser asks first.
+
+Several parts of the file are sent at the same time. If it has two values for the same series and time, only one of them is kept.
+
 ## If something stops it
 
-**Go on** continues where it stopped. You can also import the same file again: a point with the same series and time [replaces the one before](write#one-value-for-each-moment), so nothing is there twice.
+If the server can't be reached, the console tries again for about two minutes by itself. **Go on** continues where it stopped. You can also import the same file again: a point with the same series and time [replaces the one before](write#one-value-for-each-moment), so nothing is there twice.
 
 Your file isn't sent anywhere. The page reads it in your browser and only sends the points.
 

@@ -17,6 +17,7 @@ mod overview;
 mod sample;
 mod secret;
 mod time;
+mod together;
 mod usage;
 
 use std::{sync::Arc, time::Duration};
@@ -31,7 +32,10 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use tokio::signal::unix::{SignalKind, signal};
-use tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer};
+use tower_http::{
+    compression::CompressionLayer, decompression::RequestDecompressionLayer,
+    set_header::SetResponseHeaderLayer,
+};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -40,6 +44,10 @@ use config::Config;
 use error::ApiError;
 use instances::{Instances, SYSTEM};
 use limits::LIMITS;
+use together::together;
+
+/// Each reads its files and its log, so many at once would only compete for the disk.
+const STARTS_AT_ONCE: usize = 4;
 
 /// What every request can use.
 pub struct App {
@@ -123,9 +131,9 @@ async fn start_databases(app: Arc<App>) {
     match ids.await {
         // A failure is logged, and the console shows it to the owner.
         Ok(ids) => {
-            for id in ids {
-                let _ = app.instances.start(id).await;
-            }
+            // One after the other, the last ones would be away for long after every new version of the console.
+            let starts = ids.into_iter().map(|id| app.instances.start(id));
+            together(STARTS_AT_ONCE, starts.collect()).await;
         }
         Err(error) => warn!(
             error = format!("{error:#}"),
@@ -156,7 +164,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/databases/{id}/command", post(databases::run))
         .route("/databases/{id}/assistant", post(assistant::ask))
         .route("/databases/{id}/live", get(live::watch))
-        .route("/databases/{id}/points", post(databases::import))
+        .route(
+            "/databases/{id}/points",
+            // The limit for the size of a request counts after this, so a small body can't become a huge one.
+            post(databases::import).layer(RequestDecompressionLayer::new()),
+        )
         .route(
             "/databases/{id}/saved",
             get(dashboards::saved).post(dashboards::save),

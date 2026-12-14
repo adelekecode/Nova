@@ -1,6 +1,6 @@
 //! What signed-in people can do with their databases.
 
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
 use axum::{
     Json,
@@ -8,6 +8,7 @@ use axum::{
     http::StatusCode,
 };
 use nova_client::{Aggregation, Function, Operation};
+use nova_protocol::NameList;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
@@ -18,9 +19,10 @@ use crate::{
     auth::User,
     command::{self, Access, Answer, Question},
     error::{ApiError, ApiResult, Body},
-    instances::{Instance, State as Running},
+    instances::{Instance, QUERIES_AT_ONCE, State as Running},
     limits::LIMITS,
     secret, time,
+    together::together,
 };
 
 #[derive(Serialize)]
@@ -106,11 +108,8 @@ pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec
     let query = format!("SELECT {COLUMNS} FROM databases WHERE user_id = $1 ORDER BY created_at");
     let rows = client.query(&query, &[&user.id]).await?;
     drop(client);
-    let mut databases = Vec::new();
-    for row in &rows {
-        databases.push(describe(&app, row).await);
-    }
-    Ok(Json(databases))
+    let databases = rows.iter().map(|row| describe(&app, row)).collect();
+    Ok(Json(together(LIMITS.databases, databases).await))
 }
 
 #[derive(Deserialize)]
@@ -285,38 +284,40 @@ pub async fn metrics(
     found.sort_unstable();
     let end = time::now();
     let range = end - time::HOUR..=end;
-    let mut metrics = Vec::new();
-    for (index, (name, numbers)) in found.into_iter().enumerate() {
-        let course = async {
-            let selector = name.parse().ok()?;
-            let operation = Operation::Aggregate(Aggregation {
-                function: Function::Avg,
-                bucket_width: Some(time::MINUTE),
-                group_by: Some(Vec::new()),
-            });
-            let mut results = instance
-                .client
-                .query(&selector, range.clone(), operation)
-                .await
-                .ok()?;
-            let points = results.pop()?.points;
-            Some(
-                points
-                    .iter()
-                    .map(|point| (point.timestamp, point.value))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let course = if index < WITH_COURSE {
-            course.await
-        } else {
-            None
-        };
-        metrics.push(json!({ "name": name, "series": numbers.first(), "course": course }));
-    }
+    let courses = found
+        .iter()
+        .take(WITH_COURSE)
+        .map(|(name, _)| course_of(&instance, name, range.clone()));
+    let mut courses = together(QUERIES_AT_ONCE, courses.collect())
+        .await
+        .into_iter();
+    let metrics: Vec<_> = found
+        .iter()
+        .map(|(name, numbers)| {
+            json!({ "name": name, "series": numbers.first(), "course": courses.next().flatten() })
+        })
+        .collect();
     Ok(Json(
         json!({ "metrics": metrics, "has_more": metrics.len() == SHOWN }),
     ))
+}
+
+/// The average of all series of a metric for each minute.
+async fn course_of(
+    instance: &Instance,
+    metric: &str,
+    range: RangeInclusive<i64>,
+) -> Option<Vec<(i64, f64)>> {
+    let selector = metric.parse().ok()?;
+    let operation = Operation::Aggregate(Aggregation {
+        function: Function::Avg,
+        bucket_width: Some(time::MINUTE),
+        group_by: Some(Vec::new()),
+    });
+    let results = instance.client.query(&selector, range, operation).await;
+    let points = results.ok()?.pop()?.points;
+    let points = points.iter().map(|point| (point.timestamp, point.value));
+    Some(points.collect())
 }
 
 #[derive(Serialize)]
@@ -344,24 +345,28 @@ pub async fn labels_of(
     most_labels: usize,
     most_values: usize,
 ) -> ApiResult<Vec<Label>> {
-    let list = async |command: String| -> ApiResult<_> {
-        let answer = instance.ask(&command).await?;
-        let list = nova_protocol::parse_list(&answer);
-        Ok(list.map_err(|_| anyhow::anyhow!("Nova answered LIST in an unknown form"))?)
-    };
-    let mut labels = Vec::new();
-    for name in list(format!("LIST LABELS {metric} LIMIT {most_labels}"))
-        .await?
-        .names
-    {
-        let found = list(format!("LIST VALUES {name} {metric} LIMIT {most_values}")).await?;
-        labels.push(Label {
+    let command = format!("LIST LABELS {metric} LIMIT {most_labels}");
+    let names = list_of(instance, command).await?.names;
+    let values = names.iter().map(|name| {
+        let command = format!("LIST VALUES {name} {metric} LIMIT {most_values}");
+        list_of(instance, command)
+    });
+    let values = together(QUERIES_AT_ONCE, values.collect()).await;
+    let labels = names.into_iter().zip(values).map(|(name, found)| {
+        let found = found?;
+        Ok(Label {
             name,
             values: found.names,
             has_more: found.has_more,
-        });
-    }
-    Ok(labels)
+        })
+    });
+    labels.collect()
+}
+
+async fn list_of(instance: &Instance, command: String) -> ApiResult<NameList> {
+    let answer = instance.ask(&command).await?;
+    let list = nova_protocol::parse_list(&answer);
+    Ok(list.map_err(|_| anyhow::anyhow!("Nova answered LIST in an unknown form"))?)
 }
 
 pub async fn query(
@@ -393,16 +398,16 @@ pub async fn run(
     ))
 }
 
-/// Stores points that somebody imports in the console, as `/v1/write` does for programs.
+/// Stores points that somebody imports in the console. Several of these arrive at once.
 pub async fn import(
     State(app): State<Arc<App>>,
     user: User,
     Path(id): Path<Uuid>,
-    Body(body): Body<Value>,
+    Body(body): Body<command::Import>,
 ) -> ApiResult<Json<Value>> {
     let instance = find_running(&app, &user, id).await?;
     instance.writes.check()?;
-    let written = command::write(&instance, command::read_points(body)?).await?;
+    let written = command::write(&instance, body.read()?).await?;
     Ok(Json(json!({ "written": written })))
 }
 

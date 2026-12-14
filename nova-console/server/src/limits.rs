@@ -23,6 +23,8 @@ pub struct Limits {
     pub series: usize,
     pub retention_ms: i64,
     pub points_per_request: usize,
+    /// For imports in the console, whose requests don't repeat the labels of every point.
+    pub points_per_import: usize,
     pub writes_per_second: f64,
     pub reads_per_second: f64,
     pub request_bytes: usize,
@@ -47,6 +49,7 @@ pub const LIMITS: Limits = Limits {
     series: 10_000,
     retention_ms: 30 * DAY,
     points_per_request: 5_000,
+    points_per_import: 20_000,
     writes_per_second: 50.0,
     reads_per_second: 20.0,
     request_bytes: 1024 * 1024,

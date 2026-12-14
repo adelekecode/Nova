@@ -17,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use futures_util::future::join_all;
 use nova_client::{Client, Options};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -39,6 +40,8 @@ use crate::{
 pub const SYSTEM: Uuid = Uuid::nil();
 /// How long a server can take to read its log before it counts as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many queries each database answers at the same time. Pages don't ask for more at once, as those would only wait.
+pub const QUERIES_AT_ONCE: usize = 4;
 /// Nova gives clients five seconds to finish, and then writes everything to disk.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESTARTS: u32 = 5;
@@ -202,12 +205,8 @@ impl Instances {
 
     pub async fn stop_all(&self) {
         let ids: Vec<_> = self.slots().keys().copied().collect();
-        let mut tasks = Vec::new();
-        for id in ids {
-            tasks.push(self.stop(id));
-        }
         // They mostly wait for other processes, so one after the other would only take longer.
-        futures_join(tasks).await;
+        join_all(ids.into_iter().map(|id| self.stop(id))).await;
     }
 
     /// Stops a database and deletes all its data.
@@ -286,7 +285,7 @@ impl Instances {
             .args(["--max-values-per-label", &LIMITS.series.to_string()])
             .args(["--retention", &format!("{}d", LIMITS.retention_ms / DAY)])
             .args(["--max-connections", "64"])
-            .args(["--max-concurrent-queries", "2"])
+            .args(["--max-concurrent-queries", &QUERIES_AT_ONCE.to_string()])
             .args(["--max-query-series", &LIMITS.query_series.to_string()])
             .args([
                 "--max-query-scanned-points",
@@ -475,6 +474,8 @@ async fn connect(child: &mut Child, address: &str, password: &str) -> anyhow::Re
             // Points keep the time that the console gave them, so writing one twice changes nothing.
             let options = Options::new(address).password(password).repeat_writes(true);
             return Ok(options
+                // An import takes six, and a page that asks many things at once should not wait for it.
+                .max_connections(16)
                 .answer_timeout(Duration::from_secs(15))
                 .connect()
                 .await?);
@@ -551,19 +552,6 @@ async fn write_private(path: &Path, text: &str) -> io::Result<()> {
         .await?;
     file.write_all(text.as_bytes()).await?;
     file.sync_all().await
-}
-
-async fn futures_join(tasks: Vec<impl Future<Output = ()>>) {
-    let mut tasks: Vec<_> = tasks.into_iter().map(Box::pin).collect();
-    std::future::poll_fn(move |context| {
-        tasks.retain_mut(|task| task.as_mut().poll(context).is_pending());
-        if tasks.is_empty() {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
 }
 
 /// A panic elsewhere can't leave these values half changed.

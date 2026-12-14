@@ -1,27 +1,65 @@
 /** A failure that the server explained. The message is written for people. */
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
     super(message);
   }
 }
 
-export async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
       method,
       signal,
-      headers: body === undefined ? undefined : { "content-type": "application/json" },
-      // Text is JSON already.
-      body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
+      headers:
+        body === undefined
+          ? undefined
+          : {
+              "content-type": "application/json",
+              ...(body instanceof ArrayBuffer && {
+                "content-encoding": "gzip",
+              }),
+            },
+      // Text is JSON already, and bytes are JSON that was compressed.
+      body:
+        body === undefined ||
+        typeof body === "string" ||
+        body instanceof ArrayBuffer
+          ? body
+          : JSON.stringify(body),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new ApiError(0, "OFFLINE", "Can't reach the console. Check your connection.");
+    throw new ApiError(
+      0,
+      "OFFLINE",
+      "Can't reach the console. Check your connection.",
+    );
   }
-  if (response.ok) return (response.status === 204 || response.status === 202 ? undefined : await response.json()) as T;
-  const error = await response.json().then((body) => body.error, () => null);
-  throw new ApiError(response.status, error?.code ?? "UNKNOWN", error?.message ?? "Something went wrong. Please try again.");
+  if (response.ok)
+    return (
+      response.status === 204 || response.status === 202
+        ? undefined
+        : await response.json()
+    ) as T;
+  const error = await response.json().then(
+    (body) => body.error,
+    () => null,
+  );
+  throw new ApiError(
+    response.status,
+    error?.code ?? "UNKNOWN",
+    error?.message ?? "Something went wrong. Please try again.",
+  );
 }
 
 /** Where programs send their requests. */
@@ -32,43 +70,104 @@ export const API_URL = __SERVER_URL__;
  * because it happens every second for each visitor.
  */
 export async function demo<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const answer = await fetch(`${API_URL}/demo${path}`, { signal }).catch((error: unknown) => {
-    if (signal?.aborted) throw error;
-    throw new ApiError(0, "OFFLINE", "The live demo can't be reached at the moment.");
-  });
+  const answer = await fetch(`${API_URL}/demo${path}`, { signal }).catch(
+    (error: unknown) => {
+      if (signal?.aborted) throw error;
+      throw new ApiError(
+        0,
+        "OFFLINE",
+        "The live demo can't be reached at the moment.",
+      );
+    },
+  );
   const body = await answer.json().catch(() => null);
-  if (!answer.ok) throw new ApiError(answer.status, body?.error?.code ?? "UNKNOWN", body?.error?.message ?? "The live demo has a problem.");
+  if (!answer.ok)
+    throw new ApiError(
+      answer.status,
+      body?.error?.code ?? "UNKNOWN",
+      body?.error?.message ?? "The live demo has a problem.",
+    );
   return body as T;
 }
 
-export const get = <T>(path: string, signal?: AbortSignal) => call<T>("GET", path, undefined, signal);
+export const get = <T>(path: string, signal?: AbortSignal) =>
+  call<T>("GET", path, undefined, signal);
 
 export const messageOf = (error: unknown) =>
-  error instanceof ApiError ? error.message : "Something went wrong. Please try again.";
+  error instanceof ApiError
+    ? error.message
+    : "Something went wrong. Please try again.";
 
 export type Limits = {
-  databases: number; keys: number; memory_bytes: number; disk_bytes: number; series: number; retention_ms: number;
-  points_per_request: number; writes_per_second: number; reads_per_second: number; request_bytes: number;
-  query_series: number; query_points_read: number; query_points_returned: number; query_ms: number; assistant_questions: number;
-  saved_queries: number; dashboards: number; charts: number;
+  databases: number;
+  keys: number;
+  memory_bytes: number;
+  disk_bytes: number;
+  series: number;
+  retention_ms: number;
+  points_per_request: number;
+  points_per_import: number;
+  writes_per_second: number;
+  reads_per_second: number;
+  request_bytes: number;
+  query_series: number;
+  query_points_read: number;
+  query_points_returned: number;
+  query_ms: number;
+  assistant_questions: number;
+  saved_queries: number;
+  dashboards: number;
+  charts: number;
 };
-export type User = { id: string; login: string; name: string | null; avatar_url: string | null };
-export type Session = { user: User | null; can_sign_in: boolean; has_assistant: boolean; limits: Limits };
+export type User = {
+  id: string;
+  login: string;
+  name: string | null;
+  avatar_url: string | null;
+};
+export type Session = {
+  user: User | null;
+  can_sign_in: boolean;
+  has_assistant: boolean;
+  limits: Limits;
+};
 
-export type Stats = { points: number; series: number; metrics: number; memory_bytes: number; disk_bytes: number };
+export type Stats = {
+  points: number;
+  series: number;
+  metrics: number;
+  memory_bytes: number;
+  disk_bytes: number;
+};
 export type Database = {
-  id: string; name: string; created_at: number; state: "running" | "starting" | "stopped" | "failed";
-  problem: string | null; has_sample: boolean; stats: Stats | null;
+  id: string;
+  name: string;
+  created_at: number;
+  state: "running" | "starting" | "stopped" | "failed";
+  problem: string | null;
+  has_sample: boolean;
+  stats: Stats | null;
 };
 export type Metric = { name: string; series: number; course: Point[] | null };
 export type Label = { name: string; values: string[]; has_more: boolean };
 export type Key = {
-  id: string; name: string; hint: string; can_read: boolean; can_write: boolean; created_at: number; last_used_at: number | null;
+  id: string;
+  name: string;
+  hint: string;
+  can_read: boolean;
+  can_write: boolean;
+  created_at: number;
+  last_used_at: number | null;
 };
 
 /** Milliseconds since 1970 and a value, which is null if it isn't a number. */
 export type Point = [time: number, value: number | null];
-export type Series = { key: string; metric: string; labels: [string, string][]; points: Point[] };
+export type Series = {
+  key: string;
+  metric: string;
+  labels: [string, string][];
+  points: Point[];
+};
 export type Answer = { command: string; took_us: number } & (
   | { kind: "series"; series: Series[] }
   | { kind: "names"; names: string[]; has_more: boolean }
@@ -79,12 +178,23 @@ export type Answer = { command: string; took_us: number } & (
 /** A query that somebody gave a name. */
 export type SavedQuery = { id: string; name: string; command: string };
 export type ChartView = "chart" | "number" | "table";
-export type Chart = { title: string; command: string; view: ChartView; is_wide: boolean };
+export type Chart = {
+  title: string;
+  command: string;
+  view: ChartView;
+  is_wide: boolean;
+};
 export type Dashboard = { id: string; name: string; charts: Chart[] };
 /** What a chart of a dashboard shows at the moment. The command is the one that was saved. */
 export type ChartAnswer = { command: string; answer?: Answer; error?: string };
 
 export type Question = {
-  metric: string; where?: { label: string; is: string; value: string }[]; from: string | number; to?: string | number;
-  show: string; count?: number; every?: string; by?: string[];
+  metric: string;
+  where?: { label: string; is: string; value: string }[];
+  from: string | number;
+  to?: string | number;
+  show: string;
+  count?: number;
+  every?: string;
+  by?: string[];
 };
