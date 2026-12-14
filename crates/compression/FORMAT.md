@@ -23,6 +23,7 @@ know.
 | 5 | Value runs | Values |
 | 6 | Dictionary | Lists of strings |
 | 7 | LZ4 | Blocks |
+| 8 | Decimal | Values |
 
 ## Limits
 
@@ -116,6 +117,35 @@ Equal neighbors are combined, comparing their bits. Each run is the value as 8 l
 followed by the varint of how many times it occurs in a row. Runs repeat until all values are
 covered. A run of 0, or one that goes past the last value, is invalid.
 
+### 8: decimal
+
+Every value is a whole number divided by a power of ten, which is the same for the whole column. Values that
+can't be given back exactly that way are *exceptions* and are also stored in full.
+
+1. One byte: twice the number of decimal places `p`, plus the *base*, which is 0 or 1. `p` is at most 22.
+2. The varint of the number of exceptions. For each, in the order of their positions: the varint of how many
+   values are between it and the previous exception, or the start of the column, and its bits as 8
+   little-endian bytes. An exception after the last value is invalid.
+3. The varint of the zigzag of the first whole number.
+4. The other whole numbers, in groups of 128. The last group can be smaller. A group is:
+   - the number of bits `w` that each of its differences takes, one byte, at most 56
+   - the varint of the zigzag of its smallest difference
+   - a bit stream of its own, with each difference minus the smallest one in `w` bits. If `w` is 0, it is
+     empty.
+
+With base 0, a difference is that from the first whole number, and with base 1, that from the previous one.
+All arithmetic on whole numbers wraps around at 64 bits, in two's complement.
+
+A value is its whole number, converted to the nearest 64-bit float, divided by 10^`p`, and rounded to the
+nearest float. If two floats are equally near, the one with an even last bit is used, as is usual for IEEE 754.
+Exceptions then replace the values at their positions. Their whole numbers have no meaning, but are there, so
+that the other differences don't depend on exceptions.
+
+Writers only use whole numbers from -2^53 to 2^53, all of which floats hold exactly. They compare the bits of
+each result with those of the value, so negative zero and NaN are always exceptions. How they choose `p` and the
+base is up to them. For the whole number of an exception, Nova repeats the one before, or uses the first that
+follows if there is none.
+
 ## Lists of strings
 
 ### 6: dictionary
@@ -156,4 +186,4 @@ must accept all of them. Nova computes the exact size of each encoding without p
 uses the smallest. If sizes are equal, it prefers the first in this order:
 
 - Timestamps: plain, delta runs, delta, delta of delta.
-- Values: plain, value runs, XOR.
+- Values: plain, value runs, decimal, XOR.

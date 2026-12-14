@@ -24,10 +24,14 @@ fn report(dataset: &str, column: &str, codec: &dyn Debug, ratio: f64) {
 fn typical_columns_become_smaller() {
     // The codec each column should get, and a ratio it must at least reach.
     let expected = [
-        ("regular", (T::DeltaRuns, 2_000.0), (V::Xor, 4.5)),
-        ("jittered", (T::DeltaOfDelta, 7.0), (V::Xor, 5.0)),
+        ("regular", (T::DeltaRuns, 2_000.0), (V::Decimal, 250.0)),
+        ("jittered", (T::DeltaOfDelta, 7.0), (V::Decimal, 8.0)),
         ("constant", (T::DeltaRuns, 2_000.0), (V::Runs, 2_000.0)),
         ("slowly changing", (T::DeltaRuns, 90.0), (V::Xor, 25.0)),
+        ("one decimal", (T::DeltaRuns, 2_000.0), (V::Decimal, 14.0)),
+        ("two decimals", (T::DeltaRuns, 2_000.0), (V::Decimal, 10.0)),
+        ("counter", (T::DeltaRuns, 2_000.0), (V::Decimal, 9.5)),
+        ("full precision", (T::DeltaRuns, 2_000.0), (V::Xor, 1.1)),
         ("random", (T::Plain, 1.0), (V::Plain, 1.0)),
     ];
     for (dataset, expected) in datasets().iter().zip(expected) {

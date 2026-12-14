@@ -2,6 +2,8 @@
 
 use proptest::{collection::vec, prelude::*};
 
+use crate::words;
+
 pub fn timestamps(max_len: usize) -> impl Strategy<Value = Vec<i64>> {
     let unrelated = vec(any::<i64>(), 0..=max_len);
     let extreme = vec(
@@ -62,7 +64,28 @@ pub fn value_words(max_len: usize) -> impl Strategy<Value = Vec<u64>> {
             })
             .collect::<Vec<_>>()
     });
-    prop_oneof![unrelated, special, related]
+    prop_oneof![unrelated, special, related, decimal_words(max_len)]
+}
+
+/// Decimal numbers with up to as many places as a float can have, close together or far apart, with
+/// some other values between them.
+fn decimal_words(max_len: usize) -> impl Strategy<Value = Vec<u64>> {
+    let column = (0..25_u32, 0..64_u32, 0..20_u32).prop_flat_map(move |(places, shift, odd)| {
+        let decimal = any::<i64>().prop_map(move |number| decimal(number >> shift, places));
+        vec(
+            prop_oneof![
+                20 - odd => decimal,
+                odd => any::<u64>().prop_map(f64::from_bits),
+            ],
+            0..=max_len,
+        )
+    });
+    column.prop_map(|column| words(&column))
+}
+
+/// Returns the float closest to a number divided by a power of ten.
+pub fn decimal(number: i64, places: u32) -> f64 {
+    format!("{number}e-{places}").parse().unwrap()
 }
 
 /// Short strings that often repeat, mixed with longer ones that rarely do.

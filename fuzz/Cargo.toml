@@ -76,5 +76,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "values"
+path = "fuzz_targets/values.rs"
+test = false
+doc = false
+bench = false
+
 # Keeps this package out of the main workspace, because it needs a nightly compiler.
 [workspace]

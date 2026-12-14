@@ -276,7 +276,8 @@ probability of about 1 in 4 billion, before the comparison with the index entry.
   with a newer version is refused with an error that names the version. It is never guessed at.
 - Any change to the layouts above increases the version. The header layout never changes.
 - A new column codec does not change the segment version. An older build reports a block that uses one
-  as having an unknown codec, rather than as failing its checksum.
+  as having an unknown codec, rather than as failing its checksum. [Codecs added later](#codecs-added-later)
+  says what that means for going back to an older build.
 - Limits that are checked while reading can be raised but not lowered: the length of names, the number
   of labels, and the points per block. Raising them increases the version, so that older builds refuse
   the file instead of reporting damage.
@@ -284,6 +285,46 @@ probability of about 1 in 4 billion, before the comparison with the index entry.
   files never change.
 
 Until Nova 1.0, a version may be dropped in a release that says so and explains how to migrate.
+
+### Codecs added later
+
+| Codec | Used for | Added |
+| --- | --- | --- |
+| 8, decimal | Values with few decimal places, and counters | December 2026, before the first release |
+
+A build from before a codec was added still opens the database. This was tried with the decimal codec:
+
+| The older build | Result |
+| --- | --- |
+| Starts, and accepts writes | Works |
+| Counts points, or finds the smallest or largest value | Works where it uses the statistics of blocks |
+| Reads the points of such a block, also for sums and averages | Fails with `CORRUPT`, names the file and the block, and says `unknown column codec` |
+| Merges a segment that holds such a block | Skips the segment, keeps its file, and reports a failed merge |
+| Repairs the database | Leaves the segment as it is |
+
+No data is lost or changed, and a build that knows the codec reads everything again, including what the older one
+wrote. Nothing converts blocks back, so anyone who may want to go back needs a copy of the data directory from
+before the upgrade.
+
+The decimal codec is only used where it makes a column smaller than every other codec does. Columns of 4,096
+values, on an Apple M4:
+
+| Values | Before | Now | Read before | Read now |
+| --- | ---: | ---: | ---: | ---: |
+| Sensor with one decimal place | 5.35 | 0.52 | 277 | 710 |
+| Price with two decimal places | 5.34 | 0.77 | 377 | 780 |
+| Counter that grows by 0 to 50 | 1.70 | 0.83 | 325 | 769 |
+| Percentage without decimal places, jumping around | 1.49 | 0.90 | 368 | 1,085 |
+| Quarter degrees that rarely change | 0.27 | the same | 871 | 871 |
+| Average with full precision | 6.16 | the same | 412 | 412 |
+
+Sizes are in bytes for each value, and speeds in million values per second on one core. For the data of
+`nova-bench`, timestamps and values together shrink from 2.87 to 1.36 bytes per point for `infrastructure`, from
+4.05 to 1.95 for `iot`, and from 6.75 to 1.90 for `financial`. That leaves out names and indexes.
+
+Finding the smallest encoding takes longer, since there is one more to try: 5 to 15 nanoseconds for a value
+instead of 2 to 11. This happens in the background, when points are
+moved to disk and when segments are merged.
 
 ## Security
 
