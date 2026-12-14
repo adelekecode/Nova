@@ -1,5 +1,6 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
+mod assistant;
 mod auth;
 mod command;
 mod config;
@@ -10,6 +11,7 @@ mod error;
 mod gateway;
 mod instances;
 mod limits;
+mod live;
 mod overview;
 mod sample;
 mod secret;
@@ -22,7 +24,7 @@ use anyhow::Context;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -77,6 +79,9 @@ async fn main() -> anyhow::Result<()> {
     });
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
+    }
+    if app.config.claude.is_none() {
+        info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
     tokio::spawn(start_databases(Arc::clone(&app)));
     tokio::spawn(usage::record(Arc::clone(&instances)));
@@ -148,6 +153,8 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/databases/{id}/query", post(databases::query))
         .route("/databases/{id}/command", post(databases::run))
+        .route("/databases/{id}/assistant", post(assistant::ask))
+        .route("/databases/{id}/live", get(live::watch))
         .route("/databases/{id}/overview", get(overview::show))
         .route(
             "/databases/{id}/keys",
@@ -201,13 +208,8 @@ async fn only_from_the_website(
     next: Next,
 ) -> Response {
     let is_change = !matches!(*request.method(), Method::GET | Method::HEAD);
-    // Browsers always say where a change comes from.
-    let origin = request.headers().get(header::ORIGIN);
-    let is_ours =
-        origin.is_some_and(|origin| origin.as_bytes() == app.config.web_origin().as_bytes());
-    if is_change && !is_ours {
-        let message = "This can only be done on the website. Programs use /v1 with an API key.";
-        return ApiError::new(StatusCode::FORBIDDEN, "WRONG_ORIGIN", message).into_response();
+    if is_change && let Err(refused) = app.config.check_origin(request.headers()) {
+        return refused.into_response();
     }
     next.run(request).await
 }

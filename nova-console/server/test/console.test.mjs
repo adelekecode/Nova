@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fakeClaude } from "./fake-claude.mjs";
 import { fakeGithub } from "./fake-github.mjs";
 import { startPostgres, startServer } from "./local.mjs";
 
@@ -18,11 +19,12 @@ const data = mkdtempSync(join(tmpdir(), "nova-console-"));
 const origin = "http://127.0.0.1:4477";
 /** The website has another address and passes requests on. Here, the test does that. */
 const website = "http://localhost:4476";
-let github, postgres, server, log = "";
+let github, claude, postgres, server, log = "";
 
 async function startConsole() {
   server = await startServer({
-    port: 4477, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4478, log: (text) => (log += text),
+    port: 4477, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4478,
+    settings: { ANTHROPIC_API_KEY: "test-claude", ANTHROPIC_URL: "http://127.0.0.1:4479" }, log: (text) => (log += text),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
 }
 
@@ -34,6 +36,7 @@ async function stopConsole() {
 
 before(async () => {
   github = await fakeGithub(4478);
+  claude = await fakeClaude(4479);
   postgres = startPostgres(data, 5477);
   await startConsole();
 });
@@ -42,6 +45,7 @@ after(async () => {
   await stopConsole();
   github?.close();
   github?.closeAllConnections();
+  claude?.close();
   postgres?.stop();
   rmSync(data, { recursive: true, force: true });
 });
@@ -68,7 +72,7 @@ async function signIn(account) {
     const text = await answer.text();
     return { status: answer.status, body: text && JSON.parse(text) };
   };
-  return Object.assign(ask, { back, signingIn });
+  return Object.assign(ask, { back, signingIn, cookie });
 }
 
 async function api(path, key, body) {
@@ -172,6 +176,68 @@ test("another website can't use somebody's cookie", async () => {
   // Only the demo can be read by other websites.
   const allows = async (path) => (await fetch(origin + path)).headers.get("access-control-allow-origin");
   assert.deepEqual([await allows("/demo"), await allows("/api/session"), await allows("/v1/query")], ["*", null, null]);
+});
+
+/** Opens the stream of new points. `until` waits for a number of them. */
+async function watch(path, headers) {
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/api${path}`, { headers });
+  const points = [];
+  socket.addEventListener("message", (event) => points.push(...JSON.parse(event.data).points));
+  const isOpen = await new Promise((resolve) => {
+    socket.addEventListener("open", () => resolve(true));
+    socket.addEventListener("error", () => resolve(false));
+    socket.addEventListener("close", () => resolve(false));
+  });
+  const until = async (count) => {
+    for (let tries = 0; tries < 100 && points.length < count; tries++) await sleep(50);
+    return points;
+  };
+  return { isOpen, until, close: () => socket.close() };
+}
+
+test("new points arrive at once at those who watch", async () => {
+  const path = `/databases/${shop.id}/live`, headers = { cookie: ada.cookie, origin: website };
+  const all = await watch(path, headers), one = await watch(`${path}?metric=visitors`, headers);
+  assert.deepEqual([all.isOpen, one.isOpen], [true, true]);
+  const time = Date.now() - 1000;
+  await api("write", key, { points: [
+    { metric: "temperature", labels: { room: "hall" }, time, value: 19.5 }, { metric: "visitors", time, value: 8 },
+  ] });
+  const visitors = { key: "visitors", metric: "visitors", labels: [], time, value: 8 };
+  assert.deepEqual(await all.until(2), [
+    { key: 'temperature{room="hall"}', metric: "temperature", labels: [["room", "hall"]], time, value: 19.5 }, visitors,
+  ]);
+  assert.deepEqual(await one.until(1), [visitors]);
+  all.close();
+  one.close();
+  // Nobody else can watch, also not with another website in somebody's browser.
+  for (const wrong of [{ origin: website }, { cookie: bola.cookie, origin: website }, { cookie: ada.cookie, origin: "https://evil.example" }]) {
+    assert.equal((await watch(path, wrong)).isOpen, false);
+  }
+});
+
+test("the assistant writes commands that can run, and only those that read", async () => {
+  const ask = (text) => ada("POST", `/databases/${shop.id}/assistant`, { turns: [{ is_person: true, text }], result: "nothing", clock: "noon" });
+  const answer = { reply: "Here it is.", command: "QUERY visitors -1h now LAST 1", view: "table", next: ["And yesterday?"] };
+  claude.answers = [answer];
+  const first = await ask("How many visitors are there?");
+  assert.deepEqual(first, { status: 200, body: { ...answer, left: 39 } });
+  const [{ address, headers, body }] = claude.asked;
+  assert.deepEqual([address, headers["x-api-key"], body.model], ["/v1/messages", "test-claude", "claude-sonnet-5-5"]);
+  assert.match(body.messages.at(-1).content, /visitors \(1 series\)[^]*How many visitors are there\?$/);
+
+  // What can't run goes back once. If that doesn't help, no command is better than a wrong one.
+  claude.answers = [{ ...answer, command: "SELECT 1" }, answer];
+  assert.equal((await ask("Again")).body.command, answer.command);
+  claude.answers = [{ ...answer, command: "WRITE visitors now 1" }, { ...answer, command: "WRITE visitors now 1" }];
+  assert.equal((await ask("Write something")).body.command, null);
+
+  // A question without an answer doesn't count.
+  claude.answers = [];
+  assert.deepEqual(codeOf(await ask("Are you there?")), [503, "ASSISTANT_UNAVAILABLE"]);
+  claude.answers = [answer];
+  assert.equal((await ask("And now?")).body.left, 36);
+  assert.equal((await bola("POST", `/databases/${shop.id}/assistant`, { turns: [{ is_person: true, text: "Hello" }] })).status, 404);
 });
 
 test("keys can be limited and deleted", async () => {

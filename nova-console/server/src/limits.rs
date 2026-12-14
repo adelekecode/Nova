@@ -27,6 +27,8 @@ pub struct Limits {
     pub query_points_read: usize,
     pub query_points_returned: usize,
     pub query_ms: u64,
+    /// For each person and day.
+    pub assistant_questions: i32,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -44,6 +46,7 @@ pub const LIMITS: Limits = Limits {
     query_points_read: 20_000_000,
     query_points_returned: 100_000,
     query_ms: 10_000,
+    assistant_questions: 40,
 };
 
 /// Allows a number of requests per second, and twice as many at once after a pause.

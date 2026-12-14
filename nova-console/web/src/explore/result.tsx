@@ -110,12 +110,14 @@ type Props = {
   height?: number;
   label: string;
   onZoom?: (from: number, to: number) => void;
+  /** For places that have a table of their own. */
+  isChartOnly?: boolean;
   /** More to do with the chart, beside the choice between chart and table. */
   children?: ReactNode;
 };
 
 /** Lines or a table, and what is in them. */
-export function SeriesResult({ answer, from, to, subject, isStale, height, label, onZoom, children }: Props) {
+export function SeriesResult({ answer, from, to, subject, isStale, height, label, onZoom, isChartOnly, children }: Props) {
   const [form, setForm] = useState<"chart" | "table">("chart");
   const [choice, setChoice] = useState({ subject, page: 0, only: [] as string[] });
   const [pointed, setPointed] = useState<string>();
@@ -151,10 +153,10 @@ export function SeriesResult({ answer, from, to, subject, isStale, height, label
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {children}
-          <Segments label="Show as" options={[["chart", "Chart"], ["table", "Table"]]} value={form} onChange={setForm} />
+          {!isChartOnly && <Segments label="Show as" options={[["chart", "Chart"], ["table", "Table"]]} value={form} onChange={setForm} />}
         </div>
       </div>
-      {form === "chart"
+      {form === "chart" || isChartOnly
         ? <LineChart lines={shownLines} from={from} to={to} isStale={isStale} height={height} label={label} highlighted={pointed !== undefined && isShown(pointed) ? pointed : undefined} onZoom={onZoom} />
         : <PointTable series={series.filter((series) => isShown(series.key))} label={label} />}
     </div>

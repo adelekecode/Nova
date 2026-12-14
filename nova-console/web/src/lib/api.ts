@@ -48,10 +48,10 @@ export const messageOf = (error: unknown) =>
 export type Limits = {
   databases: number; keys: number; memory_bytes: number; disk_bytes: number; series: number; retention_ms: number;
   points_per_request: number; writes_per_second: number; reads_per_second: number; request_bytes: number;
-  query_series: number; query_points_read: number; query_points_returned: number; query_ms: number;
+  query_series: number; query_points_read: number; query_points_returned: number; query_ms: number; assistant_questions: number;
 };
 export type User = { id: string; login: string; name: string | null; avatar_url: string | null };
-export type Session = { user: User | null; can_sign_in: boolean; limits: Limits };
+export type Session = { user: User | null; can_sign_in: boolean; has_assistant: boolean; limits: Limits };
 
 export type Stats = { points: number; series: number; metrics: number; memory_bytes: number; disk_bytes: number };
 export type Database = {
@@ -76,5 +76,5 @@ export type Answer = { command: string; took_us: number } & (
 );
 export type Question = {
   metric: string; where?: { label: string; is: string; value: string }[]; from: string | number; to?: string | number;
-  show: string; every?: string; by?: string[];
+  show: string; count?: number; every?: string; by?: string[];
 };
