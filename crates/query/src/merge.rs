@@ -42,12 +42,23 @@ impl Direction {
     }
 }
 
+/// The next part of a series, from [`Merge::next_run`].
+pub enum Run<'a> {
+    /// Points that follow each other, without any from other chunks between them. Never empty.
+    Points(&'a [i64], &'a [f64]),
+    /// Like [`Piece::Statistics`].
+    Statistics {
+        first_timestamp: i64,
+        count: u64,
+        statistics: Statistics,
+    },
+}
+
 /// The next part of a series.
 pub enum Piece {
     Point(Point),
     /// A whole chunk for which the plan allows using statistics.
     Statistics {
-        first_timestamp: i64,
         last_timestamp: i64,
         count: u64,
         statistics: Statistics,
@@ -62,15 +73,6 @@ impl Piece {
             Self::Statistics {
                 count, statistics, ..
             } => statistics.ends == Some(*count),
-        }
-    }
-
-    pub const fn first_timestamp(&self) -> i64 {
-        match self {
-            Self::Point(point) => point.timestamp,
-            Self::Statistics {
-                first_timestamp, ..
-            } => *first_timestamp,
         }
     }
 }
@@ -90,7 +92,17 @@ pub struct Merge<'a, S: Source> {
     /// Chunks that have not been reached yet, with the next one at the end.
     pending: Vec<PlannedChunk<S::Chunk>>,
     active: BinaryHeap<Cursor<'a>>,
+    /// The chunk that the last run is from. It isn't active, and can be used up.
+    lent: Option<Cursor<'a>>,
     list_bytes: u64,
+}
+
+/// What [`Merge::reach_chunks`] found.
+enum Reached<C> {
+    /// Every chunk that the next point can be in has been read.
+    Points,
+    /// A chunk that isn't read, because its statistics are enough.
+    Statistics(ChunkInfo<C>, Statistics),
 }
 
 impl<'a, S: Source> Merge<'a, S> {
@@ -156,12 +168,13 @@ impl<'a, S: Source> Merge<'a, S> {
             direction,
             pending,
             active: BinaryHeap::new(),
+            lent: None,
             list_bytes,
         })
     }
 
-    /// Returns the next point or chunk statistics, or `None` at the end of the series.
-    pub fn next(&mut self, budget: &mut Budget) -> Result<Option<Piece>, QueryError> {
+    /// Reads chunks until the next point is in one of them, or the next thing is the statistics of a chunk.
+    fn reach_chunks(&mut self, budget: &mut Budget) -> Result<Reached<S::Chunk>, QueryError> {
         while let Some(chunk) = self.pending.pop_if(|chunk| {
             let key = self.direction.chunk_key(&chunk.info);
             self.active.peek().is_none_or(|cursor| key <= cursor.key)
@@ -176,16 +189,68 @@ impl<'a, S: Source> Merge<'a, S> {
                 && let Some(statistics) = chunk.info.statistics
             {
                 budget.explain.chunks_from_statistics += 1;
-                return Ok(Some(Piece::Statistics {
-                    first_timestamp: chunk.info.first_timestamp,
-                    last_timestamp: chunk.info.last_timestamp,
-                    count: chunk.info.count,
-                    statistics,
-                }));
+                return Ok(Reached::Statistics(chunk.info, statistics));
             }
             self.read(&chunk, budget)?;
         }
+        Ok(Reached::Points)
+    }
 
+    /// Returns the next points or chunk statistics, or `None` at the end of the series.
+    ///
+    /// Only for visiting the oldest points first. Looking at many points at once is much faster than one after the
+    /// other, and chunks rarely overlap.
+    pub fn next_run(&mut self, budget: &mut Budget) -> Result<Option<Run<'_>>, QueryError> {
+        debug_assert!(self.direction == Direction::OldestFirst);
+        if let Some(lent) = self.lent.take() {
+            if lent.remaining.is_empty() {
+                budget.release_memory(lent.bytes);
+            } else {
+                self.active.push(lent);
+            }
+        }
+        if let Reached::Statistics(info, statistics) = self.reach_chunks(budget)? {
+            return Ok(Some(Run::Statistics {
+                first_timestamp: info.first_timestamp,
+                count: info.count,
+                statistics,
+            }));
+        }
+        let Some(mut newest) = self.active.pop() else {
+            return Ok(None);
+        };
+        let key = newest.key;
+        // Older chunks may hold a value for the same timestamp, which has to be skipped.
+        while let Some(mut older) = self.active.peek_mut()
+            && older.key == key
+        {
+            budget.tick()?;
+            if !older.advance() {
+                budget.release_memory(PeekMut::pop(older).bytes);
+            }
+        }
+        // Until here, no other chunk has a point. Both can only begin later than this one.
+        let active = self.active.peek().map(|cursor| cursor.key);
+        let pending = self.pending.last().map(|chunk| chunk.info.first_timestamp);
+        let next = active.into_iter().chain(pending).min();
+        let run = newest.take_before(next);
+        budget.work(run.len() as u64)?;
+        let Cursor { columns, .. } = &*self.lent.insert(newest);
+        Ok(Some(Run::Points(
+            &columns.timestamps[run.clone()],
+            &columns.values[run],
+        )))
+    }
+
+    /// Returns the next point or chunk statistics, or `None` at the end of the series.
+    pub fn next(&mut self, budget: &mut Budget) -> Result<Option<Piece>, QueryError> {
+        if let Reached::Statistics(info, statistics) = self.reach_chunks(budget)? {
+            return Ok(Some(Piece::Statistics {
+                last_timestamp: info.last_timestamp,
+                count: info.count,
+                statistics,
+            }));
+        }
         let Some(newest) = self.active.peek() else {
             return Ok(None);
         };
@@ -231,7 +296,7 @@ impl<'a, S: Source> Merge<'a, S> {
     /// Accounts for chunks that were never needed and memory that is still held.
     pub fn close(self, budget: &mut Budget) {
         budget.explain.chunks_pruned += self.pending.len() as u64;
-        for cursor in &self.active {
+        for cursor in self.active.iter().chain(&self.lent) {
             budget.release_memory(cursor.bytes);
         }
         budget.release_memory(self.list_bytes);
@@ -315,6 +380,18 @@ fn verify<C>(info: &ChunkInfo<C>, columns: &Columns) -> Result<(), &'static str>
     Ok(())
 }
 
+/// Counts the timestamps before another one, which is fast if they are few or the slice is short.
+pub fn count_before(timestamps: &[i64], timestamp: i64) -> usize {
+    // Doubles the number of those to look at until one is too late.
+    let mut end = 8;
+    while timestamps.get(end).is_some_and(|last| *last < timestamp) {
+        end *= 2;
+    }
+    let start = if end > 8 { end / 2 } else { 0 };
+    let end = end.min(timestamps.len());
+    start + timestamps[start..end].partition_point(|earlier| *earlier < timestamp)
+}
+
 /// A position in a chunk that has been read.
 struct Cursor<'a> {
     columns: Columns<'a>,
@@ -373,6 +450,21 @@ impl<'a> Cursor<'a> {
         }
         self.key = self.direction.key(self.point().timestamp);
         true
+    }
+
+    /// Moves past the points before a timestamp, or past all of them, and returns where they are. The current point
+    /// is always among them.
+    fn take_before(&mut self, timestamp: Option<i64>) -> Range<usize> {
+        let remaining = &self.columns.timestamps[self.remaining.clone()];
+        let count = timestamp.map_or(remaining.len(), |timestamp| {
+            count_before(remaining, timestamp).max(1)
+        });
+        let taken = self.remaining.start..self.remaining.start + count;
+        self.remaining.start = taken.end;
+        if !self.remaining.is_empty() {
+            self.key = self.direction.key(self.point().timestamp);
+        }
+        taken
     }
 
     /// Moves to the first point from a timestamp on, or returns `false` if there is none.
