@@ -107,8 +107,9 @@ Writes are synchronized before they are acknowledged, either each on its own (`a
 and losing power can undo the last second of them. [RFC 0007](docs/rfcs/0007-durability-modes.md) describes
 what each mode guarantees, also when the disk is slow or fails.
 
-There is one writer. Splitting writes among several logs was measured and is slower, because their
-synchronizations compete for the disk ([decision 0002](docs/adr/0002-single-writer.md)).
+There is one writer. On a laptop, splitting writes among several logs is slower, because their
+synchronizations compete for the disk ([decision 0002](docs/adr/0002-single-writer.md)). This has to be
+[measured again](benchmarks/comparison/README.md#what-has-to-be-measured-again) on a server.
 
 ## Read path
 

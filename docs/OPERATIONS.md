@@ -32,8 +32,9 @@ With `unsafe`, confirmed writes that can be lost were all made within one second
 can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
 can afford to lose.
 
-On an Apple M4 laptop, one client that waits for each answer stores about 220 points per second with `group` and
-34,000 with `unsafe`. With 64 clients, it is 7,800 and 167,000
+How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
+that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
+`unsafe`. With 64 clients, it is 7,800 and 167,000
 ([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
 mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 

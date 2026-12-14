@@ -1,0 +1,114 @@
+# How each database is started for the comparison. servers.py reads this.
+#
+# Every database has up to three setups:
+#   after    Writes are confirmed after they are on the disk, so losing power loses none of them.
+#   before   Writes are confirmed before that, as Redis does with its usual settings.
+#   default  What its own image does when nobody changes anything. Missing if that is the same as one of the others.
+# `promise` says which of the two the default makes. Only results with the same promise are put next to each other.
+# `loses` is what a loss of power can take, according to its own documentation. A setup is also missing if the database
+# can't promise that.
+#
+# {memory_gb}, {cpus}, and {config} are filled in. Versions are from 14 December 2026. Check for newer ones before the
+# first run, and then keep them until the report is done.
+
+[nova]
+# Built from this repository: docker compose build
+image = "nova-nova"
+data = "/data"
+ready = "tcp:7422:PING"
+environment = { NOVA_ALLOW_WITHOUT_PASSWORD = "true", NOVA_MAX_NEW_SERIES_PER_SECOND = "0" }
+default.promise = "after"
+default.loses = "nothing"
+after.arguments = ["--durability", "group", "--max-memory-bytes", "{half_memory_gb}GiB"]
+after.loses = "nothing"
+before.arguments = ["--durability", "unsafe", "--max-memory-bytes", "{half_memory_gb}GiB"]
+before.loses = "1 second"
+
+[redis]
+image = "redis:8.12.2"
+data = "/data"
+ready = "tcp:6379:PING"
+default.promise = "before"
+default.loses = "1 to 60 minutes"
+after.arguments = ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "always"]
+after.loses = "nothing"
+before.arguments = ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+before.loses = "1 second"
+
+[influxdb]
+image = "influxdb:3.12.3-core"
+data = "/var/lib/influxdb3"
+ready = "http:8181/health"
+command = [
+    "influxdb3", "serve", "--node-id", "bench", "--object-store", "file", "--data-dir", "/var/lib/influxdb3",
+    "--without-auth", "--disable-telemetry-upload",
+]
+# It confirms a write once its log is written, every second. The documentation doesn't say whether that waits for the
+# disk, so count its syncs before calling it safe.
+default.promise = "unknown"
+default.loses = "not known"
+# Its documentation recommends 100 ms for local disks.
+before.arguments = ["--wal-flush-interval", "100ms"]
+before.promise = "unknown"
+before.loses = "not known"
+
+[timescaledb]
+image = "timescale/timescaledb:2.32.3-pg18"
+data = "/var/lib/postgresql"
+ready = "exec:pg_isready --username postgres --host 127.0.0.1"
+# The image runs timescaledb-tune at its first start, which is what the documentation recommends. So `after` is the
+# default.
+environment = { POSTGRES_HOST_AUTH_METHOD = "trust", TIMESCALEDB_TELEMETRY = "off", TS_TUNE_MEMORY = "{memory_gb}GB", TS_TUNE_NUM_CPUS = "{cpus}", TS_TUNE_MAX_CONNS = "1100" }
+after.loses = "nothing"
+before.arguments = ["postgres", "-c", "synchronous_commit=off"]
+# Three times wal_writer_delay.
+before.loses = "0.6 seconds"
+
+[questdb]
+image = "questdb/questdb:10.3.0"
+data = "/var/lib/questdb"
+ready = "http:9000/exec?query=select%201"
+default.promise = "before"
+default.loses = "recent commits. Files can be damaged"
+after.environment = { QDB_CAIRO_COMMIT_MODE = "adaptive", QDB_CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW = "0" }
+after.loses = "nothing"
+before.environment = { QDB_CAIRO_COMMIT_MODE = "adaptive" }
+before.loses = "50 ms"
+
+[victoriametrics]
+image = "victoriametrics/victoria-metrics:v1.158.0"
+data = "/victoria-metrics-data"
+ready = "http:8428/health"
+# Without a longer retention, it drops points older than a month.
+command = ["-storageDataPath=/victoria-metrics-data", "-retentionPeriod=100y"]
+default.promise = "before"
+default.loses = "5 seconds"
+before.arguments = ["-inmemoryDataFlushInterval=1s"]
+before.loses = "1 second"
+
+[clickhouse]
+image = "clickhouse/clickhouse-server:26.8"
+data = "/var/lib/clickhouse"
+ready = "http:8123/ping"
+environment = { CLICKHOUSE_SKIP_USER_SETUP = "1" }
+# `before` is the default, with the inserts that its documentation recommends for many small requests.
+before.insert_settings = { async_insert = 1, wait_for_async_insert = 1 }
+before.loses = "what the system hasn't written yet"
+default.promise = "before"
+default.loses = "what the system hasn't written yet"
+# Settings of tables and inserts aren't set at the start. nova-bench has to set them.
+after.insert_settings = { async_insert = 1, wait_for_async_insert = 1 }
+after.table_settings = { fsync_after_insert = 1, fsync_part_directory = 1 }
+after.loses = "nothing"
+
+[prometheus]
+image = "prom/prometheus:v3.17.0"
+data = "/prometheus"
+ready = "http:9090/-/ready"
+config = { path = "/etc/prometheus/prometheus.yml", text = "storage:\n  tsdb:\n    out_of_order_time_window: 30d\n" }
+command = [
+    "--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--web.enable-remote-write-receiver",
+    "--storage.tsdb.retention.time=100y",
+]
+# Its log is synced when a file of it is full. Without the window above, it refuses late points.
+before.loses = "what the system hasn't written yet"

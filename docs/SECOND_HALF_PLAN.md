@@ -10,7 +10,7 @@ keeps its number when the order changes.
 
 **In short**
 
-- **99 of 162 items are finished, and 63 are open.** 48 of these are in issues, and the other 15 have to wait for real
+- **100 of 162 items are finished, and 62 are open.** 48 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
 - **Ten issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
   languages (N-17), deleting (N-19), the Rust client (N-21), `nova-cli` (N-23), checked settings (N-24), writing
@@ -39,7 +39,7 @@ server, and count as open.
 | 2 Benchmarks and observability | 10 | 8 | 2 | | 1 | 1 |
 | 3 Memory segments | 11 | 10 | 1 | | 1 | |
 | 4 Segment storage | 11 | 10 | 1 | | 1 | |
-| 5 Compression | 11 | 8 | 3 | 3 | 3 | |
+| 5 Compression | 11 | 9 | 2 | 2 | 2 | |
 | 6 Labels and index | 10 | 7 | 3 | 1 | 3 | |
 | 7 Queries | 13 | 10 | 3 | | 3 | |
 | 8 Retention and compaction | 10 | 6 | 4 | | 4 | |
@@ -47,8 +47,8 @@ server, and count as open.
 | 10 Production operations | 12 | 1 | 11 | | 8 | 3 |
 | 11 Replication | 10 | 0 | 10 | | 10 | |
 | 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
-| 13 Nova 1.0 | 9 | 0 | 9 | | 5 | 4 |
-| **Total** | **162** | **99** | **63** | **4** | **48** | **15** |
+| 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
+| **Total** | **162** | **100** | **62** | **3** | **48** | **14** |
 
 ### What exists of the open items
 
@@ -126,6 +126,7 @@ an RFC and several pull requests.
 | [N-44](#n-44-promote-a-replica) | Promote a replica | 2 | Large | N-43 |
 | [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work | 2 | Small | N-41 |
 | [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage | 2 | Large | N-33, N-38 |
+| [N-47](#n-47-compare-nova-on-a-dedicated-server) | Compare Nova on a dedicated server (**prepared**) | 1 | Large | A server |
 
 N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md) and is done. It closes no open item, so it
 isn't listed here.
@@ -1073,6 +1074,51 @@ documentation has to say so, and how an operator makes sure.
 **Size:** Large. **Main risk:** Slow reads, and a large library for access to object storage. It is last because
 nobody has more data than a disk holds yet.
 
+### N-47: Compare Nova on a dedicated server
+
+**Goal:** Nova is very fast by itself, on any machine, as Redis is. This issue has two parts:
+
+1. **What a request costs in Nova itself:** the processor time for each write and each point, with no disk in the way.
+   This needs no server, and comes first.
+2. **The comparison** with the databases that people would use instead, on a Linux server. Every database runs under two
+   promises, confirmed before the data is on the disk and after it. Only numbers with the same promise stand next to
+   each other. Pipelines of Redis are part of it.
+
+**Closes:**
+
+- "Published performance results and honest comparison methodology" (Milestone 13)
+
+**What exists:** [The plan for the comparison](../benchmarks/comparison/README.md), with the rules, the other databases,
+and the server it needs. Scripts measure the disks, start every database with the same limits, run the tests, and write
+the report. They were only tried with stand-ins for Docker and `nova-bench`, so the workflow "Comparison" has to run on
+GitHub first.
+
+**Steps:**
+
+1. Run that workflow, and repair what it finds.
+2. Let `nova-bench` write to Redis, then to the databases with HTTP, and then to TimescaleDB and Prometheus. Let it run
+   the six kinds of queries on each.
+3. On the server: measure the disks, then Nova alone, then everything else.
+4. Measure again [what only holds for the laptop](../benchmarks/comparison/README.md#what-has-to-be-measured-again).
+   Most important is **whether one writer is still the best,** then how many writes share a sync, and everything that
+   follows from a sync of 4 to 5 ms.
+5. Replace the numbers in the README.
+
+**Changes:** `crates/bench`, `benchmarks`, and the README. If the results call for another design, that gets an issue of
+its own.
+
+**Needs first:** A server for the second part, which the owner gets. The first part and steps 1 and 2 don't need it.
+
+**Done when:**
+
+- The report compares only databases that make the same promise about a loss of power, and names every setting.
+- Anyone can repeat it with the published scripts.
+- It says where another database wins.
+- The README has no more numbers from a laptop.
+
+**Size:** Large. **Main risk:** An unfair comparison, for example because a setting was missed. So the other projects
+see their results before they are published.
+
 ## 3. What comes next
 
 **Five sessions can work at once, but only one can build or test at a time,** because they share a machine. So one
@@ -1097,12 +1143,14 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | Measuring a slow disk | N-25 | Separate |
 | Running Nova with systemd. The guide to capacity comes after N-33 | N-40 | Separate |
 | Try the Redis data source in Grafana | N-30 | Separate |
+| What a request costs in Nova itself, then `nova-bench` for other databases | N-47 | Separate |
 
 **Wait for the owner:**
 
 | What | [Decision](#4-decisions-for-the-owner) | What waits for it in turn |
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
+| A dedicated server, for N-47 | Decided. The owner gets it | Every result that the README can rely on, and whether one writer stays |
 | N-41 replication stream | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) | N-42 to N-45 |
 | N-37 protocol versions, N-38 upgrades | The questions of [RFC 0022](rfcs/0022-protocol-versions.md#questions-for-the-owner) and [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
 
@@ -1268,7 +1316,7 @@ Each design had six questions with a recommendation.
 
 ## 5. Not yet
 
-These 15 items can't be finished by writing code now. Each has a reason, and what would change that.
+These 14 items can't be finished by writing code now. Each has a reason, and what would change that.
 
 | Item | Milestone | Why not yet | When |
 | --- | ---: | --- | --- |
@@ -1276,7 +1324,7 @@ These 15 items can't be finished by writing code now. Each has a reason, and wha
 | "Per-tenant quotas and resource isolation where multi-tenancy is enabled" | 10 | Nova has no tenants, and nobody has asked for them | When a user wants to share one server between customers |
 | "Kubernetes manifests, Helm chart, and operator only after process semantics stabilize" | 10 | The item itself says to wait. An operator also needs failover | After N-44, when users run Nova on Kubernetes |
 | "Release candidates and long-running upgrade tests" | 10 | Needs several releases and days of running | From the second release on |
-| "Deterministic series-based partitioning" | 12 | One machine is enough for now, and splitting one machine's log made synchronized writes about three times slower | When a user outgrows one machine |
+| "Deterministic series-based partitioning" | 12 | One machine is enough for now. On a laptop, splitting the log made synchronized writes about three times slower, which N-47 measures again | When a user outgrows one machine |
 | "Cluster metadata and membership model" | 12 | Same, and it follows N-45 | With partitioning |
 | "Rebalancing without unbounded ingestion pauses" | 12 | Same. Believable tests need several machines | With partitioning |
 | "Query fan-out, partial failure, and result merging" | 12 | Same | With partitioning |
@@ -1284,7 +1332,6 @@ These 15 items can't be finished by writing code now. Each has a reason, and wha
 | "Disaster recovery across failure domains" | 12 | Needs machines in several places, which cost money | After N-44 and N-46 |
 | "Multi-region architecture only with explicit latency and consistency tradeoffs" | 12 | Needs several regions, and users who can say what they would give up | After 1.0 |
 | "At least one production-proven deployment profile" | 13 | Only a real user can provide this | When someone has run Nova for months |
-| "Published performance results and honest comparison methodology" | 13 | Needs a controlled machine. A laptop in normal use varies too much | With a dedicated server. A comparison with RedisTimeSeries on the laptop can be published sooner if it is labeled as that |
 | "Security review of exposed and persistent-format surfaces" | 13 | Needs an independent expert, which costs money or goodwill | After N-18 and N-27, before 1.0 |
 | "Governance and maintainer succession documented" | 13 | There is nobody yet who could take over | With a second maintainer |
 

@@ -25,7 +25,7 @@ time series.
 | :---: | :---: | :---: | :---: | :---: |
 | writes per second, each on disk before it is confirmed | points per second in batches, just as safe | points per second if a second of data may be lost | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
 
-<div align="center"><sub>Measured on a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
+<div align="center"><sub>Measured on a laptop, until a server replaces these. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
 
 > [!WARNING]
 > Nova is pre-alpha software and has no release yet. File formats and commands will change. Don't use it
@@ -115,8 +115,11 @@ The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned
 
 ## How fast is it?
 
-All of this was measured on an Apple M4 laptop with 16 GB of memory, with clients and server on the same machine.
-Every result can be repeated with the tools in this repository, and other hardware will give other numbers.
+**These are results from a laptop, and a server will replace them.** It is an Apple M4 with 16 GB of memory, with
+clients and server on the same machine. Nova is made for Linux servers, whose disks can be much faster or slower. A
+[comparison with other databases](benchmarks/comparison/README.md) on such a server is prepared and hasn't run yet.
+
+Every result can be repeated with the tools in this repository.
 
 ### Writing
 
