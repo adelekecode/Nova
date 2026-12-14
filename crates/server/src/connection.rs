@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use nova_engine::{EngineError, PreparedWrite};
+use nova_engine::{EngineError, PreparedWrite, key_bytes, most_counted};
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, Login, parse, parse_auth,
@@ -40,12 +40,14 @@ use crate::{
     redis::{self, Connection},
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    writer::{Commit, CommitError, Payment},
+    writer::{Commit, CommitError, Parts, Payment},
 };
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 /// Most writes of one connection that are stored at the same time.
 const MAX_PENDING_WRITES: usize = 1024;
+/// Commands that create series are carried out once they take this many bytes of memory, even if more follow.
+const MAX_CREATION_BYTES: usize = 256 * 1024;
 /// How much is read at once at first. This doubles while a client sends more.
 const MIN_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -171,6 +173,7 @@ pub async fn serve(
         protocol: None,
         pending: VecDeque::new(),
         creations: Vec::new(),
+        creation_bytes: 0,
         output: Vec::new(),
         sent: 0,
         needs_flush: false,
@@ -257,6 +260,8 @@ struct Session<'a, R, W> {
     /// Commands after the pending writes that create series, and writes among them. They wait for more of
     /// them, so that all are stored together.
     creations: Vec<Creation<'a>>,
+    /// Estimated memory that these take.
+    creation_bytes: usize,
     /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
     sent: usize,
@@ -295,6 +300,20 @@ struct Creation<'a> {
     kind: RequestKind,
     started: Instant,
     running: Entered<'a>,
+}
+
+/// Estimates the memory of a command that creates a series, in bytes. With many short labels, that is far more than
+/// the request had.
+fn creation_bytes(series: Option<&(SeriesKey, CreateOptions)>, writes: Option<&Writes>) -> usize {
+    /// Memory is given out in pieces of at least this size.
+    const SMALLEST: usize = 16;
+    let key = series.map_or(0, |(key, _)| key_bytes(key));
+    let labels = series.map_or(&[][..], |(_, options)| &options.labels);
+    let labels = labels.iter().map(|(name, value)| {
+        size_of::<(String, String)>() + name.len().max(SMALLEST) + value.len().max(SMALLEST)
+    });
+    let parts = writes.map_or(0, |writes| writes.parts.memory_bytes());
+    size_of::<Creation<'_>>() + key + labels.sum::<usize>() + parts
 }
 
 /// A complete request.
@@ -340,7 +359,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 Ok(redis::Request::TimeSeries(command)) => self.execute_redis(command).await,
                 Err(refusal) => self.refuse(RequestKind::Invalid, refusal).await,
             }
-            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES {
+            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES
+                || self.creation_bytes >= MAX_CREATION_BYTES
+            {
                 self.finish_writes().await;
             }
             if self.output.len() >= MAX_OUTPUT_BYTES {
@@ -494,7 +515,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let running = metrics.running.enter();
         let result = match commands::prepare(command) {
             Ok(Prepared::Write(writes)) => {
-                self.create_series().await;
+                let writes = self.after_creations(writes).await;
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(Prepared::Read(command)) => {
@@ -521,7 +542,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         let result = match timeseries::Prepared::new(command) {
             Ok(timeseries::Prepared::Create(series, options)) => {
-                self.creations.push(Creation {
+                self.collect(Creation {
                     series: Some((series, options)),
                     writes: None,
                     kind,
@@ -534,7 +555,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 let series = create.filter(|_| !existing);
                 // A series that exists already makes no difference to those that are created before this.
                 if series.is_some() || (existing && !self.creations.is_empty()) {
-                    self.creations.push(Creation {
+                    self.collect(Creation {
                         series,
                         writes: Some(writes),
                         kind,
@@ -543,7 +564,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     });
                     return;
                 }
-                self.create_series().await;
+                let writes = self.after_creations(writes).await;
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(timeseries::Prepared::Read(command)) => {
@@ -562,6 +583,23 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.finish(kind, started, result);
     }
 
+    /// Lets a command wait for more of those that create series.
+    fn collect(&mut self, mut creation: Creation<'a>) {
+        creation.writes = creation.writes.map(Writes::pack);
+        self.creation_bytes += creation_bytes(creation.series.as_ref(), creation.writes.as_ref());
+        self.creations.push(creation);
+    }
+
+    /// Creates all series that wait for it before some writes, and returns those.
+    async fn after_creations(&mut self, writes: Writes) -> Writes {
+        if self.creations.is_empty() {
+            return writes;
+        }
+        let writes = writes.pack();
+        self.create_series().await;
+        writes
+    }
+
     /// Creates all series that wait for it, and starts to store the points that came with them.
     async fn create_series(&mut self) {
         if self.creations.is_empty() {
@@ -570,6 +608,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         // Earlier writes can be what creates one of them.
         self.finish_pending().await;
         let mut creations = std::mem::take(&mut self.creations);
+        self.creation_bytes = 0;
         let mut is_new = Vec::with_capacity(creations.len());
         let mut series = Vec::with_capacity(creations.len());
         for creation in &mut creations {
@@ -579,16 +618,22 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
         let engine = &self.services.engine;
         let missing = |(series, _): &&(SeriesKey, CreateOptions)| !engine.has_series(series);
-        let expected = series.iter().filter(missing).count();
-        self.wait_for_new_series(expected).await;
+        let missing = series.iter().filter(missing);
+        let expected = missing
+            .map(|(series, options)| most_counted(series, &options.labels))
+            .sum();
+        if let Some(due) = self.pay(expected) {
+            self.wait_for_new_series(due).await;
+        }
         let results = timeseries::create(&self.services.engine, series).await;
-        let created = results.iter().filter(|result| result.is_ok()).count();
+        let created = results.iter().flatten().sum();
         let new_series = &self.services.new_series;
         new_series.settle(self.slot.origin(), expected, created);
         let mut results = results.into_iter();
         for (creation, is_new) in creations.into_iter().zip(is_new) {
             let result = if is_new { results.next() } else { None };
-            let writes = match (result.unwrap_or(Ok(())), creation.writes) {
+            let result = result.map_or(Ok(()), |result| result.map(drop));
+            let writes = match (result, creation.writes) {
                 (Ok(()) | Err(EngineError::SeriesExists), Some(writes)) => writes,
                 (Ok(()), None) => Writes::known(Ok(Reply::ok())),
                 (Err(EngineError::SeriesExists), None) => {
@@ -614,14 +659,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         started: Instant,
         running: Entered<'a>,
     ) {
-        let mut commits = Vec::with_capacity(writes.parts.len());
-        for part in writes.parts {
-            let payment = Payment {
-                origin: self.slot.origin(),
-                series: self.pay_for_new_series(&part).await,
-            };
-            commits.push(self.services.queue.submit(part, payment).await);
-        }
+        let count = writes.parts.len();
+        let commits = match writes.parts.unpack() {
+            Ok(parts) => self.pay_and_store(parts).await,
+            Err(error) => (0..count).map(|_| Err(error.clone())).collect(),
+        };
         self.pending.push_back(PendingWrite {
             commits,
             answer: writes.answer,
@@ -631,30 +673,56 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         });
     }
 
-    /// Takes the series that a write could create from the budget of the address, and waits if there are too
-    /// many. Returns how many it took.
-    async fn pay_for_new_series(&mut self, write: &PreparedWrite) -> usize {
+    /// Starts to store the writes of a request, after waiting until their address can create so many series.
+    async fn pay_and_store(
+        &mut self,
+        writes: Vec<PreparedWrite>,
+    ) -> Vec<Result<Commit, CommitError>> {
+        let mut payments = Vec::with_capacity(writes.len());
+        let mut last_due = None;
+        for write in &writes {
+            let (series, due) = self.pay_for_new_series(write);
+            payments.push(Payment {
+                origin: self.slot.origin(),
+                series,
+            });
+            last_due = last_due.max(due);
+        }
+        let mut parts = Parts::Ready(writes);
+        if let Some(due) = last_due {
+            parts = parts.pack();
+            self.wait_for_new_series(due).await;
+        }
+        self.services.queue.submit(parts, payments).await
+    }
+
+    /// Takes the series that a write could create from the budget of the address. Returns how many it took,
+    /// where large ones count several times, and how long the write has to wait if there are too many.
+    fn pay_for_new_series(&self, write: &PreparedWrite) -> (usize, Option<time::Instant>) {
         let Services {
             engine, new_series, ..
         } = self.services;
         // Usually, nobody has to look whether the series exist.
-        if new_series.reserve(self.slot.origin(), write.points()) {
-            return write.points();
+        let most = write.most_counted();
+        if new_series.reserve(self.slot.origin(), most) {
+            return (most, None);
         }
         let series: HashSet<_> = write.series().collect();
         let is_new = |series: &&SeriesKey| !engine.has_series(series);
-        let new = series.into_iter().filter(is_new).count();
-        self.wait_for_new_series(new).await;
-        new
+        let new = series.into_iter().filter(is_new);
+        let new = new.map(|series| most_counted(series, &[])).sum();
+        (new, self.pay(new))
     }
 
-    /// Takes new series from the budget of the address, and waits until they can be created.
-    async fn wait_for_new_series(&mut self, series: usize) {
+    /// Takes new series from the budget of the address. Returns when they can be created, unless that is now.
+    fn pay(&self, series: usize) -> Option<time::Instant> {
         let due = self.services.new_series.pay(self.slot.origin(), series);
+        (due > time::Instant::now()).then_some(due)
+    }
+
+    /// Waits until new series can be created.
+    async fn wait_for_new_series(&mut self, due: time::Instant) {
         let started = time::Instant::now();
-        if due <= started {
-            return;
-        }
         // The client can already have the answers to earlier writes. If it can't be reached, the next attempt
         // to send something says so.
         self.finish_pending().await;
@@ -1100,7 +1168,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nova_engine::Engine;
+    use nova_engine::{Engine, PreparedWrite};
+    use nova_types::Point;
     use tempfile::tempdir;
     use tokio::{
         io::{
@@ -1113,10 +1182,31 @@ mod tests {
         time::timeout,
     };
 
-    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent, serve};
+    use super::{
+        CreateOptions, MAX_TOTAL_UNSENT_BYTES, Parts, Reply, Reservation, Unsent, Writes,
+        creation_bytes, serve,
+    };
     use crate::{
         ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
     };
+
+    /// Otherwise, a client could make the server keep far more than it sent.
+    #[test]
+    fn short_labels_of_new_series_count_with_the_memory_that_they_take() {
+        let options = CreateOptions {
+            retention: None,
+            labels: vec![("a".to_owned(), "1".to_owned()); 1_000],
+        };
+        let series = ("cpu".parse().unwrap(), options);
+        assert!(creation_bytes(Some(&series), None) >= 80 * 1_000);
+        let write = PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0)).unwrap();
+        let bytes = write.memory_bytes();
+        let writes = Writes {
+            parts: Parts::Ready(vec![write]),
+            ..Writes::known(Ok(Reply::ok()))
+        };
+        assert!(creation_bytes(None, Some(&writes)) > bytes);
+    }
 
     #[test]
     fn answers_for_all_clients_share_one_limit() {
@@ -1336,6 +1426,42 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn long_series_count_several_times() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            max_new_series_per_second: 100,
+            ..ServerLimits::default()
+        };
+        tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            Arc::clone(&engine),
+            limits,
+            future::pending(),
+        ));
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        let write = |number: usize| {
+            let labels = (0..32).map(|label| format!(r#"{label:a>64}="{number:x>255}""#));
+            let labels: Vec<_> = labels.collect();
+            format!("WRITE cpu{{{}}} 1 1\n", labels.join(","))
+        };
+        // Each counts at least 6 times, so there is budget for 166 at once. The rest takes at least 2 seconds.
+        // If each counted once, none would wait.
+        let started = Instant::now();
+        for number in 0..200 {
+            assert_eq!(ask(&mut client, &write(number)).await, ["OK"]);
+        }
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(engine.series_count(), 200);
     }
 
     #[tokio::test]

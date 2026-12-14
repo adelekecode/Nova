@@ -2,10 +2,10 @@
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
-# The name and the version aren't decided yet. Nothing with this name is published.
+# Nothing with this name is published yet. The version is always that of Nova, see scripts/check_versions.py.
 [project]
 name = "nova-timeseries"
-version = "0.0.0"
+version = "0.1.0"
 description = "Writes to Nova in batches, and reads its answers, with redis-py"
 readme = "README.md"
 license = "MIT"

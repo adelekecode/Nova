@@ -81,6 +81,8 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
+| `nova_memory_short` | gauge | Whether series and the indexes of segments leave so little memory that writes are refused, or may be soon |
+| `nova_series_nearly_full` | gauge | Whether 80% of the series exist that `max_series` or `max_memory_bytes` allow |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
 | `nova_log_file_bytes` | gauge | Size of all logs |

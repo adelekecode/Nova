@@ -1,0 +1,492 @@
+//! What signed-in people can do with their databases.
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use nova_client::{Aggregation, Function, Operation};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_postgres::Row;
+use uuid::Uuid;
+
+use crate::{
+    App,
+    auth::User,
+    command::{self, Access, Answer, Question},
+    error::{ApiError, ApiResult, Body},
+    instances::{Instance, State as Running},
+    limits::LIMITS,
+    secret, time,
+};
+
+#[derive(Serialize)]
+pub struct Database {
+    id: Uuid,
+    name: String,
+    created_at: i64,
+    /// `running`, `starting`, `stopped`, or `failed`.
+    state: &'static str,
+    problem: Option<String>,
+    has_sample: bool,
+    stats: Option<Stats>,
+}
+
+#[derive(Serialize)]
+struct Stats {
+    points: u64,
+    series: u64,
+    metrics: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+}
+
+const COLUMNS: &str =
+    "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running";
+
+async fn describe(app: &App, row: &Row) -> Database {
+    let id = row.get("id");
+    let (state, problem) = match app.instances.state(id) {
+        Running::Running => ("running", None),
+        Running::Starting => ("starting", None),
+        Running::Failed(problem) => ("failed", Some(problem)),
+        Running::Stopped if row.get("is_running") => ("starting", None),
+        Running::Stopped => ("stopped", None),
+    };
+    let stats = match app.instances.get(id) {
+        Some(instance) => stats(&instance).await,
+        None => None,
+    };
+    Database {
+        id,
+        name: row.get("name"),
+        created_at: row.get("created_at"),
+        state,
+        problem,
+        has_sample: app.samples.is_running(id),
+        stats,
+    }
+}
+
+async fn stats(instance: &Instance) -> Option<Stats> {
+    let info = instance.client.info().await.ok()?;
+    let number = |name: &str| {
+        let fact = info.iter().find(|(found, _)| found == name);
+        fact.and_then(|(_, value)| value.parse().ok()).unwrap_or(0)
+    };
+    Some(Stats {
+        points: number("points"),
+        series: number("series"),
+        metrics: number("metrics"),
+        memory_bytes: number("memory_bytes"),
+        disk_bytes: instance.disk_bytes().await,
+    })
+}
+
+/// Finds a database of this person. Those of others look as if they didn't exist.
+async fn find(app: &App, user: &User, id: Uuid) -> ApiResult<Row> {
+    let client = app.postgres.get().await?;
+    let query = format!("SELECT {COLUMNS} FROM databases WHERE id = $1 AND user_id = $2");
+    let row = client.query_opt(&query, &[&id, &user.id]).await?;
+    row.ok_or_else(ApiError::not_found)
+}
+
+pub async fn find_running(app: &App, user: &User, id: Uuid) -> ApiResult<Arc<Instance>> {
+    find(app, user, id).await?;
+    app.instances
+        .get(id)
+        .ok_or_else(|| ApiError::unavailable("The database isn't running."))
+}
+
+pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec<Database>>> {
+    let client = app.postgres.get().await?;
+    let query = format!("SELECT {COLUMNS} FROM databases WHERE user_id = $1 ORDER BY created_at");
+    let rows = client.query(&query, &[&user.id]).await?;
+    drop(client);
+    let mut databases = Vec::new();
+    for row in &rows {
+        databases.push(describe(&app, row).await);
+    }
+    Ok(Json(databases))
+}
+
+#[derive(Deserialize)]
+pub struct NewDatabase {
+    name: String,
+    #[serde(default)]
+    with_sample: bool,
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    user: User,
+    Body(new): Body<NewDatabase>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let name = check_name(&new.name)?;
+    let key = new_key()?;
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    // Counting only works if the same person can't create another one at the same time.
+    transaction
+        .execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", &[&user.id])
+        .await?;
+    let count: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM databases WHERE user_id = $1",
+            &[&user.id],
+        )
+        .await?
+        .get(0);
+    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.databases {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "TOO_MANY_DATABASES",
+            format!(
+                "You can have {} databases. Delete one to make room.",
+                LIMITS.databases
+            ),
+        ));
+    }
+    let query =
+        format!("INSERT INTO databases (user_id, name) VALUES ($1, $2) RETURNING {COLUMNS}");
+    let row = transaction.query_one(&query, &[&user.id, &name]).await?;
+    let id: Uuid = row.get("id");
+    transaction
+        .execute(
+            "INSERT INTO api_keys (database_id, name, key_hash, hint, can_read, can_write)
+             VALUES ($1, 'First key', $2, $3, true, true)",
+            &[&id, &secret::hash(&key), &hint(&key)],
+        )
+        .await?;
+    transaction.commit().await?;
+    drop(client);
+    let instance = app.instances.start(id).await?;
+    if new.with_sample {
+        app.samples.start(id, instance);
+    }
+    let database = describe(&app, &row).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "database": database, "key": key })),
+    ))
+}
+
+pub async fn get(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Database>> {
+    let row = find(&app, &user, id).await?;
+    Ok(Json(describe(&app, &row).await))
+}
+
+#[derive(Deserialize)]
+pub struct NewName {
+    name: String,
+}
+
+pub async fn rename(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Body(new): Body<NewName>,
+) -> ApiResult<StatusCode> {
+    find(&app, &user, id).await?;
+    let name = check_name(&new.name)?;
+    let client = app.postgres.get().await?;
+    client
+        .execute(
+            "UPDATE databases SET name = $2 WHERE id = $1",
+            &[&id, &name],
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn start(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    set_running(&app, &user, id, true).await?;
+    app.instances
+        .start(id)
+        .await
+        .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn stop(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    set_running(&app, &user, id, false).await?;
+    app.samples.stop(id);
+    app.instances.stop(id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_running(app: &App, user: &User, id: Uuid, is_running: bool) -> ApiResult<()> {
+    find(app, user, id).await?;
+    let client = app.postgres.get().await?;
+    client
+        .execute(
+            "UPDATE databases SET is_running = $2 WHERE id = $1",
+            &[&id, &is_running],
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    find(&app, &user, id).await?;
+    let client = app.postgres.get().await?;
+    // First here, so that its keys stop working before anything else happens.
+    client
+        .execute("DELETE FROM databases WHERE id = $1", &[&id])
+        .await?;
+    drop(client);
+    app.samples.stop(id);
+    app.instances.delete(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn add_sample(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let instance = find_running(&app, &user, id).await?;
+    app.samples.start(id, instance);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Every metric with its number of series, and its course during the last hour.
+pub async fn metrics(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    const SHOWN: usize = 100;
+    /// More would take long, and nobody looks at that many small charts.
+    const WITH_COURSE: usize = 12;
+    let instance = find_running(&app, &user, id).await?;
+    let answer = instance.ask(&format!("TOP METRICS LIMIT {SHOWN}")).await?;
+    let mut found = nova_protocol::parse_top_answer(&answer)
+        .map_err(|_| anyhow::anyhow!("Nova answered TOP in an unknown form"))?;
+    found.sort_unstable();
+    let end = time::now();
+    let range = end - time::HOUR..=end;
+    let mut metrics = Vec::new();
+    for (index, (name, numbers)) in found.into_iter().enumerate() {
+        let course = async {
+            let selector = name.parse().ok()?;
+            let operation = Operation::Aggregate(Aggregation {
+                function: Function::Avg,
+                bucket_width: Some(time::MINUTE),
+                group_by: Some(Vec::new()),
+            });
+            let mut results = instance
+                .client
+                .query(&selector, range.clone(), operation)
+                .await
+                .ok()?;
+            let points = results.pop()?.points;
+            Some(
+                points
+                    .iter()
+                    .map(|point| (point.timestamp, point.value))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let course = if index < WITH_COURSE {
+            course.await
+        } else {
+            None
+        };
+        metrics.push(json!({ "name": name, "series": numbers.first(), "course": course }));
+    }
+    Ok(Json(
+        json!({ "metrics": metrics, "has_more": metrics.len() == SHOWN }),
+    ))
+}
+
+/// The labels of a metric with their values, for choosing from.
+pub async fn labels(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path((id, metric)): Path<(Uuid, String)>,
+) -> ApiResult<Json<Value>> {
+    let instance = find_running(&app, &user, id).await?;
+    let metric = nova_types::MetricName::new(metric).map_err(|_| ApiError::not_found())?;
+    let list = async |command: String| -> ApiResult<_> {
+        let answer = instance.ask(&command).await?;
+        let list = nova_protocol::parse_list(&answer);
+        Ok(list.map_err(|_| anyhow::anyhow!("Nova answered LIST in an unknown form"))?)
+    };
+    let mut labels = Vec::new();
+    for name in list(format!("LIST LABELS {metric} LIMIT 32")).await?.names {
+        let values = list(format!("LIST VALUES {name} {metric} LIMIT 200")).await?;
+        labels.push(json!({ "name": name, "values": values.names, "has_more": values.has_more }));
+    }
+    Ok(Json(json!(labels)))
+}
+
+pub async fn query(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Body(question): Body<Question>,
+) -> ApiResult<Json<Answer>> {
+    let instance = find_running(&app, &user, id).await?;
+    Ok(Json(
+        command::run(&instance, &question.to_command()?, Access::Read).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct Typed {
+    command: String,
+}
+
+pub async fn run(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Body(typed): Body<Typed>,
+) -> ApiResult<Json<Answer>> {
+    let instance = find_running(&app, &user, id).await?;
+    Ok(Json(
+        command::run(&instance, &typed.command, Access::Full).await?,
+    ))
+}
+
+pub async fn keys(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    find(&app, &user, id).await?;
+    let client = app.postgres.get().await?;
+    let rows = client
+        .query(
+            "SELECT id, name, hint, can_read, can_write,
+                 (extract(epoch FROM created_at) * 1000)::bigint,
+                 (extract(epoch FROM last_used_at) * 1000)::bigint
+             FROM api_keys WHERE database_id = $1 ORDER BY created_at",
+            &[&id],
+        )
+        .await?;
+    let keys = rows.iter().map(|row| {
+        json!({
+            "id": row.get::<_, Uuid>(0),
+            "name": row.get::<_, String>(1),
+            "hint": row.get::<_, String>(2),
+            "can_read": row.get::<_, bool>(3),
+            "can_write": row.get::<_, bool>(4),
+            "created_at": row.get::<_, i64>(5),
+            "last_used_at": row.get::<_, Option<i64>>(6),
+        })
+    });
+    Ok(Json(keys.collect()))
+}
+
+#[derive(Deserialize)]
+pub struct NewKey {
+    name: String,
+    can_read: bool,
+    can_write: bool,
+}
+
+pub async fn create_key(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Body(new): Body<NewKey>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    find(&app, &user, id).await?;
+    let name = check_name(&new.name)?;
+    if !new.can_read && !new.can_write {
+        return Err(ApiError::invalid(
+            "A key has to allow reading, writing, or both.",
+        ));
+    }
+    let key = new_key()?;
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .execute("SELECT 1 FROM databases WHERE id = $1 FOR UPDATE", &[&id])
+        .await?;
+    let count: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM api_keys WHERE database_id = $1",
+            &[&id],
+        )
+        .await?
+        .get(0);
+    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.keys {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "TOO_MANY_KEYS",
+            format!(
+                "A database can have {} keys. Delete one to make room.",
+                LIMITS.keys
+            ),
+        ));
+    }
+    transaction
+        .execute(
+            "INSERT INTO api_keys (database_id, name, key_hash, hint, can_read, can_write)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &id,
+                &name,
+                &secret::hash(&key),
+                &hint(&key),
+                &new.can_read,
+                &new.can_write,
+            ],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
+}
+
+pub async fn delete_key(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path((id, key)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    find(&app, &user, id).await?;
+    let client = app.postgres.get().await?;
+    let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2";
+    match client.execute(query, &[&key, &id]).await? {
+        0 => Err(ApiError::not_found()),
+        _ => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+/// The prefix lets tools that look for leaked secrets recognize a key.
+fn new_key() -> ApiResult<String> {
+    Ok(format!("nova_{}", secret::random()?))
+}
+
+fn hint(key: &str) -> String {
+    key.chars().take(11).collect()
+}
+
+fn check_name(name: &str) -> ApiResult<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return Err(ApiError::invalid("A name has 1 to 60 characters."));
+    }
+    Ok(name)
+}

@@ -38,6 +38,13 @@ const FIRST_RETRY: Duration = if cfg!(test) {
 const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
 /// Merging can wait. On a full disk, every attempt briefly takes up space that writes need.
 const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
+/// After a failed merge, how long writes that find no room have to wait before one of them brings the next attempt
+/// forward. It is longer if the merge took longer, so that writes don't spend most of their time on this.
+const RELIEF_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(10)
+};
 /// How long to wait before looking again whether there is room on the disk for a merge.
 const ROOM_PERIOD: Duration = if cfg!(test) {
     Duration::from_millis(5)
@@ -118,6 +125,10 @@ struct State {
     busy: bool,
     /// Merging segments can't free any more memory until something changes.
     exhausted: bool,
+    /// After a failed merge, when a write that finds no room can bring the next attempt forward.
+    relief_at: Option<Instant>,
+    /// A write did so.
+    merge_early: bool,
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
@@ -138,11 +149,28 @@ impl Signals {
         self.work.notify_all();
     }
 
-    /// Asks for memory to be freed by merging segments, unless that was tried already.
+    /// Asks for memory to be freed by merging segments, unless that was tried already. If it failed, it is tried
+    /// again after a while.
     pub fn request_relief(&self) {
-        if !self.lock().exhausted {
-            self.request();
+        let mut state = self.lock();
+        if state.relief_at.is_some_and(|time| time <= Instant::now()) {
+            state.relief_at = None;
+            state.merge_early = true;
+        } else if state.exhausted {
+            return;
         }
+        drop(state);
+        self.request();
+    }
+
+    /// Returns whether merging can't free enough memory. This is out of date once there is more for other reasons.
+    pub fn is_exhausted(&self) -> bool {
+        self.lock().exhausted
+    }
+
+    /// Returns whether a write needs the next merge now, and forgets that.
+    fn take_merge_early(&self) -> bool {
+        std::mem::take(&mut self.lock().merge_early)
     }
 
     pub fn stop(&self) {
@@ -390,7 +418,8 @@ impl Checkpointer {
         // Also when a panic ends the thread, so that no write waits for it forever.
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {
-            let is_merge_due = self.merge_at.is_none_or(|time| time <= Instant::now());
+            let is_early = shared.signals.take_merge_early();
+            let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
             self.keep_reserve();
             self.was_short = shared.read_memory().is_short();
@@ -447,10 +476,13 @@ impl Checkpointer {
     /// writes. While points can't be moved to disk, this only deletes segments that have expired as a whole.
     fn try_merge(&mut self) {
         self.is_waiting_for_room = false;
+        let started = Instant::now();
         // An earlier attempt may have stopped before this.
         let result = self.use_merged().and_then(|()| self.merge_segments());
+        let mut relief_at = None;
         if let Err(error) = result {
             let retry = self.merge_retry.fail();
+            relief_at = Some(Instant::now() + started.elapsed().max(RELIEF_RETRY));
             self.shared.metrics.merge_failures.increment();
             self.shared.lock_failures().merge = Some(error.to_string());
             warn!(%error, ?retry, "failed to merge segments or to remove expired points");
@@ -462,6 +494,9 @@ impl Checkpointer {
             self.merge_at = is_waiting.then(|| Instant::now() + ROOM_PERIOD);
         }
         self.shared.lock_failures().is_waiting_for_room = self.is_waiting_for_room;
+        self.shared
+            .signals
+            .report(|state| state.relief_at = relief_at);
     }
 
     /// Keeps space for this thread while the disk still has some. If that fails, it is tried again when there

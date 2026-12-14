@@ -194,7 +194,7 @@ Prometheus allows more than Nova does. With the larger limits of RFC 0016, littl
 | All names and values of a series | Any length, unless limited | 12,288 bytes together, with 2 more for each label | Hardly ever |
 | Labels | Any number, unless limited | 256 | Hardly ever |
 | Characters in a value | Any | Any | |
-| Name of a label | UTF-8 since version 3 | Letters, digits, and `_`. [More is open](#open-questions) | Names with dots, from OpenTelemetry |
+| Name of a label | UTF-8 since version 3 | Any, with [RFC 0016](0016-longer-names-and-labels.md#other-characters-in-names-of-labels) | |
 | Name of a metric | UTF-8 since version 3 | Letters, digits, `_`, `.`, `-`, and `:` | Other characters, rarely |
 | Without a name | Allowed | Not allowed | Rarely |
 | New series | No limit by default | `max_series`, and the other limits on new series | One label with too many values |
@@ -207,8 +207,8 @@ of the log, no sample is too large for it.
 
 ```text
 Nova stored 1996 of 2000 samples, and refused 4 in 2 series. Labels: 1 series has more than 256, such as
-kube_pod_labels. Names of labels: 1 series has one with other characters than a-z, 0-9, and _, such as
-http_requests. See https://…
+kube_pod_labels. Names of metrics: 1 series has one with characters that Nova doesn't allow, such as
+"http requests". See https://…
 ```
 
 - Why `400`, if most was stored? The specification requires it, and it is the only way for Prometheus to notice. It
@@ -223,8 +223,8 @@ http_requests. See https://…
   for each reason, without its labels. The name is escaped and cut after 100 characters, so it can't add a line.
 
 The documentation shows how to leave out such series in Prometheus with `write_relabel_configs`, which stops the error
-at its source. For names with dots, `metric_name_escaping_scheme: underscores` lets Prometheus replace them when it
-collects the data.
+at its source. For names of metrics with such characters, `metric_name_escaping_scheme: underscores` lets Prometheus
+replace them when it collects the data. That also replaces dots in all names.
 
 ### Series that ended
 
@@ -362,14 +362,12 @@ Prometheus opens up to 50 connections if Nova is slow. They count towards `max_c
 
 | What | Proposal | License | Brings along |
 | --- | --- | --- | --- |
-| Snappy | `snap` 1.1.2 | **BSD-3-Clause**, which `deny.toml` doesn't allow yet. [Open](#open-questions) | Nothing |
+| Snappy | `snap` 1.1.2 | BSD-3-Clause, which `deny.toml` has to allow | Nothing |
 | Protocol Buffers | Our own reader | | Nothing |
 
 - **`snap`** is the common implementation in Rust. It reads the announced size without expanding anything, and expands
   into memory that the caller provides, which is exactly what is needed here. It contains `unsafe` code. The license
   asks for its text to be included with released programs. The library for encryption needs the same license.
-- **If the license isn't wanted,** our own decoder is a good second choice. Snappy has four kinds of elements, so it
-  would take about 100 lines without `unsafe`. A fuzz target can compare it with `snap`, outside of what is released.
 - **Our own reader** for seven fields has about 200 lines. The common library, `prost` (Apache-2.0), would copy every
   name and value into a string of its own. That is most of the work for such requests, and memory that is hard to
   predict.
@@ -520,13 +518,10 @@ The owner decided these on 14 December 2026:
    RFC 0016 has the numbers.
 6. **Nova isn't tied to Prometheus.** It gets an area of its own, like every other system, and the core never depends on
    it.
+7. **The license BSD-3-Clause is allowed,** so that Nova can use `snap`. Its text comes along with every release.
 
 ## Open questions
 
-- **`snap` needs the license BSD-3-Clause in `deny.toml`,** which is a decision for a maintainer. Recommendation: allow
-  it. If not, our own decoder takes about 100 lines.
-- **May names of labels have dots and other characters?** This changes the query language, so RFC 0016 decides it. Until
-  then, such series are refused.
 - Whether Nova should keep the data of only one of two Prometheus servers.
 - Whether descriptions and types of metrics are worth storing, which Grafana shows next to a name.
 - Whether 64 parts in the queue for each request are the right number.

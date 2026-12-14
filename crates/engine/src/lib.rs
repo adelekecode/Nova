@@ -1,6 +1,7 @@
 //! Nova's single-node time-series engine.
 
 mod checkpoint;
+mod counting;
 mod descriptions;
 mod discovery;
 mod disk;
@@ -31,6 +32,7 @@ use std::{
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use counting::most_counted;
 pub use descriptions::Description;
 use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
@@ -43,7 +45,7 @@ pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
 pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
-pub use nova_index::IndexLimits;
+pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
     CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
@@ -116,10 +118,14 @@ struct Shared {
     _directory_lock: File,
 }
 
+/// Size after which a log ends, even if its points don't fill a segment. This bounds what a start has to read.
+const MAX_LOG_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The log that takes new writes.
 struct ActiveLog {
     number: u64,
     wal: Wal,
+    bytes: u64,
     /// Whether the last attempt to replace it failed, so that this is reported only once.
     is_stuck: bool,
     /// Whether acknowledged writes may be missing from it, because the disk failed. Writes are refused
@@ -191,6 +197,7 @@ impl From<EngineLimits> for EngineOptions {
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
+#[derive(Debug)]
 pub struct PreparedWrite {
     records: Vec<WalRecord>,
     frame: WalFrame,
@@ -233,9 +240,59 @@ impl PreparedWrite {
         self.records.len()
     }
 
+    /// Estimates the memory that the write takes until it is stored, in bytes. With many short labels, that is
+    /// far more than the request had.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let keys = self.series().map(key_bytes);
+        self.frame.size() + self.records.capacity() * size_of::<Point>() + keys.sum::<usize>()
+    }
+
+    /// Keeps only what the log needs, for a write that has to wait.
+    #[must_use]
+    pub fn pack(self) -> PackedWrite {
+        PackedWrite {
+            prepared_bytes: self.memory_bytes(),
+            frame: self.frame,
+        }
+    }
+
     /// Returns the series of each point. They can occur several times.
     pub fn series(&self) -> impl Iterator<Item = &SeriesKey> {
         self.records.iter().map(|record| &record.series)
+    }
+}
+
+/// A write that waits. It takes about as much memory as its request had.
+#[derive(Debug)]
+pub struct PackedWrite {
+    frame: WalFrame,
+    prepared_bytes: usize,
+}
+
+impl PackedWrite {
+    /// Estimates the memory that the write takes as it is, in bytes.
+    #[must_use]
+    pub const fn memory_bytes(&self) -> usize {
+        self.frame.size()
+    }
+
+    /// Estimates the memory that it takes once it is unpacked, in bytes.
+    #[must_use]
+    pub const fn prepared_bytes(&self) -> usize {
+        self.prepared_bytes
+    }
+
+    /// Returns the write as it was before.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error, unless there is a mistake in the encoding.
+    pub fn unpack(self) -> Result<PreparedWrite, EngineError> {
+        Ok(PreparedWrite {
+            records: self.frame.records()?,
+            frame: self.frame,
+        })
     }
 }
 
@@ -424,9 +481,13 @@ impl Engine {
             memory.add_disk_segment(Arc::clone(segment));
         }
         let logs = logs::live(directory, store.first_log())?;
-        let (number, wal) = match logs.last() {
-            Some(last) => (last.number, Wal::open(&last.path)?),
-            None => (0, Wal::create(logs::path(directory, 0))?),
+        let (number, wal, bytes) = match logs.last() {
+            Some(last) => {
+                let wal = Wal::open(&last.path)?;
+                let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
+                (last.number, wal, bytes)
+            }
+            None => (0, Wal::create(logs::path(directory, 0))?, 0),
         };
 
         let signals = Arc::new(Signals::default());
@@ -451,6 +512,7 @@ impl Engine {
             log: Mutex::new(ActiveLog {
                 number,
                 wal,
+                bytes,
                 is_stuck: false,
                 is_suspect: false,
             }),
@@ -521,7 +583,8 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. Those that
+    /// Returns one result for each write, in order, with the number of series that it created. Large ones count
+    /// several times, see [`counted`](Self::counted), and those that
     /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
     /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
     /// order, and only after all of them are stored.
@@ -626,7 +689,10 @@ impl Engine {
         }
         shared.metrics.points_written.add(accepted_points as u64);
         memory.insert(accepted.into_iter().flatten());
-        let is_full = memory.is_full();
+        if !created.is_empty() {
+            memory.warn_of_series();
+        }
+        let is_full = memory.is_full() || log.bytes >= MAX_LOG_BYTES;
         drop(memory);
         if is_full {
             shared.replace_log(&mut log);
@@ -638,7 +704,8 @@ impl Engine {
             let keys = new_keys.by_ref().take(*created).flatten();
             *created = keys
                 .filter(|key| shared.descriptions.get(key).is_none())
-                .count();
+                .map(|key| self.counted(&key))
+                .sum();
         }
         Ok(results)
     }
@@ -866,6 +933,7 @@ impl Engine {
         let results = self.shared.descriptions.add(series, &has_points);
         let mut memory = self.shared.write_memory();
         memory.description_bytes = self.shared.descriptions.bytes();
+        memory.warn_of_series();
         drop(memory);
         let mut created = limited.iter().zip(&results).filter_map(|(series, result)| {
             let series = series.as_ref();
@@ -993,6 +1061,7 @@ impl Engine {
             Some(disk) => disk.status(),
             None => (None, None),
         };
+        let is_exhausted = self.shared.signals.is_exhausted();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         EngineStatus {
@@ -1000,6 +1069,8 @@ impl Engine {
             series: memory.index.len(),
             points: memory.points(),
             memory_bytes: memory.bytes(),
+            memory_shortage: (is_exhausted && memory.is_short()).then(|| memory.usage()),
+            series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
@@ -1151,6 +1222,7 @@ impl Shared {
             metrics.log_append_writes.record(frames.len());
             let bytes: usize = frames.iter().map(WalFrame::size).sum();
             metrics.log_bytes.add(bytes as u64);
+            log.bytes += bytes as u64;
             if let Some(disk) = &self.disk {
                 disk.add_written(bytes as u64);
             }
@@ -1177,6 +1249,7 @@ impl Shared {
                 *log = ActiveLog {
                     number,
                     wal,
+                    bytes: 0,
                     is_stuck: false,
                     is_suspect: false,
                 };

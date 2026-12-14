@@ -17,7 +17,7 @@ use crate::{
     GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION,
     queries::Answer,
     timeseries::{WriteAnswer, Writes},
-    writer::CommitError,
+    writer::{CommitError, Parts},
 };
 
 /// An error response, shown as `ERR <CODE> <message>`.
@@ -102,7 +102,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
 
 fn write(write: PreparedWrite) -> Prepared {
     Prepared::Write(Writes {
-        parts: vec![write],
+        parts: Parts::Ready(vec![write]),
         answer: WriteAnswer::Ok,
     })
 }

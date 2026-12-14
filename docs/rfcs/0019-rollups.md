@@ -450,7 +450,8 @@ last point have to be kept. That is five more functions, so they should only be 
   of mixing them.
 - `ROLLUP SET` and `REMOVE` need the right `admin` of [RFC 0010](0010-passwords-and-encryption.md), and `ROLLUP`
   needs `read`.
-- A backup needs `RULES`, `DELETIONS`, the logs, and the manifest from the same moment.
+- A backup needs `RULES`, `DELETIONS`, and the manifest from the same moment, and no segment may be recorded as done
+  while its values are only in a log. [RFC 0020](0020-backup-and-restore.md#what-belongs-together) has the details.
 
 ## Observability
 

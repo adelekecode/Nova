@@ -144,6 +144,8 @@ fn too_many_series_are_still_refused_without_endless_work() {
     }
 
     wait_until_idle(&engine);
+    let shortage = engine.status().memory_shortage.unwrap();
+    assert!(shortage.series + shortage.segment_indexes >= shortage.limit / 4 * 3);
     let merges = engine.metrics().merge_seconds.count();
     for _ in 0..1_000 {
         let refused = write_round(&engine, series, rounds).unwrap_err();
@@ -165,7 +167,43 @@ fn too_many_series_are_still_refused_without_endless_work() {
     limits.memory.total_bytes *= 4;
     let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
     write_round(&engine, series, rounds).unwrap();
+    assert!(engine.status().memory_shortage.is_none());
     assert_complete(&engine, series, rounds + 1);
+}
+
+#[test]
+fn the_status_warns_before_there_are_too_many_series() {
+    let directory = tempdir().unwrap();
+    let mut limits = tight();
+    limits.series.series = 10;
+    let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+    for number in 0..10 {
+        assert_eq!(engine.status().series_warning.is_some(), number >= 8);
+        engine.write(key(number), &Point::new(0, 1.0)).unwrap();
+    }
+    let warning = engine.status().series_warning.unwrap();
+    assert!(
+        warning.contains("more than 10. Raise max_series"),
+        "{warning}"
+    );
+    drop(engine);
+
+    // Also if it is the memory that isn't enough for more.
+    let engine = Engine::open_with_limits(directory.path(), tight()).unwrap();
+    assert!(engine.status().series_warning.is_none());
+    let write = |number| engine.write(key(number), &Point::new(0, 1.0));
+    let mut warned_at = None;
+    let refused = (10..100_000)
+        .find(|&number| {
+            if engine.status().series_warning.is_some() {
+                warned_at.get_or_insert(number);
+            }
+            write(number).is_err()
+        })
+        .unwrap();
+    assert!(warned_at.unwrap() < refused, "{warned_at:?} {refused}");
+    let warning = engine.status().series_warning.unwrap();
+    assert!(warning.contains("Raise max_memory_bytes"), "{warning}");
 }
 
 /// New series use up memory although no points move to disk, so the write itself has to ask for relief.
@@ -380,6 +418,46 @@ fn writes_are_refused_while_early_merges_fail_and_accepted_afterwards() {
         write_round(&engine, SERIES, round).unwrap();
     }
     assert_complete(&engine, SERIES, rounds + 100);
+}
+
+/// Otherwise, writes would be refused for up to an hour after the reason for the failures is gone.
+#[test]
+fn refused_writes_bring_the_next_merge_forward() {
+    let directory = tempdir().unwrap();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let fail = {
+        let is_failing = Arc::clone(&is_failing);
+        hook(move |stage| {
+            if stage == Stage::MergeWritten && is_failing.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected failure"));
+            }
+            Ok(())
+        })
+    };
+    let engine = Engine::open_with_hook(directory.path(), tight(), fail).unwrap();
+    let (rounds, _) = write_until_refused(&engine, SERIES);
+    let failures = || engine.metrics().merge_failures.get();
+
+    // After so many failures, the next attempt on its own comes after more than a minute.
+    let (started, before) = (Instant::now(), failures());
+    let mut writes = 0;
+    while failures() < before + 14 {
+        assert!(write_round(&engine, SERIES, rounds).is_err());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        writes += 1;
+    }
+    assert!(
+        writes > 2 * (failures() - before),
+        "{writes} writes must not all start an attempt"
+    );
+
+    is_failing.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    while write_round(&engine, SERIES, rounds).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_complete(&engine, SERIES, rounds + 1);
 }
 
 #[test]

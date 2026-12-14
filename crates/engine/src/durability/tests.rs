@@ -17,7 +17,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{Durability, Unsynced};
 use crate::{
-    Description, Engine, EngineOptions, PreparedWrite,
+    Description, Engine, EngineOptions, MAX_LOG_BYTES, PreparedWrite,
     checkpoint::{
         Stage,
         tests::{copy_at_one_moment, hook, limits},
@@ -395,6 +395,45 @@ fn losing_power_at_any_stage_loses_only_the_last_writes() {
     }
     // Otherwise this would not test anything.
     assert!(lost > 10);
+}
+
+#[test]
+fn a_log_also_ends_once_it_is_large() {
+    let directory = tempdir().unwrap();
+    let open = || {
+        let options = options(Durability::Group, 100, NEVER);
+        Engine::open_with_options(directory.path(), options).unwrap()
+    };
+    let log = |engine: &Engine| {
+        let log = engine.shared.lock_log();
+        (log.number, log.bytes)
+    };
+    let size = |engine: &Engine| fs::metadata(engine.wal_path()).unwrap().len();
+
+    let engine = open();
+    assert_eq!(log(&engine), (0, 0));
+    write(&engine, 1).unwrap();
+    let one = size(&engine);
+    assert!(one > 0);
+    assert_eq!(log(&engine), (0, one));
+    drop(engine);
+    // What was written before the start counts, too.
+    let engine = open();
+    write(&engine, 2).unwrap();
+    assert_eq!(size(&engine), 2 * one);
+    assert_eq!(log(&engine), (0, 2 * one));
+
+    // The first write after this reaches the limit, and the next one is in a new log.
+    engine.shared.lock_log().bytes = MAX_LOG_BYTES - 2 * one;
+    write(&engine, 3).unwrap();
+    assert_eq!(log(&engine), (0, MAX_LOG_BYTES - one));
+    write(&engine, 4).unwrap();
+    assert_eq!(log(&engine), (1, 0));
+    write(&engine, 5).unwrap();
+    assert_eq!(log(&engine), (1, one));
+    assert_eq!(timestamps(&engine), [1, 2, 3, 4, 5]);
+    drop(engine);
+    assert_eq!(timestamps(&open()), [1, 2, 3, 4, 5]);
 }
 
 /// Writes that wait for memory keep the log locked, so nothing else could synchronize it.

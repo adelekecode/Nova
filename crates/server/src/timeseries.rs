@@ -15,7 +15,9 @@ use nova_query::{Aggregation, Function, Operation, Query, QueryError, Selection,
 use nova_types::{Point, SeriesKey};
 use tokio::task;
 
-use crate::{SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries};
+use crate::{
+    SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries, writer::Parts,
+};
 
 /// A command that can be carried out.
 pub enum Prepared {
@@ -44,15 +46,23 @@ pub enum Wanted {
 
 /// Points to write, in parts that are stored as a whole each.
 pub struct Writes {
-    pub parts: Vec<PreparedWrite>,
+    pub parts: Parts,
     pub answer: WriteAnswer,
 }
 
 impl Writes {
+    /// Makes them take less memory while they wait.
+    pub fn pack(self) -> Self {
+        Self {
+            parts: self.parts.pack(),
+            answer: self.answer,
+        }
+    }
+
     /// Returns an answer that takes its turn after those of earlier writes.
     pub const fn known(answer: Result<Reply, Refusal>) -> Self {
         Self {
-            parts: Vec::new(),
+            parts: Parts::Ready(Vec::new()),
             answer: WriteAnswer::Known(answer),
         }
     }
@@ -95,7 +105,7 @@ impl Prepared {
                 Self::Write {
                     create,
                     writes: Writes {
-                        parts: vec![write],
+                        parts: Parts::Ready(vec![write]),
                         answer: WriteAnswer::Timestamp(timestamp),
                     },
                 }
@@ -166,7 +176,7 @@ fn write_many(points: Vec<Result<NewPoint, nova_protocol::timeseries::TimeSeries
         }
     }
     Writes {
-        parts,
+        parts: Parts::Ready(parts),
         answer: WriteAnswer::Each(answers, sizes),
     }
 }
@@ -209,11 +219,11 @@ impl WriteAnswer {
     }
 }
 
-/// Creates series, and returns what became of each.
+/// Creates series, and returns what became of each, with how much it [counts](Engine::counted).
 pub async fn create(
     engine: &SharedEngine,
     series: Vec<(SeriesKey, CreateOptions)>,
-) -> Vec<Result<(), EngineError>> {
+) -> Vec<Result<usize, EngineError>> {
     let engine = Arc::clone(engine);
     let series = series.into_iter().map(|(series, options)| {
         let description = Description {
@@ -222,9 +232,15 @@ pub async fn create(
         };
         (series, description)
     });
-    let series = series.collect();
+    let series: Vec<_> = series.collect();
     // This blocks on the disk.
-    task::spawn_blocking(move || engine.create_many_series(series))
+    let create = move || {
+        let keys: Vec<_> = series.iter().map(|(series, _)| series.clone()).collect();
+        let results = engine.create_many_series(series).into_iter().zip(keys);
+        let count = |(result, series): (Result<(), _>, _)| result.map(|()| engine.counted(&series));
+        results.map(count).collect()
+    };
+    task::spawn_blocking(create)
         .await
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }

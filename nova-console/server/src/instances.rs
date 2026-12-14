@@ -1,0 +1,569 @@
+//! Starts, watches, and stops one Nova server for each database.
+//!
+//! Every server only listens on this machine and has a password that nobody but the console knows. All
+//! requests of users go through the console, which checks whose they are.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail};
+use nova_client::{Client, Options};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+    sync::{mpsc, oneshot},
+    time::{sleep, timeout},
+};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::{
+    limits::{LIMITS, RateLimit},
+    secret,
+    time::DAY,
+};
+
+/// The database in which the console stores its own numbers.
+pub const SYSTEM: Uuid = Uuid::nil();
+/// How long a server can take to read its log before it counts as failed.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Nova gives clients five seconds to finish, and then writes everything to disk.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESTARTS: u32 = 5;
+const MAX_ANSWER_BYTES: u64 = 16 * 1024 * 1024;
+
+pub struct Instance {
+    pub client: Client,
+    address: String,
+    password: String,
+    data_dir: PathBuf,
+    disk: Mutex<(u64, Option<Instant>)>,
+    pub writes: RateLimit,
+    pub reads: RateLimit,
+    /// Counted since the last time that they were stored.
+    pub points_written: AtomicU64,
+    pub queries: AtomicU64,
+    /// Microseconds of all answers together, and of the slowest one.
+    pub answer_us: AtomicU64,
+    pub slowest_us: AtomicU64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    Stopped,
+    Starting,
+    Running,
+    Failed(String),
+}
+
+struct Slot {
+    state: State,
+    instance: Option<Arc<Instance>>,
+    stop: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    restarts: u32,
+    started: Instant,
+}
+
+pub struct Instances {
+    nova_server: PathBuf,
+    root: PathBuf,
+    slots: Mutex<HashMap<Uuid, Slot>>,
+    /// Held while a database starts or stops, so that only one thing happens to it at a time.
+    changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    crashed: mpsc::UnboundedSender<Uuid>,
+}
+
+impl Instances {
+    pub async fn new(nova_server: &Path, root: &Path) -> anyhow::Result<Arc<Self>> {
+        let help = Command::new(nova_server)
+            .arg("--help")
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "can't run {}. NOVA_SERVER has to name the program nova-server",
+                    nova_server.display()
+                )
+            })?;
+        if !String::from_utf8_lossy(&help.stdout).contains("--password-file") {
+            bail!(
+                "{} is too old. Build nova-server from the same version as this console",
+                nova_server.display()
+            );
+        }
+        tokio::fs::create_dir_all(root).await?;
+        let (crashed, mut crashes) = mpsc::unbounded_channel();
+        let instances = Arc::new(Self {
+            nova_server: nova_server.canonicalize()?,
+            root: root.canonicalize()?,
+            slots: Mutex::default(),
+            changes: Mutex::default(),
+            crashed,
+        });
+        let supervisor = Arc::downgrade(&instances);
+        tokio::spawn(async move {
+            while let Some(id) = crashes.recv().await {
+                let Some(instances) = supervisor.upgrade() else {
+                    return;
+                };
+                tokio::spawn(async move { instances.restart(id).await });
+            }
+        });
+        Ok(instances)
+    }
+
+    pub fn state(&self, id: Uuid) -> State {
+        self.slots()
+            .get(&id)
+            .map_or(State::Stopped, |slot| slot.state.clone())
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<Arc<Instance>> {
+        self.slots().get(&id)?.instance.clone()
+    }
+
+    pub fn running(&self) -> Vec<(Uuid, Arc<Instance>)> {
+        let slots = self.slots();
+        let running = slots
+            .iter()
+            .filter_map(|(id, slot)| Some((*id, slot.instance.clone()?)));
+        running.collect()
+    }
+
+    /// Starts a database, or does nothing if it is running.
+    pub async fn start(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+        let change = self.change(id);
+        let _change = change.lock().await;
+        self.slots().entry(id).and_modify(|slot| slot.restarts = 0);
+        self.start_locked(id).await
+    }
+
+    async fn start_locked(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+        if let Some(instance) = self.get(id) {
+            return Ok(instance);
+        }
+        {
+            let mut slots = self.slots();
+            let slot = slots.entry(id).or_insert_with(|| Slot {
+                state: State::Starting,
+                instance: None,
+                stop: None,
+                restarts: 0,
+                started: Instant::now(),
+            });
+            slot.state = State::Starting;
+            slot.started = Instant::now();
+        }
+        match self.launch(id).await {
+            Ok((instance, stop)) => {
+                let mut slots = self.slots();
+                if let Some(slot) = slots.get_mut(&id) {
+                    slot.state = State::Running;
+                    slot.instance = Some(Arc::clone(&instance));
+                    slot.stop = Some(stop);
+                }
+                Ok(instance)
+            }
+            Err(error) => {
+                warn!(database = %id, error = format!("{error:#}"), "a database didn't start");
+                if let Some(slot) = self.slots().get_mut(&id) {
+                    slot.state = State::Failed("The database didn't start.".to_owned());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stops a database cleanly and waits until it has written everything to disk.
+    pub async fn stop(&self, id: Uuid) {
+        let change = self.change(id);
+        let _change = change.lock().await;
+        let slot = self.slots().remove(&id);
+        if let Some(stop) = slot.and_then(|slot| slot.stop) {
+            let (done, wait) = oneshot::channel();
+            if stop.send(done).is_ok() {
+                let _ = wait.await;
+            }
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let ids: Vec<_> = self.slots().keys().copied().collect();
+        let mut tasks = Vec::new();
+        for id in ids {
+            tasks.push(self.stop(id));
+        }
+        // They mostly wait for other processes, so one after the other would only take longer.
+        futures_join(tasks).await;
+    }
+
+    /// Stops a database and deletes all its data.
+    pub async fn delete(&self, id: Uuid) -> io::Result<()> {
+        self.stop(id).await;
+        match tokio::fs::remove_dir_all(self.directory(id)).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Starts a server that ended by itself, a little later each time.
+    async fn restart(&self, id: Uuid) {
+        let restarts = {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&id) else {
+                return;
+            };
+            slot.instance = None;
+            slot.stop = None;
+            slot.state = State::Starting;
+            if slot.started.elapsed() > Duration::from_secs(600) {
+                slot.restarts = 0;
+            }
+            slot.restarts += 1;
+            slot.restarts
+        };
+        if restarts > MAX_RESTARTS {
+            if let Some(slot) = self.slots().get_mut(&id) {
+                slot.state =
+                    State::Failed("The database stopped several times by itself.".to_owned());
+            }
+            return;
+        }
+        sleep(Duration::from_millis(250) * 2_u32.pow(restarts - 1)).await;
+        let change = self.change(id);
+        let _change = change.lock().await;
+        // It may have been stopped or deleted in the meantime.
+        if self.slots().contains_key(&id) {
+            let _ = self.start_locked(id).await;
+        }
+    }
+
+    async fn launch(
+        &self,
+        id: Uuid,
+    ) -> anyhow::Result<(Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>)> {
+        let directory = self.directory(id);
+        tokio::fs::create_dir_all(&directory).await?;
+        end_leftover(&directory).await;
+        let password_file = directory.join("password");
+        let password = match tokio::fs::read_to_string(&password_file).await {
+            Ok(password) => password,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let password = secret::random()?;
+                write_private(&password_file, &password).await?;
+                password
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // The port could be taken before Nova uses it. Then Nova ends, and the start fails cleanly.
+        let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+        let data_dir = directory.join("data");
+        let mut child = Command::new(&self.nova_server)
+            .arg("--no-banner")
+            .args(["--listen", &address])
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--password-file")
+            .arg(&password_file)
+            .args(["--max-memory-bytes", &LIMITS.memory_bytes.to_string()])
+            .args(["--max-segment-points", "250000"])
+            .args(["--max-segment-bytes", "16777216"])
+            .args(["--max-series", &LIMITS.series.to_string()])
+            .args(["--max-series-per-metric", &LIMITS.series.to_string()])
+            .args(["--max-values-per-label", &LIMITS.series.to_string()])
+            .args(["--retention", &format!("{}d", LIMITS.retention_ms / DAY)])
+            .args(["--max-connections", "64"])
+            .args(["--max-concurrent-queries", "2"])
+            .args(["--max-query-series", &LIMITS.query_series.to_string()])
+            .args([
+                "--max-query-scanned-points",
+                &LIMITS.query_points_read.to_string(),
+            ])
+            .args([
+                "--max-query-result-points",
+                &LIMITS.query_points_returned.to_string(),
+            ])
+            .args(["--max-query-memory-bytes", "67108864"])
+            .args(["--query-timeout-ms", &LIMITS.query_ms.to_string()])
+            // The console's own environment holds secrets that a database has no use for.
+            .env_clear()
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(process) = child.id() {
+            tokio::fs::write(directory.join("pid"), process.to_string()).await?;
+        }
+        let log = Arc::new(Mutex::new(VecDeque::new()));
+        collect_log(child.stdout.take(), &log);
+        collect_log(child.stderr.take(), &log);
+
+        let client = match timeout(START_TIMEOUT, connect(&mut child, &address, &password)).await {
+            Ok(Ok(client)) => client,
+            failure => {
+                let _ = child.kill().await;
+                let log: Vec<String> = lock(&log).iter().cloned().collect();
+                let reason = match failure {
+                    Ok(Err(error)) => error.to_string(),
+                    _ => "it took too long".to_owned(),
+                };
+                bail!("{reason}: {}", log.join(" | "));
+            }
+        };
+        info!(database = %id, %address, "a database is running");
+        let instance = Arc::new(Instance {
+            client,
+            address,
+            password,
+            data_dir,
+            disk: Mutex::new((0, None)),
+            writes: RateLimit::new(LIMITS.writes_per_second),
+            reads: RateLimit::new(LIMITS.reads_per_second),
+            points_written: AtomicU64::new(0),
+            queries: AtomicU64::new(0),
+            answer_us: AtomicU64::new(0),
+            slowest_us: AtomicU64::new(0),
+        });
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(self.watch(id, child, stopped, log));
+        Ok((instance, stop))
+    }
+
+    /// Waits until a server ends by itself, or ends it when asked to.
+    fn watch(
+        &self,
+        id: Uuid,
+        mut child: Child,
+        stopped: oneshot::Receiver<oneshot::Sender<()>>,
+        log: Arc<Mutex<VecDeque<String>>>,
+    ) -> impl Future<Output = ()> + use<> {
+        let crashed = self.crashed.clone();
+        async move {
+            tokio::select! {
+                status = child.wait() => {
+                    let log: Vec<String> = lock(&log).iter().cloned().collect();
+                    warn!(database = %id, ?status, log = log.join(" | "), "a database ended by itself");
+                    let _ = crashed.send(id);
+                }
+                Ok(done) = stopped => {
+                    terminate(&child);
+                    if timeout(STOP_TIMEOUT, child.wait()).await.is_err() {
+                        warn!(database = %id, "a database didn't stop in time");
+                        let _ = child.kill().await;
+                    }
+                    let _ = done.send(());
+                }
+            }
+        }
+    }
+
+    fn directory(&self, id: Uuid) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    fn slots(&self) -> MutexGuard<'_, HashMap<Uuid, Slot>> {
+        lock(&self.slots)
+    }
+
+    fn change(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.changes).entry(id).or_default())
+    }
+}
+
+impl Instance {
+    /// Sends one line and returns the line that Nova answers. For commands that Nova's client doesn't have.
+    pub async fn ask(&self, command: &str) -> Result<String, nova_client::Error> {
+        let exchange = async {
+            let mut stream = TcpStream::connect(&self.address).await?;
+            let request = format!("AUTH {}\n{command}\n", self.password);
+            stream.write_all(request.as_bytes()).await?;
+            let mut answers = BufReader::new(stream.take(MAX_ANSWER_BYTES)).lines();
+            answers.next_line().await?;
+            answers
+                .next_line()
+                .await?
+                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        };
+        let answer = timeout(Duration::from_secs(15), exchange).await;
+        let answer: String = match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(error)) => {
+                let error: io::Error = error;
+                return Err(nova_client::Error::Lost(Arc::new(error)));
+            }
+            Err(_) => return Err(nova_client::Error::Timeout),
+        };
+        match answer.strip_prefix("ERR ") {
+            Some(error) => {
+                let (code, message) = error.split_once(' ').unwrap_or((error, ""));
+                Err(nova_client::Error::Refused {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                })
+            }
+            None => Ok(answer),
+        }
+    }
+
+    /// The size of all files, measured at most every two seconds.
+    pub async fn disk_bytes(&self) -> u64 {
+        const MAX_AGE: Duration = Duration::from_secs(2);
+        let (bytes, measured) = *lock(&self.disk);
+        if measured.is_some_and(|at| at.elapsed() < MAX_AGE) {
+            return bytes;
+        }
+        let directory = self.data_dir.clone();
+        let bytes = tokio::task::spawn_blocking(move || size_of(&directory))
+            .await
+            .unwrap_or(bytes);
+        *lock(&self.disk) = (bytes, Some(Instant::now()));
+        bytes
+    }
+
+    pub async fn memory_bytes(&self) -> Option<u64> {
+        let info = self.client.info().await.ok()?;
+        let fact = info.iter().find(|(name, _)| name == "memory_bytes");
+        fact?.1.parse().ok()
+    }
+
+    pub fn count_query(&self, took_us: u64) {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        self.answer_us.fetch_add(took_us, Ordering::Relaxed);
+        self.slowest_us.fetch_max(took_us, Ordering::Relaxed);
+    }
+}
+
+/// Files can disappear while they are counted, because Nova merges them. Those count as nothing.
+fn size_of(directory: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.metadata() {
+        Ok(metadata) if metadata.is_dir() => size_of(&entry.path()),
+        Ok(metadata) => metadata.len(),
+        Err(_) => 0,
+    });
+    sizes.sum()
+}
+
+async fn connect(child: &mut Child, address: &str, password: &str) -> anyhow::Result<Client> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("it ended with {status}");
+        }
+        let options = Options::new(address)
+            .password(password)
+            .retries(0)
+            .answer_timeout(Duration::from_secs(15));
+        if options.connect().await.is_ok() {
+            // Points keep the time that the console gave them, so writing one twice changes nothing.
+            let options = Options::new(address).password(password).repeat_writes(true);
+            return Ok(options
+                .answer_timeout(Duration::from_secs(15))
+                .connect()
+                .await?);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Ends a server that is still running because the console was killed.
+async fn end_leftover(directory: &Path) {
+    let pid_file = directory.join("pid");
+    let Ok(pid) = tokio::fs::read_to_string(&pid_file).await else {
+        return;
+    };
+    let Some(process) = pid
+        .trim()
+        .parse()
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let is_ours = async || {
+        let arguments = ["-ww", "-o", "command=", "-p", pid.trim()];
+        let output = Command::new("ps").args(arguments).output().await;
+        // The number may belong to another program by now.
+        output.is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stdout).contains(&*directory.to_string_lossy())
+        })
+    };
+    if is_ours().await {
+        let _ = rustix::process::kill_process(process, rustix::process::Signal::TERM);
+        for _ in 0..300 {
+            if !is_ours().await {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+fn terminate(child: &Child) {
+    let process = child.id().and_then(|id| i32::try_from(id).ok());
+    if let Some(process) = process.and_then(rustix::process::Pid::from_raw) {
+        let _ = rustix::process::kill_process(process, rustix::process::Signal::TERM);
+    }
+}
+
+/// Reads what a server says, so that it never waits for a reader, and keeps the last lines.
+fn collect_log(
+    output: Option<impl AsyncRead + Unpin + Send + 'static>,
+    log: &Arc<Mutex<VecDeque<String>>>,
+) {
+    let Some(output) = output else { return };
+    let log = Arc::clone(log);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut log = lock(&log);
+            if log.len() == 10 {
+                log.pop_front();
+            }
+            log.push_back(line);
+        }
+    });
+}
+
+async fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.write_all(text.as_bytes()).await?;
+    file.sync_all().await
+}
+
+async fn futures_join(tasks: Vec<impl Future<Output = ()>>) {
+    let mut tasks: Vec<_> = tasks.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(move |context| {
+        tasks.retain_mut(|task| task.as_mut().poll(context).is_pending());
+        if tasks.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// A panic elsewhere can't leave these values half changed.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}

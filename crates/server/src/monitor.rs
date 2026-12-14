@@ -218,6 +218,14 @@ impl Monitor {
                 problems.push(format!("{what}: {}", failure.replace('\n', " ")));
             }
         }
+        if let Some(usage) = &status.memory_shortage {
+            problems.push(format!(
+                "writes are refused or may be soon, because points have too little memory: of {} bytes, series take {}, \
+                 the indexes of segments {}, and points {}. Raise max_memory_bytes, or shorten the retention",
+                usage.limit, usage.series, usage.segment_indexes, usage.points
+            ));
+        }
+        problems.extend(status.series_warning.clone());
         if status.is_waiting_for_room {
             problems.push(WAITING_FOR_ROOM.to_owned());
         }
@@ -574,6 +582,11 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
     text.gauge(
+        "nova_series_nearly_full",
+        "Whether there are nearly as many series as max_series or max_memory_bytes allow.",
+        u8::from(status.series_warning.is_some()),
+    );
+    text.gauge(
         "nova_points",
         "Stored points. Replaced and expired ones count until they are removed.",
         status.points,
@@ -587,6 +600,11 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         "nova_memory_limit_bytes",
         "Memory at which writes have to wait.",
         engine.limits().memory.total_bytes,
+    );
+    text.gauge(
+        "nova_memory_short",
+        "Whether series and the indexes of segments leave too little memory for points.",
+        u8::from(status.memory_shortage.is_some()),
     );
     text.gauge(
         "nova_segments_waiting",
@@ -670,7 +688,7 @@ mod tests {
         ServerLimits,
         logins::Origin,
         new_series::NewSeries,
-        writer::{Payment, WriteQueue},
+        writer::{Parts, Payment, WriteQueue},
     };
 
     #[test]
@@ -710,6 +728,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn it_shows_when_there_are_nearly_too_many_series() {
+        let directory = tempdir().unwrap();
+        let mut limits = nova_engine::EngineLimits::default();
+        limits.series.series = 1;
+        let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), false);
+        let is_shown = |is_full: u8| {
+            let metrics = monitor.exposition();
+            assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
+            metrics.contains(&format!("\nnova_series_nearly_full {is_full}\n"))
+        };
+        assert!(is_shown(0) && !monitor.describe().contains("problem"));
+        engine
+            .write("cpu".parse().unwrap(), &Point::new(1, 1.0))
+            .unwrap();
+        assert!(is_shown(1));
+        let text = monitor.describe();
+        assert!(text.contains("problem: there are 1 series"), "{text}");
+        // Nobody has to restart the server for this.
+        assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
+    }
+
     #[tokio::test]
     async fn the_end_of_the_write_task_is_noticed() {
         let directory = tempdir().unwrap();
@@ -726,8 +768,10 @@ mod tests {
             origin: Origin::new([10, 0, 0, 1].into()),
             series: 1,
         };
-        let commit = queue.submit(write.unwrap(), payment).await.unwrap();
-        commit.wait().await.unwrap();
+        let parts = Parts::Ready(vec![write.unwrap()]);
+        for commit in queue.submit(parts, vec![payment]).await {
+            commit.unwrap().wait().await.unwrap();
+        }
         assert!(monitor.health().is_ok());
         drop(queue);
         task.await.unwrap();

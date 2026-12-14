@@ -8,6 +8,8 @@ Nova has not had a release yet.
 
 ### Added
 
+- **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
+  it. [How to run and host it](nova-console/README.md)
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
   times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
@@ -133,13 +135,20 @@ Nova has not had a release yet.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
 - A batch can take 16 KiB in the log instead of 1 KiB.
+- A log ends once it has 1 GiB, and not only after 1,000,000 points or 64 MiB in memory. This limits how long a start
+  takes. Only series with long labels reach it.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
 - `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
 - One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
-  others don't. `max_new_series_per_second` changes this, and 0 turns it off.
+  others don't. A series with long labels counts several times. `max_new_series_per_second` changes the limit, and 0
+  turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
+- Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
+  less. Clients wait if there are more.
+- `/status`, two metrics, and the log say when memory is short, or when most series exist that the limits allow.
+  [How to watch this](docs/OPERATIONS.md#monitoring)
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 

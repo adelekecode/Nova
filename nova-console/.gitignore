@@ -1,0 +1,10 @@
+# Real settings. Each folder has a .env.example that says what belongs in them.
+.env
+.env.*
+!.env.example
+!.env.railway.example
+/server/target/
+node_modules/
+dist/
+.wrangler/
+/server/data-local/

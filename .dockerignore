@@ -4,3 +4,9 @@
 !Cargo.lock
 !LICENSE
 !crates
+# For nova-console/server/Dockerfile. Its settings hold secrets, so they never go into an image.
+!nova-console/server
+nova-console/server/.env*
+nova-console/server/target
+nova-console/server/data*
+nova-console/server/test

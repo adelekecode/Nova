@@ -65,6 +65,9 @@ A write that finds no room waits for this. It is refused once there is nothing l
 Until something changes, further writes are refused at once and start no work. Every merge leaves at least one segment
 less, so this always ends.
 
+A failed merge is tried again after a pause, which doubles up to an hour. If writes find no room, one of them starts the
+next attempt sooner: after 10 seconds, or after as long as the failed attempt took if that is more.
+
 Points are rewritten more often this way: about 3 to 6 times instead of once or less, by a calculation with
 100,000 to 500,000 series.
 

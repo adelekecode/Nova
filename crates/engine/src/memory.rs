@@ -21,6 +21,8 @@ const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
 const LATE_POINT_BYTES: usize = 32;
 /// How often the log says that writes are refused, as long as they are.
 const WARNING_PERIOD: Duration = Duration::from_secs(60);
+/// How often it says that there are nearly too many series.
+const SERIES_WARNING_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 /// How much memory an engine uses for its data.
 ///
@@ -71,6 +73,9 @@ pub struct Memory {
     warned: Option<Instant>,
     /// Whether new series have to leave room for points. Those that were stored earlier don't.
     pub limits_series: bool,
+    max_series: usize,
+    /// When the log last said that there are nearly too many series.
+    warned_of_series: Option<Instant>,
     limits: MemoryLimits,
 }
 
@@ -139,6 +144,8 @@ impl Memory {
             storing: Vec::new(),
             warned: None,
             limits_series: false,
+            max_series: usize::MAX,
+            warned_of_series: None,
             limits,
         }
     }
@@ -168,7 +175,9 @@ impl Memory {
     /// Refuses new series from now on if they don't leave enough room for points.
     pub fn limit_series(&mut self, limits: IndexLimits) {
         self.index.set_limits(limits);
+        self.max_series = limits.series;
         self.limits_series = true;
+        self.warn_of_series();
     }
 
     /// Returns an error if there are so many series that points would soon have no room.
@@ -176,12 +185,59 @@ impl Memory {
     /// Series can take three quarters of the memory. Each counts twice, because the index of a segment on disk
     /// has an entry of about the same size for every series in it.
     pub fn check_room_for_series(&self) -> Result<(), EngineError> {
-        let series = 2 * self.index.approximate_bytes() + self.description_bytes;
-        let limit = self.limits.total_bytes;
-        if self.limits_series && series > limit / 4 * 3 {
+        let (used, most) = self.memory_for_series();
+        if self.limits_series && used > most {
+            let limit = self.limits.total_bytes;
             return Err(EngineError::SeriesMemoryLimit { limit });
         }
         Ok(())
+    }
+
+    /// Returns how much memory counts for series, and how much can.
+    fn memory_for_series(&self) -> (usize, usize) {
+        let used = 2 * self.index.approximate_bytes() + self.description_bytes;
+        (used, self.limits.total_bytes / 4 * 3)
+    }
+
+    /// Returns what is wrong if there are nearly too many series, so that writes may soon be refused.
+    pub fn series_warning(&self) -> Option<String> {
+        let is_most = |used: usize, most: usize| used >= most - most / 5;
+        let (series, most) = (self.index.len(), self.max_series);
+        if is_most(series, most) {
+            return Some(format!(
+                "there are {series} series, and writes can't create more than {most}. Raise max_series, or use \
+                 labels with fewer values"
+            ));
+        }
+        let (used, most) = self.memory_for_series();
+        (self.limits_series && is_most(used, most)).then(|| {
+            format!(
+                "the {series} series take up {} of the {most} bytes of memory that they can, and writes can't create \
+                 more than that. Raise max_memory_bytes, or use fewer or shorter labels",
+                used.min(most)
+            )
+        })
+    }
+
+    /// Says in the log that there are nearly too many series, but not after every write that creates some.
+    pub fn warn_of_series(&mut self) {
+        let is_due = |warned: Instant| warned.elapsed() >= SERIES_WARNING_PERIOD;
+        if self.warned_of_series.is_none_or(is_due)
+            && let Some(warning) = self.series_warning()
+        {
+            warn!("{warning}");
+            self.warned_of_series = Some(Instant::now());
+        }
+    }
+
+    /// Returns what takes up the memory.
+    pub fn usage(&self) -> MemoryFull {
+        MemoryFull {
+            limit: self.limits.total_bytes,
+            series: self.series_bytes(),
+            segment_indexes: self.disk_index_bytes,
+            points: self.point_bytes(),
+        }
     }
 
     /// Removes series that were created for writes that did not happen.
@@ -253,12 +309,7 @@ impl Memory {
 
     /// Returns why a write is refused when there is no room. The log says so as well, but not for every write.
     pub fn refuse(&mut self) -> MemoryFull {
-        let full = MemoryFull {
-            limit: self.limits.total_bytes,
-            series: self.series_bytes(),
-            segment_indexes: self.disk_index_bytes,
-            points: self.point_bytes(),
-        };
+        let full = self.usage();
         let is_due = |warned: Instant| warned.elapsed() >= WARNING_PERIOD;
         if self.warned.is_none_or(is_due) {
             warn!("writes are refused because {full}");
