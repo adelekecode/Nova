@@ -1,7 +1,6 @@
 # RFC 0016: Longer names and labels
 
-- Status: accepted on 14 December 2026, except for [one question](#waiting-for-the-owner), and not implemented yet.
-  The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
 - Roadmap: before the first release
 
 ## Problem
@@ -160,8 +159,8 @@ Comparing long keys when segments are merged costs more if they have a long comm
 
 ## File formats
 
-**Readers accept any text as the name of a label, whatever [the owner decides](#waiting-for-the-owner) about
-them.** Then this can change later without another change of a file.
+**Readers accept any text as the name of a label** from part 1 on, long before a writer allows [such
+names](#other-characters-in-names-of-labels).
 
 ### Log
 
@@ -246,6 +245,37 @@ the server writes any. They accept 12,800 bytes in answers, and refuse more than
 | `CHANGELOG.md` | One entry, and what earlier builds do |
 | Comments in `crates/types` and `crates/index/src/snapshot.rs`, and the message for wrong names | The numbers |
 
+## Other characters in names of labels
+
+Today, the name of a label has letters, digits, and `_`. Then it can have any characters. Prometheus allows any
+text since version 3, and OpenTelemetry has dots in nearly all of its names, such as `service.name` and
+`http.route`. Without this, Nova refuses such series, or somebody has to set up replacing the dots with `_` before
+they are sent. Names of metrics can have dots already, and labels from `TS.CREATE` can have any text as their name.
+
+```text
+WRITE requests{service.name="shop","http route"="/cart"} 1700000000000 1
+QUERY requests{service.name="shop"} 1700000000000 1700003600000 SUM BY service.name,"http route"
+```
+
+| Where | What changes |
+| --- | --- |
+| **The rule** | A name without quotes starts with a letter from `a` to `z` or `A` to `Z`, or with `_`. Digits and dots can follow. Any other name is in quotes, with the escapes of values. `__name__` stays reserved, and a name can't be empty |
+| **Query language** | Conditions, `BY`, `LIST VALUES`, and `TOP VALUES` accept names in quotes. A comma or a space in quotes doesn't end the name. Nova writes quotes only where they are needed, so nothing changes for the names of today |
+| **Equal names** | Two names are the same only if their bytes are. `a.b` and `a_b` are two labels, and Nova never replaces one by the other. `é` can be written in two ways, and Nova doesn't change either |
+| **PromQL** | Its own syntax, which has both forms: `{service.name="shop"}`, and `{"service.name"="shop"}`, which older versions of Prometheus need as well. Its names without quotes can also have letters of other alphabets, so the parser of PromQL has a rule of its own. The same for `by` and `without` |
+| **Prometheus** | Series that [RFC 0017](0017-receive-data-from-prometheus.md) refuses today because of their names are stored |
+| **Redis clients** | Nothing for `LABELS`. In a key, the name is written as in Nova's commands. A condition in `FILTER` ends the name at the first `=` or `!=`, so a label with `=` in its name can't be found this way |
+| **Python** | Labels are given as keywords, which can't have dots. `series_name("requests", **{"service.name": "shop"})` works. Answers are read with the new rule |
+| **Node.js** | `{ "service.name": "shop" }` works as it is, once the check of names allows it |
+| **`nova-cli`** | Completes names with quotes where needed. A column `service.name` in a CSV file becomes a label |
+| **Files** | Nothing, since readers accept such names from part 1 on |
+
+**What it costs:** somebody who mistypes a name in quotes gets a new label and not an error. And two ways of
+writing the same name, `host` and `"host"`, have to be known everywhere.
+
+Names of metrics don't change here. They can have letters, digits, `_`, `-`, `.`, and `:`. Other
+characters there are rare, and a metric without quotes is what starts a selector.
+
 ## Compatibility
 
 | Direction | What happens |
@@ -300,7 +330,7 @@ Each part can be merged alone, and **nothing is written in a new way before ever
 4. **Clients:** the packages for Python and Node.js, the Rust client, and `nova-cli` read the escapes and longer
    names.
 5. **Writers:** the new limits, the documents, and the test with the older build.
-6. **Other characters in names of labels,** if the owner agrees.
+6. **Other characters in names of labels,** as [described above](#other-characters-in-names-of-labels).
 
 Parts 1 to 4 change almost nothing that a user sees. Part 5 needs all of them, and deleting points has to be merged
 before it, because its files have selectors too. All of this has to be done before the first release. Rollups need
@@ -324,42 +354,7 @@ The owner decided on 14 December 2026:
 1. **The limits are raised before the first release,** and not later.
 2. **There is one generous limit for the metric and all labels together:** 12,288 bytes, and 256 labels.
 3. **Values can have any characters,** also line breaks.
-
-## Waiting for the owner
-
-**Can the name of a label have dots and other characters?** Today, it has letters, digits, and `_`.
-
-**Recommendation: yes.** Prometheus allows any text since version 3, and OpenTelemetry has dots in nearly all of
-its names, such as `service.name` and `http.route`. Without this, Nova refuses such series, or somebody has to set
-up replacing the dots with `_` before they are sent. Names of metrics can have dots already, and labels from
-`TS.CREATE` can have any text as their name.
-
-```text
-WRITE requests{service.name="shop","http route"="/cart"} 1700000000000 1
-QUERY requests{service.name="shop"} 1700000000000 1700003600000 SUM BY service.name,"http route"
-```
-
-| Where | What changes |
-| --- | --- |
-| **The rule** | A name without quotes starts with a letter from `a` to `z` or `A` to `Z`, or with `_`. Digits and dots can follow. Any other name is in quotes, with the escapes of values. `__name__` stays reserved, and a name can't be empty |
-| **Query language** | Conditions, `BY`, `LIST VALUES`, and `TOP VALUES` accept names in quotes. A comma or a space in quotes doesn't end the name. Nova writes quotes only where they are needed, so nothing changes for the names of today |
-| **Equal names** | Two names are the same only if their bytes are. `a.b` and `a_b` are two labels, and Nova never replaces one by the other. `é` can be written in two ways, and Nova doesn't change either |
-| **PromQL** | Its own syntax, which has both forms: `{service.name="shop"}`, and `{"service.name"="shop"}`, which older versions of Prometheus need as well. Its names without quotes can also have letters of other alphabets, so the parser of PromQL has a rule of its own. The same for `by` and `without` |
-| **Prometheus** | Series that [RFC 0017](0017-receive-data-from-prometheus.md) refuses today because of their names are stored |
-| **Redis clients** | Nothing for `LABELS`. In a key, the name is written as in Nova's commands. A condition in `FILTER` ends the name at the first `=` or `!=`, so a label with `=` in its name can't be found this way |
-| **Python** | Labels are given as keywords, which can't have dots. `series_name("requests", **{"service.name": "shop"})` works. Answers are read with the new rule |
-| **Node.js** | `{ "service.name": "shop" }` works as it is, once the check of names allows it |
-| **`nova-cli`** | Completes names with quotes where needed. A column `service.name` in a CSV file becomes a label |
-| **Files** | Nothing, since readers accept such names from part 1 on |
-
-**What it costs:** somebody who mistypes a name in quotes gets a new label and not an error. And two ways of
-writing the same name, `host` and `"host"`, have to be known everywhere.
-
-**If the answer is no,** nothing else in this RFC changes. Such series from Prometheus are refused with a reason,
-and the documentation shows how to replace dots there. It can still be allowed later.
-
-Names of metrics aren't part of the question. They can have letters, digits, `_`, `-`, `.`, and `:`. Other
-characters there are rare, and a metric without quotes is what starts a selector.
+4. **Names of labels can have dots and any other characters.** Only unusual ones need quotes.
 
 ## Open questions
 
