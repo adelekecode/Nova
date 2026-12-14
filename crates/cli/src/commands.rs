@@ -1,0 +1,119 @@
+//! Commands that the client handles itself, and its help.
+
+use std::io::{self, Write};
+
+use crate::output::OutputMode;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalCommand {
+    Help,
+    Clear,
+    Quit,
+    Doctor,
+}
+
+pub fn parse_one_shot_local_command(command: &[String]) -> Option<LocalCommand> {
+    if command.len() == 1 {
+        parse_local_command(&command[0])
+    } else {
+        None
+    }
+}
+
+pub fn parse_local_command(input: &str) -> Option<LocalCommand> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "help" | "?" | ".help" => Some(LocalCommand::Help),
+        "clear" | ".clear" => Some(LocalCommand::Clear),
+        "quit" | "exit" | "q" | ".quit" | ".exit" => Some(LocalCommand::Quit),
+        "doctor" | ".doctor" => Some(LocalCommand::Doctor),
+        _ => None,
+    }
+}
+
+pub fn run_local_command(command: LocalCommand, output: OutputMode) -> anyhow::Result<()> {
+    match command {
+        LocalCommand::Help => {
+            println!("{}", command_help());
+        }
+        LocalCommand::Clear => {
+            if output.raw {
+                return Ok(());
+            }
+            print!("\x1b[2J\x1b[H");
+            io::stdout().flush()?;
+        }
+        LocalCommand::Quit | LocalCommand::Doctor => {}
+    }
+    Ok(())
+}
+
+fn command_help() -> &'static str {
+    "Nova CLI commands
+
+Server commands:
+  PING
+  WRITE <series> <timestamp-ms> <value>
+  BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]
+  RANGE <series> <start-ms> <end-ms>
+  QUERY <selector> <start-ms> <end-ms> [<operation>]
+  EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]
+  RETENTION
+  RETENTION SET <selector> <limit>
+  RETENTION REMOVE <selector>
+  INFO
+
+A series is a metric name with optional labels:
+  cpu.usage
+  cpu.usage{host=\"web-01\",region=\"lagos\"}
+
+A selector finds every series of a metric, optionally with conditions on labels:
+  cpu.usage
+  cpu.usage{region=\"lagos\",host!=\"web-01\"}
+  cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
+
+A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
+
+Operations, which are applied to each series:
+  LAST <count>
+  MIN | MAX | SUM | COUNT | AVG | RATE
+      [EVERY <ms>]                     One result per period
+      [BY <label>,... | COMBINED]      Combine series by labels, or all of them
+
+Local commands:
+  HELP, ?, .help       Show this help
+  CLEAR, .clear        Clear the terminal
+  DOCTOR, .doctor      Check TCP connectivity and server metadata
+  QUIT, EXIT, Q        Exit interactive mode
+
+Typing:
+  Tab                  Complete a command or a word of a query
+  Right arrow          Accept the gray hint
+
+Connection:
+  nova-cli --address 127.0.0.1:7422
+  nova-cli -h 127.0.0.1 -p 7422
+  NOVA_ADDRESS, NOVA_HOST, and NOVA_PORT are supported"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalCommand, command_help, parse_local_command};
+    use crate::syntax::COMMANDS;
+
+    #[test]
+    fn help_describes_every_command() {
+        for command in COMMANDS {
+            assert!(command_help().contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn recognizes_local_commands() {
+        assert_eq!(parse_local_command("HELP"), Some(LocalCommand::Help));
+        assert_eq!(parse_local_command("?"), Some(LocalCommand::Help));
+        assert_eq!(parse_local_command(".clear"), Some(LocalCommand::Clear));
+        assert_eq!(parse_local_command("doctor"), Some(LocalCommand::Doctor));
+        assert_eq!(parse_local_command("q"), Some(LocalCommand::Quit));
+        assert_eq!(parse_local_command("PING"), None);
+    }
+}

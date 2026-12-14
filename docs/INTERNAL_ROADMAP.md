@@ -80,6 +80,7 @@ machines, or real users stay open until that evidence exists.
   history storage and local `HELP`/`CLEAR`/`QUIT` commands
 - [x] `nova-cli` shorthand `-h`/`-p` host and port flags to match common client conventions,
   while keeping `--help` available
+- [x] `nova-cli` completion with the Tab key, hints while typing, and automatic reconnection (N-23)
 
 ### Still open from the original slice checklist (see `ROADMAP.md`)
 
