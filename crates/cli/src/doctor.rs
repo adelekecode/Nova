@@ -1,41 +1,37 @@
 //! The `DOCTOR` command, which checks the connection.
 
 use crate::{
-    connection::{ClientConnection, connection_hint},
+    connection::{Client, connection_hint},
     output::{OutputMode, colorize, format_response},
 };
 
-pub async fn run_doctor(address: &str, output: OutputMode) -> anyhow::Result<bool> {
+pub async fn run_doctor(address: &str, output: OutputMode) -> bool {
     println!("Nova CLI doctor");
     println!("address {address}");
 
-    match ClientConnection::connect(address).await {
-        Ok(mut connection) => {
+    match Client::connect(address).await {
+        Ok(mut client) => {
             print_doctor_line(output, true, "tcp connect", address);
-            run_doctor_on_connection(&mut connection, address, output).await
+            run_doctor_on_connection(&mut client, output).await
         }
         Err(error) => {
             print_doctor_line(
                 output,
                 false,
                 "tcp connect",
-                &format!("{address} ({})", error.root_cause()),
+                &format!("{address} ({error})"),
             );
             println!();
             println!("{}", connection_hint(address));
-            Ok(false)
+            false
         }
     }
 }
 
-pub async fn run_doctor_on_connection(
-    connection: &mut ClientConnection,
-    address: &str,
-    output: OutputMode,
-) -> anyhow::Result<bool> {
+pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -> bool {
     let mut healthy = true;
 
-    match connection.send("PING").await {
+    match client.send("PING").await {
         Ok(response) if response == "PONG" => {
             print_doctor_line(output, true, "PING", "PONG");
         }
@@ -50,11 +46,16 @@ pub async fn run_doctor_on_connection(
         }
         Err(error) => {
             healthy = false;
-            print_doctor_line(output, false, "PING", &error.to_string());
+            print_doctor_line(
+                output,
+                false,
+                "PING",
+                &format!("{:#}", anyhow::Error::from(error)),
+            );
         }
     }
 
-    match connection.send("INFO").await {
+    match client.send("INFO").await {
         Ok(response) if response.starts_with("INFO ") => {
             print_doctor_line(output, true, "INFO", "server metadata available");
             if output.raw {
@@ -78,7 +79,12 @@ pub async fn run_doctor_on_connection(
         }
         Err(error) => {
             healthy = false;
-            print_doctor_line(output, false, "INFO", &error.to_string());
+            print_doctor_line(
+                output,
+                false,
+                "INFO",
+                &format!("{:#}", anyhow::Error::from(error)),
+            );
         }
     }
 
@@ -88,11 +94,11 @@ pub async fn run_doctor_on_connection(
             output,
             true,
             "result",
-            &format!("Nova is reachable at {address}"),
+            &format!("Nova is reachable at {}", client.address()),
         );
     }
 
-    Ok(healthy)
+    healthy
 }
 
 fn print_doctor_line(output: OutputMode, ok: bool, label: &str, detail: &str) {

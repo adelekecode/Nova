@@ -101,7 +101,8 @@ more than one server. **Nova has no password, so keep it on a network that you t
 1. **Data that expires,** for the whole database or some of its series.
 2. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
    that existing clients and tools work.
-3. **A better `nova-cli`,** with completion, live views, and charts in the terminal.
+3. **A better `nova-cli`.** It completes commands already. Relative times, import and export, live views, and
+   charts in the terminal follow.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 

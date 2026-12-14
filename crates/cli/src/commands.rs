@@ -80,6 +80,10 @@ Local commands:
   DOCTOR, .doctor      Check TCP connectivity and server metadata
   QUIT, EXIT, Q        Exit interactive mode
 
+Typing:
+  Tab                  Complete a command or a word of a query
+  Right arrow          Accept the gray hint
+
 Connection:
   nova-cli --address 127.0.0.1:7422
   nova-cli -h 127.0.0.1 -p 7422
@@ -88,7 +92,15 @@ Connection:
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalCommand, parse_local_command};
+    use super::{LocalCommand, command_help, parse_local_command};
+    use crate::syntax::COMMANDS;
+
+    #[test]
+    fn help_describes_every_command() {
+        for command in COMMANDS {
+            assert!(command_help().contains(command), "{command}");
+        }
+    }
 
     #[test]
     fn recognizes_local_commands() {
