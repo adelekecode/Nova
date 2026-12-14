@@ -1063,7 +1063,7 @@ N-24 is being built, and has the server lane.
 | N-19 delete | 10 | N-35, N-36, N-41 |
 | N-33 segment format 2 | 10 | N-34, N-38, N-46 |
 | N-25 full or slow disk | 11 | N-26, N-36 |
-| N-18 encryption | 8 | N-27, N-42 |
+| N-18 encryption | 8 | N-42 |
 | N-20 limit on new series | 12 | Nothing |
 | N-22 rollups | 13 | Nothing |
 | N-26 backup, after N-25 | 13 | N-36, N-39, N-40, N-41 |
@@ -1073,7 +1073,7 @@ N-24 is being built, and has the server lane.
 | What | Waits for |
 | --- | --- |
 | N-18 users with different rights | N-24, because both change the server's settings, and the owner's approval of the RFC |
-| N-27 HTTP | N-24, and decision 8 |
+| N-27 HTTP | N-24, and the owner's approval of its RFC, with the part of decision 8 about HTTP |
 | N-28 Prometheus, N-29 PromQL, N-37 protocol versions | N-27 |
 | N-30 Grafana | N-29 |
 | N-34 faster reads | N-33 |
