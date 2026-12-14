@@ -106,6 +106,11 @@ impl Segment {
         self.is_replaced.store(true, Ordering::Relaxed);
     }
 
+    /// Returns the whole index.
+    pub(crate) fn entries(&self) -> &[SeriesEntry] {
+        &self.series
+    }
+
     /// Returns the key of the series at a position in key order.
     pub(crate) fn key_at(&self, series: usize) -> Option<&SeriesKey> {
         self.series.get(series).map(|entry| &entry.key)
@@ -432,9 +437,14 @@ pub fn verify_segment(path: &Path) -> Result<SegmentReport, StorageError> {
 ///
 /// Returns `None` if the index is too long.
 pub fn footer(index: &[u8]) -> Option<[u8; FOOTER_BYTES]> {
+    footer_for(index.len() as u64, crc32fast::hash(index))
+}
+
+/// Does the same for an index with this length and checksum.
+pub fn footer_for(len: u64, checksum: u32) -> Option<[u8; FOOTER_BYTES]> {
     let mut footer = [0; FOOTER_BYTES];
-    footer[..4].copy_from_slice(&u32::try_from(index.len()).ok()?.to_le_bytes());
-    footer[4..8].copy_from_slice(&crc32fast::hash(index).to_le_bytes());
+    footer[..4].copy_from_slice(&u32::try_from(len).ok()?.to_le_bytes());
+    footer[4..8].copy_from_slice(&checksum.to_le_bytes());
     let checksum = crc32fast::hash(&footer[..8]);
     footer[8..12].copy_from_slice(&checksum.to_le_bytes());
     footer[12..].copy_from_slice(&END_MAGIC);

@@ -8,5 +8,6 @@ mod manifest;
 mod merge;
 mod repair;
 mod rules;
+mod segment_copy;
 mod segments;
 mod store;

@@ -287,7 +287,7 @@ fn lost_with(block: &SegmentBlock<'_>, error: StorageError) -> Result<DamagedBlo
 
 /// Returns whether the disk can't read what is asked for. That is how many of them, and filesystems with
 /// checksums, report damage. Other errors, such as too many open files, say nothing about the data.
-fn is_unreadable(error: &io::Error) -> bool {
+pub fn is_unreadable(error: &io::Error) -> bool {
     // `EIO`, and `ERROR_CRC` on Windows. The standard library has no name for them.
     error.raw_os_error() == Some(if cfg!(windows) { 23 } else { 5 })
 }
