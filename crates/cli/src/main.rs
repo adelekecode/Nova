@@ -10,6 +10,7 @@ mod output;
 mod session;
 mod syntax;
 mod times;
+mod transfer;
 
 use std::{
     io::{self, IsTerminal},
@@ -26,6 +27,8 @@ use crate::{
     doctor::run_doctor,
     output::OutputMode,
     session::{Outcome, history_path, run_command, run_repl, run_stdin_commands},
+    times::now,
+    transfer::Transfer,
 };
 
 #[tokio::main]
@@ -68,7 +71,14 @@ async fn main() -> anyhow::Result<ExitCode> {
             run_stdin_commands(&mut client, output).await
         }
     } else {
-        run_command(&mut client, &arguments.command.join(" "), output).await
+        let words: Vec<&str> = arguments.command.iter().map(String::as_str).collect();
+        // These words can contain spaces, unlike those of commands that are typed here.
+        if let Some(transfer) = Transfer::parse(&words, now()) {
+            transfer?.run(&mut client, output).await?;
+            Ok(Outcome::Done)
+        } else {
+            run_command(&mut client, &words.join(" "), output).await
+        }
     }?;
     Ok(match outcome {
         Outcome::Refused => ExitCode::FAILURE,

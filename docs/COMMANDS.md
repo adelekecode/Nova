@@ -238,6 +238,72 @@ timestamp,value
 
 Output that doesn't go to a terminal has no colors, and the CLI adds no control characters to it.
 
+### Import and export
+
+`IMPORT` and `EXPORT` move points between files and the server. They are commands of the CLI, and the server only sees
+`BATCH` and `QUERY`.
+
+```text
+IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
+EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+```
+
+```bash
+nova-cli EXPORT cpu.csv 'cpu{region="lagos"}' -30d now
+nova-cli IMPORT cpu.csv
+gunzip --stdout cpu.jsonl.gz | nova-cli IMPORT - AS jsonl
+```
+
+The end of the file's name gives its format: `.csv`, `.jsonl` or `.ndjson`, and `.lp` or `.line`. Any other name
+needs `AS`. The name `-` stands for the standard input or output, which only works outside of the interactive session. Inside
+it, names of files can't contain spaces.
+
+| Format | Content |
+| --- | --- |
+| `csv` | A first line that names the columns, and a line for each point |
+| `jsonl` | JSON Lines, such as `{"metric":"cpu","labels":{"host":"web-01"},"timestamp":1700000000000,"value":42.5}` |
+| `influx` | The line protocol of InfluxDB, for imports only |
+
+**CSV** needs the columns `timestamp`, in milliseconds, and `value`, in any order. The series is given in one of three
+ways:
+
+- A column `series`, such as `cpu{host="web-01"}`. Exports have this form. Its quotes are doubled, as always in CSV.
+- A column `metric`. Every other column is then a label, and empty fields mean that the series doesn't have it.
+- `INTO <series>`, if all points belong to one. This reads what `--csv RANGE` prints.
+
+**InfluxDB's format** has several fields in a line. Each becomes a series of its own:
+
+```text
+cpu,host=web-01 usage=42.5,idle=57.5 1700000000000000000
+```
+
+This gives `cpu.usage{host="web-01"}` and `cpu.idle{host="web-01"}`. A field called `value` gets the name of the
+measurement alone. `true` and `false` become 1 and 0. Fields with text are left out and counted, because Nova stores only
+numbers. Integers above 2<sup>53</sup> are rounded.
+
+Timestamps are nanoseconds unless `PRECISION` says otherwise, and are rounded down to
+milliseconds. If two points of a series fall into the same millisecond, the later line replaces the earlier one. Lines
+without a timestamp get the time at which the import started.
+
+How both behave:
+
+- Numbers stay the same bit for bit, except that all kinds of "not a number" become one.
+- The memory they need doesn't depend on the size of the file.
+- An import stops at the first wrong line and reports its number. Everything before that line is stored. When you have corrected
+  the file, import it again: points that are stored already are replaced with themselves.
+- An import that is interrupted, for example with Ctrl-C, has stored some of the points, and not always those of the first
+  lines. Import the file again to complete it. Only lines in InfluxDB's format that have no timestamp don't replace what
+  they stored before, because they get a new one each time.
+- An import sends several batches at once, over up to 16 connections. A batch has at most 8,192 bytes and takes at most
+  16 KiB in the server's log, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
+  series, the last one counts, as if they had been written one after the other.
+- If the connection is lost during an import, the CLI reports the lines whose points may or may not be stored.
+- Points that are older than their [limit](#retention) are imported and counted like all others, but they have expired
+  already: no query or export returns them, and they are deleted later.
+- An export reads one part after the other. Writes that happen at the same time may be missing. It
+  never replaces an existing file, and a file only gets its name when it is complete.
+- An export covers one metric, because the server can't list its metrics yet.
+
 ### Lost connections
 
 If the server was restarted, or closed the connection because nothing was sent for a while, the next command

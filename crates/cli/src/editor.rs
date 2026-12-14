@@ -4,7 +4,7 @@ use std::{borrow::Cow, iter};
 
 use rustyline::{
     Context, Helper,
-    completion::{Completer, Pair},
+    completion::{Completer, FilenameCompleter, Pair},
     highlight::Highlighter,
     hint::{Hint, Hinter},
     validate::Validator,
@@ -39,6 +39,9 @@ impl Completer for CommandHelper {
         position: usize,
         _context: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        if following(&split(&line[..position]).words).arguments.first() == Some(&"<file>") {
+            return FilenameCompleter::new().complete_path(line, position);
+        }
         Ok(complete(line, position))
     }
 }

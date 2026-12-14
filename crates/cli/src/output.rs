@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     fmt::{Display, Write as _},
-    io::{self, IsTerminal},
     iter,
 };
 
@@ -44,8 +43,7 @@ pub fn print_response(response: &str, output: OutputMode) {
             if let Some(csv) = Answer::parse(&printable(response, output)).to_csv() {
                 println!("{csv}");
             } else {
-                let terminal = io::stderr().is_terminal();
-                eprintln!("{}", printable(response, OutputMode { terminal, ..output }));
+                eprintln!("{}", without_controls(response));
             }
         }
     }
@@ -56,12 +54,20 @@ pub fn is_refused(response: &str) -> bool {
     response.starts_with("ERR ")
 }
 
-/// Replaces control characters in text from the server, which could otherwise change the terminal,
-/// with symbols such as ␛. Programs that read the output get the text as it is.
+/// Makes text from the server safe for a terminal. Programs that read the output get it as it is.
+pub fn printable(text: &str, output: OutputMode) -> Cow<'_, str> {
+    if output.terminal {
+        without_controls(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Replaces control characters, which could change the terminal, with symbols such as ␛.
 ///
 /// Symbols and not escape sequences, because the text can still be parsed then.
-pub fn printable(text: &str, output: OutputMode) -> Cow<'_, str> {
-    if !output.terminal || !text.contains(char::is_control) {
+pub fn without_controls(text: &str) -> Cow<'_, str> {
+    if !text.contains(char::is_control) {
         return Cow::Borrowed(text);
     }
     let symbol = |character: char| match character {

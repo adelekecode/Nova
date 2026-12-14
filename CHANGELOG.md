@@ -62,6 +62,8 @@ Nova has not had a release yet.
   and stores each command in the history before it runs.
 - `nova-cli` accepts times relative to now, such as `RANGE cpu -1h now`, and periods such as `EVERY 5m`.
 - `nova-cli --json` and `nova-cli --csv` print answers for other programs, and keep numbers exact.
+- `nova-cli IMPORT` reads points from CSV, JSON Lines, and the line protocol of InfluxDB, and `nova-cli EXPORT` writes
+  CSV and JSON Lines. Numbers stay exact, and memory doesn't grow with the file.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
 - `nova-bench` measures write throughput and latency.
 

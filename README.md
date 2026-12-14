@@ -101,8 +101,8 @@ more than one server. **Nova has no password, so keep it on a network that you t
 
 1. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
    that existing clients and tools work.
-2. **A better `nova-cli`.** It already completes commands and understands times such as `-1h`. Import and export,
-   live views, and charts in the terminal follow.
+2. **A better `nova-cli`.** It already completes commands, understands times such as `-1h`, and imports and exports
+   files. Live views and charts in the terminal follow.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 

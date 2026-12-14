@@ -61,6 +61,10 @@ Server commands:
   RETENTION REMOVE <selector>
   INFO
 
+Files:
+  IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
+  EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+
 A time is in milliseconds since 1970, or relative: now, -1h, -1h30m, or now+5s.
 A period, such as 5m, and a relative time use the units ms, s, m, h, d, w, and y.
 

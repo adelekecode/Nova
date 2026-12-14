@@ -205,7 +205,8 @@ struct JsonSeries<'a> {
     points: Vec<JsonPoint>,
 }
 
-struct Labels<'a>(&'a SeriesKey);
+/// The labels of a series as a JSON object.
+pub struct Labels<'a>(pub &'a SeriesKey);
 
 impl Serialize for Labels<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

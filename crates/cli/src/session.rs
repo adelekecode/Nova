@@ -2,7 +2,7 @@
 
 use std::{env, io, path::PathBuf};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::signal::ctrl_c;
 
@@ -12,7 +12,9 @@ use crate::{
     doctor::run_doctor_on_connection,
     editor::CommandHelper,
     output::{OutputMode, colorize, is_refused, print_response},
+    syntax::{Beginning, split},
     times::{now, resolve},
+    transfer::Transfer,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -149,6 +151,10 @@ pub async fn run_command(
         }
         Some(local) => run_local_command(local, output)?,
         None => {
+            if let Some(transfer) = parse_transfer(command) {
+                transfer?.run(client, output).await?;
+                return Ok(Outcome::Done);
+            }
             let response = client.send(&resolve(command, now())).await?;
             print_response(&response, output);
             if is_refused(&response) {
@@ -157,6 +163,21 @@ pub async fn run_command(
         }
     }
     Ok(Outcome::Done)
+}
+
+fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+    let Beginning {
+        mut words, current, ..
+    } = split(command);
+    words.push(current);
+    let transfer = Transfer::parse(&words, now())?;
+    Some(transfer.and_then(|transfer| {
+        ensure!(
+            !transfer.reads_standard_input(),
+            "the commands come from the standard input themselves, so import a file"
+        );
+        Ok(transfer)
+    }))
 }
 
 fn line_editor(output: OutputMode) -> anyhow::Result<LineEditor> {

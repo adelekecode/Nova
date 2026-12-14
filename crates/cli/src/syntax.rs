@@ -10,6 +10,8 @@ pub const COMMANDS: &[&str] = &[
     "EXPLAIN",
     "RETENTION",
     "INFO",
+    "IMPORT",
+    "EXPORT",
     "HELP",
     "CLEAR",
     "DOCTOR",
@@ -17,6 +19,19 @@ pub const COMMANDS: &[&str] = &[
     "EXIT",
 ];
 
+const IMPORT: &[&str] = &[
+    "<file>",
+    "[INTO <series>]",
+    "[PRECISION ns|us|ms|s]",
+    "[AS csv|jsonl|influx]",
+];
+const EXPORT: &[&str] = &[
+    "<file>",
+    "<selector>",
+    "[<start>",
+    "<end>]",
+    "[AS csv|jsonl]",
+];
 const FUNCTIONS: &[&str] = &["LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
 const WRITE: &[&str] = &["<series>", "<time>", "<value>"];
 const NEXT_WRITE: &[&str] = &["[<series> <time> <value> ...]"];
@@ -73,6 +88,43 @@ pub fn following(words: &[&str]) -> Following {
             Some(_) => Following::default(),
         },
         "RETENTION" => retention(arguments),
+        "IMPORT" => match arguments {
+            [] => Following::arguments(IMPORT),
+            [.., option] if arguments.len() % 2 == 0 => {
+                match option.to_ascii_uppercase().as_str() {
+                    "INTO" => Following::arguments(&["<series>"]),
+                    "PRECISION" => Following {
+                        keywords: &["NS", "US", "MS", "S"],
+                        arguments: &["ns|us|ms|s"],
+                    },
+                    "AS" => Following {
+                        keywords: &["CSV", "JSONL", "INFLUX"],
+                        arguments: &["csv|jsonl|influx"],
+                    },
+                    _ => Following::default(),
+                }
+            }
+            _ => Following {
+                keywords: &["INTO", "PRECISION", "AS"],
+                arguments: &IMPORT[1..],
+            },
+        },
+        "EXPORT" => match arguments {
+            [_, _, .., option] if option.eq_ignore_ascii_case("AS") => Following {
+                keywords: &["CSV", "JSONL"],
+                arguments: &["csv|jsonl"],
+            },
+            [_, _] => Following {
+                keywords: &["AS"],
+                arguments: &EXPORT[2..],
+            },
+            [_, _, _, _] if !arguments[2].eq_ignore_ascii_case("AS") => Following {
+                keywords: &["AS"],
+                arguments: &EXPORT[4..],
+            },
+            [_, _, _, _, ..] => Following::default(),
+            _ => Following::arguments(&EXPORT[arguments.len()..]),
+        },
         _ => Following::default(),
     }
 }
@@ -213,6 +265,20 @@ mod tests {
             ("RETENTION SET cpu 1d", ""),
             ("RETENTION REMOVE", "<selector>"),
             ("RETENTION REMOVE cpu", ""),
+            ("EXPORT a", "<selector> [<start> <end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu", "[<start> <end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu 1", "<end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu 1 2", "[AS csv|jsonl]"),
+            ("EXPORT a cpu 1 2 AS", "csv|jsonl"),
+            ("EXPORT a cpu as", "csv|jsonl"),
+            ("EXPORT a cpu as csv", ""),
+            (
+                "IMPORT",
+                "<file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]",
+            ),
+            ("IMPORT a into", "<series>"),
+            ("IMPORT a into cpu as", "csv|jsonl|influx"),
+            ("IMPORT a precision", "ns|us|ms|s"),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");

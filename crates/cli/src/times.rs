@@ -67,8 +67,13 @@ fn parse_time(word: &str, now: i64) -> Option<i64> {
     }
 }
 
+/// Parses a relative time, or a number of milliseconds.
+pub fn parse_timestamp(word: &str, now: i64) -> Option<i64> {
+    parse_time(word, now).or_else(|| word.parse().ok())
+}
+
 /// Parses a duration such as `90s` or `1h30m`, where every number has a unit.
-pub fn parse_duration(text: &str) -> Option<i64> {
+fn parse_duration(text: &str) -> Option<i64> {
     let mut rest = text;
     let mut total = 0_i64;
     while !rest.is_empty() {

@@ -1,62 +1,14 @@
 //! Runs the real `nova-cli` binary against a server in this process.
 
+mod support;
+
 use std::{
     io::{BufRead, BufReader, Write},
-    net::SocketAddr,
-    path::Path,
-    process::{Command, Stdio},
-    sync::Arc,
+    process::Stdio,
 };
 
-use nova_engine::Engine;
-use nova_server::serve_until_shutdown;
+use support::{Server, nova_cli};
 use tempfile::tempdir;
-use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
-
-struct Server {
-    runtime: Runtime,
-    address: SocketAddr,
-    shutdown: oneshot::Sender<()>,
-    task: JoinHandle<()>,
-}
-
-impl Server {
-    /// Starts a server. Port 0 stands for any that is unused.
-    fn start(data_directory: &Path, address: SocketAddr) -> Self {
-        let runtime = Runtime::new().unwrap();
-        let listener = runtime.block_on(TcpListener::bind(address)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let engine = Arc::new(Engine::open(data_directory).unwrap());
-        let (shutdown, receiver) = oneshot::channel();
-        let task = runtime.spawn(async move {
-            let stopped = serve_until_shutdown(listener, engine, async {
-                let _ = receiver.await;
-                Ok(())
-            });
-            stopped.await.unwrap();
-        });
-        Self {
-            runtime,
-            address,
-            shutdown,
-            task,
-        }
-    }
-
-    /// Stops the server like a signal does, and returns when its port and files are free.
-    fn stop(self) {
-        self.shutdown.send(()).unwrap();
-        self.runtime.block_on(self.task).unwrap();
-    }
-}
-
-fn nova_cli(address: SocketAddr) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nova-cli"));
-    command
-        .env_clear()
-        .args(["--address", &address.to_string()]);
-    command
-}
 
 #[test]
 fn commands_work_after_the_server_was_restarted() {
