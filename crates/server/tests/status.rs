@@ -256,11 +256,14 @@ async fn metrics_count_what_clients_do() {
 async fn idle_clients_are_counted() {
     let limits = ServerLimits {
         client_idle_timeout: Duration::from_millis(20),
+        max_connections: 1,
         ..ServerLimits::default()
     };
     let server = Server::start(limits).await;
     let mut answer = String::new();
     let mut idle = server.connect().await.0;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _new = server.connect().await;
     idle.read_line(&mut answer).await.unwrap();
     assert!(answer.starts_with("ERR IDLE_TIMEOUT"));
     let errors = r#"nova_errors_total{command="none",code="IDLE_TIMEOUT"}"#;

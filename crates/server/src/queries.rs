@@ -9,7 +9,7 @@ use nova_protocol::{QueryCommand, write_result};
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
 use tokio::{sync::Semaphore, task, time::timeout};
 
-use crate::{Monitor, Refusal, SharedEngine};
+use crate::{Monitor, SharedEngine, commands::Refusal};
 
 /// What to answer to a query.
 #[derive(Clone, Copy)]

@@ -12,7 +12,7 @@ use std::{
 
 use nova_engine::{Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
-use nova_protocol::{Command, ParseError};
+use nova_protocol::Command;
 
 use crate::{GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION};
 
@@ -242,13 +242,15 @@ pub enum RequestKind {
     Explain,
     Retention,
     Info,
+    /// What clients of Redis ask about the connection itself.
+    Connection,
     /// The request could not be parsed.
     Invalid,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 10] = [
         "ping",
         "write",
         "batch",
@@ -257,6 +259,7 @@ impl RequestKind {
         "explain",
         "retention",
         "info",
+        "connection",
         "invalid",
     ];
 
@@ -265,18 +268,17 @@ impl RequestKind {
     }
 }
 
-impl From<&Result<Command, ParseError>> for RequestKind {
-    fn from(command: &Result<Command, ParseError>) -> Self {
+impl From<&Command> for RequestKind {
+    fn from(command: &Command) -> Self {
         match command {
-            Ok(Command::Ping) => Self::Ping,
-            Ok(Command::Write { .. }) => Self::Write,
-            Ok(Command::Batch { .. }) => Self::Batch,
-            Ok(Command::Range { .. }) => Self::Range,
-            Ok(Command::Query(_)) => Self::Query,
-            Ok(Command::Explain(_)) => Self::Explain,
-            Ok(Command::Retention(_)) => Self::Retention,
-            Ok(Command::Info) => Self::Info,
-            Err(_) => Self::Invalid,
+            Command::Ping => Self::Ping,
+            Command::Write { .. } => Self::Write,
+            Command::Batch { .. } => Self::Batch,
+            Command::Range { .. } => Self::Range,
+            Command::Query(_) => Self::Query,
+            Command::Explain(_) => Self::Explain,
+            Command::Retention(_) => Self::Retention,
+            Command::Info => Self::Info,
         }
     }
 }
@@ -570,7 +572,8 @@ mod tests {
         monitor.start(&engine, ServerLimits::default());
         let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        queue.commit(write.unwrap()).await.unwrap();
+        let commit = queue.submit(write.unwrap()).await.unwrap();
+        commit.wait().await.unwrap();
         assert!(monitor.health().is_ok());
         drop(queue);
         task.await.unwrap();
@@ -592,7 +595,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_request_has_its_own_name() {
-        let parse = |text| RequestKind::from(&nova_protocol::parse(text)).name();
+        let kind = |text| RequestKind::from(&nova_protocol::parse(text).unwrap()).name();
         for (text, name) in [
             ("PING", "ping"),
             ("WRITE cpu 1 1", "write"),
@@ -602,9 +605,10 @@ mod tests {
             ("EXPLAIN QUERY cpu 1 1", "explain"),
             ("RETENTION", "retention"),
             ("INFO", "info"),
-            ("NOPE", "invalid"),
         ] {
-            assert_eq!(parse(text), name);
+            assert_eq!(kind(text), name);
         }
+        assert_eq!(RequestKind::Connection.name(), "connection");
+        assert_eq!(RequestKind::Invalid.name(), "invalid");
     }
 }

@@ -76,14 +76,24 @@ impl WriteQueue {
         (Self { sender }, writer)
     }
 
-    /// Waits until a write is visible, and durable unless the mode is [`Durability::Unsafe`].
-    pub async fn commit(&self, write: PreparedWrite) -> Result<(), CommitError> {
+    /// Queues a write. Writes take effect in the order in which this returned.
+    pub async fn submit(&self, write: PreparedWrite) -> Result<Commit, CommitError> {
         let (reply, result) = oneshot::channel();
         self.sender
             .send(QueuedWrite { write, reply })
             .await
             .map_err(|_| CommitError::Stopped)?;
-        result.await.map_err(|_| CommitError::Stopped)?
+        Ok(Commit(result))
+    }
+}
+
+/// A write that is being stored.
+pub struct Commit(oneshot::Receiver<Result<(), CommitError>>);
+
+impl Commit {
+    /// Waits until the write is visible, and durable unless the mode is [`Durability::Unsafe`].
+    pub async fn wait(self) -> Result<(), CommitError> {
+        self.0.await.map_err(|_| CommitError::Stopped)?
     }
 }
 

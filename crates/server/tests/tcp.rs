@@ -8,7 +8,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 async fn start_server() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -398,35 +398,66 @@ async fn rejects_connections_over_the_limit() {
 }
 
 #[tokio::test]
-async fn closes_idle_connections_after_timeout() {
+async fn an_idle_connection_is_only_closed_to_make_room() {
     let limits = ServerLimits {
+        max_connections: 2,
         client_idle_timeout: Duration::from_millis(50),
         ..ServerLimits::default()
     };
     let (address, shutdown, server) = start_server_with_limits(limits).await;
-    let stream = TcpStream::connect(address)
-        .await
-        .expect("connect idle client");
-    let mut lines = BufReader::new(stream).lines();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        assert_eq!(ask(&mut client, "PING\n").await, "PONG\n");
+        clients.push(client);
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(150)).await;
+    // Nobody needs their places, so both still work. This one is now the idlest.
+    assert_eq!(ask(&mut clients[1], "PING\n").await, "PONG\n");
+    assert_eq!(ask(&mut clients[0], "PING\n").await, "PONG\n");
+    sleep(Duration::from_millis(100)).await;
 
+    let mut third = BufReader::new(TcpStream::connect(address).await.unwrap());
+    assert_eq!(ask(&mut third, "PING\n").await, "PONG\n");
+    let mut rest = String::new();
+    clients[1].read_to_string(&mut rest).await.unwrap();
     assert_eq!(
-        lines
-            .next_line()
-            .await
-            .expect("read idle timeout")
-            .expect("idle timeout response"),
-        "ERR IDLE_TIMEOUT connection idle for more than 50 ms"
+        rest,
+        "ERR IDLE_TIMEOUT connection idle for more than 50 ms\n"
     );
-    assert!(
-        lines
-            .next_line()
-            .await
-            .expect("read eof after idle timeout")
-            .is_none()
-    );
+    assert_eq!(ask(&mut clients[0], "PING\n").await, "PONG\n");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");
+}
+
+/// A client that dies while it sends `42.5` must not store `4`.
+#[tokio::test]
+async fn a_command_that_was_cut_off_is_ignored() {
+    let (address, shutdown, server) = start_server().await;
+    for request in [
+        "WRITE cpu 1 4",
+        "*4\r\n$5\r\nWRITE\r\n$3\r\ncpu\r\n$1\r\n1\r\n$2\r\n42",
+    ] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(answer, "");
+    }
+    assert_eq!(send(address, "RANGE cpu 0 9").await, "POINTS 0 ");
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+/// Sends a request, and returns the first line of the answer.
+async fn ask(client: &mut BufReader<TcpStream>, request: &str) -> String {
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    client.read_line(&mut answer).await.unwrap();
+    answer
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod properties;
 mod query;
+pub mod resp;
 mod retention;
 
 use std::str::FromStr;
