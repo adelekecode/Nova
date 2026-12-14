@@ -22,8 +22,8 @@ use super::{
     tests::{copy_at_one_moment, hook, wait_until_idle},
 };
 use crate::{
-    Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull, MemoryLimits,
-    retention::Moment,
+    Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
+    MemoryLimits, retention::Moment,
 };
 
 const SERIES: usize = 200;
@@ -125,8 +125,12 @@ fn writes_go_on_when_segment_indexes_fill_the_memory() {
 #[test]
 fn too_many_series_are_still_refused_without_endless_work() {
     let directory = tempdir().unwrap();
-    let engine = Engine::open_with_limits(directory.path(), tight()).unwrap();
     let series = 3 * SERIES;
+    // With the lower limit, they couldn't be created.
+    let engine = Engine::open(directory.path()).unwrap();
+    write_round(&engine, series, 0).unwrap();
+    drop(engine);
+    let engine = Engine::open_with_limits(directory.path(), tight()).unwrap();
     let (rounds, full) = write_until_refused(&engine, series);
     assert_eq!(full.limit, tight().memory.total_bytes);
     assert!(full.series > 0 && full.segment_indexes > 0);
@@ -171,6 +175,8 @@ fn new_series_make_room_by_merging() {
     let mut limits = tight();
     limits.memory.total_bytes = 1024 * 1024;
     let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+    // This would usually refuse new series before they take up so much.
+    engine.shared.write_memory().limits_series = false;
     let mut rounds = 0;
     // So many that their indexes and a few more series take up the memory.
     while engine.disk_segment_count() < 5 {
@@ -193,6 +199,66 @@ fn new_series_make_room_by_merging() {
         assert!(created < 5_000);
     }
     assert_complete(&engine, SERIES, rounds);
+}
+
+/// Whoever creates as many series as possible can't stop writes to those that exist.
+#[test]
+fn new_series_leave_room_for_the_points_of_all() {
+    for label_bytes in [0, 200] {
+        let directory = tempdir().unwrap();
+        let mut limits = tight();
+        limits.memory.total_bytes = 2 * 1024 * 1024;
+        // Each point is a write of its own. This would take minutes if each waited for the disk.
+        let options = |limits| EngineOptions {
+            limits,
+            durability: Durability::Unsafe,
+            ..EngineOptions::default()
+        };
+        let engine = Engine::open_with_options(directory.path(), options(limits)).unwrap();
+        let label = "x".repeat(label_bytes);
+        let key = |number: usize| -> SeriesKey {
+            let labels = ('a'..='h').map(|name| format!(r#"{name}="{number}{label}""#));
+            let labels: Vec<_> = labels.collect();
+            format!("long{{{}}}", labels.join(",")).parse().unwrap()
+        };
+        let write = |number, round| {
+            let point = Point::new(timestamp(round), value(round, number));
+            engine.write(key(number), &point)
+        };
+        let mut series = 0;
+        let refused = loop {
+            match write(series, 0) {
+                Ok(()) => series += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused.code(), "SERIES_MEMORY_LIMIT");
+        assert!(series > 50, "{series}");
+        let describe = |number| engine.create_series(key(number), Description::default());
+        assert_eq!(describe(series).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        assert_eq!(describe(0).unwrap_err().code(), "SERIES_EXISTS");
+
+        // Far more than fits into memory, so that they have to move to disk.
+        let rounds = 15_000 / series;
+        for round in 1..rounds {
+            for number in 0..series {
+                write(number, round).unwrap();
+            }
+        }
+        assert!(engine.metrics().checkpoint_seconds.count() > 10);
+        assert_eq!(write(series, 0).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        let found = engine.range(&key(series - 1), i64::MIN, i64::MAX).unwrap();
+        assert_eq!(found.len(), rounds);
+        drop(engine);
+
+        // A database that has too many for its limit still opens, and takes their points.
+        limits.memory.total_bytes = limits.memory.total_bytes / 8 * 7;
+        let engine = Engine::open_with_options(directory.path(), options(limits)).unwrap();
+        let point = Point::new(timestamp(rounds), 1.0);
+        engine.write(key(0), &point).unwrap();
+        let refused = engine.write(key(series), &point).unwrap_err();
+        assert_eq!(refused.code(), "SERIES_MEMORY_LIMIT");
+    }
 }
 
 #[test]

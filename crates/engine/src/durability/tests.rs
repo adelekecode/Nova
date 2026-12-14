@@ -17,7 +17,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{Durability, Unsynced};
 use crate::{
-    Engine, EngineOptions, PreparedWrite,
+    Description, Engine, EngineOptions, PreparedWrite,
     checkpoint::{
         Stage,
         tests::{copy_at_one_moment, hook, limits},
@@ -132,6 +132,36 @@ fn with_always_each_write_has_its_own_result() {
     let results = engine.commit(writes.into()).unwrap();
     let is_stored: Vec<_> = results.iter().map(Result::is_ok).collect();
     assert_eq!(is_stored, [true, false, true]);
+}
+
+#[test]
+fn a_commit_counts_the_series_that_each_write_creates() {
+    let directory = tempdir().unwrap();
+    let options = options(Durability::Group, 100, NEVER);
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let described: SeriesKey = "described".parse().unwrap();
+    engine
+        .create_series(described, Description::default())
+        .unwrap();
+    let batch = |keys: &[&str]| {
+        let points = keys
+            .iter()
+            .map(|key| (key.parse().unwrap(), Point::new(0, 1.0)));
+        PreparedWrite::batch(points).unwrap()
+    };
+    let writes = || {
+        vec![
+            batch(&["cpu", "cpu", "described"]),
+            batch(&["cpu"]),
+            batch(&["mem", "described", "disk"]),
+        ]
+    };
+    let count = |writes| -> Vec<_> {
+        let results = engine.commit(writes).unwrap();
+        results.into_iter().map(Result::unwrap).collect()
+    };
+    assert_eq!(count(writes()), [1, 0, 2]);
+    assert_eq!(count(writes()), [0, 0, 0]);
 }
 
 #[test]

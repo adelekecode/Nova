@@ -5,14 +5,14 @@
 //! Answers are always in the order of the requests.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{self, ErrorKind},
     sync::atomic::{AtomicI64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 use anyhow::anyhow;
-use nova_engine::EngineError;
+use nova_engine::{EngineError, PreparedWrite};
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, Login, parse, parse_auth,
@@ -38,7 +38,7 @@ use crate::{
     redis::{self, Connection},
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    writer::{Commit, CommitError},
+    writer::{Commit, CommitError, Payment},
 };
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -562,7 +562,14 @@ impl<'a> Session<'a> {
             is_new.push(wanted.is_some());
             series.extend(wanted);
         }
+        let engine = &self.services.engine;
+        let missing = |(series, _): &&(SeriesKey, CreateOptions)| !engine.has_series(series);
+        let expected = series.iter().filter(missing).count();
+        self.wait_for_new_series(expected).await;
         let results = timeseries::create(&self.services.engine, series).await;
+        let created = results.iter().filter(|result| result.is_ok()).count();
+        let new_series = &self.services.new_series;
+        new_series.settle(self.slot.origin(), expected, created);
         let mut results = results.into_iter();
         for (creation, is_new) in creations.into_iter().zip(is_new) {
             let result = if is_new { results.next() } else { None };
@@ -594,7 +601,11 @@ impl<'a> Session<'a> {
     ) {
         let mut commits = Vec::with_capacity(writes.parts.len());
         for part in writes.parts {
-            commits.push(self.services.queue.submit(part).await);
+            let payment = Payment {
+                origin: self.slot.origin(),
+                series: self.pay_for_new_series(&part).await,
+            };
+            commits.push(self.services.queue.submit(part, payment).await);
         }
         self.pending.push_back(PendingWrite {
             commits,
@@ -603,6 +614,43 @@ impl<'a> Session<'a> {
             started,
             _running: running,
         });
+    }
+
+    /// Takes the series that a write could create from the budget of the address, and waits if there are too
+    /// many. Returns how many it took.
+    async fn pay_for_new_series(&mut self, write: &PreparedWrite) -> usize {
+        let Services {
+            engine, new_series, ..
+        } = self.services;
+        // Usually, nobody has to look whether the series exist.
+        if new_series.reserve(self.slot.origin(), write.points()) {
+            return write.points();
+        }
+        let series: HashSet<_> = write.series().collect();
+        let is_new = |series: &&SeriesKey| !engine.has_series(series);
+        let new = series.into_iter().filter(is_new).count();
+        self.wait_for_new_series(new).await;
+        new
+    }
+
+    /// Takes new series from the budget of the address, and waits until they can be created.
+    async fn wait_for_new_series(&mut self, series: usize) {
+        let due = self.services.new_series.pay(self.slot.origin(), series);
+        let started = time::Instant::now();
+        if due <= started {
+            return;
+        }
+        // The client can already have the answers to earlier writes. If it can't be reached, the next attempt
+        // to send something says so.
+        self.finish_pending().await;
+        let _ = self.send_some();
+        tokio::select! {
+            () = sleep_until(due) => {}
+            // The server only stops once this write is stored, which doesn't take long.
+            _ = self.shutdown.wait_for(|stop| *stop) => {}
+        }
+        let metrics = &self.services.monitor.metrics;
+        metrics.new_series_wait.add(started.elapsed());
     }
 
     /// Answers `INFO` in the form that clients of Redis can read.
@@ -997,13 +1045,18 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use std::{future, sync::Arc, time::Duration};
+    use std::{
+        future,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use nova_engine::Engine;
     use tempfile::tempdir;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpSocket},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpSocket, TcpStream},
+        sync::oneshot,
         task::JoinSet,
         time::timeout,
     };
@@ -1076,5 +1129,136 @@ mod tests {
         }
         let all = async { while clients.join_next().await.transpose().unwrap().is_some() {} };
         timeout(Duration::from_secs(60), all).await.unwrap();
+    }
+
+    /// Sends requests and returns their answers, which are one line each.
+    async fn ask(stream: &mut BufReader<TcpStream>, requests: &str) -> Vec<String> {
+        stream.write_all(requests.as_bytes()).await.unwrap();
+        let mut answers = Vec::new();
+        for _ in requests.lines() {
+            let mut answer = String::new();
+            stream.read_line(&mut answer).await.unwrap();
+            answers.push(answer.trim_end().to_owned());
+        }
+        answers
+    }
+
+    #[tokio::test]
+    async fn only_writes_that_create_too_many_series_wait() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            max_new_series_per_second: 500,
+            ..ServerLimits::default()
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            Arc::clone(&engine),
+            limits,
+            async {
+                let _ = stopped.await;
+                Ok(())
+            },
+        ));
+        let connect = || async { BufReader::new(TcpStream::connect(address).await.unwrap()) };
+        let (mut creator, mut other) = (connect().await, connect().await);
+        let batch = |name: &str, count: usize| {
+            let points = (0..count).map(|number| format!(r#" {name}{{n="{number}"}} 1 1"#));
+            format!("BATCH{}\n", points.collect::<String>())
+        };
+
+        // All of them at once, and the last one more than there is budget for.
+        let started = Instant::now();
+        let requests = [
+            batch("a", 300),
+            batch("b", 300),
+            batch("c", 300),
+            batch("d", 350),
+        ]
+        .concat();
+        assert_eq!(ask(&mut creator, &requests).await, ["OK"; 4]);
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // 250 are missing now, which takes half a second.
+        let started = Instant::now();
+        let waiting = tokio::spawn(async move {
+            let answers = ask(&mut creator, &(batch("a", 300) + &batch("e", 250))).await;
+            (creator, answers)
+        });
+        // Series that exist don't wait, not even if the same client writes to them.
+        for _ in 0..20 {
+            assert_eq!(ask(&mut other, &batch("a", 300)).await, ["OK"]);
+        }
+        assert!(!waiting.is_finished());
+        let (mut creator, answers) = waiting.await.unwrap();
+        assert_eq!(answers, ["OK"; 2]);
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(engine.series_count(), 1_500);
+
+        // Nobody waits for this when the server stops.
+        let started = Instant::now();
+        let many = (0..10).map(|number| batch(&format!("f{number}"), 300));
+        creator
+            .write_all(many.collect::<String>().as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn series_that_redis_clients_create_count_once() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            max_new_series_per_second: 100,
+            ..ServerLimits::default()
+        };
+        tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            engine,
+            limits,
+            future::pending(),
+        ));
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        // 900 of the 1,000 that are possible at once. If any counted twice, the last ones would wait.
+        let create =
+            (0..900).map(|number| format!("*2\r\n$9\r\nTS.CREATE\r\n$4\r\ns{number:03}\r\n"));
+        let add = (0..900).map(|number| {
+            format!("*4\r\n$6\r\nTS.ADD\r\n$4\r\ns{number:03}\r\n$1\r\n1\r\n$1\r\n1\r\n")
+        });
+        let started = Instant::now();
+        for (requests, answer) in [(create.collect::<String>(), "+OK"), (add.collect(), ":1")] {
+            client.write_all(requests.as_bytes()).await.unwrap();
+            for _ in 0..900 {
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), answer);
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

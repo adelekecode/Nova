@@ -8,10 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_index::{IndexError, IndexLimits, SeriesIndex};
+use nova_index::{IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, WalRecord};
 use nova_types::{Point, SeriesId, SeriesKey};
 use tracing::warn;
+
+use crate::EngineError;
 
 /// What a point can add to memory while its buffer has unused space from growing.
 const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
@@ -67,6 +69,8 @@ pub struct Memory {
     storing: Vec<SeriesId>,
     /// When the log last said that writes are refused.
     warned: Option<Instant>,
+    /// Whether new series have to leave room for points. Those that were stored earlier don't.
+    pub limits_series: bool,
     limits: MemoryLimits,
 }
 
@@ -134,6 +138,7 @@ impl Memory {
             description_bytes: 0,
             storing: Vec::new(),
             warned: None,
+            limits_series: false,
             limits,
         }
     }
@@ -143,13 +148,14 @@ impl Memory {
         &mut self,
         records: Vec<WalRecord>,
         created: &mut Vec<SeriesId>,
-    ) -> Result<Vec<(SeriesId, Point)>, IndexError> {
+    ) -> Result<Vec<(SeriesId, Point)>, EngineError> {
         records
             .into_iter()
             .map(|WalRecord { series, point }| {
                 let id = if let Some(id) = self.index.id(&series) {
                     id
                 } else {
+                    self.check_room_for_series()?;
                     let id = self.index.get_or_create(&series)?;
                     created.push(id);
                     id
@@ -157,6 +163,25 @@ impl Memory {
                 Ok((id, point))
             })
             .collect()
+    }
+
+    /// Refuses new series from now on if they don't leave enough room for points.
+    pub fn limit_series(&mut self, limits: IndexLimits) {
+        self.index.set_limits(limits);
+        self.limits_series = true;
+    }
+
+    /// Returns an error if there are so many series that points would soon have no room.
+    ///
+    /// Series can take three quarters of the memory. Each counts twice, because the index of a segment on disk
+    /// has an entry of about the same size for every series in it.
+    pub fn check_room_for_series(&self) -> Result<(), EngineError> {
+        let series = 2 * self.index.approximate_bytes() + self.description_bytes;
+        let limit = self.limits.total_bytes;
+        if self.limits_series && series > limit / 4 * 3 {
+            return Err(EngineError::SeriesMemoryLimit { limit });
+        }
+        Ok(())
     }
 
     /// Removes series that were created for writes that did not happen.

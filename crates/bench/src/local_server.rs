@@ -18,7 +18,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Args, value_parser};
 use nova_client::Options;
 use nova_engine::{Durability, Engine, EngineOptions};
-use nova_server::serve_until_shutdown;
+use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
@@ -165,10 +165,18 @@ pub async fn serve(data_directory: &Path, settings: ServerSettings) -> anyhow::R
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         addresses.push(listener.local_addr()?.to_string());
         let mut shutdown_requested = shutdown_requested.clone();
-        shards.spawn(serve_until_shutdown(listener, engine, async move {
+        let limits = ServerLimits {
+            // Every client has the same address, and creating series isn't what should be limited.
+            max_new_series_per_second: 0,
+            ..ServerLimits::default()
+        };
+        let shutdown = async move {
             shutdown_requested.wait_for(|&requested| requested).await?;
             Ok(())
-        }));
+        };
+        shards.spawn(serve_with_limits_until_shutdown(
+            listener, engine, limits, shutdown,
+        ));
     }
     thread::spawn(move || {
         let _ = io::copy(&mut io::stdin(), &mut io::sink());

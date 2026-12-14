@@ -135,6 +135,10 @@ Nova has not had a release yet.
 - A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
+- One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
+  others don't. `max_new_series_per_second` changes this, and 0 turns it off.
+- Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
+  that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 

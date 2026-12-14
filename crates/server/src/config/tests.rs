@@ -15,7 +15,7 @@ type Change = fn(&mut ServerConfig);
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
 /// depend on all of this**, so only add to it.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 27] = [
+const SETTINGS: [(&str, &str, &str, Change); 28] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
@@ -34,6 +34,7 @@ const SETTINGS: [(&str, &str, &str, Change); 27] = [
     ("max_series", "1", "2", |config| config.engine.limits.series.series = 2),
     ("max_series_per_metric", "1", "2", |config| config.engine.limits.series.series_per_metric = 2),
     ("max_values_per_label", "1", "2", |config| config.engine.limits.series.values_per_label = 2),
+    ("max_new_series_per_second", "1", "2", |config| config.limits.max_new_series_per_second = 2),
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
@@ -110,6 +111,7 @@ fn defaults_stay_the_same() {
             client_idle_timeout: millis(60_000),
             shutdown_grace: millis(5_000),
             max_concurrent_queries: 4,
+            max_new_series_per_second: 1_000,
             query: Limits {
                 max_series: 10_000,
                 max_points_scanned: 50_000_000,
@@ -343,8 +345,8 @@ NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: K
 }
 
 /// Many programs take 0 for "no limit", but Nova would refuse everything. Those that are left out have a use
-/// for it: expired points are deleted without a delay, the disk isn't watched, and idle clients make room for
-/// others at once.
+/// for it: expired points are deleted without a delay, the disk isn't watched, idle clients make room for
+/// others at once, and nobody waits for creating many series.
 #[test]
 fn zero_is_only_accepted_where_it_has_a_meaning() {
     let settings = settings();
@@ -361,7 +363,8 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "expiry_delay_ms",
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
-            "client_idle_timeout_ms"
+            "client_idle_timeout_ms",
+            "max_new_series_per_second"
         ]
     );
 }
