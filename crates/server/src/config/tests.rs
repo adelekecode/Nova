@@ -128,7 +128,7 @@ fn defaults_stay_the_same() {
                     values_per_label: 100_000,
                 },
                 memory: MemoryLimits {
-                    total_bytes: 1_073_741_824,
+                    total_bytes: 2_147_483_648,
                     segment_points: 1_000_000,
                     segment_bytes: 67_108_864,
                 },

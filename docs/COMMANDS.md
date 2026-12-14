@@ -199,7 +199,9 @@ an immutable, compressed file in the `segments` directory and deletes the log. R
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB.
 
-Memory for points and series is limited to about 1 GiB (`max_memory_bytes`). Writes that reach the limit
+Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
+20% more, and queries need memory too. **Set a lower limit if the machine or container has less than 4 GiB**, or the
+system can end Nova when many series or points arrive. Writes that reach the limit
 wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although

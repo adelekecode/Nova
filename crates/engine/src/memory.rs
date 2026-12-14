@@ -38,10 +38,10 @@ pub struct MemoryLimits {
 }
 
 impl Default for MemoryLimits {
-    /// 1 GiB in total, in segments of one million points or 64 MiB.
+    /// 2 GiB in total, in segments of one million points or 64 MiB.
     fn default() -> Self {
         Self {
-            total_bytes: 1024 * 1024 * 1024,
+            total_bytes: 2 * 1024 * 1024 * 1024,
             segment_points: 1_000_000,
             segment_bytes: 64 * 1024 * 1024,
         }
