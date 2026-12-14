@@ -6,6 +6,7 @@
 mod body;
 mod json;
 mod points;
+mod read_json;
 mod stream;
 mod text;
 
@@ -30,6 +31,7 @@ use hyper::{
 use nova_metrics::Entered;
 use nova_protocol::{parse_query, times::now};
 use points::{Malformed, Outcome, Writer, memory_for, parse_lines};
+use read_json::parse_json;
 use stream::{Progress, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -133,6 +135,16 @@ const ROUTES: [Route; 4] = [
         action: Action::Ready,
     },
 ];
+
+/// Reads a text in every way in which a request can have one. Panics if points were read that can't be stored.
+pub fn read_everything(text: &str) {
+    for points in [parse_lines(text), parse_json(text)].into_iter().flatten() {
+        points.check();
+    }
+    text::parse_parameters(text);
+    text::parse_login(text);
+    text::is_fixed_host(text);
+}
 
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
@@ -627,17 +639,16 @@ impl<'a> Session<'a> {
     ) -> Result<Response<Answer>, Failure> {
         refuse_parameters(head)?;
         let (text, received) = self.read(head, body, self.http.max_body_bytes).await?;
-        if text.trim_ascii_start().starts_with('[') {
-            let message = "points can't be written as JSON yet, only as lines";
-            return Err(Refusal::new("INVALID_ARGUMENT", message).into());
-        }
-        let bytes = memory_for(&text);
+        // No name of a metric starts like this.
+        let is_json = text.trim_ascii_start().starts_with(['[', '{']);
+        let parse = if is_json { parse_json } else { parse_lines };
+        let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let memory = memory.reserve(bytes, self.limits.query.timeout).await?;
         let metrics = &self.services.monitor.metrics;
         let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
         // This goes on if the client leaves, and then still needs the memory.
-        let parse = move || (parse_lines(&text), memory);
+        let parse = move || (parse(&text), memory);
         let (points, _memory) = if bytes <= MAX_BYTES_AT_ONCE {
             parse()
         } else {

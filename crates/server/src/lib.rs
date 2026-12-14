@@ -408,6 +408,13 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     }
 }
 
+/// Reads a text in every way in which a request over HTTP can have one. This is only for fuzzing.
+#[cfg(feature = "http")]
+#[doc(hidden)]
+pub fn fuzz_http(text: &str) {
+    http::read_everything(text);
+}
+
 /// Waits for the next connection, and returns whether it uses HTTP.
 async fn accept_any(
     listener: &TcpListener,

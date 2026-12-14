@@ -323,7 +323,12 @@ async fn nothing_of_a_malformed_body_is_stored() {
             json!(2),
         ),
         ("cpu 1 2\na/b 1 2", "INVALID_METRIC", json!(2)),
-        ("[]", "INVALID_ARGUMENT", Value::Null),
+        ("\n{}", "INVALID_ARGUMENT", json!(2)),
+        (
+            "[{\"metric\": \"cpu\", \"points\": [[1, 2]]},\n{\"metric\": \"a/b\", \"points\": []}]",
+            "INVALID_METRIC",
+            json!(2),
+        ),
     ] {
         let answer = client.post("/v1/write", "", body).await;
         assert_eq!((answer.status, &*answer.code()), (400, code), "{body}");
@@ -344,6 +349,20 @@ async fn nothing_of_a_malformed_body_is_stored() {
     client.stream.shutdown().await.unwrap();
     client.closed().await;
     assert_eq!(server.engine.status().series, 0);
+}
+
+#[tokio::test]
+async fn the_result_of_a_query_can_be_written_again() {
+    let (from, to) = (Server::start().await, Server::start().await);
+    from.write("cpu{host=\"a\\\"ü\"} 1 0.1\ncpu{host=\"b\"} 2 NaN\nmem 3 -inf\ncpu 4 1e300")
+        .await;
+    for query in ["cpu 0 9", "mem 0 9"] {
+        let answer = from.query(query).await;
+        let answer_to_write = to.write(&answer.json()["series"].to_string()).await;
+        assert_eq!(answer_to_write.status, 200, "{answer_to_write:?}");
+        assert_eq!(to.query(query).await.json(), answer.json());
+    }
+    assert_eq!(to.points(), 4);
 }
 
 #[tokio::test]

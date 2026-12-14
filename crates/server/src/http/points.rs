@@ -55,12 +55,18 @@ struct Series {
 }
 
 /// Estimates how much memory it takes to read points from a text, and to keep them.
-pub fn memory_for(text: &str) -> usize {
+pub fn memory_for(text: &str, is_json: bool) -> usize {
     /// What [`Builder::finish`] needs for one, if each is the only one of its series and half of the space of a vector
     /// isn't used.
     const POINT: usize = 2 * size_of::<(u32, Point)>() + size_of::<Series>() + 16;
-    let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
-    2 * text.len() + lines * POINT
+    let count = |byte| text.bytes().filter(|&other| other == byte).count();
+    // There is a comma in each point, and one between two of them.
+    let points = if is_json {
+        count(b',') / 2
+    } else {
+        count(b'\n')
+    };
+    2 * text.len() + (points + 1) * POINT
 }
 
 /// Why nothing of a request can be stored.
@@ -106,11 +112,11 @@ pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
 
 /// Collects points in any order.
 #[derive(Default)]
-struct Builder(Points);
+pub struct Builder(Points);
 
 impl Builder {
     /// Returns a number for a series, which can have several. Fails if no point of it can be stored.
-    fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
+    pub fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
         PreparedWrite::point(key.clone(), Point::new(0, 0.0))?;
         let Points { names, series, .. } = &mut self.0;
         let number = u32::try_from(series.len()).unwrap_or(u32::MAX);
@@ -123,12 +129,12 @@ impl Builder {
     }
 
     /// Adds a point to the series with a number from [`Self::series`].
-    fn add(&mut self, series: u32, point: Point) {
+    pub fn add(&mut self, series: u32, point: Point) {
         self.0.all.push((series, point));
     }
 
     /// Of several points with the same time, the last one stays.
-    fn finish(self) -> Points {
+    pub fn finish(self) -> Points {
         let mut points = self.0;
         // Each series gets the first of its numbers.
         let mut numbers: Vec<u32> = (0..).take(points.series.len()).collect();
@@ -259,8 +265,7 @@ impl Points {
     }
 
     /// Returns what [`parse_lines`] could have read these from.
-    #[cfg(test)]
-    fn to_lines(&self) -> Vec<String> {
+    pub fn to_lines(&self) -> Vec<String> {
         let all = self.all.iter().map(|(series, point)| {
             let name = self.name(*series);
             format!("{name} {} {}", point.timestamp, point.value)
@@ -356,8 +361,7 @@ impl Points {
     }
 
     /// Panics if these can't be stored, or if reading them from lines would give others.
-    #[cfg(test)]
-    fn check(&self) {
+    pub fn check(&self) {
         let lines = self.to_lines();
         let again = parse_lines(&lines.join("\n")).map(|points| points.to_lines());
         assert_eq!(again.ok(), Some(lines));
@@ -461,7 +465,7 @@ mod tests {
             let memory = points.names.capacity()
                 + points.series.capacity() * size_of::<super::Series>()
                 + points.all.capacity() * size_of::<(u32, super::Point)>();
-            let expected = super::memory_for(&text);
+            let expected = super::memory_for(&text, false);
             assert!(memory <= expected, "{memory} {expected}");
             assert!(expected <= 2 * text.len() + 100 * (text.lines().count() + 1));
         }

@@ -60,6 +60,24 @@ One address can create 100,000 series at once, and then 1,000 [per second](OPERA
 that creates more waits, but for at most 10 seconds. After that, it gets the status `503` and says how many points were
 stored. Send it again until it succeeds.
 
+### Points as JSON
+
+If the body starts with `[`, it is a list of series:
+
+```json
+[{"metric": "cpu.usage", "labels": {"host": "web-01"}, "points": [[1700000000000, 42.5], [1700000001000, 43]]}]
+```
+
+`labels` can be left out. Other fields are refused, so that nobody writes to the wrong series because of a typing mistake.
+JSON has no word for values that aren't finite, so these are `"NaN"`, `"inf"`, and `"-inf"`.
+
+This is also what `series` holds in the answer to a [query](#queries), so data can be copied from one server to another:
+
+```bash
+curl --get http://127.0.0.1:7424/v1/query --data-urlencode 'q=cpu.usage -1h now' | jq .series |
+  curl http://127.0.0.1:7425/v1/write --data-binary @-
+```
+
 ## Queries
 
 A query is the text that comes after [`QUERY`](COMMANDS.md#queries), as in `nova-cli`. It is the body of a `POST`, or the
