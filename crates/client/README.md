@@ -45,4 +45,5 @@ The documentation has [all rules about failures](src/lib.rs), every setting, and
 cargo doc -p nova-client --no-deps --open
 ```
 
-[`examples/temperatures.rs`](examples/temperatures.rs) is a complete program.
+[`examples/temperatures.rs`](examples/temperatures.rs) is a complete program, and
+[`examples/requests.rs`](examples/requests.rs) has many writers and the rates of counters.

@@ -6,8 +6,8 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 94 are done
-(58%), and 4 more are built and tested but not used by the server yet.
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 95 are done
+(59%), and 4 more are built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
 queries.
@@ -18,7 +18,7 @@ The count measures checklist items, not effort. Everything distributed is in the
 
 | Milestone | Done | Not connected | Outcome | Plan |
 | --- | ---: | ---: | --- | --- |
-| 0 Foundation | 12/15 | | Contributors can work safely | Wave 1 |
+| 0 Foundation | 13/15 | | Contributors can work safely | Wave 1 |
 | 1 Durable single node | 19/19 | | Confirmed writes survive crashes | Complete |
 | 2 Benchmarks and observability | 8/10 | | Performance and health can be measured | Waves 1 and 2 |
 | 3 Memory segments | 10/11 | | Memory use is bounded | Wave 2 |

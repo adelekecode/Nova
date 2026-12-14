@@ -9,7 +9,7 @@ keeps its number when the order changes.
 
 **In short**
 
-- **94 of 161 items are finished, and 67 are open.** 52 of these are in issues, and the other 15 have to wait for real
+- **95 of 161 items are finished, and 66 are open.** 51 of these are in issues, and the other 15 have to wait for real
   users, long tests, special hardware, or money.
 - **Eight issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
   languages (N-17), the Rust client (N-21), `nova-cli` (N-23), checked settings (N-24), and checking and repairing
@@ -34,7 +34,7 @@ server, and count as open.
 
 | Milestone | Items | Done | Open | Of these `[~]` | In issues | Not yet |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 Foundation | 15 | 12 | 3 | | 3 | |
+| 0 Foundation | 15 | 13 | 2 | | 2 | |
 | 1 Durable single node | 19 | 19 | 0 | | | |
 | 2 Benchmarks and observability | 10 | 8 | 2 | | 1 | 1 |
 | 3 Memory segments | 11 | 10 | 1 | | 1 | |
@@ -48,7 +48,7 @@ server, and count as open.
 | 11 Replication | 10 | 0 | 10 | | 10 | |
 | 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 5 | 4 |
-| **Total** | **161** | **94** | **67** | **4** | **52** | **15** |
+| **Total** | **161** | **95** | **66** | **4** | **51** | **15** |
 
 ### What exists of the open items
 
@@ -60,8 +60,7 @@ work should be planned.
 | Item | What exists | What is missing |
 | --- | --- | --- |
 | Flame graph and allocation scripts | Both scripts, and [the first allocation profiles](../benchmarks/results/2026-12-14-profiling/README.md) | A recorded flame graph |
-| Property tests | Requests of both protocols, columns, the log, segments, the manifest, expiry rules, merges, queries, and the index | `DESCRIPTIONS`, the file with what `TS.CREATE` stores |
-| Fuzz targets | Eight, for both protocols and every other file format of a database. CI checks that they compile | `DESCRIPTIONS`, and a first run on GitHub |
+| Fuzz targets | Nine, for both protocols and every file format of a database. CI checks that they compile | A first run on GitHub |
 | Sanitizer and Miri | A weekly job for each | A first run on GitHub |
 | Passwords, rights, and encryption | A password | Users with different rights, and encryption |
 | Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
@@ -660,7 +659,6 @@ must not change.
 - A first run of the weekly checks on GitHub, with all fuzz targets, Miri, and the sanitizer, and repairs of what it
   finds
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
-- Random tests and a fuzz target for `DESCRIPTIONS`, which came with N-15
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
 
@@ -874,6 +872,9 @@ workflow.
 
 ### N-40: Guides for operators and users
 
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Everything below is
+still missing.
+
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
 **Closes:**
@@ -1047,10 +1048,8 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | What | Issue | Lane | Builds here |
 | --- | --- | --- | --- |
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
-| Random tests and a fuzz target for `DESCRIPTIONS` | N-32 | Separate | Few |
 | Try the Redis data source in Grafana | N-30 | Separate | One |
 | Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
-| Write the first programs for [examples](../examples/README.md) | N-40 | Separate | Few |
 
 The server lane is free. RFCs for HTTP (N-27) and PromQL (N-29) are drafted, with questions for the owner.
 
@@ -1305,7 +1304,6 @@ described for N-11, and the result about four logs, come from the session that i
 
 **Other files:**
 
-1. `examples/README.md` lists planned examples and has none. The guides in `clients/` and `crates/client/examples`
-   have the first programs, and could be linked there.
+1. Done: [`examples/README.md`](../examples/README.md) has the first programs, and links the guides for each language.
 2. `ARCHITECTURE.md` names Zstandard nowhere but the roadmap does. Only LZ4 is built. Decide in N-33 whether a
    second method is worth it.
