@@ -21,7 +21,7 @@ use crate::{
     format::{self, ByteReader, HEADER_BYTES},
 };
 
-const FILE_NAME: &str = "DELETIONS";
+pub const FILE_NAME: &str = "DELETIONS";
 const MAGIC: [u8; 4] = *b"NVDL";
 const VERSION: u32 = 1;
 /// Longest file that is read, which bounds the memory that this can use.

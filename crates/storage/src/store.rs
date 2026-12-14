@@ -402,7 +402,7 @@ impl SegmentStore {
 #[must_use]
 pub fn segment_number(segment: &Segment) -> Option<u64> {
     let name = segment.path().file_name()?.to_str()?;
-    parse_number(name.strip_suffix(SEGMENT_SUFFIX)?)
+    parse_segment_name(name)
 }
 
 /// A file named like a segment, whether or not it is live.
@@ -421,10 +421,7 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let complete = name.strip_suffix(TEMPORARY_SUFFIX);
-        let number = complete
-            .unwrap_or(name)
-            .strip_suffix(SEGMENT_SUFFIX)
-            .and_then(parse_number);
+        let number = parse_segment_name(complete.unwrap_or(name));
         if let Some(number) = number {
             files.push(SegmentFile {
                 path: entry.path(),
@@ -471,11 +468,16 @@ pub fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
 }
 
 fn segment_path(directory: &Path, number: u64) -> PathBuf {
-    directory.join(format!("{number:0NUMBER_DIGITS$}{SEGMENT_SUFFIX}"))
+    directory.join(segment_name(number))
 }
 
-/// Parses exactly what [`segment_path`] produces, so that one number never has two names.
-fn parse_number(digits: &str) -> Option<u64> {
+pub fn segment_name(number: u64) -> String {
+    format!("{number:0NUMBER_DIGITS$}{SEGMENT_SUFFIX}")
+}
+
+/// Parses exactly what [`segment_name`] returns, so that one number never has two names.
+pub fn parse_segment_name(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(SEGMENT_SUFFIX)?;
     if digits.len() != NUMBER_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

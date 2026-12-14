@@ -1,5 +1,6 @@
 //! Tests of segment files and the store. They share one binary to keep builds small.
 
+mod backup;
 mod descriptions;
 mod golden;
 mod layout;

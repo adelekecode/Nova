@@ -106,7 +106,7 @@ pub fn encode_series(index: &mut Vec<u8>, series: &SeriesEntry) -> Option<()> {
     Some(())
 }
 
-fn encode_text(index: &mut Vec<u8>, text: &str) -> Option<()> {
+pub fn encode_text(index: &mut Vec<u8>, text: &str) -> Option<()> {
     encode_len(index, text.len())?;
     index.extend_from_slice(text.as_bytes());
     Some(())
@@ -148,7 +148,7 @@ fn decode_key(reader: &mut ByteReader<'_>) -> Result<SeriesKey, &'static str> {
     Ok(SeriesKey::new(metric, labels))
 }
 
-fn decode_text<'a>(reader: &mut ByteReader<'a>) -> Result<&'a str, &'static str> {
+pub fn decode_text<'a>(reader: &mut ByteReader<'a>) -> Result<&'a str, &'static str> {
     let len = usize::from(reader.u16()?);
     std::str::from_utf8(reader.bytes(len)?).map_err(|_| "a name is not UTF-8")
 }

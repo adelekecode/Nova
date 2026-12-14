@@ -16,7 +16,7 @@ use crate::{
     format::{self, ByteReader, HEADER_BYTES},
 };
 
-const FILE_NAME: &str = "RULES";
+pub const FILE_NAME: &str = "RULES";
 const MAGIC: [u8; 4] = *b"NVRL";
 const VERSION: u32 = 1;
 /// Longest file that is read, which bounds the memory that this can use.
