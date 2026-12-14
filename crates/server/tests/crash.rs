@@ -252,6 +252,78 @@ fn acknowledged_writes_survive_crashes_while_segments_are_written() {
     server.kill();
 }
 
+/// Each request has several parts, of which any can be stored if there was no answer. Sending the same again completes
+/// them.
+#[cfg(feature = "http")]
+#[test]
+fn points_that_were_confirmed_over_http_survive_repeated_crashes() {
+    /// More than two records of the log can hold.
+    const POINTS: i64 = 1_500;
+
+    let directory = tempdir().unwrap();
+    let arguments = ["--http-listen", "127.0.0.1:0"];
+    // For each client, how many points were confirmed.
+    let mut clients = [0_i64; 4];
+    for round in 0..13 {
+        let mut server = ServerProcess::spawn_with(directory.path(), &arguments);
+        let http = server.wait_for_http_address();
+        let mut connection = Connection::open(server.wait_until_ready()).unwrap();
+        for (index, &confirmed) in clients.iter().enumerate() {
+            let all = format!("RANGE http.{index} {} {}", i64::MIN, i64::MAX);
+            let points = parse_points(&connection.request(&all).expect("range response"));
+            let found = points.range(..confirmed).count();
+            assert_eq!(i64::try_from(found), Ok(confirmed), "round {round}");
+            for (&timestamp, value) in &points {
+                assert_eq!(value.to_bits(), value_at(timestamp).to_bits());
+                assert!((0..confirmed + POINTS).contains(&timestamp));
+            }
+        }
+        let answers = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for (index, confirmed) in clients.iter_mut().enumerate() {
+                let answers = &answers;
+                scope.spawn(move || {
+                    let Ok(mut connection) = Connection::open(http) else {
+                        return;
+                    };
+                    loop {
+                        let lines = (*confirmed..*confirmed + POINTS).map(|timestamp| {
+                            format!("http.{index} {timestamp} {}\n", value_at(timestamp))
+                        });
+                        let body: String = lines.collect();
+                        let length = body.len();
+                        let request = format!(
+                            "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n{body}"
+                        );
+                        // The answer has a line for its status, some headers, and a line for its body.
+                        let Some(status) = connection.request(&request) else {
+                            return;
+                        };
+                        assert_eq!(status, "HTTP/1.1 200 OK\r");
+                        let mut line = String::new();
+                        while !line.starts_with('{') {
+                            line.clear();
+                            if !matches!(connection.reader.read_line(&mut line), Ok(1..)) {
+                                return;
+                            }
+                        }
+                        assert_eq!(line, format!("{{\"points\":{POINTS}}}\n"));
+                        *confirmed += POINTS;
+                        answers.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while answers.load(Ordering::Relaxed) < 3 + round % 4 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(100));
+            }
+            thread::sleep(Duration::from_micros(700 * round as u64));
+            server.kill();
+        });
+        assert!(answers.into_inner() >= 3, "round {round}: writes stalled");
+    }
+}
+
 /// Waits for a few acknowledged writes, and at least `min_writes`, before each stop. Returns the
 /// clients, which know what they wrote.
 fn stop_repeatedly(directory: &Path, arguments: &[&str], min_writes: usize) -> Vec<Client> {

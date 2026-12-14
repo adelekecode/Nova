@@ -8,10 +8,13 @@
 //! given until it is flushed, as encryption does.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     io::{self, ErrorKind},
     pin::Pin,
-    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -25,6 +28,8 @@ use nova_protocol::{
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
 use nova_types::SeriesKey;
+#[cfg(feature = "http")]
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -83,7 +88,7 @@ pub struct Unsent {
     /// Wakes connections that wait for room.
     freed: Notify,
     /// Lets one connection at a time go on without room.
-    turn: Semaphore,
+    turn: Arc<Semaphore>,
 }
 
 impl Default for Unsent {
@@ -91,12 +96,50 @@ impl Default for Unsent {
         Self {
             bytes: AtomicUsize::new(0),
             freed: Notify::new(),
-            turn: Semaphore::new(1),
+            turn: Arc::new(Semaphore::new(1)),
         }
     }
 }
 
 impl Unsent {
+    /// Takes more memory. Returns false, and changes nothing, if there would be too many bytes in all.
+    fn take(&self, bytes: usize) -> bool {
+        let add = |total: usize| {
+            let total = total.checked_add(bytes)?;
+            (total <= MAX_TOTAL_UNSENT_BYTES).then_some(total)
+        };
+        let added = self
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        added.is_ok()
+    }
+
+    /// Takes memory for one answer, for which this waits if there isn't enough. Returns `None` if that takes too long.
+    #[cfg(feature = "http")]
+    pub async fn hold(self: &Arc<Self>, bytes: usize, wait: Duration) -> Option<Held> {
+        let held = |bytes, turn| Held {
+            total: Arc::clone(self),
+            bytes,
+            _turn: turn,
+        };
+        let bytes = bytes.saturating_sub(MAX_OUTPUT_BYTES);
+        let turn = Arc::clone(&self.turn).acquire_owned();
+        let until = time::Instant::now() + wait;
+        tokio::pin!(turn);
+        loop {
+            // It notices everything that is freed from here on.
+            let freed = self.freed.notified();
+            if bytes == 0 || self.take(bytes) {
+                return Some(held(bytes, None));
+            }
+            tokio::select! {
+                turn = &mut turn => return turn.ok().map(|turn| held(0, Some(turn))),
+                () = freed => {}
+                () = sleep_until(until) => return None,
+            }
+        }
+    }
+
     fn free(&self, bytes: usize) {
         if bytes > 0 {
             self.bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -119,17 +162,8 @@ impl Reservation<'_> {
     fn resize(&mut self, bytes: usize) -> bool {
         if bytes <= self.bytes {
             self.total.free(self.bytes - bytes);
-        } else {
-            let total = &self.total.bytes;
-            let more = bytes - self.bytes;
-            let add = |total: usize| {
-                let total = total.checked_add(more)?;
-                (total <= MAX_TOTAL_UNSENT_BYTES).then_some(total)
-            };
-            let added = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
-            if added.is_err() {
-                return false;
-            }
+        } else if !self.total.take(bytes - self.bytes) {
+            return false;
         }
         self.bytes = bytes;
         self.turn = None;
@@ -138,6 +172,22 @@ impl Reservation<'_> {
 }
 
 impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.total.free(self.bytes);
+    }
+}
+
+/// The memory of an answer that was finished before any of it is sent.
+#[cfg(feature = "http")]
+pub struct Held {
+    total: Arc<Unsent>,
+    bytes: usize,
+    /// Set if there are more answers than there is room for.
+    _turn: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(feature = "http")]
+impl Drop for Held {
     fn drop(&mut self) {
         self.total.free(self.bytes);
     }
@@ -465,7 +515,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     if is_http(line) {
                         return Err(Refusal::new(
                             "HTTP_NOT_SUPPORTED",
-                            "this address is for Nova and Redis clients, not for HTTP",
+                            "this address is for Nova and Redis clients, not for HTTP. The setting http_listen adds one that is",
                         ));
                     }
                     let command = match parse_auth(line) {
@@ -622,7 +672,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let expected = missing
             .map(|(series, options)| most_counted(series, &options.labels))
             .sum();
-        if let Some(due) = self.pay(expected) {
+        let origin = self.slot.origin();
+        if let Some(due) = self.services.new_series.pay_later(origin, expected) {
             self.wait_for_new_series(due).await;
         }
         let results = timeseries::create(&self.services.engine, series).await;
@@ -678,14 +729,15 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         &mut self,
         writes: Vec<PreparedWrite>,
     ) -> Vec<Result<Commit, CommitError>> {
+        let Services {
+            engine, new_series, ..
+        } = self.services;
         let mut payments = Vec::with_capacity(writes.len());
         let mut last_due = None;
         for write in &writes {
-            let (series, due) = self.pay_for_new_series(write);
-            payments.push(Payment {
-                origin: self.slot.origin(),
-                series,
-            });
+            let origin = self.slot.origin();
+            let (series, due) = new_series.pay_for(engine, origin, write);
+            payments.push(Payment { origin, series });
             last_due = last_due.max(due);
         }
         let mut parts = Parts::Ready(writes);
@@ -694,30 +746,6 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             self.wait_for_new_series(due).await;
         }
         self.services.queue.submit(parts, payments).await
-    }
-
-    /// Takes the series that a write could create from the budget of the address. Returns how many it took,
-    /// where large ones count several times, and how long the write has to wait if there are too many.
-    fn pay_for_new_series(&self, write: &PreparedWrite) -> (usize, Option<time::Instant>) {
-        let Services {
-            engine, new_series, ..
-        } = self.services;
-        // Usually, nobody has to look whether the series exist.
-        let most = write.most_counted();
-        if new_series.reserve(self.slot.origin(), most) {
-            return (most, None);
-        }
-        let series: HashSet<_> = write.series().collect();
-        let is_new = |series: &&SeriesKey| !engine.has_series(series);
-        let new = series.into_iter().filter(is_new);
-        let new = new.map(|series| most_counted(series, &[])).sum();
-        (new, self.pay(new))
-    }
-
-    /// Takes new series from the budget of the address. Returns when they can be created, unless that is now.
-    fn pay(&self, series: usize) -> Option<time::Instant> {
-        let due = self.services.new_series.pay(self.slot.origin(), series);
-        (due > time::Instant::now()).then_some(due)
     }
 
     /// Waits until new series can be created.

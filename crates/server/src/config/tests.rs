@@ -15,10 +15,12 @@ type Change = fn(&mut ServerConfig);
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
 /// depend on all of this**, so only add to it.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 28] = [
+const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
+    ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
+    ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
     ("password_file", "/a", "/b", |config| config.password_file = Some("/b".into())),
     ("allow_without_password", "false", "true", |config| config.allow_without_password = true),
     ("no_banner", "false", "true", |config| config.no_banner = true),
@@ -102,6 +104,8 @@ fn defaults_stay_the_same() {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
         status_listen: None,
+        http_listen: None,
+        http_max_body_bytes: 4_194_304,
         password_file: None,
         allow_without_password: false,
         no_banner: false,

@@ -10,7 +10,7 @@
 ### A small, fast database for numbers that never stop arriving.
 
 [Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
-[Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[HTTP](docs/HTTP.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 

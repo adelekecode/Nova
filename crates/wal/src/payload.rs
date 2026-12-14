@@ -76,6 +76,15 @@ fn encode_record(
     Ok(())
 }
 
+/// Returns how many bytes of a batch one point of a series takes at most.
+pub fn record_size(series: &SeriesKey) -> usize {
+    let labels = series.labels.iter();
+    let labels: usize = labels
+        .map(|(name, value)| 2 + name.len() + value.len())
+        .sum();
+    2 + series.metric.as_str().len() + 1 + labels + 16
+}
+
 /// The limits on labels in `nova_types` keep every count and length within a byte.
 fn short_len(len: usize) -> Result<u8, WalError> {
     u8::try_from(len).map_err(|_| WalError::Corrupt("label too long"))

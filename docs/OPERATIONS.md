@@ -119,7 +119,8 @@ There is no option for the password itself, because other users of the machine c
 file can't contain it either.
 
 - If there is a password, **it is needed on every address**, also on 127.0.0.1.
-- Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client.
+- Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client, and over HTTP
+  [with each request](HTTP.md#passwords).
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
   clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
@@ -135,7 +136,8 @@ password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) h
 
 ## Monitoring
 
-Nova can answer HTTP requests about itself on a separate address. This is off by default:
+Nova can answer HTTP requests about itself on a separate address. This is off by default, and has nothing to do with
+[writing and querying over HTTP](HTTP.md):
 
 ```bash
 cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
@@ -325,6 +327,8 @@ the directory, or write `./~/` to use it.
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
 | `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
+| `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
+| `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
 | `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
