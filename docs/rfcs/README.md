@@ -34,3 +34,6 @@ Copy [the template](template.md) to the next number.
 - [0018: Answer PromQL queries](0018-promql.md)
 - [0019: Rollups](0019-rollups.md)
 - [0020: Backup and restore](0020-backup-and-restore.md)
+- [0021: Replication](0021-replication.md) (proposed)
+- [0022: Protocol versions](0022-protocol-versions.md) (proposed)
+- [0023: Upgrades and older files](0023-upgrades.md) (proposed)

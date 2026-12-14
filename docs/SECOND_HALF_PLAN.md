@@ -819,6 +819,8 @@ Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-37: Protocol versions
 
+**A design is proposed,** as [RFC 0022](rfcs/0022-protocol-versions.md), with two questions for the owner.
+
 **Goal:** Clients can find out what a server supports, and know what won't change. This is about Nova's own text
 protocol first, and RESP second.
 
@@ -845,6 +847,8 @@ A binary protocol isn't planned. Reading a one-point write takes 82 ns, and stor
 isn't what limits writes. Only a measurement that shows otherwise should change this.
 
 ### N-38: Upgrades and format promises
+
+**A design is proposed,** as [RFC 0023](rfcs/0023-upgrades.md), with three questions for the owner.
 
 **Goal:** Users know that a new version opens their data, and how to go back.
 
@@ -919,6 +923,9 @@ no longer changes can be written now, and those about backups and upgrades once 
 **Size:** Medium. **Main risk:** Documentation that falls behind. Examples have to run in CI.
 
 ### N-41: The replication stream
+
+**A design is proposed** for N-41 to N-44, as [RFC 0021](rfcs/0021-replication.md), with six questions for the owner. It
+follows the recommendation of decision [6](#4-decisions-for-the-owner).
 
 **Goal:** There is a numbered stream of all changes that another server can follow.
 
@@ -1088,7 +1095,8 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | What | [Decision](#4-decisions-for-the-owner) | What waits for it in turn |
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
-| N-41 replication stream | 6 | N-42 to N-45 |
+| N-41 replication stream | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) | N-42 to N-45 |
+| N-37 protocol versions, N-38 upgrades | The questions of [RFC 0022](rfcs/0022-protocol-versions.md#questions-for-the-owner) and [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
 
 **Wait for other issues:**
 
