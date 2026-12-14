@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use nova_types::{LabelSet, Point, SeriesKey};
+use nova_types::{Point, SeriesKey};
 
 use crate::{
     Aggregation, Cancellation, Clock, Explain, Limits, Operation, Query, QueryError, Source,
@@ -307,9 +307,7 @@ fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
     };
     let labels = series
         .labels
-        .iter()
-        .filter(|(name, _)| names.iter().any(|wanted| wanted == name));
-    let labels = LabelSet::new(labels).expect("part of a valid label set is valid");
+        .only(|name| names.iter().any(|wanted| wanted == name));
     SeriesKey::new(series.metric.clone(), labels)
 }
 

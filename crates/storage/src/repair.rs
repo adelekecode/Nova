@@ -1,8 +1,9 @@
 //! Offline inspection and repair of the live segments.
 //!
 //! A repair only leaves out whole blocks, and only finds them through the index, which has a checksum of
-//! its own. If the index is wrong about the points of an intact block, it keeps them and describes them again. It never searches damaged bytes for something that looks intact, because clients choose many
-//! of the bytes in a segment. If the index can't be read, the segment can't be repaired.
+//! its own. If the index is wrong about the points of an intact block, it keeps them and describes them
+//! again. It never searches damaged bytes for something that looks intact, because clients choose many of
+//! the bytes in a segment. If the index can't be read, the segment can't be repaired.
 
 use std::{
     collections::BTreeMap,
@@ -90,8 +91,11 @@ impl SegmentCheck {
     }
 }
 
-/// An intact block whose number of points, smallest value, or largest value is wrong in the index. Reads
-/// treat it as damaged. A repair keeps its points and calculates these again.
+/// An intact block that the index describes wrongly. That can be the number of its points or markers, the
+/// smallest, largest, or last value, or the sum.
+///
+/// Merges treat it as damaged, and so do reads, except if only the sum is wrong. A repair keeps its points and
+/// calculates the rest again.
 #[derive(Debug)]
 pub struct MisdescribedBlock {
     /// Where the block is, and what a read says is wrong with it.
@@ -220,7 +224,7 @@ fn check_segment<'a>(
     for series in segment.series() {
         for block in series.blocks(i64::MIN, i64::MAX) {
             check.blocks += 1;
-            let stats = *block.stats();
+            let stats = block.stats();
             let damage = match read_intact(&block, files) {
                 Ok(((timestamps, _), damage)) => {
                     let points = timestamps.len() as u64;
@@ -261,7 +265,7 @@ fn read_intact<'a>(
     block: &SegmentBlock<'a>,
     files: &mut OpenFiles<'a>,
 ) -> Result<(Columns, Option<DamagedBlock>), StorageError> {
-    match block.read_columns(files) {
+    match block.check_columns(files) {
         Ok(columns) => Ok((columns, None)),
         Err(error) if error.needs_newer_version() => Err(error),
         Err(StorageError::DamagedBlock(damage)) => match block.recover_columns(files)? {
@@ -371,10 +375,11 @@ fn read_if_intact<'a>(
 }
 
 /// Puts a new segment without the damaged blocks in the place of each segment that has any, or that has
-/// blocks which the index describes wrongly. Originals are kept under another name, so each repaired segment needs as much free space again.
+/// blocks which the index describes wrongly. Originals are kept under another name, so each repaired
+/// segment needs as much free space again.
 ///
-/// `checked` is the result of [`check_segments`] for the same directory and `deleted`, which nothing may have used since
-/// then. The order of the segments doesn't change, as it decides which value of a timestamp is used.
+/// `checked` is the result of [`check_segments`] for the same directory and `deleted`, which nothing may
+/// have used since then. The order of the segments doesn't change, as it decides which value of a timestamp is used.
 ///
 /// Each segment is replaced in one step, after the new one was read as a check. `on_repaired` is called after
 /// each of them. If this is interrupted or fails, every segment is either as it was or repaired, and the
@@ -444,7 +449,7 @@ fn write_without(
             let is_lost = |damage: &&DamagedBlock| {
                 damage.block == *position && damage.series == *series.key()
             };
-            lost.next_if(is_lost).is_none() && !covers(&deleted, block.stats())
+            lost.next_if(is_lost).is_none() && !covers(&deleted, &block.stats())
         });
         let mut has_points = false;
         for (_, block) in blocks {

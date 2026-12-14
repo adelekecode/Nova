@@ -14,6 +14,7 @@ mod error;
 mod files;
 mod format;
 mod index;
+mod index_v2;
 mod manifest;
 mod merge;
 mod repair;

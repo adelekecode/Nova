@@ -2,9 +2,9 @@ use std::{
     borrow::Cow,
     cell::Cell,
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{Seek, SeekFrom, Write},
+    fs,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -17,12 +17,13 @@ use nova_query::{
     Aggregation, Cancellation, ChunkInfo, Columns, Execution, Function, Limits, Operation, Query,
     QueryError, Selection, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
 };
+use nova_storage::Segment;
 use nova_types::{LabelMatcher, MatchKind, Point, Selector, SeriesKey};
 use proptest::{collection::vec, option, prelude::*, sample::select};
 use tempfile::tempdir;
 
 use super::View;
-use crate::{Engine, EngineLimits, MemoryLimits};
+use crate::{Engine, EngineLimits, MemoryLimits, checkpoint::tests::damage_block};
 
 const SERIES: [&str; 7] = [
     "cpu",
@@ -33,6 +34,9 @@ const SERIES: [&str; 7] = [
     r#"cpu{rack="2"}"#,
     r#"mem{host="a"}"#,
 ];
+
+/// What Prometheus sends when a series ends. Queries don't treat it differently from other NaN values.
+const STALE_MARKER: f64 = f64::from_bits(0x7FF0_0000_0000_0002);
 
 /// What an ordered map per series would hold.
 type Model = BTreeMap<SeriesKey, BTreeMap<i64, f64>>;
@@ -104,6 +108,47 @@ fn expected(model: &Model, query: &Query) -> Vec<SeriesResult> {
     result.unwrap().series
 }
 
+/// Checks an answer against the model. Only `SUM` and `AVG` may differ, and only by what adding up each
+/// block first can explain: one rounding for each block, and two for each of the results.
+fn check_answer(engine: &Engine, model: &Model, query: &Query) {
+    let (found, expected_answer) = (run(engine, query), expected(model, query));
+    let Operation::Aggregate(Aggregation {
+        function: Function::Sum | Function::Avg,
+        ..
+    }) = query.operation()
+    else {
+        assert_eq!(format!("{found:?}"), format!("{expected_answer:?}"));
+        return;
+    };
+    // The same query over absolute values gives the largest total that can be rounded.
+    let mut absolute = model.clone();
+    let values = absolute.values_mut().flat_map(BTreeMap::values_mut);
+    values.for_each(|value| *value = value.abs());
+    let largest = expected(&absolute, query);
+
+    let without_values = |answer: &[SeriesResult]| {
+        let mut answer = answer.to_vec();
+        let points = answer.iter_mut().flat_map(|series| &mut series.points);
+        points.for_each(|point| point.value = 0.0);
+        format!("{answer:?}")
+    };
+    assert_eq!(without_values(&found), without_values(&expected_answer));
+    let values = |answer: &[SeriesResult]| -> Vec<f64> {
+        let points = answer.iter().flat_map(|series| &series.points);
+        points.map(|point| point.value).collect()
+    };
+    let (found, expected_answer, largest) =
+        (values(&found), values(&expected_answer), values(&largest));
+    for ((found, expected), largest) in found.into_iter().zip(expected_answer).zip(largest) {
+        let is_close =
+            expected.is_finite() && (found - expected).abs() <= 3.0 * f64::EPSILON * largest;
+        assert!(
+            is_close || found.to_bits() == expected.to_bits(),
+            "{found:e} instead of {expected:e}: {query:?}"
+        );
+    }
+}
+
 impl Source for Reference<'_> {
     type Series = SeriesKey;
     type Chunk = SeriesKey;
@@ -166,7 +211,7 @@ fn batch() -> impl Strategy<Value = Batch> {
     let time = prop_oneof![8 => 0_i64..40, 1 => Just(i64::MIN), 1 => Just(i64::MAX)];
     let value = prop_oneof![
         9 => (-50_i32..50).prop_map(|value| f64::from(value) / 7.0),
-        1 => select(vec![f64::NAN, f64::INFINITY, -0.0]),
+        1 => select(vec![f64::NAN, f64::INFINITY, -0.0, STALE_MARKER]),
     ];
     vec((0..SERIES.len(), time, value), 1..12)
 }
@@ -248,18 +293,11 @@ proptest! {
                 wait_until_idle(&engine);
             }
             // Others run while points are moving to disk.
-            let query = &queries[number];
-            prop_assert_eq!(
-                format!("{:?}", run(&engine, query)),
-                format!("{:?}", expected(&model, query))
-            );
+            check_answer(&engine, &model, &queries[number]);
         }
         wait_until_idle(&engine);
         for query in &queries {
-            prop_assert_eq!(
-                format!("{:?}", run(&engine, query)),
-                format!("{:?}", expected(&model, query))
-            );
+            check_answer(&engine, &model, query);
         }
     }
 }
@@ -299,9 +337,8 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
     }
     wait_until_idle(&engine);
     let live = engine.shared.read_memory().disk();
-    let is_replaced = |used: &&std::sync::Arc<nova_storage::Segment>| {
-        live.iter().all(|segment| segment.path() != used.path())
-    };
+    let is_replaced =
+        |used: &&Arc<Segment>| live.iter().all(|segment| segment.path() != used.path());
     assert!(view.disk.iter().any(|used| is_replaced(&used)));
     let blocks_read = Counter::default();
 
@@ -463,13 +500,18 @@ fn only_blocks_that_are_needed_are_read() {
     assert_eq!(explain(all, count()), (5, 1, 100));
     assert_eq!(explain((5, i64::MAX), count()), (4, 2, 4_196));
     assert_eq!(explain((5_000, 5_010), count()), (0, 1, 4_096));
+    for function in [Function::Sum, Function::Avg] {
+        assert_eq!(explain(all, aggregation(function, None, &[])), (5, 1, 100));
+    }
     assert_eq!(
-        explain(all, aggregation(Function::Avg, None, &[])),
+        explain(all, aggregation(Function::Rate, None, &[])),
         (0, 6, 20_100)
     );
     assert_eq!(explain(all, Operation::Last(1)), (0, 1, 1));
     assert_eq!(explain(all, Operation::Last(100)), (0, 1, 100));
     assert_eq!(explain(all, Operation::Last(101)), (0, 2, 3_716));
+    assert_eq!(explain((0, 19_999), Operation::Last(1)), (1, 0, 0));
+    assert_eq!(explain((0, 19_998), Operation::Last(1)), (0, 1, 3_616));
     assert_eq!(explain((30_000, 40_000), Operation::Points), (0, 0, 0));
 }
 
@@ -583,17 +625,125 @@ fn damage_fails_only_queries_that_need_the_damaged_block() {
     let directory = tempdir().unwrap();
     let engine = one_file_and_recent_points(directory.path());
     let path = engine.shared.read_memory().disk()[0].path().to_owned();
-    let length = fs::metadata(&path).unwrap().len();
-    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.seek(SeekFrom::Start(40)).unwrap();
-    assert!(length > 40);
-    file.write_all(&[0xA5; 4]).unwrap();
+    damage_block(&path, 0);
 
     let all = (0, i64::MAX);
-    let sum = query("cpu", all, aggregation(Function::Sum, None, &[]));
-    assert_eq!(refused(&engine, &sum, &Limits::default()), "CORRUPT");
-    let count = query("cpu", all, aggregation(Function::Count, None, &[]));
-    assert_eq!(run(&engine, &count)[0].points, [Point::new(0, 20_100.0)]);
+    let rate = query("cpu", all, aggregation(Function::Rate, None, &[]));
+    assert_eq!(refused(&engine, &rate, &Limits::default()), "CORRUPT");
+    for (function, expected) in [(Function::Count, 20_100.0), (Function::Sum, 40_300.0)] {
+        let query = query("cpu", all, aggregation(function, None, &[]));
+        assert_eq!(run(&engine, &query)[0].points, [Point::new(0, expected)]);
+    }
     let last = query("cpu", all, Operation::Last(200));
     assert_eq!(run(&engine, &last)[0].points.len(), 200);
+}
+
+/// Segments of version 1 have no sums, so their points are read until a merge writes them again.
+#[test]
+fn files_of_the_first_version_are_read_and_upgraded() {
+    let directory = tempdir().unwrap();
+    let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/../storage/tests/golden/v1");
+    let segments = directory.path().join("segments");
+    fs::create_dir(&segments).unwrap();
+    for file in fs::read_dir(golden).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), segments.join(file.file_name())).unwrap();
+    }
+    // The manifest names this log as the first one to replay.
+    fs::write(directory.path().join("nova-00000000000000000042.wal"), []).unwrap();
+    let engine = Engine::open_with_limits(directory.path(), limits(1)).unwrap();
+    let versions = || -> Vec<u8> {
+        let live = engine.shared.read_memory().disk();
+        let version = |segment: &Arc<Segment>| fs::read(segment.path()).unwrap()[4];
+        live.iter().map(version).collect()
+    };
+    let range = (i64::MIN, i64::MAX);
+    let sum = query("mem.used", range, aggregation(Function::Sum, None, &[]));
+    let last = query("mem.used", range, Operation::Last(1));
+    let answers = || {
+        [&sum, &last].map(|query| {
+            let result = engine.query(query, &Limits::default(), &Cancellation::new());
+            let result = result.unwrap();
+            let value = result.series[0].points[0].value;
+            (value, result.explain.chunks_read)
+        })
+    };
+    assert_eq!(versions(), [1]);
+    assert_eq!(answers(), [(999_999_997.5, 1), (-2.5, 1)]);
+
+    // Each batch is written to a file of its own, which is about as large as the old one. Files of similar
+    // sizes are merged.
+    for time in 0..8 {
+        let points = (0..6).map(|series| {
+            let value = f64::from(series) / 3.0;
+            (key(&format!("cpu.{series}")), Point::new(time, value))
+        });
+        engine.write_batch(points).unwrap();
+        wait_until_idle(&engine);
+    }
+    assert!(versions().iter().all(|version| *version == 2));
+    assert_eq!(answers(), [(999_999_997.5, 0), (-2.5, 0)]);
+}
+
+/// Segments store sums without stale markers, which isn't what a query has to return.
+#[test]
+fn stale_markers_make_the_same_difference_in_memory_and_on_disk() {
+    for segment_points in [1_000_000, 100] {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(segment_points)).unwrap();
+        let mut model = Model::new();
+        let value = |time| match time {
+            150 | 299 => STALE_MARKER,
+            _ => f64::from(i32::try_from(time).unwrap()),
+        };
+        for start in (0..300).step_by(50) {
+            let batch = (start..start + 50).map(|time| (0, time, value(time)));
+            write(&engine, &mut model, &batch.collect());
+        }
+        wait_until_idle(&engine);
+        let on_disk = !engine.shared.read_memory().disk().is_empty();
+        assert_eq!(on_disk, segment_points == 100);
+        for function in [
+            Function::Sum,
+            Function::Avg,
+            Function::Count,
+            Function::Min,
+            Function::Max,
+        ] {
+            for width in [None, Some(100)] {
+                let operation = aggregation(function, width, &[]);
+                check_answer(&engine, &model, &query("cpu", (0, i64::MAX), operation));
+            }
+        }
+        let last = run(&engine, &query("cpu", (0, i64::MAX), Operation::Last(1)));
+        assert_eq!(last[0].points[0].value.to_bits(), STALE_MARKER.to_bits());
+    }
+}
+
+/// Adding up parts first can only change how the result is rounded, wherever the points are.
+#[test]
+fn stored_sums_agree_with_reading_every_point() {
+    let value = |time: i64| (f64::from(i32::try_from(time).unwrap()) * 0.7).sin() * 1e3 + 0.1;
+    let queries = [Function::Sum, Function::Avg].map(|function| {
+        [None, Some(7_000)].map(|width| {
+            let operation = aggregation(function, width, &[]);
+            query("cpu", (0, i64::MAX), operation)
+        })
+    });
+    // Everything stays in memory, or most of it moves to disk and is merged.
+    for (segment_points, on_disk) in [(1_000_000, false), (3_000, true)] {
+        let directory = tempdir().unwrap();
+        let limits = limits(segment_points);
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let mut model = Model::new();
+        for start in (0..60_000).step_by(500) {
+            let batch = (start..start + 500).map(|time| (0, time, value(time)));
+            write(&engine, &mut model, &batch.collect());
+        }
+        wait_until_idle(&engine);
+        assert_eq!(!engine.shared.read_memory().disk().is_empty(), on_disk);
+        for query in queries.iter().flatten() {
+            check_answer(&engine, &model, query);
+        }
+    }
 }

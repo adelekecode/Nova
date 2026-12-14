@@ -267,6 +267,7 @@ crates/
 
 The log's records are specified in [RFC 0003](docs/rfcs/0003-labels.md), and the formats of segments
 and snapshots in [RFC 0001](docs/rfcs/0001-segment-storage.md),
+[RFC 0014](docs/rfcs/0014-segment-format-2.md),
 [`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
 Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
 

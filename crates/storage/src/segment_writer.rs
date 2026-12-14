@@ -8,9 +8,8 @@ use nova_types::{Point, SeriesKey};
 use crate::{
     BlockStats, MAX_BLOCK_POINTS, Segment, StorageError,
     files::UnpublishedFile,
-    format::{self, HEADER_BYTES},
-    index::{self, BlockEntry, SeriesEntry},
-    segment::{self, MAGIC, VERSION},
+    index::{BlockEntry, Checksums},
+    index_v2::{HEADER_BYTES, IndexBuilder},
 };
 
 /// Writes a new segment, which exists only once [`SegmentWriter::finish`] succeeds.
@@ -21,7 +20,7 @@ use crate::{
 pub struct SegmentWriter {
     file: UnpublishedFile,
     offset: u64,
-    index: Vec<u8>,
+    index: IndexBuilder,
     /// The series in the index, and the one being written.
     keys: Vec<Arc<SeriesKey>>,
     /// The blocks of the series being written, and the points that are not in a block yet.
@@ -36,11 +35,12 @@ pub struct SegmentWriter {
 impl SegmentWriter {
     pub(crate) fn create(path: PathBuf) -> Result<Self, StorageError> {
         let mut file = UnpublishedFile::create(path)?;
-        file.write(&format::header(MAGIC, VERSION))?;
+        // The header comes last, since it describes the rest.
+        file.write(&[0; HEADER_BYTES])?;
         Ok(Self {
             file,
             offset: HEADER_BYTES as u64,
-            index: Vec::new(),
+            index: IndexBuilder::default(),
             keys: Vec::new(),
             blocks: Vec::new(),
             timestamps: Vec::new(),
@@ -111,12 +111,8 @@ impl SegmentWriter {
         }
         let blocks = mem::take(&mut self.blocks);
         let key = self.keys.last().filter(|_| !blocks.is_empty());
-        let key = key
-            .map(Arc::clone)
-            .ok_or(StorageError::InvalidInput("a series must have points"))?;
-        let series = SeriesEntry { key, blocks };
-        index::encode_series(&mut self.index, &series)
-            .ok_or(StorageError::InvalidInput("a series is too large to index"))?;
+        let key = key.ok_or(StorageError::InvalidInput("a series must have points"))?;
+        self.index.add(key, blocks);
         self.incomplete = false;
         Ok(())
     }
@@ -131,11 +127,15 @@ impl SegmentWriter {
     /// failure leaves either no segment or a complete one that is not live.
     pub fn finish(mut self) -> Result<Segment, StorageError> {
         self.check_complete()?;
-        let footer = segment::footer(&self.index).ok_or(StorageError::InvalidInput(
-            "the segment has too many series or blocks",
+        if self.index.is_empty() {
+            return Err(StorageError::InvalidInput("a segment must have series"));
+        }
+        let encoded = self.index.encode(self.offset);
+        let (header, sections) = encoded.ok_or(StorageError::InvalidInput(
+            "the segment has too many series, names, or blocks",
         ))?;
-        self.file.write(&self.index)?;
-        self.file.write(&footer)?;
+        self.file.write(&sections)?;
+        self.file.write_start(&header.encode())?;
 
         let path = self.file.path().to_owned();
         // Replacing a live segment would destroy data, so refuse even though stores never reuse a
@@ -169,20 +169,27 @@ impl SegmentWriter {
         let (timestamps, values) = (&self.timestamps, &self.values);
         let stats = BlockStats::of(timestamps, values)
             .ok_or(StorageError::InvalidInput("a block has invalid points"))?;
-        let mut block = encode_timestamps(timestamps);
-        let timestamps_len = u32::try_from(block.len())
-            .map_err(|_| StorageError::InvalidInput("a column is too long"))?;
-        block.extend(encode_values(values));
-        self.file.write(&block)?;
-
-        let start = self.offset;
-        self.offset += block.len() as u64;
-        self.blocks.push(BlockEntry {
-            stats,
-            bytes: start..self.offset,
-            timestamps_len,
-            checksum: crc32fast::hash(&block),
-        });
+        let timestamps = encode_timestamps(timestamps);
+        let values = encode_values(values);
+        let len = |column: &[u8]| {
+            u32::try_from(column.len())
+                .map_err(|_| StorageError::InvalidInput("a column is too long"))
+        };
+        let checksums = Checksums::Columns {
+            timestamps: crc32fast::hash(&timestamps),
+            values: crc32fast::hash(&values),
+        };
+        let entry = BlockEntry::new(
+            &stats,
+            self.offset,
+            len(&timestamps)?,
+            len(&values)?,
+            checksums,
+        );
+        self.file.write(&timestamps)?;
+        self.file.write(&values)?;
+        self.offset = entry.bytes().end;
+        self.blocks.push(entry);
         self.timestamps.clear();
         self.values.clear();
         Ok(())

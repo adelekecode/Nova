@@ -9,7 +9,7 @@ use std::{
 
 use nova_compression::CodecError;
 use nova_storage::{
-    BlockFault, CheckedSegment, DeletedPoints, RepairedSegment, Segment, SegmentStore,
+    BlockFault, CheckedSegment, DeletedPoints, OpenFiles, RepairedSegment, Segment, SegmentStore,
     StorageError, check_segments, live_segments, repair_segments, segment_number,
 };
 use nova_types::{Point, SeriesKey};
@@ -17,7 +17,8 @@ use proptest::{prelude::*, sample::Index};
 use tempfile::{TempDir, tempdir};
 
 use crate::layout::{
-    self, Columns, HEADER_BYTES, PLAIN, SMALLEST, Series, bits, key, names, points, sample,
+    self, Columns, NEWEST, PLAIN, SMALLEST, Series, VERSIONS, bits, key, names, points, sample,
+    stored_key,
 };
 
 /// Every visible point of every series, by its timestamp.
@@ -37,6 +38,11 @@ fn store(segments: &[Vec<u8>]) -> TempDir {
     let manifest = layout::manifest(5, 3, &numbers);
     fs::write(directory.path().join("MANIFEST"), manifest).unwrap();
     directory
+}
+
+/// Changes the first byte of the first block.
+fn damage_first_block(contents: &mut [u8]) {
+    contents[layout::blocks_range(contents).start] ^= 1;
 }
 
 fn files(directory: &Path) -> Vec<(String, Vec<u8>)> {
@@ -118,7 +124,7 @@ fn live_segments_are_listed_in_order_without_creating_anything() {
     assert!(live_segments(directory.path()).unwrap().is_empty());
     assert!(names(directory.path()).is_empty());
 
-    let contents = layout::segment(&sample(), &SMALLEST);
+    let contents = layout::segment(NEWEST, &sample(), &SMALLEST);
     for number in 1..4 {
         fs::write(path(directory.path(), number), &contents).unwrap();
     }
@@ -151,24 +157,32 @@ fn live_segments_are_listed_in_order_without_creating_anything() {
 /// repair is refused and nothing changes.
 #[test]
 fn damage_to_any_byte_is_repaired_or_refused() {
-    let (short, long) = (key("cpu.usage", &[]), key("other", &[]));
-    let older = vec![
-        (
-            short.clone(),
-            vec![points(&[(500, 1.0), (2000, 2.0), (4500, 3.0)])],
-        ),
-        (long.clone(), vec![points(&[(1, 1.0)])]),
-    ];
-    let newer = vec![(short, vec![points(&[(4500, 4.0), (9000, 5.0)])])];
-    let encode = |series: &Vec<Series>| layout::segment(series, &SMALLEST);
-    let intact = encode(&sample());
-    let blocks = HEADER_BYTES..layout::index_range(&intact).start;
+    // The other segments are of the other version, since repairs and upgrades can happen in any order.
+    for version in VERSIONS {
+        let other = VERSIONS[0] + VERSIONS[1] - version;
+        let (short, long) = (key("cpu.usage", &[]), key("other", &[]));
+        let older = vec![
+            (
+                short.clone(),
+                vec![points(&[(500, 1.0), (2000, 2.0), (4500, 3.0)])],
+            ),
+            (long.clone(), vec![points(&[(1, 1.0)])]),
+        ];
+        let newer = vec![(short, vec![points(&[(4500, 4.0), (9000, 5.0)])])];
+        let encode = |version, series: &Vec<Series>| layout::segment(version, series, &SMALLEST);
+        let intact = encode(version, &sample());
+        let blocks = layout::blocks_range(&intact);
 
-    for position in 0..intact.len() {
-        for mask in [0x01, 0xFF] {
+        for position in 0..intact.len() {
+            // Two masks at each place would take twice as long, as every repair is synchronized.
+            let mask = if position % 2 == 0 { 0x01 } else { 0xFF };
             let mut damaged = intact.clone();
             damaged[position] ^= mask;
-            let directory = store(&[encode(&older), damaged.clone(), encode(&newer)]);
+            let directory = store(&[
+                encode(other, &older),
+                damaged.clone(),
+                encode(other, &newer),
+            ]);
             let directory = directory.path();
             let before = files(directory);
 
@@ -222,23 +236,45 @@ fn damage_to_any_byte_is_repaired_or_refused() {
 
 #[test]
 fn a_shortened_segment_is_refused() {
-    let intact = layout::segment(&sample(), &SMALLEST);
-    for len in 0..intact.len() {
-        let directory = store(&[intact[..len].to_vec()]);
-        let before = files(directory.path());
-        assert!(repair(directory.path(), check(directory.path())).is_err());
-        assert_eq!(files(directory.path()), before);
+    for version in VERSIONS {
+        let intact = layout::segment(version, &sample(), &SMALLEST);
+        for len in 0..intact.len() {
+            let directory = store(&[intact[..len].to_vec()]);
+            let before = files(directory.path());
+            assert!(repair(directory.path(), check(directory.path())).is_err());
+            assert_eq!(files(directory.path()), before);
+        }
     }
 }
 
 /// Damage found later has to stop a repair, since the block was not reported as lost.
+/// Files of version 2 can have names that nothing writes yet. A repair keeps them.
+#[test]
+fn names_that_are_not_accepted_yet_survive_a_repair() {
+    let value = "x".repeat(12_000);
+    let mut series: Vec<Series> = vec![
+        (
+            stored_key("cpu", &[("a.b", "two\nlines")]),
+            sample().remove(0).1,
+        ),
+        (stored_key("cpu", &[("path", &value)]), sample().remove(1).1),
+    ];
+    let mut contents = layout::segment(2, &series, &SMALLEST);
+    damage_first_block(&mut contents);
+    let directory = store(&[contents]);
+    repair(directory.path(), check(directory.path())).unwrap();
+    series[0].1.remove(0);
+    let store = SegmentStore::open(directory.path()).unwrap();
+    layout::assert_holds(&store.segments()[0], &series);
+}
+
 #[test]
 fn only_reported_blocks_are_left_out() {
-    let mut contents = layout::segment(&sample(), &SMALLEST);
-    contents[HEADER_BYTES] ^= 1;
+    let mut contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+    damage_first_block(&mut contents);
     let directory = store(&[contents.clone()]);
     let checked = check(directory.path());
-    let last_block_byte = layout::index_range(&contents).start - 1;
+    let last_block_byte = layout::blocks_range(&contents).end - 1;
     contents[last_block_byte] ^= 1;
     fs::write(path(directory.path(), 1), &contents).unwrap();
     let before = files(directory.path());
@@ -252,9 +288,10 @@ fn only_reported_blocks_are_left_out() {
 fn blocks_from_a_newer_version_are_never_dropped() {
     let newer = Columns {
         timestamps: |timestamps| [&[200], &(PLAIN.timestamps)(timestamps)[..]].concat(),
-        values: PLAIN.values,
+        ..PLAIN
     };
-    let mut contents = layout::segment(&sample(), &newer);
+    let blocks = layout::encode_blocks(&sample(), &newer);
+    let mut contents = layout::segment_with(NEWEST, &sample(), &blocks, &PLAIN);
     let directory = store(&[contents.clone()]);
     let is_refused = |checked: &CheckedSegment| {
         let error = checked.result.as_ref().unwrap_err();
@@ -266,7 +303,7 @@ fn blocks_from_a_newer_version_are_never_dropped() {
     assert!(is_refused(&check(directory.path())[0]));
 
     // The same if another block is damaged.
-    contents[HEADER_BYTES] ^= 1;
+    damage_first_block(&mut contents);
     fs::write(path(directory.path(), 1), &contents).unwrap();
     let checked = check(directory.path());
     assert!(is_refused(&checked[0]));
@@ -276,8 +313,8 @@ fn blocks_from_a_newer_version_are_never_dropped() {
 
 #[test]
 fn an_interrupted_repair_can_be_repeated() {
-    let mut contents = layout::segment(&sample(), &SMALLEST);
-    contents[HEADER_BYTES] ^= 1;
+    let mut contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+    damage_first_block(&mut contents);
     let directory = store(&[contents.clone(), contents.clone()]);
     let directory = directory.path();
     // A directory in the place of the temporary manifest makes writing it fail, which is the last step.
@@ -311,8 +348,8 @@ fn an_interrupted_repair_can_be_repeated() {
 
 #[test]
 fn what_was_repaired_before_an_error_is_reported() {
-    let mut contents = layout::segment(&sample(), &SMALLEST);
-    contents[HEADER_BYTES] ^= 1;
+    let mut contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+    damage_first_block(&mut contents);
     let directory = store(&[contents.clone(), contents]);
     let directory = directory.path();
     let mut repaired = Vec::new();
@@ -337,15 +374,26 @@ fn what_was_repaired_before_an_error_is_reported() {
 #[test]
 fn a_segment_without_intact_blocks_is_removed() {
     let cpu = |value| vec![(key("cpu", &[]), vec![points(&[(7, value)])])];
-    let mut contents = layout::segment(&cpu(2.0), &SMALLEST);
-    contents[HEADER_BYTES] ^= 1;
-    let directory = store(&[layout::segment(&cpu(1.0), &SMALLEST), contents]);
+    let mut contents = layout::segment(NEWEST, &cpu(2.0), &SMALLEST);
+    damage_first_block(&mut contents);
+    let directory = store(&[layout::segment(NEWEST, &cpu(1.0), &SMALLEST), contents]);
     let repaired = repair(directory.path(), check(directory.path())).unwrap();
     assert!(repaired[0].replacement.is_none() && repaired[0].backup.exists());
     let store = SegmentStore::open(directory.path()).unwrap();
     assert_eq!(store.segments().len(), 1);
     assert!(store.orphans().is_empty());
     assert_eq!(visible(&store), merged([&cpu(1.0)]));
+}
+
+/// Builds a segment whose index describes other points than its blocks hold.
+fn misdescribed(
+    version: u32,
+    described: &[Series],
+    stored: &[Series],
+    columns: &Columns,
+) -> Vec<u8> {
+    let blocks = layout::encode_blocks(stored, columns);
+    layout::segment_with(version, described, &blocks, columns)
 }
 
 /// Checksums that match show that the points are what was written, also if the index is wrong about them.
@@ -390,30 +438,65 @@ fn points_that_the_index_describes_wrongly_are_kept() {
                         (key("mem", &[]), vec![other]),
                     ]
                 });
-                let contents = layout::segment_with(&described, &stored, columns);
-                let directory = store(&[contents]);
-                let checked = check(directory.path());
-                let found = checked[0].result.as_ref().unwrap();
-                assert!(found.is_damaged() && found.lost.is_empty());
-                let block = &found.misdescribed[0];
-                let held = &stored[0].1[0];
-                assert_eq!((found.misdescribed.len(), block.damage.block), (1, 0));
-                assert_eq!(block.points, held.len() as u64);
-                assert_eq!(block.span, (held[0].timestamp, held[last].timestamp));
-                assert_eq!(found.points, held.len() as u64 + 1);
+                for version in VERSIONS {
+                    let contents = misdescribed(version, &described, &stored, columns);
+                    let directory = store(&[contents]);
+                    let checked = check(directory.path());
+                    let found = checked[0].result.as_ref().unwrap();
+                    assert!(found.is_damaged() && found.lost.is_empty());
+                    let block = &found.misdescribed[0];
+                    let held = &stored[0].1[0];
+                    assert_eq!((found.misdescribed.len(), block.damage.block), (1, 0));
+                    assert_eq!(block.points, held.len() as u64);
+                    assert_eq!(block.span, (held[0].timestamp, held[last].timestamp));
+                    assert_eq!(found.points, held.len() as u64 + 1);
 
-                repair(directory.path(), checked).unwrap();
-                assert!(
-                    !check(directory.path())[0]
-                        .result
-                        .as_ref()
-                        .unwrap()
-                        .is_damaged()
-                );
-                let store = SegmentStore::open(directory.path()).unwrap();
-                assert_eq!(visible(&store), merged([&stored]));
+                    repair(directory.path(), checked).unwrap();
+                    assert!(
+                        !check(directory.path())[0]
+                            .result
+                            .as_ref()
+                            .unwrap()
+                            .is_damaged()
+                    );
+                    let store = SegmentStore::open(directory.path()).unwrap();
+                    assert_eq!(visible(&store), merged([&stored]));
+                }
             }
         }
+    }
+}
+
+/// Only version 2 has a sum and a last value. Reads for queries don't notice if the sum is wrong.
+#[test]
+fn points_are_kept_if_only_the_sum_or_the_last_value_is_wrong() {
+    let series = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
+    let stored = series(&[(1, 1.0), (2, 2.0), (3, 3.0), (4, 1.5)]);
+    for (described, is_readable) in [
+        (series(&[(1, 1.0), (2, 2.5), (3, 3.0), (4, 1.5)]), true),
+        // With the same sum.
+        (series(&[(1, 1.0), (2, 1.5), (3, 3.0), (4, 2.0)]), false),
+    ] {
+        let directory = store(&[misdescribed(2, &described, &stored, &SMALLEST)]);
+        let checked = check(directory.path());
+        let found = checked[0].result.as_ref().unwrap();
+        assert_eq!((found.lost.len(), found.misdescribed.len()), (0, 1));
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let segments = store.segments().to_vec();
+        let block = segments[0].series().next().unwrap().blocks(0, 9).next();
+        let columns = block.unwrap().read_columns(&mut OpenFiles::default());
+        assert_eq!(columns.is_ok(), is_readable);
+        // A merge would hide the mistake, so only a repair describes the block again.
+        let mut merge = store.start_merge(&segments).unwrap();
+        assert!(merge.step(|_| i64::MIN).is_err());
+        drop((merge, segments, store));
+
+        repair(directory.path(), checked).unwrap();
+        let store = SegmentStore::open(directory.path()).unwrap();
+        assert_eq!(visible(&store), merged([&stored]));
+        let series = store.segments()[0].series().next().unwrap();
+        let stats = series.blocks(0, 9).next().unwrap().stats();
+        assert_eq!((stats.sum, stats.last), (Some(7.5), Some(1.5)));
     }
 }
 
@@ -427,17 +510,38 @@ fn points_are_lost_if_their_times_or_bytes_do_not_match() {
         series(&[(0, 1.0), (2, 2.0), (4, 3.0)]),
         series(&[(1, 1.0), (2, 2.0)]),
     ] {
-        let directory = store(&[layout::segment_with(&described, &stored, &SMALLEST)]);
+        let directory = store(&[misdescribed(NEWEST, &described, &stored, &SMALLEST)]);
         let checked = check(directory.path());
         let found = checked[0].result.as_ref().unwrap();
         assert_eq!((found.lost.len(), found.misdescribed.len()), (1, 0));
     }
     let other_value = series(&[(1, 1.0), (2, 2.0), (4, 9.0)]);
-    let mut contents = layout::segment_with(&other_value, &stored, &SMALLEST);
-    contents[HEADER_BYTES] ^= 1;
+    let mut contents = misdescribed(NEWEST, &other_value, &stored, &SMALLEST);
+    damage_first_block(&mut contents);
     let directory = store(&[contents]);
     let checked = check(directory.path());
     assert_eq!(checked[0].result.as_ref().unwrap().lost.len(), 1);
+}
+
+/// The index says that a marker is another NaN, so the number of markers and the sum are wrong.
+#[test]
+fn points_are_kept_if_the_number_of_markers_is_wrong() {
+    let series = |value| {
+        vec![(
+            key("cpu", &[]),
+            vec![points(&[(1, 1.0), (2, value), (3, 2.0)])],
+        )]
+    };
+    let stored = series(layout::STALE_MARKER);
+    let directory = store(&[misdescribed(2, &series(f64::NAN), &stored, &SMALLEST)]);
+    let checked = check(directory.path());
+    assert_eq!(checked[0].result.as_ref().unwrap().misdescribed.len(), 1);
+    repair(directory.path(), checked).unwrap();
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(visible(&store), merged([&stored]));
+    let series = store.segments()[0].series().next().unwrap();
+    let stats = series.blocks(0, 9).next().unwrap().stats();
+    assert_eq!((stats.markers, stats.sum), (Some(1), Some(3.0)));
 }
 
 /// A newer version wrote them, whatever the index says about their number.
@@ -449,8 +553,10 @@ fn a_wrong_number_of_points_does_not_hide_a_newer_codec() {
         values: |_| vec![0xEE],
         ..SMALLEST
     };
+    // Only the blocks use it, as the index couldn't be read otherwise.
+    let blocks = layout::encode_blocks(&series(&stored), &newer);
     for described in [&stored[..], &[stored[0], stored[2]]] {
-        let contents = layout::segment_with(&series(described), &series(&stored), &newer);
+        let contents = layout::segment_with(NEWEST, &series(described), &blocks, &SMALLEST);
         let directory = store(&[contents]);
         let checked = check(directory.path());
         assert!(
@@ -468,14 +574,14 @@ fn a_wrong_number_of_points_does_not_hide_a_newer_codec() {
 #[test]
 fn points_of_a_misdescribed_block_count_as_earlier_and_newer_values() {
     let cpu = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
-    let oldest = layout::segment(&cpu(&[(1, 1.0), (2, 1.0), (3, 1.0)]), &SMALLEST);
+    let oldest = layout::segment(NEWEST, &cpu(&[(1, 1.0), (2, 1.0), (3, 1.0)]), &SMALLEST);
     let wrong = |values: &[(i64, f64)]| {
         let mut described = values.to_vec();
         described[0].1 = 99.0;
-        layout::segment_with(&cpu(&described), &cpu(values), &SMALLEST)
+        misdescribed(NEWEST, &cpu(&described), &cpu(values), &SMALLEST)
     };
-    let mut lost = layout::segment(&cpu(&[(1, 3.0), (3, 3.0)]), &SMALLEST);
-    lost[HEADER_BYTES] ^= 1;
+    let mut lost = layout::segment(NEWEST, &cpu(&[(1, 3.0), (3, 3.0)]), &SMALLEST);
+    damage_first_block(&mut lost);
     let directory = store(&[
         oldest,
         wrong(&[(1, 2.0), (2, 2.0)]),
@@ -497,9 +603,13 @@ fn points_of_a_misdescribed_block_count_as_earlier_and_newer_values() {
 fn only_points_that_have_not_expired_are_lost() {
     let cpu = key("cpu", &[]);
     let series = |values: &[(i64, f64)]| vec![(cpu.clone(), vec![points(values)])];
-    let older = layout::segment(&series(&[(10, 1.0), (20, 2.0), (30, 3.0)]), &SMALLEST);
-    let mut damaged = layout::segment(&series(&[(10, 4.0), (40, 5.0)]), &SMALLEST);
-    damaged[HEADER_BYTES] ^= 1;
+    let older = layout::segment(
+        NEWEST,
+        &series(&[(10, 1.0), (20, 2.0), (30, 3.0)]),
+        &SMALLEST,
+    );
+    let mut damaged = layout::segment(NEWEST, &series(&[(10, 4.0), (40, 5.0)]), &SMALLEST);
+    damage_first_block(&mut damaged);
     let directory = store(&[older, damaged]);
 
     for (keep_from, span, earlier) in [
@@ -530,7 +640,7 @@ proptest! {
     /// were deleted from the older segments are gone from those that it writes.
     #[test]
     fn agrees_with_a_model(
-        input in prop::collection::vec(any_segment(), 1..6),
+        input in prop::collection::vec((prop::sample::select(&VERSIONS[..]), any_segment()), 1..6),
         damage in prop::collection::vec(any::<(Index, Index)>(), 1..5),
         (until, start, length) in (0_usize..7, 1_i64..20, 0_i64..20),
     ) {
@@ -538,8 +648,9 @@ proptest! {
         let deleted = start..=start + length;
         let keys = [key("a", &[]), key("a", &[("host", "1")]), key("b", &[])];
         let mut value = 0.0;
+        let versions: Vec<_> = input.iter().map(|(version, _)| *version).collect();
         let mut segments: Vec<Vec<Series>> = Vec::new();
-        for series in input {
+        for (_, series) in input {
             let series: BTreeMap<_, _> = series.into_iter().collect();
             segments.push(series.into_iter().map(|(index, blocks)| {
                 let mut time = 0;
@@ -552,10 +663,10 @@ proptest! {
                 (keys[index].clone(), blocks.into_iter().map(&mut block).collect())
             }).collect());
         }
-        let mut contents: Vec<_> = segments.iter().map(|series| layout::segment(series, &SMALLEST)).collect();
+        let mut contents: Vec<_> = segments.iter().zip(versions).map(|(series, version)| layout::segment(version, series, &SMALLEST)).collect();
         for (segment, position) in damage {
             let contents = segment.get_mut(&mut contents);
-            let blocks = HEADER_BYTES..layout::index_range(contents).start;
+            let blocks = layout::blocks_range(contents);
             contents[blocks.start + position.index(blocks.len())] ^= 1;
         }
         let directory = store(&contents);

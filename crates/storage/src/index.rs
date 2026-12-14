@@ -1,8 +1,9 @@
-//! The segment index: which series a segment holds, and where and what their blocks are.
+//! The segment index: which series a segment holds, and where and what their blocks are. This also decodes
+//! the index of version 1, which nothing writes anymore.
 
 use std::{ops::Range, sync::Arc};
 
-use nova_types::{LabelSet, MetricName, SeriesKey};
+use nova_types::{LabelSet, MetricName, SeriesKey, Sum, is_stale_marker};
 
 use crate::format::{ByteReader, HEADER_BYTES};
 
@@ -27,11 +28,20 @@ pub struct BlockStats {
     pub min: f64,
     /// Largest value, ignoring NaN values, with `-0.0` below `0.0`. NaN if every value is NaN.
     pub max: f64,
+    /// Number of points whose value is a [stale marker](is_stale_marker). `None` in segments of
+    /// version 1.
+    pub markers: Option<u32>,
+    /// Sum of all values except stale markers in time order, as [`Sum`] adds them up. `None` in segments
+    /// of version 1.
+    pub sum: Option<f64>,
+    /// The last value, which can be a stale marker. `None` in segments of version 1.
+    pub last: Option<f64>,
 }
 
 impl BlockStats {
-    /// Describes a block, or returns `None` if it is not one the writer would produce.
-    pub(crate) fn of(timestamps: &[i64], values: &[f64]) -> Option<Self> {
+    /// Describes a block except for its sum, or returns `None` if it is not one the writer would
+    /// produce.
+    fn without_sum(timestamps: &[i64], values: &[f64]) -> Option<Self> {
         if timestamps.len() > MAX_BLOCK_POINTS
             || timestamps.len() != values.len()
             || !timestamps.is_sorted_by(|earlier, later| earlier < later)
@@ -39,29 +49,55 @@ impl BlockStats {
             return None;
         }
         let numbers = || values.iter().copied().filter(|value| !value.is_nan());
+        let markers = values.iter().filter(|value| is_stale_marker(**value));
         Some(Self {
             start: *timestamps.first()?,
             end: *timestamps.last()?,
             count: u32::try_from(timestamps.len()).ok()?,
             min: numbers().min_by(f64::total_cmp).unwrap_or(NO_NUMBERS),
             max: numbers().max_by(f64::total_cmp).unwrap_or(NO_NUMBERS),
+            markers: u32::try_from(markers.count()).ok(),
+            sum: None,
+            last: values.last().copied(),
         })
     }
 
-    /// Compares every field exactly. Unlike `==` on floats, NaN equals itself and `-0.0` does not
-    /// equal `0.0`.
-    pub(crate) fn same_as(&self, other: &Self) -> bool {
-        let key = |stats: &Self| {
-            (
-                stats.start,
-                stats.end,
-                stats.count,
-                stats.min.to_bits(),
-                stats.max.to_bits(),
-            )
-        };
-        key(self) == key(other)
+    /// Describes a block, or returns `None` if it is not one the writer would produce.
+    pub(crate) fn of(timestamps: &[i64], values: &[f64]) -> Option<Self> {
+        Some(Self {
+            sum: Some(sum_of(values)),
+            ..Self::without_sum(timestamps, values)?
+        })
     }
+
+    /// Returns whether these are the statistics of a block, as far as they are known. Every bit counts:
+    /// NaN equals itself, and `-0.0` does not equal `0.0`.
+    ///
+    /// Comparing the sum is optional, because adding up the values takes time.
+    pub(crate) fn describe(&self, timestamps: &[i64], values: &[f64], compare_sum: bool) -> bool {
+        let Some(found) = Self::without_sum(timestamps, values) else {
+            return false;
+        };
+        let key = |stats: &Self| {
+            let bounds = [stats.min, stats.max].map(f64::to_bits);
+            (stats.start, stats.end, stats.count, bounds)
+        };
+        let is_last = |last: f64| found.last.map(f64::to_bits) == Some(last.to_bits());
+        key(self) == key(&found)
+            && (self.markers.is_none() || self.markers == found.markers)
+            && self.last.is_none_or(is_last)
+            && (!compare_sum
+                || self
+                    .sum
+                    .is_none_or(|sum| sum.to_bits() == sum_of(values).to_bits()))
+    }
+}
+
+fn sum_of(values: &[f64]) -> f64 {
+    let mut sum = Sum::default();
+    let is_value = |value: &f64| !is_stale_marker(*value);
+    sum.extend(values.iter().copied().filter(is_value));
+    sum.value()
 }
 
 /// Index entry of one series.
@@ -73,18 +109,99 @@ pub struct SeriesEntry {
     pub blocks: Vec<BlockEntry>,
 }
 
-/// Index entry of one block.
-#[derive(Debug)]
+/// Index entry of one block. A segment can have millions, so the fields take as little space as possible.
+#[derive(Clone, Debug)]
 pub struct BlockEntry {
-    pub stats: BlockStats,
-    /// Byte positions in the file. Not stored, since blocks follow each other without gaps.
-    pub bytes: Range<u64>,
-    /// Length of the timestamp column. The value column takes the rest of the block.
+    start: i64,
+    end: i64,
+    min: f64,
+    max: f64,
+    /// Meaningless in version 1, like `last` and `markers`.
+    sum: f64,
+    last: f64,
+    /// Where the block is in the file. Not stored, since blocks follow each other without gaps.
+    offset: u64,
+    /// Both are at most [`MAX_BLOCK_POINTS`].
+    count: u16,
+    markers: u16,
     pub timestamps_len: u32,
-    pub checksum: u32,
+    pub values_len: u32,
+    pub checksums: Checksums,
 }
 
-/// Appends the entry of one series to an index.
+/// How to tell that a block is intact.
+#[derive(Clone, Copy, Debug)]
+pub enum Checksums {
+    /// Version 1 has one for both columns.
+    Block(u32),
+    /// Version 2 has one for each.
+    Columns { timestamps: u32, values: u32 },
+}
+
+impl BlockEntry {
+    /// Describes a block at a position in the file. The statistics are complete if the version of the
+    /// checksums has all of them.
+    pub fn new(
+        stats: &BlockStats,
+        offset: u64,
+        timestamps_len: u32,
+        values_len: u32,
+        checksums: Checksums,
+    ) -> Self {
+        // A number that is too large stays so, and [`check_order`] refuses it.
+        let narrow = |number: u32| u16::try_from(number).unwrap_or(u16::MAX);
+        Self {
+            start: stats.start,
+            end: stats.end,
+            min: stats.min,
+            max: stats.max,
+            sum: stats.sum.unwrap_or(NO_NUMBERS),
+            last: stats.last.unwrap_or(NO_NUMBERS),
+            offset,
+            count: narrow(stats.count),
+            markers: narrow(stats.markers.unwrap_or(0)),
+            timestamps_len,
+            values_len,
+            checksums,
+        }
+    }
+
+    pub fn stats(&self) -> BlockStats {
+        let is_complete = matches!(self.checksums, Checksums::Columns { .. });
+        BlockStats {
+            start: self.start,
+            end: self.end,
+            count: self.count(),
+            min: self.min,
+            max: self.max,
+            markers: is_complete.then_some(self.markers.into()),
+            sum: is_complete.then_some(self.sum),
+            last: is_complete.then_some(self.last),
+        }
+    }
+
+    pub const fn start(&self) -> i64 {
+        self.start
+    }
+
+    pub const fn end(&self) -> i64 {
+        self.end
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count.into()
+    }
+
+    /// Byte positions in the file.
+    pub fn bytes(&self) -> Range<u64> {
+        // The offset was checked to leave room for the lengths.
+        let len = u64::from(self.timestamps_len) + u64::from(self.values_len);
+        self.offset..self.offset + len
+    }
+}
+
+/// Appends the entry of one series to an index of version 1. Only copies of segments that have this version still
+/// need it.
 ///
 /// Returns `None` if a length does not fit its field.
 pub fn encode_series(index: &mut Vec<u8>, series: &SeriesEntry) -> Option<()> {
@@ -96,15 +213,17 @@ pub fn encode_series(index: &mut Vec<u8>, series: &SeriesEntry) -> Option<()> {
     }
     index.extend_from_slice(&u32::try_from(series.blocks.len()).ok()?.to_le_bytes());
     for block in &series.blocks {
-        let values_len = block.bytes.end - block.bytes.start - u64::from(block.timestamps_len);
-        index.extend_from_slice(&block.stats.start.to_le_bytes());
-        index.extend_from_slice(&block.stats.end.to_le_bytes());
-        index.extend_from_slice(&block.stats.count.to_le_bytes());
-        index.extend_from_slice(&block.stats.min.to_bits().to_le_bytes());
-        index.extend_from_slice(&block.stats.max.to_bits().to_le_bytes());
+        let Checksums::Block(checksum) = block.checksums else {
+            return None;
+        };
+        index.extend_from_slice(&block.start.to_le_bytes());
+        index.extend_from_slice(&block.end.to_le_bytes());
+        index.extend_from_slice(&block.count().to_le_bytes());
+        index.extend_from_slice(&block.min.to_bits().to_le_bytes());
+        index.extend_from_slice(&block.max.to_bits().to_le_bytes());
         index.extend_from_slice(&block.timestamps_len.to_le_bytes());
-        index.extend_from_slice(&u32::try_from(values_len).ok()?.to_le_bytes());
-        index.extend_from_slice(&block.checksum.to_le_bytes());
+        index.extend_from_slice(&block.values_len.to_le_bytes());
+        index.extend_from_slice(&checksum.to_le_bytes());
     }
     Some(())
 }
@@ -120,7 +239,21 @@ fn encode_len(index: &mut Vec<u8>, len: usize) -> Option<()> {
     Some(())
 }
 
-/// Decodes a whole index whose blocks must fill the file from the header up to `blocks_end`.
+/// Checks whether a block with these statistics can follow another one of the same series.
+pub fn check_order(previous: Option<&BlockEntry>, next: &BlockStats) -> Result<(), &'static str> {
+    if next.count == 0 || next.count as usize > MAX_BLOCK_POINTS {
+        return Err("a block has an invalid number of points");
+    }
+    if next.markers.is_some_and(|markers| markers > next.count) {
+        return Err("a block has more markers than points");
+    }
+    if next.start > next.end || previous.is_some_and(|previous| previous.end >= next.start) {
+        return Err("block times are out of order");
+    }
+    Ok(())
+}
+
+/// Decodes a whole index of version 1 whose blocks must fill the file from the header up to `blocks_end`.
 ///
 /// `share` is called with each key, and returns the one to keep.
 ///
@@ -186,28 +319,17 @@ fn decode_blocks(
             count: reader.u32()?,
             min: f64::from_bits(reader.u64()?),
             max: f64::from_bits(reader.u64()?),
+            markers: None,
+            sum: None,
+            last: None,
         };
-        let timestamps_len = reader.u32()?;
-        let values_len = reader.u32()?;
-        let checksum = reader.u32()?;
-        if stats.count == 0 || stats.count as usize > MAX_BLOCK_POINTS {
-            return Err("a block has an invalid number of points");
-        }
-        let follows = blocks
-            .last()
-            .is_none_or(|previous| previous.stats.end < stats.start);
-        if stats.start > stats.end || !follows {
-            return Err("block times are out of order");
-        }
+        let (timestamps_len, values_len) = (reader.u32()?, reader.u32()?);
+        let checksums = Checksums::Block(reader.u32()?);
+        check_order(blocks.last(), &stats)?;
+        let block = BlockEntry::new(&stats, *offset, timestamps_len, values_len, checksums);
         // Cannot overflow: a 4 GiB index describes fewer than 2^27 blocks of at most 2^33 bytes.
-        let end = *offset + u64::from(timestamps_len) + u64::from(values_len);
-        blocks.push(BlockEntry {
-            stats,
-            bytes: *offset..end,
-            timestamps_len,
-            checksum,
-        });
-        *offset = end;
+        *offset = block.bytes().end;
+        blocks.push(block);
     }
     Ok(blocks)
 }

@@ -28,6 +28,7 @@ Copy [the template](template.md) to the next number.
 - [0011: Seeing what a database contains](0011-listing-names.md)
 - [0012: Full and slow disks](0012-full-and-slow-disks.md)
 - [0013: Deleting points and series](0013-deleting-points.md)
+- [0014: Segment format, version 2](0014-segment-format-2.md)
 - [0015: Write and query over HTTP](0015-http.md)
 - [0016: Longer names and labels](0016-longer-names-and-labels.md)
 - [0017: Receive data from Prometheus](0017-receive-data-from-prometheus.md)

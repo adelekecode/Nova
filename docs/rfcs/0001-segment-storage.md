@@ -58,12 +58,15 @@ Segments and manifests start with the same 12 bytes. This layout is fixed for al
 | Offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 4 | Magic: `NVSG` for a segment, `NVMF` for a manifest |
-| 4 | 4 | Format version, `u32`, currently 1 for both |
+| 4 | 4 | Format version, `u32`: 1 for manifests, and 1 or 2 for segments |
 | 8 | 4 | Checksum of bytes 0 to 7 |
 
 The checksum distinguishes a damaged version number from a file written by a newer release.
 
 ### Segment
+
+This is version 1, which Nova still reads. [RFC 0014](0014-segment-format-2.md) describes version 2, which it writes.
+Blocks and columns are the same in both.
 
 ```text
 header | blocks | index | footer

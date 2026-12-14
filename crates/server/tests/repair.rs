@@ -126,10 +126,15 @@ fn database_with_damaged_segment() -> (TempDir, PathBuf) {
     }
     drop(engine);
 
-    let path = list_segments(directory.path()).unwrap()[1].path.clone();
+    let newest = list_segments(directory.path()).unwrap().swap_remove(1);
+    let segment = newest.segment.unwrap();
+    // Series are sorted, so the first block belongs to `cpu`.
+    let series = segment.series().next().unwrap();
+    let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+    let position = usize::try_from(block.file_range().start).unwrap();
+    let path = newest.path;
     let mut contents = fs::read(&path).unwrap();
-    // The first block follows the 12-byte header. Series are sorted, so it belongs to `cpu`.
-    contents[14] ^= 1;
+    contents[position] ^= 1;
     fs::write(&path, contents).unwrap();
     (directory, path)
 }
@@ -300,9 +305,9 @@ fn segments_that_may_be_intact_are_not_called_damaged() {
         assert_eq!(repair.status.code(), Some(1));
     };
 
-    // Version 2, with the checksum of the header.
+    // Version 3, with the checksum of the header.
     let mut contents = fs::read(&path).unwrap();
-    let header = [b'N', b'V', b'S', b'G', 2, 0, 0, 0, 0xb0, 0xe5, 0xf0, 0xd3];
+    let header = [b'N', b'V', b'S', b'G', 3, 0, 0, 0, 0xd5, 0x82, 0x4c, 0x6b];
     contents[..12].copy_from_slice(&header);
     fs::write(&path, &contents).unwrap();
     check("Newer version   It can't be repaired");

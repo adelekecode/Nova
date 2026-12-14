@@ -1,44 +1,8 @@
 //! Arithmetic of the aggregate functions.
 
-use nova_types::Point;
+use nova_types::{Point, Sum};
 
 use crate::{Function, QueryError, merge::Piece};
-
-/// A sum that also tracks the rounding errors of its additions (Neumaier's algorithm).
-#[derive(Clone, Copy, Default)]
-pub struct Sum {
-    total: f64,
-    correction: f64,
-}
-
-impl Sum {
-    const fn of(value: f64) -> Self {
-        Self {
-            total: value,
-            correction: 0.0,
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        let total = self.total + other.total;
-        let error = if self.total.abs() >= other.total.abs() {
-            (self.total - total) + other.total
-        } else {
-            (other.total - total) + self.total
-        };
-        self.total = total;
-        self.correction += error + other.correction;
-    }
-
-    pub fn value(self) -> f64 {
-        // Once the total is infinite or NaN, the correction is meaningless.
-        if self.total.is_finite() {
-            self.total + self.correction
-        } else {
-            self.total
-        }
-    }
-}
 
 /// Everything needed to compute any function except a rate.
 #[derive(Clone, Copy)]

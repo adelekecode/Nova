@@ -53,7 +53,7 @@ fuzz_target!(|input: &[u8]| {
         .collect();
     for (position, name) in names.iter().take(MAX_FILES).enumerate() {
         if position != absent {
-            fs::write(name, layout::assemble(&[], &[])).expect("write a segment");
+            fs::write(name, layout::segment(1, &[], &layout::PLAIN)).expect("write a segment");
         }
     }
     if let Some(absent) = names.get(absent.min(MAX_FILES)) {

@@ -254,9 +254,11 @@ impl<'a> Source for Reader<'a> {
                     statistics: Some(Statistics {
                         min: stats.min,
                         max: stats.max,
-                        sum: None,
+                        // Segments of version 1 have neither, so their blocks are read. The sum leaves
+                        // out stale markers, but to a query they are values like any other NaN.
+                        sum: stats.sum.filter(|_| stats.markers == Some(0)),
                         first_value: None,
-                        last_value: None,
+                        last_value: stats.last,
                     }),
                 }
             }));

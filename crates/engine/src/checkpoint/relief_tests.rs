@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -19,7 +19,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{
     Stage,
-    tests::{assert_keys_are_shared, copy_at_one_moment, hook, wait_until_idle},
+    tests::{assert_keys_are_shared, copy_at_one_moment, damage_block, hook, wait_until_idle},
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
@@ -634,9 +634,7 @@ fn a_damaged_segment_stays_where_it_is() {
         rounds += 1;
     }
     let first = engine.shared.read_memory().disk()[0].path().to_owned();
-    let mut bytes = fs::read(&first).unwrap();
-    bytes[14] ^= 1;
-    fs::write(&first, bytes).unwrap();
+    damage_block(&first, 0);
 
     for round in rounds..60 * ROUNDS {
         write_round(&engine, SERIES, round).unwrap();

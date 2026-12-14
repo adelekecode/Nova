@@ -23,6 +23,7 @@ pub use block::{MAX_BLOCK_BYTES, compress_block, decompress_block};
 pub use dictionary::{MAX_STRING_BYTES, MAX_STRINGS, decode_strings, encode_strings};
 pub use timestamps::{TimestampCodec, decode_timestamps_into};
 pub use values::{ValueCodec, decode_values_into};
+pub use varint::{read as read_varint, write as write_varint};
 
 /// Most points one column can hold, which bounds how much memory decoding can use.
 pub const MAX_COLUMN_POINTS: usize = 65_536;

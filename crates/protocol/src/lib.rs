@@ -158,7 +158,9 @@ impl From<InvalidSeries> for ParseError {
     fn from(error: InvalidSeries) -> Self {
         match error {
             InvalidSeries::Metric(_) => Self::InvalidMetric,
-            InvalidSeries::Syntax | InvalidSeries::Labels(_) => Self::InvalidLabels(error),
+            InvalidSeries::Syntax | InvalidSeries::Labels(_) | InvalidSeries::TooLong => {
+                Self::InvalidLabels(error)
+            }
         }
     }
 }

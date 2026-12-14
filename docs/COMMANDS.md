@@ -55,6 +55,13 @@ Conditions compare a label with a value (`=`, `!=`), compare its whole value wit
   second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
 
+**The last digits of `SUM` and `AVG` can change**, because Nova adds up large amounts of data in parts, and these parts
+change when it moves points to disk or merges files. Stored points never change, and `MIN`, `MAX`, and `COUNT` are always
+exact. So are sums of whole numbers below about 9 × 10^15. For other sums, about 15 digits stay the same if all
+values are positive or all are negative. If large positive and negative values nearly cancel out, what is left is small,
+and the difference can be visible in it. It is at most 3 × 2^-52, or 7 × 10^-16, times the sum of all values without
+their signs.
+
 The response is `SERIES <count>`, and then for each series its key, its number of points, and that many
 timestamps and values, all separated by spaces:
 
