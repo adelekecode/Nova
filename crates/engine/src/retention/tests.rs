@@ -1055,6 +1055,95 @@ fn a_limit_applies_to_points_that_were_written_while_it_was_stored() {
     assert_eq!(read(&engine, "cpu").len(), 4);
 }
 
+/// Points wait in memory because the disk is full, and a segment on it has expired as a whole.
+#[test]
+fn whole_segments_are_deleted_while_points_cannot_be_moved_to_disk() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let is_full = Arc::new(AtomicBool::new(false));
+    let full = Arc::clone(&is_full);
+    let engine = setup.open_with(directory.path(), move |stage| match stage {
+        Stage::SegmentWritten | Stage::Merging if full.load(Ordering::SeqCst) => {
+            Err(io::Error::other("disk full"))
+        }
+        _ => Ok(()),
+    });
+    write(&engine, "whole", (0..4).map(|point| START + point));
+    write(
+        &engine,
+        "partly",
+        [START, START + 1, START + 3 * DAY, START + 3 * DAY + 1],
+    );
+    wait_until("segments", || engine.disk_segment_count() == 2);
+    is_full.store(true, Ordering::SeqCst);
+    write(&engine, "new", (0..4).map(|point| START + 3 * DAY + point));
+    wait_until("the failure", || {
+        engine.status().checkpoint_failure.is_some()
+    });
+    setup.clock.advance(3 * DAY);
+    wait_until("the deletion", || engine.disk_segment_count() == 1);
+    assert_eq!(engine.status().sealed_segments, 1);
+    // Writing a segment again needs room that isn't there, and moving points has to be tried first.
+    assert_eq!(engine.metrics().merge_failures.get(), 0);
+    is_full.store(false, Ordering::SeqCst);
+    wait_until("the rest", || engine.metrics().expired_points.get() == 6);
+    assert_eq!(engine.status().checkpoint_failure, None);
+    assert!(!engine.has_series(&key("whole")));
+    drop(engine);
+    let engine = setup.open(directory.path());
+    assert_eq!(read(&engine, "partly").len(), 2);
+    assert_eq!(read(&engine, "new").len(), 4);
+}
+
+/// The removal of expired points stops because points can't be moved to disk. That has to be tried again before
+/// anything is merged, since writes are refused until then if memory is full.
+#[test]
+fn a_failed_checkpoint_is_repeated_before_merging() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let step = Arc::new(AtomicUsize::new(0));
+    let next = Arc::new(Mutex::new(None));
+    let (at, seen) = (Arc::clone(&step), Arc::clone(&next));
+    let engine = setup.open_with(directory.path(), move |stage| {
+        match (at.load(Ordering::SeqCst), stage) {
+            // The first segment that is written again waits for points in memory.
+            (1, Stage::Merging) => {
+                at.store(2, Ordering::SeqCst);
+                wait_until("points", || at.load(Ordering::SeqCst) == 3);
+            }
+            (3, Stage::SegmentWritten) => at.store(4, Ordering::SeqCst),
+            (4, Stage::SegmentWritten) => {
+                at.store(5, Ordering::SeqCst);
+                return Err(io::Error::other("disk full"));
+            }
+            (5, stage) => {
+                seen.lock().unwrap().get_or_insert(stage);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    // Most points in each segment expire before the last one.
+    let write_segment = || {
+        for (series, hours) in [("a", -23), ("b", -23), ("c", -23), ("d", 2)] {
+            write(&engine, series, [START + hours * HOUR]);
+        }
+    };
+    for _ in 0..FAN_OUT - 1 {
+        write_segment();
+    }
+    wait_until("segments", || engine.disk_segment_count() == FAN_OUT - 1);
+    step.store(1, Ordering::SeqCst);
+    setup.clock.advance(2 * HOUR);
+    wait_until("a removal", || step.load(Ordering::SeqCst) == 2);
+    // The first one is moved to disk, where there are then enough for a merge. The second one fails.
+    write_segment();
+    write_segment();
+    step.store(3, Ordering::SeqCst);
+    wait_until("the next attempt", || next.lock().unwrap().is_some());
+    assert_eq!(*next.lock().unwrap(), Some(Stage::SegmentWritten));
+}
+
 /// A limit is raised, or the clock corrected, while the removal that relied on it is running.
 #[test]
 fn points_stay_if_the_limit_or_the_clock_changes_during_their_removal() {

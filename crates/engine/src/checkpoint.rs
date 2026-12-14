@@ -341,7 +341,9 @@ impl Checkpointer {
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {
             let is_merge_due = self.merge_at.is_none_or(|time| time <= Instant::now());
-            if self.try_checkpoint() && is_merge_due {
+            self.try_checkpoint();
+            // Also after a failure. Deleting expired segments can make the room that was missing.
+            if is_merge_due {
                 self.try_merge();
             }
         }
@@ -356,6 +358,12 @@ impl Checkpointer {
         // After a failure, looking for expired points has to wait as well.
         let next = self.merge_at.or(expiry_at);
         next.map_or(Wait::Request, Wait::RequestUntil)
+    }
+
+    /// Returns whether the last attempt to move points to disk failed. Nothing but a short deletion may then
+    /// delay the next one, because writes can be refused until it succeeds.
+    const fn is_failing(&self) -> bool {
+        self.checkpoint_retry.delay.is_some()
     }
 
     /// Moves sealed segments to disk. Returns whether that succeeded.
@@ -376,7 +384,7 @@ impl Checkpointer {
     }
 
     /// Removes expired points, and merges segments until there are few enough. A failure never affects
-    /// writes.
+    /// writes. While points can't be moved to disk, this only deletes segments that have expired as a whole.
     fn try_merge(&mut self) {
         // An earlier attempt may have stopped before this.
         let result = self.use_merged().and_then(|()| self.merge_segments());
@@ -386,7 +394,7 @@ impl Checkpointer {
             self.shared.lock_failures().merge = Some(error.to_string());
             warn!(%error, ?retry, "failed to merge segments or to remove expired points");
             self.merge_at = Some(Instant::now() + retry);
-        } else {
+        } else if !self.is_failing() {
             self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
             self.merge_at = None;
@@ -508,6 +516,8 @@ impl Checkpointer {
             let segments = self.store.segments().to_vec();
             for segment in &segments {
                 if plan.measure(segment) && !self.let_checkpoint_run() {
+                    // The next attempt goes on at once.
+                    self.expiry_at = Instant::now();
                     return Ok(());
                 }
             }
@@ -527,6 +537,9 @@ impl Checkpointer {
                 self.use_merged()?;
                 continue;
             }
+            if self.is_failing() {
+                break;
+            }
             let Some(position) = plan.next_rewrite(&segments, &blocked) else {
                 break;
             };
@@ -539,7 +552,10 @@ impl Checkpointer {
             };
             match self.merge_or_skip(vec![input], &keep) {
                 Ok(true) => blocked.extend(self.damaged.iter().cloned()),
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    self.expiry_at = Instant::now();
+                    return Ok(());
+                }
                 // What was written has to be used or given up first.
                 Err(error) if self.merged.is_some() => return Err(error),
                 Err(error) => {
@@ -559,10 +575,11 @@ impl Checkpointer {
     }
 
     /// Moves points to disk if writes may be waiting for that. Returns false if the caller has to stop,
-    /// because that failed or the engine closes.
+    /// because that failed or the engine closes. After a failure, this doesn't try again.
     fn let_checkpoint_run(&mut self) -> bool {
         let signals = &self.shared.signals;
-        !signals.is_stopping() && (!signals.take_request() || self.try_checkpoint())
+        !signals.is_stopping()
+            && (self.is_failing() || !signals.take_request() || self.try_checkpoint())
     }
 
     /// Moves points to disk that have been in memory for long.
@@ -608,7 +625,8 @@ impl Checkpointer {
                     segment.file_bytes()
                 }
             });
-            let Some(range) = next_merge(&sizes.collect::<Vec<_>>()) else {
+            let next = next_merge(&sizes.collect::<Vec<_>>());
+            let Some(range) = next.filter(|_| !self.is_failing()) else {
                 if removed.is_err() {
                     // The next attempt after a failure includes this.
                     self.expiry_at = Instant::now();
@@ -768,12 +786,9 @@ impl Checkpointer {
         keys.sort_unstable();
         keys.dedup();
         for keys in keys.chunks(KEYS_PER_LOCK) {
-            if self.shared.signals.is_stopping() {
+            if !self.let_checkpoint_run() && self.shared.signals.is_stopping() {
                 // They are missing anyway when the database is opened again.
                 return;
-            }
-            if self.shared.signals.take_request() {
-                self.try_checkpoint();
             }
             // Including segments that aren't in the manifest yet. Only this thread moves points to disk,
             // so there can't be any new ones until they are removed.
