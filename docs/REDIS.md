@@ -92,6 +92,10 @@ A pipeline sends many commands without waiting for each answer, and is **the fas
 its commands in order, but not as a whole: others can read and write in between, and an error in one of them doesn't
 stop the rest.
 
+Most libraries only read the answers after they have sent the whole pipeline. Nova keeps up to 16 MiB of answers for
+them. **Keep the answers to one pipeline below that**, or the client and Nova wait for each other until Nova closes the
+connection after 60 seconds. Answers to writes are so short that this takes more than a million of them.
+
 Some clients add `MULTI` and `EXEC` to every pipeline unless you tell them not to. Nova refuses both, so that you get an
 error for one of them. **The commands in between are carried out anyway**, one by one.
 

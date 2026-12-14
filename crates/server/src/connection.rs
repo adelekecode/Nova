@@ -26,7 +26,7 @@ use tokio::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::watch,
+    sync::{Notify, Semaphore, SemaphorePermit, watch},
     time::{self, sleep_until, timeout},
 };
 
@@ -66,25 +66,57 @@ const MAX_WRONG_PASSWORDS: u32 = 3;
 
 /// How many bytes of answers can wait in this way for all clients together, without the first
 /// [`MAX_OUTPUT_BYTES`] of each.
-const MAX_TOTAL_UNSENT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TOTAL_UNSENT_BYTES: usize = if cfg!(test) {
+    2 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
 
-/// How many bytes of answers wait for clients that don't take them, without the first few of each.
-#[derive(Debug, Default)]
-pub struct Unsent(AtomicUsize);
+/// The memory for answers that clients don't take yet, without the first few bytes of each.
+#[derive(Debug)]
+pub struct Unsent {
+    bytes: AtomicUsize,
+    /// Wakes connections that wait for room.
+    freed: Notify,
+    /// Lets one connection at a time go on without room.
+    turn: Semaphore,
+}
+
+impl Default for Unsent {
+    fn default() -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            freed: Notify::new(),
+            turn: Semaphore::new(1),
+        }
+    }
+}
+
+impl Unsent {
+    fn free(&self, bytes: usize) {
+        if bytes > 0 {
+            self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.freed.notify_waiters();
+        }
+    }
+}
 
 /// The part of one connection.
 struct Reservation<'a> {
     total: &'a Unsent,
     bytes: usize,
+    /// Set while more answers wait than there is room for.
+    turn: Option<SemaphorePermit<'a>>,
 }
 
 impl Reservation<'_> {
-    /// Changes the size of this part. Returns false, and changes nothing, if there would be too many in all.
+    /// Changes the size of this part, which ends the turn. Returns false, and changes nothing, if there would be
+    /// too many bytes in all.
     fn resize(&mut self, bytes: usize) -> bool {
-        let total = &self.total.0;
         if bytes <= self.bytes {
-            total.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            self.total.free(self.bytes - bytes);
         } else {
+            let total = &self.total.bytes;
             let more = bytes - self.bytes;
             let add = |total: usize| {
                 let total = total.checked_add(more)?;
@@ -96,13 +128,14 @@ impl Reservation<'_> {
             }
         }
         self.bytes = bytes;
+        self.turn = None;
         true
     }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.total.0.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.total.free(self.bytes);
     }
 }
 
@@ -141,6 +174,7 @@ pub async fn serve(
         reservation: Reservation {
             total: &services.unsent,
             bytes: 0,
+            turn: None,
         },
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         guest: None,
@@ -303,9 +337,54 @@ impl<'a> Session<'a> {
             if self.guest.is_some() && self.unsent() >= MAX_GUEST_UNSENT_BYTES {
                 return Ok(true);
             }
-            let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
-            if self.unsent() >= MAX_UNSENT_BYTES || !self.reservation.resize(waiting) {
+            if self.unsent() >= MAX_UNSENT_BYTES {
                 self.send().await?;
+            } else if !self.reserve() && self.reservation.turn.is_none() {
+                if self.guest.is_some() {
+                    self.send().await?;
+                } else {
+                    self.wait_for_room().await?;
+                }
+            }
+        }
+    }
+
+    /// Counts the answers that wait for the client. Returns false if there is no room for them.
+    fn reserve(&mut self) -> bool {
+        let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
+        self.reservation.resize(waiting)
+    }
+
+    /// Waits until there is room for the answers that wait for the client, or until it is the turn of this
+    /// connection to go on without.
+    ///
+    /// Waiting for the client isn't enough. It may only read after it has sent everything, as all others may
+    /// that take the room. With the turn, one of them can always finish, and then makes room for the next.
+    async fn wait_for_room(&mut self) -> anyhow::Result<()> {
+        let total = self.reservation.total;
+        let stall_timeout = self.limits.client_idle_timeout;
+        let turn = total.turn.acquire();
+        tokio::pin!(turn);
+        let mut until = time::Instant::now() + stall_timeout;
+        loop {
+            // It notices everything that is freed from here on.
+            let freed = total.freed.notified();
+            let before = self.unsent();
+            self.send_some()?;
+            if self.reserve() {
+                return Ok(());
+            }
+            if self.unsent() < before {
+                until = time::Instant::now() + stall_timeout;
+            }
+            tokio::select! {
+                turn = &mut turn => {
+                    self.reservation.turn = Some(turn?);
+                    return Ok(());
+                }
+                () = freed => {}
+                ready = self.writer.writable() => ready?,
+                () = sleep_until(until) => return Err(stalled(stall_timeout)),
             }
         }
     }
@@ -756,9 +835,8 @@ impl<'a> Session<'a> {
             }
         }
         self.forget_sent();
-        let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
-        // This only gives something back. Asking for more is up to the caller, who can wait.
-        self.reservation.resize(waiting.min(self.reservation.bytes));
+        // If there isn't room for more, the caller has to wait for it.
+        self.reserve();
         Ok(())
     }
 
@@ -919,7 +997,19 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
+    use std::{future, sync::Arc, time::Duration};
+
+    use nova_engine::Engine;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket},
+        task::JoinSet,
+        time::timeout,
+    };
+
     use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent};
+    use crate::{ServerLimits, serve_with_limits_until_shutdown};
 
     #[test]
     fn answers_for_all_clients_share_one_limit() {
@@ -927,18 +1017,64 @@ mod tests {
         let reservation = || Reservation {
             total: &total,
             bytes: 0,
+            turn: None,
         };
         let (mut first, mut second) = (reservation(), reservation());
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES - 10));
         assert!(second.resize(10));
+        second.turn = Some(total.turn.try_acquire().unwrap());
         assert!(!second.resize(11));
+        assert!(total.turn.try_acquire().is_err());
         // What was refused changes nothing, and what is given back can be used by others.
         assert!(first.resize(5));
         assert!(second.resize(MAX_TOTAL_UNSENT_BYTES - 5));
+        assert!(total.turn.try_acquire().is_ok(), "the turn is over");
         assert!(!first.resize(usize::MAX));
         drop(second);
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES));
         drop(first);
         assert!(reservation().resize(MAX_TOTAL_UNSENT_BYTES));
+    }
+
+    /// All of them send everything before they read, and their answers need far more than the limit.
+    #[tokio::test]
+    async fn clients_that_read_late_do_not_wait_for_each_other() {
+        const CLIENTS: usize = 8;
+        const REQUESTS: usize = 2_000;
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            client_idle_timeout: Duration::from_secs(10),
+            ..ServerLimits::default()
+        };
+        tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            engine,
+            limits,
+            future::pending(),
+        ));
+
+        let message = "x".repeat(4096);
+        let request = format!("*2\r\n$4\r\nPING\r\n$4096\r\n{message}\r\n").repeat(REQUESTS);
+        let answers: Arc<str> = format!("$4096\r\n{message}\r\n").repeat(REQUESTS).into();
+        let request: Arc<str> = request.into();
+        let mut clients = JoinSet::new();
+        for _ in 0..CLIENTS {
+            let (request, answers) = (Arc::clone(&request), Arc::clone(&answers));
+            clients.spawn(async move {
+                let socket = TcpSocket::new_v4().unwrap();
+                // The system keeps less, so that more waits in the server.
+                socket.set_recv_buffer_size(4096).unwrap();
+                let mut stream = socket.connect(address).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut received = vec![0; answers.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert!(received == answers.as_bytes());
+            });
+        }
+        let all = async { while clients.join_next().await.transpose().unwrap().is_some() {} };
+        timeout(Duration::from_secs(60), all).await.unwrap();
     }
 }

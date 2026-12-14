@@ -38,6 +38,9 @@ together. The libraries for Python and Node ask for version 3 by default, and do
 - Any other command waits until the writes before it are visible. Answers have the order of the requests.
 - Up to 16 MiB of answers wait in memory for a client that doesn't read them yet. Most libraries send a whole pipeline
   before they read, and would otherwise wait for a server that waits for them.
+- All clients together can use 128 MiB for this. If that is used up, a connection waits until its client reads, until
+  others make room, or until it is its turn to go on without room, which one connection has at a time. So clients that
+  read late can't all wait for each other.
 
 **Idle connections stay open.** Programs keep connections ready for later, and don't expect them to end. The idle
 timeout now only says which connection can be closed when all places are taken and another client wants to connect.
