@@ -655,6 +655,7 @@ dependencies = [
  "nova-types",
  "nova-wal",
  "proptest",
+ "rustix",
  "tempfile",
  "thiserror",
 ]

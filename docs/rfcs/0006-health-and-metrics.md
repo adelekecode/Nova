@@ -20,7 +20,7 @@ tell a server that is replaying its log from one that hangs.
 
 - Reading or writing data over HTTP.
 - Authentication and encryption, which Milestone 10 covers for all of Nova.
-- Metrics of the operating system, such as processor use and free disk space.
+- Metrics of the operating system, such as processor use.
 
 ## Design
 
@@ -82,6 +82,9 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
+| `nova_log_file_bytes` | gauge | Size of all logs |
+| `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
+| `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |
 | `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, or `merge` |
 
 Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue
@@ -153,5 +156,4 @@ After a kill with 2,100,000 points in the log, the status address answered withi
 
 ## Unresolved questions
 
-- Free disk space, and the size of the logs.
 - Percentiles for each metric name or client, which would need a limit on their number.

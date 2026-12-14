@@ -20,6 +20,7 @@ mod store;
 
 pub use descriptions::{DescriptionFile, StoredDescription, read_descriptions};
 pub use error::{BlockFault, DamagedBlock, StorageError};
+pub use files::{DiskSpace, disk_space};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use merge::SegmentMerge;
 pub use nova_wal::{

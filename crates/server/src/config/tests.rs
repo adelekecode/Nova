@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf, time::Duration};
 
 use clap::Command;
-use nova_engine::{Durability, EngineLimits, IndexLimits, MemoryLimits};
+use nova_engine::{DiskLimits, Durability, EngineLimits, IndexLimits, MemoryLimits};
 use nova_query::Limits;
 use nova_types::Retention;
 
@@ -15,7 +15,7 @@ type Change = fn(&mut ServerConfig);
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
 /// depend on all of this**, so only add to it.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 25] = [
+const SETTINGS: [(&str, &str, &str, Change); 27] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
@@ -26,6 +26,8 @@ const SETTINGS: [(&str, &str, &str, Change); 25] = [
     ("max_unsynced_ms", "1", "2", |config| config.engine.max_unsynced = millis(2)),
     ("retention", "1d", "2s", |config| config.engine.retention = Retention::from_millis(2_000)),
     ("expiry_delay_ms", "1", "2", |config| config.engine.expiry_delay = millis(2)),
+    ("warn_free_disk_bytes", "1", "2", |config| config.engine.disk.warn_free_bytes = Some(2)),
+    ("min_free_disk_bytes", "1", "2", |config| config.engine.disk.min_free_bytes = Some(2)),
     ("max_connections", "1", "2", |config| config.limits.max_connections = 2),
     ("max_request_bytes", "10", "20", |config| config.limits.max_request_bytes = 20),
     ("client_idle_timeout_ms", "1", "2", |config| config.limits.client_idle_timeout = millis(2)),
@@ -131,6 +133,10 @@ fn defaults_stay_the_same() {
             max_unsynced: millis(1_000),
             retention: Retention::FOREVER,
             expiry_delay: millis(600_000),
+            disk: DiskLimits {
+                warn_free_bytes: None,
+                min_free_bytes: None,
+            },
         },
     };
     assert_eq!(load(None, &[], &[]).unwrap(), defaults);
@@ -241,6 +247,26 @@ fn only_numbers_that_are_used_are_checked() {
     let one = ("NOVA_MAX_CONNECTIONS", "1");
     assert!(load(Some("max_connections = 0"), &[one], &[]).is_ok());
     assert!(load(Some("max_connections = -1"), &[one], &[]).is_err());
+}
+
+#[test]
+fn a_disk_never_reaches_its_lower_limit_before_the_warning() {
+    let found = |warn: u64, min: u64| {
+        let (warn, min) = (warn.to_string(), min.to_string());
+        let min = ("NOVA_MIN_FREE_DISK_BYTES", &*min);
+        load(None, &[min], &["--warn-free-disk-bytes", &warn]).map(|config| config.engine.disk)
+    };
+    for (warn, min) in [(2, 1), (1, 1), (0, 1), (1, 0)] {
+        let expected = DiskLimits {
+            warn_free_bytes: Some(warn),
+            min_free_bytes: Some(min),
+        };
+        assert_eq!(found(warn, min).unwrap(), expected);
+    }
+    assert_eq!(
+        found(1, 2).unwrap_err().to_string(),
+        "--warn-free-disk-bytes must be at least as large as NOVA_MIN_FREE_DISK_BYTES, or 0 for no warning"
+    );
 }
 
 #[test]

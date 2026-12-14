@@ -3,6 +3,7 @@
 mod checkpoint;
 mod descriptions;
 mod discovery;
+mod disk;
 mod durability;
 mod logs;
 mod memory;
@@ -28,6 +29,8 @@ use checkpoint::{Checkpointer, Signals, Stage};
 pub use descriptions::Description;
 use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
+pub use disk::{DiskLimit, DiskLimits, DiskStatus};
+use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
 pub use memory::MemoryLimits;
@@ -75,6 +78,8 @@ pub struct Engine {
     checkpointer: Option<JoinHandle<()>>,
     /// Only runs if writes are acknowledged before they are synchronized.
     syncer: Option<JoinHandle<()>>,
+    /// Missing on systems that don't tell how much space is left.
+    disk: Option<DiskWatch>,
 }
 
 /// What the engine shares with its background threads.
@@ -145,6 +150,8 @@ pub struct EngineOptions {
     /// Reads never return expired points, but they are only deleted once the system's clock and the
     /// limits haven't been changed for this long. Until then, a mistake can be undone.
     pub expiry_delay: Duration,
+    /// When the disk counts as almost full.
+    pub disk: DiskLimits,
 }
 
 impl Default for EngineOptions {
@@ -155,6 +162,7 @@ impl Default for EngineOptions {
             max_unsynced: Duration::from_secs(1),
             retention: Retention::FOREVER,
             expiry_delay: Duration::from_secs(10 * 60),
+            disk: DiskLimits::default(),
         }
     }
 }
@@ -335,6 +343,7 @@ impl Engine {
             max_unsynced,
             retention,
             expiry_delay,
+            disk,
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
@@ -365,6 +374,10 @@ impl Engine {
             None => (0, Wal::create(logs::path(directory, 0))?),
         };
 
+        let watched = directory.to_owned();
+        let disk = DiskWatch::start(disk, disk::PERIOD, move || DiskUse::of(&watched))
+            .map_err(WalError::from)?;
+
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -394,6 +407,7 @@ impl Engine {
             shared,
             checkpointer: Some(checkpointer),
             syncer: None,
+            disk,
         };
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().index.set_limits(limits.series);
@@ -858,6 +872,10 @@ impl Engine {
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
         let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
+        let (disk_status, disk_failure) = match &self.disk {
+            Some(disk) => disk.status(),
+            None => (None, None),
+        };
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         EngineStatus {
@@ -870,11 +888,14 @@ impl Engine {
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
             unsynced_for: self.shared.unsynced_for(),
             is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
-                && self.syncer.as_ref().is_none_or(is_running),
+                && self.syncer.as_ref().is_none_or(is_running)
+                && self.disk.as_ref().is_none_or(DiskWatch::is_running),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
             merge_failure: failures.merge,
+            disk: disk_status,
+            disk_failure,
         }
     }
 

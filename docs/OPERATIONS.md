@@ -122,6 +122,22 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
+### Disk space
+
+Nova looks at the free space of its disk every second, and warns in its log and in `/status`. Alert on `nova_disk_low`:
+
+| Setting | Default | `nova_disk_low` |
+| --- | --- | --- |
+| `warn_free_disk_bytes` | 5 GiB, but at most 15% of the disk | `{limit="warning"}` |
+| `min_free_disk_bytes` | 512 MiB, but at most 5% of the disk | `{limit="minimum"}` |
+
+A warning ends once there is a quarter more space than the limit again. Set a limit to 0 to turn it off. **So far, both only
+warn.** Later versions will refuse writes below `min_free_disk_bytes`, so that Nova keeps enough space to delete
+expired data. Until then, writes fail with `IO` once the disk is full, and reads go on.
+
+To make room, set a shorter [retention](#data-expiry), or delete files that don't belong to Nova. **Don't delete files
+from the data directory.** Merging needs up to 4 GiB for a while, so more than that should always be free.
+
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
 for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
 
@@ -247,6 +263,8 @@ turns the setting on.
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
+| `warn_free_disk_bytes` | `automatic` | a whole number | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
+| `min_free_disk_bytes` | `automatic` | a whole number | Free bytes that should always remain on the disk, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk. So far, going below it only causes another warning. Later versions will refuse writes |
 | `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
 | `max_request_bytes` | `262144` | a whole number of at least 5 | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |

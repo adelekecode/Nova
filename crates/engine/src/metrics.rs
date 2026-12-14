@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use nova_metrics::{Counter, Durations, Sizes, Stopwatch};
 
+use crate::DiskStatus;
+
 /// What an engine counted and timed since it was opened. Replaying logs is not included.
 #[derive(Debug, Default)]
 pub struct EngineMetrics {
@@ -79,6 +81,10 @@ pub struct EngineStatus {
     /// Why segments could not be merged or cleaned of expired points, until that succeeds. Damage to a segment stays here until the
     /// engine is opened again.
     pub merge_failure: Option<String>,
+    /// The space on the disk, unless the system doesn't tell.
+    pub disk: Option<DiskStatus>,
+    /// Why the disk could not be looked at again since then.
+    pub disk_failure: Option<String>,
 }
 
 /// The errors in [`EngineStatus`].

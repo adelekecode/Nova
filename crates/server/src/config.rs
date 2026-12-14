@@ -116,6 +116,19 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.expiry_delay,
         ),
         setting(
+            "warn_free_disk_bytes",
+            "Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most \
+             15% of the disk",
+            |config| &mut config.engine.disk.warn_free_bytes,
+        ),
+        setting(
+            "min_free_disk_bytes",
+            "Free bytes that should always remain on the disk, or 0 for no limit. The default is 512 MiB, but at \
+             most 5% of the disk. So far, going below it only causes another warning. Later versions will refuse \
+             writes",
+            |config| &mut config.engine.disk.min_free_bytes,
+        ),
+        setting(
             "max_connections",
             "Maximum number of concurrently active TCP connections",
             |config| &mut config.limits.max_connections,
@@ -458,7 +471,12 @@ impl<T: Value> Value for Option<T> {
     }
 
     fn show(&self) -> String {
-        self.as_ref().map_or_else(|| "not set".to_owned(), T::show)
+        // Numbers that aren't set are chosen by Nova.
+        let unset = match T::KIND {
+            Kind::Number => "automatic",
+            Kind::Text(_) | Kind::Switch => "not set",
+        };
+        self.as_ref().map_or_else(|| unset.to_owned(), T::show)
     }
 }
 
@@ -506,6 +524,7 @@ pub fn load_config(
         loader.set(setting, text, setting.option());
     }
     loader.check_numbers(&settings);
+    loader.check_disk_limits();
     loader.find_unknown(&settings, variables);
     ensure!(loader.problems.is_empty(), loader.problems.join("\n"));
     Ok((loader.config, loader.warnings))
@@ -594,6 +613,19 @@ impl Loader {
                 self.warnings
                     .push(format!("{origin} is very low: {effect}"));
             }
+        }
+    }
+
+    /// The warning about the disk must not come second.
+    fn check_disk_limits(&mut self) {
+        if let (false, Some(warn), Some(min)) = (
+            self.config.engine.disk.are_ordered(),
+            self.origins.get("warn_free_disk_bytes"),
+            self.origins.get("min_free_disk_bytes"),
+        ) {
+            self.problems.push(format!(
+                "{warn} must be at least as large as {min}, or 0 for no warning"
+            ));
         }
     }
 
