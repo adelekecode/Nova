@@ -47,6 +47,22 @@ impl Queries {
     /// Returns the response to a query. Dropping the future stops the query.
     pub async fn answer(&self, command: QueryCommand, answer: Answer) -> Result<String, Refusal> {
         let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
+        self.run(move |reader| {
+            let started = Instant::now();
+            let result = reader.query(&query)?;
+            Ok(match answer {
+                Answer::Result => write_result(&result.series),
+                Answer::Explanation => explain(&result, started),
+            })
+        })
+        .await
+    }
+
+    /// Runs something that reads much data, when it is its turn. Dropping the future stops its queries.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<T, Refusal> {
         let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
         let permit = timeout(self.limits.timeout, waiting).await;
@@ -60,28 +76,39 @@ impl Queries {
         };
 
         let cancellation = CancelOnDrop(Cancellation::new());
-        let (engine, limits) = (Arc::clone(&self.engine), self.limits);
-        let cancelled = cancellation.0.clone();
-        let monitor = Arc::clone(&self.monitor);
+        let runner = QueryRunner {
+            engine: Arc::clone(&self.engine),
+            limits: self.limits,
+            cancellation: cancellation.0.clone(),
+            monitor: Arc::clone(&self.monitor),
+        };
         let response = task::spawn_blocking(move || {
             // The permit also covers formatting, while there are two copies of the result.
             let _permit = permit;
-            let metrics = &monitor.metrics;
-            let _running = metrics.queries_running.enter();
-            let started = Instant::now();
-            let result = engine
-                .query(&query, &limits, &cancelled)
-                .map_err(|error| Refusal::new(error.code(), error))?;
-            let scanned = result.explain.points_scanned;
-            metrics.query_points_scanned.add(scanned);
-            Ok(match answer {
-                Answer::Result => write_result(&result.series),
-                Answer::Explanation => explain(&result, started),
-            })
+            let _running = runner.monitor.metrics.queries_running.enter();
+            work(&runner)
         });
         response
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    }
+}
+
+/// Runs queries on the thread it is used on.
+pub struct QueryRunner {
+    pub engine: SharedEngine,
+    pub limits: Limits,
+    cancellation: Cancellation,
+    monitor: Arc<Monitor>,
+}
+
+impl QueryRunner {
+    pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
+        let result = self.engine.query(query, &self.limits, &self.cancellation);
+        let result = result.map_err(|error| Refusal::new(error.code(), error))?;
+        let scanned = result.explain.points_scanned;
+        self.monitor.metrics.query_points_scanned.add(scanned);
+        Ok(result)
     }
 }
 

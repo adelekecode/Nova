@@ -76,7 +76,7 @@ fn statistics_suffice<C>(query: &Query, range: TimeRange, info: &ChunkInfo<C>) -
         return false;
     }
     match query.operation() {
-        Operation::Points => false,
+        Operation::Points | Operation::First(_) => false,
         Operation::Last(count) => *count == 1 && statistics.last_value.is_some(),
         Operation::Aggregate(aggregation) => {
             let known = match aggregation.function {

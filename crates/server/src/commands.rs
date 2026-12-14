@@ -8,18 +8,20 @@ use std::{
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
     Command, ParseError, QueryCommand, RetentionCommand, RetentionList, resp::Reply,
-    write_retention_list,
+    timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, SeriesKey};
 use tokio::task;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, queries::Answer,
+    GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION,
+    queries::Answer,
+    timeseries::{WriteAnswer, Writes},
     writer::CommitError,
 };
 
 /// An error response, shown as `ERR <CODE> <message>`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Refusal {
     /// A stable, machine-readable identifier. See each crate's `code()` method.
     pub code: &'static str,
@@ -33,6 +35,11 @@ impl Refusal {
             code,
             message: message.to_string(),
         }
+    }
+
+    /// Returns this as clients of Redis expect it, with the code as the first word.
+    pub fn to_resp(&self) -> String {
+        format!("{} {}", self.code, self.message)
     }
 }
 
@@ -60,6 +67,12 @@ impl From<CommitError> for Refusal {
     }
 }
 
+impl From<TimeSeriesError> for Refusal {
+    fn from(error: TimeSeriesError) -> Self {
+        Self::new("ERR", error)
+    }
+}
+
 /// Separates writes from other commands, because several of them can be stored at once. One that can't be
 /// prepared is refused on its own, so it never affects those it would have been stored with.
 pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
@@ -68,12 +81,12 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
             series,
             timestamp,
             value,
-        } => Prepared::Write(PreparedWrite::point(series, Point::new(timestamp, value))?),
+        } => write(PreparedWrite::point(series, Point::new(timestamp, value))?),
         Command::Batch { writes } => {
             let points = writes.into_iter();
             let points =
                 points.map(|write| (write.series, Point::new(write.timestamp, write.value)));
-            Prepared::Write(PreparedWrite::batch(points)?)
+            write(PreparedWrite::batch(points)?)
         }
         Command::Range { series, start, end } => Prepared::Read(Read::Range { series, start, end }),
         Command::Query(query) => Prepared::Read(Read::Query(query, Answer::Result)),
@@ -84,10 +97,17 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
     })
 }
 
+fn write(write: PreparedWrite) -> Prepared {
+    Prepared::Write(Writes {
+        parts: vec![write],
+        answer: WriteAnswer::Ok,
+    })
+}
+
 /// A command that can be carried out.
 pub enum Prepared {
-    /// Points to store. The answer is `OK`.
-    Write(PreparedWrite),
+    /// Points to store.
+    Write(Writes),
     /// Anything else.
     Read(Read),
 }
@@ -124,21 +144,34 @@ pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusa
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Retention(command) => return execute_retention(command, engine).await,
         Read::Info => {
-            let status = engine.status();
-            format!(
-                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} durability={} retention={} retention_rules={} metrics={} series={} memory_bytes={} segments={} points={}",
-                engine.durability(),
-                engine.default_retention(),
-                engine.retention_rules().len(),
-                status.metrics,
-                status.series,
-                status.memory_bytes,
-                status.disk_segments,
-                status.points
-            )
+            let facts = info(engine);
+            let facts = facts.map(|(name, value)| format!(" {name}={value}"));
+            format!("INFO{}", facts.concat())
         }
     };
     Ok(Reply::Bulk(answer))
+}
+
+/// Returns what is known about the server and its database.
+pub fn info(engine: &Engine) -> [(&'static str, String); 12] {
+    let status = engine.status();
+    [
+        ("version", VERSION.to_owned()),
+        ("git", GIT_SHA.to_owned()),
+        ("rustc", RUSTC_VERSION.to_owned()),
+        ("profile", PROFILE.to_owned()),
+        ("durability", engine.durability().to_string()),
+        ("retention", engine.default_retention().to_string()),
+        (
+            "retention_rules",
+            engine.retention_rules().len().to_string(),
+        ),
+        ("metrics", status.metrics.to_string()),
+        ("series", status.series.to_string()),
+        ("memory_bytes", status.memory_bytes.to_string()),
+        ("segments", status.disk_segments.to_string()),
+        ("points", status.points.to_string()),
+    ]
 }
 
 async fn execute_retention(

@@ -1,6 +1,7 @@
 //! Nova's single-node time-series engine.
 
 mod checkpoint;
+mod descriptions;
 mod durability;
 mod logs;
 mod memory;
@@ -11,6 +12,7 @@ mod retention;
 mod view;
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -19,6 +21,8 @@ use std::{
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use descriptions::Description;
+use descriptions::Descriptions;
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
 pub use memory::MemoryLimits;
@@ -32,7 +36,7 @@ pub use nova_storage::{DamagedRange, LogRepair, LogReport};
 use nova_storage::{
     LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
 };
-use nova_types::{Point, Retention, Selector, SeriesId, SeriesKey};
+use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 use thiserror::Error;
@@ -69,6 +73,7 @@ struct Shared {
     durability: Durability,
     max_unsynced: Duration,
     rules: SharedRules,
+    descriptions: Arc<Descriptions>,
     expiry_delay: Duration,
     opened: Instant,
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
@@ -213,6 +218,18 @@ pub enum EngineError {
     /// There would be too many rules.
     #[error("the limit on retention rules, or on regular expressions in them, is reached")]
     RuleLimit,
+    /// A series was described that exists already.
+    #[error("the series already exists")]
+    SeriesExists,
+    /// The labels that describe a series are malformed.
+    #[error("{0}")]
+    InvalidDescription(InvalidLabels),
+    /// There would be too many descriptions, or they would use too much memory.
+    #[error("the limit on described series is reached, or the description is too long")]
+    DescriptionLimit,
+    /// A stored description is malformed. The message says how.
+    #[error("invalid description of a series: {0}")]
+    StoredDescription(String),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -235,6 +252,10 @@ impl EngineError {
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
+            Self::SeriesExists => "SERIES_EXISTS",
+            Self::InvalidDescription(_) => "INVALID_LABELS",
+            Self::DescriptionLimit => "SERIES_LIMIT",
+            Self::StoredDescription(_) => "CORRUPT",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -301,7 +322,12 @@ impl Engine {
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
-        let rules = SharedRules::load(directory, retention)?;
+        let descriptions = Arc::new(Descriptions::load(
+            directory,
+            limits.series.series,
+            limits.memory.total_bytes / 8,
+        )?);
+        let rules = SharedRules::load(directory, retention, Arc::clone(&descriptions))?;
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
@@ -325,6 +351,7 @@ impl Engine {
             durability,
             max_unsynced,
             rules,
+            descriptions,
             expiry_delay,
             opened: Instant::now(),
             log: Mutex::new(ActiveLog {
@@ -645,6 +672,74 @@ impl Engine {
         // There can be something to remove for the first time.
         self.shared.signals.request();
         Ok(is_changed)
+    }
+
+    /// Creates a series without any points, with labels to find it by and a limit for its points. This is
+    /// durable when it returns, and stays when all points have expired.
+    ///
+    /// Series don't have to be created before points are written to them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::SeriesExists`] if the series was created before, or has points. Other errors
+    /// mean that the labels are invalid, there are too many series, or the description can't be stored.
+    pub fn create_series(
+        &self,
+        series: SeriesKey,
+        description: Description,
+    ) -> Result<(), EngineError> {
+        let could_expire = self.shared.rules.get().can_expire();
+        self.shared
+            .descriptions
+            .add(series, description, |series| {
+                self.shared.read_memory().index.id(series).is_some()
+            })?;
+        if could_expire != self.shared.rules.get().can_expire() {
+            self.shared.signals.request();
+        }
+        Ok(())
+    }
+
+    /// Returns whether a series was created or has points.
+    #[must_use]
+    pub fn has_series(&self, series: &SeriesKey) -> bool {
+        self.shared.descriptions.get(series).is_some()
+            || self.shared.read_memory().index.id(series).is_some()
+    }
+
+    /// Returns how a series was described when it was created, if it was.
+    #[must_use]
+    pub fn description(&self, series: &SeriesKey) -> Option<Arc<Description>> {
+        self.shared.descriptions.get(series)
+    }
+
+    /// Finds the series of any metric that satisfy all filters, with the labels of their keys or of their
+    /// descriptions, in ascending order. Some of them may not have any points.
+    ///
+    /// At least one filter should require a value. Otherwise, nothing is found, because every series would
+    /// have to be looked at.
+    #[must_use]
+    pub fn find_series(&self, filters: &[LabelFilter]) -> Vec<SeriesKey> {
+        let mut smallest: Option<HashSet<Arc<SeriesKey>>> = None;
+        for filter in filters.iter().filter(|filter| filter.requires_value()) {
+            let mut found = HashSet::new();
+            self.shared.descriptions.find(filter, &mut found);
+            let memory = self.shared.read_memory();
+            for value in &filter.values {
+                found.extend(memory.index.with_label(&filter.name, value).cloned());
+            }
+            drop(memory);
+            if smallest.as_ref().is_none_or(|set| found.len() < set.len()) {
+                smallest = Some(found);
+            }
+        }
+        let found = smallest.into_iter().flatten();
+        let mut found: Vec<_> = found
+            .filter(|series| self.shared.descriptions.matches(series, filters))
+            .map(|series| SeriesKey::clone(&series))
+            .collect();
+        found.sort_unstable();
+        found
     }
 
     /// Returns what the engine counted and timed since it was opened.

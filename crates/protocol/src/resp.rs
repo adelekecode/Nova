@@ -25,7 +25,7 @@ pub enum Version {
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum MalformedRequest {
     /// It isn't an array of strings.
-    #[error("expected an array of bulk strings")]
+    #[error("Protocol error: expected an array of bulk strings")]
     Syntax,
     /// It announces more than is allowed.
     #[error("request is too large")]
@@ -53,6 +53,18 @@ pub fn read_request(
     input: &[u8],
     max_bytes: usize,
 ) -> Result<Option<Request<'_>>, MalformedRequest> {
+    // Clients can end a list of commands with an empty line, or send an array that is missing.
+    for empty in [b"\r\n".as_slice(), b"*-1\r\n"] {
+        if input.starts_with(empty) {
+            return Ok(Some(Request {
+                arguments: Vec::new(),
+                length: empty.len(),
+            }));
+        }
+        if !input.is_empty() && input != b"*" && empty.starts_with(input) {
+            return Ok(None);
+        }
+    }
     let mut reader = Reader { input, position: 0 };
     let Some(count) = reader.header(b'*')? else {
         return reader.incomplete(1, max_bytes);
@@ -157,6 +169,8 @@ pub enum Reply {
     Double(f64),
     /// Any text.
     Bulk(String),
+    /// Any bytes, which don't have to be text.
+    Bytes(Vec<u8>),
     /// There is no answer.
     Null,
     /// Several replies.
@@ -173,18 +187,15 @@ impl Reply {
     }
 
     /// Adds this reply to `output` in the given version.
-    pub fn write(&self, version: Version, output: &mut String) {
+    pub fn write(&self, version: Version, output: &mut Vec<u8>) {
         match (self, version) {
             (Self::Simple(text), _) => push_line(output, '+', text),
             (Self::Error(text), _) => push_line(output, '-', text),
             (Self::Integer(number), _) => push_line(output, ':', &number.to_string()),
-            (Self::Bulk(text), _) => {
-                push_line(output, '$', &text.len().to_string());
-                output.push_str(text);
-                output.push_str("\r\n");
-            }
-            (Self::Null, Version::Two) => output.push_str("$-1\r\n"),
-            (Self::Null, Version::Three) => output.push_str("_\r\n"),
+            (Self::Bulk(text), _) => push_bytes(output, text.as_bytes()),
+            (Self::Bytes(bytes), _) => push_bytes(output, bytes),
+            (Self::Null, Version::Two) => output.extend_from_slice(b"$-1\r\n"),
+            (Self::Null, Version::Three) => output.extend_from_slice(b"_\r\n"),
             // As Redis writes values of time series in version 2.
             (Self::Double(value), Version::Two) => push_line(output, '+', &number(*value)),
             (Self::Double(value), Version::Three) => push_line(output, ',', &number(*value)),
@@ -209,14 +220,19 @@ impl Reply {
 }
 
 /// Adds text in a place that ends with the line. Line breaks in it become spaces.
-fn push_line(output: &mut String, kind: char, text: &str) {
-    output.push(kind);
-    let text = text.chars();
-    output.extend(text.map(|character| match character {
-        '\r' | '\n' => ' ',
+fn push_line(output: &mut Vec<u8>, kind: char, text: &str) {
+    output.push(kind as u8);
+    output.extend(text.bytes().map(|byte| match byte {
+        b'\r' | b'\n' => b' ',
         other => other,
     }));
-    output.push_str("\r\n");
+    output.extend_from_slice(b"\r\n");
+}
+
+fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    push_line(output, '$', &bytes.len().to_string());
+    output.extend_from_slice(bytes);
+    output.extend_from_slice(b"\r\n");
 }
 
 /// Writes a value with as few digits as are needed to read it back.
@@ -247,9 +263,9 @@ mod tests {
     }
 
     fn written(reply: &Reply, version: Version) -> String {
-        let mut output = String::new();
+        let mut output = Vec::new();
         reply.write(version, &mut output);
-        output
+        String::from_utf8(output).unwrap()
     }
 
     #[test]
@@ -257,7 +273,10 @@ mod tests {
         for input in [
             "PING\r\n",
             "*x\r\n",
-            "*-1\r\n",
+            "\n",
+            "\rP",
+            "*-2\r\n",
+            "*-1\n",
             "*1\n",
             "*\r\n",
             "*1\r$",
@@ -303,6 +322,14 @@ mod tests {
                 length: 4
             }))
         );
+        for empty in ["\r\n", "*-1\r\n"] {
+            let request = read_request(empty.as_bytes(), 100).unwrap().unwrap();
+            assert_eq!(request.arguments, [b""; 0]);
+            assert_eq!(request.length, empty.len());
+            for end in 1..empty.len() {
+                assert_eq!(read_request(&empty.as_bytes()[..end], 100), Ok(None));
+            }
+        }
         assert_eq!(read_request(b"", 100), Ok(None));
     }
 

@@ -5,6 +5,7 @@
 //! of the log they replace. `docs/rfcs/0001-segment-storage.md` specifies the file formats and the
 //! order of steps that keeps data safe between the two.
 
+mod descriptions;
 mod error;
 mod files;
 mod format;
@@ -16,6 +17,7 @@ mod segment;
 mod segment_writer;
 mod store;
 
+pub use descriptions::{DescriptionFile, StoredDescription};
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use merge::SegmentMerge;

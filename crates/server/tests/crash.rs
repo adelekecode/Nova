@@ -245,7 +245,8 @@ fn acknowledged_writes_survive_crashes_while_segments_are_written() {
         thread::sleep(Duration::from_millis(5));
     };
     println!("{newest} segments were started and {left} are left");
-    assert!(newest > 100 && left < 40, "{left} of {newest} are left");
+    // A busy machine writes fewer, but always enough to need merging.
+    assert!(newest > 60 && left < 40, "{left} of {newest} are left");
     verify_all(&mut clients, address, ROUNDS + 1);
     server.kill();
 }

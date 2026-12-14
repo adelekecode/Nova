@@ -1,6 +1,6 @@
 //! Evaluating selectors against posting lists.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use nova_types::{LabelMatcher, MatchKind, Selector, SeriesId, SeriesKey};
 use regex::Regex;
@@ -165,6 +165,15 @@ impl SeriesIndex {
             found.retain(|id| self.keys.contains_key(id));
         }
         found
+    }
+}
+
+impl SeriesIndex {
+    /// Returns the series of any metric that have a label with a value, in ascending order of identifier.
+    pub fn with_label(&self, name: &str, value: &str) -> impl Iterator<Item = &Arc<SeriesKey>> {
+        let label = self.labels.get(name);
+        let ids = ids(label.and_then(|label| label.values.get(value)));
+        ids.iter().filter_map(|id| self.keys.get(id))
     }
 }
 

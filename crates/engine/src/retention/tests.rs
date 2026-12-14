@@ -22,8 +22,19 @@ use crate::{
         Stage,
         tests::{hook, limits},
     },
+    descriptions::{Description, Descriptions},
     merge_policy::FAN_OUT,
 };
+
+fn rules_of(default: Retention, rules: Vec<RetentionRule>) -> Result<Rules, EngineError> {
+    let directory = tempdir().unwrap();
+    let descriptions = Descriptions::load(directory.path(), 10, 10_000).unwrap();
+    Rules::new(default, rules, Arc::new(descriptions))
+}
+
+fn no_rules() -> Rules {
+    rules_of(Retention::FOREVER, Vec::new()).unwrap()
+}
 
 fn rule(selector: &str, retention: &str) -> RetentionRule {
     RetentionRule {
@@ -43,7 +54,7 @@ fn the_most_specific_rule_applies_and_then_the_longest() {
     ];
     // The order in which they were added doesn't matter.
     for rules in [rules.to_vec(), rules.iter().rev().cloned().collect()] {
-        let rules = Rules::new("7d".parse().unwrap(), rules).unwrap();
+        let rules = rules_of("7d".parse().unwrap(), rules).unwrap();
         for (series, expected) in [
             ("disk", "7d"),
             ("cpu", "30d"),
@@ -63,12 +74,12 @@ fn the_most_specific_rule_applies_and_then_the_longest() {
 
 #[test]
 fn nothing_expires_without_a_limit() {
-    assert!(!Rules::default().can_expire());
-    let forever = Rules::new(Retention::FOREVER, vec![rule("cpu", "forever")]).unwrap();
+    assert!(!no_rules().can_expire());
+    let forever = rules_of(Retention::FOREVER, vec![rule("cpu", "forever")]).unwrap();
     assert!(!forever.can_expire());
-    let some = Rules::new(Retention::FOREVER, vec![rule("cpu", "1d")]).unwrap();
+    let some = rules_of(Retention::FOREVER, vec![rule("cpu", "1d")]).unwrap();
     assert!(some.can_expire());
-    let others = Rules::new("1d".parse().unwrap(), vec![rule("cpu", "forever")]).unwrap();
+    let others = rules_of("1d".parse().unwrap(), vec![rule("cpu", "forever")]).unwrap();
     assert!(others.can_expire());
 }
 
@@ -76,7 +87,7 @@ fn nothing_expires_without_a_limit() {
 fn rules_are_limited_and_checked() {
     let many = |count: usize, selector: &dyn Fn(usize) -> String| {
         let rules = (0..count).map(|index| rule(&selector(index), "1d"));
-        Rules::new(Retention::FOREVER, rules.collect())
+        rules_of(Retention::FOREVER, rules.collect())
     };
     let plain = |index: usize| format!("m{index}");
     assert!(many(MAX_RETENTION_RULES, &plain).is_ok());
@@ -99,7 +110,7 @@ fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
         wall: wall * 1000,
         steady: Duration::from_secs(seconds),
     };
-    let rules = Arc::new(Rules::default());
+    let rules = Arc::new(no_rules());
     let mut settling = Settling::start(Arc::clone(&rules), moment(5000, 10));
     let mut check = |rules, wall, seconds| settling.check(rules, moment(wall, seconds)).as_secs();
     assert_eq!(check(&rules, 5060, 70), 60);
@@ -112,7 +123,7 @@ fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
     assert_eq!(check(&rules, 5300, 370), 0);
     assert_eq!(check(&rules, 5400, 470), 100);
     // Equal rules are still new ones.
-    let other = Arc::new(Rules::default());
+    let other = Arc::new(no_rules());
     assert_eq!(check(&other, 5500, 570), 0);
     assert_eq!(check(&other, 5600, 670), 100);
 }
@@ -271,7 +282,7 @@ fn reads_leave_out_points_the_moment_they_expire() {
         };
         let range = TimeRange::new(range.0, range.1).unwrap();
         let operation = Operation::Aggregate(aggregation);
-        let query = Query::new("cpu".parse().unwrap(), range, operation).unwrap();
+        let query = Query::new(key_selector("cpu"), range, operation).unwrap();
         let result = engine.query(&query, &Limits::default(), &Cancellation::default());
         let series = result.unwrap().series;
         series.first().map(|series| series.points[0].value)
@@ -916,6 +927,50 @@ fn a_removal_that_could_not_be_recorded_is_finished_or_given_up_later() {
     }
 }
 
+/// The limit of a series comes before every rule, and creating series doesn't delay the removal of others.
+#[test]
+fn a_series_can_be_created_with_a_limit_of_its_own() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        delay: Duration::from_secs(60),
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let create = |series: &str, retention: &str| {
+        let description = Description {
+            retention: Some(retention.parse().unwrap()),
+            labels: Vec::new(),
+        };
+        engine.create_series(key(series), description).unwrap();
+    };
+    create("short", "1d");
+    create("long", "forever");
+    let rule = "12h".parse().unwrap();
+    engine.set_retention(key_selector("long"), rule).unwrap();
+    write(&engine, "short", (1..7).map(|back| START - DAY - back));
+    write(&engine, "short", [START - HOUR, START]);
+    write(&engine, "long", [START - 2 * DAY]);
+    write(&engine, "other", [START - 2 * DAY]);
+    let check = |engine: &Engine| {
+        assert_eq!(read(engine, "short"), [START - HOUR, START]);
+        assert_eq!(read(engine, "long").len(), 1);
+        assert_eq!(read(engine, "other").len(), 1);
+    };
+    check(&engine);
+    let_it_run(&engine);
+    assert_eq!(engine.metrics().expired_points.get(), 0);
+    setup.clock.advance(59_000);
+    create("another", "2d");
+    setup.clock.advance(1000);
+    wait_until("the points to be deleted", || {
+        engine.metrics().expired_points.get() == 6
+    });
+    check(&engine);
+    drop(engine);
+    check(&setup.open(directory.path()));
+}
+
 /// A limit is raised, or the clock corrected, while the removal that relied on it is running.
 #[test]
 fn points_stay_if_the_limit_or_the_clock_changes_during_their_removal() {
@@ -1037,7 +1092,7 @@ fn queries_use_rules_with_conditions() {
     }
     let count = |selector: &str, max_series| {
         let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
-        let query = Query::new(selector.parse().unwrap(), range, Operation::Points).unwrap();
+        let query = Query::new(key_selector(selector), range, Operation::Points).unwrap();
         let limits = Limits {
             max_series,
             ..Limits::default()

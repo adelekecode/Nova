@@ -501,7 +501,7 @@ async fn queries_select_and_aggregate_series() {
             "ERR INVALID_LAST the number of last points must be at least 1",
             "ERR INVALID_BUCKET bucket width must be at least 1 millisecond",
             r#"ERR INVALID_GROUPING invalid or repeated label name in grouping: "az""#,
-            "ERR INVALID_OPERATION expected LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
+            "ERR INVALID_OPERATION expected FIRST <count>, LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
             r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
             r#"ERR INVALID_MATCHER conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
             r#"ERR INVALID_MATCHER invalid label name in selector: "1a""#,

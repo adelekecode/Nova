@@ -35,7 +35,7 @@ Conditions compare a label with a value (`=`, `!=`), compare its whole value wit
 (`=~`, `!~`), or ask whether the label exists (`host`, `!host`). The operation is one of:
 
 - nothing, for all points
-- `LAST <count>`, for the most recent points of each series
+- `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
 - `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
   second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.

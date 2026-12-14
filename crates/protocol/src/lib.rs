@@ -5,6 +5,7 @@ mod properties;
 mod query;
 pub mod resp;
 mod retention;
+pub mod timeseries;
 
 use std::str::FromStr;
 
@@ -85,7 +86,7 @@ pub enum ParseError {
     InvalidMatcher(InvalidSelector),
     /// What a query should compute is malformed.
     #[error(
-        "expected LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and \
+        "expected FIRST <count>, LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and \
          BY <label>,... or COMBINED"
     )]
     InvalidOperation,

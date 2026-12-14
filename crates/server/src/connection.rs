@@ -7,6 +7,7 @@
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
+    sync::atomic::{AtomicI64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -15,6 +16,7 @@ use nova_metrics::Entered;
 use nova_protocol::{
     Command, parse,
     resp::{self, MalformedRequest, Reply, Version},
+    timeseries::TimeSeriesCommand,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -32,9 +34,11 @@ use crate::{
     monitor::RequestKind,
     redis::{self, Connection},
     slots::Slot,
+    timeseries::{self, WriteAnswer, Writes},
     writer::{Commit, CommitError},
 };
 
+static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 /// Most writes of one connection that are stored at the same time.
 const MAX_PENDING_WRITES: usize = 1024;
 /// How much is read at once at first. This doubles while a client sends more.
@@ -72,7 +76,8 @@ pub async fn serve(
         input: Input::new(reader),
         protocol: None,
         pending: VecDeque::new(),
-        output: String::new(),
+        output: Vec::new(),
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
     };
     loop {
         let end = session.answer_all().await?;
@@ -123,12 +128,15 @@ struct Session<'a> {
     protocol: Option<Protocol>,
     pending: VecDeque<PendingWrite<'a>>,
     /// Answers that were not sent yet.
-    output: String,
+    output: Vec<u8>,
+    /// Tells this connection apart from all others since the server started.
+    id: i64,
 }
 
 /// A write whose answer comes next, after those before it.
 struct PendingWrite<'a> {
-    commit: Result<Commit, CommitError>,
+    commits: Vec<Result<Commit, CommitError>>,
+    answer: WriteAnswer,
     kind: RequestKind,
     started: Instant,
     _running: Entered<'a>,
@@ -141,7 +149,7 @@ struct Request {
     length: usize,
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
     /// Answers every request that has arrived completely. Returns whether the connection has to end.
     async fn answer_all(&mut self) -> anyhow::Result<bool> {
         loop {
@@ -168,6 +176,8 @@ impl Session<'_> {
                     }
                 }
                 Ok(redis::Request::Nova(command)) => self.execute(command).await,
+                Ok(redis::Request::Info) => self.show_info().await,
+                Ok(redis::Request::TimeSeries(command)) => self.execute_redis(command).await,
                 Err(refusal) => self.refuse(RequestKind::Invalid, refusal).await,
             }
             if self.pending.len() >= MAX_PENDING_WRITES {
@@ -237,14 +247,8 @@ impl Session<'_> {
         let metrics = self.services.monitor.metrics.request(kind);
         let running = metrics.running.enter();
         let result = match commands::prepare(command) {
-            Ok(Prepared::Write(write)) => {
-                self.pending.push_back(PendingWrite {
-                    commit: self.services.queue.submit(write).await,
-                    kind,
-                    started,
-                    _running: running,
-                });
-                return;
+            Ok(Prepared::Write(writes)) => {
+                return self.submit(writes, kind, started, running).await;
             }
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
@@ -255,8 +259,91 @@ impl Session<'_> {
                 Err(refusal)
             }
         };
+        self.finish(kind, started, result);
+    }
+
+    /// Carries out one of the time-series commands of Redis.
+    async fn execute_redis(&mut self, command: TimeSeriesCommand) {
+        let started = Instant::now();
+        let kind = timeseries::Prepared::kind(&command);
+        let running = self.services.monitor.metrics.request(kind).running.enter();
+        let engine = &self.services.engine;
+        let result = match timeseries::Prepared::new(command) {
+            Ok(timeseries::Prepared::Create(series, options)) => {
+                // One of the writes before this can be what creates the series.
+                self.finish_writes().await;
+                let created = timeseries::create(engine, series, options, true).await;
+                created.map(|()| Reply::ok())
+            }
+            Ok(timeseries::Prepared::Write { create, writes }) => {
+                let create = create.filter(|(series, _)| !engine.has_series(series));
+                let created = match create {
+                    Some((series, options)) => {
+                        self.finish_writes().await;
+                        timeseries::create(engine, series, options, false).await
+                    }
+                    None => Ok(()),
+                };
+                match created {
+                    Ok(()) => return self.submit(writes, kind, started, running).await,
+                    Err(refusal) => Err(refusal),
+                }
+            }
+            Ok(timeseries::Prepared::Read(command)) => {
+                self.finish_writes().await;
+                let version = match self.protocol {
+                    Some(Protocol::Resp(version)) => version,
+                    _ => Version::default(),
+                };
+                timeseries::read(command, &self.services.queries, version).await
+            }
+            Err(refusal) => {
+                self.finish_writes().await;
+                Err(refusal)
+            }
+        };
+        self.finish(kind, started, result);
+    }
+
+    /// Starts to store points. The answer follows later.
+    async fn submit(
+        &mut self,
+        writes: Writes,
+        kind: RequestKind,
+        started: Instant,
+        running: Entered<'a>,
+    ) {
+        let mut commits = Vec::with_capacity(writes.parts.len());
+        for part in writes.parts {
+            commits.push(self.services.queue.submit(part).await);
+        }
+        self.pending.push_back(PendingWrite {
+            commits,
+            answer: writes.answer,
+            kind,
+            started,
+            _running: running,
+        });
+    }
+
+    /// Answers `INFO` in the form that clients of Redis can read.
+    async fn show_info(&mut self) {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let facts = commands::info(&self.services.engine);
+        let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
+        let reply = Reply::Bulk(format!("# Nova\r\n{}", facts.concat()));
+        self.finish(RequestKind::Info, started, Ok(reply));
+    }
+
+    /// Answers a request, and counts it.
+    fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
+        let metrics = self.services.monitor.metrics.request(kind);
         metrics.duration.record(started.elapsed());
-        self.count(kind, &result);
+        if let Err(refusal) = &result {
+            let metrics = &self.services.monitor.metrics;
+            metrics.count_error(kind, refusal.code);
+        }
         self.answer(result);
     }
 
@@ -267,44 +354,30 @@ impl Session<'_> {
         };
         let started = Instant::now();
         let is_end = command == Connection::Quit;
-        let reply = command.answer(version);
+        let reply = command.answer(version, self.id);
         self.finish_writes().await;
-        let kind = RequestKind::Connection;
-        let metrics = self.services.monitor.metrics.request(kind);
-        metrics.duration.record(started.elapsed());
-        self.answer(Ok(reply));
+        self.finish(RequestKind::Connection, started, Ok(reply));
         is_end
     }
 
     /// Answers a request that can't be carried out.
     async fn refuse(&mut self, kind: RequestKind, refusal: Refusal) {
         self.finish_writes().await;
-        let metrics = self.services.monitor.metrics.request(kind);
-        metrics.duration.record(Duration::ZERO);
-        let result = Err(refusal);
-        self.count(kind, &result);
-        self.answer(result);
+        self.finish(kind, Instant::now(), Err(refusal));
     }
 
     /// Waits until all writes are stored, and answers them.
     async fn finish_writes(&mut self) {
         while let Some(write) = self.pending.pop_front() {
-            let result = match write.commit {
-                Ok(commit) => commit.wait().await,
-                Err(error) => Err(error),
-            };
-            let result = result.map(|()| Reply::ok()).map_err(Refusal::from);
-            let metrics = self.services.monitor.metrics.request(write.kind);
-            metrics.duration.record(write.started.elapsed());
-            self.count(write.kind, &result);
-            self.answer(result);
-        }
-    }
-
-    fn count(&self, kind: RequestKind, result: &Result<Reply, Refusal>) {
-        if let Err(refusal) = result {
-            let metrics = &self.services.monitor.metrics;
-            metrics.count_error(kind, refusal.code);
+            let mut stored = Vec::with_capacity(write.commits.len());
+            for commit in write.commits {
+                let result = match commit {
+                    Ok(commit) => commit.wait().await,
+                    Err(error) => Err(error),
+                };
+                stored.push(result.map_err(Refusal::from));
+            }
+            self.finish(write.kind, write.started, write.answer.finish(stored));
         }
     }
 
@@ -312,19 +385,21 @@ impl Session<'_> {
     fn answer(&mut self, result: Result<Reply, Refusal>) {
         match self.protocol {
             Some(Protocol::Resp(version)) => {
-                let reply = result.unwrap_or_else(|refusal| {
-                    Reply::Error(format!("{} {}", refusal.code, refusal.message))
-                });
+                let reply = result.unwrap_or_else(|refusal| Reply::Error(refusal.to_resp()));
                 reply.write(version, &mut self.output);
             }
             Some(Protocol::Text) | None => {
                 match result {
-                    Ok(Reply::Simple(text) | Reply::Bulk(text)) => self.output.push_str(&text),
+                    Ok(Reply::Simple(text) | Reply::Bulk(text)) => {
+                        self.output.extend_from_slice(text.as_bytes());
+                    }
                     // Only clients of Redis can ask for anything else.
                     Ok(_) => {}
-                    Err(refusal) => self.output.push_str(&refusal.to_string()),
+                    Err(refusal) => self
+                        .output
+                        .extend_from_slice(refusal.to_string().as_bytes()),
                 }
-                self.output.push('\n');
+                self.output.push(b'\n');
             }
         }
     }
@@ -346,8 +421,12 @@ impl Session<'_> {
 
     /// Sends the answers.
     async fn send(&mut self) -> anyhow::Result<()> {
-        let output = self.output.as_bytes();
-        write_response(&mut self.writer, output, self.limits.client_idle_timeout).await?;
+        write_response(
+            &mut self.writer,
+            &self.output,
+            self.limits.client_idle_timeout,
+        )
+        .await?;
         self.output.clear();
         // After a large answer, the memory isn't needed while waiting for the next request.
         self.output.shrink_to(MAX_READ_BYTES);

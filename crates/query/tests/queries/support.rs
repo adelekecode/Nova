@@ -7,7 +7,8 @@ use std::{
 
 use nova_query::{
     Aggregation, Cancellation, ChunkInfo, Clock, Columns, Function, Limits, Operation, Query,
-    QueryError, QueryResult, SeriesResult, Source, SourceError, Statistics, TimeRange, execute,
+    QueryError, QueryResult, Selection, SeriesResult, Source, SourceError, Statistics, TimeRange,
+    execute,
 };
 use nova_types::{LabelSet, MatchKind, MetricName, Point, Selector, SeriesKey};
 
@@ -74,9 +75,12 @@ impl Source for TestSource {
 
     fn find_series(
         &self,
-        selector: &Selector,
+        selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, usize)>, SourceError> {
+        let Selection::Matching(selector) = selection else {
+            return Err(SourceError::new("UNSUPPORTED", "not with conditions"));
+        };
         if selector
             .matchers
             .iter()

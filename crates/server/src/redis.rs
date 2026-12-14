@@ -3,6 +3,7 @@
 use nova_protocol::{
     Command, ParseError, parse,
     resp::{Reply, Version},
+    timeseries::{self, TimeSeriesCommand},
 };
 
 use crate::{VERSION, commands::Refusal};
@@ -12,6 +13,10 @@ use crate::{VERSION, commands::Refusal};
 pub enum Request {
     /// One of Nova's own commands.
     Nova(Command),
+    /// One of the time-series commands of Redis.
+    TimeSeries(TimeSeriesCommand),
+    /// Facts about the server.
+    Info,
     /// Something about the connection, which needs no data.
     Connection(Connection),
 }
@@ -20,25 +25,45 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
     /// Sends back what it was sent, or `PONG`.
-    Ping(Option<String>),
+    Ping(Option<Vec<u8>>),
     /// Sends back what it was sent.
-    Echo(String),
+    Echo(Vec<u8>),
     /// Chooses the version of the protocol, and asks who answers.
     Hello(Option<Version>),
     /// Something that is accepted because it makes no difference, such as the client's name.
     Accept,
     /// Asks for the name of the connection, which isn't kept.
     Name,
-    /// Asks for the list of commands, which isn't available in the form that Redis uses.
-    Commands,
+    /// Asks for the number of the connection.
+    Id,
+    /// Asks for the list of commands, or what they do, which isn't available in the form that Redis uses.
+    Commands {
+        /// Whether the answer is a map, in which there can be nothing about a command.
+        docs: bool,
+    },
     /// Returns to the first version of the protocol.
     Reset,
     /// Ends the connection.
     Quit,
 }
 
+/// Most client libraries send this command around a pipeline unless they are told not to.
+const NO_TRANSACTIONS: &str = "MULTI is not supported, and the commands after it are carried out one by \
+     one. Use a pipeline without a transaction, such as pipeline(transaction=False) in Python";
+
 /// Parses a request. The name of a command can be in lower case.
 pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
+    // What is sent back doesn't have to be text.
+    match arguments {
+        [name, message] if name.eq_ignore_ascii_case(b"PING") => {
+            let message = Some(message.to_vec());
+            return Ok(Request::Connection(Connection::Ping(message)));
+        }
+        [name, message] if name.eq_ignore_ascii_case(b"ECHO") => {
+            return Ok(Request::Connection(Connection::Echo(message.to_vec())));
+        }
+        _ => {}
+    }
     let text = |argument: &&[u8]| String::from_utf8(argument.to_vec());
     let arguments: Vec<_> = arguments
         .iter()
@@ -48,10 +73,12 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
     let (name, arguments) = arguments
         .split_first()
         .ok_or_else(|| Refusal::new("ERR", "unknown command ''"))?;
-    let connection = match (name.to_ascii_uppercase().as_str(), arguments) {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("TS.") {
+        return Ok(Request::TimeSeries(timeseries::parse(name, arguments)?));
+    }
+    let connection = match (upper.as_str(), arguments) {
         ("PING", []) => Connection::Ping(None),
-        ("PING", [text]) => Connection::Ping(Some(text.clone())),
-        ("ECHO", [text]) => Connection::Echo(text.clone()),
         ("HELLO", arguments) => Connection::Hello(parse_hello(arguments)?),
         ("QUIT", []) => Connection::Quit,
         ("RESET", []) => Connection::Reset,
@@ -64,11 +91,21 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
             ));
         }
         ("CLIENT", [action, arguments @ ..]) => parse_client(action, arguments)?,
-        ("COMMAND", _) => Connection::Commands,
+        ("COMMAND", arguments) => {
+            let action = arguments.first();
+            let docs = action.is_some_and(|action| action.eq_ignore_ascii_case("DOCS"));
+            Connection::Commands { docs }
+        }
         // The sections that clients ask for don't exist, and all of Nova's answer is short.
-        ("INFO", _) => return Ok(Request::Nova(Command::Info)),
+        ("INFO", _) => return Ok(Request::Info),
+        ("MULTI", []) => return Err(Refusal::new("ERR", NO_TRANSACTIONS)),
+        ("EXEC" | "DISCARD", []) => {
+            return Err(Refusal::new("ERR", format!("{upper} without MULTI")));
+        }
         ("PING" | "ECHO" | "QUIT" | "RESET" | "SELECT" | "AUTH" | "CLIENT", _) => {
-            return Err(ParseError::WrongArity.into());
+            let name = upper.to_ascii_lowercase();
+            let message = format!("wrong number of arguments for '{name}' command");
+            return Err(Refusal::new("ERR", message));
         }
         _ => {
             // As one line of Nova's own protocol. Nothing in it can end that line early, because it is
@@ -97,6 +134,10 @@ fn parse_hello(arguments: &[String]) -> Result<Option<Version>, Refusal> {
     let version = match version.as_str() {
         "2" => Version::Two,
         "3" => Version::Three,
+        other if other.parse::<i64>().is_err() => {
+            let message = "Protocol version is not an integer or out of range";
+            return Err(Refusal::new("ERR", message));
+        }
         _ => return Err(Refusal::new("NOPROTO", "unsupported protocol version")),
     };
     while let Some((option, rest)) = options.split_first() {
@@ -118,6 +159,7 @@ fn parse_client(action: &str, arguments: &[String]) -> Result<Connection, Refusa
     match (action.to_ascii_uppercase().as_str(), arguments) {
         ("SETNAME", [_]) | ("SETINFO", [_, _]) => Ok(Connection::Accept),
         ("GETNAME", []) => Ok(Connection::Name),
+        ("ID", []) => Ok(Connection::Id),
         _ => Err(Refusal::new(
             "ERR",
             format!("unknown subcommand '{}' of CLIENT", shorten(action)),
@@ -132,11 +174,11 @@ fn shorten(name: &str) -> String {
 
 impl Connection {
     /// Returns the answer, and changes the version if the client asked for that.
-    pub fn answer(self, version: &mut Version) -> Reply {
+    pub fn answer(self, version: &mut Version, id: i64) -> Reply {
         let text = |text: &str| Reply::Bulk(text.to_owned());
         match self {
             Self::Ping(None) => Reply::Simple("PONG".to_owned()),
-            Self::Ping(Some(message)) | Self::Echo(message) => Reply::Bulk(message),
+            Self::Ping(Some(message)) | Self::Echo(message) => Reply::Bytes(message),
             Self::Hello(chosen) => {
                 *version = chosen.unwrap_or(*version);
                 let number = match version {
@@ -147,6 +189,7 @@ impl Connection {
                     (text("server"), text("nova")),
                     (text("version"), text(VERSION)),
                     (text("proto"), Reply::Integer(number)),
+                    (text("id"), Reply::Integer(id)),
                     (text("mode"), text("standalone")),
                     (text("role"), text("master")),
                     (text("modules"), Reply::Array(Vec::new())),
@@ -154,7 +197,9 @@ impl Connection {
             }
             Self::Accept | Self::Quit => Reply::ok(),
             Self::Name => Reply::Null,
-            Self::Commands => Reply::Array(Vec::new()),
+            Self::Id => Reply::Integer(id),
+            Self::Commands { docs: true } => Reply::Map(Vec::new()),
+            Self::Commands { docs: false } => Reply::Array(Vec::new()),
             Self::Reset => {
                 *version = Version::default();
                 Reply::Simple("RESET".to_owned())
@@ -180,16 +225,11 @@ mod tests {
     #[test]
     fn nova_commands_are_parsed_as_in_its_own_protocol() {
         for line in [
-            "PING x",
             "write cpu 1 2.5",
             r#"BATCH cpu{host="a b"} 1 2 mem 3 4"#,
             "QUERY cpu 0 9 AVG EVERY 5",
             "RETENTION SET cpu 1d",
-            "info",
-        ]
-        .into_iter()
-        .skip(1)
-        {
+        ] {
             let words: Vec<_> = line.split(' ').collect();
             let expected = nova_protocol::parse(line).unwrap();
             assert_eq!(parse(&words), Ok(Request::Nova(expected)), "{line}");
@@ -214,7 +254,10 @@ mod tests {
             (&["CLIENT", "SETINFO", "LIB-NAME", "x"], Connection::Accept),
             (&["client", "setname", "x"], Connection::Accept),
             (&["SELECT", "0"], Connection::Accept),
-            (&["COMMAND", "DOCS"], Connection::Commands),
+            (&["COMMAND"], Connection::Commands { docs: false }),
+            (&["COMMAND", "DOCS"], Connection::Commands { docs: true }),
+            (&["client", "id"], Connection::Id),
+            (&["echo", "x"], Connection::Echo(b"x".to_vec())),
         ] {
             assert_eq!(parse(words), Ok(Request::Connection(expected)), "{words:?}");
         }
@@ -227,7 +270,19 @@ mod tests {
             (&["HELLO", "4"], "NOPROTO unsupported protocol version"),
             (&["SELECT", "1"], "ERR there is only database 0"),
             (&["WRITE", "cpu", "x", "1"], "INVALID_NUMBER invalid number"),
-            (&["PING", "a", "b"], "WRONG_ARITY wrong number of arguments"),
+            (
+                &["PING", "a", "b"],
+                "ERR wrong number of arguments for 'ping' command",
+            ),
+            (&["EXEC"], "ERR EXEC without MULTI"),
+            (
+                &["HELLO", "x"],
+                "ERR Protocol version is not an integer or out of range",
+            ),
+            (
+                &["TS.GET"],
+                "ERR wrong number of arguments for 'ts.get' command",
+            ),
             (
                 &["CLIENT", "LIST"],
                 "ERR unknown subcommand 'LIST' of CLIENT",
@@ -242,11 +297,11 @@ mod tests {
     #[test]
     fn the_version_lasts_until_it_is_changed() {
         let mut version = Version::Two;
-        let hello = Connection::Hello(Some(Version::Three)).answer(&mut version);
+        let hello = Connection::Hello(Some(Version::Three)).answer(&mut version, 1);
         assert!(matches!(hello, Reply::Map(_)));
-        Connection::Hello(None).answer(&mut version);
+        Connection::Hello(None).answer(&mut version, 1);
         assert_eq!(version, Version::Three);
-        Connection::Reset.answer(&mut version);
+        Connection::Reset.answer(&mut version, 1);
         assert_eq!(version, Version::Two);
     }
 }

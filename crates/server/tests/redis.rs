@@ -68,9 +68,15 @@ async fn a_client_connects_and_uses_nova_commands() {
     let server = Server::start(ServerLimits::default()).await;
     let mut stream = server.connect().await;
     let version = env!("CARGO_PKG_VERSION");
+    let id = command(&["CLIENT", "ID"]);
+    stream.write_all(id.as_bytes()).await.unwrap();
+    let mut id = String::new();
+    while !id.ends_with('\n') {
+        id.push(char::from(stream.read_u8().await.unwrap()));
+    }
     let hello = format!(
-        "%6\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
-         $4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+        "%7\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
+         $2\r\nid\r\n{id}$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
         version.len()
     );
     expect(&mut stream, &command(&["HELLO", "3"]), &hello).await;
@@ -82,6 +88,8 @@ async fn a_client_connects_and_uses_nova_commands() {
         (&["WRITE", "cpu", "1", "2.5"], "+OK\r\n"),
         (&["RANGE", "cpu", "0", "9"], "$14\r\nPOINTS 1 1 2.5\r\n"),
         (&["GET", "x"], "-ERR unknown command 'GET'\r\n"),
+        (&["COMMAND", "DOCS"], "%0\r\n"),
+        (&["COMMAND"], "*0\r\n"),
         (
             &["WRITE", "cpu", "1"],
             "-WRONG_ARITY wrong number of arguments\r\n",
@@ -159,7 +167,10 @@ async fn what_is_not_a_request_ends_the_connection() {
     };
     let server = Server::start(limits).await;
     for (request, expected) in [
-        ("*1\r\n:1\r\n", "-ERR expected an array of bulk strings\r\n"),
+        (
+            "*1\r\n:1\r\n",
+            "-ERR Protocol error: expected an array of bulk strings\r\n",
+        ),
         (
             "*1\r\n$4\r\nPING\r\n*1\r\n$200\r\n",
             "+PONG\r\n-REQUEST_TOO_LARGE request exceeds maximum of 100 bytes\r\n",
@@ -172,4 +183,150 @@ async fn what_is_not_a_request_ends_the_connection() {
         read.await.expect("the end in time").unwrap();
         assert_eq!(answer, expected);
     }
+}
+
+#[tokio::test]
+async fn series_are_created_written_and_read() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    for (words, expected) in [
+        ("TS.GET a", "-ERR TSDB: the key does not exist\r\n"),
+        ("TS.RANGE a - +", "-ERR TSDB: the key does not exist\r\n"),
+        ("TS.CREATE a RETENTION 0 LABELS room hall", "+OK\r\n"),
+        ("TS.CREATE a", "-ERR TSDB: key already exists\r\n"),
+        ("TS.GET a", "*0\r\n"),
+        ("TS.RANGE a - +", "*0\r\n"),
+        ("TS.ADD a 1000 1.5", ":1000\r\n"),
+        // The labels only count for a series that is new.
+        ("TS.ADD a 1500 2 LABELS room roof", ":1500\r\n"),
+        ("TS.ADD b{x=\"1\"} 1000 3 LABELS room roof", ":1000\r\n"),
+        (
+            "TS.MADD a 2000 4 b x 1 c 1000 nan-x c 1000 5",
+            "*4\r\n:2000\r\n-ERR TSDB: invalid timestamp\r\n-ERR TSDB: invalid value\r\n:1000\r\n",
+        ),
+        ("TS.GET a", "*2\r\n:2000\r\n+4\r\n"),
+        ("TS.RANGE a 1001 + COUNT 1", "*1\r\n*2\r\n:1500\r\n+2\r\n"),
+        (
+            "TS.RANGE a - + FILTER_BY_VALUE 2 9 COUNT 1",
+            "*1\r\n*2\r\n:1500\r\n+2\r\n",
+        ),
+        (
+            "TS.RANGE a 1200 + AGGREGATION max 1000",
+            "*2\r\n*2\r\n:1000\r\n+2\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        (
+            "TS.RANGE a - + COUNT 1 AGGREGATION count 1000 BUCKETTIMESTAMP +",
+            "*1\r\n*2\r\n:2000\r\n+2\r\n",
+        ),
+        (
+            "TS.RANGE a 5 1",
+            "-INVALID_RANGE range start must be less than or equal to range end\r\n",
+        ),
+        ("MULTI x", "-ERR unknown command 'MULTI'\r\n"),
+        ("TS.NOPE", "-ERR unknown command 'TS.NOPE'\r\n"),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), expected).await;
+    }
+    // What clients of Redis wrote can be read with Nova's own commands, and the other way around.
+    let mut stream = server.connect().await;
+    let request = "RANGE c 0 9999\nWRITE d 1 1\n";
+    expect(&mut stream, request, "POINTS 1 1000 5\nOK\n").await;
+    let mut stream = server.connect().await;
+    let request = command(&["ts.get", "d"]);
+    expect(&mut stream, &request, "*2\r\n:1\r\n+1\r\n").await;
+}
+
+#[tokio::test]
+async fn series_are_found_by_their_labels() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let request = [
+        "TS.CREATE a LABELS room hall",
+        "TS.ADD b{x=\"1\"} 1000 3 LABELS room hall",
+        "TS.ADD c 1000 4 LABELS room roof",
+    ]
+    .map(|words| command(&words.split(' ').collect::<Vec<_>>()));
+    expect(&mut stream, &request.concat(), "+OK\r\n:1000\r\n:1000\r\n").await;
+
+    let a = "$1\r\na\r\n";
+    let b = "$8\r\nb{x=\"1\"}\r\n";
+    let (room, hall) = ("$4\r\nroom\r\n", "$4\r\nhall\r\n");
+    let x = "$1\r\nx\r\n";
+    let one = "$1\r\n1\r\n";
+    let max = "%1\r\n$11\r\naggregators\r\n*1\r\n$3\r\nmax\r\n";
+    let none = "%1\r\n$11\r\naggregators\r\n*0\r\n";
+    for (version, words, expected) in [
+        (
+            "2",
+            "TS.MGET FILTER room=hall",
+            format!("*2\r\n*3\r\n{a}*0\r\n*0\r\n*3\r\n{b}*0\r\n*2\r\n:1000\r\n+3\r\n"),
+        ),
+        (
+            "2",
+            "TS.MRANGE - + WITHLABELS FILTER room=(hall,cellar) x=1",
+            format!(
+                "*1\r\n*3\r\n{b}*2\r\n*2\r\n{x}{one}*2\r\n{room}{hall}*1\r\n*2\r\n:1000\r\n+3\r\n"
+            ),
+        ),
+        (
+            "2",
+            "TS.MGET SELECTED_LABELS room x FILTER room=hall x=",
+            format!("*1\r\n*3\r\n{a}*2\r\n*2\r\n{room}{hall}*2\r\n{x}$-1\r\n*0\r\n"),
+        ),
+        ("2", "TS.MGET FILTER room=cellar", "*0\r\n".to_owned()),
+        (
+            "3",
+            "TS.MGET WITHLABELS FILTER room=hall",
+            format!(
+                "%2\r\n{a}*2\r\n%1\r\n{room}{hall}*0\r\n\
+                 {b}*2\r\n%2\r\n{x}{one}{room}{hall}*2\r\n:1000\r\n,3\r\n"
+            ),
+        ),
+        (
+            "3",
+            "TS.MRANGE - + AGGREGATION max 1000 FILTER room=hall x=1",
+            format!("%1\r\n{b}*3\r\n%0\r\n{max}*1\r\n*2\r\n:1000\r\n,3\r\n"),
+        ),
+        (
+            "3",
+            "TS.MRANGE 1 2 FILTER room=hall x=1",
+            format!("%1\r\n{b}*3\r\n%0\r\n{none}*0\r\n"),
+        ),
+        ("3", "TS.MGET FILTER room=cellar", "%0\r\n".to_owned()),
+    ] {
+        let mut stream = server.connect().await;
+        stream
+            .write_all(command(&["HELLO", version]).as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"modules\r\n*0\r\n") {
+            answer.push(stream.read_u8().await.unwrap());
+        }
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), &expected).await;
+    }
+}
+
+/// A batch has to fit in one part of the log, but a client doesn't know that.
+#[tokio::test]
+async fn many_points_can_be_written_at_once() {
+    const POINTS: usize = 1000;
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let long = format!("a{{x=\"{}\"}}", "x".repeat(200));
+    let mut words = vec!["TS.MADD".to_owned()];
+    let mut expected = format!("*{}\r\n", POINTS + 1);
+    for timestamp in 0..POINTS {
+        if timestamp == 600 {
+            words.extend([long.clone(), "x".to_owned(), "1".to_owned()]);
+            expected.push_str("-ERR TSDB: invalid timestamp\r\n");
+        }
+        words.extend([long.clone(), timestamp.to_string(), "1".to_owned()]);
+        expected.push_str(&[":", &timestamp.to_string(), "\r\n"].concat());
+    }
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    expect(&mut stream, &command(&words), &expected).await;
+    assert_eq!(server.engine.status().points, POINTS);
 }

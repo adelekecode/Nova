@@ -12,7 +12,7 @@ fuzz_target!(|input: &[u8]| {
     let mut rest = input;
     while let Ok(Some(request)) = read_request(rest, MAX_BYTES) {
         let length = request.length;
-        assert!((4..=MAX_BYTES).contains(&length));
+        assert!((2..=MAX_BYTES).contains(&length));
         assert_eq!(read_request(&rest[..length], MAX_BYTES), Ok(Some(request)));
         for end in 0..length.min(64) {
             assert_eq!(read_request(&rest[..end], MAX_BYTES), Ok(None));

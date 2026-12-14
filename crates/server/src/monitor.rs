@@ -242,6 +242,8 @@ pub enum RequestKind {
     Explain,
     Retention,
     Info,
+    /// A series was created without points.
+    Create,
     /// What clients of Redis ask about the connection itself.
     Connection,
     /// The request could not be parsed.
@@ -250,7 +252,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 10] = [
+    const NAMES: [&str; 11] = [
         "ping",
         "write",
         "batch",
@@ -259,6 +261,7 @@ impl RequestKind {
         "explain",
         "retention",
         "info",
+        "create",
         "connection",
         "invalid",
     ];

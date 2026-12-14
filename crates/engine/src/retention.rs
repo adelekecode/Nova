@@ -11,7 +11,7 @@ use nova_index::Matcher;
 use nova_storage::{StoredRule, load_rules, store_rules};
 use nova_types::{MatchKind, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
-use crate::EngineError;
+use crate::{EngineError, descriptions::Descriptions};
 
 /// Most rules in one database, since each can be compared with every series of its metric.
 pub const MAX_RETENTION_RULES: usize = 1000;
@@ -28,14 +28,17 @@ pub struct RetentionRule {
 }
 
 /// The limits for all series.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Rules {
     /// For series that no rule matches.
     default: Retention,
     /// The first rule that matches a series applies.
     by_metric: HashMap<MetricName, Vec<(Matcher, Retention)>>,
-    /// The shortest of all limits.
+    /// The shortest of these limits.
     shortest: Retention,
+    /// Limits that clients gave when they created series. These can be added without new rules, because there
+    /// are no points yet that they could apply to.
+    descriptions: Arc<Descriptions>,
 }
 
 impl Rules {
@@ -43,7 +46,11 @@ impl Rules {
     ///
     /// If several match a series, the one with the most conditions applies, since it was made for fewer
     /// series. Of those with as many, the one that keeps points for longer applies.
-    fn new(default: Retention, mut rules: Vec<RetentionRule>) -> Result<Self, EngineError> {
+    fn new(
+        default: Retention,
+        mut rules: Vec<RetentionRule>,
+        descriptions: Arc<Descriptions>,
+    ) -> Result<Self, EngineError> {
         let matchers = || rules.iter().flat_map(|rule| &rule.selector.matchers);
         if let Some(matcher) = matchers().find(|matcher| !is_valid_label_name(&matcher.name)) {
             let reason = format!("`{}` is not a valid label name", matcher.name);
@@ -67,6 +74,7 @@ impl Rules {
             default,
             by_metric: HashMap::new(),
             shortest: limits.min().map_or(default, |limit| limit.min(default)),
+            descriptions,
         };
         for RetentionRule {
             selector,
@@ -89,6 +97,9 @@ impl Rules {
 
     /// Returns how long the points of a series are kept.
     fn of(&self, key: &SeriesKey) -> Retention {
+        if let Some(retention) = self.descriptions.retention(key) {
+            return retention;
+        }
         let rules = self.by_metric.get(&key.metric).into_iter().flatten();
         let mut matching = rules.filter(|(matcher, _)| matcher.matches(key));
         matching.next().map_or(self.default, |rule| rule.1)
@@ -100,7 +111,11 @@ impl Rules {
 
     /// Returns whether the points of any series can expire.
     pub fn can_expire(&self) -> bool {
-        self.shortest != Retention::FOREVER
+        self.shortest() != Retention::FOREVER
+    }
+
+    fn shortest(&self) -> Retention {
+        self.shortest.min(self.descriptions.shortest())
     }
 
     /// Returns the rules in a fixed order.
@@ -127,7 +142,11 @@ pub struct SharedRules {
 
 impl SharedRules {
     /// Reads the rules of a database.
-    pub fn load(directory: &Path, default: Retention) -> Result<Self, EngineError> {
+    pub fn load(
+        directory: &Path,
+        default: Retention,
+        descriptions: Arc<Descriptions>,
+    ) -> Result<Self, EngineError> {
         let rules = load_rules(directory)?.into_iter().map(|rule| {
             let selector = rule.selector.parse().map_err(|error| {
                 EngineError::InvalidRule(format!("`{}` was stored, but {error}", rule.selector))
@@ -137,7 +156,8 @@ impl SharedRules {
                 retention: Retention::from_millis(rule.retention_ms),
             })
         });
-        let rules = Rules::new(default, rules.collect::<Result<_, EngineError>>()?)?;
+        let rules = rules.collect::<Result<_, EngineError>>()?;
+        let rules = Rules::new(default, rules, descriptions)?;
         Ok(Self {
             current: RwLock::new(Arc::new(rules)),
             change: Mutex::new(()),
@@ -167,7 +187,8 @@ impl SharedRules {
             return Ok(false);
         }
         let stored = to_stored(&rules);
-        let rules = Arc::new(Rules::new(before.default, rules)?);
+        let descriptions = Arc::clone(&before.descriptions);
+        let rules = Arc::new(Rules::new(before.default, rules, descriptions)?);
         if let Err(error) = store_rules(directory, &stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that
             // were refused could apply after a restart.
@@ -217,7 +238,7 @@ impl Cutoffs {
 
     /// Returns a timestamp from which no point of any series has expired.
     pub fn latest(&self) -> i64 {
-        self.rules.shortest.cutoff(self.now)
+        self.rules.shortest().cutoff(self.now)
     }
 }
 

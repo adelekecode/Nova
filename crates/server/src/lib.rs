@@ -7,6 +7,7 @@ mod queries;
 mod redis;
 mod slots;
 mod status;
+mod timeseries;
 mod writer;
 
 use std::{
@@ -57,7 +58,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(500);
 pub type SharedEngine = Arc<Engine>;
 
 /// Maximum accepted request line length, in bytes.
-pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
 /// Maximum time a client can stay connected without completing a request line, in milliseconds.
