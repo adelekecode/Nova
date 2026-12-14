@@ -6,8 +6,8 @@ granular, fast-moving implementation tasks that don't belong in the public-facin
 
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 88 are done
-(55%), and 6 more are built and tested but not used by the server yet.
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 93 are done
+(58%), and 4 more are built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
 queries.
@@ -18,16 +18,16 @@ The count measures checklist items, not effort. Everything distributed is in the
 
 | Milestone | Done | Not connected | Outcome | Plan |
 | --- | ---: | ---: | --- | --- |
-| 0 Foundation | 11/15 | | Contributors can work safely | Wave 1 |
+| 0 Foundation | 12/15 | | Contributors can work safely | Wave 1 |
 | 1 Durable single node | 19/19 | | Confirmed writes survive crashes | Complete |
 | 2 Benchmarks and observability | 8/10 | | Performance and health can be measured | Waves 1 and 2 |
-| 3 Memory segments | 9/11 | 1 | Memory use is bounded | Wave 2 |
-| 4 Segment storage | 9/11 | | Restart no longer replays all history | Waves 1 and 2 |
+| 3 Memory segments | 10/11 | | Memory use is bounded | Wave 2 |
+| 4 Segment storage | 10/11 | | Restart no longer replays all history | Waves 1 and 2 |
 | 5 Compression | 7/10 | 3 | History takes less space | Wave 1 |
-| 6 Labels and index | 5/10 | 2 | Series are found by label | Waves 1 and 2 |
+| 6 Labels and index | 6/10 | 1 | Series are found by label | Waves 1 and 2 |
 | 7 Queries | 10/13 | | Aggregation, buckets, and limits | Waves 1 and 2 |
 | 8 Retention and compaction | 5/10 | | Old data is removed or rolled up | Wave 2, rest after 50% |
-| 9 Protocols and integrations | 1/11 | | Prometheus, Grafana, client libraries | After 50% |
+| 9 Protocols and integrations | 6/11 | | Redis clients, client libraries, Prometheus, Grafana | After 50% |
 | 10 Production operations | 0/12 | | Backup, security, upgrades | After 50% |
 | 11 Replication | 0/10 | | Survives losing a machine | After 50% |
 | 12 Clustering and tiering | 0/10 | | Grows past one machine | After 50% |
@@ -54,19 +54,20 @@ engine or server, so they are built in order.
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 | N-13 | Merge small segments, so that their number and indexes stay bounded | 8 | `engine`, `storage` | N-08 |
 
-N-01 to N-11, N-13, and N-14 (data expiry, Milestone 8) are built. Of the second half, these are too:
+N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, these are too:
 
 - N-15: Redis clients can use Nova, with the most-used `TS.*` commands (Milestone 9).
 - N-16: packages that install Nova in one step. Nothing is published yet.
-- N-17, part 1: guides and checks for Redis clients in four languages. Part 2 is a Python package.
+- N-17: guides and checks for Redis clients in four languages, and a Python package, which isn't published yet.
 - N-18, part 1: a password. Part 2 is encryption, and users with different rights.
-- N-21: a Rust client.
-- N-23: the upgraded `nova-cli`, except for live views and charts.
+- N-20, except for a limit on new series: commands that show what a database contains and what uses memory.
+- N-21: a Rust client. `nova-bench` doesn't use it yet.
+- N-23: the upgraded `nova-cli`.
+- N-32, in part: coverage limits, random tests, and fuzz targets. The weekly checks have to run on GitHub once.
 - N-31: checking and repairing segments.
 
 [The plan for the second half](SECOND_HALF_PLAN.md) divides the 80 items that were open before N-14 into issues N-14 to N-46,
-and says which can be built at the same time. It also covers what is left from the issues above, except for
-cutting the power during a checkpoint or merge, which is part of N-12.
+and says which can be built at the same time. It also covers what is left from the issues above.
 
 An issue is done when its roadmap items are implemented, covered by automated tests, and documented,
 and the full workspace checks pass. Items that need days of soak testing, controlled benchmark

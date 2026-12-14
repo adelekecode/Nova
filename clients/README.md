@@ -12,6 +12,9 @@ Nova speaks the protocol of Redis, so you use the Redis client that your languag
 These are the versions that we test. [REDIS.md](../docs/REDIS.md) describes every command, and what is different
 from Redis.
 
+For Python, there is also a [small package of our own](python/package/README.md) on top of redis-py. It writes points in
+batches, keeps them while the server is away, and reads the answers to `QUERY`. It isn't published yet.
+
 Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol.
 
 ## How this is tested
@@ -25,16 +28,17 @@ Run it yourself from the root of the repository:
 
 ```bash
 cargo build -p nova-server
-python3 clients/check.py python
+python3 clients/check.py python python/package
 ```
 
 Before that, fetch what the language needs:
 
 | Language | Needs | Fetches the client |
 | --- | --- | --- |
-| `python` | Python 3.10 | `pip install -r clients/python/requirements.txt` |
+| `python`, `python/package` | Python 3.11 | `pip install -r clients/python/requirements.txt` |
 | `typescript` | Node.js 22.18 | `npm ci --prefix clients/typescript` |
 | `go` | Go 1.26 | nothing to do |
 | `java` | Java 17 and Maven | `mvn -f clients/java dependency:build-classpath` |
 
-To add a check, add its name to `checks.txt` and the check to all four programs. A program that lacks one fails.
+To add a check, add its name to `checks.txt` and the check to all four programs. A program that lacks one fails. Our own
+package has [its own list](python/package/checks.txt), and tests that need no server in `python/package/tests`.

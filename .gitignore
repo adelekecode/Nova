@@ -4,6 +4,8 @@
 *.swp
 *.swo
 .DS_Store
+__pycache__/
+*.egg-info/
 nova-data/
 # Holds the password for compose.yaml.
 /.env

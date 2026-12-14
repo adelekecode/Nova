@@ -432,7 +432,7 @@ How both behave:
   already: no query or export returns them, and they are deleted later.
 - An export reads one part after the other. Writes that happen at the same time may be missing. It
   never replaces an existing file, and a file only gets its name when it is complete.
-- An export covers one metric, because the server can't list its metrics yet.
+- An export covers one metric. [`LIST METRICS`](#lists) shows which ones there are.
 
 ### Charts and live views
 

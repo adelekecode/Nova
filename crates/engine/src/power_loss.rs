@@ -1,0 +1,741 @@
+//! Tests what is left of a database after losing power at any moment.
+//!
+//! The system can keep changes in memory until they are synchronized. Losing power undoes any of them, in
+//! any combination: the contents of files, and their names in a directory. So the tests take the place of the
+//! disk and remember what was synchronized. Whenever the engine asks to synchronize something, they work out
+//! which states losing power could leave at that moment, and open a database in each of them.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File},
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nova_storage::sync::watch::{Synced, Watch, watch};
+use nova_types::{Point, Retention, SeriesKey};
+use tempfile::{TempDir, tempdir};
+
+use crate::{Description, Engine, EngineOptions, checkpoint::tests::limits};
+
+/// Neither directory exists at first.
+const DATABASE: &str = "new/database";
+
+/// Files and directories by their paths. Directories have no contents.
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+/// What is at a path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Node {
+    Directory,
+    /// The position in [`State::files`].
+    File(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Contents {
+    now: Vec<u8>,
+    durable: Vec<u8>,
+}
+
+/// Everything in a directory, and what of it is durable.
+#[derive(Clone, Debug, Default)]
+struct State {
+    files: Vec<Contents>,
+    now: BTreeMap<PathBuf, Node>,
+    durable: BTreeMap<PathBuf, Node>,
+}
+
+/// What became of contents that were not synchronized.
+#[derive(Clone, Copy, Debug)]
+enum Unsynced {
+    Lost,
+    Kept,
+    /// Half of what was added.
+    Half,
+    /// The size was kept, but nothing else.
+    Zeros,
+}
+
+/// By the positions in [`State::files`].
+type Fates = HashMap<usize, Unsynced>;
+
+impl Unsynced {
+    const ALL: [Self; 4] = [Self::Lost, Self::Kept, Self::Half, Self::Zeros];
+}
+
+impl State {
+    /// A state that losing power doesn't change.
+    fn of(tree: &Tree) -> Self {
+        let mut state = Self::default();
+        for (path, contents) in tree {
+            let node = contents.as_ref().map_or(Node::Directory, |contents| {
+                state.files.push(Contents {
+                    now: contents.clone(),
+                    durable: contents.clone(),
+                });
+                Node::File(state.files.len() - 1)
+            });
+            state.now.insert(path.clone(), node);
+        }
+        state.durable.clone_from(&state.now);
+        state
+    }
+
+    /// Returns what losing power can leave.
+    fn after_losing_power(&self) -> HashSet<Tree> {
+        let paths: BTreeSet<_> = self.now.keys().chain(self.durable.keys()).collect();
+        let changed: Vec<_> = paths
+            .into_iter()
+            .filter(|path| self.now.get(*path) != self.durable.get(*path))
+            .collect();
+        let mut kept: Vec<HashSet<&PathBuf>> = Vec::new();
+        if changed.len() <= 4 {
+            for combination in 0_u32..1 << changed.len() {
+                let is_kept = |(index, _): &(usize, _)| combination & (1 << index) != 0;
+                let paths = changed.iter().enumerate().filter(is_kept);
+                kept.push(paths.map(|(_, path)| *path).collect());
+            }
+        } else {
+            kept.push(HashSet::new());
+            kept.push(changed.iter().copied().collect());
+            for one in &changed {
+                kept.push(HashSet::from([*one]));
+                kept.push(changed.iter().copied().filter(|path| path != one).collect());
+            }
+        }
+        let fates = self.fates();
+        kept.iter()
+            .flat_map(|kept| fates.iter().map(|fates| self.tree(kept, fates)))
+            .collect()
+    }
+
+    /// Returns what can become of the files that are not synchronized. Each one has its own fate.
+    fn fates(&self) -> Vec<Fates> {
+        let nodes = self.now.values().chain(self.durable.values());
+        let files: BTreeSet<_> = nodes
+            .filter_map(|node| match node {
+                Node::File(file) => Some(*file),
+                Node::Directory => None,
+            })
+            .filter(|&file| self.files[file].now != self.files[file].durable)
+            .collect();
+        if files.len() <= 3 {
+            return files.iter().fold(vec![Fates::new()], |all, &file| {
+                let with = |fates: &Fates| {
+                    Unsynced::ALL.map(|fate| {
+                        let mut fates = fates.clone();
+                        fates.insert(file, fate);
+                        fates
+                    })
+                };
+                all.iter().flat_map(with).collect()
+            });
+        }
+        // One differs from all others.
+        let mut all = Vec::new();
+        for &one in &files {
+            for fate in Unsynced::ALL {
+                for others in Unsynced::ALL {
+                    let mut fates: Fates = files.iter().map(|&file| (file, others)).collect();
+                    fates.insert(one, fate);
+                    all.push(fates);
+                }
+            }
+        }
+        all
+    }
+
+    /// Returns what is left if only some names were kept of those that are not durable.
+    fn tree(&self, kept: &HashSet<&PathBuf>, fates: &Fates) -> Tree {
+        let mut tree = Tree::new();
+        // Directories come before what is in them.
+        for path in self
+            .now
+            .keys()
+            .chain(self.durable.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let side = if kept.contains(path) {
+                &self.now
+            } else {
+                &self.durable
+            };
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let is_reachable = parent.as_os_str().is_empty() || tree.contains_key(parent);
+            if let Some(node) = side.get(path).filter(|_| is_reachable) {
+                // A write to a log that has its size but not its contents needs a repair, as RFC 0007 says. It was
+                // never confirmed, but nothing tells it from damage. That is no excuse for what replaces a log.
+                let is_replaced = self
+                    .durable
+                    .get(path)
+                    .is_some_and(|durable| durable != node);
+                let is_log =
+                    !is_replaced && path.extension().is_some_and(|extension| extension == "wal");
+                let contents = match node {
+                    Node::Directory => None,
+                    Node::File(file) => {
+                        let fate = fates.get(file).copied().unwrap_or(Unsynced::Lost);
+                        Some(self.files[*file].after(fate, is_log))
+                    }
+                };
+                tree.insert(path.clone(), contents);
+            }
+        }
+        tree
+    }
+
+    fn write(&self, directory: &Path) -> HashMap<u64, usize> {
+        let mut numbers = HashMap::new();
+        for (path, node) in &self.now {
+            let path = directory.join(path);
+            match node {
+                Node::Directory => fs::create_dir(path).unwrap(),
+                Node::File(file) => {
+                    fs::write(&path, &self.files[*file].now).unwrap();
+                    numbers.insert(fs::metadata(path).unwrap().ino(), *file);
+                }
+            }
+        }
+        numbers
+    }
+}
+
+impl Contents {
+    /// A log is only ever added to.
+    fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
+        let added = self.now.strip_prefix(&self.durable[..]);
+        match (unsynced, added) {
+            (Unsynced::Kept, _) => self.now.clone(),
+            (Unsynced::Half, Some(added)) => [&self.durable, &added[..added.len() / 2]].concat(),
+            (Unsynced::Zeros, Some(added)) if !is_log => {
+                [&self.durable[..], &vec![0; added.len()]].concat()
+            }
+            _ => self.durable.clone(),
+        }
+    }
+}
+
+/// How many steps of a test are stored, at least and at most.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Progress {
+    confirmed: usize,
+    started: usize,
+}
+
+/// What a test finds after something went wrong.
+struct Image {
+    state: State,
+    progress: Progress,
+    context: String,
+}
+
+/// Takes the place of a disk for one directory.
+struct Disk {
+    directory: TempDir,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    state: State,
+    /// Which file has which number on the disk.
+    numbers: HashMap<u64, usize>,
+    /// Keeps the numbers of deleted files from being used again.
+    open: Vec<File>,
+    progress: Progress,
+    /// Whether to collect images.
+    images: Option<Images>,
+}
+
+#[derive(Default)]
+struct Images {
+    after_losing_power: Vec<Image>,
+    /// The process was killed, so nothing is lost yet, but nothing more is durable either.
+    after_a_crash: Vec<Image>,
+    seen: HashSet<(Tree, Progress)>,
+}
+
+impl Disk {
+    fn new(state: State, progress: Progress, collect: bool) -> (Arc<Self>, Watch) {
+        let directory = tempdir().unwrap();
+        let numbers = state.write(directory.path());
+        let disk = Arc::new(Self {
+            directory,
+            inner: Mutex::new(Inner {
+                state,
+                numbers,
+                open: Vec::new(),
+                progress,
+                images: collect.then(Images::default),
+            }),
+        });
+        let watched = Arc::clone(&disk);
+        let watch = watch(move |synced| watched.sync(synced));
+        (disk, watch)
+    }
+
+    fn database(&self) -> PathBuf {
+        self.directory.path().join(DATABASE)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// Returns whether this was about something on this disk.
+    fn sync(&self, synced: Synced<'_>) -> bool {
+        let root = self.directory.path();
+        let is_mine = match synced {
+            Synced::Directory(path) => path.starts_with(root),
+            Synced::File(file) => {
+                // Other tests run at the same time, and some need a synchronization to fail.
+                let number = file.metadata().unwrap().ino();
+                at_one_moment(|| list(root))
+                    .values()
+                    .any(|found| found.number == Some(number))
+            }
+        };
+        let mut inner = self.lock();
+        // Without images, nobody asks what is durable.
+        if !is_mine || inner.images.is_none() {
+            return is_mine;
+        }
+        inner.update(root);
+        let event = match synced {
+            Synced::Directory(path) => {
+                let path = path.strip_prefix(root).unwrap();
+                format!("synchronizing directory {}", path.display())
+            }
+            Synced::File(file) => {
+                let number = file.metadata().unwrap().ino();
+                let file = inner.numbers.get(&number).map(|file| Node::File(*file));
+                let mut now = inner.state.now.iter();
+                let path = now.find(|(_, node)| Some(**node) == file);
+                format!("synchronizing file {:?}", path.map(|(path, _)| path))
+            }
+        };
+        inner.collect(&event);
+        // What changed since is not covered.
+        let state = &mut inner.state;
+        match synced {
+            Synced::Directory(path) => {
+                let path = path.strip_prefix(root).unwrap();
+                state.durable.retain(|name, _| name.parent() != Some(path));
+                let names = state.now.iter();
+                let names = names.filter(|(name, _)| name.parent() == Some(path));
+                let names: Vec<_> = names.map(|(name, node)| (name.clone(), *node)).collect();
+                state.durable.extend(names);
+            }
+            Synced::File(file) => {
+                let number = file.metadata().unwrap().ino();
+                // Otherwise it was deleted in the meantime.
+                if let Some(&file) = inner.numbers.get(&number) {
+                    let contents = &mut inner.state.files[file];
+                    contents.durable.clone_from(&contents.now);
+                }
+            }
+        }
+        true
+    }
+
+    fn collect(&self, event: &str) {
+        let mut inner = self.lock();
+        inner.update(self.directory.path());
+        inner.collect(event);
+    }
+}
+
+impl Inner {
+    /// Looks at what is in the directory now.
+    fn update(&mut self, root: &Path) {
+        let (found, contents) = at_one_moment(|| {
+            let found = list(root)?;
+            let mut contents = BTreeMap::new();
+            for (path, entry) in &found {
+                if let Some(number) = entry.number {
+                    let file = File::open(root.join(path))?;
+                    contents.insert(number, (fs::read(root.join(path))?, file));
+                }
+            }
+            if list(root)? != found {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            Ok((found, contents))
+        });
+        for (number, (contents, open)) in contents {
+            let file = *self.numbers.entry(number).or_insert_with(|| {
+                self.state.files.push(Contents::default());
+                self.open.push(open);
+                self.state.files.len() - 1
+            });
+            self.state.files[file].now = contents;
+        }
+        let node = |entry: Entry| match entry.number {
+            Some(number) => Node::File(self.numbers[&number]),
+            None => Node::Directory,
+        };
+        let found = found.into_iter();
+        self.state.now = found.map(|(path, entry)| (path, node(entry))).collect();
+    }
+
+    fn collect(&mut self, event: &str) {
+        let Some(images) = &mut self.images else {
+            return;
+        };
+        let progress = self.progress;
+        for tree in self.state.after_losing_power() {
+            if images.seen.insert((tree.clone(), progress)) {
+                let context = format!("losing power before {event}");
+                images.after_losing_power.push(Image {
+                    state: State::of(&tree),
+                    progress,
+                    context,
+                });
+            }
+        }
+        images.after_a_crash.push(Image {
+            state: self.state.clone(),
+            progress,
+            context: format!("a crash before {event}"),
+        });
+    }
+}
+
+/// A file or directory, with what changes when it is written.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Entry {
+    /// Not set for directories.
+    number: Option<u64>,
+    size: u64,
+    changed: (i64, i64),
+}
+
+fn list(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
+    let mut entries = BTreeMap::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(root.join(&directory))? {
+            let entry = entry?;
+            let (path, metadata) = (directory.join(entry.file_name()), entry.metadata()?);
+            let is_directory = metadata.is_dir();
+            if is_directory {
+                directories.push(path.clone());
+            }
+            let entry = Entry {
+                number: (!is_directory).then(|| metadata.ino()),
+                size: if is_directory { 0 } else { metadata.len() },
+                changed: if is_directory {
+                    (0, 0)
+                } else {
+                    (metadata.mtime(), metadata.mtime_nsec())
+                },
+            };
+            entries.insert(path, entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// Repeats something that fails while another thread changes the directory.
+fn at_one_moment<T>(mut look: impl FnMut() -> io::Result<T>) -> T {
+    for _ in 0..1_000 {
+        if let Ok(found) = look() {
+            return found;
+        }
+    }
+    panic!("the directory never stopped changing");
+}
+
+/// What a client does.
+#[derive(Clone, Debug)]
+enum Step {
+    Write(Vec<(&'static str, i64, f64)>),
+    /// Creates a series with a label.
+    Describe(&'static str, &'static str),
+    /// Sets a limit for a series. Its length is never reached.
+    Keep(&'static str, u64),
+}
+
+/// What a client can see.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Seen {
+    points: BTreeMap<String, BTreeMap<i64, f64>>,
+    labels: BTreeMap<String, String>,
+    limits: BTreeMap<String, Retention>,
+}
+
+const SERIES: [&str; 4] = ["cpu", "mem.used", r#"cpu{host="web 1"}"#, "described"];
+const YEAR: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+fn series(name: &str) -> SeriesKey {
+    name.parse().unwrap()
+}
+
+/// Enough for several segments, and for merging them, with overwrites and late points.
+fn steps() -> Vec<Step> {
+    vec![
+        Step::Write(vec![("cpu", 1, 1.0), ("mem.used", 5, 1.0)]),
+        Step::Describe("described", "first"),
+        Step::Write(vec![("cpu", 9, 2.0), (SERIES[2], 7, 2.0), ("cpu", 3, 2.0)]),
+        Step::Keep("cpu", 900),
+        Step::Write(vec![("cpu", 1, 3.0), ("cpu", 7, 3.0)]),
+        Step::Write(vec![
+            (SERIES[2], 7, 4.0),
+            ("mem.used", 2, 4.0),
+            ("mem.used", 5, 4.0),
+            ("cpu", 12, 4.0),
+        ]),
+        Step::Write(vec![("cpu", 2, 5.0)]),
+        Step::Describe("other", "second"),
+        Step::Write(vec![("cpu", 9, 6.0), ("cpu", 13, 6.0), (SERIES[2], 8, 6.0)]),
+        Step::Keep("mem.used", 800),
+        Step::Write(vec![
+            ("mem.used", 7, 7.0),
+            ("cpu", 7, 7.0),
+            ("described", 1, 7.0),
+        ]),
+        Step::Write(vec![
+            ("cpu", 1, 8.0),
+            (SERIES[2], 3, 8.0),
+            ("mem.used", 5, 8.0),
+        ]),
+        Step::Write(vec![
+            ("cpu", 14, 9.0),
+            ("mem.used", 9, 9.0),
+            ("cpu", 3, 9.0),
+        ]),
+    ]
+}
+
+impl Step {
+    fn apply(&self, engine: &Engine) {
+        match self {
+            Self::Write(points) => {
+                let points = points.iter();
+                let points =
+                    points.map(|&(name, time, value)| (series(name), Point::new(time, value)));
+                engine.write_batch(points).unwrap();
+            }
+            Self::Describe(name, value) => {
+                let description = Description {
+                    retention: None,
+                    labels: vec![("kind".to_owned(), (*value).to_owned())],
+                };
+                let created = engine.create_many_series(vec![(series(name), description)]);
+                created.into_iter().collect::<Result<(), _>>().unwrap();
+            }
+            Self::Keep(name, years) => {
+                let retention = Retention::from_millis(years * YEAR);
+                engine
+                    .set_retention(name.parse().unwrap(), retention)
+                    .unwrap();
+            }
+        }
+    }
+
+    fn expect(&self, seen: &mut Seen) {
+        match self {
+            Self::Write(points) => {
+                for &(name, time, value) in points {
+                    let points = seen.points.entry(name.to_owned()).or_default();
+                    points.insert(time, value);
+                }
+            }
+            Self::Describe(name, value) => {
+                seen.labels.insert((*name).to_owned(), (*value).to_owned());
+            }
+            Self::Keep(name, years) => {
+                let retention = Retention::from_millis(years * YEAR);
+                seen.limits.insert((*name).to_owned(), retention);
+            }
+        }
+    }
+}
+
+fn look(engine: &Engine) -> Seen {
+    let mut seen = Seen::default();
+    for name in SERIES {
+        let points = engine.range(&series(name), i64::MIN, i64::MAX).unwrap();
+        if !points.is_empty() {
+            let points = points.iter().map(|point| (point.timestamp, point.value));
+            seen.points.insert(name.to_owned(), points.collect());
+        }
+    }
+    for name in ["described", "other"] {
+        if let Some(description) = engine.description(&series(name)) {
+            let (_, label) = &description.labels[0];
+            seen.labels.insert(name.to_owned(), label.clone());
+        }
+    }
+    for rule in engine.retention_rules() {
+        seen.limits
+            .insert(rule.selector.to_string(), rule.retention);
+    }
+    seen
+}
+
+/// Waits until the background thread has nothing left to do.
+fn wait_until_idle(engine: &Engine) {
+    let started = Instant::now();
+    while !engine.shared.signals.is_waiting() {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct Test {
+    options: EngineOptions,
+    steps: Vec<Step>,
+    /// What can be seen after each number of steps.
+    expected: Vec<Seen>,
+}
+
+impl Test {
+    fn new() -> Self {
+        let mut seen = Seen::default();
+        let mut expected = vec![seen.clone()];
+        for step in steps() {
+            step.expect(&mut seen);
+            expected.push(seen.clone());
+        }
+        Self {
+            options: EngineOptions {
+                limits: limits(4),
+                ..EngineOptions::default()
+            },
+            steps: steps(),
+            expected,
+        }
+    }
+
+    fn open(&self, disk: &Disk) -> Result<Engine, String> {
+        let opened = Engine::open_with_options(disk.database(), self.options);
+        opened.map_err(|error| {
+            error
+                .to_string()
+                .replace(disk.directory.path().to_str().unwrap(), "")
+        })
+    }
+
+    /// Does one step, which only counts as stored once it is confirmed.
+    fn step(&self, engine: &Engine, disk: &Disk, number: usize) {
+        disk.lock().progress.started = number + 1;
+        self.steps[number].apply(engine);
+        disk.lock().progress.confirmed = number + 1;
+    }
+
+    /// Opens a database in some state, and checks that everything confirmed is there. Then goes on
+    /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
+    fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
+        let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect);
+        let result = self.open(&disk).and_then(|engine| {
+            let seen = look(&engine);
+            let Progress { confirmed, started } = image.progress;
+            let found = (confirmed..=started).find(|&steps| self.expected[steps] == seen);
+            let found = found.ok_or_else(|| {
+                let older = self.expected.iter().position(|expected| *expected == seen);
+                format!("after {confirmed} to {started} steps, {older:?} are left")
+            })?;
+            // From now on, it has to stay like this.
+            disk.lock().progress = Progress {
+                confirmed: found,
+                started: found,
+            };
+            wait_until_idle(&engine);
+            disk.collect("going on");
+            if found < self.steps.len() {
+                self.step(&engine, &disk, found);
+                wait_until_idle(&engine);
+                disk.collect("going on");
+                if look(&engine) != self.expected[found + 1] {
+                    return Err("the next step is not visible".to_owned());
+                }
+            }
+            Ok(())
+        });
+        drop(watch);
+        let problem = result.err();
+        let problem = problem.map(|problem| format!("{}: {problem}", image.context));
+        let images = disk.lock().images.take();
+        (problem, images.unwrap_or_default())
+    }
+
+    /// Recovers all images. Returns the problems with how often each occurred, and further images.
+    fn recover_all(
+        &self,
+        images: &[Image],
+        collect: bool,
+    ) -> (BTreeMap<String, usize>, Vec<Image>) {
+        let next = AtomicUsize::new(0);
+        let results = Mutex::new((BTreeMap::new(), Vec::new(), HashSet::new()));
+        thread::scope(|scope| {
+            // Most of the time, each waits for the background thread of its database.
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
+                        let (problem, found) = self.recover(image, collect);
+                        let mut results = results.lock().unwrap();
+                        let (problems, images, seen) = &mut *results;
+                        if let Some(problem) = problem {
+                            *problems.entry(problem).or_default() += 1;
+                        }
+                        for image in found.after_losing_power {
+                            // Nothing is lost a second time, so this says everything about it.
+                            let tree = image.state.tree(&HashSet::new(), &Fates::new());
+                            if seen.insert((tree, image.progress)) {
+                                images.push(image);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let (problems, images, _) = results.into_inner().unwrap();
+        (problems, images)
+    }
+}
+
+#[test]
+fn nothing_confirmed_is_lost_with_the_power() {
+    let test = Test::new();
+    let start = Progress {
+        confirmed: 0,
+        started: 0,
+    };
+    let (disk, watch) = Disk::new(State::default(), start, true);
+    let mut engine = test.open(&disk).unwrap();
+    for number in 0..test.steps.len() {
+        test.step(&engine, &disk, number);
+        wait_until_idle(&engine);
+        disk.collect("the next step");
+        if number == test.steps.len() / 2 {
+            drop(engine);
+            engine = test.open(&disk).unwrap();
+        }
+    }
+    assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    // Otherwise, this would not test everything.
+    assert!(engine.metrics().checkpoint_seconds.count() > 0);
+    assert!(engine.metrics().merge_seconds.count() > 0);
+    drop(engine);
+    drop(watch);
+
+    let images = disk.lock().images.take().unwrap();
+    let (mut problems, mut again) = test.recover_all(&images.after_losing_power, true);
+    // A process that is killed leaves things that can be seen but are not durable. Then the power is lost
+    // while the next one recovers the database, or after that.
+    let (after_a_crash, more) = test.recover_all(&images.after_a_crash, true);
+    problems.extend(after_a_crash);
+    again.extend(more);
+    assert!(images.after_losing_power.len() > 100 && again.len() > 300);
+    let (while_recovering, _) = test.recover_all(&again, false);
+    problems.extend(while_recovering);
+    assert!(problems.is_empty(), "{problems:#?}");
+}

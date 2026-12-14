@@ -570,8 +570,8 @@ pub async fn serve_with_limits_until_shutdown(
 ///
 /// # Errors
 ///
-/// Returns an error if the shutdown future reports one, if the engine cannot be flushed, or if the system
-/// has no random numbers.
+/// Returns an error if the shutdown future reports one, if the engine cannot be flushed, if the address of
+/// the listener cannot be read, or if the system has no random numbers.
 pub async fn serve_monitored(
     listener: TcpListener,
     engine: SharedEngine,
@@ -604,6 +604,11 @@ pub async fn serve_monitored(
         unsent: Arc::default(),
         logins,
     };
+    let address = listener
+        .local_addr()
+        .context("failed to read the listening address")?;
+    // Programs wait for this line, and then expect an answer, also from the status address.
+    info!(%address, "Nova is ready");
 
     loop {
         tokio::select! {

@@ -8,10 +8,10 @@ use std::{
     sync::Arc,
 };
 
+use nova_wal::sync;
+
 use crate::{
-    Segment, SegmentMerge, SegmentWriter, StorageError,
-    files::{self, TEMPORARY_SUFFIX},
-    manifest::Manifest,
+    Segment, SegmentMerge, SegmentWriter, StorageError, files::TEMPORARY_SUFFIX, manifest::Manifest,
 };
 
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -34,7 +34,8 @@ pub struct SegmentStore {
 }
 
 impl SegmentStore {
-    /// Opens the store in a directory, creating both if needed.
+    /// Opens the store in a directory, creating both if needed. All names next to the directory are durable
+    /// afterwards.
     ///
     /// Files that the manifest does not list are never read. They are the traces of interrupted
     /// work, and [`SegmentStore::orphans`] lists them.
@@ -45,17 +46,23 @@ impl SegmentStore {
     /// if any live segment is missing, unreadable, or has a damaged index.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let directory = directory.into();
-        fs::create_dir_all(&directory).map_err(|error| StorageError::io(&directory, error))?;
+        fs::create_dir_all(&directory)
+            .and_then(|()| sync::parent(&directory))
+            .map_err(|error| StorageError::io(&directory, error))?;
         let files = list_segment_files(&directory)?;
         let manifest = match Manifest::load(&directory)? {
-            Some(manifest) => manifest,
+            Some(manifest) => {
+                // It can be new, and the process can have ended before its name was durable. Files are
+                // deleted because of it, and the one before it needs them.
+                sync::directory(&directory).map_err(|error| StorageError::io(&directory, error))?;
+                manifest
+            }
             // The manifest is written before any segment can be, so it can only be missing next to
             // one if it was lost. Starting empty would then hide data.
             None if files.iter().any(|file| !file.temporary) => {
                 return Err(StorageError::MissingManifest(directory));
             }
             None => {
-                files::sync_parent(&directory)?;
                 let manifest = Manifest::default();
                 manifest.store(&directory)?;
                 manifest

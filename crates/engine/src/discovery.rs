@@ -171,7 +171,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if a regular expression is invalid, this takes too long, or it is cancelled.
+    /// Returns an error if a regular expression is invalid, this needs more memory than a query may use, takes
+    /// too long, or is cancelled.
     pub fn memory_use(
         &self,
         selector: Option<&Selector>,

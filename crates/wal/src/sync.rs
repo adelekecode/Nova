@@ -1,0 +1,227 @@
+//! Makes files and their names durable.
+//!
+//! Everything in Nova's data directory that has to survive a loss of power goes through here, and through
+//! nothing else. This way, a test knows what would survive at any moment.
+
+use std::{
+    fs::{self, File},
+    io::{
+        self,
+        ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported},
+    },
+    path::{Path, absolute},
+};
+
+/// Makes the contents of a file durable, but not its name.
+///
+/// # Errors
+///
+/// Returns an error if that is uncertain. A later success doesn't make it certain, because some systems drop
+/// what they failed to write and then report success.
+pub fn file(file: &File) -> io::Result<()> {
+    #[cfg(feature = "watch-sync")]
+    if watch::is_handled(watch::Synced::File(file)) {
+        return Ok(());
+    }
+    #[expect(clippy::disallowed_methods, reason = "this is the only place for it")]
+    file.sync_data()
+}
+
+/// Makes the names in a directory durable, including that some are gone.
+///
+/// # Errors
+///
+/// Returns an error if that is uncertain.
+pub fn directory(path: &Path) -> io::Result<()> {
+    let path = or_current(path);
+    #[cfg(feature = "watch-sync")]
+    if watch::is_handled(watch::Synced::Directory(path)) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        #[expect(clippy::disallowed_methods, reason = "this is the only place for it")]
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Makes the names in a file's directory durable.
+///
+/// # Errors
+///
+/// Returns an error if that is uncertain.
+pub fn parent(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), directory)
+}
+
+/// Creates a directory, and those it is in, unless they exist. Then makes the names of all of them durable,
+/// because whoever created them can have ended before that.
+///
+/// `first_file` is the name of what the caller creates in it next. Once that exists, all of this has happened
+/// before, and only the name of `path` itself is synchronized again. All of them can take 50 ms.
+///
+/// Some names can't be made durable, although everything else works, and that is ignored. This process may not be
+/// allowed to list the directory that a name is in, or that can be on a file system that nobody can change, or on
+/// one that has no such function, as with some network file systems. For directories that existed and are further
+/// up, other errors are ignored too, because it is only a precaution there: most are as old as the system.
+///
+/// # Errors
+///
+/// Returns an error if one of them can't be created, or if making the name of a new one or of `path` itself
+/// durable fails for another reason.
+pub fn create_directory(path: &Path, first_file: &str) -> io::Result<()> {
+    // Those that a relative path is in count too.
+    let path = absolute(or_current(path))?;
+    let is_missing = |path: &&Path| !path.exists();
+    let new = path.ancestors().take_while(is_missing).count();
+    fs::create_dir_all(&path)?;
+    let is_known = path.join(first_file).exists();
+    let levels = if is_known { 1 } else { usize::MAX };
+    for (level, directory) in path.ancestors().enumerate().take(levels) {
+        match parent(directory) {
+            Err(error) if level < new.max(1) && !is_impossible(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether an error says that the names in a directory can never be synchronized, and not that it failed.
+fn is_impossible(error: &io::Error) -> bool {
+    /// Apple's `ENOTSUP`. Rust has no kind for it, only for `EOPNOTSUPP`, which is the same on Linux.
+    const APPLE_ENOTSUP: i32 = 45;
+    matches!(
+        error.kind(),
+        PermissionDenied | InvalidInput | ReadOnlyFilesystem | Unsupported
+    ) || cfg!(target_vendor = "apple") && error.raw_os_error() == Some(APPLE_ENOTSUP)
+}
+
+/// A relative path with one part is in the current directory.
+fn or_current(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Lets tests take the place of the disk.
+#[cfg(feature = "watch-sync")]
+pub mod watch {
+    use std::{
+        fs::File,
+        path::Path,
+        sync::{Arc, PoisonError, RwLock},
+    };
+
+    /// What is made durable.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Synced<'a> {
+        /// The contents of a file.
+        File(&'a File),
+        /// The names in a directory.
+        Directory(&'a Path),
+    }
+
+    /// Returns whether it took care of something itself. The disk isn't asked then.
+    type Watcher = dyn Fn(Synced<'_>) -> bool + Send + Sync;
+
+    static WATCHERS: RwLock<Vec<Arc<Watcher>>> = RwLock::new(Vec::new());
+
+    /// Calls a function before anything is made durable, until the returned value is dropped.
+    pub fn watch(watcher: impl Fn(Synced<'_>) -> bool + Send + Sync + 'static) -> Watch {
+        let watcher: Arc<Watcher> = Arc::new(watcher);
+        let mut watchers = WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
+        watchers.push(Arc::clone(&watcher));
+        Watch(watcher)
+    }
+
+    /// Ends what [`watch`] started when it is dropped.
+    #[must_use]
+    pub struct Watch(Arc<Watcher>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let mut watchers = WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
+            watchers.retain(|watcher| !Arc::ptr_eq(watcher, &self.0));
+        }
+    }
+
+    pub(super) fn is_handled(synced: Synced<'_>) -> bool {
+        let watchers = WATCHERS.read().unwrap_or_else(PoisonError::into_inner);
+        let watchers = watchers.clone();
+        // All of them are called, even if the first one took care of it.
+        let handled = watchers.iter().filter(|watcher| watcher(synced));
+        handled.count() > 0
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn directories_are_created_once() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("new/database");
+        create_directory(&path, "file").unwrap();
+        create_directory(&path, "file").unwrap();
+        assert!(path.is_dir());
+
+        fs::write(path.join("file"), "").unwrap();
+        create_directory(&path.join("file"), "file").unwrap_err();
+        create_directory(&path.join("file/below"), "file").unwrap_err();
+    }
+
+    #[test]
+    fn a_name_without_a_directory_is_in_the_current_one() {
+        parent(Path::new("Cargo.toml")).unwrap();
+    }
+
+    #[test]
+    fn only_impossible_synchronizations_are_ignored() {
+        // EPERM, EACCES, EINVAL, and EROFS, then what a file system without the function answers.
+        let unsupported: &[i32] = if cfg!(target_vendor = "apple") {
+            &[45, 78, 102]
+        } else if cfg!(target_os = "linux") {
+            &[38, 95]
+        } else {
+            &[]
+        };
+        for &number in [1, 13, 22, 30].iter().chain(unsupported) {
+            assert!(
+                is_impossible(&io::Error::from_raw_os_error(number)),
+                "{number}"
+            );
+        }
+        // EIO and ENOSPC.
+        for number in [5, 28] {
+            assert!(
+                !is_impossible(&io::Error::from_raw_os_error(number)),
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_directory_around_it_does_not_have_to_be_readable() {
+        let root = tempdir().unwrap();
+        let outer = root.path().join("outer");
+        fs::create_dir(&outer).unwrap();
+
+        // Files can be created in it, but not listed.
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o300)).unwrap();
+        let first = create_directory(&outer.join("new/database"), "file");
+        let second = create_directory(&outer.join("new/database"), "file");
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o700)).unwrap();
+        first.unwrap();
+        second.unwrap();
+    }
+}

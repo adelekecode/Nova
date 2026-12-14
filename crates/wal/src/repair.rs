@@ -11,6 +11,7 @@ use std::{
 use crate::{
     LogEnd, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
     frames::{Frame, FrameReader, parse},
+    sync,
 };
 
 /// What a log contains, and which parts of it are unreadable.
@@ -153,10 +154,10 @@ fn write_intact_frames(
 ) -> Result<(), WalError> {
     let mut output = BufWriter::new(File::create(repaired)?);
     scan(path, end, |frame| output.write_all(frame))?;
-    output
+    let output = output
         .into_inner()
-        .map_err(io::IntoInnerError::into_error)?
-        .sync_all()?;
+        .map_err(io::IntoInnerError::into_error)?;
+    sync::file(&output)?;
 
     if Wal::replay(repaired)?.len() as u64 != expected.points {
         return Err(WalError::Corrupt(
@@ -169,7 +170,7 @@ fn write_intact_frames(
 /// Keeps the original under a new name, then puts the repaired log in its place.
 fn replace_log(path: &Path, repaired: &Path) -> io::Result<PathBuf> {
     let backup = keep_original(path)?;
-    sync_parent(path)?;
+    sync::parent(path)?;
     replace_file(path, repaired)?;
     Ok(backup)
 }
@@ -194,8 +195,9 @@ fn keep_original(path: &Path) -> io::Result<PathBuf> {
 
 /// Copies a file without ever replacing an existing one.
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut input = File::open(from)?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let copied = io::copy(&mut File::open(from)?, &mut output).and_then(|_| output.sync_all());
+    let copied = io::copy(&mut input, &mut output).and_then(|_| sync::file(&output));
     if copied.is_err() {
         let _ = fs::remove_file(to);
     }
@@ -205,18 +207,7 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
 /// Puts a synchronized file in the place of another in one durable step.
 pub fn replace_file(path: &Path, replacement: &Path) -> io::Result<()> {
     fs::rename(replacement, path)?;
-    sync_parent(path)
-}
-
-/// Makes new names in a file's directory durable.
-pub fn sync_parent(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    sync::parent(path)
 }
 
 pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -391,6 +382,20 @@ mod tests {
         assert_eq!(fs::read(&second).unwrap(), b"second damaged log");
         assert!(copy_new(&path, &second).is_err());
         assert_eq!(fs::read(second).unwrap(), b"second damaged log");
+    }
+
+    /// This is how the original is kept on a file system without hard links.
+    #[test]
+    fn a_copy_is_complete_or_does_not_exist() {
+        let (directory, path) = log_file(b"damaged log");
+        let copy = directory.path().join("copy");
+        copy_new(&path, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"damaged log");
+
+        let missing = directory.path().join("missing");
+        let copy = directory.path().join("copy of nothing");
+        assert!(copy_new(&missing, &copy).is_err());
+        assert!(!copy.exists());
     }
 
     #[test]

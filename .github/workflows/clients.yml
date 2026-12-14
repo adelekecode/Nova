@@ -37,7 +37,7 @@ jobs:
       - name: Python
         run: |
           pip install -r clients/python/requirements.txt
-          python clients/check.py python
+          python clients/check.py python python/package
 
       # A language is checked even if another one failed.
       - uses: actions/setup-node@v7.2.0

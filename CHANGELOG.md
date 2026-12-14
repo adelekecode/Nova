@@ -23,6 +23,8 @@ Nova has not had a release yet.
   database uses, or a metric or series.
 - `QUERY ... FIRST <count>` returns the oldest points of each series.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
+- [A small package for Python](clients/python/package/README.md) on top of redis-py. It writes points in batches, keeps them
+  while the server is away, and reads the answers to `QUERY`, `RANGE`, `LIST`, and `RETENTION`. It isn't published yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
   into batches, has time limits, and connects again after a restart. A write that may have been stored already
   is only repeated if you allow it.
@@ -106,6 +108,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Losing power could lose confirmed writes in rare cases.** A new database could disappear as a whole, because
+  the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
+  power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
+  the server was killed could be lost in the same way.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
