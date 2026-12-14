@@ -499,6 +499,8 @@ fn merging_waits_until_there_is_room() {
             "cpu",
             (0..4).map(|index| START + batch * 4 + index),
         );
+        // Until the next look, what was written counts as used, and one byte more would be too much.
+        wait_until("the next look", || engine.shared.disk_shortage().is_none());
     }
     wait_until("the segments", || engine.disk_segment_count() == 6);
     wait_until("the note", || engine.status().is_waiting_for_room);
