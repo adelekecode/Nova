@@ -16,8 +16,8 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, WalError, deletions_path,
-    load_deletions, segment_number, store_deletions,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, WalError,
+    deletions_path, load_deletions, segment_number, store_deletions,
 };
 use nova_types::{MatchKind, MetricName, Selector, SeriesKey};
 use tracing::info;
@@ -191,13 +191,13 @@ impl Deletions {
         }
     }
 
-    /// Reads the deletions of a database. `are_required` says whether its manifest needs the file of them.
+    /// Reads the deletions of a database. `required` is what its manifest needs.
     ///
     /// Nothing is checked against the limits, so that lowering one never prevents a restart.
-    pub fn load(directory: &Path, are_required: bool) -> Result<Self, EngineError> {
+    pub fn load(directory: &Path, required: RequiredFiles) -> Result<Self, EngineError> {
         let stored = match load_deletions(directory)? {
             Some(stored) => stored,
-            None if are_required => {
+            None if required.contains(RequiredFiles::DELETIONS) => {
                 return Err(EngineError::MissingDeletions(deletions_path(directory)));
             }
             None => Vec::new(),
@@ -516,10 +516,14 @@ impl Shared {
         self.start_log_for_deletion(&mut log)?;
         let mut files = self.settled_files()?;
         let current = self.deletions();
-        if !files.store.requires_deletions() {
+        if !files
+            .store
+            .required_files()
+            .contains(RequiredFiles::DELETIONS)
+        {
             // In this order, because a database that requires the file can't be opened without it.
             self.store_deletions(&current)?;
-            self.with_reserve(|| Ok(files.store.require_deletions()?))?;
+            self.with_reserve(|| Ok(files.store.require(RequiredFiles::DELETIONS)?))?;
             self.reach(Stage::DeletionsRequired)?;
         }
         let deletion = deletion(log.number, files.store.next_segment());

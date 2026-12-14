@@ -16,6 +16,7 @@ use nova_query::{
     Aggregation, Cancellation, Execution, Function, Limits, Operation, Query, Selection,
     SystemClock, TimeRange,
 };
+use nova_storage::{WalFrame, WalRecord};
 use nova_types::{LabelMatcher, Listed, MatchKind, NameKind, Point, Selector};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
@@ -25,7 +26,7 @@ use super::{
     MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
 };
 use crate::{
-    Description, Engine, EngineError, EngineOptions,
+    Description, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{Stage, tests::copy_at_one_moment},
     logs, repair_logs,
     retention::tests::{
@@ -842,6 +843,53 @@ const COVERED: [Stage; 13] = [
     Stage::DeletionsRetired,
 ];
 
+/// Such series can't be created anymore, but earlier versions did.
+#[test]
+fn series_with_a_reserved_label_can_be_deleted() {
+    let name = r#"cpu{__name__="a",host="b"}"#;
+    for text in [name, r#"*cpu{__name__="a"}"#, r#"*cpu{host="b"}"#] {
+        let directory = tempdir().unwrap();
+        let setup = setup();
+        let mut engine = setup.open(directory.path());
+        write_value(&engine, "cpu", 1, 1.0);
+        let records = vec![WalRecord {
+            series: key(name),
+            point: Point::new(1, 1.0),
+        }];
+        let frame = WalFrame::batch(&records).unwrap();
+        let written = engine.commit(vec![PreparedWrite { records, frame }]);
+        assert!(written.unwrap().iter().all(Result::is_ok));
+        assert_eq!(read(&engine, name), [1]);
+
+        delete(&engine, text, ALL).unwrap();
+        for _ in 0..2 {
+            assert_eq!(read(&engine, name), [], "{text}");
+            assert_eq!(read(&engine, "cpu"), [1]);
+            drop(engine);
+            engine = setup.open(directory.path());
+        }
+        wait_until_erased(&engine);
+        assert!(!engine.has_series(&key(name)));
+    }
+}
+
+/// Waits until the background thread won't store anything anymore before something else happens. [`let_it_run`] returns
+/// when it has begun to look for points again, and it could still find something then.
+fn let_it_finish(engine: &Engine) {
+    let stored = || {
+        let generation = engine.shared.lock_files().store.generation();
+        (generation, engine.shared.deletions().len())
+    };
+    loop {
+        let before = stored();
+        let_it_run(engine);
+        wait_until("a pause", || engine.shared.signals.is_waiting());
+        if stored() == before {
+            return;
+        }
+    }
+}
+
 /// Copies the database at every step of some work, and opens each copy twice. The steps of that recovery are
 /// covered in the same way.
 #[test]
@@ -918,7 +966,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
             engine.write_batch(records.collect::<Vec<_>>()).unwrap();
         }
         // So that each image has one exact state.
-        let_it_run(&engine);
+        let_it_finish(&engine);
         assert_eq!(state(&engine), model);
         *expected.lock().unwrap() = (model.clone(), model.clone());
     }

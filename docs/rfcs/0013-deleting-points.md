@@ -158,9 +158,9 @@ Beyond that, a deletion is refused with `DELETION_LIMIT`, and nothing changes.
 It is replaced like the manifest: written under another name, synchronized, renamed, and the directory synchronized.
 The numbers of logs and segments never decrease from one deletion to the next. Anything else is damage.
 
-**The manifest gets version 2** when a database has its first deletion. The layout is that of version 1. It only says
-that `DELETIONS` must exist. The file is written first, so there is never a manifest that needs a missing one. The
-version stays 2 even if no deletion waits anymore, since the file then exists and is empty.
+**The manifest gets [version 2](0001-segment-storage.md#manifest)** when a database has its first deletion. It names the
+files that must exist, which is only `DELETIONS` so far. The file is written first, so there is never a manifest that
+needs a missing one. It stays required even if no deletion waits anymore, since the file then exists and is empty.
 
 ## Failure modes
 

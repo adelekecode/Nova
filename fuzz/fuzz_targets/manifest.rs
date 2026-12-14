@@ -6,12 +6,12 @@ use std::{fs, path::Path};
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
-use nova_storage::{SegmentStore, StorageError};
+use nova_storage::{RequiredFiles, SegmentStore, StorageError};
 
 /// Most segment files to create for one input.
 const MAX_FILES: usize = 16;
 
-/// What an intact manifest says: its version, the generation, the first log, and the live segments.
+/// What an intact manifest says: the files that must exist, the generation, the first log, and the live segments.
 type State = (u32, u64, u64, Vec<u64>);
 
 fuzz_target!(|input: &[u8]| {
@@ -36,7 +36,7 @@ fuzz_target!(|input: &[u8]| {
         first_log.ok(),
         expected.as_ref().map(|(_, _, first_log, _)| *first_log)
     );
-    let Some((version, generation, first_log, segments)) = expected else {
+    let Some((files, generation, first_log, segments)) = expected else {
         let error = SegmentStore::open(directory).expect_err("the manifest is not intact");
         assert!(
             matches!(error.code(), "CORRUPT" | "UNSUPPORTED_VERSION"),
@@ -74,7 +74,8 @@ fuzz_target!(|input: &[u8]| {
         (store.generation(), store.first_log()),
         (generation, first_log)
     );
-    assert_eq!(store.requires_deletions(), version == 2);
+    let needs_deletions = store.required_files().contains(RequiredFiles::DELETIONS);
+    assert_eq!(u32::from(needs_deletions), files);
     let found: Vec<_> = store
         .segments()
         .iter()
@@ -83,19 +84,20 @@ fuzz_target!(|input: &[u8]| {
     assert_eq!(found, names);
     assert!(store.orphans().is_empty());
 
-    commit(&mut store, &path, &manifest, &segments);
+    commit(&mut store, files, &path, &manifest, &segments);
 });
 
 /// Reads a manifest as RFC 0001 describes it, or returns `None` if any part of it is wrong.
 fn read(manifest: &[u8]) -> Option<State> {
-    // The second version says that the database needs its deletions.
-    let body_of = |version| {
-        let body = manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
-        body.map(|body| (version, body))
+    let body_of = |version| manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
+    let (body, checksum) = body_of(1).or_else(|| body_of(2))?.split_last_chunk()?;
+    // The second version starts with the files that the database needs. Only the one with its deletions is known.
+    let (files, fields) = if body_of(1).is_some() {
+        (0, body)
+    } else {
+        (1, body.strip_prefix(&1_u32.to_le_bytes())?)
     };
-    let (version, body) = body_of(1).or_else(|| body_of(2))?;
-    let (body, checksum) = body.split_last_chunk()?;
-    let (numbers, rest) = body.as_chunks();
+    let (numbers, rest) = fields.as_chunks();
     let numbers: Vec<_> = numbers
         .iter()
         .map(|number| u64::from_le_bytes(*number))
@@ -108,13 +110,12 @@ fn read(manifest: &[u8]) -> Option<State> {
     let is_intact = u32::from_le_bytes(*checksum) == crc32fast::hash(body)
         && rest.is_empty()
         && sorted.is_sorted_by(|earlier, later| earlier < later);
-    is_intact.then(|| (version, *generation, *first_log, segments.to_vec()))
+    is_intact.then(|| (files, *generation, *first_log, segments.to_vec()))
 }
 
 /// The next manifest must follow from this one, or leave it alone.
-fn commit(store: &mut SegmentStore, path: &Path, manifest: &[u8], segments: &[u64]) {
+fn commit(store: &mut SegmentStore, files: u32, path: &Path, manifest: &[u8], segments: &[u64]) {
     let (generation, first_log) = (store.generation(), store.first_log());
-    let version = u32::from(store.requires_deletions()) + 1;
     if let Some(earlier) = first_log.checked_sub(1) {
         assert!(store.commit(&[], earlier).is_err());
         assert_eq!(contents(path), manifest);
@@ -123,7 +124,7 @@ fn commit(store: &mut SegmentStore, path: &Path, manifest: &[u8], segments: &[u6
     if store.commit(&[], next_log).is_ok() {
         assert_eq!(
             contents(path),
-            layout::manifest_of_version(version, generation + 1, next_log, segments)
+            layout::manifest_requiring(files, generation + 1, next_log, segments)
         );
     } else {
         assert_eq!(generation, u64::MAX);

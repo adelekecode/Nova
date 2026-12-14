@@ -103,6 +103,11 @@ space in the end, so it may use half of what is below that limit. Otherwise noth
 room for writes again. The other half is left for segments from memory. If one doesn't fit, a smaller one is tried, and
 the rest waits. Both give up while they run if that room is gone, which frees the unfinished file.
 
+[Rollups](0019-rollups.md), which are planned, may write their values to the same half. Both share it: they look at the
+space that is left at that moment, so together they never take more than half of it. The background thread does one
+after the other, and rewriting goes first because it leaves more space than before. If the values of rollups have used
+up the half, rewriting waits until whole segments have been deleted, which needs no space.
+
 Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
 
 Expired points are looked for every minute as usual, and the delay after changes of the clock or the rules still

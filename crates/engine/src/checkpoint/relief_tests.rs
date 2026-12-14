@@ -23,7 +23,8 @@ use super::{
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
-    MemoryLimits, retention::Moment,
+    MemoryLimits,
+    retention::{Moment, tests::wait_until},
 };
 
 const SERIES: usize = 200;
@@ -351,13 +352,19 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
 /// log locked.
 #[test]
 fn nothing_stays_in_danger_while_writes_wait_for_a_merge() {
+    // If the points were all sealed just before the write had to wait, the log has nothing to synchronize.
+    assert!((3..20).any(wait_for_merge_without_danger));
+}
+
+/// Lets a write wait for one of the merges. Returns whether the log had points then that aren't in any segment.
+fn wait_for_merge_without_danger(paused: usize) -> bool {
     let directory = tempdir().unwrap();
     let (started, has_started) = mpsc::channel();
     let (resume, is_resumed) = mpsc::channel::<()>();
     let is_resumed = Mutex::new(is_resumed);
     let merges = AtomicUsize::new(0);
     let pause = hook(move |stage| {
-        if stage == Stage::MergeWritten && merges.fetch_add(1, Ordering::Relaxed) == 3 {
+        if stage == Stage::MergeWritten && merges.fetch_add(1, Ordering::Relaxed) == paused {
             started.send(()).unwrap();
             let _ = is_resumed.lock().unwrap().recv();
         }
@@ -372,21 +379,28 @@ fn nothing_stays_in_danger_while_writes_wait_for_a_merge() {
     };
     let engine = Engine::open_with_hook(directory.path(), options, pause).unwrap();
     let rounds = 60 * ROUNDS;
-    thread::scope(|scope| {
+    let has_recent = thread::scope(|scope| {
+        // If this panics, the merge must not wait forever.
+        let resume = resume;
         scope.spawn(|| {
             for round in 0..rounds {
                 write_round(&engine, SERIES, round).unwrap();
             }
         });
         has_started.recv().unwrap();
-        // Until a write waits. The log has points by then that aren't in any segment.
-        wait_until_stuck(|| engine.metrics().log_append_seconds.count());
-        let is_safe = engine.status().unsynced_for.is_zero();
+        // The log is only synchronized by the write that finds no room.
+        wait_until("a write that has to wait", || {
+            !engine.shared.read_memory().has_room_for(SERIES)
+        });
+        wait_until("a synchronized log", || {
+            engine.status().unsynced_for.is_zero()
+        });
         let has_recent = !engine.shared.read_memory().active().is_empty();
         resume.send(()).unwrap();
-        assert!(is_safe && has_recent, "{is_safe} {has_recent}");
+        has_recent
     });
     assert_complete(&engine, SERIES, rounds);
+    has_recent
 }
 
 #[test]

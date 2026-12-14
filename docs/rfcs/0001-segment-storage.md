@@ -145,8 +145,15 @@ segment, which has a new number, can take the place of its inputs.
 
 A manifest lists at most 1,048,576 segments, each at most once.
 
-Version 2 has the same layout. It says that the database also needs its file of deletions, which
-[RFC 0013](0013-deleting-points.md) describes.
+**Version 2** has one field more, directly after the header: the files that must exist next to the segments, as a `u32`
+with one bit for each. Without one of them, the database doesn't open.
+
+| Bit | File |
+| ---: | --- |
+| 0 | `DELETIONS`, see [RFC 0013](0013-deleting-points.md#files) |
+
+A bit that a build doesn't know is an error with `UNSUPPORTED_VERSION`, like a newer version, and not damage. As long as no
+file is required, version 1 is written, and version 2 without any bit is damage.
 
 ## Reading
 

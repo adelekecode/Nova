@@ -61,8 +61,8 @@ pub fn inspect_segments(
     let descriptions = Arc::new(Descriptions::load_unchangeable(data_directory)?);
     let rules = SharedRules::load(data_directory, retention, descriptions)?;
     let cutoffs = Cutoffs::new(rules.get(), system_time());
-    let are_required = SegmentStore::read_requires_deletions(&directory)?;
-    let deletions = Deletions::load(data_directory, are_required)?;
+    let required = SegmentStore::read_required_files(&directory)?;
+    let deletions = Deletions::load(data_directory, required)?;
     let segments = with_deleted_points(&deletions, |deleted| {
         nova_storage::check_segments(&directory, |key| cutoffs.of(key), deleted)
     })?;

@@ -493,7 +493,7 @@ impl Engine {
         // the last process can have ended before that. Opening the store takes care of it. So does everything that
         // the engine does to the logs below, before anyone can rely on them.
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
-        let deletions = Deletions::load(directory, store.requires_deletions())?;
+        let deletions = Deletions::load(directory, store.required_files())?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;

@@ -11,7 +11,9 @@ use std::{
 use nova_wal::sync;
 
 use crate::{
-    Segment, SegmentMerge, SegmentWriter, StorageError, files::TEMPORARY_SUFFIX, manifest::Manifest,
+    Segment, SegmentMerge, SegmentWriter, StorageError,
+    files::TEMPORARY_SUFFIX,
+    manifest::{Manifest, RequiredFiles},
 };
 
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -110,13 +112,14 @@ impl SegmentStore {
         Ok(Manifest::load(directory)?.map_or(0, |manifest| manifest.first_log))
     }
 
-    /// Returns whether the store in a directory can't be used without the file of deletions, without opening it.
+    /// Returns the files that a database needs next to the store in a directory, without opening it.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest is damaged or cannot be read.
-    pub fn read_requires_deletions(directory: &Path) -> Result<bool, StorageError> {
-        Ok(Manifest::load(directory)?.is_some_and(|manifest| manifest.requires_deletions))
+    pub fn read_required_files(directory: &Path) -> Result<RequiredFiles, StorageError> {
+        let manifest = Manifest::load(directory)?;
+        Ok(manifest.map_or_else(RequiredFiles::default, |manifest| manifest.required))
     }
 
     /// Returns the live segments. Where they hold a point for the same series and timestamp, the
@@ -139,24 +142,25 @@ impl SegmentStore {
         self.manifest.generation
     }
 
-    /// Returns whether the database can't be used without its file of deletions.
+    /// Returns the files that the database can't be used without.
     #[must_use]
-    pub const fn requires_deletions(&self) -> bool {
-        self.manifest.requires_deletions
+    pub const fn required_files(&self) -> RequiredFiles {
+        self.manifest.required
     }
 
-    /// Records that the database can't be used without its file of deletions, which must exist already.
-    /// Builds that don't know deletions then refuse to open it. This can't be undone.
+    /// Records that the database can't be used without some files, which must exist already. Builds that don't
+    /// know one of them then refuse to open it. This can't be undone.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest cannot be written. The call can be repeated.
-    pub fn require_deletions(&mut self) -> Result<(), StorageError> {
-        if self.manifest.requires_deletions {
+    pub fn require(&mut self, files: RequiredFiles) -> Result<(), StorageError> {
+        let required = self.manifest.required.with(files);
+        if required == self.manifest.required {
             return Ok(());
         }
         let manifest = Manifest {
-            requires_deletions: true,
+            required,
             ..self.next_manifest(self.manifest.first_log, self.manifest.segments.clone())?
         };
         self.use_manifest(manifest)
@@ -339,7 +343,7 @@ impl SegmentStore {
                 .ok_or(StorageError::InvalidInput("generations are used up"))?,
             first_log,
             segments,
-            requires_deletions: self.manifest.requires_deletions,
+            required: self.manifest.required,
         })
     }
 

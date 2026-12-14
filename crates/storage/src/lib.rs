@@ -26,6 +26,7 @@ pub use descriptions::{DescriptionFile, StoredDescription, read_descriptions};
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,

@@ -205,19 +205,22 @@ impl State {
         tree
     }
 
-    fn write(&self, directory: &Path) -> HashMap<u64, usize> {
-        let mut numbers = HashMap::new();
+    /// Returns which file has which number, and all of them opened. See [`Inner::open`].
+    fn write(&self, directory: &Path) -> (HashMap<u64, usize>, Vec<File>) {
+        let (mut numbers, mut open) = (HashMap::new(), Vec::new());
         for (path, node) in &self.now {
             let path = directory.join(path);
             match node {
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
                     fs::write(&path, &self.files[*file].now).unwrap();
-                    numbers.insert(fs::metadata(path).unwrap().ino(), *file);
+                    let opened = File::open(path).unwrap();
+                    numbers.insert(opened.metadata().unwrap().ino(), *file);
+                    open.push(opened);
                 }
             }
         }
-        numbers
+        (numbers, open)
     }
 }
 
@@ -287,7 +290,8 @@ struct Inner {
     state: State,
     /// Which file has which number on the disk.
     numbers: HashMap<u64, usize>,
-    /// Keeps the numbers of deleted files from being used again.
+    /// Keeps the numbers of deleted files from being used again, which Linux does at once. A new file would
+    /// otherwise get the contents of a deleted one when the power is lost.
     open: Vec<File>,
     progress: Progress,
     /// Whether to collect images.
@@ -318,13 +322,13 @@ struct Images {
 impl Disk {
     fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
         let directory = tempdir().unwrap();
-        let numbers = state.write(directory.path());
+        let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
             directory,
             inner: Mutex::new(Inner {
                 state,
                 numbers,
-                open: Vec::new(),
+                open,
                 progress,
                 images: collect.then(Images::default),
                 space,

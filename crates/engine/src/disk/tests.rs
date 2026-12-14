@@ -2,7 +2,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
@@ -492,6 +492,8 @@ fn deleting_makes_room_for_writes() {
     write(&engine, "cpu", START + 4..START + 7);
     write(&engine, "mem", [START]);
     wait_until("the segments", || engine.disk_segment_count() == 2);
+    // The last steps of moving points to disk would use what was kept.
+    let_it_run(&engine);
 
     // Without any space, whole segments can go.
     setup.disk.set_free(0);
@@ -520,6 +522,69 @@ fn deleting_makes_room_for_writes() {
     setup.disk.set_free(0);
     assert_eq!(delete().unwrap_err().code(), "DISK_FULL");
     assert_eq!(read(&engine, "cpu"), [START]);
+}
+
+/// The rest is for the manifest, new logs, and points from memory.
+#[test]
+fn rewriting_leaves_half_of_the_space_below_the_limit() {
+    let half = LIMITS.min_free_bytes.unwrap() / 2;
+    let directory = tempdir().unwrap();
+    let segments = directory.path().join("segments");
+    let size = move || -> u64 {
+        let files = std::fs::read_dir(&segments).unwrap();
+        files
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    // How much there was when the size of all segments was the second number, and the least since then.
+    let start = Arc::new(Mutex::new(None::<(u64, u64)>));
+    let lowest = Arc::new(AtomicU64::new(u64::MAX));
+    let engine = {
+        let (disk, start, size) = (setup.disk.clone(), Arc::clone(&start), size.clone());
+        let lowest = Arc::clone(&lowest);
+        setup.open_with(directory.path(), move |stage| {
+            let is_rewriting = matches!(
+                stage,
+                Stage::Merging | Stage::MergeWritten | Stage::MergePublished
+            );
+            if let Some((free, before)) = start.lock().unwrap().filter(|_| is_rewriting) {
+                let left = free + before - size();
+                lowest.fetch_min(left, Relaxed);
+                disk.set_free(left);
+            }
+            Ok(())
+        })
+    };
+    write(&engine, "cpu", START..START + 3);
+    write(&engine, "mem", [START]);
+    wait_until("the segment", || engine.disk_segment_count() == 1);
+    let_it_run(&engine);
+    let before = size();
+    let bytes = engine.shared.lock_files().store.segments()[0].file_bytes();
+
+    let set_free = |free: u64| {
+        *start.lock().unwrap() = Some((free, before));
+        setup.disk.set_free(free);
+        wait_for_look(&engine, free);
+    };
+    set_free(half + bytes - 1);
+    engine
+        .delete_series(key("cpu"), i64::MIN, i64::MAX)
+        .unwrap();
+    wait_until("the note", || engine.status().is_waiting_for_room);
+    let_it_run(&engine);
+    assert_eq!(lowest.load(Relaxed), u64::MAX, "it doesn't even start");
+    assert_eq!(engine.disk_segment_count(), 1);
+
+    set_free(half + bytes);
+    wait_until("the removal", || engine.shared.deletions().is_empty());
+    let lowest = lowest.load(Relaxed);
+    assert!((half..half + bytes).contains(&lowest), "{lowest}");
+    assert_eq!(read(&engine, "mem"), [START]);
 }
 
 /// Such as a write that starts a new log while the background thread writes a segment.

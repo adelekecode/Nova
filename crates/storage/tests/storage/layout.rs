@@ -143,17 +143,22 @@ pub fn assemble(blocks: &[u8], index: &[u8]) -> Vec<u8> {
 
 /// Builds the manifest file of a database that never had a deletion.
 pub fn manifest(generation: u64, first_log: u64, segments: &[u64]) -> Vec<u8> {
-    manifest_of_version(1, generation, first_log, segments)
+    manifest_requiring(0, generation, first_log, segments)
 }
 
-/// Builds a manifest file. Version 2 says that the database needs its deletions.
-pub fn manifest_of_version(
-    version: u32,
+/// Builds a manifest file. Version 2 starts with the files that the database needs, one for each bit: 1 for its
+/// deletions. It is only written if there are any.
+pub fn manifest_requiring(
+    files: u32,
     generation: u64,
     first_log: u64,
     segments: &[u64],
 ) -> Vec<u8> {
-    let mut body = [generation.to_le_bytes(), first_log.to_le_bytes()].concat();
+    let (version, mut body) = match files {
+        0 => (1, Vec::new()),
+        _ => (2, files.to_le_bytes().to_vec()),
+    };
+    body.extend([generation.to_le_bytes(), first_log.to_le_bytes()].concat());
     body.extend(segments.iter().flat_map(|segment| segment.to_le_bytes()));
     let checksum = crc32fast::hash(&body);
     [
