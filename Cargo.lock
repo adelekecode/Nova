@@ -511,6 +511,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "criterion",
+ "nova-client",
  "nova-engine",
  "nova-protocol",
  "nova-server",

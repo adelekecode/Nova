@@ -61,7 +61,7 @@ N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, t
 - N-17: guides and checks for Redis clients in four languages, and a Python package, which isn't published yet.
 - N-18, part 1: a password. Part 2 is encryption, and users with different rights.
 - N-20, except for a limit on new series: commands that show what a database contains and what uses memory.
-- N-21: a Rust client. `nova-bench` doesn't use it yet.
+- N-21: a Rust client, which `nova-bench` uses.
 - N-23: the upgraded `nova-cli`.
 - N-32, in part: coverage limits, random tests, and fuzz targets. The weekly checks have to run on GitHub once.
 - N-31: checking and repairing segments.

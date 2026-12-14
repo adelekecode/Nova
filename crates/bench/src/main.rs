@@ -17,10 +17,11 @@ use std::{env, fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Dura
 use anyhow::{Context, ensure};
 use clap::{Args, Parser, Subcommand, value_parser};
 
-use client::{ServerInfo, server_info};
+use client::{ServerInfo, options, server_info};
 use dataset::{Dataset, Order};
 use load::{Scenario, Workload};
 use local_server::{LocalServer, ServerSettings};
+use nova_client::Options;
 use nova_server::{PASSWORD_VARIABLE, read_password};
 use report::{Report, ScenarioResult, ServerUsage};
 
@@ -168,13 +169,15 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         eprintln!("warning: this is a debug build; use --release for meaningful results");
     }
 
-    // A server that this program starts itself has none.
-    if arguments.address.is_some() {
-        let file = env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from);
-        if let Some(password) = read_password(file.as_deref(), env::var(PASSWORD_VARIABLE))? {
-            client::PASSWORD.get_or_init(|| password);
+    // A server that this program starts itself has no password.
+    let running_server = match arguments.address {
+        Some(address) => {
+            let file = env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from);
+            let password = read_password(file.as_deref(), env::var(PASSWORD_VARIABLE))?;
+            Some([options(address, password.as_ref())])
         }
-    }
+        None => None,
+    };
 
     let mut report: Option<Report> = None;
     for &batch_size in &arguments.batch_sizes {
@@ -186,10 +189,10 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
                 duration: Duration::from_secs(arguments.seconds),
                 workload: arguments.workload(),
             };
-            let (server, result) = match arguments.address {
-                Some(address) => {
-                    let (result, _) = load::run(&[address], scenario).await?;
-                    (server_info(&[address]).await?, result)
+            let (server, result) = match &running_server {
+                Some(server) => {
+                    let (result, _) = load::run(server, scenario).await?;
+                    (server_info(server).await?, result)
                 }
                 // A fresh database per scenario keeps earlier runs from affecting later ones.
                 None => run_on_new_server(&arguments, scenario).await?,
@@ -230,16 +233,16 @@ async fn run_on_new_server(
     scenario: Scenario,
 ) -> anyhow::Result<(ServerInfo, ScenarioResult)> {
     let mut server = LocalServer::start(&arguments.data_dir, arguments.server)?;
-    let (mut result, acknowledged) = load::run(server.addresses(), scenario).await?;
+    let (mut result, acknowledged) = load::run(&server.options(), scenario).await?;
     // Read usage first, because counting points also takes processor time.
     let process = server
         .process_usage()
         .inspect_err(|error| eprintln!("warning: server usage is unknown: {error:#}"))
         .ok();
-    let info = server_with_points(server.addresses(), acknowledged).await?;
+    let info = server_with_points(&server.options(), acknowledged).await?;
 
     let restart = server.restart()?;
-    server_with_points(server.addresses(), acknowledged)
+    server_with_points(&server.options(), acknowledged)
         .await
         .context("after a restart")?;
     server.stop()?;
@@ -253,11 +256,8 @@ async fn run_on_new_server(
     Ok((info, result))
 }
 
-async fn server_with_points(
-    addresses: &[SocketAddr],
-    expected: usize,
-) -> anyhow::Result<ServerInfo> {
-    let info = server_info(addresses).await?;
+async fn server_with_points(servers: &[Options], expected: usize) -> anyhow::Result<ServerInfo> {
+    let info = server_info(servers).await?;
     ensure!(
         info.points == expected,
         "server holds {} points, but {expected} were acknowledged",

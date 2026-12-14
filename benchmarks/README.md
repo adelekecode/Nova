@@ -21,6 +21,12 @@ Results include memory, processor time, database size, and restart time when `no
 server itself. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
 by more than 10%.
 
+**Latency includes the [Rust client](../crates/client/README.md),** which checks the answers and reads the numbers in
+them. Nothing is repeated, and a lost connection ends the measurement. The results below are older, and come from
+simpler code that did less. Where the disk isn't involved, they look about 2 µs faster for each write, and 5 µs for
+each read of 100 points. With the default durability, writes show no difference. So measure both versions of Nova
+with the same version of `nova-bench`, as `--address` allows.
+
 ## Results
 
 - [2026-12-14: first profiles](results/2026-12-14-profiling/README.md)

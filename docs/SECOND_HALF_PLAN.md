@@ -11,10 +11,10 @@ keeps its number when the order changes.
 
 - **93 of 161 items are finished, and 68 are open.** 53 of these are in issues, and the other 15 have to wait for real
   users, long tests, special hardware, or money.
-- **Six issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
-  languages (N-17), `nova-cli` (N-23), and checking and repairing segments (N-31).
-- **Four are done in part:** passwords (N-18), seeing what is stored (N-20), the Rust client (N-21), and the gaps in
-  testing (N-32). [Section 2](#2-issues) says what is missing in each.
+- **Seven issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
+  languages (N-17), the Rust client (N-21), `nova-cli` (N-23), and checking and repairing segments (N-31).
+- **Three are done in part:** passwords (N-18), seeing what is stored (N-20), and the gaps in testing (N-32).
+  [Section 2](#2-issues) says what is missing in each.
 - **Everything that the [first version to try](#6-the-first-version-to-try) needs is built.** It waits for its name
   and version, which the owner chooses, and for the release checklist.
 - **What comes next depends mostly on the owner.** Deletion (N-19), full disks (N-25), and the new segment format
@@ -101,7 +101,7 @@ an RFC and several pull requests.
 | [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**password done**) | 1 | Large | N-15 |
 | [N-19](#n-19-delete-points-and-series) | Delete points and series (**waits for the owner**) | 1 | Large | N-14, N-15 |
 | [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**seeing done**) | 3 | Medium | N-15 |
-| [N-21](#n-21-a-rust-client) | A Rust client (**almost done**) | 1 | Medium | N-15 |
+| [N-21](#n-21-a-rust-client) | A Rust client (**done**) | 1 | Medium | N-15 |
 | [N-22](#n-22-rollups) | Rollups | 2 | Large | N-14 |
 | [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**taken**) | 1 | Medium | N-18 |
 | [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**waits for the owner**) | 3 | Medium | N-14 |
@@ -404,8 +404,9 @@ index.
 
 ### N-21: A Rust client
 
-**Almost done.** [`nova-client`](../crates/client/README.md) has tests for every point. **Missing:** `nova-bench`
-doesn't use it yet.
+**Done.** [`nova-client`](../crates/client/README.md) has tests for every point, and `nova-bench` uses it. For that,
+the client got a password, batches that are stored completely or not at all, `INFO`, and an option to never connect
+again, so that a measurement can't hide a failure.
 
 **Goal:** Rust programs can use Nova with a client that handles connections, batches, and failures.
 
@@ -1045,7 +1046,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | What | Issue | Lane | Builds here |
 | --- | --- | --- | --- |
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
-| Let `nova-bench` use the Rust client | N-21 | Separate | Few |
 | Random tests and a fuzz target for `DESCRIPTIONS` | N-32 | Separate | Few |
 | Write the RFC for HTTP | N-27 | None | None |
 | Write the RFC for PromQL, with the functions of decision 7 | N-29 | None | None |
