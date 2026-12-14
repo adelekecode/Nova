@@ -453,8 +453,8 @@ fn every_step_that_frees_space_can_use_what_was_kept() {
         let_it_run(engine);
         assert_eq!(engine.disk_segment_count(), 1);
     });
-    // Two logs, two segments, two manifests, two old logs, the rule, and the removal.
-    assert_eq!(steps, 10);
+    // Two logs, two segments, two manifests, two old logs, the rule with its manifest, and the removal.
+    assert_eq!(steps, 11);
 }
 
 #[test]

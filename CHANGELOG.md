@@ -50,7 +50,11 @@ Nova has not had a release yet.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
-  expires unless you set a limit. Earlier builds ignore the limits. Metrics, `/status`, and `INFO` show them.
+  expires unless you set a limit. Metrics, `/status`, and `INFO` show them.
+- **Nova notices if the file with these limits, or with the labels and limits that Redis clients gave to series, is lost.**
+  It then doesn't start, since it could delete points too early. Restore the file, or give it up with
+  `nova-server repair --without`. Once a database has such a file, earlier builds refuse to open it.
+  [What to do](docs/OPERATIONS.md#data-expiry)
 - `DELETE cpu{host="web-01"} 1700000000000 1700000060000` deletes points, `DELETE ... ALL` a whole series, and
   `DELETE MATCHING cpu{env="test"} ALL` every series that matches. **This can't be undone.** The points are hidden at once
   and gone from disk within 24 hours. With the first deletion, earlier builds refuse to open the database.

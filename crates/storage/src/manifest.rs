@@ -8,16 +8,17 @@ use std::{
 };
 
 use crate::{
-    StorageError,
+    StorageError, deletions_path, descriptions_path,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
+    rules_path,
 };
 
 const FILE_NAME: &str = "MANIFEST";
 const MAGIC: [u8; 4] = *b"NVMF";
 const VERSION: u32 = 1;
-/// Starts with the files that the database needs. Builds that only know the first version would show deleted points, so
-/// they must not open it.
+/// Starts with the files that the database needs. Builds that only know the first version would show deleted points, or
+/// delete some too early, so they must not open it.
 const VERSION_WITH_REQUIRED_FILES: u32 = 2;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
@@ -32,8 +33,12 @@ pub struct RequiredFiles(u32);
 impl RequiredFiles {
     /// The file that [`crate::store_deletions`] writes.
     pub const DELETIONS: Self = Self(1);
+    /// The file that [`crate::store_rules`] writes.
+    pub const RULES: Self = Self(2);
+    /// The file that a [`crate::DescriptionFile`] writes.
+    pub const DESCRIPTIONS: Self = Self(4);
 
-    const KNOWN: Self = Self::DELETIONS;
+    const KNOWN: Self = Self::DELETIONS.with(Self::RULES).with(Self::DESCRIPTIONS);
 
     /// Returns whether all of some files are among these.
     #[must_use]
@@ -45,6 +50,26 @@ impl RequiredFiles {
     #[must_use]
     pub const fn with(self, files: Self) -> Self {
         Self(self.0 | files.0)
+    }
+
+    /// Returns those that a data directory has, whatever is in them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system can't tell.
+    pub fn existing(directory: &Path) -> Result<Self, StorageError> {
+        let mut existing = Self::default();
+        for (file, path) in [
+            (Self::DELETIONS, deletions_path(directory)),
+            (Self::RULES, rules_path(directory)),
+            (Self::DESCRIPTIONS, descriptions_path(directory)),
+        ] {
+            let exists = path.try_exists();
+            if exists.map_err(|error| StorageError::io(&path, error))? {
+                existing = existing.with(file);
+            }
+        }
+        Ok(existing)
     }
 
     /// Returns whether a database can be opened without any of them.

@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, anyhow, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine};
+use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
     Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure, is_reachable,
     load_config, print_banner, read_password, serve_monitored, serve_status,
@@ -50,6 +50,13 @@ enum Command {
         /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+        /// Only give up a lost file with limits that clients set, so that the server starts without it.
+        ///
+        /// With --apply, this puts an empty file in its place. Points are deleted that the limits in the lost file
+        /// would have kept, so restore it from a backup if you can. A file that exists is never changed, even if it
+        /// is damaged.
+        #[arg(long, value_name = "FILE", value_enum)]
+        without: Option<LostFile>,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
     ///
@@ -60,6 +67,25 @@ enum Command {
         #[arg(long)]
         series: bool,
     },
+}
+
+/// A file that the server can do without, if somebody decides so.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "UPPER")]
+enum LostFile {
+    /// Limits set with RETENTION SET.
+    Rules,
+    /// Limits and labels of series created by Redis clients.
+    Descriptions,
+}
+
+impl From<LostFile> for LimitFile {
+    fn from(file: LostFile) -> Self {
+        match file {
+            LostFile::Rules => Self::Rules,
+            LostFile::Descriptions => Self::Descriptions,
+        }
+    }
 }
 
 #[tokio::main]
@@ -85,8 +111,12 @@ async fn main() -> anyhow::Result<ExitCode> {
         &options,
     )?;
     match arguments.command {
-        Some(Command::Repair { apply }) => {
-            return repair_command::run(&config.data_dir, config.engine.retention, apply);
+        Some(Command::Repair { apply, without }) => {
+            let (directory, retention) = (&config.data_dir, config.engine.retention);
+            return match without {
+                Some(file) => repair_command::run_without(directory, retention, file.into(), apply),
+                None => repair_command::run(directory, retention, apply),
+            };
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
