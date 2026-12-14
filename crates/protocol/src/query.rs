@@ -6,7 +6,12 @@ use nova_query::{Aggregation, Function, Operation, SeriesResult};
 use nova_types::{InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
 use thiserror::Error;
 
-use crate::{ParseError, mistakes::Number, number, split_words};
+use crate::{
+    ParseError,
+    mistakes::{Number, forms},
+    number, split_words,
+    times::{parse_duration, parse_time},
+};
 
 /// A parsed query, which [`nova_query::Query::new`] still has to validate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,6 +26,16 @@ pub struct QueryCommand {
     pub operation: Operation,
 }
 
+/// Parses a query as people write it, without the name of a command. Times can be relative to `now`, such as `-1h`,
+/// and a period can have a unit, such as `5m`.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] when a part is missing or malformed.
+pub fn parse_query(text: &str, now: i64) -> Result<QueryCommand, ParseError> {
+    parse_words(text, forms::QUERY_TEXT, Some(now))
+}
+
 /// Parses everything after the command's name:
 ///
 /// ```text
@@ -29,6 +44,14 @@ pub struct QueryCommand {
 ///
 /// Errors show `form`, since the command can also start with `EXPLAIN`.
 pub fn parse(arguments: &str, form: &'static str) -> Result<QueryCommand, ParseError> {
+    parse_words(arguments, form, None)
+}
+
+fn parse_words(
+    arguments: &str,
+    form: &'static str,
+    now: Option<i64>,
+) -> Result<QueryCommand, ParseError> {
     let words = split_words(arguments).map_err(|error| match error {
         // Braces that don't close hold conditions here, not labels.
         ParseError::InvalidLabels(InvalidSeries::Syntax) => InvalidSelector::Syntax.into(),
@@ -37,15 +60,19 @@ pub fn parse(arguments: &str, form: &'static str) -> Result<QueryCommand, ParseE
     let [selector, start, end, operation @ ..] = words.as_slice() else {
         return Err(ParseError::WrongArity(form));
     };
+    let time = |word| match now.and_then(|now| parse_time(word, now)) {
+        Some(millis) => Ok(millis),
+        None => number(word, Number::Timestamp),
+    };
     Ok(QueryCommand {
         selector: selector.parse()?,
-        start: number(start, Number::Timestamp)?,
-        end: number(end, Number::Timestamp)?,
-        operation: parse_operation(operation)?,
+        start: time(start)?,
+        end: time(end)?,
+        operation: parse_operation(operation, now.is_some())?,
     })
 }
 
-fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
+fn parse_operation(words: &[&str], has_units: bool) -> Result<Operation, ParseError> {
     let Some((name, mut rest)) = words.split_first() else {
         return Ok(Operation::Points);
     };
@@ -74,7 +101,11 @@ fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
     if let [keyword, width, after @ ..] = rest
         && keyword.eq_ignore_ascii_case("EVERY")
     {
-        bucket_width = Some(number(width, Number::Period)?);
+        let millis = parse_duration(width).filter(|_| has_units);
+        bucket_width = Some(match millis {
+            Some(millis) => millis,
+            None => number(width, Number::Period)?,
+        });
         rest = after;
     }
     let group_by = match rest {
@@ -115,7 +146,7 @@ pub fn write_result(series: &[SeriesResult]) -> String {
 
 /// Writes very large and very small values with an exponent. They would otherwise take hundreds of
 /// digits, so that a limit on points would hardly limit the response.
-fn write_value(response: &mut String, value: f64) {
+pub fn write_value(response: &mut String, value: f64) {
     let is_short = !value.is_finite() || value == 0.0 || (1e-7..1e17).contains(&value.abs());
     let _ = if is_short {
         write!(response, "{value}")
@@ -168,7 +199,7 @@ fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, 
 mod tests {
     use nova_query::{Aggregation, Function, Operation};
 
-    use super::{MalformedResult, parse_result, write_result, write_value};
+    use super::{MalformedResult, parse_query, parse_result, write_result, write_value};
     use crate::{Command, ParseError, parse};
 
     fn operation(text: &str) -> Result<Operation, ParseError> {
@@ -205,6 +236,32 @@ mod tests {
 
         let explain = parse(&format!("EXPLAIN {text}")).unwrap();
         assert_eq!(explain, Command::Explain(query));
+    }
+
+    #[test]
+    fn people_can_write_times_and_periods() {
+        let now = 1_700_000_000_000;
+        let query = parse_query("cpu -1h now avg every 1m30s by host", now).unwrap();
+        let same = parse("QUERY cpu 1699996400000 1700000000000 AVG EVERY 90000 BY host").unwrap();
+        assert_eq!(same, Command::Query(query));
+        // What a command understands means the same here.
+        let query = parse_query(" cpu  -5 10 LAST 2 ", now).unwrap();
+        assert_eq!(
+            parse("QUERY cpu -5 10 LAST 2").unwrap(),
+            Command::Query(query)
+        );
+        for (text, code) in [
+            ("", "WRONG_ARITY"),
+            ("cpu now", "WRONG_ARITY"),
+            ("cpu -1x now", "INVALID_NUMBER"),
+            ("cpu -1h now LAST 1h", "INVALID_NUMBER"),
+            ("cpu -1h now AVG EVERY m", "INVALID_NUMBER"),
+        ] {
+            assert_eq!(parse_query(text, now).unwrap_err().code(), code, "{text}");
+        }
+        // A command only has milliseconds.
+        assert!(parse("QUERY cpu -1h now").is_err());
+        assert!(parse("QUERY cpu 1 2 AVG EVERY 5m").is_err());
     }
 
     #[test]

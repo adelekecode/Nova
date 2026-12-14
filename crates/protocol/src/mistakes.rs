@@ -18,6 +18,8 @@ pub(crate) mod forms {
         "BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]";
     pub const RANGE: &str = "RANGE <series> <start-ms> <end-ms>";
     pub const QUERY: &str = "QUERY <selector> <start-ms> <end-ms> [<operation>]";
+    pub const QUERY_TEXT: &str = "<selector> <start> <end> [<operation>]";
+    pub const POINT: &str = "<series> <timestamp-ms> <value>";
     pub const EXPLAIN: &str = "EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]";
     pub const RETENTION: &str =
         "RETENTION, RETENTION SET <selector> <limit>, or RETENTION REMOVE <selector>";
@@ -74,10 +76,10 @@ impl fmt::Display for InvalidNumber {
         // What works in nova-cli doesn't in other programs, because it only sends milliseconds.
         match expected {
             Number::Timestamp if found.starts_with(['+', '-', 'n', 'N']) => {
-                formatter.write_str(". Relative times such as now and -1h only work in nova-cli")
+                formatter.write_str(". Relative times such as now and -1h only work in nova-cli, and in queries over HTTP")
             }
             Number::Period if found.starts_with(|first: char| first.is_ascii_digit()) => {
-                formatter.write_str(". Units such as 5m only work in nova-cli")
+                formatter.write_str(". Units such as 5m only work in nova-cli, and in queries over HTTP")
             }
             _ => Ok(()),
         }
@@ -115,7 +117,7 @@ mod tests {
                 Number::Timestamp,
                 "-1h",
                 "the timestamp `-1h` is not a whole number of milliseconds since 1970. Relative times such as now \
-                 and -1h only work in nova-cli",
+                 and -1h only work in nova-cli, and in queries over HTTP",
             ),
             (
                 Number::Timestamp,
@@ -126,7 +128,8 @@ mod tests {
             (
                 Number::Period,
                 "5m",
-                "the period `5m` is not a whole number of milliseconds. Units such as 5m only work in nova-cli",
+                "the period `5m` is not a whole number of milliseconds. Units such as 5m only work in nova-cli, \
+                 and in queries over HTTP",
             ),
             (Number::Count, "x", "the count `x` is not a whole number"),
             (
