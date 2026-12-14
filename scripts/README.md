@@ -8,6 +8,12 @@ Small helpers for development. They fail clearly, document what they need, and c
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
 because they are released together. It runs in CI and only needs Python 3.11 or newer.
 
+## Licenses
+
+`python3 scripts/licenses.py` writes `THIRD-PARTY-LICENSES.txt` again, which is part of every release.
+[When to run it](../docs/policies/dependencies.md#what-ci-checks). With `--check`, as in CI, it changes nothing. It needs
+Python 3.9 or newer and the version of Rust in `rust-toolchain.toml`.
+
 ## Charts in the README
 
 `python3 scripts/readme_charts.py` draws `docs/images/writes-*.svg` and `storage-*.svg` again from the published

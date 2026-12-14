@@ -23,7 +23,7 @@ LABEL org.opencontainers.image.title="Nova" \
       org.opencontainers.image.source="https://github.com/adelekecode/Nova" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=build /out/bin/ /usr/local/bin/
-COPY LICENSE /usr/share/doc/nova/LICENSE
+COPY LICENSE THIRD-PARTY-LICENSES.txt /usr/share/doc/nova/
 # 65532 is the user `nonroot`. A new volume takes over the owner of this directory, so that Nova can
 # write to it.
 COPY --from=build --chown=65532:65532 /out/data /data
