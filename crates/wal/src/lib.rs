@@ -93,6 +93,15 @@ impl WalFrame {
         self.0.len()
     }
 
+    /// Returns what was encoded.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error for a frame with points, because its records were valid when it was made.
+    pub fn records(&self) -> Result<Vec<WalRecord>, WalError> {
+        payload::decode(&self.0[HEADER_BYTES..])
+    }
+
     fn new(payload: &[u8]) -> Result<Self, WalError> {
         // A single record always fits, so only a batch can exceed the limit.
         let payload_len = u32::try_from(payload.len())
@@ -585,6 +594,30 @@ mod tests {
             .iter()
             .map(|record| record.point.timestamp)
             .collect()
+    }
+
+    #[test]
+    fn a_frame_returns_the_records_that_it_was_made_from() {
+        let series = |text: &str| -> SeriesKey { text.parse().unwrap() };
+        let records = [
+            (series("cpu"), Point::new(i64::MIN, f64::NAN)),
+            (series(r#"cpu{a="1",host="a \"b\""}"#), Point::new(5, -0.0)),
+        ]
+        .map(|(series, point)| WalRecord { series, point });
+        let exact = |records: &[WalRecord]| -> Vec<_> {
+            let records = records.iter();
+            let point = |point: &Point| (point.timestamp, point.value.to_bits());
+            records
+                .map(|record| (record.series.clone(), point(&record.point)))
+                .collect()
+        };
+        for records in [&records[..], &records[..1], &records[1..]] {
+            let frame = WalFrame::batch(records).unwrap();
+            assert_eq!(exact(&frame.records().unwrap()), exact(records));
+        }
+        let [first, _] = &records;
+        let frame = WalFrame::record(&first.series, &first.point).unwrap();
+        assert_eq!(exact(&frame.records().unwrap()), exact(&records[..1]));
     }
 
     #[test]

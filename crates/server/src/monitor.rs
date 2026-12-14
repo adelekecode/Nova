@@ -688,7 +688,7 @@ mod tests {
         ServerLimits,
         logins::Origin,
         new_series::NewSeries,
-        writer::{Payment, WriteQueue},
+        writer::{Parts, Payment, WriteQueue},
     };
 
     #[test]
@@ -768,8 +768,10 @@ mod tests {
             origin: Origin::new([10, 0, 0, 1].into()),
             series: 1,
         };
-        let commit = queue.submit(write.unwrap(), payment).await.unwrap();
-        commit.wait().await.unwrap();
+        let parts = Parts::Ready(vec![write.unwrap()]);
+        for commit in queue.submit(parts, vec![payment]).await {
+            commit.unwrap().wait().await.unwrap();
+        }
         assert!(monitor.health().is_ok());
         drop(queue);
         task.await.unwrap();

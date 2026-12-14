@@ -15,7 +15,9 @@ use nova_query::{Aggregation, Function, Operation, Query, QueryError, Selection,
 use nova_types::{Point, SeriesKey};
 use tokio::task;
 
-use crate::{SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries};
+use crate::{
+    SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries, writer::Parts,
+};
 
 /// A command that can be carried out.
 pub enum Prepared {
@@ -44,15 +46,23 @@ pub enum Wanted {
 
 /// Points to write, in parts that are stored as a whole each.
 pub struct Writes {
-    pub parts: Vec<PreparedWrite>,
+    pub parts: Parts,
     pub answer: WriteAnswer,
 }
 
 impl Writes {
+    /// Makes them take less memory while they wait.
+    pub fn pack(self) -> Self {
+        Self {
+            parts: self.parts.pack(),
+            answer: self.answer,
+        }
+    }
+
     /// Returns an answer that takes its turn after those of earlier writes.
     pub const fn known(answer: Result<Reply, Refusal>) -> Self {
         Self {
-            parts: Vec::new(),
+            parts: Parts::Ready(Vec::new()),
             answer: WriteAnswer::Known(answer),
         }
     }
@@ -95,7 +105,7 @@ impl Prepared {
                 Self::Write {
                     create,
                     writes: Writes {
-                        parts: vec![write],
+                        parts: Parts::Ready(vec![write]),
                         answer: WriteAnswer::Timestamp(timestamp),
                     },
                 }
@@ -166,7 +176,7 @@ fn write_many(points: Vec<Result<NewPoint, nova_protocol::timeseries::TimeSeries
         }
     }
     Writes {
-        parts,
+        parts: Parts::Ready(parts),
         answer: WriteAnswer::Each(answers, sizes),
     }
 }

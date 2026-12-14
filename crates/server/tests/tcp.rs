@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use nova_engine::Engine;
+use nova_engine::{Engine, EngineLimits, MemoryLimits};
 use nova_query::Limits;
 use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
 use tempfile::tempdir;
@@ -18,10 +18,18 @@ async fn start_server() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHa
 async fn start_server_with_limits(
     limits: ServerLimits,
 ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    start_server_with_engine(limits, EngineLimits::default()).await
+}
+
+async fn start_server_with_engine(
+    limits: ServerLimits,
+    engine_limits: EngineLimits,
+) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let directory = tempdir().expect("temporary data directory");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
     let address = listener.local_addr().expect("local address");
-    let engine = Arc::new(Engine::open(directory.path()).expect("open engine"));
+    let engine = Engine::open_with_limits(directory.path(), engine_limits);
+    let engine = Arc::new(engine.expect("open engine"));
     let (shutdown_sender, shutdown_receiver) = oneshot::channel();
 
     let server = tokio::spawn(async move {
@@ -118,6 +126,58 @@ async fn shutdown_is_not_blocked_by_a_client_that_stops_reading() {
         .await
         .expect("shutdown finishes while the client is still connected")
         .expect("server task");
+}
+
+/// Large writes have to wait for memory here, and the small one after each of them would fit at once.
+#[tokio::test]
+async fn writes_of_a_connection_keep_their_order_while_they_wait_for_memory() {
+    const ROUNDS: usize = 200;
+    let engine_limits = EngineLimits {
+        memory: MemoryLimits {
+            total_bytes: 16 * 1024 * 1024,
+            segment_bytes: 4 * 1024 * 1024,
+            ..MemoryLimits::default()
+        },
+        ..EngineLimits::default()
+    };
+    let (address, shutdown, server) =
+        start_server_with_engine(ServerLimits::default(), engine_limits).await;
+    // So many short labels take more than 10 times as much memory as text.
+    let labels: Vec<_> = ('a'..='z').map(|name| format!("{name}=\"1\"")).collect();
+    let labels = labels.join(",");
+    let commands: String = (0..ROUNDS)
+        .map(|round| {
+            let points = (0..60).map(|number| format!(" m{number}{{{labels}}} {round} {round}"));
+            let points: Vec<_> = points.collect();
+            format!(
+                "BATCH{}\nWRITE m0{{{labels}}} {round} {round}.5\n",
+                points.concat()
+            )
+        })
+        .collect();
+
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let sending = tokio::spawn(async move {
+        writer.write_all(commands.as_bytes()).await.unwrap();
+        writer
+    });
+    let mut lines = BufReader::new(reader).lines();
+    for _ in 0..2 * ROUNDS {
+        let line = timeout(Duration::from_secs(30), lines.next_line()).await;
+        assert_eq!(line.unwrap().unwrap().unwrap(), "OK");
+    }
+    drop(sending.await.unwrap());
+
+    for (series, end) in [("m0", ".5"), ("m59", "")] {
+        let points: Vec<_> = (0..ROUNDS)
+            .map(|round| format!("{round} {round}{end}"))
+            .collect();
+        let found = send(address, &format!("RANGE {series}{{{labels}}} 0 {ROUNDS}")).await;
+        assert_eq!(found, format!("POINTS {ROUNDS} {}", points.join(";")));
+    }
+    let _ = shutdown.send(());
+    server.await.unwrap();
 }
 
 #[tokio::test]

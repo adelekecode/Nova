@@ -197,6 +197,7 @@ impl From<EngineLimits> for EngineOptions {
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
+#[derive(Debug)]
 pub struct PreparedWrite {
     records: Vec<WalRecord>,
     frame: WalFrame,
@@ -247,9 +248,51 @@ impl PreparedWrite {
         self.frame.size() + self.records.capacity() * size_of::<Point>() + keys.sum::<usize>()
     }
 
+    /// Keeps only what the log needs, for a write that has to wait.
+    #[must_use]
+    pub fn pack(self) -> PackedWrite {
+        PackedWrite {
+            prepared_bytes: self.memory_bytes(),
+            frame: self.frame,
+        }
+    }
+
     /// Returns the series of each point. They can occur several times.
     pub fn series(&self) -> impl Iterator<Item = &SeriesKey> {
         self.records.iter().map(|record| &record.series)
+    }
+}
+
+/// A write that waits. It takes about as much memory as its request had.
+#[derive(Debug)]
+pub struct PackedWrite {
+    frame: WalFrame,
+    prepared_bytes: usize,
+}
+
+impl PackedWrite {
+    /// Estimates the memory that the write takes as it is, in bytes.
+    #[must_use]
+    pub const fn memory_bytes(&self) -> usize {
+        self.frame.size()
+    }
+
+    /// Estimates the memory that it takes once it is unpacked, in bytes.
+    #[must_use]
+    pub const fn prepared_bytes(&self) -> usize {
+        self.prepared_bytes
+    }
+
+    /// Returns the write as it was before.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error, unless there is a mistake in the encoding.
+    pub fn unpack(self) -> Result<PreparedWrite, EngineError> {
+        Ok(PreparedWrite {
+            records: self.frame.records()?,
+            frame: self.frame,
+        })
     }
 }
 

@@ -40,14 +40,14 @@ use crate::{
     redis::{self, Connection},
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    writer::{Commit, CommitError, Payment},
+    writer::{Commit, CommitError, Parts, Payment},
 };
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 /// Most writes of one connection that are stored at the same time.
 const MAX_PENDING_WRITES: usize = 1024;
 /// Commands that create series are carried out once they take this many bytes of memory, even if more follow.
-const MAX_CREATION_BYTES: usize = 1024 * 1024;
+const MAX_CREATION_BYTES: usize = 256 * 1024;
 /// How much is read at once at first. This doubles while a client sends more.
 const MIN_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -312,9 +312,8 @@ fn creation_bytes(series: Option<&(SeriesKey, CreateOptions)>, writes: Option<&W
     let labels = labels.iter().map(|(name, value)| {
         size_of::<(String, String)>() + name.len().max(SMALLEST) + value.len().max(SMALLEST)
     });
-    let parts = writes.map_or(&[][..], |writes| &writes.parts);
-    let parts = parts.iter().map(PreparedWrite::memory_bytes);
-    size_of::<Creation<'_>>() + key + labels.sum::<usize>() + parts.sum::<usize>()
+    let parts = writes.map_or(0, |writes| writes.parts.memory_bytes());
+    size_of::<Creation<'_>>() + key + labels.sum::<usize>() + parts
 }
 
 /// A complete request.
@@ -516,7 +515,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let running = metrics.running.enter();
         let result = match commands::prepare(command) {
             Ok(Prepared::Write(writes)) => {
-                self.create_series().await;
+                let writes = self.after_creations(writes).await;
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(Prepared::Read(command)) => {
@@ -565,7 +564,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     });
                     return;
                 }
-                self.create_series().await;
+                let writes = self.after_creations(writes).await;
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(timeseries::Prepared::Read(command)) => {
@@ -585,9 +584,20 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Lets a command wait for more of those that create series.
-    fn collect(&mut self, creation: Creation<'a>) {
+    fn collect(&mut self, mut creation: Creation<'a>) {
+        creation.writes = creation.writes.map(Writes::pack);
         self.creation_bytes += creation_bytes(creation.series.as_ref(), creation.writes.as_ref());
         self.creations.push(creation);
+    }
+
+    /// Creates all series that wait for it before some writes, and returns those.
+    async fn after_creations(&mut self, writes: Writes) -> Writes {
+        if self.creations.is_empty() {
+            return writes;
+        }
+        let writes = writes.pack();
+        self.create_series().await;
+        writes
     }
 
     /// Creates all series that wait for it, and starts to store the points that came with them.
@@ -612,7 +622,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let expected = missing
             .map(|(series, options)| most_counted(series, &options.labels))
             .sum();
-        self.wait_for_new_series(expected).await;
+        if let Some(due) = self.pay(expected) {
+            self.wait_for_new_series(due).await;
+        }
         let results = timeseries::create(&self.services.engine, series).await;
         let created = results.iter().flatten().sum();
         let new_series = &self.services.new_series;
@@ -647,14 +659,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         started: Instant,
         running: Entered<'a>,
     ) {
-        let mut commits = Vec::with_capacity(writes.parts.len());
-        for part in writes.parts {
-            let payment = Payment {
-                origin: self.slot.origin(),
-                series: self.pay_for_new_series(&part).await,
-            };
-            commits.push(self.services.queue.submit(part, payment).await);
-        }
+        let count = writes.parts.len();
+        let commits = match writes.parts.unpack() {
+            Ok(parts) => self.pay_and_store(parts).await,
+            Err(error) => (0..count).map(|_| Err(error.clone())).collect(),
+        };
         self.pending.push_back(PendingWrite {
             commits,
             answer: writes.answer,
@@ -664,32 +673,56 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         });
     }
 
-    /// Takes the series that a write could create from the budget of the address, and waits if there are too
-    /// many. Returns how many it took, where large ones count several times.
-    async fn pay_for_new_series(&mut self, write: &PreparedWrite) -> usize {
+    /// Starts to store the writes of a request, after waiting until their address can create so many series.
+    async fn pay_and_store(
+        &mut self,
+        writes: Vec<PreparedWrite>,
+    ) -> Vec<Result<Commit, CommitError>> {
+        let mut payments = Vec::with_capacity(writes.len());
+        let mut last_due = None;
+        for write in &writes {
+            let (series, due) = self.pay_for_new_series(write);
+            payments.push(Payment {
+                origin: self.slot.origin(),
+                series,
+            });
+            last_due = last_due.max(due);
+        }
+        let mut parts = Parts::Ready(writes);
+        if let Some(due) = last_due {
+            parts = parts.pack();
+            self.wait_for_new_series(due).await;
+        }
+        self.services.queue.submit(parts, payments).await
+    }
+
+    /// Takes the series that a write could create from the budget of the address. Returns how many it took,
+    /// where large ones count several times, and how long the write has to wait if there are too many.
+    fn pay_for_new_series(&self, write: &PreparedWrite) -> (usize, Option<time::Instant>) {
         let Services {
             engine, new_series, ..
         } = self.services;
         // Usually, nobody has to look whether the series exist.
         let most = write.most_counted();
         if new_series.reserve(self.slot.origin(), most) {
-            return most;
+            return (most, None);
         }
         let series: HashSet<_> = write.series().collect();
         let is_new = |series: &&SeriesKey| !engine.has_series(series);
         let new = series.into_iter().filter(is_new);
         let new = new.map(|series| most_counted(series, &[])).sum();
-        self.wait_for_new_series(new).await;
-        new
+        (new, self.pay(new))
     }
 
-    /// Takes new series from the budget of the address, and waits until they can be created.
-    async fn wait_for_new_series(&mut self, series: usize) {
+    /// Takes new series from the budget of the address. Returns when they can be created, unless that is now.
+    fn pay(&self, series: usize) -> Option<time::Instant> {
         let due = self.services.new_series.pay(self.slot.origin(), series);
+        (due > time::Instant::now()).then_some(due)
+    }
+
+    /// Waits until new series can be created.
+    async fn wait_for_new_series(&mut self, due: time::Instant) {
         let started = time::Instant::now();
-        if due <= started {
-            return;
-        }
         // The client can already have the answers to earlier writes. If it can't be reached, the next attempt
         // to send something says so.
         self.finish_pending().await;
@@ -1150,8 +1183,8 @@ mod tests {
     };
 
     use super::{
-        CreateOptions, MAX_TOTAL_UNSENT_BYTES, Reply, Reservation, Unsent, Writes, creation_bytes,
-        serve,
+        CreateOptions, MAX_TOTAL_UNSENT_BYTES, Parts, Reply, Reservation, Unsent, Writes,
+        creation_bytes, serve,
     };
     use crate::{
         ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
@@ -1169,7 +1202,7 @@ mod tests {
         let write = PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0)).unwrap();
         let bytes = write.memory_bytes();
         let writes = Writes {
-            parts: vec![write],
+            parts: Parts::Ready(vec![write]),
             ..Writes::known(Ok(Reply::ok()))
         };
         assert!(creation_bytes(None, Some(&writes)) > bytes);

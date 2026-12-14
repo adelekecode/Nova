@@ -10,7 +10,7 @@
 
 use std::{fmt, sync::Arc};
 
-use nova_engine::{Durability, EngineError, PreparedWrite};
+use nova_engine::{Durability, EngineError, PackedWrite, PreparedWrite};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{self, JoinHandle},
@@ -31,7 +31,7 @@ struct QueuedWrite {
     write: PreparedWrite,
     payment: Payment,
     /// Its part of the memory, until it is stored.
-    memory: OwnedSemaphorePermit,
+    memory: Option<OwnedSemaphorePermit>,
     reply: oneshot::Sender<Result<(), CommitError>>,
 }
 
@@ -40,6 +40,67 @@ struct QueuedWrite {
 pub struct Payment {
     pub origin: Origin,
     pub series: usize,
+}
+
+/// The writes of one request, in order.
+///
+/// Names with many short labels take far more memory than the client sent. So if a request has to wait without a
+/// part of the memory for writes, it is packed until it has one.
+#[derive(Debug)]
+pub enum Parts {
+    Ready(Vec<PreparedWrite>),
+    Packed(Vec<PackedWrite>),
+}
+
+impl Parts {
+    pub fn pack(self) -> Self {
+        match self {
+            Self::Ready(writes) => {
+                Self::Packed(writes.into_iter().map(PreparedWrite::pack).collect())
+            }
+            packed @ Self::Packed(_) => packed,
+        }
+    }
+
+    pub fn unpack(self) -> Result<Vec<PreparedWrite>, CommitError> {
+        match self {
+            Self::Ready(writes) => Ok(writes),
+            Self::Packed(writes) => {
+                let writes = writes.into_iter().map(PackedWrite::unpack);
+                writes.collect::<Result<_, _>>().map_err(CommitError::from)
+            }
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Ready(writes) => writes.len(),
+            Self::Packed(writes) => writes.len(),
+        }
+    }
+
+    /// Estimates the memory that they take as they are, in bytes.
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Ready(writes) => writes.iter().map(PreparedWrite::memory_bytes).sum(),
+            Self::Packed(writes) => writes.iter().map(PackedWrite::memory_bytes).sum(),
+        }
+    }
+
+    /// Returns what each needs of the memory for writes while it is stored.
+    fn units(&self) -> Vec<u32> {
+        let units = |bytes: usize| u32::try_from(bytes.div_ceil(MEMORY_UNIT)).unwrap_or(u32::MAX);
+        match self {
+            Self::Ready(writes) => {
+                let bytes = writes.iter().map(PreparedWrite::memory_bytes);
+                bytes.map(units).collect()
+            }
+            Self::Packed(writes) => {
+                let bytes = writes.iter().map(PackedWrite::prepared_bytes);
+                bytes.map(units).collect()
+            }
+        }
+    }
 }
 
 /// A handle for submitting writes. The writer stops once every handle is dropped.
@@ -66,6 +127,12 @@ impl CommitError {
             Self::Failed(error) => error.code(),
             Self::Stopped => "IO",
         }
+    }
+}
+
+impl From<EngineError> for CommitError {
+    fn from(error: EngineError) -> Self {
+        Self::Failed(Arc::new(error))
     }
 }
 
@@ -106,27 +173,46 @@ impl WriteQueue {
         (queue, writer)
     }
 
-    /// Queues a write. Writes take effect in the order in which this returned.
+    /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
+    /// this returned.
     pub async fn submit(
         &self,
-        write: PreparedWrite,
-        payment: Payment,
-    ) -> Result<Commit, CommitError> {
-        let units = write.memory_bytes().div_ceil(MEMORY_UNIT);
-        // One that takes more than there is has to wait until it is alone.
-        let units = u32::try_from(units).map_or(self.max_units, |units| units.min(self.max_units));
-        let memory = Arc::clone(&self.memory).acquire_many_owned(units).await;
-        let (reply, result) = oneshot::channel();
-        self.sender
-            .send(QueuedWrite {
+        parts: Parts,
+        payments: Vec<Payment>,
+    ) -> Vec<Result<Commit, CommitError>> {
+        let units = parts.units();
+        let all = units.iter().copied().fold(0, u32::saturating_add);
+        // A request that takes more than there is has to wait until it is alone.
+        let all = all.min(self.max_units);
+        let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
+        let (parts, memory) = if let Ok(memory) = memory {
+            (parts, Ok(memory))
+        } else {
+            let parts = parts.pack();
+            let memory = Arc::clone(&self.memory).acquire_many_owned(all).await;
+            (parts, memory.map_err(|_| CommitError::Stopped))
+        };
+        let ready = memory.and_then(|memory| Ok((parts.unpack()?, memory)));
+        let (writes, mut memory) = match ready {
+            Ok(ready) => ready,
+            Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
+        };
+        let mut commits = Vec::with_capacity(writes.len());
+        for ((write, payment), units) in writes.into_iter().zip(payments).zip(units) {
+            let (reply, result) = oneshot::channel();
+            let queued = QueuedWrite {
                 write,
                 payment,
-                memory: memory.map_err(|_| CommitError::Stopped)?,
+                memory: memory.split(memory.num_permits().min(units as usize)),
                 reply,
-            })
-            .await
-            .map_err(|_| CommitError::Stopped)?;
-        Ok(Commit(result))
+            };
+            let sent = self.sender.send(queued).await;
+            commits.push(
+                sent.map(|()| Commit(result))
+                    .map_err(|_| CommitError::Stopped),
+            );
+        }
+        commits
     }
 }
 
@@ -169,7 +255,7 @@ fn commit_groups(
             .drain(..)
             .map(|queued| (queued.write, (queued.payment, queued.reply, queued.memory)))
             .unzip();
-        let refused = |error| CommitError::Failed(Arc::new(error));
+        let refused = CommitError::from;
         let results = match commit(writes) {
             Ok(results) => results
                 .into_iter()
@@ -199,8 +285,8 @@ mod tests {
     };
 
     use super::{
-        CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Payment, QueuedWrite, WriteQueue,
-        commit_groups, max_units,
+        Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, Payment, QueuedWrite,
+        WriteQueue, commit_groups, max_units,
     };
     use crate::{logins::Origin, new_series::NewSeries};
 
@@ -225,7 +311,7 @@ mod tests {
                 let queued = QueuedWrite {
                     write,
                     payment,
-                    memory: memory.unwrap(),
+                    memory: memory.ok(),
                     reply,
                 };
                 assert!(sender.try_send(queued).is_ok());
@@ -233,6 +319,14 @@ mod tests {
             })
             .collect();
         (receiver, replies)
+    }
+
+    async fn stored(commits: Vec<Result<Commit, CommitError>>) -> usize {
+        let count = commits.len();
+        for commit in commits {
+            commit.unwrap().wait().await.unwrap();
+        }
+        count
     }
 
     #[tokio::test]
@@ -257,27 +351,44 @@ mod tests {
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
         };
-        let first = queue.submit(large, payment).await.unwrap();
+        let one = |write| queue.submit(Parts::Ready(vec![write]), vec![payment]);
+        let first = one(large).await;
         // There is a lot of room in the queue, but no memory.
-        let mut second = Box::pin(queue.submit(write(0), payment));
+        let mut second = Box::pin(one(write(3)));
         let pause = Duration::from_millis(20);
         assert!(time::timeout(pause, &mut second).await.is_err());
 
         let writer = task::spawn_blocking(move || {
+            let mut found = Vec::new();
             commit_groups(receiver, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+                found.extend(writes.iter().map(|write| (write.points(), name(write))));
                 Ok(writes.iter().map(|_| Ok(0)).collect())
             });
+            found
         });
-        first.wait().await.unwrap();
-        second.await.unwrap().wait().await.unwrap();
+        assert_eq!(stored(first).await, 1);
+        assert_eq!(stored(second.await).await, 1);
         // One that takes more than there is doesn't wait forever.
-        let batch = (0..100).map(|time| ("cpu".parse().unwrap(), Point::new(time, 1.0)));
-        let batch = PreparedWrite::batch(batch).unwrap();
-        assert!(batch.memory_bytes() > max_units as usize * MEMORY_UNIT);
-        let stored = queue.submit(batch, payment).await.unwrap();
-        stored.wait().await.unwrap();
+        let batch = |points: i64| {
+            let points = (0..points).map(|time| ("cpu".parse().unwrap(), Point::new(time, 1.0)));
+            PreparedWrite::batch(points).unwrap()
+        };
+        let parts = Parts::Ready(vec![batch(101), batch(102), batch(103)]);
+        assert!(parts.memory_bytes() > max_units as usize * MEMORY_UNIT);
+        let commits = queue.submit(parts, vec![payment; 3]).await;
+        assert_eq!(stored(commits).await, 3);
+        assert_eq!(queue.memory.available_permits(), max_units as usize);
+
         drop(queue);
-        writer.await.unwrap();
+        // What had to wait is still complete, and in order.
+        let found = writer.await.unwrap();
+        let points: Vec<_> = found.iter().map(|(points, _)| *points).collect();
+        assert_eq!(points, [1, 1, 101, 102, 103]);
+        assert_eq!(found[1].1, r#"cpu{l0="1",l1="1",l2="1"}"#);
+    }
+
+    fn name(write: &PreparedWrite) -> String {
+        write.series().next().unwrap().to_string()
     }
 
     /// Counting the text of such a write would be no limit.
@@ -297,11 +408,20 @@ mod tests {
         let count = (1..1_000).find(|&count| batch(count + 1).is_err());
         let count = count.unwrap();
         let text: usize = (0..count).map(|number| series(number).len()).sum();
-        let memory = batch(count).unwrap().memory_bytes();
+        let write = batch(count).unwrap();
+        let memory = write.memory_bytes();
         // Two strings for each label, and the pieces of memory with their texts.
         let labels = count * LABELS * (48 + 2 * 16);
         assert!(labels > 150_000, "{count} series");
         assert!(memory >= labels && memory > 10 * text, "{memory} {text}");
+
+        // While it waits, it takes no more than its text.
+        let packed = Parts::Ready(vec![write]).pack();
+        let bytes = packed.memory_bytes();
+        assert!(bytes <= text + 20 * count, "{bytes} {text}");
+        let writes = packed.unpack().unwrap();
+        assert_eq!(writes[0].memory_bytes(), memory);
+        assert!(writes[0].series().eq(batch(count).unwrap().series()));
     }
 
     #[test]
