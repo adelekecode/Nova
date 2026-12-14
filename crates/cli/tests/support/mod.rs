@@ -1,6 +1,14 @@
 //! A server in the process of the test, and the real `nova-cli` binary.
 
-use std::{net::SocketAddr, path::Path, process::Command, sync::Arc};
+use std::{
+    io::ErrorKind,
+    net::SocketAddr,
+    path::Path,
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use nova_engine::Engine;
 use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
@@ -28,7 +36,19 @@ impl Server {
     ) -> Self {
         let password = password.map(|password| Password::new(password.to_owned()).unwrap());
         let runtime = Runtime::new().unwrap();
-        let listener = runtime.block_on(TcpListener::bind(address)).unwrap();
+        let started = Instant::now();
+        let listener = loop {
+            match runtime.block_on(TcpListener::bind(address)) {
+                // Another test can have got the port of a server that was stopped.
+                Err(error)
+                    if error.kind() == ErrorKind::AddrInUse
+                        && started.elapsed() < Duration::from_secs(20) =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        };
         let address = listener.local_addr().unwrap();
         let engine = Arc::new(Engine::open(data_directory).unwrap());
         let (shutdown, receiver) = oneshot::channel();

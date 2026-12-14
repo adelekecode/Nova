@@ -125,7 +125,6 @@ fn gives_the_password_to_the_server() {
 #[test]
 fn doctor_tells_a_missing_password_from_a_wrong_one() {
     let directory = tempdir().unwrap();
-    let mut address = "127.0.0.1:0".parse().unwrap();
     for (password, given, status, expected) in [
         (
             Some(RIGHT),
@@ -149,9 +148,9 @@ fn doctor_tells_a_missing_password_from_a_wrong_one() {
         ),
     ] {
         let limits = ServerLimits::default();
-        let server = Server::start_with(directory.path(), address, limits, password);
-        address = server.address;
-        let mut command = nova_cli(address);
+        let any_port = "127.0.0.1:0".parse().unwrap();
+        let server = Server::start_with(directory.path(), any_port, limits, password);
+        let mut command = nova_cli(server.address);
         command
             .arg("DOCTOR")
             .envs(given.map(|given| ("NOVA_PASSWORD", given)));
