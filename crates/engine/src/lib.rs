@@ -9,6 +9,7 @@ mod merge_policy;
 mod metrics;
 mod removal_policy;
 mod retention;
+mod segments;
 mod view;
 
 use std::{
@@ -32,13 +33,17 @@ pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
-pub use nova_storage::{DamagedRange, LogRepair, LogReport};
+pub use nova_storage::{
+    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
+    RepairedSegment, SegmentCheck, StorageError,
+};
 use nova_storage::{
-    LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
+    LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
+pub use segments::{SegmentInspection, inspect_segments, list_segments};
 use thiserror::Error;
 use tracing::warn;
 use view::View;
@@ -988,11 +993,8 @@ impl Shared {
         if let Some(clock) = &self.hook.clock {
             return clock();
         }
-        let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        // With a clock before 1970, nothing expires.
-        let millis = since_1970.map_or(0, |time| time.as_millis());
         Moment {
-            wall: i64::try_from(millis).unwrap_or(i64::MAX),
+            wall: system_time(),
             steady: self.opened.elapsed(),
         }
     }
@@ -1084,6 +1086,14 @@ impl RangeRead {
         memory::merge(&mut points);
         Ok(points)
     }
+}
+
+/// Returns the time of the system's clock in milliseconds since 1970.
+fn system_time() -> i64 {
+    let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    // With a clock before 1970, nothing expires.
+    let millis = since_1970.map_or(0, |time| time.as_millis());
+    i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
-use nova_storage::{DescriptionFile, StorageError, StoredDescription};
+use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
     InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, Retention,
     SeriesKey,
@@ -60,8 +60,8 @@ impl Description {
 #[derive(Debug)]
 pub struct Descriptions {
     state: RwLock<State>,
-    /// Locked before the state, and while descriptions are added.
-    file: Mutex<DescriptionFile>,
+    /// Locked before the state, and while descriptions are added. `None` if nothing can be added.
+    file: Mutex<Option<DescriptionFile>>,
     /// Those that wait for the file.
     waiting: Mutex<Vec<Arc<Request>>>,
     max_series: usize,
@@ -103,26 +103,23 @@ impl Descriptions {
                 "removed the description of a series that was not stored completely"
             );
         }
-        let mut state = State::default();
-        for stored in stored {
-            let series = stored.series.parse().map_err(|error| {
-                EngineError::StoredDescription(format!(
-                    "`{}` was stored, but {error}",
-                    stored.series
-                ))
-            })?;
-            let description = Description {
-                retention: stored.retention_ms.map(Retention::from_millis),
-                labels: stored.labels,
-            };
-            state.insert(series, description);
-        }
         Ok(Self {
-            state: RwLock::new(state),
-            file: Mutex::new(file),
+            state: RwLock::new(State::from_stored(stored)?),
+            file: Mutex::new(Some(file)),
             waiting: Mutex::default(),
             max_series,
             max_bytes,
+        })
+    }
+
+    /// Reads the descriptions of a closed database without changing anything. None can be added.
+    pub fn load_unchangeable(directory: &Path) -> Result<Self, EngineError> {
+        Ok(Self {
+            state: RwLock::new(State::from_stored(read_descriptions(directory)?)?),
+            file: Mutex::new(None),
+            waiting: Mutex::default(),
+            max_series: 0,
+            max_bytes: 0,
         })
     }
 
@@ -147,7 +144,8 @@ impl Descriptions {
         }
         // Nobody has taken this request yet, so it is among these.
         let requests = std::mem::take(&mut *lock(&self.waiting));
-        self.store(&mut file, &requests, has_points);
+        let file = file.as_mut().expect("the database is open");
+        self.store(file, &requests, has_points);
         let results = lock(&request.results).take();
         results.unwrap_or_default()
     }
@@ -268,6 +266,22 @@ impl Descriptions {
 }
 
 impl State {
+    fn from_stored(stored: Vec<StoredDescription>) -> Result<Self, EngineError> {
+        let mut state = Self::default();
+        for stored in stored {
+            let series = stored.series.parse().map_err(|error| {
+                let message = format!("`{}` was stored, but {error}", stored.series);
+                EngineError::StoredDescription(message)
+            })?;
+            let description = Description {
+                retention: stored.retention_ms.map(Retention::from_millis),
+                labels: stored.labels,
+            };
+            state.insert(series, description);
+        }
+        Ok(state)
+    }
+
     /// Adds a description. If there is one for the series already, that stays.
     fn insert(&mut self, series: SeriesKey, description: Description) {
         let series = Arc::new(series);

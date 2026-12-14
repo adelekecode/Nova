@@ -159,7 +159,7 @@ identifier that a client can match on without parsing the human-readable message
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
-| `CORRUPT` | A log is damaged, see [Repairing a damaged log](OPERATIONS.md#repairing-a-damaged-log), or a segment is |
+| `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client

@@ -93,7 +93,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md) |
-| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair a damaged log |
+| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 

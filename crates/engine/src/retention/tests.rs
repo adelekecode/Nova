@@ -683,7 +683,8 @@ fn damage_only_delays_the_removal_of_its_own_segment() {
     setup.clock.advance(2 * HOUR);
     write(&engine, "c", [START + 2 * HOUR]);
     wait_until("both to go", || engine.series_count() == 1);
-    assert!(!damaged.exists());
+    // The file goes right after the series, once nothing uses it anymore.
+    wait_until("the file to go", || !damaged.exists());
 }
 
 /// A crash at any step loses nothing that should be kept, and what had expired stays hidden.

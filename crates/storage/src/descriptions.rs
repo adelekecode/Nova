@@ -4,9 +4,9 @@
 //! body. Records are only ever added, and each is durable before the next one is written. So if the last
 //! one is incomplete, it was never acknowledged.
 //!
-//! A body holds one or more descriptions, which are stored together. Each has one byte that tells whether there is a retention, the retention in milliseconds as a
-//! `u64`, the series, and the number of labels as a `u32` followed by their names and values. Text is
-//! stored as its length as a `u32` and its bytes.
+//! A body holds one or more descriptions, which are stored together. Each has one byte that tells whether
+//! there is a retention, the retention in milliseconds as a `u64`, the series, and the number of labels as a
+//! `u32` followed by their names and values. Text is stored as its length as a `u32` and its bytes.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -53,6 +53,20 @@ pub struct DescriptionFile {
 struct Output {
     file: File,
     length: u64,
+}
+
+/// Returns what the file in a directory holds, from oldest to newest, without changing it.
+///
+/// # Errors
+///
+/// Returns an error if the file is damaged, has an unsupported version, or can't be read.
+pub fn read_descriptions(directory: &Path) -> Result<Vec<StoredDescription>, StorageError> {
+    let path = directory.join(FILE_NAME);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(decode(&path, &bytes)?.0),
+        Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(other) => Err(StorageError::io(&path, other)),
+    }
 }
 
 impl DescriptionFile {

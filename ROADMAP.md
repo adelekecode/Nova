@@ -155,7 +155,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Startup recovery without replaying the entire lifetime WAL
 - [x] Snapshot/checkpoint format
 - [x] WAL truncation only after checkpoint durability is proven
-- [ ] Segment inspection and repair CLI
+- [x] Segment inspection and repair CLI
 
 **Exit criteria**
 

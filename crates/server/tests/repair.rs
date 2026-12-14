@@ -4,14 +4,26 @@ mod support;
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
-use nova_engine::Engine;
+use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
 use nova_types::{Point, SeriesKey};
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
+
+/// Lets only one of these tests run at a time.
+///
+/// A process that one of them starts holds copies of all open files for a moment, which includes the lock
+/// of a database that another one has open. That database would stay locked after it was closed.
+fn run_alone() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn run(data_directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nova-server"))
@@ -47,6 +59,7 @@ fn damaged_database() -> TempDir {
 
 #[test]
 fn damaged_database_can_be_checked_repaired_and_started() {
+    let _alone = run_alone();
     let directory = damaged_database();
     let wal_path = directory.path().join("nova.wal");
     let damaged = fs::read(&wal_path).unwrap();
@@ -80,4 +93,165 @@ fn damaged_database_can_be_checked_repaired_and_started() {
             .unwrap(),
         vec![Point::new(100, 1.5), Point::new(300, 1.5)]
     );
+}
+
+/// Creates a database whose second segment has a damaged block, and returns the path of that segment.
+fn database_with_damaged_segment() -> (TempDir, PathBuf) {
+    let directory = tempdir().unwrap();
+    let options = EngineLimits {
+        memory: MemoryLimits {
+            segment_points: 2,
+            ..MemoryLimits::default()
+        },
+        ..EngineLimits::default()
+    };
+    let engine = Engine::open_with_limits(directory.path(), options).unwrap();
+    let write = |name: &str, timestamp, value| {
+        let series = name.parse::<SeriesKey>().unwrap();
+        engine.write(series, &Point::new(timestamp, value)).unwrap();
+    };
+    // Reads already use a segment before the manifest lists it. If the engine closes between these, the
+    // next start writes it again from the log. The manifest takes 32 bytes, and 8 for each segment.
+    let manifest = directory.path().join("segments/MANIFEST");
+    let listed = || (fs::metadata(&manifest).unwrap().len() - 32) / 8;
+    // Every two points fill a segment.
+    for (count, value) in [(1, 1.5), (2, 2.5)] {
+        write("cpu", 100, value);
+        write("mem", 200, value);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while listed() < count {
+            assert!(Instant::now() < deadline, "no segment was committed");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    drop(engine);
+
+    let path = list_segments(directory.path()).unwrap()[1].path.clone();
+    let mut contents = fs::read(&path).unwrap();
+    // The first block follows the 12-byte header. Series are sorted, so it belongs to `cpu`.
+    contents[14] ^= 1;
+    fs::write(&path, contents).unwrap();
+    (directory, path)
+}
+
+fn text(output: &Output) -> String {
+    let streams = [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+    streams.concat()
+}
+
+#[test]
+fn segments_can_be_listed_checked_and_repaired() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let damaged = fs::read(&path).unwrap();
+
+    let list = run(directory.path(), &["segments", "--series"]);
+    let output = text(&list);
+    assert_eq!(list.status.code(), Some(0), "{output}");
+    for expected in [
+        &path.display().to_string(),
+        "Times           100 to 200",
+        "cpu: 1 point from 100 to 100",
+        "2 segments, 4 points",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let output = text(&run(directory.path(), &["segments"]));
+    assert!(!output.contains("cpu"), "{output}");
+
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    for expected in [
+        "2, of which 1 damaged",
+        "1 point in 1 of 2 blocks",
+        "1 point from 100 to 100",
+        "checksum mismatch",
+        "1 value from 100 to 100",
+        "100 1.5",
+        "Nothing was changed",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    // The timestamps are from 1970, so no visible point is lost if there is any limit.
+    let output = text(&run(directory.path(), &["repair", "--retention", "1d"]));
+    let expected = "nothing visible: 1 point from 100 to 100, which have expired";
+    assert!(output.contains(expected), "{output}");
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    let output = text(&repair);
+    assert_eq!(repair.status.code(), Some(0), "{output}");
+    let mut backup = path.into_os_string();
+    backup.push(".damaged-1");
+    assert!(output.contains(backup.to_str().unwrap()), "{output}");
+    assert_eq!(fs::read(&backup).unwrap(), damaged);
+    assert_eq!(run(directory.path(), &["repair"]).status.code(), Some(0));
+
+    let engine = Engine::open(directory.path()).unwrap();
+    let read = |name: &str| {
+        let series = name.parse::<SeriesKey>().unwrap();
+        engine.range(&series, 0, 400).unwrap()
+    };
+    assert_eq!(read("cpu"), [Point::new(100, 1.5)]);
+    assert_eq!(read("mem"), [Point::new(200, 2.5)]);
+}
+
+#[test]
+fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let mut contents = fs::read(&path).unwrap();
+    contents.pop();
+    fs::write(&path, &contents).unwrap();
+
+    let list = run(directory.path(), &["segments"]);
+    assert_eq!(list.status.code(), Some(2), "{}", text(&list));
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    for expected in ["can't be repaired", "restored from a backup"] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    // That would not change anything.
+    assert!(!output.contains("with --apply"), "{output}");
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repair.status.code(), Some(1), "{}", text(&repair));
+    assert_eq!(fs::read(&path).unwrap(), contents);
+}
+
+/// Restoring a backup in their place would replace newer data.
+#[test]
+fn segments_that_may_be_intact_are_not_called_damaged() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let check = |expected: &str| {
+        let output = run(directory.path(), &["repair"]);
+        let text = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        for expected in [expected, "2, of which 0 damaged", "could not be checked"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("with --apply"), "{text}");
+        let list = run(directory.path(), &["segments"]);
+        assert_eq!(list.status.code(), Some(2));
+        let repair = run(directory.path(), &["repair", "--apply"]);
+        assert_eq!(repair.status.code(), Some(1));
+    };
+
+    // Version 2, with the checksum of the header.
+    let mut contents = fs::read(&path).unwrap();
+    let header = [b'N', b'V', b'S', b'G', 2, 0, 0, 0, 0xb0, 0xe5, 0xf0, 0xd3];
+    contents[..12].copy_from_slice(&header);
+    fs::write(&path, &contents).unwrap();
+    check("Newer version   It can't be repaired");
+    assert_eq!(fs::read(&path).unwrap(), contents);
+
+    #[cfg(unix)]
+    {
+        // Opening a link to itself fails, also for root.
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        check("Unreadable      It can't be repaired");
+    }
 }

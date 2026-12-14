@@ -1,4 +1,5 @@
 mod repair_command;
+mod segments_command;
 
 use std::{future::Future, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -52,7 +53,7 @@ struct Arguments {
     /// How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are
     /// ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some
     /// series.
-    #[arg(long)]
+    #[arg(long, global = true)]
     retention: Option<Retention>,
     /// Expired points are never returned, but only deleted once the clock and the limits haven't been
     /// changed for this long, in milliseconds. Until then, a mistake can be undone.
@@ -114,14 +115,23 @@ struct Arguments {
 enum Command {
     /// Print a new password that is hard to guess.
     Password,
-    /// Check a stopped server's logs for damage, and optionally remove the damaged parts.
+    /// Check a stopped server's logs and segments for damage, and optionally leave out the damaged parts.
     ///
     /// Without --apply, nothing is changed. Exits with 0 if they are intact or were repaired, 2 if
     /// damage was found and left in place, and 1 on errors.
     Repair {
-        /// Keep every intact write, drop the damaged parts, and back up the original logs.
+        /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+    },
+    /// List a stopped server's segments, the files that points move to from memory, oldest first.
+    ///
+    /// Nothing is changed. This doesn't read the points, so it finds only some damage, which `repair`
+    /// finds all of. Exits with 0, with 2 if a segment can't be opened, and with 1 on errors.
+    Segments {
+        /// Also list every series with its points and times.
+        #[arg(long)]
+        series: bool,
     },
 }
 
@@ -166,8 +176,14 @@ async fn main() -> anyhow::Result<ExitCode> {
             query_timeout_ms: arguments.query_timeout_ms,
         },
     )?;
-    if let Some(Command::Repair { apply }) = arguments.command {
-        return repair_command::run(&config.data_dir, apply);
+    match arguments.command {
+        Some(Command::Repair { apply }) => {
+            return repair_command::run(&config.data_dir, config.engine.retention, apply);
+        }
+        Some(Command::Segments { series }) => {
+            return segments_command::run(&config.data_dir, series);
+        }
+        Some(Command::Password) | None => {}
     }
 
     run(config).await?;
