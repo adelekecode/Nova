@@ -14,6 +14,7 @@ crc32fast = "1.4"
 libfuzzer-sys = "0.4"
 nova-compression = { path = "../crates/compression" }
 nova-index = { path = "../crates/index" }
+nova-promql = { path = "../crates/promql" }
 nova-protocol = { path = "../crates/protocol" }
 nova-storage = { path = "../crates/storage" }
 nova-types = { path = "../crates/types" }
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "resp"
 path = "fuzz_targets/resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "promql"
+path = "fuzz_targets/promql.rs"
 test = false
 doc = false
 bench = false

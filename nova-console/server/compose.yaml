@@ -2,6 +2,7 @@
 #
 #   cd nova-console/server && docker compose up --build
 #
+# The image is built from `main` on GitHub, not from the files here.
 # Settings come from `.env` in this folder. The website is separate: `npm run dev` in ../web.
 name: nova-console
 

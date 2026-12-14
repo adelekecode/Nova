@@ -1,6 +1,7 @@
 # RFC 0018: Answer PromQL queries
 
-- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. The [first step](#rollout), reading and checking queries, is implemented, and
+  the server doesn't use it yet. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 9 (issue N-29)
 
 ## Problem
@@ -247,8 +248,12 @@ Nova and Prometheus use two libraries for patterns that look the same. In Nova's
 digits and letters of all scripts. In that of Prometheus, they only mean ASCII. So `host=~"\\w+"` with a host named
 `é` would silently differ.
 
-Before a PromQL pattern is compiled, these four are translated to their ASCII meaning. What only the library of
-Prometheus knows, such as `\Q…\E`, is refused. `QUERY` keeps its own rules.
+Others differ without an error too: `\<` is the character `<` for Prometheus and the start of a word for Nova, `[a&&b]`
+has three characters or is the part that two sets share, and `.` matches the end of a line only in Prometheus.
+
+So a PromQL pattern is read by the rules of Prometheus, and written again in a way that has only one meaning. What
+isn't known is refused. That includes `\Q…\E` and classes of Unicode such as `\p{Greek}`, whose content depends on the
+version of Unicode. `QUERY` keeps its own rules.
 
 ### Known differences
 
@@ -340,7 +345,8 @@ in Prometheus. The clock and the cancellation are checked every 4,096 values, no
 | --- | --- | --- | --- |
 | Text of the query | 256 KiB | `max_request_bytes` | 400 |
 | Nesting | 64 levels | | 400 |
-| Functions, operators, and selectors in a query | 1,000 | | 400 |
+| Functions, operators, selectors, conditions, and labels in a query | 1,000 | | 400 |
+| Patterns in a query that have to be compiled | 100 | | 400 |
 | Steps | 11,000 | | 400 |
 | Series, over all selectors | 10,000 | `max_query_series` | 422 |
 | Points read | 50,000,000 | `max_query_scanned_points` | 422 |

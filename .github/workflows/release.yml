@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - crates/server/build.rs
+      - scripts/licenses.py
 
 permissions:
   contents: read
@@ -33,6 +34,8 @@ jobs:
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check that the licenses of all dependencies are there
+        run: python3 scripts/licenses.py --check
       - name: Check the tag and collect the changes
         if: github.event_name == 'push'
         run: |
@@ -88,7 +91,8 @@ jobs:
       - name: Pack
         run: |
           mkdir "$PACKAGE"
-          cp target/release/nova-server target/release/nova-cli LICENSE README.md CHANGELOG.md "$PACKAGE"
+          cp target/release/nova-server target/release/nova-cli README.md CHANGELOG.md "$PACKAGE"
+          cp LICENSE THIRD-PARTY-LICENSES.txt "$PACKAGE"
           tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
           rm -r "$PACKAGE"
       - name: Start the packed server and ask for its version

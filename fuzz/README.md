@@ -6,6 +6,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | Target | Checks that |
 | --- | --- |
 | `protocol` | Parsing a request or a query result never panics, and what was read can be written and read again |
+| `promql` | Reading a query of Prometheus never panics or exceeds its limits, and what was read can be written and read again |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
 | `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
@@ -26,7 +27,7 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol` and `values` write small files for every input. Set `TMPDIR` to a memory-backed
+All targets except `protocol`, `promql`, and `values` write small files for every input. Set `TMPDIR` to a memory-backed
 directory, such as `/dev/shm` on Linux, to make them much faster. On macOS, this creates one of 64 MB, and
 `hdiutil detach /Volumes/nova-fuzz` removes it again:
 

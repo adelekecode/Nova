@@ -1,0 +1,107 @@
+# PromQL in Nova
+
+PromQL is the query language of Prometheus, which Grafana and many dashboards use. Nova understands a part of it, and
+follows the rules of Prometheus 3.17.0.
+
+**The server doesn't answer PromQL yet.** So far, Nova can only read such queries and check them. [RFC
+0018](rfcs/0018-promql.md) has the plan. Until then, use [`QUERY`](COMMANDS.md).
+
+Everything that isn't supported is an error, which names it and its place in the query. Nova never answers only a part
+of a query, or a similar one:
+
+```text
+at 1:1: the function histogram_quantile isn't supported by Nova. See https://github.com/adelekecode/Nova/blob/main/docs/PROMQL.md
+```
+
+A name that Prometheus doesn't know either is an `unknown function`, so it is probably misspelled.
+
+- [What is supported](#what-is-supported)
+- [How to write it](#how-to-write-it)
+- [What isn't supported](#what-isnt-supported)
+- [Limits](#limits)
+
+## What is supported
+
+| Name | What it is |
+| --- | --- |
+| `rate`, `increase`, `irate` | How fast a counter grows |
+| `delta` | The difference between the start and the end of a window |
+| `avg_over_time`, `min_over_time`, `max_over_time`, `sum_over_time`, `count_over_time` | One value for each window |
+| `last_over_time`, `present_over_time` | The newest value, or 1 if there is any |
+| `stddev_over_time`, `stdvar_over_time`, `quantile_over_time` | How values are spread in a window |
+| `time` | The time of each step, in seconds |
+| `sum`, `avg`, `min`, `max`, `count` | Combine series |
+| `by`, `without` | Which labels remain when series are combined |
+| `+`, `-`, `*`, `/`, `%`, `^` | Arithmetic with numbers and between series |
+| `==`, `!=`, `>`, `<`, `>=`, `<=` | Comparisons |
+| `bool` | Makes a comparison return 0 or 1 |
+| `on`, `ignoring` | Which labels decide that two series belong together |
+| `offset` | Reads older values |
+
+## How to write it
+
+| | Examples |
+| --- | --- |
+| A metric | `cpu_usage`, or `{"cpu-usage"}` if the name has other characters |
+| Labels | `cpu_usage{host="web-01", core!="0"}` |
+| Patterns | `cpu_usage{host=~"web-.*", region!~"eu\|us"}` |
+| Without a name | `{job="api"}`, `{__name__=~"node_.*"}` |
+| A window | `rate(requests[5m])`, `[1h30m]`, or `[300]` for 300 seconds |
+| Older values | `cpu_usage offset 1h` |
+| Numbers | `1.5`, `1e9`, `0x1F`, `Inf`, `NaN`, and `5m` for 300 |
+| Comments | `# until the end of the line` |
+
+A few rules are easy to miss. They are the same in Prometheus:
+
+- A missing label is the same as an empty one. A selector needs a name, or a condition that isn't true for a missing
+  label, so `{host=~".*"}` is refused.
+- A pattern has to match the whole value. `\d`, `\w`, `\s`, and `\b` only know ASCII.
+- A comparison between two numbers needs `bool`, as in `1 < bool 2`.
+- `^` binds most tightly, so `-2 ^ 2` is −4.
+- A number that starts with `0` is octal if it can be: `010` is 8.
+- Names can have dots and letters of any alphabet: `requests{service.name="shop"}` and `sum by (service.name) (…)`. All other
+  names need quotes: `{"http route"="/"}` and `sum by ("http route") (…)`. Versions of Prometheus that don't accept dots need them
+  for `"service.name"` too.
+
+## What isn't supported
+
+| Name | What it is |
+| --- | --- |
+| `group_left`, `group_right` | Joins of many series with one |
+| `and`, `or`, `unless` | Operators on sets of series |
+| `topk`, `bottomk`, `limitk`, `limit_ratio` | Choose some of the series |
+| `quantile`, `stddev`, `stdvar`, `group`, `count_values` | Other ways to combine series |
+| `histogram_quantile`, `histogram_quantiles`, `histogram_fraction`, `histogram_avg`, `histogram_count`, `histogram_sum`, `histogram_stddev`, `histogram_stdvar` | Histograms |
+| `label_replace`, `label_join`, `info` | Change labels |
+| `sort`, `sort_desc`, `sort_by_label`, `sort_by_label_desc` | Change the order |
+| `scalar`, `vector` | Turn series into numbers and back |
+| `absent`, `absent_over_time` | Find what is missing |
+| `changes`, `resets`, `deriv`, `predict_linear`, `idelta`, `integral`, `mad_over_time`, `double_exponential_smoothing` | Other functions over windows |
+| `first_over_time`, `ts_of_first_over_time`, `ts_of_last_over_time`, `ts_of_max_over_time`, `ts_of_min_over_time` | Single points of a window |
+| `abs`, `ceil`, `floor`, `round`, `sgn`, `clamp`, `clamp_max`, `clamp_min`, `exp`, `sqrt`, `ln`, `log2`, `log10`, `pi`, `max_of`, `min_of` | Mathematics |
+| `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `deg`, `rad`, `atan2` | Angles |
+| `bitand`, `bitor`, `bitxor`, `</`, `>/` | Other operators |
+| `timestamp`, `start_timestamp`, `hour`, `minute`, `month`, `year`, `day_of_week`, `day_of_month`, `day_of_year`, `days_in_month` | Times and dates |
+| `@`, `start`, `end`, `step`, `range` | Fixed times, and the times of the query itself |
+| `anchored`, `smoothed`, `fill`, `fill_left`, `fill_right` | Experimental modifiers |
+| Subqueries | Such as `max_over_time(rate(x[1m])[1h:])` |
+| Calculated durations | Such as `x[5m * 2]` |
+| Strings as values | Such as `"abc"` alone |
+| Patterns with \Q | `\Q…\E` around plain text. Write `\\.` for a dot instead |
+| Patterns with \p | Classes of Unicode, such as `\p{Greek}` |
+
+Texts in quotes have to be UTF-8. Prometheus also accepts `"\xff"`, which is a single byte.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Text of a query | 256 KiB |
+| Nesting of brackets, functions, signs, and `^` | 64 levels |
+| Functions, operators, selectors, conditions, and labels in a query | 1,000 |
+| Patterns in a query | 100 |
+| Length of a pattern | 4,096 bytes |
+| Shortest window | 1 millisecond |
+
+A pattern that only lists values, such as `a|b|c`, doesn't count towards the limits for patterns. This is what Grafana
+writes when several values of a variable are chosen.

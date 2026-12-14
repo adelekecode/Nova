@@ -1,5 +1,6 @@
 # Only what the build needs. Everything else, such as `target`, databases, and `.git`, stays out.
 *
+!THIRD-PARTY-LICENSES.txt
 !Cargo.toml
 !Cargo.lock
 !LICENSE

@@ -20,6 +20,8 @@ raises the middle number, and any other release raises the last.
   `SHA256SUMS` file. On Linux they need glibc 2.31 or newer, as in Debian 11 and Ubuntu 20.04.
 - **A container image** for Linux on both processors, in GitHub's container registry.
 
+Both contain Nova's license and those of its [dependencies](dependencies.md#what-ci-checks).
+
 Two workflows make them, and nothing is released until a maintainer publishes the draft:
 
 1. Pushing a version tag starts [`release.yml`](../../.github/workflows/release.yml). It stops if the tag

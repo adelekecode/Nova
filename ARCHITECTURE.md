@@ -254,6 +254,7 @@ crates/
 ├── storage       Segment files, merging, and the manifest of live segments
 ├── index         Series identity, label lookup, and limits on series
 ├── query         Query planning, aggregation, and limits
+├── promql        Reading and checking queries in the language of Prometheus
 ├── metrics       Counters, histograms, and the text format for monitoring systems
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments

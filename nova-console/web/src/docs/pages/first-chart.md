@@ -8,7 +8,7 @@ Then the console shows a **key**. Programs need it to use this database. Copy it
 
 ## Look around
 
-Open **Explore**. The question above the chart is a sentence, and you can change every underlined word of it: the metric, the period, or what to show. Try *temperature* for each *room*.
+The **Overview** shows all metrics at once, and whether everything still reports. To ask about one of them, open **Explore**. The question above the chart is a sentence, and you can change every underlined word of it: the metric, the period, or what to show. Try *temperature* for each *room*.
 
 Below the chart is the command that Nova was asked. You can ignore it, or copy it into a program later.
 
@@ -106,5 +106,6 @@ What you see in a chart, a program can ask for too. This is the average of each 
 ## Where to go from here
 
 - **To measure something real**, start with the guide for [a sensor or a script](sensor), [servers](servers), [AI tokens](ai-tokens), or [prices](prices).
+- **To find your way around the charts**, see [Read your charts](charts).
 - **Before you choose names**, read [Choose metrics and labels](naming). It is the one decision that is hard to change later.
 - **To get more out of your numbers**, see [Ranges and steps](time).
