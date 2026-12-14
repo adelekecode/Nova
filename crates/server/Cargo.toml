@@ -20,7 +20,6 @@ nova-metrics.workspace = true
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
-serde.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true

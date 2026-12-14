@@ -637,7 +637,6 @@ dependencies = [
  "nova-protocol",
  "nova-query",
  "nova-types",
- "serde",
  "sha2",
  "tempfile",
  "tokio",

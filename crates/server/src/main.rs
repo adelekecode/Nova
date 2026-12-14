@@ -1,14 +1,14 @@
 mod repair_command;
 mod segments_command;
 
-use std::{future::Future, net::SocketAddr, process::ExitCode, sync::Arc};
+use std::{future::Future, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine};
 use nova_server::{
-    ConfigArguments, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, check_exposure,
-    is_reachable, print_banner, read_password, serve_monitored, serve_status,
+    Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure, is_reachable,
+    load_config, print_banner, read_password, serve_monitored, serve_status,
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -19,8 +19,9 @@ use tracing_subscriber::EnvFilter;
 struct Arguments {
     #[command(subcommand)]
     command: Option<Command>,
-    #[command(flatten)]
-    settings: ConfigArguments,
+    /// Path to a TOML configuration file.
+    #[arg(long, env = "NOVA_CONFIG", global = true)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -53,12 +54,18 @@ async fn main() -> anyhow::Result<ExitCode> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova=info".into()))
         .init();
 
-    let arguments = Arguments::parse();
+    // Besides these, there is an option for each setting.
+    let options = add_options(Arguments::command()).get_matches();
+    let arguments = Arguments::from_arg_matches(&options).unwrap_or_else(|error| error.exit());
     if let Some(Command::Password) = arguments.command {
         println!("{}", Password::generate()?.reveal());
         return Ok(ExitCode::SUCCESS);
     }
-    let config = arguments.settings.load()?;
+    let (config, warnings) = load_config(
+        arguments.config.as_deref(),
+        &std::env::vars_os().collect(),
+        &options,
+    )?;
     match arguments.command {
         Some(Command::Repair { apply }) => {
             return repair_command::run(&config.data_dir, config.engine.retention, apply);
@@ -67,6 +74,9 @@ async fn main() -> anyhow::Result<ExitCode> {
             return segments_command::run(&config.data_dir, series);
         }
         Some(Command::Password) | None => {}
+    }
+    for warning in warnings {
+        warn!("{warning}");
     }
 
     run(config).await?;
@@ -80,7 +90,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         std::env::var(PASSWORD_VARIABLE),
     )?;
     // The database stays untouched if this fails.
-    let addresses = resolve(&config.listen).await?;
+    let addresses = resolve("listen", &config.listen).await?;
     check_exposure(
         &addresses,
         password.is_some(),
@@ -98,7 +108,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let monitor = Arc::new(Monitor::default());
     // Before opening the engine, since replaying logs can take a while.
     if let Some(address) = &config.status_listen {
-        let addresses = resolve(address).await?;
+        let addresses = resolve("status_listen", address).await?;
         if addresses.iter().any(is_reachable) {
             warn!(
                 status_listen = address,
@@ -149,12 +159,15 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 }
 
 /// Returns all addresses that a name with a port stands for.
-async fn resolve(address: &str) -> anyhow::Result<Vec<SocketAddr>> {
+async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let addresses: Vec<_> = tokio::net::lookup_host(address)
         .await
-        .with_context(|| format!("failed to look up {address}"))?
+        .with_context(|| format!("{setting} can't be used: failed to look up {address}"))?
         .collect();
-    ensure!(!addresses.is_empty(), "{address} stands for no address");
+    ensure!(
+        !addresses.is_empty(),
+        "{setting} can't be used: {address} stands for no address"
+    );
     Ok(addresses)
 }
 

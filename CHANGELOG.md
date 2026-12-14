@@ -97,6 +97,9 @@ Nova has not had a release yet.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.
+- Settings are checked before the server opens the database. It names every one that can't work, such as
+  `max_connections = 0`, where it is set, and what it can be. Numbers that are probably a mistake, and environment
+  variables that start with `NOVA_` but have no effect, lead to a warning in the log. Names and defaults stay the same.
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.

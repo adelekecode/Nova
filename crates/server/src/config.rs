@@ -1,20 +1,23 @@
-//! The settings of `nova-server`: their names, defaults, and the places they come from.
+//! The settings of `nova-server`.
+//!
+//! Each is declared once, in [`settings`]. Its name in a file, its environment variable, its option, its checks,
+//! and the table in `docs/OPERATIONS.md` follow from that. The names must stay the same, because files and
+//! commands that work today depend on them.
 
 use std::{
-    ffi::OsString,
-    fmt::Display,
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    str::FromStr,
     time::Duration,
 };
 
-use anyhow::{Context, anyhow, ensure};
-use clap::Args;
+use anyhow::{Context, ensure};
+use clap::{Arg, ArgAction, ArgMatches, Command, parser::ValueSource, value_parser};
 use nova_engine::{Durability, EngineOptions};
 use nova_types::Retention;
-use serde::{Deserialize, Deserializer, de::Error as _};
+use toml::de::{DeTable, DeValue};
 
-use crate::ServerLimits;
+use crate::{PASSWORD_VARIABLE, ServerLimits};
 
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,308 +56,557 @@ impl Default for ServerConfig {
     }
 }
 
-/// Optional configuration overrides from CLI arguments or environment variables.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ServerConfigOverrides {
-    /// Override for [`ServerConfig::listen`].
-    pub listen: Option<String>,
-    /// Override for [`ServerConfig::data_dir`].
-    pub data_dir: Option<PathBuf>,
-    /// Override for [`ServerConfig::status_listen`].
-    pub status_listen: Option<String>,
-    /// Override for [`ServerConfig::password_file`].
-    pub password_file: Option<PathBuf>,
-    /// Override for [`ServerConfig::allow_without_password`].
-    pub allow_without_password: Option<bool>,
-    /// Override for [`ServerConfig::no_banner`].
-    pub no_banner: Option<bool>,
-    /// Override for [`EngineOptions::durability`].
-    pub durability: Option<Durability>,
-    /// Override for [`EngineOptions::max_unsynced`], in milliseconds.
-    pub max_unsynced_ms: Option<u64>,
-    /// Override for [`EngineOptions::retention`].
-    pub retention: Option<Retention>,
-    /// Override for [`EngineOptions::expiry_delay`], in milliseconds.
-    pub expiry_delay_ms: Option<u64>,
-    /// Override for [`ServerLimits::max_connections`].
-    pub max_connections: Option<usize>,
-    /// Override for [`ServerLimits::max_request_bytes`].
-    pub max_request_bytes: Option<usize>,
-    /// Override for [`ServerLimits::client_idle_timeout`], in milliseconds.
-    pub client_idle_timeout_ms: Option<u64>,
-    /// Override for [`nova_engine::IndexLimits::series`].
-    pub max_series: Option<usize>,
-    /// Override for [`nova_engine::IndexLimits::series_per_metric`].
-    pub max_series_per_metric: Option<usize>,
-    /// Override for [`nova_engine::IndexLimits::values_per_label`].
-    pub max_values_per_label: Option<usize>,
-    /// Override for [`nova_engine::MemoryLimits::total_bytes`].
-    pub max_memory_bytes: Option<usize>,
-    /// Override for [`nova_engine::MemoryLimits::segment_points`].
-    pub max_segment_points: Option<usize>,
-    /// Override for [`nova_engine::MemoryLimits::segment_bytes`].
-    pub max_segment_bytes: Option<usize>,
-    /// Override for [`ServerLimits::max_concurrent_queries`].
-    pub max_concurrent_queries: Option<usize>,
-    /// Override for [`nova_query::Limits::max_series`].
-    pub max_query_series: Option<usize>,
-    /// Override for [`nova_query::Limits::max_points_scanned`].
-    pub max_query_scanned_points: Option<u64>,
-    /// Override for [`nova_query::Limits::max_result_points`].
-    pub max_query_result_points: Option<u64>,
-    /// Override for [`nova_query::Limits::max_memory_bytes`].
-    pub max_query_memory_bytes: Option<u64>,
-    /// Override for [`nova_query::Limits::timeout`], in milliseconds.
-    pub query_timeout_ms: Option<u64>,
+/// Returns every setting, in the order in which they are documented.
+#[expect(clippy::too_many_lines, reason = "it only lists them")]
+fn settings() -> Vec<Setting> {
+    vec![
+        setting(
+            "listen",
+            "Address on which Nova accepts TCP connections",
+            |config| &mut config.listen,
+        ),
+        setting(
+            "data_dir",
+            "Directory containing durable Nova data",
+            |config| &mut config.data_dir,
+        )
+        .also_after_subcommands(),
+        setting(
+            "status_listen",
+            "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
+             default. Anyone who can reach it can read them",
+            |config| &mut config.status_listen,
+        ),
+        setting(
+            "password_file",
+            "File that contains the password which clients need. Without one, Nova only accepts connections from \
+             this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, \
+             since other users of the machine can see those",
+            |config| &mut config.password_file,
+        ),
+        setting(
+            "allow_without_password",
+            "Let everyone who can connect read and change all data",
+            |config| &mut config.allow_without_password,
+        ),
+        setting(
+            "durability",
+            "When writes are acknowledged: after a disk synchronization each (always), after one that they share \
+             (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes",
+            |config| &mut config.engine.durability,
+        ),
+        setting(
+            "max_unsynced_ms",
+            "How far back the writes can go that are lost with the power if the durability is unsafe, in \
+             milliseconds",
+            |config| &mut config.engine.max_unsynced,
+        )
+        .at_least(1),
+        setting(
+            "retention",
+            "How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, \
+             s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series",
+            |config| &mut config.engine.retention,
+        )
+        .also_after_subcommands(),
+        setting(
+            "expiry_delay_ms",
+            "Expired points are never returned, but only deleted once the clock and the limits haven't been \
+             changed for this long, in milliseconds. Until then, a mistake can be undone",
+            |config| &mut config.engine.expiry_delay,
+        ),
+        setting(
+            "max_connections",
+            "Maximum number of concurrently active TCP connections",
+            |config| &mut config.limits.max_connections,
+        )
+        .at_least(1),
+        setting(
+            "max_request_bytes",
+            "Maximum accepted request line length, in bytes",
+            |config| &mut config.limits.max_request_bytes,
+        )
+        // The shortest request is PING with the end of its line.
+        .at_least(5)
+        .unwise_below(8_192, "clients such as nova-cli send requests with up to 8192 bytes"),
+        setting(
+            "client_idle_timeout_ms",
+            "How long a client can be idle before its connection can be closed to make room for another, and how \
+             long it can take no response data, in milliseconds",
+            |config| &mut config.limits.client_idle_timeout,
+        )
+        .unwise_below(1_000, "clients with a slow connection can lose it"),
+        setting(
+            "max_series",
+            "Maximum number of series. Writes that would create more are refused",
+            |config| &mut config.engine.limits.series.series,
+        )
+        .unwise_below(1, "writes to new series are refused"),
+        setting(
+            "max_series_per_metric",
+            "Maximum number of series with the same metric name",
+            |config| &mut config.engine.limits.series.series_per_metric,
+        )
+        .unwise_below(1, "writes to new series are refused"),
+        setting(
+            "max_values_per_label",
+            "Maximum number of distinct values of one label name",
+            |config| &mut config.engine.limits.series.values_per_label,
+        )
+        .unwise_below(1, "writes to new series with labels are refused"),
+        setting(
+            "max_memory_bytes",
+            "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
+             is reached",
+            |config| &mut config.engine.limits.memory.total_bytes,
+        )
+        .unwise_below(16 << 20, "writes can be refused because there is no room for them"),
+        setting(
+            "max_segment_points",
+            "Points after which a memory segment moves to disk",
+            |config| &mut config.engine.limits.memory.segment_points,
+        )
+        .unwise_below(1_000, "this makes many small files"),
+        setting(
+            "max_segment_bytes",
+            "Bytes after which a memory segment moves to disk",
+            |config| &mut config.engine.limits.memory.segment_bytes,
+        )
+        .unwise_below(1 << 20, "this makes many small files"),
+        setting(
+            "max_concurrent_queries",
+            "Maximum number of queries that run at once. Others wait",
+            |config| &mut config.limits.max_concurrent_queries,
+        )
+        .unwise_below(1, "one query runs at once anyway"),
+        setting(
+            "max_query_series",
+            "Maximum number of series one query can select",
+            |config| &mut config.limits.query.max_series,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_scanned_points",
+            "Maximum number of points one query can read",
+            |config| &mut config.limits.query.max_points_scanned,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_result_points",
+            "Maximum number of points one query can return",
+            |config| &mut config.limits.query.max_result_points,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_memory_bytes",
+            "Approximate bytes of memory one query can use",
+            |config| &mut config.limits.query.max_memory_bytes,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "query_timeout_ms",
+            "Maximum time one query can run, and the maximum time it can wait to start, in milliseconds",
+            |config| &mut config.limits.query.timeout,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
+    ]
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigFile {
-    listen: Option<String>,
-    data_dir: Option<PathBuf>,
-    status_listen: Option<String>,
-    password_file: Option<PathBuf>,
-    allow_without_password: Option<bool>,
-    no_banner: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_text")]
-    durability: Option<Durability>,
-    max_unsynced_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_text")]
-    retention: Option<Retention>,
-    expiry_delay_ms: Option<u64>,
-    max_connections: Option<usize>,
-    max_request_bytes: Option<usize>,
-    client_idle_timeout_ms: Option<u64>,
-    max_series: Option<usize>,
-    max_series_per_metric: Option<usize>,
-    max_values_per_label: Option<usize>,
-    max_memory_bytes: Option<usize>,
-    max_segment_points: Option<usize>,
-    max_segment_bytes: Option<usize>,
-    max_concurrent_queries: Option<usize>,
-    max_query_series: Option<usize>,
-    max_query_scanned_points: Option<u64>,
-    max_query_result_points: Option<u64>,
-    max_query_memory_bytes: Option<u64>,
-    query_timeout_ms: Option<u64>,
+const NO_QUERIES: &str = "every query that finds something is refused";
+
+/// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
+/// the same environment.
+const OTHER_VARIABLES: [&str; 6] = [
+    "NOVA_CONFIG",
+    PASSWORD_VARIABLE,
+    "NOVA_ADDRESS",
+    "NOVA_HOST",
+    "NOVA_CLI_HISTORY",
+    "NOVA_COMMIT",
+];
+/// How other such variables begin. Kubernetes sets the first two for a service with the name `nova`, and
+/// `nova-cli` uses `NOVA_PORT` itself.
+const OTHER_PREFIXES: [&str; 4] = ["NOVA_PORT", "NOVA_SERVICE_", "NOVA_BUILD_", "NOVA_TEST_"];
+
+/// One thing that can be set.
+struct Setting {
+    name: &'static str,
+    help: &'static str,
+    field: Box<dyn Field>,
+    /// The smallest number that can work. Smaller ones stop the server.
+    least: u64,
+    /// Numbers below this can work, but probably not as intended. Says what happens.
+    unwise: Option<(u64, &'static str)>,
+    /// Whether the option can also follow a subcommand.
+    is_global: bool,
 }
 
-fn deserialize_text<'de, T: FromStr<Err: Display>, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    text.parse().map(Some).map_err(D::Error::custom)
+/// Declares a setting that sets this field.
+fn setting<T: Value>(
+    name: &'static str,
+    help: &'static str,
+    field: fn(&mut ServerConfig) -> &mut T,
+) -> Setting {
+    Setting {
+        name,
+        help,
+        field: Box::new(field),
+        least: 0,
+        unwise: None,
+        is_global: false,
+    }
 }
 
-impl From<ConfigFile> for ServerConfigOverrides {
-    fn from(value: ConfigFile) -> Self {
-        Self {
-            listen: value.listen,
-            data_dir: value.data_dir,
-            status_listen: value.status_listen,
-            password_file: value.password_file,
-            allow_without_password: value.allow_without_password,
-            no_banner: value.no_banner,
-            durability: value.durability,
-            max_unsynced_ms: value.max_unsynced_ms,
-            retention: value.retention,
-            expiry_delay_ms: value.expiry_delay_ms,
-            max_connections: value.max_connections,
-            max_request_bytes: value.max_request_bytes,
-            client_idle_timeout_ms: value.client_idle_timeout_ms,
-            max_series: value.max_series,
-            max_series_per_metric: value.max_series_per_metric,
-            max_values_per_label: value.max_values_per_label,
-            max_memory_bytes: value.max_memory_bytes,
-            max_segment_points: value.max_segment_points,
-            max_segment_bytes: value.max_segment_bytes,
-            max_concurrent_queries: value.max_concurrent_queries,
-            max_query_series: value.max_query_series,
-            max_query_scanned_points: value.max_query_scanned_points,
-            max_query_result_points: value.max_query_result_points,
-            max_query_memory_bytes: value.max_query_memory_bytes,
-            query_timeout_ms: value.query_timeout_ms,
+impl Setting {
+    const fn at_least(mut self, least: u64) -> Self {
+        self.least = least;
+        self
+    }
+
+    const fn unwise_below(mut self, number: u64, effect: &'static str) -> Self {
+        self.unwise = Some((number, effect));
+        self
+    }
+
+    const fn also_after_subcommands(mut self) -> Self {
+        self.is_global = true;
+        self
+    }
+
+    fn variable(&self) -> String {
+        format!("NOVA_{}", self.name.to_ascii_uppercase())
+    }
+
+    fn option(&self) -> String {
+        format!("--{}", self.name.replace('_', "-"))
+    }
+
+    /// Says what the setting can be.
+    fn values(&self) -> String {
+        match (self.field.kind(), self.least) {
+            (Kind::Switch, _) => "true or false".to_owned(),
+            (Kind::Text(values), _) => values.to_owned(),
+            (Kind::Number, 0) => "a whole number".to_owned(),
+            (Kind::Number, least) => format!("a whole number of at least {least}"),
+        }
+    }
+
+    fn argument(&self) -> Arg {
+        let argument = Arg::new(self.name)
+            .long(self.option().split_off(2))
+            .help(self.help)
+            .global(self.is_global);
+        if matches!(self.field.kind(), Kind::Switch) {
+            argument.action(ArgAction::SetTrue)
+        } else {
+            argument
+                .value_name(self.name.to_ascii_uppercase())
+                .value_parser(value_parser!(OsString))
         }
     }
 }
 
-#[derive(Args, Debug)]
-#[expect(
-    missing_docs,
-    reason = "this would become the description of the program"
-)]
-pub struct ConfigArguments {
-    /// Path to a TOML configuration file.
-    #[arg(long, env = "NOVA_CONFIG", global = true)]
-    config: Option<PathBuf>,
-    /// Address on which Nova accepts TCP connections.
-    #[arg(long)]
-    listen: Option<String>,
-    /// Directory containing durable Nova data.
-    #[arg(long, global = true)]
-    data_dir: Option<PathBuf>,
-    /// Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by
-    /// default. Anyone who can reach it can read them.
-    #[arg(long)]
-    status_listen: Option<String>,
-    /// File that contains the password which clients need. Without one, Nova only accepts connections from
-    /// this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since
-    /// other users of the machine can see those.
-    #[arg(long)]
-    password_file: Option<PathBuf>,
-    /// Let everyone who can connect read and change all data.
-    #[arg(long)]
-    allow_without_password: bool,
-    /// When writes are acknowledged: after a disk synchronization each (always), after one that they
-    /// share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged
-    /// writes.
-    #[arg(long)]
-    durability: Option<Durability>,
-    /// How far back the writes can go that are lost with the power if the durability is unsafe, in
-    /// milliseconds.
-    #[arg(long)]
-    max_unsynced_ms: Option<u64>,
-    /// How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are
-    /// ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some
-    /// series.
-    #[arg(long, global = true)]
-    retention: Option<Retention>,
-    /// Expired points are never returned, but only deleted once the clock and the limits haven't been
-    /// changed for this long, in milliseconds. Until then, a mistake can be undone.
-    #[arg(long)]
-    expiry_delay_ms: Option<u64>,
-    /// Maximum number of concurrently active TCP connections.
-    #[arg(long)]
-    max_connections: Option<usize>,
-    /// Maximum accepted request line length, in bytes.
-    #[arg(long)]
-    max_request_bytes: Option<usize>,
-    /// How long a client can be idle before its connection can be closed to make room for another, and how
-    /// long it can take no response data, in milliseconds
-    #[arg(long)]
-    client_idle_timeout_ms: Option<u64>,
-    /// Maximum number of series. Writes that would create more are refused.
-    #[arg(long)]
-    max_series: Option<usize>,
-    /// Maximum number of series with the same metric name.
-    #[arg(long)]
-    max_series_per_metric: Option<usize>,
-    /// Maximum number of distinct values of one label name.
-    #[arg(long)]
-    max_values_per_label: Option<usize>,
-    /// Approximate bytes of memory for points and series. Writes wait for points to move to disk
-    /// when it is reached.
-    #[arg(long)]
-    max_memory_bytes: Option<usize>,
-    /// Points after which a memory segment moves to disk.
-    #[arg(long)]
-    max_segment_points: Option<usize>,
-    /// Bytes after which a memory segment moves to disk.
-    #[arg(long)]
-    max_segment_bytes: Option<usize>,
-    /// Maximum number of queries that run at once. Others wait.
-    #[arg(long)]
-    max_concurrent_queries: Option<usize>,
-    /// Maximum number of series one query can select.
-    #[arg(long)]
-    max_query_series: Option<usize>,
-    /// Maximum number of points one query can read.
-    #[arg(long)]
-    max_query_scanned_points: Option<u64>,
-    /// Maximum number of points one query can return.
-    #[arg(long)]
-    max_query_result_points: Option<u64>,
-    /// Approximate bytes of memory one query can use.
-    #[arg(long)]
-    max_query_memory_bytes: Option<u64>,
-    /// Maximum time one query can run, and the maximum time it can wait to start, in milliseconds.
-    #[arg(long)]
-    query_timeout_ms: Option<u64>,
-    /// Suppress the startup banner.
-    #[arg(long)]
-    no_banner: bool,
+/// A place for the value of a setting.
+trait Field {
+    fn kind(&self) -> Kind;
+    /// Sets the value, or returns `None` if the text has none that is possible.
+    fn set(&self, config: &mut ServerConfig, text: &OsStr) -> Option<()>;
+    fn show(&self, config: &mut ServerConfig) -> String;
 }
 
-impl ConfigArguments {
-    /// Loads the configuration from all places, of which the arguments count most.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the config file cannot be read or parsed, or if an environment override has
-    /// an invalid value.
-    pub fn load(self) -> anyhow::Result<ServerConfig> {
-        let file = self.config.clone();
-        load_server_config(file.as_deref(), self.into(), &|name| std::env::var_os(name))
+impl<T: Value> Field for fn(&mut ServerConfig) -> &mut T {
+    fn kind(&self) -> Kind {
+        T::KIND
+    }
+
+    fn set(&self, config: &mut ServerConfig, text: &OsStr) -> Option<()> {
+        *self(config) = T::read(text)?;
+        Some(())
+    }
+
+    fn show(&self, config: &mut ServerConfig) -> String {
+        self(config).show()
     }
 }
 
-impl From<ConfigArguments> for ServerConfigOverrides {
-    fn from(value: ConfigArguments) -> Self {
-        Self {
-            listen: value.listen,
-            data_dir: value.data_dir,
-            status_listen: value.status_listen,
-            password_file: value.password_file,
-            allow_without_password: value.allow_without_password.then_some(true),
-            no_banner: value.no_banner.then_some(true),
-            durability: value.durability,
-            max_unsynced_ms: value.max_unsynced_ms,
-            retention: value.retention,
-            expiry_delay_ms: value.expiry_delay_ms,
-            max_connections: value.max_connections,
-            max_request_bytes: value.max_request_bytes,
-            client_idle_timeout_ms: value.client_idle_timeout_ms,
-            max_series: value.max_series,
-            max_series_per_metric: value.max_series_per_metric,
-            max_values_per_label: value.max_values_per_label,
-            max_memory_bytes: value.max_memory_bytes,
-            max_segment_points: value.max_segment_points,
-            max_segment_bytes: value.max_segment_bytes,
-            max_concurrent_queries: value.max_concurrent_queries,
-            max_query_series: value.max_query_series,
-            max_query_scanned_points: value.max_query_scanned_points,
-            max_query_result_points: value.max_query_result_points,
-            max_query_memory_bytes: value.max_query_memory_bytes,
-            query_timeout_ms: value.query_timeout_ms,
+/// How a value is written in a file.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Between quotes. Says what it can be.
+    Text(&'static str),
+    Number,
+    Switch,
+}
+
+/// What a setting can hold.
+trait Value: Sized + 'static {
+    const KIND: Kind;
+
+    fn read(text: &OsStr) -> Option<Self>;
+    fn show(&self) -> String;
+}
+
+impl Value for String {
+    const KIND: Kind = Kind::Text("a host and a port, such as 127.0.0.1:7422");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str().map(Self::from)
+    }
+
+    fn show(&self) -> String {
+        self.clone()
+    }
+}
+
+impl Value for PathBuf {
+    const KIND: Kind = Kind::Text("a path");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        (!text.is_empty()).then(|| text.into())
+    }
+
+    fn show(&self) -> String {
+        self.display().to_string()
+    }
+}
+
+impl Value for bool {
+    const KIND: Kind = Kind::Switch;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        match text.to_str()?.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
         }
     }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
 }
 
-/// Returns the value of an environment variable.
-type Variables<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+impl Value for u64 {
+    const KIND: Kind = Kind::Number;
 
-/// Loads server configuration using `defaults < config file < environment < CLI` precedence.
-fn load_server_config(
-    config_path: Option<&Path>,
-    cli: ServerConfigOverrides,
-    variable: Variables,
-) -> anyhow::Result<ServerConfig> {
-    let file = config_path
-        .map(read_config_file)
-        .transpose()?
-        .unwrap_or_default();
-    let env = server_config_overrides_from_env(variable)?;
-    let config = resolve_server_config(file.into(), env, cli);
-    ensure!(
-        !config.engine.max_unsynced.is_zero(),
-        "max_unsynced_ms must be at least 1; use the durability group to lose nothing"
-    );
-    Ok(config)
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
 }
 
-fn read_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config file {}", path.display()))?;
-    // An error about this line would repeat it.
-    ensure!(
-        !contents.lines().any(is_password),
-        "the config file {} contains a password. Such files are often shared, so put it in a file of its \
-         own, and name that with password_file",
-        path.display()
-    );
-    toml::from_str(&contents)
-        .with_context(|| format!("failed to parse config file {}", path.display()))
+impl Value for usize {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// In milliseconds.
+impl Value for Duration {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        u64::read(text).map(Self::from_millis)
+    }
+
+    fn show(&self) -> String {
+        self.as_millis().to_string()
+    }
+}
+
+impl Value for Durability {
+    const KIND: Kind = Kind::Text("always, group, or unsafe");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for Retention {
+    const KIND: Kind =
+        Kind::Text("forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// Something that can be left out.
+impl<T: Value> Value for Option<T> {
+    const KIND: Kind = T::KIND;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        T::read(text).map(Some)
+    }
+
+    fn show(&self) -> String {
+        self.as_ref().map_or_else(|| "none".to_owned(), T::show)
+    }
+}
+
+/// Adds an option for each setting to a program. [`load_config`] reads them.
+#[must_use]
+pub fn add_options(program: Command) -> Command {
+    program.args(settings().iter().map(Setting::argument))
+}
+
+/// Loads the configuration. Options win over environment variables, which win over the file, which wins over
+/// the defaults. Also returns what probably isn't meant that way.
+///
+/// # Errors
+///
+/// Returns an error that names every setting with a value that can't work, and says what it can be. It never
+/// shows the value, which could be a password in the wrong place.
+pub fn load_config(
+    file: Option<&Path>,
+    variables: &BTreeMap<OsString, OsString>,
+    options: &ArgMatches,
+) -> anyhow::Result<(ServerConfig, Vec<String>)> {
+    let mut loader = Loader::default();
+    if let Some(path) = file {
+        loader
+            .read_file(path)
+            .with_context(|| format!("can't use the config file {}", path.display()))?;
+    }
+    let settings = settings();
+    for setting in &settings {
+        let variable = setting.variable();
+        if let Some(text) = variables.get(OsStr::new(&variable)) {
+            loader.set(setting, Some(text), variable);
+        }
+    }
+    for setting in &settings {
+        if options.value_source(setting.name) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        let text = match setting.field.kind() {
+            Kind::Switch => Some(OsStr::new("true")),
+            Kind::Number | Kind::Text(_) => options
+                .get_one::<OsString>(setting.name)
+                .map(OsString::as_os_str),
+        };
+        loader.set(setting, text, setting.option());
+    }
+    loader.check_numbers(&settings);
+    loader.find_unknown(&settings, variables);
+    ensure!(loader.problems.is_empty(), loader.problems.join("\n"));
+    Ok((loader.config, loader.warnings))
+}
+
+#[derive(Default)]
+struct Loader {
+    config: ServerConfig,
+    /// Where each setting was set that counts, for messages.
+    origins: BTreeMap<&'static str, String>,
+    problems: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl Loader {
+    /// Reads a file, which must not have anything else than settings.
+    fn read_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let contents = std::fs::read_to_string(path)?;
+        // An error about this line would repeat it.
+        ensure!(
+            !contents.lines().any(is_password),
+            "it contains a password. Such files are often shared, so put it in a file of its own, and name that \
+             with password_file"
+        );
+        let table = DeTable::parse(&contents)?;
+        let mut entries: Vec<_> = table.get_ref().iter().collect();
+        entries.sort_by_key(|(name, _)| name.span().start);
+        let (path, settings) = (path.display(), settings());
+        for (name, value) in entries {
+            let before = &contents[..name.span().start];
+            let line = before.matches('\n').count() + 1;
+            let name = name.get_ref();
+            let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                self.problems.push(format!(
+                    "{name:?} in line {line} of {path} is not a setting"
+                ));
+                continue;
+            };
+            let text = match (setting.field.kind(), value.get_ref()) {
+                (Kind::Text(_), DeValue::String(text)) => Some(text.to_string()),
+                (Kind::Switch, DeValue::Boolean(value)) => Some(value.to_string()),
+                (Kind::Number, DeValue::Integer(number)) => {
+                    let number = u64::from_str_radix(number.as_str(), number.radix());
+                    number.ok().map(|number| number.to_string())
+                }
+                _ => None,
+            };
+            let origin = format!("{name} in line {line} of {path}");
+            self.set(setting, text.as_ref().map(OsStr::new), origin);
+        }
+        Ok(())
+    }
+
+    /// Sets a setting, or remembers that the place has no possible value for it.
+    fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
+        if text
+            .and_then(|text| setting.field.set(&mut self.config, text))
+            .is_none()
+        {
+            let values = setting.values();
+            self.problems.push(format!("{origin} must be {values}"));
+        }
+        self.origins.insert(setting.name, origin);
+    }
+
+    /// Checks the numbers that are used in the end. Others don't matter.
+    fn check_numbers(&mut self, settings: &[Setting]) {
+        for setting in settings {
+            let Some(origin) = self.origins.get(setting.name) else {
+                continue;
+            };
+            let Ok(number) = setting.field.show(&mut self.config).parse::<u64>() else {
+                continue;
+            };
+            if number < setting.least {
+                let values = setting.values();
+                self.problems.push(format!("{origin} must be {values}"));
+            } else if let Some((limit, effect)) = setting.unwise
+                && number < limit
+            {
+                self.warnings
+                    .push(format!("{origin} is very low: {effect}"));
+            }
+        }
+    }
+
+    /// Finds variables that look like settings but aren't, such as those with a spelling mistake.
+    fn find_unknown(&mut self, settings: &[Setting], variables: &BTreeMap<OsString, OsString>) {
+        for name in variables.keys() {
+            let name = name.to_string_lossy();
+            let is_known = settings.iter().any(|setting| setting.variable() == name)
+                || OTHER_VARIABLES.contains(&&*name)
+                || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+            if name.starts_with("NOVA_") && !is_known {
+                let name = name.escape_debug();
+                self.warnings.push(format!(
+                    "the environment variable {name} has no effect, because there is no such setting"
+                ));
+            }
+        }
+    }
 }
 
 /// Returns whether a line of a configuration file sets a password.
@@ -364,174 +616,6 @@ fn is_password(line: &str) -> bool {
         key.to_ascii_lowercase().contains("password")
             && !matches!(key, "password_file" | "allow_without_password")
     })
-}
-
-fn server_config_overrides_from_env(variable: Variables) -> anyhow::Result<ServerConfigOverrides> {
-    Ok(ServerConfigOverrides {
-        listen: text("NOVA_LISTEN", variable),
-        data_dir: variable("NOVA_DATA_DIR").map(PathBuf::from),
-        status_listen: text("NOVA_STATUS_LISTEN", variable),
-        password_file: variable("NOVA_PASSWORD_FILE").map(PathBuf::from),
-        allow_without_password: parse_optional_bool_env("NOVA_ALLOW_WITHOUT_PASSWORD", variable)?,
-        no_banner: parse_optional_bool_env("NOVA_NO_BANNER", variable)?,
-        durability: text("NOVA_DURABILITY", variable)
-            .map(|name| name.parse().context("NOVA_DURABILITY is invalid"))
-            .transpose()?,
-        max_unsynced_ms: parse_optional_u64_env("NOVA_MAX_UNSYNCED_MS", variable)?,
-        retention: text("NOVA_RETENTION", variable)
-            .map(|limit| limit.parse().context("NOVA_RETENTION is invalid"))
-            .transpose()?,
-        expiry_delay_ms: parse_optional_u64_env("NOVA_EXPIRY_DELAY_MS", variable)?,
-        max_connections: parse_optional_usize_env("NOVA_MAX_CONNECTIONS", variable)?,
-        max_request_bytes: parse_optional_usize_env("NOVA_MAX_REQUEST_BYTES", variable)?,
-        client_idle_timeout_ms: parse_optional_u64_env("NOVA_CLIENT_IDLE_TIMEOUT_MS", variable)?,
-        max_series: parse_optional_usize_env("NOVA_MAX_SERIES", variable)?,
-        max_series_per_metric: parse_optional_usize_env("NOVA_MAX_SERIES_PER_METRIC", variable)?,
-        max_values_per_label: parse_optional_usize_env("NOVA_MAX_VALUES_PER_LABEL", variable)?,
-        max_memory_bytes: parse_optional_usize_env("NOVA_MAX_MEMORY_BYTES", variable)?,
-        max_segment_points: parse_optional_usize_env("NOVA_MAX_SEGMENT_POINTS", variable)?,
-        max_segment_bytes: parse_optional_usize_env("NOVA_MAX_SEGMENT_BYTES", variable)?,
-        max_concurrent_queries: parse_optional_usize_env("NOVA_MAX_CONCURRENT_QUERIES", variable)?,
-        max_query_series: parse_optional_usize_env("NOVA_MAX_QUERY_SERIES", variable)?,
-        max_query_scanned_points: parse_optional_u64_env(
-            "NOVA_MAX_QUERY_SCANNED_POINTS",
-            variable,
-        )?,
-        max_query_result_points: parse_optional_u64_env("NOVA_MAX_QUERY_RESULT_POINTS", variable)?,
-        max_query_memory_bytes: parse_optional_u64_env("NOVA_MAX_QUERY_MEMORY_BYTES", variable)?,
-        query_timeout_ms: parse_optional_u64_env("NOVA_QUERY_TIMEOUT_MS", variable)?,
-    })
-}
-
-/// Returns an environment variable, or `None` if it is not valid UTF-8.
-fn text(name: &str, variable: Variables) -> Option<String> {
-    variable(name)?.into_string().ok()
-}
-
-fn parse_optional_u64_env(name: &str, variable: Variables) -> anyhow::Result<Option<u64>> {
-    text(name, variable)
-        .map(|value| {
-            value
-                .parse()
-                .with_context(|| format!("{name} must be a non-negative integer"))
-        })
-        .transpose()
-}
-
-fn parse_optional_usize_env(name: &str, variable: Variables) -> anyhow::Result<Option<usize>> {
-    text(name, variable)
-        .map(|value| {
-            value
-                .parse()
-                .with_context(|| format!("{name} must be a non-negative integer"))
-        })
-        .transpose()
-}
-
-fn parse_optional_bool_env(name: &str, variable: Variables) -> anyhow::Result<Option<bool>> {
-    text(name, variable)
-        .map(|value| parse_bool(name, &value))
-        .transpose()
-}
-
-fn parse_bool(name: &str, value: &str) -> anyhow::Result<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(anyhow!(
-            "{name} must be one of true, false, 1, 0, yes, no, on, or off"
-        )),
-    }
-}
-
-fn resolve_server_config(
-    file: ServerConfigOverrides,
-    env: ServerConfigOverrides,
-    cli: ServerConfigOverrides,
-) -> ServerConfig {
-    let mut config = ServerConfig::default();
-    apply_overrides(&mut config, file);
-    apply_overrides(&mut config, env);
-    apply_overrides(&mut config, cli);
-    config
-}
-
-fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) {
-    if let Some(listen) = overrides.listen {
-        config.listen = listen;
-    }
-    if let Some(data_dir) = overrides.data_dir {
-        config.data_dir = data_dir;
-    }
-    if let Some(status_listen) = overrides.status_listen {
-        config.status_listen = Some(status_listen);
-    }
-    if let Some(password_file) = overrides.password_file {
-        config.password_file = Some(password_file);
-    }
-    if let Some(allow_without_password) = overrides.allow_without_password {
-        config.allow_without_password = allow_without_password;
-    }
-    if let Some(no_banner) = overrides.no_banner {
-        config.no_banner = no_banner;
-    }
-    if let Some(durability) = overrides.durability {
-        config.engine.durability = durability;
-    }
-    if let Some(max_unsynced_ms) = overrides.max_unsynced_ms {
-        config.engine.max_unsynced = Duration::from_millis(max_unsynced_ms);
-    }
-    if let Some(retention) = overrides.retention {
-        config.engine.retention = retention;
-    }
-    if let Some(expiry_delay_ms) = overrides.expiry_delay_ms {
-        config.engine.expiry_delay = Duration::from_millis(expiry_delay_ms);
-    }
-    if let Some(max_connections) = overrides.max_connections {
-        config.limits.max_connections = max_connections;
-    }
-    if let Some(max_request_bytes) = overrides.max_request_bytes {
-        config.limits.max_request_bytes = max_request_bytes;
-    }
-    if let Some(client_idle_timeout_ms) = overrides.client_idle_timeout_ms {
-        config.limits.client_idle_timeout = Duration::from_millis(client_idle_timeout_ms);
-    }
-    if let Some(max_series) = overrides.max_series {
-        config.engine.limits.series.series = max_series;
-    }
-    if let Some(max_series_per_metric) = overrides.max_series_per_metric {
-        config.engine.limits.series.series_per_metric = max_series_per_metric;
-    }
-    if let Some(max_values_per_label) = overrides.max_values_per_label {
-        config.engine.limits.series.values_per_label = max_values_per_label;
-    }
-    if let Some(max_memory_bytes) = overrides.max_memory_bytes {
-        config.engine.limits.memory.total_bytes = max_memory_bytes;
-    }
-    if let Some(max_segment_points) = overrides.max_segment_points {
-        config.engine.limits.memory.segment_points = max_segment_points;
-    }
-    if let Some(max_segment_bytes) = overrides.max_segment_bytes {
-        config.engine.limits.memory.segment_bytes = max_segment_bytes;
-    }
-    if let Some(max_concurrent_queries) = overrides.max_concurrent_queries {
-        config.limits.max_concurrent_queries = max_concurrent_queries;
-    }
-    if let Some(max_query_series) = overrides.max_query_series {
-        config.limits.query.max_series = max_query_series;
-    }
-    if let Some(max_query_scanned_points) = overrides.max_query_scanned_points {
-        config.limits.query.max_points_scanned = max_query_scanned_points;
-    }
-    if let Some(max_query_result_points) = overrides.max_query_result_points {
-        config.limits.query.max_result_points = max_query_result_points;
-    }
-    if let Some(max_query_memory_bytes) = overrides.max_query_memory_bytes {
-        config.limits.query.max_memory_bytes = max_query_memory_bytes;
-    }
-    if let Some(query_timeout_ms) = overrides.query_timeout_ms {
-        config.limits.query.timeout = Duration::from_millis(query_timeout_ms);
-    }
 }
 
 #[cfg(test)]

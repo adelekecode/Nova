@@ -16,7 +16,7 @@ mod writer;
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context;
-pub use config::{ConfigArguments, ServerConfig};
+pub use config::{ServerConfig, add_options, load_config};
 use connection::Unsent;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;

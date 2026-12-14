@@ -1,13 +1,12 @@
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf, time::Duration};
 
-use clap::{Args, Command, FromArgMatches};
+use clap::Command;
 use nova_engine::{Durability, EngineLimits, IndexLimits, MemoryLimits};
 use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    ConfigArguments, EngineOptions, ServerConfig, ServerConfigOverrides, ServerLimits,
-    load_server_config, read_config_file, resolve_server_config,
+    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, add_options, load_config, settings,
 };
 
 type Change = fn(&mut ServerConfig);
@@ -53,19 +52,25 @@ fn load(
     variables: &[(&str, &str)],
     options: &[&str],
 ) -> anyhow::Result<ServerConfig> {
+    load_all(file, variables, options).map(|(config, _)| config)
+}
+
+/// Does the same as [`load`], and also returns the warnings.
+fn load_all(
+    file: Option<&str>,
+    variables: &[(&str, &str)],
+    options: &[&str],
+) -> anyhow::Result<(ServerConfig, Vec<String>)> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("nova.toml");
     if let Some(file) = file {
         std::fs::write(&path, file).unwrap();
     }
-    let command = ConfigArguments::augment_args(Command::new("test").no_binary_name(true));
-    let matches = command.try_get_matches_from(options)?;
-    let options = ConfigArguments::from_arg_matches(&matches)?;
-    let variable = |name: &str| {
-        let found = variables.iter().find(|(known, _)| *known == name);
-        found.map(|(_, value)| OsString::from(value))
-    };
-    load_server_config(file.map(|_| &*path), options.into(), &variable)
+    let program = add_options(Command::new("test").no_binary_name(true));
+    let options = program.try_get_matches_from(options)?;
+    let variables = variables.iter();
+    let variables = variables.map(|(name, value)| (name.into(), value.into()));
+    load_config(file.map(|_| &*path), &variables.collect(), &options)
 }
 
 /// Returns the names of a setting as an environment variable and as an option.
@@ -192,197 +197,144 @@ fn values_can_be_written_in_the_usual_ways() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "it lists every setting")]
-fn resolves_config_with_documented_precedence() {
-    let config = resolve_server_config(
-        ServerConfigOverrides {
-            listen: Some("127.0.0.1:7000".to_owned()),
-            data_dir: Some(PathBuf::from("/config")),
-            status_listen: Some("127.0.0.1:7001".to_owned()),
-            password_file: Some(PathBuf::from("/config-password")),
-            allow_without_password: Some(true),
-            no_banner: Some(true),
-            durability: Some(Durability::Always),
-            max_unsynced_ms: Some(1),
-            retention: Some(Retention::from_millis(1)),
-            expiry_delay_ms: Some(1),
-            max_connections: Some(10),
-            max_request_bytes: Some(100),
-            client_idle_timeout_ms: Some(1_000),
-            max_series: Some(1),
-            max_series_per_metric: Some(2),
-            max_values_per_label: Some(3),
-            max_memory_bytes: Some(1),
-            max_segment_points: Some(2),
-            max_segment_bytes: Some(3),
-            max_concurrent_queries: Some(1),
-            max_query_series: Some(2),
-            max_query_scanned_points: Some(3),
-            max_query_result_points: Some(4),
-            max_query_memory_bytes: Some(5),
-            query_timeout_ms: Some(6),
-        },
-        ServerConfigOverrides {
-            listen: Some("127.0.0.1:8000".to_owned()),
-            data_dir: Some(PathBuf::from("/env")),
-            status_listen: Some("127.0.0.1:8001".to_owned()),
-            password_file: Some(PathBuf::from("/env-password")),
-            allow_without_password: Some(false),
-            no_banner: Some(false),
-            durability: Some(Durability::Unsafe),
-            max_unsynced_ms: Some(2),
-            retention: Some(Retention::from_millis(2)),
-            expiry_delay_ms: Some(2),
-            max_connections: Some(20),
-            max_request_bytes: Some(200),
-            client_idle_timeout_ms: Some(2_000),
-            max_series: None,
-            max_series_per_metric: Some(20),
-            max_values_per_label: Some(30),
-            max_memory_bytes: None,
-            max_segment_points: Some(20),
-            max_segment_bytes: Some(30),
-            max_concurrent_queries: None,
-            max_query_series: Some(20),
-            max_query_scanned_points: None,
-            max_query_result_points: Some(40),
-            max_query_memory_bytes: None,
-            query_timeout_ms: Some(60),
-        },
-        ServerConfigOverrides {
-            listen: Some("127.0.0.1:9000".to_owned()),
-            data_dir: None,
-            status_listen: None,
-            password_file: None,
-            allow_without_password: None,
-            no_banner: Some(true),
-            durability: None,
-            max_unsynced_ms: Some(3),
-            retention: None,
-            expiry_delay_ms: Some(3),
-            max_connections: None,
-            max_request_bytes: Some(300),
-            client_idle_timeout_ms: None,
-            max_series: None,
-            max_series_per_metric: None,
-            max_values_per_label: Some(300),
-            max_memory_bytes: None,
-            max_segment_points: None,
-            max_segment_bytes: Some(300),
-            max_concurrent_queries: None,
-            max_query_series: None,
-            max_query_scanned_points: Some(300),
-            max_query_result_points: None,
-            max_query_memory_bytes: None,
-            query_timeout_ms: Some(600),
-        },
-    );
+fn values_that_cannot_work_are_refused() {
+    let file = "max_connections = 0\nno_banner = \"true\"\nlisten = 7422\n\nmax_conections = 5";
+    let variables = [
+        ("NOVA_MAX_REQUEST_BYTES", "4"),
+        ("NOVA_MAX_SERIES", "hunter2"),
+        ("NOVA_DURABILITY", "safe"),
+        ("NOVA_DATA_DIR", ""),
+    ];
+    let options = [
+        "--retention",
+        "0d",
+        "--max-unsynced-ms",
+        "0",
+        "--max-memory-bytes=1_000",
+    ];
+    let error = load(Some(file), &variables, &options).unwrap_err();
+    // All at once, so that nobody has to start the server again after every correction.
+    let expected = "\
+no_banner in line 2 of nova.toml must be true or false
+listen in line 3 of nova.toml must be a host and a port, such as 127.0.0.1:7422
+\"max_conections\" in line 5 of nova.toml is not a setting
+NOVA_DATA_DIR must be a path
+NOVA_DURABILITY must be always, group, or unsafe
+NOVA_MAX_SERIES must be a whole number
+--retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y
+--max-memory-bytes must be a whole number
+--max-unsynced-ms must be a whole number of at least 1
+max_connections in line 1 of nova.toml must be a whole number of at least 1
+NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5";
+    // Without the directory, which is another one each time.
+    let error = format!("{error:#}");
+    let words = error
+        .split(' ')
+        .map(|word| word.rsplit('/').next().unwrap());
+    assert_eq!(words.collect::<Vec<_>>().join(" "), expected);
+}
 
-    assert_eq!(
-        config,
-        ServerConfig {
-            listen: "127.0.0.1:9000".to_owned(),
-            data_dir: PathBuf::from("/env"),
-            status_listen: Some("127.0.0.1:8001".to_owned()),
-            password_file: Some(PathBuf::from("/env-password")),
-            allow_without_password: false,
-            no_banner: true,
-            limits: ServerLimits {
-                max_connections: 20,
-                max_request_bytes: 300,
-                client_idle_timeout: Duration::from_millis(2_000),
-                max_concurrent_queries: 1,
-                query: Limits {
-                    max_series: 20,
-                    max_points_scanned: 300,
-                    max_result_points: 40,
-                    max_memory_bytes: 5,
-                    timeout: Duration::from_millis(600),
-                },
-                ..ServerLimits::default()
-            },
-            engine: EngineOptions {
-                limits: EngineLimits {
-                    series: IndexLimits {
-                        series: 1,
-                        series_per_metric: 20,
-                        values_per_label: 300,
-                    },
-                    memory: MemoryLimits {
-                        total_bytes: 1,
-                        segment_points: 20,
-                        segment_bytes: 300,
-                    },
-                },
-                durability: Durability::Unsafe,
-                max_unsynced: Duration::from_millis(3),
-                retention: Retention::from_millis(2),
-                expiry_delay: Duration::from_millis(3),
-            },
-        }
-    );
+/// What an option replaces can be out of range, but must still be a number.
+#[test]
+fn only_numbers_that_are_used_are_checked() {
+    let one = ("NOVA_MAX_CONNECTIONS", "1");
+    assert!(load(Some("max_connections = 0"), &[one], &[]).is_ok());
+    assert!(load(Some("max_connections = -1"), &[one], &[]).is_err());
 }
 
 #[test]
-fn reads_toml_config_file() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("nova.toml");
-    std::fs::write(
-        &path,
-        r#"
-listen = "127.0.0.1:7777"
-data_dir = "/tmp/nova-test"
-no_banner = true
-durability = "always"
-retention = "30d"
-expiry_delay_ms = 60000
-max_connections = 64
-max_request_bytes = 4096
-client_idle_timeout_ms = 1234
-max_series = 5000
-"#,
-    )
-    .unwrap();
+fn every_number_has_a_smallest_one() {
+    for setting in settings() {
+        if !matches!(setting.field.kind(), Kind::Number) {
+            continue;
+        }
+        let name = setting.name;
+        let found = |number: u64| load(Some(&format!("{name} = {number}")), &[], &[]);
+        assert!(found(setting.least).is_ok(), "{name}");
+        assert!(found(u64::from(u32::MAX)).is_ok(), "{name}");
+        if let Some(less) = setting.least.checked_sub(1) {
+            assert!(found(less).unwrap_err().to_string().contains(name));
+        }
+    }
+}
 
-    let file = read_config_file(&path).unwrap();
-    let config = resolve_server_config(
-        file.into(),
-        ServerConfigOverrides::default(),
-        ServerConfigOverrides::default(),
-    );
-
-    assert_eq!(config.listen, "127.0.0.1:7777");
-    assert_eq!(config.data_dir, PathBuf::from("/tmp/nova-test"));
-    assert!(config.no_banner);
-    assert_eq!(config.engine.durability, Durability::Always);
-    assert_eq!(config.engine.retention, "30d".parse().unwrap());
-    assert_eq!(config.engine.expiry_delay, Duration::from_secs(60));
-    assert_eq!(config.limits.max_connections, 64);
-    assert_eq!(config.limits.max_request_bytes, 4096);
-    assert_eq!(config.engine.limits.series.series, 5000);
+#[test]
+fn probable_mistakes_are_reported() {
+    let warnings = |variables: &[(&str, &str)], options: &[&str]| {
+        let (_, warnings) = load_all(None, variables, options).unwrap();
+        warnings
+    };
+    assert_eq!(warnings(&[], &[]), [""; 0]);
+    let others = [
+        ("NOVA_PASSWORD", "hunter2"),
+        ("NOVA_PORT_7422_TCP_ADDR", "10.0.0.1"),
+        ("NOVA_SERVICE_HOST", "10.0.0.1"),
+        ("NOVA_TEST_DISK", "/mnt"),
+        ("NOVA_CLI_HISTORY", "/tmp/history"),
+        ("NOVAX", "1"),
+        ("PATH", "/bin"),
+    ];
+    assert_eq!(warnings(&others, &[]), [""; 0]);
     assert_eq!(
-        config.limits.client_idle_timeout,
-        Duration::from_millis(1234)
+        warnings(
+            &[("NOVA_PASWORD", "hunter2"), ("NOVA_MAX_SERIES", "0")],
+            &["--query-timeout-ms", "0"]
+        ),
+        [
+            "NOVA_MAX_SERIES is very low: writes to new series are refused",
+            "--query-timeout-ms is very low: every query that finds something is refused",
+            "the environment variable NOVA_PASWORD has no effect, because there is no such setting",
+        ]
     );
+}
 
-    std::fs::write(&path, "durability = \"safe\"").unwrap();
-    let error = format!("{:#}", read_config_file(&path).unwrap_err());
-    assert!(error.contains("always, group, or unsafe"), "{error}");
-    std::fs::write(&path, "retention = \"0d\"").unwrap();
-    let error = format!("{:#}", read_config_file(&path).unwrap_err());
-    assert!(error.contains("a retention must be forever"), "{error}");
-    std::fs::write(&path, "durability = \"unsafe\"\nmax_unsynced_ms = 0").unwrap();
-    assert!(load_server_config(Some(&path), ServerConfigOverrides::default(), &|_| None).is_err());
+/// What `nova-cli` and `nova-bench` read must not look like a mistake in the environment of the server.
+#[test]
+fn variables_of_other_programs_are_known() {
+    let sources = [
+        include_str!("../../../cli/src/arguments.rs"),
+        include_str!("../../../bench/src/main.rs"),
+        include_str!("../../../../Dockerfile"),
+        include_str!("../../../../compose.yaml"),
+    ];
+    let words = sources
+        .iter()
+        .flat_map(|source| source.split(|letter: char| letter != '_' && !letter.is_alphanumeric()));
+    let names: Vec<_> = words.filter(|word| word.starts_with("NOVA_")).collect();
+    assert!(
+        names.contains(&"NOVA_HOST") && names.contains(&"NOVA_COMMIT"),
+        "{names:?}"
+    );
+    for name in names {
+        let mut loader = Loader::default();
+        loader.find_unknown(&settings(), &BTreeMap::from([(name.into(), "x".into())]));
+        assert_eq!(loader.warnings, [""; 0]);
+    }
+}
+
+#[test]
+fn the_documentation_has_every_setting() {
+    let mut table =
+        String::from("| Setting | Default | Values | Meaning |\n| --- | --- | --- | --- |\n");
+    let mut defaults = ServerConfig::default();
+    for setting in settings() {
+        let (name, values, help) = (setting.name, setting.values(), setting.help);
+        let default = setting.field.show(&mut defaults);
+        let _ = writeln!(table, "| `{name}` | `{default}` | {values} | {help} |");
+    }
+    // Nothing more than that, such as a setting that is gone.
+    table.push('\n');
+    let documentation = include_str!("../../../../docs/OPERATIONS.md");
+    assert!(
+        documentation.contains(&table),
+        "docs/OPERATIONS.md needs this table:\n\n{table}"
+    );
 }
 
 #[test]
 fn a_config_file_names_the_password_file_but_holds_no_password() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("nova.toml");
     let settings = "password_file = \"/run/secrets/nova\"\nallow_without_password = true";
-    std::fs::write(&path, settings).unwrap();
-    let config =
-        load_server_config(Some(&path), ServerConfigOverrides::default(), &|_| None).unwrap();
+    let config = load(Some(settings), &[], &[]).unwrap();
     assert_eq!(
         config.password_file,
         Some(PathBuf::from("/run/secrets/nova"))
@@ -394,8 +346,8 @@ fn a_config_file_names_the_password_file_but_holds_no_password() {
         "  \"Password\"=hunter2",
         "nova_password = 'hunter2",
     ] {
-        std::fs::write(&path, format!("listen = \"127.0.0.1:1\"\n{line}")).unwrap();
-        let error = format!("{:#}", read_config_file(&path).unwrap_err());
+        let file = format!("listen = \"127.0.0.1:1\"\n{line}");
+        let error = format!("{:#}", load(Some(&file), &[], &[]).unwrap_err());
         assert!(error.contains("password_file"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
     }
