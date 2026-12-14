@@ -91,7 +91,8 @@ created and have no points yet. `QUERY` only knows the labels in the name of a s
 expired can still be listed for some minutes.
 
 A list is read in parts while others write. It always has the names that existed the whole time, and can have or miss
-those that were created or removed meanwhile. [RFC 0011](rfcs/0011-listing-names.md) has the details.
+those that were created or removed meanwhile. Writes hardly wait for it: with 1,000,000 series, 999 of 1,000 writes
+waited for less than 0.5 ms. [RFC 0011](rfcs/0011-listing-names.md) has the details.
 
 ## What uses memory
 

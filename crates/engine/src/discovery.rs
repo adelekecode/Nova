@@ -18,6 +18,9 @@ use crate::{Description, Engine, descriptions::description_bytes, view::index_er
 
 /// How many names or series to look at before writes get a turn.
 const PER_PART: usize = 256;
+/// How many series to add up the memory of before writes get a turn. This takes longer for each, because it looks
+/// at all of its labels.
+const PER_MEMORY_PART: usize = 64;
 
 /// Part of a list, in ascending order of the names' bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,13 +189,13 @@ impl Engine {
         };
         let execution = Execution::new(limits, &SystemClock, cancellation);
         let mut total = MemoryUse::default();
-        let mut waiting = Vec::with_capacity(PER_PART);
+        let mut waiting = Vec::with_capacity(PER_MEMORY_PART);
         self.for_each_match(selector, &execution, |series, description| {
             total.series += 1;
             total.description_bytes +=
                 description.map_or(0, |description| description_bytes(series, description));
             waiting.push(Arc::clone(series));
-            if waiting.len() == PER_PART {
+            if waiting.len() == PER_MEMORY_PART {
                 self.add_memory(&waiting, &mut total);
                 waiting.clear();
             }

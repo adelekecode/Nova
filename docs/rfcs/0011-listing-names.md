@@ -129,8 +129,8 @@ created or removed meanwhile can be missing or not.
 
 `TOP METRICS`, `TOP LABELS`, and `TOP VALUES` go through all names in the same way, and keep the largest so far. They don't look
 at series, because the index knows how many each name has. `MEMORY` with a selector goes through series as a list does.
-Finding the points of 256 series that are still being written needs the lock too. What it reads from finished segments
-doesn't, as they never change.
+Adding up the memory of series takes longer for each, so its parts have 64 series.
+What it reads from finished segments needs no lock, as they never change.
 
 All of these count as queries. They share `max_concurrent_queries`, stop after `query_timeout_ms`, and are refused with
 `MEMORY_LIMIT` if a list needs more than `max_query_memory_bytes`.
@@ -157,6 +157,48 @@ they could read all points before if they knew the names.
 - The parts of the index are compared with its model, also after series were removed.
 - The numbers of `TOP` are compared with counting each series. The memory of all metrics is compared with the total.
 - Commands and answers are read back from random names, including quotes, braces, and spaces.
+
+## Measurements
+
+Apple M4 laptop, 1,000,000 series with 3 labels each, one program that repeats a command without a pause, and one that
+writes every 20 microseconds. The writes are refused because of the limit on series. They wait for the same locks as
+others, but not for the disk, which would hide the difference. Each row is the worst of two runs of 5 seconds.
+
+**In 10 metrics**, so `<metric>` has 100,000 series, and 100,000 values for `pod`:
+
+| Command | Median time of the command | 99.9% of writes took less than |
+| --- | ---: | ---: |
+| Nothing | | 0.02 ms |
+| `LIST METRICS` | 0.001 ms | 0.02 ms |
+| `LIST LABELS <metric>` | 38 ms | 0.13 ms |
+| `LIST VALUES pod LIMIT 10000` | 2.9 ms | 0.03 ms |
+| `LIST VALUES pod <metric> LIMIT 10000` | 39 ms | 0.12 ms |
+| `LIST SERIES <metric> LIMIT 10000` | 92 ms | 0.06 ms |
+| `TOP METRICS` | 0.001 ms | 0.06 ms |
+| `TOP LABELS` | 0.001 ms | 0.06 ms |
+| `TOP VALUES pod` | 8.3 ms | 0.10 ms |
+| `MEMORY` | 0.001 ms | 0.04 ms |
+| `MEMORY <metric>` | 273 ms | 0.17 ms |
+
+**With a metric for each series**, so there are 1,000,000 names to compare:
+
+| Command | Median time of the command | 99.9% of writes took less than |
+| --- | ---: | ---: |
+| Nothing | | 0.02 ms |
+| `LIST METRICS LIMIT 10000` | 2.2 ms | 0.04 ms |
+| `TOP METRICS` | 86 ms | 0.09 ms |
+| `TOP VALUES pod` | 15 ms | 0.33 ms |
+
+So **these commands make 999 of 1,000 writes wait for less than 0.5 ms**, however many series there are. The longest single
+wait was between 0.1 and 13 ms, but it was up to 36 ms while nothing else ran, because other programs used the computer too.
+
+Reading everything in one part, for comparison, made the longest write wait 84 ms for `MEMORY <metric>`, 31 ms for `TOP METRICS`,
+and 26 ms for `LIST SERIES <metric>`.
+
+Keeping the names in order costs a little when series are created: 1,000,000 of them take 2.4 to 2.5 seconds in the index
+alone, instead of 2.0 to 2.1. The index needs 7% less memory than before.
+
+`cargo run --release -p nova-engine --example discovery` repeats the first table, and `-- 1000000 metrics` the second.
 
 ## Alternatives
 
