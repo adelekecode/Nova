@@ -5,8 +5,6 @@
 !LICENSE
 !crates
 # For nova-console/server/Dockerfile. Its settings hold secrets, so they never go into an image.
-# Railway ignores a line such as `!nova-console/server` if the folder above it is left out. So the whole folder is let
-# in, and what isn't needed is left out again.
 !nova-console
 nova-console/brand
 nova-console/web

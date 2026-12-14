@@ -79,14 +79,12 @@ Use **another GitHub app** than the one for your machine, because an app has one
 Everything happens in Railway's dashboard. [`server/.env.railway.example`](server/.env.railway.example) holds the variables.
 
 1. **New Project > Deploy PostgreSQL.** It creates its own password, and the service is called `Postgres`.
-2. **Create > GitHub Repo**, and choose this repository. Leave the root directory empty, because the image contains Nova itself. The first deployment fails until the next steps are done.
+2. **Create > GitHub Repo**, and choose this repository. Under **Settings > Source**, leave the root directory empty, because the image contains Nova itself. Otherwise the build stops with `"/nova-console/server": not found`. The first deployment fails until the next steps are done.
 3. **Variables > Raw Editor:** paste `server/.env.railway.example`, and fill in the client ID, the client secret, and `WEB_URL`. Seal the secret.
 4. **Add a volume** to the service (right-click the canvas, or press `⌘K`), with the mount path `/data`. Without it, every deployment deletes all databases.
 5. **Settings > Deploy:** set the healthcheck path to `/health`, and keep one replica.
 6. **Settings > Networking > Generate Domain**, with port `4401`. This is the `SERVER_URL` of the website, and the address that programs use.
 7. **Deploy**, and open `/health` at that address. It answers when the server and Postgres work.
-
-[`server/.railway/railway.ts`](server/.railway/railway.ts) describes the same as code, for Railway's command line: `railway config plan` shows what would change, and `railway config apply` changes it. Use one of the two ways, not both.
 
 It deploys again when something changes in `server` or in Nova itself. A deployment takes the databases away for a moment, because only one server can use the volume at a time. Run exactly one replica.
 
