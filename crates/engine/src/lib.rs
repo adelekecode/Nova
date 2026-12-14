@@ -1012,19 +1012,6 @@ impl Engine {
             let refuse = |_| Err(EngineError::DiskFull(free));
             return series.into_iter().map(refuse).collect();
         }
-        let has_room = self.shared.read_memory().check_room_for_series().is_ok();
-        if !has_room {
-            let limit = self.shared.limits.memory.total_bytes;
-            let refuse = |(series, _): (SeriesKey, Description)| {
-                let exists = self.has_series(&series);
-                Err(if exists {
-                    EngineError::SeriesExists
-                } else {
-                    EngineError::SeriesMemoryLimit { limit }
-                })
-            };
-            return series.into_iter().map(refuse).collect();
-        }
         let could_expire = self.shared.rules.get().can_expire();
         let has_points = |series: &SeriesKey| {
             let is_known = self.shared.read_memory().index.id(series).is_some();
@@ -1032,12 +1019,13 @@ impl Engine {
             let _ = self.shared.reach(Stage::Describe);
             is_known
         };
+        let has_room = |bytes| self.shared.read_memory().check_room_with(bytes);
         let limited = series.iter().map(|(series, description)| {
             let limit = description.retention;
             limit.map(|_| series.clone())
         });
         let limited: Vec<_> = limited.collect();
-        let results = self.shared.descriptions.add(series, &has_points);
+        let results = self.shared.descriptions.add(series, &has_points, &has_room);
         let mut memory = self.shared.write_memory();
         memory.description_bytes = self.shared.descriptions.bytes();
         memory.warn_of_series();

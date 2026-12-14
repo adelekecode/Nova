@@ -206,7 +206,12 @@ impl Memory {
     /// Series can take three quarters of the memory. Each counts twice, because the index of a segment on disk
     /// has an entry of about the same size for every series in it.
     pub fn check_room_for_series(&self) -> Result<(), EngineError> {
-        let (used, most) = self.memory_for_series();
+        self.check_room_with(self.description_bytes)
+    }
+
+    /// Does the same for when the descriptions of series take this many bytes.
+    pub fn check_room_with(&self, description_bytes: usize) -> Result<(), EngineError> {
+        let (used, most) = self.memory_for_series(description_bytes);
         if self.limits_series && used > most {
             let limit = self.limits.total_bytes;
             return Err(EngineError::SeriesMemoryLimit { limit });
@@ -214,9 +219,9 @@ impl Memory {
         Ok(())
     }
 
-    /// Returns how much memory counts for series, and how much can.
-    fn memory_for_series(&self) -> (usize, usize) {
-        let used = 2 * self.index.approximate_bytes() + self.description_bytes;
+    /// Returns how much memory counts for series if their descriptions take this many bytes, and how much can.
+    fn memory_for_series(&self, description_bytes: usize) -> (usize, usize) {
+        let used = 2 * self.index.approximate_bytes() + description_bytes;
         (used, self.limits.total_bytes / 4 * 3)
     }
 
@@ -230,7 +235,7 @@ impl Memory {
                  labels with fewer values"
             ));
         }
-        let (used, most) = self.memory_for_series();
+        let (used, most) = self.memory_for_series(self.description_bytes);
         (self.limits_series && is_most(used, most)).then(|| {
             format!(
                 "the {series} series take up {} of the {most} bytes of memory that they can, and writes can't create \

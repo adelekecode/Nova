@@ -194,11 +194,12 @@ impl Descriptions {
     /// Describes series for the first time, on disk first. Returns what became of each, in order.
     ///
     /// Calls that wait for each other are stored together, because each time takes as long as the disk needs
-    /// to synchronize.
+    /// to synchronize. `has_room` says whether one more has room if those before it take some number of bytes.
     pub fn add(
         &self,
         series: Vec<(SeriesKey, Description)>,
         has_points: &dyn Fn(&SeriesKey) -> bool,
+        has_room: &dyn Fn(usize) -> Result<(), EngineError>,
     ) -> Vec<Result<(), EngineError>> {
         let request = Arc::new(Request {
             series: Mutex::new(series),
@@ -213,7 +214,7 @@ impl Descriptions {
         // Nobody has taken this request yet, so it is among these.
         let requests = std::mem::take(&mut *lock(&self.waiting));
         let file = file.as_mut().expect("the database is open");
-        self.store(file, &requests, has_points);
+        self.store(file, &requests, has_points, has_room);
         let results = lock(&request.results).take();
         results.unwrap_or_default()
     }
@@ -224,6 +225,7 @@ impl Descriptions {
         file: &mut DescriptionFile,
         requests: &[Arc<Request>],
         has_points: &dyn Fn(&SeriesKey) -> bool,
+        has_room: &dyn Fn(usize) -> Result<(), EngineError>,
     ) {
         let (count, mut bytes) = {
             let state = self.read();
@@ -247,6 +249,8 @@ impl Descriptions {
                     Err(EngineError::SeriesExists)
                 } else if count + accepted.len() >= self.max_series || bytes >= self.max_bytes {
                     Err(EngineError::DescriptionLimit)
+                } else if let Err(error) = has_room(bytes) {
+                    Err(error)
                 } else {
                     bytes += self.read().growth_bytes(&series, &description, &mut new);
                     names.insert(series.clone());

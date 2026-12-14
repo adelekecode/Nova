@@ -300,6 +300,65 @@ fn new_series_leave_room_for_the_points_of_all() {
     }
 }
 
+/// Series that are created together can't take more memory than those that are created one by one.
+#[test]
+fn each_created_series_needs_room_of_its_own() {
+    let directory = tempdir().unwrap();
+    let mut limits = tight();
+    limits.memory.total_bytes = 2 * 1024 * 1024;
+    let options = EngineOptions {
+        limits,
+        durability: Durability::Unsafe,
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let key = |number: usize| -> SeriesKey {
+        let label = "x".repeat(200);
+        let labels = ('a'..='e').map(|name| format!(r#"{name}="{number}{label}""#));
+        let labels: Vec<_> = labels.collect();
+        format!("long{{{}}}", labels.join(",")).parse().unwrap()
+    };
+    let has_room = |more| {
+        let memory = engine.shared.read_memory();
+        let described = engine.shared.descriptions.bytes();
+        memory.check_room_with(described + more).is_ok()
+    };
+    // Until about 20 more fit. Descriptions alone could take up far more.
+    let written = (0..).take_while(|&number| {
+        let has_room = has_room(40_000);
+        if has_room {
+            engine.write(key(number), &Point::new(0, 1.0)).unwrap();
+        }
+        has_room
+    });
+    let written = written.count();
+    assert!(has_room(0));
+
+    let new = |numbers: std::ops::Range<usize>| {
+        let new = numbers.map(|number| (key(number), Description::default()));
+        engine.create_many_series(new.collect())
+    };
+    let results = new(written - 1..written + 100);
+    let code = |result: &Result<(), EngineError>| result.as_ref().err().map(EngineError::code);
+    let codes: Vec<_> = results.iter().map(code).collect();
+    assert_eq!(codes[0], Some("SERIES_EXISTS"));
+    let created = codes.iter().filter(|code| code.is_none()).count();
+    assert!((5..50).contains(&created), "{created}");
+    let mut refused = codes[1 + created..].iter().flatten();
+    assert!(refused.all(|&code| code == "SERIES_MEMORY_LIMIT"));
+
+    // Only the last of them went over the limit, as with one by one.
+    assert!(!has_room(0));
+    let one = engine.shared.descriptions.bytes() / created;
+    let memory = engine.shared.read_memory();
+    assert!(memory.check_room_with(one * (created - 1)).is_ok());
+    drop(memory);
+    // Those that exist are still reported as such, and those with points take more.
+    let again = new(written..written + 1);
+    assert_eq!(code(&again[0]), Some("SERIES_EXISTS"));
+    engine.write(key(0), &Point::new(1, 1.0)).unwrap();
+}
+
 #[test]
 fn reads_go_on_while_writes_wait_for_a_merge() {
     let directory = tempdir().unwrap();
