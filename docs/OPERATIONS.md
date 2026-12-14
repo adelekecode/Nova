@@ -59,7 +59,8 @@ again.
 - Series without any points left no longer count towards the limits.
 - The setting isn't stored. If you leave it out at the next start, points that still exist are visible again.
 
-The file `RULES` in the data directory holds the limits that clients set. If it is damaged, the server doesn't
+The file `RULES` in the data directory holds the limits that clients set. **Include it in backups:** without it, only
+the setting applies, and points that a rule kept for longer are deleted. If it is damaged, the server doesn't
 start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the rules
 again. If you remove it, start the server with a limit that is long enough until then.
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.

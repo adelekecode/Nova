@@ -466,13 +466,13 @@ impl Engine {
         memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
         drop(memory);
 
-        #[cfg(test)]
-        let _ = shared.reach(Stage::Append);
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
         memory.finish_storing();
         if let Err(error) = appended {
             memory.forget(created);
+            // Those that existed were kept for this write, even if all of their points expired meanwhile.
+            memory.forget_unused(accepted.into_iter().flatten().map(|(id, _)| id));
             return Err(error.into());
         }
         shared.metrics.points_written.add(accepted_points as u64);
@@ -795,11 +795,16 @@ impl Shared {
         }
         let started = Instant::now();
         let is_unsafe = self.durability == Durability::Unsafe;
-        let result = if is_unsafe {
-            log.wal.write_frames(frames)
-        } else {
-            log.wal.append_frames(frames)
+        let mut append = || {
+            #[cfg(test)]
+            self.reach(Stage::Append)?;
+            if is_unsafe {
+                log.wal.write_frames(frames)
+            } else {
+                log.wal.append_frames(frames)
+            }
         };
+        let result = append();
         let metrics = &self.metrics;
         if let Err(error) = &result {
             // Rolling the frames back may have failed in a way that affects earlier ones.

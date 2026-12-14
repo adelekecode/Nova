@@ -56,17 +56,21 @@ impl View {
         execution.check()?;
         let selector = query.selector();
         let patterns = Patterns::compile(selector).map_err(index_error)?;
-        let matched = match_patterns(selector, &patterns, execution, &read_memory)?;
+        let prepared = prepare(selector, &patterns, cutoffs, execution, &read_memory)?;
+        // Only series that were created since then are missing.
+        let start_of = |id, key: &SeriesKey| match prepared.get(&id) {
+            Some(start) => *start,
+            None => patterns.matches(key).then(|| cutoffs.of(key)),
+        };
 
         let memory = read_memory();
-        let mut ids = memory.index.select_without_patterns(selector);
-        ids.retain(|id| {
-            // Only series that were created since then are missing.
-            matched.get(id).copied().unwrap_or_else(|| {
-                let key = memory.index.key(*id);
-                key.is_some_and(|key| patterns.matches(key))
-            })
+        let ids = memory.index.select_without_patterns(selector);
+        let found = ids.into_iter().filter_map(|id| {
+            let key = memory.index.shared_key(id)?;
+            let first_visible = start_of(id, &key)?;
+            Some((id, key, first_visible))
         });
+        let ids: Vec<_> = found.collect();
         let max_series = execution.limits().max_series;
         if ids.len() > max_series {
             return Err(QueryError::SeriesLimit(max_series));
@@ -79,11 +83,8 @@ impl View {
         let (start, end) = (query.range().start(), query.range().end());
         let mut recent = Segment::default();
         let mut series = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(key) = memory.index.shared_key(id) else {
-                continue;
-            };
-            let start = start.max(cutoffs.of(&key));
+        for (id, key, first_visible) in ids {
+            let start = start.max(first_visible);
             if start > end {
                 continue;
             }
@@ -117,30 +118,38 @@ pub struct Reader<'a> {
     files: RefCell<OpenFiles<'a>>,
 }
 
-/// Matches the series that satisfy a selector's other conditions with its regular expressions.
-fn match_patterns<'a>(
+/// Does what can take long for every series that satisfies a selector's simple conditions: matches its
+/// regular expressions, and finds the first visible timestamp of those that match. The rules for that may
+/// have regular expressions too. Returns nothing if neither takes long.
+fn prepare<'a>(
     selector: &Selector,
     patterns: &Patterns,
+    cutoffs: &Cutoffs,
     execution: &Execution,
     read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
-) -> Result<HashMap<SeriesId, bool>, QueryError> {
-    if patterns.is_empty() {
+) -> Result<HashMap<SeriesId, Option<i64>>, QueryError> {
+    if patterns.is_empty() && !cutoffs.is_costly_for(&selector.metric) {
         return Ok(HashMap::new());
     }
     let memory = read_memory();
     let ids = memory.index.select_without_patterns(selector);
+    let max_series = execution.limits().max_series;
+    if patterns.is_empty() && ids.len() > max_series {
+        return Err(QueryError::SeriesLimit(max_series));
+    }
     let candidates: Vec<_> = ids
         .into_iter()
         .filter_map(|id| Some((id, memory.index.shared_key(id)?)))
         .collect();
     drop(memory);
 
-    let mut matched = HashMap::with_capacity(candidates.len());
+    let start_of = |key: &SeriesKey| patterns.matches(key).then(|| cutoffs.of(key));
+    let mut prepared = HashMap::with_capacity(candidates.len());
     for some in candidates.chunks(SERIES_PER_CHECK) {
         execution.check()?;
-        matched.extend(some.iter().map(|(id, key)| (*id, patterns.matches(key))));
+        prepared.extend(some.iter().map(|(id, key)| (*id, start_of(key))));
     }
-    Ok(matched)
+    Ok(prepared)
 }
 
 /// Part of a series that can be read on its own.

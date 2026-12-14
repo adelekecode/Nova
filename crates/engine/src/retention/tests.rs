@@ -11,7 +11,7 @@ use std::{
 };
 
 use nova_query::{Aggregation, Cancellation, Function, Limits, Operation, Query, TimeRange};
-use nova_types::{Point, Retention, SeriesKey};
+use nova_types::{Point, Retention, Selector, SeriesKey};
 use proptest::{prelude::*, sample::select};
 use tempfile::tempdir;
 
@@ -197,6 +197,10 @@ impl Setup {
     }
 }
 
+fn key_selector(text: &str) -> Selector {
+    text.parse().unwrap()
+}
+
 fn key(text: &str) -> SeriesKey {
     text.parse().unwrap()
 }
@@ -323,7 +327,7 @@ fn expired_points_and_series_are_removed_from_disk() {
     setup.clock.advance(HOUR);
     write(&engine, "cpu", [START + HOUR]);
     wait_until("the old series to go", || engine.series_count() == 1);
-    assert_eq!(files(directory.path()), 1);
+    wait_until("its file to go", || files(directory.path()) == 1);
     assert_eq!(engine.metrics().expired_series.get(), 1);
     assert_eq!(
         read(&engine, "cpu"),
@@ -780,6 +784,241 @@ fn a_series_stays_while_a_write_to_it_is_stored() {
     assert_eq!(engine.series_count(), 2);
 }
 
+/// The last points of a series are removed while a write to it is on its way to the log, and that fails.
+#[test]
+fn a_failed_write_leaves_no_series_without_points() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let clock = setup.clock.clone();
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let is_removed = Arc::new(AtomicBool::new(false));
+    let (armed, removed) = (Arc::clone(&is_armed), Arc::clone(&is_removed));
+    let engine = setup.open_with(directory.path(), move |stage| match stage {
+        Stage::Append if armed.swap(false, Ordering::SeqCst) => {
+            clock.advance(2 * DAY);
+            wait_until("the removal", || removed.load(Ordering::SeqCst));
+            Err(io::Error::other("disk full"))
+        }
+        Stage::MergedFilesRemoved => {
+            removed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        _ => Ok(()),
+    });
+    write(&engine, "cpu", (0..4).map(|point| START - point));
+    write(&engine, "mem", [START + 2 * DAY]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+
+    is_armed.store(true, Ordering::SeqCst);
+    let point = Point::new(START + 2 * DAY, 1.0);
+    engine.write(key("cpu"), &point).unwrap_err();
+    assert_eq!(engine.series_count(), 1);
+    // One that still has points stays.
+    engine.write(key("mem"), &point).unwrap();
+    assert_eq!(engine.series_count(), 1);
+}
+
+/// An older segment can end at exactly the time at which a newer one begins. With a limit of their own, the
+/// points there can expire while others in the older segment, even from before, stay.
+#[test]
+fn a_replaced_value_at_the_edge_of_a_segment_never_comes_back() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let edge = START - 30 * HOUR;
+    let point = |series: &str, timestamp, value| (key(series), Point::new(timestamp, value));
+    let older = (1..4).map(|back| point("mem", edge - back, 1.0));
+    engine
+        .write_batch(older.chain([point("cpu", edge, 1.0)]))
+        .unwrap();
+    engine
+        .write_batch((0..4).map(|next| point("cpu", edge + next, 2.0)))
+        .unwrap();
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    // Only points that are older than the newest one by more than the limit are removed.
+    write(&engine, "mem", [START]);
+    let cpu: Selector = "cpu".parse().unwrap();
+    engine
+        .set_retention(cpu.clone(), "1d".parse().unwrap())
+        .unwrap();
+    let_it_run(&engine);
+    engine.remove_retention(cpu).unwrap();
+    let points = engine.range(&key("cpu"), i64::MIN, i64::MAX).unwrap();
+    assert!(
+        points
+            .iter()
+            .all(|point| point.value.to_bits() == 2.0_f64.to_bits()),
+        "{points:?}"
+    );
+}
+
+/// If one segment can't be cleaned, it is the turn of the next one, not only after the first works again.
+#[test]
+fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let attempts = AtomicUsize::new(0);
+    let engine = setup.open_with(directory.path(), move |stage| {
+        // Only the second attempt succeeds.
+        if stage == Stage::Merging && attempts.fetch_add(1, Ordering::SeqCst) != 1 {
+            return Err(io::Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let old = START - 3 * DAY;
+    write(&engine, "a", [old, old + 1, START, START + 1]);
+    write(&engine, "b", [old, old + 1, old + 2, START]);
+    wait_until("a segment to be cleaned", || {
+        engine.metrics().expired_points.get() > 0
+    });
+    let_it_run(&engine);
+    assert_eq!(engine.metrics().expired_points.get(), 3);
+    assert!(engine.status().merge_failure.is_some());
+}
+
+/// A limit is raised, or the clock corrected, while the removal that relied on it is running.
+#[test]
+fn points_stay_if_the_limit_or_the_clock_changes_during_their_removal() {
+    for is_clock in [false, true] {
+        let directory = tempdir().unwrap();
+        let setup = Setup::default();
+        let shared = Arc::new(Mutex::new(None::<Arc<Engine>>));
+        let (during, clock) = (Arc::clone(&shared), setup.clock.clone());
+        let is_armed = Arc::new(AtomicBool::new(true));
+        let armed = Arc::clone(&is_armed);
+        let engine = setup.open_with(directory.path(), move |stage| {
+            if stage == Stage::Merging && armed.swap(false, Ordering::SeqCst) {
+                let engine = during.lock().unwrap().take().unwrap();
+                if is_clock {
+                    clock.jump(-2 * DAY);
+                } else {
+                    let limit = "30d".parse().unwrap();
+                    engine.set_retention(key_selector("cpu"), limit).unwrap();
+                }
+            }
+            Ok(())
+        });
+        let engine = Arc::new(engine);
+        *shared.lock().unwrap() = Some(Arc::clone(&engine));
+        let old = START - DAY / 2;
+        // Two segments, which would be cleaned one after the other.
+        for start in [old, old + 10] {
+            write(
+                &engine,
+                "cpu",
+                [start, start + 1, start + 2, START + DAY + start],
+            );
+        }
+        wait_until("two segments", || engine.disk_segment_count() == 2);
+        assert_eq!(read(&engine, "cpu").len(), 8);
+
+        setup.clock.advance(2 * DAY - HOUR);
+        wait_until("the removal", || !is_armed.load(Ordering::SeqCst));
+        let_it_run(&engine);
+        assert_eq!(read(&engine, "cpu").len(), 8);
+        assert_eq!(engine.metrics().expired_points.get(), 0);
+        // What was written for nothing is gone.
+        assert_eq!(files(directory.path()), 2);
+    }
+}
+
+/// After a restart, points can be on disk in segments that the manifest doesn't list yet.
+#[test]
+fn a_series_stays_if_it_has_points_in_uncommitted_segments() {
+    let directory = tempdir().unwrap();
+    let mut setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    write(&engine, "cpu", (0..4).map(|point| START - 3 * DAY + point));
+    let is_idle = |engine: &Engine| engine.shared.signals.is_idle();
+    wait_until("a segment", || {
+        engine.disk_segment_count() == 1 && is_idle(&engine)
+    });
+    drop(engine);
+    setup.segment_points = 1000;
+    let engine = setup.open(directory.path());
+    write(&engine, "cpu", (0..8).map(|point| START + point));
+    write(&engine, "mem", [START]);
+    drop(engine);
+
+    // Now the log has to be split, but a new one can't be started.
+    setup.segment_points = 4;
+    setup.retention = "1d";
+    let engine = setup.open_with(directory.path(), |stage| match stage {
+        Stage::LogCreated => Err(io::Error::other("disk full")),
+        _ => Ok(()),
+    });
+    wait_until("the removal", || engine.metrics().expired_points.get() == 4);
+    let_it_run(&engine);
+    assert_eq!((read(&engine, "cpu").len(), engine.series_count()), (8, 2));
+    drop(engine);
+    let engine = setup.open(directory.path());
+    assert_eq!((read(&engine, "cpu").len(), engine.series_count()), (8, 2));
+}
+
+#[test]
+fn a_full_disk_does_not_keep_whole_segments_from_being_deleted() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open_with(directory.path(), |stage| match stage {
+        Stage::Merging => Err(io::Error::other("disk full")),
+        _ => Ok(()),
+    });
+    let old = START - 3 * DAY;
+    write(&engine, "a", [old, START, START + 1, START + 2]);
+    for series in ["b", "c"] {
+        write(&engine, series, (0..4).map(|point| old + point));
+    }
+    wait_until("the others to go", || engine.series_count() == 1);
+    assert_eq!(engine.disk_segment_count(), 1);
+    wait_until("the failure", || engine.status().merge_failure.is_some());
+    let_it_run(&engine);
+    assert!(engine.status().merge_failure.is_some());
+}
+
+/// The limits of many series are found before a query locks the memory, and those of new ones later.
+#[test]
+fn queries_use_rules_with_conditions() {
+    let directory = tempdir().unwrap();
+    let engine = Setup::default().open(directory.path());
+    let set = |selector: &str, limit: &str| {
+        let limit = limit.parse().unwrap();
+        engine
+            .set_retention(selector.parse().unwrap(), limit)
+            .unwrap();
+    };
+    set(r#"cpu{env=~"te.*"}"#, "1h");
+    set(r#"cpu{env="dev"}"#, "30d");
+    let times = [START - 2 * DAY, START - 2 * HOUR, START];
+    for env in ["test", "dev", "prod"] {
+        write(&engine, &format!(r#"cpu{{env="{env}"}}"#), times);
+    }
+    let count = |selector: &str, max_series| {
+        let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+        let query = Query::new(selector.parse().unwrap(), range, Operation::Points).unwrap();
+        let limits = Limits {
+            max_series,
+            ..Limits::default()
+        };
+        let result = engine.query(&query, &limits, &Cancellation::default());
+        result.map(|result| {
+            result
+                .series
+                .iter()
+                .map(|series| series.points.len())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(count("cpu", 3).unwrap(), [3, 2, 1]);
+    assert_eq!(count(r#"cpu{env!~"d.*"}"#, 3).unwrap(), [2, 1]);
+    assert!(count("cpu", 2).is_err());
+}
+
 /// Series come and go while others write to them.
 #[test]
 fn writes_race_with_the_removal_of_their_series() {
@@ -864,7 +1103,7 @@ proptest! {
             let calls = AtomicUsize::new(0);
             setup.open_with(directory.path(), move |stage| {
                 // An engine can't be opened while its log can't be synchronized.
-                let is_failing = stage != Stage::LogSync && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
         };

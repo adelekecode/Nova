@@ -84,7 +84,10 @@ proptest! {
                     let range = from.min(to)..from.max(to) + 1;
                     let replaced = store.segments()[range.clone()].to_vec();
                     let merged = (!is_empty).then(|| new_segment(&mut store));
-                    store.replace(&replaced, merged.as_ref()).unwrap();
+                    match &merged {
+                        Some(merged) => store.replace(&replaced, merged).unwrap(),
+                        None => store.remove(&replaced).unwrap(),
+                    }
                     live.splice(range, merged.map(|merged| number(&merged)));
                     generation += 1;
                 }

@@ -33,7 +33,7 @@ fn a_merged_segment_takes_the_place_of_its_inputs() {
     let merged = Arc::new(merge(&mut store, &segments[1..3]).unwrap());
     assert_holds(&merged, &one("cpu", &[(7, 3.0)]));
     let generation = store.generation();
-    store.replace(&segments[1..3], Some(&merged)).unwrap();
+    store.replace(&segments[1..3], &merged).unwrap();
 
     let expected = [segments[0].path(), merged.path(), segments[3].path()].map(ToOwned::to_owned);
     let live = |store: &SegmentStore| -> Vec<_> {
@@ -64,7 +64,7 @@ fn a_failed_replacement_changes_nothing_and_can_be_repeated() {
     // A directory in the place of the temporary manifest makes writing it fail.
     let blocker = directory.path().join("MANIFEST.tmp");
     fs::create_dir(&blocker).unwrap();
-    assert!(store.replace(&segments, Some(&merged)).is_err());
+    assert!(store.replace(&segments, &merged).is_err());
     assert_eq!(store.segments().len(), 2);
     fs::remove_dir(&blocker).unwrap();
 
@@ -73,7 +73,7 @@ fn a_failed_replacement_changes_nothing_and_can_be_repeated() {
     let mut store = SegmentStore::open(directory.path()).unwrap();
     assert_eq!(store.orphans(), [merged.path()]);
     let segments = store.segments().to_vec();
-    store.replace(&segments, Some(&merged)).unwrap();
+    store.replace(&segments, &merged).unwrap();
     assert!(store.orphans().is_empty());
     assert_holds(&store.segments()[0], &one("cpu", &[(7, 2.0)]));
 }
@@ -93,15 +93,13 @@ fn only_neighbors_can_be_replaced() {
         (vec![merged.clone()], &merged),
         (vec![a.clone(), b.clone()], &c),
     ] {
-        let error = store.replace(&replaced, Some(by)).unwrap_err();
+        let error = store.replace(&replaced, by).unwrap_err();
         assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
     }
     assert_eq!(fs::read(directory.path().join("MANIFEST")).unwrap(), before);
-    store
-        .replace(&[a.clone(), b.clone()], Some(&merged))
-        .unwrap();
+    store.replace(&[a.clone(), b.clone()], &merged).unwrap();
     // Not a second time, as the inputs are no longer live.
-    assert!(store.replace(&[a, b], Some(&merged)).is_err());
+    assert!(store.replace(&[a, b], &merged).is_err());
     assert_eq!(store.segments().len(), 2);
 }
 
@@ -173,7 +171,7 @@ fn segments_can_be_removed_without_a_replacement() {
     assert_eq!(merge.expired(), 2);
     assert!(merge.finish().unwrap().is_none());
 
-    store.replace(&segments[..2], None).unwrap();
+    store.remove(&segments[..2]).unwrap();
     let left = segments[2].path().to_owned();
     drop((store, segments));
     let mut store = SegmentStore::open(directory.path()).unwrap();
@@ -182,11 +180,71 @@ fn segments_can_be_removed_without_a_replacement() {
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].path(), left);
 
-    store.replace(&segments, None).unwrap();
+    store.remove(&segments).unwrap();
     drop((store, segments));
     let store = SegmentStore::open(directory.path()).unwrap();
     assert!(store.segments().is_empty());
     assert_eq!(names(directory.path()), ["MANIFEST"]);
+}
+
+#[test]
+fn segments_that_do_not_follow_each_other_are_removed_in_one_step() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0, 3.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let [a, b, c] = segments;
+    for removed in [
+        vec![a.clone(), a.clone()],
+        vec![a.clone(), {
+            let other = tempdir().unwrap();
+            commit(
+                &mut SegmentStore::open(other.path()).unwrap(),
+                &one("cpu", &[(7, 1.0)]),
+            )
+        }],
+    ] {
+        assert!(matches!(
+            store.remove(&removed),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(store.segments().len(), 3);
+    let generation = store.generation();
+    store.remove(&[c, a.clone()]).unwrap();
+    assert_eq!(store.generation(), generation + 1);
+    assert_eq!(store.segments().len(), 1);
+    assert_eq!(store.segments()[0].path(), b.path());
+    assert!(store.remove(&[a]).is_err());
+}
+
+/// After a failed attempt, the manifest on disk could be the one that lists the merged segment.
+#[test]
+fn giving_up_writes_the_manifest_again_if_it_is_uncertain() {
+    let directory = tempdir().unwrap();
+    let manifest = || fs::read(directory.path().join("MANIFEST")).unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments).unwrap());
+    let before = manifest();
+    let blocker = directory.path().join("MANIFEST.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(store.replace(&segments, &merged).is_err());
+    assert!(store.abandon(Some(&merged)).is_err());
+    fs::remove_dir(&blocker).unwrap();
+    assert!(merged.path().exists());
+
+    assert!(store.abandon(Some(&segments[0])).is_err());
+    store.abandon(Some(&merged)).unwrap();
+    assert_ne!(manifest(), before);
+    assert_eq!(store.segments().len(), 2);
+    let path = merged.path().to_owned();
+    drop(merged);
+    assert!(!path.exists());
+
+    // Nothing is uncertain now.
+    let before = manifest();
+    store.abandon(None).unwrap();
+    assert_eq!(manifest(), before);
 }
 
 #[test]
