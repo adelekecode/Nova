@@ -365,6 +365,9 @@ async fn unsafe_durability_is_visible_everywhere() {
             "--status-listen=127.0.0.1:0",
             "--durability=unsafe",
             "--max-unsynced-ms=600000",
+            // The disk that runs this test may be almost full.
+            "--warn-free-disk-bytes=0",
+            "--min-free-disk-bytes=0",
         ],
     );
     let status = process.wait_for_status_address();
@@ -382,6 +385,55 @@ async fn unsafe_durability_is_visible_everywhere() {
     assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
     assert!(summary.contains(" of 600000\n"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disk_with_little_space_is_reported() {
+    let directory = tempdir().unwrap();
+    let start = |limits: [&str; 2]| {
+        let arguments = [&["--status-listen=127.0.0.1:0"], &limits[..]].concat();
+        support::ServerProcess::spawn_with(directory.path(), &arguments)
+    };
+    let warn = "--warn-free-disk-bytes=1000000000000000000";
+    let mut process = start([warn, "--min-free-disk-bytes=0"]);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
+    let free = metric(status, "nova_disk_free_bytes").await;
+    let size = metric(status, "nova_disk_size_bytes").await;
+    assert!(free > 0.0 && free < size, "{free} of {size}");
+    let low = |limit| format!(r#"nova_disk_low{{limit="{limit}"}}"#);
+    assert_number(metric(status, &low("warning")).await, 1.0);
+    assert_number(metric(status, &low("minimum")).await, 0.0);
+    let limit = metric(status, r#"nova_disk_limit_bytes{limit="warning"}"#).await;
+    assert_number(limit, 1e18);
+    let (_, summary) = get(status, "/status").await;
+    let problem = "problem: the disk is filling up: ";
+    assert!(summary.contains(problem), "{summary}");
+    assert!(summary.contains("\ndisk_free_bytes: "), "{summary}");
+    assert_eq!(get(status, "/ready").await.0, 200);
+    drop(process);
+
+    // The more urgent problem is the only one that is named.
+    let mut process = start([warn, "--min-free-disk-bytes=1000000000000000000"]);
+    let status = process.wait_for_status_address();
+    let mut client = Client::open(process.wait_until_ready()).await;
+    let refused = client.send("WRITE cpu 2 2").await;
+    assert!(refused.starts_with("ERR DISK_FULL "), "{refused}");
+    let errors = r#"nova_errors_total{command="write",code="DISK_FULL"}"#;
+    assert_number(metric(status, errors).await, 1.0);
+    let points = client.send("RANGE cpu 0 10").await;
+    assert_eq!(points, "POINTS 1 1 1");
+    assert!(metric(status, "nova_log_file_bytes").await > 0.0);
+    assert_number(metric(status, &low("minimum")).await, 1.0);
+    let (_, summary) = get(status, "/status").await;
+    assert!(
+        summary.contains("problem: writes are refused because the disk is almost full: "),
+        "{summary}"
+    );
+    assert!(!summary.contains(problem), "{summary}");
+    assert_eq!(get(status, "/ready").await.0, 200);
 }
 
 /// Runs a real server with its own clock, and restarts it.

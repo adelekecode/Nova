@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use nova_metrics::{Counter, Durations, Sizes, Stopwatch};
 
+use crate::DiskStatus;
+
 /// What an engine counted and timed since it was opened. Replaying logs is not included.
 #[derive(Debug, Default)]
 pub struct EngineMetrics {
@@ -79,6 +81,12 @@ pub struct EngineStatus {
     /// Why segments could not be merged or cleaned of expired points, until that succeeds. Damage to a segment stays here until the
     /// engine is opened again.
     pub merge_failure: Option<String>,
+    /// The space on the disk, unless the system doesn't tell.
+    pub disk: Option<DiskStatus>,
+    /// Why the disk could not be looked at again since then.
+    pub disk_failure: Option<String>,
+    /// Whether merging segments, or removing expired points from them, waits until the disk has more space.
+    pub is_waiting_for_room: bool,
 }
 
 /// The errors in [`EngineStatus`].
@@ -88,4 +96,6 @@ pub struct Failures {
     pub sync: Option<String>,
     pub checkpoint: Option<String>,
     pub merge: Option<String>,
+    /// Not a failure, but also a reason why the number of segments grows.
+    pub is_waiting_for_room: bool,
 }

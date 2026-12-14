@@ -297,6 +297,7 @@ impl Parser {
     }
 
     fn read(&mut self, line: &str, rows: &mut Vec<Row>) -> Result<(), String> {
+        let first = rows.len();
         match &self.content {
             Content::Csv { series } => match &self.columns {
                 None => self.columns = Some(Columns::parse(line, series.as_ref())?),
@@ -310,6 +311,11 @@ impl Parser {
                 self.skipped_fields += read.skipped_fields;
                 self.added_times |= read.added_time;
             }
+        }
+        // The server refuses these too, but couldn't say in which line they are.
+        for row in &rows[first..] {
+            let labels = &row.series.labels;
+            labels.check_writable().map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -464,6 +470,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{Content, Lines, MAX_LINE_BYTES, PIECE_BYTES, Parser};
+    use crate::transfer::Precision;
 
     async fn lines_of(input: impl Read + Send + 'static) -> Lines {
         Lines::open(|| Ok(Box::new(input))).await.unwrap()
@@ -540,5 +547,29 @@ mod tests {
             assert_eq!(rows.len(), points);
         }
         assert!(Parser::new(Content::Csv { series: None }).finish().is_err());
+    }
+
+    #[test]
+    fn a_reserved_label_is_refused_in_every_format() {
+        let json = r#"{"metric":"cpu","labels":{"__name__":"a"},"timestamp":1,"value":2}"#;
+        let series = Some(r#"cpu{__name__="a"}"#.parse().unwrap());
+        for (content, text) in [
+            (
+                Content::Csv { series: None },
+                "metric,__name__,timestamp,value\ncpu,a,1,2",
+            ),
+            (Content::Csv { series }, "timestamp,value\n1,2"),
+            (Content::JsonLines, json),
+            (
+                Content::Influx(Precision::Milliseconds),
+                "cpu,__name__=a value=2 1",
+            ),
+        ] {
+            let mut parser = Parser::new(content);
+            let mut rows = Vec::new();
+            let results = text.lines().map(|line| parser.read(line, &mut rows));
+            let error = results.last().unwrap().unwrap_err();
+            assert!(error.contains("__name__ is reserved"), "{error}");
+        }
     }
 }

@@ -28,6 +28,10 @@ A series is a metric name with optional labels, such as `cpu.usage` or
 spaces, and `"` and `\` are written as `\"` and `\\`. The same metric with other labels, or without
 any, is a different series. `RANGE` reads exactly the series it names.
 
+The label `__name__` is reserved, because it stands for the name of the metric in Prometheus. Nova refuses to write to a
+series that has it, however the write arrives, and `nova-cli` doesn't import such points. Databases from before this rule
+still open, and all commands that read still find these series.
+
 ## Queries
 
 `QUERY` selects every series of a metric, or those that match conditions on their labels:
@@ -215,7 +219,7 @@ identifier that a client can match on without parsing the human-readable message
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
 | `INVALID_ARGUMENT` | A Redis client sent several words as one argument; nothing was carried out. [What an argument can be](REDIS.md#commands) |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
-| `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
+| `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many, or a write has the label `__name__`, which is [reserved](#commands) |
 | `INVALID_NAME` | A name in quotes isn't written correctly |
 | `INVALID_NUMBER` | A timestamp, value, or count couldn't be parsed |
 | `INVALID_RANGE` | `start` was greater than `end` |
@@ -227,6 +231,7 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
+| `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`status_listen`](OPERATIONS.md#monitoring) has an address for HTTP |

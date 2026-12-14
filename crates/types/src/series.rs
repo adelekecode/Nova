@@ -10,6 +10,9 @@ pub const MAX_LABEL_NAME_BYTES: usize = 64;
 pub const MAX_LABEL_VALUE_BYTES: usize = 255;
 /// Maximum number of labels on one series.
 pub const MAX_LABELS: usize = 32;
+/// The label that stands for the metric name in Prometheus, so new points can't have it. Databases from before
+/// this rule can, so only writes are checked.
+pub const RESERVED_LABEL: &str = "__name__";
 
 /// Identifies a series inside one database. Identifiers are never reused.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -26,6 +29,8 @@ pub enum InvalidLabels {
     Duplicate,
     /// There are more than [`MAX_LABELS`] labels.
     TooMany,
+    /// A series to write has a label called [`RESERVED_LABEL`].
+    Reserved,
 }
 
 impl fmt::Display for InvalidLabels {
@@ -35,6 +40,9 @@ impl fmt::Display for InvalidLabels {
             Self::Value => "invalid label value",
             Self::Duplicate => "duplicate label name",
             Self::TooMany => "too many labels",
+            Self::Reserved => {
+                "the label name __name__ is reserved, because it stands for the name of the metric in Prometheus"
+            }
         })
     }
 }
@@ -87,6 +95,18 @@ impl LabelSet {
             .binary_search_by(|(candidate, _)| candidate.as_str().cmp(name))
             .ok()
             .map(|index| self.0[index].1.as_str())
+    }
+
+    /// Checks whether points can be written to a series with these labels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLabels::Reserved`] if one is called [`RESERVED_LABEL`].
+    pub fn check_writable(&self) -> Result<(), InvalidLabels> {
+        match self.get(RESERVED_LABEL) {
+            Some(_) => Err(InvalidLabels::Reserved),
+            None => Ok(()),
+        }
     }
 
     /// Returns the labels in ascending name order.

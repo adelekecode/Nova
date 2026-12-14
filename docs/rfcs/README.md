@@ -26,3 +26,4 @@ Copy [the template](template.md) to the next number.
 - [0009: Redis clients](0009-redis-clients.md)
 - [0010: Passwords and encryption](0010-passwords-and-encryption.md)
 - [0011: Seeing what a database contains](0011-listing-names.md)
+- [0012: Full and slow disks](0012-full-and-slow-disks.md)

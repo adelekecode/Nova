@@ -12,8 +12,13 @@ Nova speaks the protocol of Redis, so you use the Redis client that your languag
 These are the versions that we test. [REDIS.md](../docs/REDIS.md) describes every command, and what is different
 from Redis.
 
-For Python, there is also a [small package of our own](python/package/README.md) on top of redis-py. It writes points in
-batches, keeps them while the server is away, and reads the answers to `QUERY`. It isn't published yet.
+There are also packages of our own. They write points in batches, keep them while the server is away, and read the answers to
+`QUERY`. They aren't published yet.
+
+| Language | Package |
+| --- | --- |
+| TypeScript and JavaScript | [With words of its own](typescript/package/README.md), so you don't have to know any command of Nova or Redis |
+| Python | [A small one](python/package/README.md) on top of redis-py |
 
 Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol.
 
@@ -28,7 +33,7 @@ Run it yourself from the root of the repository:
 
 ```bash
 cargo build -p nova-server
-python3 clients/check.py python python/package
+python3 clients/check.py python python/package typescript/package
 ```
 
 Before that, fetch what the language needs:
@@ -37,8 +42,10 @@ Before that, fetch what the language needs:
 | --- | --- | --- |
 | `python`, `python/package` | Python 3.11 | `pip install -r clients/python/requirements.txt` |
 | `typescript` | Node.js 22.18 | `npm ci --prefix clients/typescript` |
+| `typescript/package` | Node.js 22.18 | `npm ci --prefix clients/typescript/package` |
 | `go` | Go 1.26 | nothing to do |
 | `java` | Java 17 and Maven | `mvn -f clients/java dependency:build-classpath` |
 
 To add a check, add its name to `checks.txt` and the check to all four programs. A program that lacks one fails. Our own
-package has [its own list](python/package/checks.txt), and tests that need no server in `python/package/tests`.
+packages have their own lists, for [Python](python/package/checks.txt) and [Node.js](typescript/package/checks.txt), and tests that
+need no server in `python/package/tests` and `typescript/package/tests`.

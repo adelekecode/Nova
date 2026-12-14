@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -43,7 +43,7 @@ fn parse_name(name: &str) -> Option<u64> {
 }
 
 /// Returns the numbers of all logs in ascending order, including those that are no longer needed.
-fn list(directory: &Path) -> Result<Vec<u64>, WalError> {
+fn list(directory: &Path) -> io::Result<Vec<u64>> {
     let mut numbers = Vec::new();
     for entry in fs::read_dir(directory)? {
         numbers.extend(entry?.file_name().to_str().and_then(parse_name));
@@ -52,13 +52,27 @@ fn list(directory: &Path) -> Result<Vec<u64>, WalError> {
     Ok(numbers)
 }
 
+/// Returns the size of all logs, including those that are no longer needed.
+pub fn total_bytes(directory: &Path) -> io::Result<u64> {
+    let mut total = 0;
+    for number in list(directory)? {
+        match fs::metadata(path(directory, number)) {
+            Ok(metadata) => total += metadata.len(),
+            // It was deleted in the meantime.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
 /// Returns the logs from `first_log` on, in order. Only a new database has none.
 ///
 /// # Errors
 ///
 /// Returns [`EngineError::MissingLog`] if there is a gap, since writes were then lost.
 pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineError> {
-    let numbers = list(directory)?;
+    let numbers = list(directory).map_err(WalError::from)?;
     let live: Vec<_> = numbers
         .into_iter()
         .filter(|&number| number >= first_log)

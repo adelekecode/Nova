@@ -13,6 +13,8 @@ Nova has not had a release yet.
   times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
+- Settings that count bytes can have a unit, such as `1GiB`, and paths can start with `~/`.
+  [What they mean](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
@@ -31,6 +33,10 @@ Nova has not had a release yet.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - [A small package for Python](clients/python/package/README.md) on top of redis-py. It writes points in batches, keeps them
   while the server is away, and reads the answers to `QUERY`, `RANGE`, `LIST`, and `RETENTION`. It isn't published yet.
+- [A package for Node.js](clients/typescript/package/README.md), for which nobody needs to know a command of Nova or Redis:
+  `await nova.write("temperature", { room: "kitchen" }, 21.5)` and
+  `await nova.query("temperature").last("24h").average().every("1h")`. It writes in batches, keeps points while the server is away,
+  and hands back those that couldn't be stored. It isn't published yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
   into batches, has time limits, logs in with a password, and connects again after a restart. A write that may
   have been stored already is only repeated if you allow it.
@@ -52,6 +58,11 @@ Nova has not had a release yet.
 - `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
   share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
   loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
+- Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
+  Both are less on small disks. Reads go on, and Nova can still delete expired data then. If a server has that little
+  space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and
+  `warn_free_disk_bytes` the warning. [What to do then](docs/OPERATIONS.md#disk-space)
+- Writes that fail because the disk is full get the error `DISK_FULL` instead of `IO`.
 - `status_listen` sets an address that answers HTTP requests for `/health`, `/ready`, `/metrics`, and
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
@@ -112,6 +123,10 @@ Nova has not had a release yet.
 - Settings are checked before the server opens the database. It names every one that can't work, such as
   `max_connections = 0`, where it is set, and what it can be. Numbers that are probably a mistake, and environment
   variables that start with `NOVA_` but have no effect, lead to a warning in the log. Names and defaults stay the same.
+- A limit of 0, such as `max_series = 0`, stops the server at the start. It never meant that there is no limit, but that
+  everything is refused. To refuse new series but keep the others, set `max_series` to 1.
+- Writes to a series with a label called `__name__` are refused, because Prometheus uses it for the name of the metric.
+  Such series that exist already can still be read. [What is reserved](docs/COMMANDS.md#commands)
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.

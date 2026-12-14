@@ -5,13 +5,14 @@
 //! commands that work today depend on them.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow, ensure};
 use clap::{Arg, ArgAction, ArgMatches, Command, parser::ValueSource, value_parser};
 use nova_engine::{Durability, EngineOptions};
 use nova_types::Retention;
@@ -116,6 +117,20 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.expiry_delay,
         ),
         setting(
+            "warn_free_disk_bytes",
+            "Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most \
+             15% of the disk",
+            |config| &mut config.engine.disk.warn_free_bytes,
+        )
+        .in_bytes(),
+        setting(
+            "min_free_disk_bytes",
+            "Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is \
+             512 MiB, but at most 5% of the disk",
+            |config| &mut config.engine.disk.min_free_bytes,
+        )
+        .in_bytes(),
+        setting(
             "max_connections",
             "Maximum number of concurrently active TCP connections",
             |config| &mut config.limits.max_connections,
@@ -126,6 +141,7 @@ fn settings() -> Vec<Setting> {
             "Maximum accepted request line length, in bytes",
             |config| &mut config.limits.max_request_bytes,
         )
+        .in_bytes()
         // The shortest request is PING with the end of its line.
         .at_least(5)
         .unwise_below(8_192, "clients such as nova-cli send requests with up to 8192 bytes"),
@@ -141,79 +157,83 @@ fn settings() -> Vec<Setting> {
             "Maximum number of series. Writes that would create more are refused",
             |config| &mut config.engine.limits.series.series,
         )
-        .unwise_below(1, "writes to new series are refused"),
+        .at_least(1),
         setting(
             "max_series_per_metric",
             "Maximum number of series with the same metric name",
             |config| &mut config.engine.limits.series.series_per_metric,
         )
-        .unwise_below(1, "writes to new series are refused"),
+        .at_least(1),
         setting(
             "max_values_per_label",
             "Maximum number of distinct values of one label name",
             |config| &mut config.engine.limits.series.values_per_label,
         )
-        .unwise_below(1, "writes to new series with labels are refused"),
+        .at_least(1),
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
              is reached",
             |config| &mut config.engine.limits.memory.total_bytes,
         )
+        .in_bytes()
+        .at_least(1)
         .unwise_below(16 << 20, "writes can be refused because there is no room for them"),
         setting(
             "max_segment_points",
             "Points after which a memory segment moves to disk",
             |config| &mut config.engine.limits.memory.segment_points,
         )
+        .at_least(1)
         .unwise_below(1_000, "this makes many small files"),
         setting(
             "max_segment_bytes",
             "Bytes after which a memory segment moves to disk",
             |config| &mut config.engine.limits.memory.segment_bytes,
         )
+        .in_bytes()
+        .at_least(1)
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait",
             |config| &mut config.limits.max_concurrent_queries,
         )
-        .unwise_below(1, "one query runs at once anyway"),
+        .at_least(1),
         setting(
             "max_query_series",
             "Maximum number of series one query can select",
             |config| &mut config.limits.query.max_series,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_scanned_points",
             "Maximum number of points one query can read",
             |config| &mut config.limits.query.max_points_scanned,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_result_points",
             "Maximum number of points one query can return",
             |config| &mut config.limits.query.max_result_points,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_memory_bytes",
             "Approximate bytes of memory one query can use",
             |config| &mut config.limits.query.max_memory_bytes,
         )
-        .unwise_below(1, NO_QUERIES),
+        .in_bytes()
+        .at_least(1),
         setting(
             "query_timeout_ms",
             "Maximum time one query can run, and the maximum time it can wait to start, in milliseconds",
             |config| &mut config.limits.query.timeout,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
 }
-
-const NO_QUERIES: &str = "every query that finds something is refused";
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
@@ -238,7 +258,9 @@ struct Setting {
     least: u64,
     /// Numbers below this can work, but probably not as intended. Says what happens.
     unwise: Option<(u64, &'static str)>,
-    /// Whether the option can also follow a subcommand.
+    /// Whether the number counts bytes, so that it can have a unit.
+    is_size: bool,
+    /// Whether the option can also follow every subcommand, and not only [`CHECK_CONFIG`].
     is_global: bool,
 }
 
@@ -254,6 +276,7 @@ fn setting<T: Value>(
         field: Box::new(field),
         least: 0,
         unwise: None,
+        is_size: false,
         is_global: false,
     }
 }
@@ -266,6 +289,12 @@ impl Setting {
 
     const fn unwise_below(mut self, number: u64, effect: &'static str) -> Self {
         self.unwise = Some((number, effect));
+        self
+    }
+
+    /// Lets the number have a unit of [`UNITS`].
+    const fn in_bytes(mut self) -> Self {
+        self.is_size = true;
         self
     }
 
@@ -284,11 +313,26 @@ impl Setting {
 
     /// Says what the setting can be.
     fn values(&self) -> String {
-        match (self.field.kind(), self.least) {
-            (Kind::Switch, _) => "true or false".to_owned(),
-            (Kind::Text(values), _) => values.to_owned(),
+        let number = match (self.field.kind(), self.least) {
+            (Kind::Switch, _) => return "true or false".to_owned(),
+            (Kind::Text(values), _) => return values.to_owned(),
             (Kind::Number, 0) => "a whole number".to_owned(),
             (Kind::Number, least) => format!("a whole number of at least {least}"),
+        };
+        if self.is_size {
+            format!("{number}, also with a unit: KiB, MiB, GiB, KB, MB, or GB")
+        } else {
+            number
+        }
+    }
+
+    /// Sets the value, or returns `None` if the text has none that is possible.
+    fn set(&self, config: &mut ServerConfig, text: &OsStr) -> Option<()> {
+        if self.is_size {
+            let bytes = without_unit(text.to_str()?)?;
+            self.field.set(config, OsStr::new(&*bytes))
+        } else {
+            self.field.set(config, text)
         }
     }
 
@@ -305,6 +349,30 @@ impl Setting {
                 .value_parser(value_parser!(OsString))
         }
     }
+}
+
+/// Units of sizes and their bytes. The names follow the standard, so 1 GB is less than 1 GiB.
+const UNITS: [(&str, u64); 6] = [
+    ("KiB", 1 << 10),
+    ("MiB", 1 << 20),
+    ("GiB", 1 << 30),
+    ("KB", 1_000),
+    ("MB", 1_000_000),
+    ("GB", 1_000_000_000),
+];
+
+/// Turns a size with a unit, such as `64 MiB`, into a number of bytes. Text without a unit stays as it is.
+fn without_unit(text: &str) -> Option<Cow<'_, str>> {
+    let Some(start) = text.find(|letter: char| letter.is_ascii_alphabetic()) else {
+        return Some(text.into());
+    };
+    let (number, unit) = text.split_at(start);
+    let number: u64 = number.strip_suffix(' ').unwrap_or(number).parse().ok()?;
+    // Nobody means bits here, so the case doesn't matter.
+    let (_, bytes) = UNITS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(unit))?;
+    Some(number.checked_mul(*bytes)?.to_string().into())
 }
 
 /// A place for the value of a setting.
@@ -458,14 +526,57 @@ impl<T: Value> Value for Option<T> {
     }
 
     fn show(&self) -> String {
-        self.as_ref().map_or_else(|| "not set".to_owned(), T::show)
+        // Numbers that aren't set are chosen by Nova.
+        let unset = match T::KIND {
+            Kind::Number => "automatic",
+            Kind::Text(_) | Kind::Switch => "not set",
+        };
+        self.as_ref().map_or_else(|| unset.to_owned(), T::show)
     }
 }
+
+/// The subcommand that takes every option too, because whoever runs it adds its name to a command that works.
+const CHECK_CONFIG: &str = "check-config";
 
 /// Adds an option for each setting to a program. [`load_config`] reads them.
 #[must_use]
 pub fn add_options(program: Command) -> Command {
-    program.args(settings().iter().map(Setting::argument))
+    let settings = settings();
+    program
+        .args(settings.iter().map(Setting::argument))
+        .mut_subcommands(|subcommand| {
+            if subcommand.get_name() != CHECK_CONFIG {
+                return subcommand;
+            }
+            // It has the others already.
+            let options = settings.iter().filter(|setting| !setting.is_global);
+            subcommand.args(options.map(Setting::argument))
+        })
+}
+
+/// Turns `~` at the start of a path into the home directory. The shell does so too, but not in files, and not in
+/// every option.
+fn expand_home(
+    path: PathBuf,
+    variables: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf, &'static str> {
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path);
+    };
+    // Earlier versions of Nova created such a directory, and using another one now would look like lost data.
+    if path.symlink_metadata().is_ok() {
+        return Err(
+            "starts with ~, which stands for the home directory, but this path also exists in a directory with the \
+             name ~. Write ./~ if you mean that one, and otherwise rename it",
+        );
+    }
+    variables
+        .get(OsStr::new("HOME"))
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .or_else(std::env::home_dir)
+        .map(|home| home.join(rest))
+        .ok_or("starts with ~, but there is no home directory. Write the whole path")
 }
 
 /// Loads the configuration. Options win over environment variables, which win over the file, which wins over
@@ -482,8 +593,10 @@ pub fn load_config(
 ) -> anyhow::Result<(ServerConfig, Vec<String>)> {
     let mut loader = Loader::default();
     if let Some(path) = file {
+        let path = expand_home(path.to_owned(), variables)
+            .map_err(|problem| anyhow!("the path of the config file {problem}"))?;
         loader
-            .read_file(path)
+            .read_file(&path)
             .with_context(|| format!("can't use the config file {}", path.display()))?;
     }
     let settings = settings();
@@ -493,10 +606,18 @@ pub fn load_config(
             loader.set(setting, Some(text), variable);
         }
     }
+    let after_subcommand = options
+        .subcommand()
+        .and_then(|(name, options)| (name == CHECK_CONFIG).then_some(options));
     for setting in &settings {
-        if options.value_source(setting.name) != Some(ValueSource::CommandLine) {
+        // The last one counts, as it does for options that can follow every subcommand.
+        let Some(options) = after_subcommand
+            .into_iter()
+            .chain([options])
+            .find(|options| options.value_source(setting.name) == Some(ValueSource::CommandLine))
+        else {
             continue;
-        }
+        };
         let text = match setting.field.kind() {
             Kind::Switch => Some(OsStr::new("true")),
             Kind::Number | Kind::Text(_) => options
@@ -505,7 +626,9 @@ pub fn load_config(
         };
         loader.set(setting, text, setting.option());
     }
+    loader.expand_paths(variables);
     loader.check_numbers(&settings);
+    loader.check_disk_limits();
     loader.find_unknown(&settings, variables);
     ensure!(loader.problems.is_empty(), loader.problems.join("\n"));
     Ok((loader.config, loader.warnings))
@@ -551,6 +674,7 @@ impl Loader {
             };
             let text = match (setting.field.kind(), value.get_ref()) {
                 (Kind::Text(_), DeValue::String(text)) => Some(text.to_string()),
+                (Kind::Number, DeValue::String(text)) if setting.is_size => Some(text.to_string()),
                 (Kind::Switch, DeValue::Boolean(value)) => Some(value.to_string()),
                 (Kind::Number, DeValue::Integer(number)) => {
                     let number = u64::from_str_radix(number.as_str(), number.radix());
@@ -567,13 +691,28 @@ impl Loader {
     /// Sets a setting, or remembers that the place has no possible value for it.
     fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
         if text
-            .and_then(|text| setting.field.set(&mut self.config, text))
+            .and_then(|text| setting.set(&mut self.config, text))
             .is_none()
         {
             let values = setting.values();
             self.problems.push(format!("{origin} must be {values}"));
         }
         self.origins.insert(setting.name, origin);
+    }
+
+    /// Replaces `~` in the paths that are used in the end.
+    fn expand_paths(&mut self, variables: &BTreeMap<OsString, OsString>) {
+        let mut expand = |name, path: &mut PathBuf| match expand_home(path.clone(), variables) {
+            Ok(expanded) => *path = expanded,
+            Err(problem) => {
+                let origin = self.origins.get(name).map_or(name, String::as_str);
+                self.problems.push(format!("{origin} {problem}"));
+            }
+        };
+        expand("data_dir", &mut self.config.data_dir);
+        if let Some(path) = &mut self.config.password_file {
+            expand("password_file", path);
+        }
     }
 
     /// Checks the numbers that are used in the end. Others don't matter.
@@ -594,6 +733,19 @@ impl Loader {
                 self.warnings
                     .push(format!("{origin} is very low: {effect}"));
             }
+        }
+    }
+
+    /// The warning about the disk must not come second.
+    fn check_disk_limits(&mut self) {
+        if let (false, Some(warn), Some(min)) = (
+            self.config.engine.disk.are_ordered(),
+            self.origins.get("warn_free_disk_bytes"),
+            self.origins.get("min_free_disk_bytes"),
+        ) {
+            self.problems.push(format!(
+                "{warn} must be at least as large as {min}, or 0 for no warning"
+            ));
         }
     }
 

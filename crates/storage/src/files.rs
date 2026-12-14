@@ -113,6 +113,45 @@ pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
     sync::parent(path).map_err(|error| StorageError::io(path, error))
 }
 
+/// How much space a disk has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiskSpace {
+    /// Bytes that this process can still write, without what the system keeps for its administrator.
+    pub free_bytes: u64,
+    /// Size of the whole disk.
+    pub size_bytes: u64,
+}
+
+/// Finds out how much space is left on the disk with a file or directory.
+///
+/// # Errors
+///
+/// Returns an error if the path doesn't exist or the disk doesn't answer.
+#[cfg(unix)]
+pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
+    #[cfg(target_vendor = "apple")]
+    let (block, free, size) = {
+        // The function for other systems counts blocks in 32 bits here, which is wrong from 16 TiB on.
+        let found = rustix::fs::statfs(path)?;
+        (u64::from(found.f_bsize), found.f_bavail, found.f_blocks)
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let (block, free, size) = {
+        let found = rustix::fs::statvfs(path)?;
+        (found.f_frsize, found.f_bavail, found.f_blocks)
+    };
+    Ok(DiskSpace {
+        free_bytes: block.saturating_mul(free),
+        size_bytes: block.saturating_mul(size),
+    })
+}
+
+/// Always returns an error of the kind [`io::ErrorKind::Unsupported`], since there is no way to look.
+#[cfg(not(unix))]
+pub fn disk_space(_: &Path) -> io::Result<DiskSpace> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -142,7 +181,16 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{copy, keep_original};
+    use super::{copy, disk_space, keep_original};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_has_a_size_and_less_free_space() {
+        let directory = tempdir().unwrap();
+        let space = disk_space(directory.path()).unwrap();
+        assert!(space.free_bytes > 0 && space.free_bytes < space.size_bytes);
+        assert!(disk_space(&directory.path().join("missing")).is_err());
+    }
 
     #[test]
     fn originals_are_kept_under_names_that_are_free() {

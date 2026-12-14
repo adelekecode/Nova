@@ -65,7 +65,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | --- | --- | --- |
 | **Keys** | Any bytes | The name of a series: a metric of up to 255 letters, digits, `_`, `-`, `.`, and `:`, which can have labels, as in `cpu{host="a"}` |
 | **Order of labels in a key** | | Makes no difference. Answers show them sorted by name |
-| **Labels** | From `LABELS` | Those from `LABELS`, and those in the key. `FILTER` finds both, and `WITHLABELS` shows both. A name can only be used once for a series, and values can't be empty |
+| **Labels** | From `LABELS` | Those from `LABELS`, and those in the key. `FILTER` finds both, and `WITHLABELS` shows both. A name can only be used once for a series, values can't be empty, and the name `__name__` is [reserved](COMMANDS.md#commands) |
 | **Another value for the same time** | Refused, unless `DUPLICATE_POLICY` says otherwise | Always replaces the value, as with `LAST`. Any other policy is refused |
 | **`RETENTION`** | Counts back from the newest point of the series | Counts back from the present time. Older points are hidden at once and deleted later. 0 means forever |
 | **Default retention** | Forever, with the usual settings | The [setting or rule](COMMANDS.md#retention) that applies to the series. `RETENTION` of the series comes before both |

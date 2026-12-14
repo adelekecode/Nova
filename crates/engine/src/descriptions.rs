@@ -18,7 +18,7 @@ use std::{
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
     Counted, InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
-    MatchKind, MetricName, NameKind, Retention, Selector, SeriesKey,
+    MatchKind, MetricName, NameKind, RESERVED_LABEL, Retention, Selector, SeriesKey,
 };
 use tracing::warn;
 
@@ -41,10 +41,14 @@ impl Description {
         if self.labels.len() > MAX_LABELS {
             return Err(InvalidLabels::TooMany);
         }
+        series.labels.check_writable()?;
         let mut names = HashSet::new();
         for (name, value) in &self.labels {
             if !is_text(name, MAX_LABEL_NAME_BYTES) {
                 return Err(InvalidLabels::Name);
+            }
+            if name == RESERVED_LABEL {
+                return Err(InvalidLabels::Reserved);
             }
             if !is_text(value, MAX_LABEL_VALUE_BYTES) {
                 return Err(InvalidLabels::Value);
@@ -235,7 +239,7 @@ impl Descriptions {
             sizes.push(series.len());
             for (series, description) in series {
                 let result = if let Err(error) = description.validate(&series) {
-                    Err(EngineError::InvalidDescription(error))
+                    Err(EngineError::InvalidLabels(error))
                 } else if names.contains(&series)
                     || self.get(&series).is_some()
                     || has_points(&series)

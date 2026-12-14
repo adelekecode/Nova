@@ -82,6 +82,9 @@ warmest 25
 error ERR TSDB: the key does not exist
 ```
 
+If you don't want to think about commands at all, there is also a [package of our own](package/README.md). It needs no knowledge of
+Redis, writes in batches, and keeps points while the server is away.
+
 ## Good to know
 
 - **Don't use `multi()` with `exec()`.** Nova has no transactions. `Promise.all`, as above, or `multi()` with

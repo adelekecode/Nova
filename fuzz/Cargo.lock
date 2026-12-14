@@ -184,6 +184,7 @@ dependencies = [
  "nova-compression",
  "nova-types",
  "nova-wal",
+ "rustix",
  "thiserror",
 ]
 

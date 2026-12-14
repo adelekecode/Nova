@@ -19,7 +19,9 @@ use nova_types::SeriesKey;
 use tracing::{debug, warn};
 
 use crate::{
-    EngineError, Shared, logs,
+    EngineError, Shared,
+    disk::DiskWatch,
+    logs,
     memory::{self, Sealed},
     merge_policy::{FINISHED_BYTES, next_merge},
     removal_policy::Plan,
@@ -35,6 +37,12 @@ const FIRST_RETRY: Duration = if cfg!(test) {
 const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
 /// Merging can wait. On a full disk, every attempt briefly takes up space that writes need.
 const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
+/// How long to wait before looking again whether there is room on the disk for a merge.
+const ROOM_PERIOD: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(60)
+};
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
 /// How often to look for expired points.
@@ -79,6 +87,9 @@ pub enum Stage {
     /// A series that is about to be created has no points yet.
     #[cfg(test)]
     Describe,
+    /// A step starts that can use the space that is kept for it.
+    #[cfg(test)]
+    SpaceNeeded,
 }
 
 /// What writers and the background thread tell each other.
@@ -312,6 +323,10 @@ pub struct Checkpointer {
     merge_retry: Retry,
     /// When to try merging again after a failure.
     merge_at: Option<Instant>,
+    /// Whether something wasn't merged or written again, because the disk has too little space for that.
+    is_waiting_for_room: bool,
+    /// Whether segments were deleted since the last attempt to move points to disk.
+    has_made_room: bool,
     /// When to look for expired points next.
     expiry_at: Instant,
     settling: Settling,
@@ -338,6 +353,8 @@ impl Checkpointer {
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
+            is_waiting_for_room: false,
+            has_made_room: false,
             expiry_at: Instant::now(),
             settling,
             memory_since: None,
@@ -354,9 +371,13 @@ impl Checkpointer {
         while shared.signals.wait_for_work(self.next_wait()) {
             let is_merge_due = self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
+            self.keep_reserve();
             // Also after a failure. Deleting expired segments can make the room that was missing.
             if is_merge_due {
                 self.try_merge();
+            }
+            if self.is_failing() && self.has_made_room {
+                self.try_checkpoint();
             }
         }
     }
@@ -380,6 +401,7 @@ impl Checkpointer {
 
     /// Moves sealed segments to disk. Returns whether that succeeded.
     fn try_checkpoint(&mut self) -> bool {
+        self.has_made_room = false;
         let result = self.checkpoint();
         if let Err(error) = &result {
             let retry = self.checkpoint_retry.fail();
@@ -398,6 +420,7 @@ impl Checkpointer {
     /// Removes expired points, and merges segments until there are few enough. A failure never affects
     /// writes. While points can't be moved to disk, this only deletes segments that have expired as a whole.
     fn try_merge(&mut self) {
+        self.is_waiting_for_room = false;
         // An earlier attempt may have stopped before this.
         let result = self.use_merged().and_then(|()| self.merge_segments());
         if let Err(error) = result {
@@ -409,8 +432,31 @@ impl Checkpointer {
         } else if !self.is_failing() {
             self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
-            self.merge_at = None;
+            let is_waiting = self.is_waiting_for_room;
+            self.merge_at = is_waiting.then(|| Instant::now() + ROOM_PERIOD);
         }
+        self.shared.lock_failures().is_waiting_for_room = self.is_waiting_for_room;
+    }
+
+    /// Keeps space for this thread while the disk still has some. If that fails, it is tried again when there
+    /// is something else to do.
+    fn keep_reserve(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let bytes = shared.disk.as_ref().and_then(DiskWatch::reserve_bytes);
+        let Some(bytes) = bytes.filter(|_| !self.is_failing() && !shared.reserve.exists()) else {
+            return;
+        };
+        if let Err(error) = shared.reserve.fill(bytes, || self.let_checkpoint_run()) {
+            debug!(%error, "failed to keep space on the disk for later");
+        }
+    }
+
+    /// Returns whether the disk has room for a segment made from others.
+    fn has_room_for(&mut self, inputs: &[Arc<DiskSegment>]) -> bool {
+        let bytes = inputs.iter().map(|segment| segment.file_bytes()).sum();
+        let has_room = self.shared.has_room_for_file(bytes);
+        self.is_waiting_for_room |= !has_room;
+        has_room
     }
 
     /// Moves every sealed segment to disk, oldest first.
@@ -442,6 +488,14 @@ impl Checkpointer {
 
     /// Writes a segment, or returns `None` if the engine closes in the meantime.
     fn write_segment(&mut self, sealed: &Sealed) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        shared.with_reserve(|| self.try_to_write_segment(sealed))
+    }
+
+    fn try_to_write_segment(
+        &mut self,
+        sealed: &Sealed,
+    ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
         let started = Instant::now();
         let waited = started.duration_since(sealed.since);
         let segment = &sealed.segment;
@@ -488,12 +542,15 @@ impl Checkpointer {
     /// Makes complete segments live, then removes the logs they replace.
     fn commit(&mut self) -> Result<(), EngineError> {
         if self.first_log > self.store.first_log() {
-            self.store.commit(&self.uncommitted, self.first_log)?;
+            let shared = Arc::clone(&self.shared);
+            let (segments, first_log) = (&self.uncommitted, self.first_log);
+            shared.with_reserve(|| Ok(self.store.commit(segments, first_log)?))?;
             self.uncommitted.clear();
             self.shared.reach(Stage::ManifestCommitted)?;
         }
         while self.oldest_log < self.store.first_log() {
-            logs::remove(&self.shared.directory, self.oldest_log)?;
+            let remove = || logs::remove(&self.shared.directory, self.oldest_log);
+            self.shared.with_reserve(|| Ok(remove()?))?;
             self.oldest_log += 1;
             self.shared.reach(Stage::LogRemoved)?;
         }
@@ -511,7 +568,7 @@ impl Checkpointer {
         if settled < self.shared.expiry_delay || !rules.can_expire() {
             return None;
         }
-        let newest = self.shared.read_memory().newest()?;
+        let newest = self.shared.newest()?;
         Some(Cutoffs::new(rules, now.wall.min(newest)))
     }
 
@@ -565,6 +622,11 @@ impl Checkpointer {
             };
             let input = Arc::clone(&segments[position]);
             let path = input.path().to_owned();
+            if !self.has_room_for(std::slice::from_ref(&input)) {
+                // A smaller one may fit.
+                blocked.insert(path);
+                continue;
+            }
             let keep = Keep {
                 cutoffs: Some(plan.cutoffs().clone()),
                 // None of them is in the way, which is how this one was chosen.
@@ -636,6 +698,7 @@ impl Checkpointer {
                 }
                 removed = Err(error);
             }
+            self.keep_reserve();
             let sizes = self.store.segments().iter().map(|segment| {
                 let is_damaged = self.damaged.contains(segment.path());
                 // This keeps it and the segments on either side of it apart.
@@ -646,7 +709,11 @@ impl Checkpointer {
                 }
             });
             let next = next_merge(&sizes.collect::<Vec<_>>());
-            let Some(range) = next.filter(|_| !self.is_failing()) else {
+            let inputs = next
+                .clone()
+                .map(|range| self.store.segments()[range].to_vec());
+            let is_possible = |inputs: &Vec<_>| !self.is_failing() && self.has_room_for(inputs);
+            let Some((range, inputs)) = next.zip(inputs.filter(is_possible)) else {
                 if removed.is_err() {
                     // The next attempt after a failure includes this.
                     self.expiry_at = Instant::now();
@@ -657,7 +724,6 @@ impl Checkpointer {
                 cutoffs: self.removable(),
                 older: self.store.segments()[..range.start].to_vec(),
             };
-            let inputs = self.store.segments()[range].to_vec();
             if !self.merge_or_skip(inputs, &keep)? {
                 return Ok(());
             }
@@ -690,8 +756,8 @@ impl Checkpointer {
         }
     }
 
-    /// Writes the points of several segments to a new one. Gives up and returns `None` if the engine
-    /// closes, or if points cannot be moved from memory to disk in the meantime.
+    /// Writes the points of several segments to a new one. Gives up and returns `None` if the engine closes, if
+    /// points cannot be moved from memory to disk in the meantime, or if the disk fills up.
     fn merge(
         &mut self,
         inputs: Vec<Arc<DiskSegment>>,
@@ -702,7 +768,7 @@ impl Checkpointer {
         while merge.step(|key| keep.from(key))? {
             self.shared.reach(Stage::Merging)?;
             // The new segments follow all inputs, so the merge can go on afterwards.
-            if !self.let_checkpoint_run() {
+            if !self.let_checkpoint_run() || !self.has_room_for(&[]) {
                 return Ok(None);
             }
         }
@@ -757,6 +823,7 @@ impl Checkpointer {
                 return Err(error.into());
             }
         }
+        self.has_made_room |= merged.segment.is_none();
         self.shared
             .write_memory()
             .replace_disk_segments(&merged.inputs, merged.segment.clone());
@@ -782,12 +849,12 @@ impl Checkpointer {
                     // The new manifest can be in place although it isn't certain to stay. If the process
                     // ended before the next attempt, a longer limit would come too late. If this fails
                     // too, the next attempt repeats it.
-                    let _ = self.store.abandon(None);
+                    let _ = shared.with_reserve(|| Ok(self.store.abandon(None)?));
                 }
                 return replaced.map(|()| true);
             }
             debug!("gave up removing points because the rules or the clock were changed");
-            self.store.abandon(merged.segment.as_ref())?;
+            shared.with_reserve(|| Ok(self.store.abandon(merged.segment.as_ref())?))?;
             return Ok(false);
         }
         self.replace_inputs(merged)?;
@@ -795,11 +862,14 @@ impl Checkpointer {
     }
 
     fn replace_inputs(&mut self, merged: &Merged) -> Result<(), EngineError> {
-        match &merged.segment {
-            Some(segment) => self.store.replace(&merged.inputs, segment)?,
-            None => self.store.remove(&merged.inputs)?,
-        }
-        Ok(())
+        let shared = Arc::clone(&self.shared);
+        shared.with_reserve(|| {
+            match &merged.segment {
+                Some(segment) => self.store.replace(&merged.inputs, segment)?,
+                None => self.store.remove(&merged.inputs)?,
+            }
+            Ok(())
+        })
     }
 
     /// Removes those series of some replaced segments from the index that have no points anymore.
@@ -1049,8 +1119,8 @@ pub mod tests {
             let (images, current) = (Arc::clone(&images), Arc::clone(&current));
             let path = directory.path().to_owned();
             hook(move |stage| {
-                // The write isn't in the log yet, so there is nothing new to recover.
-                if stage == Stage::Append {
+                // Nothing has happened yet that isn't in an earlier image.
+                if matches!(stage, Stage::Append | Stage::SpaceNeeded) {
                     return Ok(());
                 }
                 let operation = *current.lock().unwrap();
@@ -1449,7 +1519,7 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated | Stage::Append | Stage::Describe => Ok(()),
+            Stage::LogCreated | Stage::SpaceNeeded | Stage::Append | Stage::Describe => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();

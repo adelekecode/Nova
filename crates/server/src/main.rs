@@ -36,7 +36,7 @@ enum Command {
     /// Check the settings without starting the server.
     ///
     /// This does everything that the server does before it opens the database, so run it with the same file,
-    /// environment, options, and user. Put options that aren't listed here before `check-config`. It doesn't look at
+    /// environment, options, and user. Options can be before or after `check-config`. It doesn't look at
     /// the database or at whether the addresses are in use.
     /// Exits with 0 if the settings are valid, even if there are warnings, and with 1 if not.
     CheckConfig,

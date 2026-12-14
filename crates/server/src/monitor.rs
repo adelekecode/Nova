@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use nova_engine::{Durability, Engine, EngineMetrics, EngineStatus};
+use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
@@ -103,8 +103,8 @@ impl Monitor {
 
     /// Fails unless the server accepts commands.
     ///
-    /// A full disk doesn't count. Reads still work then, and without writes nothing would show that
-    /// there is space again.
+    /// A full disk doesn't count. Reads still work then, and clients that stopped writing wouldn't find out
+    /// when there is space again.
     pub(crate) fn readiness(&self) -> Result<(), &'static str> {
         match *self.lock_phase() {
             Phase::Starting => return Err("starting"),
@@ -176,6 +176,13 @@ impl Monitor {
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
             line("segment_file_bytes", &status.disk_bytes);
+            if let Some(disk) = &status.disk {
+                line("log_file_bytes", &disk.log_bytes);
+                line(
+                    "disk_free_bytes",
+                    &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
+                );
+            }
             for problem in self.problems(&status) {
                 line("problem", &problem);
             }
@@ -202,9 +209,26 @@ impl Monitor {
                 "segments cannot be merged, or expired points cannot be removed",
                 &status.merge_failure,
             ),
+            (
+                "the space left on the disk is unknown",
+                &status.disk_failure,
+            ),
         ] {
             if let Some(failure) = failure {
                 problems.push(format!("{what}: {}", failure.replace('\n', " ")));
+            }
+        }
+        if status.is_waiting_for_room {
+            problems.push(WAITING_FOR_ROOM.to_owned());
+        }
+        if let Some(disk) = &status.disk {
+            problems.extend(disk_problem(disk));
+            let age = disk.checked_at.elapsed();
+            if age > DISK_STATUS_MAX_AGE {
+                problems.push(format!(
+                    "the disk doesn't answer: its free space is from {} seconds ago",
+                    age.as_secs()
+                ));
             }
         }
         problems
@@ -243,6 +267,31 @@ impl Monitor {
     }
 }
 
+/// Says how little space the disk has, if it has too little.
+fn disk_problem(disk: &DiskStatus) -> Option<String> {
+    let free = disk.free_bytes;
+    if disk.minimum.is_reached {
+        let resume = disk.minimum.ends_at();
+        Some(format!(
+            "writes are refused because the disk is almost full: {free} bytes are left, and it takes {resume} \
+             (min_free_disk_bytes and a quarter)"
+        ))
+    } else if disk.warning.is_reached {
+        let limit = disk.warning.bytes;
+        Some(format!(
+            "the disk is filling up: {free} bytes are left, and the warning starts at {limit} \
+             (warn_free_disk_bytes)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// The disk is looked at every second, unless it hangs.
+const DISK_STATUS_MAX_AGE: Duration = Duration::from_secs(30);
+
+const WAITING_FOR_ROOM: &str = "the disk has too little space to merge segments or to clean them of expired points; \
+                                segments that have expired completely are still deleted";
 const WRITER_STOPPED: &str = "the task that stores writes has ended; restart the server";
 const BACKGROUND_STOPPED: &str = "a background thread has ended; restart the server";
 
@@ -548,6 +597,9 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         "Age of the oldest acknowledged write that losing power would undo.",
         status.unsynced_for.as_secs_f64(),
     );
+    if let Some(disk) = &status.disk {
+        write_disk_status(disk, text);
+    }
     let failing = [
         ("log", status.log_failure.is_some()),
         ("sync", status.sync_failure.is_some()),
@@ -564,11 +616,45 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
 }
 
+fn write_disk_status(disk: &DiskStatus, text: &mut Exposition) {
+    text.gauge(
+        "nova_log_file_bytes",
+        "Size of the logs on disk.",
+        disk.log_bytes,
+    );
+    text.gauge(
+        "nova_disk_free_bytes",
+        "Bytes that Nova can still write to the disk with the database.",
+        disk.free_bytes,
+    );
+    text.gauge(
+        "nova_disk_size_bytes",
+        "Size of the disk with the database.",
+        disk.size_bytes,
+    );
+    let limits = [("warning", disk.warning), ("minimum", disk.minimum)]
+        .map(|(name, limit)| ([("limit", name)], limit));
+    text.gauges(
+        "nova_disk_limit_bytes",
+        "Free bytes below which the disk counts as low, or 0 for no limit.",
+        limits
+            .iter()
+            .map(|(labels, limit)| (labels as Labels, limit.bytes)),
+    );
+    text.gauges(
+        "nova_disk_low",
+        "Whether less space is left than a limit.",
+        limits
+            .iter()
+            .map(|(labels, limit)| (labels as Labels, u8::from(limit.is_reached))),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use nova_engine::Engine;
+    use nova_engine::{DiskLimits, Engine, EngineOptions};
     use nova_types::Point;
     use tempfile::tempdir;
 
@@ -578,7 +664,13 @@ mod tests {
     #[test]
     fn only_a_running_server_can_be_unhealthy() {
         let directory = tempdir().unwrap();
-        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        // The disk that runs this test may be almost full.
+        let options = EngineOptions {
+            disk: DiskLimits::OFF,
+            ..EngineOptions::default()
+        };
+        let engine = Engine::open_with_options(directory.path(), options);
+        let engine = Arc::new(engine.unwrap());
         let monitor = Monitor::default();
         assert_eq!(
             (monitor.health(), monitor.readiness()),
