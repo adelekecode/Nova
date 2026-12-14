@@ -2,9 +2,10 @@
 
 use std::{path::Path, process::ExitCode};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use nova_engine::{
-    CheckedSegment, LogReport, LostBlock, inspect_logs, inspect_segments, repair_logs,
+    CheckedSegment, LogReport, LostBlock, RepairedSegment, StorageError, inspect_logs,
+    inspect_segments, repair_logs,
 };
 use nova_types::Retention;
 
@@ -14,6 +15,58 @@ pub const DAMAGE_FOUND: u8 = 2;
 /// Most damaged ranges of a log to list individually.
 const MAX_LISTED_RANGES: usize = 20;
 
+/// Why a segment can't be used, which decides what helps.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Problem {
+    Damaged,
+    /// The system refuses to read it, so whether it is damaged is unknown.
+    Unreadable,
+    /// It is intact.
+    NewerVersion,
+}
+
+impl Problem {
+    pub fn of(error: &StorageError) -> Self {
+        match error {
+            error if error.needs_newer_version() => Self::NewerVersion,
+            StorageError::Io { .. } => Self::Unreadable,
+            _ => Self::Damaged,
+        }
+    }
+
+    /// What the line with the error starts with.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Damaged => "Damaged",
+            Self::Unreadable => "Unreadable",
+            Self::NewerVersion => "Newer version",
+        }
+    }
+
+    const fn advice(self) -> &'static str {
+        match self {
+            Self::Damaged => {
+                "A damaged segment that can't be repaired has to be restored from a backup."
+            }
+            Self::Unreadable => {
+                "A segment that can't be read may be intact. Find out why first, such as missing\n\
+                 permissions. It only has to be restored from a backup if the disk can't read it."
+            }
+            Self::NewerVersion => {
+                "A segment from a newer version of Nova is intact. Use that version for this database."
+            }
+        }
+    }
+}
+
+/// What a check found.
+#[derive(Clone, Copy, Default)]
+struct Found {
+    damage: bool,
+    /// Whether `--apply` would repair some of it.
+    repairable: bool,
+}
+
 /// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
 ///
 /// `retention` is the limit of series that no stored rule matches.
@@ -22,7 +75,7 @@ pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::
     let logs = run_logs(data_directory, apply);
     println!();
     let segments = run_segments(data_directory, retention, apply);
-    let (logs_damaged, segments_damaged) = match (logs, segments) {
+    let (logs, segments) = match (logs, segments) {
         (Ok(logs), Ok(segments)) => (logs, segments),
         (Err(logs), Err(segments)) => {
             // Both fail for the same reason if there is no database or it is in use.
@@ -33,26 +86,34 @@ pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::
         }
         (Err(error), _) | (_, Err(error)) => return Err(error),
     };
-    if apply || !(logs_damaged || segments_damaged) {
+    if apply || !(logs.damage || segments.damage) {
         return Ok(ExitCode::SUCCESS);
     }
     println!();
-    println!(
-        "Nothing was changed. To keep everything that is intact and drop the damaged parts, run"
-    );
-    println!("the same command with --apply. Each original file is kept as a backup.");
+    if logs.repairable || segments.repairable {
+        println!(
+            "Nothing was changed. To keep everything that is intact and drop the damaged parts, run"
+        );
+        println!("the same command with --apply. Each original file is kept as a backup.");
+    } else {
+        println!("Nothing was changed.");
+    }
     Ok(ExitCode::from(DAMAGE_FOUND))
 }
 
-/// Returns whether there was damage.
-fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
+fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<Found> {
+    let found = |is_damaged| Found {
+        damage: is_damaged,
+        repairable: is_damaged,
+    };
     if !apply {
         let logs = inspect_logs(data_directory)
             .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
         for (log, report) in &logs {
             print_log(log, report);
         }
-        return Ok(logs.iter().any(|(_, report)| !report.damage.is_empty()));
+        let is_damaged = logs.iter().any(|(_, report)| !report.damage.is_empty());
+        return Ok(found(is_damaged));
     }
 
     let logs = repair_logs(data_directory).with_context(|| {
@@ -71,11 +132,10 @@ fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
             println!("Original log kept at {}", backup.display());
         }
     }
-    Ok(was_damaged)
+    Ok(found(was_damaged))
 }
 
-/// Returns whether there was damage.
-fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<bool> {
+fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<Found> {
     let inspection = inspect_segments(data_directory, retention).with_context(|| {
         format!(
             "failed to check the segments in {}; they were not changed",
@@ -83,59 +143,91 @@ fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> any
         )
     })?;
     let segments = inspection.segments();
-    let is_damaged =
-        |segment: &&CheckedSegment| !matches!(&segment.result, Ok(check) if check.lost.is_empty());
-    let damaged = segments.iter().filter(is_damaged).count();
     let intact = segments
         .iter()
         .filter_map(|found| found.result.as_ref().ok());
+    let repairable = intact
+        .clone()
+        .filter(|check| !check.lost.is_empty())
+        .count();
+    let problems: Vec<_> = segments
+        .iter()
+        .filter_map(|found| found.result.as_ref().err().map(Problem::of))
+        .collect();
+    let unrepairable = problems
+        .iter()
+        .filter(|problem| **problem == Problem::Damaged)
+        .count();
+    let damaged = repairable + unrepairable;
     println!(
         "Segments        {}, of which {damaged} damaged",
         segments.len()
     );
+    let unknown = problems.len() - unrepairable;
+    if unknown > 0 {
+        println!("Not checked     {}", counted(unknown as u64, "segment"));
+    }
     println!(
         "Intact          {}",
         counted(intact.map(|check| check.points).sum(), "point")
     );
-    for segment in segments.iter().filter(is_damaged) {
-        println!();
+    for segment in segments {
         print_segment(segment);
     }
-    if segments.iter().any(|segment| segment.result.is_err()) {
+    if !problems.is_empty() {
         println!();
-        println!("A segment that can't be repaired has to be restored from a backup. Until then,");
-        println!("--apply leaves every segment as it is.");
+        for problem in [Problem::Damaged, Problem::Unreadable, Problem::NewerVersion] {
+            if problems.contains(&problem) {
+                println!("{}", problem.advice());
+            }
+        }
+        println!("Until then, --apply leaves every segment as it is.");
     }
     if !apply {
-        return Ok(damaged > 0);
+        if unknown > 0 {
+            bail!(
+                "{} could not be checked",
+                counted(unknown as u64, "segment")
+            );
+        }
+        return Ok(Found {
+            damage: damaged > 0,
+            repairable: repairable > 0 && problems.is_empty(),
+        });
     }
 
-    let repaired = inspection.repair().with_context(|| {
+    inspection.repair(print_repaired).with_context(|| {
         format!(
-            "failed to repair the segments in {}; everything intact in them is still there",
+            "failed to repair all segments in {}; everything intact in them is still there",
             data_directory.display()
         )
     })?;
-    for segment in repaired {
-        println!();
-        match segment.replacement {
-            Some(replacement) => println!(
-                "Repaired. The intact points are now in {}",
-                replacement.display()
-            ),
-            None => println!("Repaired. No point was intact, so nothing takes its place."),
-        }
-        println!("Original segment kept at {}", segment.backup.display());
-    }
-    Ok(damaged > 0)
+    Ok(Found::default())
 }
 
+fn print_repaired(segment: RepairedSegment) {
+    println!();
+    println!("Repaired        {}", segment.path.display());
+    match segment.replacement {
+        Some(replacement) => println!("The intact points are now in {}", replacement.display()),
+        None => println!("No point was intact, so nothing takes its place."),
+    }
+    println!("Original segment kept at {}", segment.backup.display());
+}
+
+/// Prints what is wrong with a segment, if anything is.
 fn print_segment(segment: &CheckedSegment) {
-    println!("Segment         {}", segment.path.display());
     let check = match &segment.result {
+        Ok(check) if check.lost.is_empty() => return,
+        check => check,
+    };
+    println!();
+    println!("Segment         {}", segment.path.display());
+    let check = match check {
         Ok(check) => check,
         Err(error) => {
-            println!("Damaged         It can't be repaired: {error}");
+            let label = Problem::of(error).label();
+            println!("{label:<16}It can't be repaired: {error}");
             return;
         }
     };

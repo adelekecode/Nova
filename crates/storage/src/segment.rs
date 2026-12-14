@@ -296,15 +296,18 @@ impl<'a> SegmentBlock<'a> {
         let path = &self.series.segment.path;
         let entry = self.entry();
         let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
-        decode_block(&bytes, entry).map_err(|fault| {
-            StorageError::DamagedBlock(DamagedBlock {
-                path: path.clone(),
-                series: self.series.entry.key.clone(),
-                block: self.position,
-                bytes: entry.bytes.clone(),
-                fault,
-            })
-        })
+        decode_block(&bytes, entry).map_err(|fault| self.damaged(fault).into())
+    }
+
+    /// Describes this block as damaged.
+    pub(crate) fn damaged(&self, fault: BlockFault) -> DamagedBlock {
+        DamagedBlock {
+            path: self.series.segment.path.clone(),
+            series: self.series.entry.key.clone(),
+            block: self.position,
+            bytes: self.entry().bytes.clone(),
+            fault,
+        }
     }
 
     fn entry(&self) -> &'a BlockEntry {

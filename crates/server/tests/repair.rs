@@ -193,8 +193,47 @@ fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
     let check = run(directory.path(), &["repair"]);
     let output = text(&check);
     assert_eq!(check.status.code(), Some(2), "{output}");
-    assert!(output.contains("can't be repaired"), "{output}");
+    for expected in ["can't be repaired", "restored from a backup"] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    // That would not change anything.
+    assert!(!output.contains("with --apply"), "{output}");
     let repair = run(directory.path(), &["repair", "--apply"]);
     assert_eq!(repair.status.code(), Some(1), "{}", text(&repair));
     assert_eq!(fs::read(&path).unwrap(), contents);
+}
+
+/// Restoring a backup in their place would replace newer data.
+#[test]
+fn segments_that_may_be_intact_are_not_called_damaged() {
+    let (directory, path) = database_with_damaged_segment();
+    let check = |expected: &str| {
+        let output = run(directory.path(), &["repair"]);
+        let text = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        for expected in [expected, "2, of which 0 damaged", "could not be checked"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("with --apply"), "{text}");
+        let list = run(directory.path(), &["segments"]);
+        assert_eq!(list.status.code(), Some(2));
+        let repair = run(directory.path(), &["repair", "--apply"]);
+        assert_eq!(repair.status.code(), Some(1));
+    };
+
+    // Version 2, with the checksum of the header.
+    let mut contents = fs::read(&path).unwrap();
+    let header = [b'N', b'V', b'S', b'G', 2, 0, 0, 0, 0xb0, 0xe5, 0xf0, 0xd3];
+    contents[..12].copy_from_slice(&header);
+    fs::write(&path, &contents).unwrap();
+    check("Newer version   It can't be repaired");
+    assert_eq!(fs::read(&path).unwrap(), contents);
+
+    #[cfg(unix)]
+    {
+        // Opening a link to itself fails, also for root.
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        check("Unreadable      It can't be repaired");
+    }
 }

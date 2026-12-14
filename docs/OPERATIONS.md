@@ -130,7 +130,7 @@ Damaged         1 block. This is lost:
       1700000010000 41.5
 ```
 
-This changes nothing. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
+This changes no data. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
 are lost**, so restore a backup instead if you have a recent one. What else to know before using it:
 
 - **Earlier values can come back.** If a point was written twice, an older segment may still hold the first value. It
@@ -146,12 +146,18 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   damaged segment.
 - **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
   missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
-  `repair` names the file and changes no segment. Restore the data directory from a backup. The same applies if
-  the file can't be read or was written by a newer version of Nova.
+  `repair` names the file and changes no segment. Restore the data directory from a backup.
+- **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
+  for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
+  In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.
+  `repair` changes no segment then, and exits with 1.
+- **Blocks that the disk can't read** count as damaged, with the reason `the disk can't read it`. Such a disk is
+  usually failing. If you can, copy the data directory to another one before you repair it.
 - **An interrupted repair** can be repeated. Each segment is replaced in one step, after the new one was read back
-  as a check.
+  as a check. The command names each segment as soon as it is repaired.
 
-Logs and segments are repaired independently, and the exit codes are the same for both. The file `RULES` is never
+Logs and segments are repaired independently, and the exit codes are the same for both. The command locks the data
+directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The file `RULES` is never
 changed. If it is damaged, the command names it and checks only the logs, see [Data expiry](#data-expiry).
 
 ## Listing segments

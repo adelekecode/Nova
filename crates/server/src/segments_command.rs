@@ -5,7 +5,7 @@ use std::{path::Path, process::ExitCode};
 use anyhow::Context;
 use nova_engine::{LiveSegment, list_segments};
 
-use crate::repair_command::{DAMAGE_FOUND, counted};
+use crate::repair_command::{DAMAGE_FOUND, Problem, counted};
 
 /// Lists the live segments of a database, and with `series` also what they hold of each series.
 pub fn run(data_directory: &Path, series: bool) -> anyhow::Result<ExitCode> {
@@ -42,7 +42,7 @@ fn print_segment(live: &LiveSegment, series: bool) {
     let segment = match &live.segment {
         Ok(segment) => segment,
         Err(error) => {
-            println!("Damaged         {error}");
+            println!("{:<16}{error}", Problem::of(error).label());
             return;
         }
     };

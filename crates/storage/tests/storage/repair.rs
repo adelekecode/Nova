@@ -8,8 +8,8 @@ use std::{
 
 use nova_compression::CodecError;
 use nova_storage::{
-    BlockFault, CheckedSegment, SegmentStore, StorageError, check_segments, live_segments,
-    repair_segments,
+    BlockFault, CheckedSegment, RepairedSegment, SegmentStore, StorageError, check_segments,
+    live_segments, repair_segments,
 };
 use nova_types::{Point, SeriesKey};
 use proptest::{prelude::*, sample::Index};
@@ -46,6 +46,15 @@ fn files(directory: &Path) -> Vec<(String, Vec<u8>)> {
 /// Checks a store whose points never expire.
 fn check(directory: &Path) -> Vec<CheckedSegment> {
     check_segments(directory, |_| i64::MIN).unwrap()
+}
+
+fn repair(
+    directory: &Path,
+    checked: Vec<CheckedSegment>,
+) -> Result<Vec<RepairedSegment>, StorageError> {
+    let mut repaired = Vec::new();
+    repair_segments(directory, checked, |segment| repaired.push(segment))?;
+    Ok(repaired)
 }
 
 /// What these segments hold together, where later ones win.
@@ -90,7 +99,7 @@ fn live_segments_are_listed_in_order_without_creating_anything() {
     let missing = directory.path().join("segments");
     assert!(live_segments(&missing).unwrap().is_empty());
     assert!(check(&missing).is_empty());
-    assert!(repair_segments(&missing, Vec::new()).unwrap().is_empty());
+    assert!(repair(&missing, Vec::new()).unwrap().is_empty());
     assert!(!missing.exists());
     assert!(live_segments(directory.path()).unwrap().is_empty());
     assert!(names(directory.path()).is_empty());
@@ -154,7 +163,7 @@ fn damage_to_any_byte_is_repaired_or_refused() {
             if !blocks.contains(&position) {
                 let error = checked[1].result.as_ref().unwrap_err();
                 assert_eq!(error.code(), "CORRUPT", "byte {position}");
-                assert!(repair_segments(directory, checked).is_err());
+                assert!(repair(directory, checked).is_err());
                 assert_eq!(files(directory), before, "byte {position}");
                 continue;
             }
@@ -172,7 +181,7 @@ fn damage_to_any_byte_is_repaired_or_refused() {
                 &newer,
             ]);
 
-            let [repaired] = &repair_segments(directory, checked).unwrap()[..] else {
+            let [repaired] = &repair(directory, checked).unwrap()[..] else {
                 panic!("byte {position}: expected one repair");
             };
             assert_eq!(repaired.path, path(directory, 2));
@@ -192,7 +201,7 @@ fn damage_to_any_byte_is_repaired_or_refused() {
             let again = check(directory);
             let is_intact = |found: &CheckedSegment| found.result.as_ref().unwrap().lost.is_empty();
             assert!(again.iter().all(is_intact));
-            assert!(repair_segments(directory, again).unwrap().is_empty());
+            assert!(repair(directory, again).unwrap().is_empty());
         }
     }
 }
@@ -203,7 +212,7 @@ fn a_shortened_segment_is_refused() {
     for len in 0..intact.len() {
         let directory = store(&[intact[..len].to_vec()]);
         let before = files(directory.path());
-        assert!(repair_segments(directory.path(), check(directory.path())).is_err());
+        assert!(repair(directory.path(), check(directory.path())).is_err());
         assert_eq!(files(directory.path()), before);
     }
 }
@@ -220,7 +229,7 @@ fn only_reported_blocks_are_left_out() {
     fs::write(path(directory.path(), 1), &contents).unwrap();
     let before = files(directory.path());
 
-    let error = repair_segments(directory.path(), checked).unwrap_err();
+    let error = repair(directory.path(), checked).unwrap_err();
     assert!(matches!(error, StorageError::DamagedBlock(_)), "{error}");
     assert_eq!(files(directory.path()), before);
 }
@@ -247,7 +256,7 @@ fn blocks_from_a_newer_version_are_never_dropped() {
     fs::write(path(directory.path(), 1), &contents).unwrap();
     let checked = check(directory.path());
     assert!(is_refused(&checked[0]));
-    assert!(repair_segments(directory.path(), checked).is_err());
+    assert!(repair(directory.path(), checked).is_err());
     assert_eq!(names(directory.path()).len(), 2);
 }
 
@@ -260,7 +269,7 @@ fn an_interrupted_repair_can_be_repeated() {
     // A directory in the place of the temporary manifest makes writing it fail, which is the last step.
     let blocker = directory.join("MANIFEST.tmp");
     fs::create_dir(&blocker).unwrap();
-    assert!(repair_segments(directory, check(directory)).is_err());
+    assert!(repair(directory, check(directory)).is_err());
     fs::remove_dir(&blocker).unwrap();
 
     // The next start removes the new segment, but neither the original nor its second name.
@@ -272,7 +281,7 @@ fn an_interrupted_repair_can_be_repeated() {
         assert_eq!(fs::read(path(directory, number)).unwrap(), contents);
     }
 
-    let repaired = repair_segments(directory, check(directory)).unwrap();
+    let repaired = repair(directory, check(directory)).unwrap();
     let backups: Vec<_> = repaired.iter().map(|repaired| &repaired.backup).collect();
     let name = |number, backup| {
         let mut name = path(directory, number).into_os_string();
@@ -287,12 +296,32 @@ fn an_interrupted_repair_can_be_repeated() {
 }
 
 #[test]
+fn what_was_repaired_before_an_error_is_reported() {
+    let mut contents = layout::segment(&sample(), &SMALLEST);
+    contents[HEADER_BYTES] ^= 1;
+    let directory = store(&[contents.clone(), contents]);
+    let directory = directory.path();
+    let mut repaired = Vec::new();
+    let result = repair_segments(directory, check(directory), |segment| {
+        fs::create_dir(directory.join("MANIFEST.tmp")).unwrap();
+        repaired.push(segment.path);
+    });
+    assert!(result.is_err());
+    assert_eq!(repaired, [path(directory, 1)]);
+    let lost: Vec<_> = check(directory)
+        .into_iter()
+        .map(|checked| checked.result.unwrap().lost.len())
+        .collect();
+    assert_eq!(lost, [0, 1]);
+}
+
+#[test]
 fn a_segment_without_intact_blocks_is_removed() {
     let cpu = |value| vec![(key("cpu", &[]), vec![points(&[(7, value)])])];
     let mut contents = layout::segment(&cpu(2.0), &SMALLEST);
     contents[HEADER_BYTES] ^= 1;
     let directory = store(&[layout::segment(&cpu(1.0), &SMALLEST), contents]);
-    let repaired = repair_segments(directory.path(), check(directory.path())).unwrap();
+    let repaired = repair(directory.path(), check(directory.path())).unwrap();
     assert!(repaired[0].replacement.is_none() && repaired[0].backup.exists());
     let store = SegmentStore::open(directory.path()).unwrap();
     assert_eq!(store.segments().len(), 1);
@@ -388,7 +417,7 @@ proptest! {
             }
         }
 
-        repair_segments(directory.path(), checked).unwrap();
+        repair(directory.path(), checked).unwrap();
         let store = SegmentStore::open(directory.path()).unwrap();
         prop_assert_eq!(visible(&store), merged(&kept));
     }

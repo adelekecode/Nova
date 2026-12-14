@@ -2,8 +2,8 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, ErrorKind, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -82,32 +82,28 @@ pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
     let mut number = 1;
     loop {
         let backup = with_suffix(path, &format!(".damaged-{number}"));
-        let kept = match fs::hard_link(path, &backup) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => copy_new(path, &backup),
-            result => result,
-        };
-        match kept {
-            Ok(()) => {
+        let is_used = backup
+            .try_exists()
+            .map_err(|error| StorageError::io(&backup, error))?;
+        if !is_used {
+            if fs::hard_link(path, &backup).is_ok() {
                 sync_parent(&backup)?;
-                return Ok(backup);
+            } else {
+                copy(path, &backup)?;
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
-            Err(error) => return Err(StorageError::io(&backup, error)),
+            return Ok(backup);
         }
+        number += 1;
     }
 }
 
-/// Copies a file without ever replacing an existing one.
-fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+/// Durably copies a file. The copy has its name only once it is complete.
+fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     // Opened first, so that nothing is created if this fails.
-    let mut input = File::open(from)?;
-    let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-    if copied.is_err() {
-        // What is left is not a copy.
-        let _ = fs::remove_file(to);
-    }
-    copied
+    let mut input = File::open(from).map_err(|error| StorageError::io(from, error))?;
+    let mut output = UnpublishedFile::create(to.to_owned())?;
+    io::copy(&mut input, &mut output.output).map_err(|error| StorageError::io(from, error))?;
+    output.publish()
 }
 
 /// Makes new names in a file's directory durable.
@@ -156,7 +152,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{copy_new, keep_original};
+    use super::{copy, keep_original};
 
     #[test]
     fn originals_are_kept_under_names_that_are_free() {
@@ -173,17 +169,18 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_never_replaces_a_file_or_stays_incomplete() {
+    fn a_copy_is_complete_or_missing() {
         let directory = tempdir().unwrap();
         let [from, to, other] = ["a", "b", "c"].map(|name| directory.path().join(name));
         fs::write(&from, b"a").unwrap();
-        copy_new(&from, &to).unwrap();
-        fs::write(&from, b"changed").unwrap();
-        assert!(copy_new(&from, &to).is_err());
+        // What a crash during an earlier attempt left.
+        fs::write(directory.path().join("b.tmp"), b"longer").unwrap();
+        copy(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"a");
 
         // A directory can be opened on some systems, but never copied.
-        assert!(copy_new(directory.path(), &other).is_err());
-        assert!(!other.exists());
+        assert!(copy(directory.path(), &other).is_err());
+        assert!(copy(&other, &other).is_err());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 }

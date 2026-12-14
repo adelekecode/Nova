@@ -31,10 +31,10 @@ pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
     CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    RepairedSegment, SegmentCheck,
+    RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
-    LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
+    LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord,
 };
 use nova_types::{Point, Retention, Selector, SeriesId, SeriesKey};
 use retention::{Cutoffs, Moment, SharedRules};

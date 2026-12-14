@@ -68,15 +68,15 @@ impl SegmentInspection {
     }
 
     /// Replaces every damaged segment with a new one that holds its intact blocks, and keeps the
-    /// originals. See [`nova_storage::repair_segments`].
+    /// originals. `on_repaired` is called after each of them. See [`nova_storage::repair_segments`].
     ///
     /// # Errors
     ///
     /// Returns an error without changing anything if a segment cannot be repaired, or another error if a
     /// file cannot be read or written. Every segment is then either as it was or repaired.
-    pub fn repair(self) -> Result<Vec<RepairedSegment>, EngineError> {
-        let repaired = nova_storage::repair_segments(&self.directory, self.segments);
-        Ok(repaired?)
+    pub fn repair(self, on_repaired: impl FnMut(RepairedSegment)) -> Result<(), EngineError> {
+        nova_storage::repair_segments(&self.directory, self.segments, on_repaired)?;
+        Ok(())
     }
 }
 
@@ -94,11 +94,11 @@ fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineError> 
 mod tests {
     use std::{fs, path::Path, sync::Arc};
 
-    use nova_storage::SegmentStore;
+    use nova_storage::{RepairedSegment, SegmentStore};
     use nova_types::{Point, Retention, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{inspect_segments, list_segments};
+    use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{Engine, EngineError, SEGMENTS_DIRECTORY_NAME, system_time};
 
     const FOREVER: Retention = Retention::FOREVER;
@@ -115,6 +115,12 @@ mod tests {
         writer.add_series(&cpu(), points).unwrap();
         let segment = Arc::new(writer.finish().unwrap());
         store.commit(&[segment], 0).unwrap();
+    }
+
+    fn repair(inspection: SegmentInspection) -> Vec<RepairedSegment> {
+        let mut repaired = Vec::new();
+        inspection.repair(|segment| repaired.push(segment)).unwrap();
+        repaired
     }
 
     #[test]
@@ -137,7 +143,7 @@ mod tests {
         assert!(inspection.segments().is_empty());
         // It has to stay closed until the repair is done.
         assert!(locked(Engine::open(directory.path()).err().unwrap()));
-        assert!(inspection.repair().unwrap().is_empty());
+        assert!(repair(inspection).is_empty());
         assert!(Engine::open(directory.path()).is_ok());
     }
 
@@ -162,7 +168,7 @@ mod tests {
         let found = inspection.segments()[1].result.as_ref().unwrap();
         assert_eq!(found.lost[0].span(), Some((2, 3)));
         assert_eq!(found.lost[0].earlier.first, [Point::new(2, 2.0)]);
-        let repaired = inspection.repair().unwrap();
+        let repaired = repair(inspection);
 
         // Twice, since a start deletes the files that are no longer in use.
         for _ in 0..2 {
@@ -172,6 +178,7 @@ mod tests {
             assert_eq!(fs::read(&repaired[0].backup).unwrap(), damaged);
         }
     }
+
     #[test]
     fn stored_rules_decide_what_is_lost_and_stay_as_they_are() {
         let directory = tempdir().unwrap();
@@ -205,7 +212,7 @@ mod tests {
         let stored = fs::read(&rules).unwrap();
         assert!(matches!(spans(FOREVER)[..], [Some(_), None]));
         let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
-        assert_eq!(inspection.repair().unwrap().len(), 2);
+        assert_eq!(repair(inspection).len(), 2);
         assert_eq!(fs::read(&rules).unwrap(), stored);
 
         fs::write(&rules, &stored[1..]).unwrap();
