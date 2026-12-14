@@ -55,14 +55,23 @@ impl Queries {
 
     /// Returns the response to a query. Dropping the future stops the query.
     pub async fn answer(&self, command: QueryCommand, answer: Answer) -> Result<String, Refusal> {
+        self.answer_with(command, move |result, started| match answer {
+            Answer::Result => write_result(&result.series),
+            Answer::Explanation => explain(result, started),
+        })
+        .await
+    }
+
+    /// Runs a query, and returns what becomes of its result and of when it started. Dropping the future stops the query.
+    pub async fn answer_with<T: Send + 'static>(
+        &self,
+        command: QueryCommand,
+        write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
+    ) -> Result<T, Refusal> {
         let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
         self.run(move |reader| {
             let started = Instant::now();
-            let result = reader.query(&query)?;
-            Ok(match answer {
-                Answer::Result => write_result(&result.series),
-                Answer::Explanation => explain(&result, started),
-            })
+            Ok(write(&reader.query(&query)?, started))
         })
         .await
     }

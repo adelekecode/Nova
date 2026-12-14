@@ -14,8 +14,8 @@ use anyhow::{Context, anyhow, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
-    Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure, is_reachable,
-    load_config, print_banner, read_password, serve_monitored, serve_status,
+    HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure,
+    check_http, is_reachable, load_config, print_banner, read_password, serve, serve_status,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -144,6 +144,7 @@ struct Prepared {
     password: Option<Password>,
     addresses: Vec<SocketAddr>,
     status_addresses: Vec<SocketAddr>,
+    http_addresses: Vec<SocketAddr>,
 }
 
 /// Checks everything that can be checked without changing anything.
@@ -176,6 +177,31 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
             "everyone who can connect to the status address may read it"
         );
     }
+    let http_addresses = match &config.http_listen {
+        Some(address) => {
+            check_http(true)?;
+            let http_addresses = resolve("http_listen", address).await?;
+            // With port 0, the system chooses another one each time.
+            let is_taken = |taken: &SocketAddr| taken.port() != 0 && http_addresses.contains(taken);
+            ensure!(
+                !addresses.iter().chain(&status_addresses).any(is_taken),
+                "http_listen can't be used: {address} is also the address of another setting"
+            );
+            check_exposure(
+                &http_addresses,
+                password.is_some(),
+                config.allow_without_password,
+            )?;
+            if http_addresses.iter().any(is_reachable) {
+                warn!(
+                    http_listen = address,
+                    "HTTP isn't encrypted: everyone on the way can read passwords and data"
+                );
+            }
+            http_addresses
+        }
+        None => Vec::new(),
+    };
     if config.engine.durability == Durability::Unsafe {
         warn!(
             max_unsynced = ?config.engine.max_unsynced,
@@ -186,6 +212,7 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
         password,
         addresses,
         status_addresses,
+        http_addresses,
     })
 }
 
@@ -196,6 +223,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         password,
         addresses,
         status_addresses,
+        http_addresses,
     } = prepare(&config).await?;
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
@@ -209,6 +237,10 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
     // If another program has the address, the database stays untouched, and nobody waits for its logs.
     try_address(&addresses).map_err(|error| explain_bind_error(error, "listen", &config.listen))?;
+    if let Some(address) = &config.http_listen {
+        try_address(&http_addresses)
+            .map_err(|error| explain_bind_error(error, "http_listen", address))?;
+    }
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
@@ -228,14 +260,23 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let engine = Arc::new(engine);
     info!(data_dir = %config.data_dir.display(), "opened the database");
     let listener = bind("listen", &config.listen, &addresses).await?;
+    let http = match &config.http_listen {
+        Some(address) => Some(HttpAddress {
+            listener: bind("http_listen", address, &http_addresses).await?,
+            max_body_bytes: config.http_max_body_bytes,
+            allow_any_host: config.allow_without_password,
+        }),
+        None => None,
+    };
 
     if !config.no_banner {
         print_banner(&config.listen, &config.data_dir);
     }
 
     let limits = config.limits;
-    serve_monitored(
+    serve(
         listener,
+        http,
         engine,
         limits,
         password.as_ref(),

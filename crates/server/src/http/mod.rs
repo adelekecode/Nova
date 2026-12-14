@@ -1,0 +1,983 @@
+//! Writing and querying over HTTP. `docs/HTTP.md` describes how programs use it, and RFC 0015 why it is like this.
+//!
+//! `hyper` reads requests and writes answers. This decides who may ask for what, how much memory it takes, and how
+//! long a client has.
+
+mod body;
+mod json;
+mod points;
+mod stream;
+mod text;
+
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use body::{Answer, Received, RequestBody, RequestMemory, too_large};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::Incoming,
+    header::{self, HeaderName, HeaderValue},
+    http::request::Parts,
+    server::conn::http1,
+    service::service_fn,
+};
+use nova_metrics::Entered;
+use nova_protocol::{parse_query, times::now};
+use points::{Malformed, Outcome, Writer, memory_for, parse_lines};
+use stream::{Progress, Stream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::watch,
+    task,
+    time::{Instant, sleep_until},
+};
+
+use crate::{
+    ServerLimits, Services,
+    commands::Refusal,
+    logins::{Fingerprint, LoginError, Logins},
+    monitor::RequestKind,
+    slots::Slot,
+};
+
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 100;
+/// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The connection is closed after this many wrong passwords.
+const MAX_WRONG_PASSWORDS: u32 = 3;
+/// If points take more memory than this, they are read on a thread where that doesn't hold up other connections.
+const MAX_BYTES_AT_ONCE: usize = 64 * 1024;
+/// When to try again, in seconds.
+const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
+
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
+const TEXT: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
+
+/// What all connections over HTTP share.
+#[derive(Clone, Debug)]
+pub struct Http {
+    pub max_body_bytes: usize,
+    /// Whether requests can be meant for a host with any name.
+    pub allow_any_host: bool,
+    memory: RequestMemory,
+}
+
+impl Http {
+    pub fn new(max_body_bytes: usize, allow_any_host: bool) -> Self {
+        Self {
+            max_body_bytes,
+            allow_any_host,
+            memory: RequestMemory::default(),
+        }
+    }
+}
+
+/// What a request can ask for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Write,
+    Query,
+    Health,
+    Ready,
+}
+
+/// What a client must be allowed to do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Right {
+    /// Everyone can ask for this, also without a login.
+    Nothing,
+    Read,
+    Write,
+}
+
+#[derive(Debug)]
+struct Route {
+    path: &'static str,
+    /// What the answer says about it if another method was used.
+    methods: &'static str,
+    right: Right,
+    action: Action,
+}
+
+/// Everything there is. Each outside system gets paths that begin with its name, and code of its own.
+const ROUTES: [Route; 4] = [
+    Route {
+        path: "/v1/write",
+        methods: "POST",
+        right: Right::Write,
+        action: Action::Write,
+    },
+    Route {
+        path: "/v1/query",
+        methods: "GET, POST",
+        right: Right::Read,
+        action: Action::Query,
+    },
+    Route {
+        path: "/health",
+        methods: "GET, HEAD",
+        right: Right::Nothing,
+        action: Action::Health,
+    },
+    Route {
+        path: "/ready",
+        methods: "GET, HEAD",
+        right: Right::Nothing,
+        action: Action::Ready,
+    },
+];
+
+/// Refuses a connection because there are too many.
+pub async fn reject(stream: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
+    let refusal = Refusal::new("TOO_MANY_CONNECTIONS", "maximum connection limit reached");
+    let body = json::write_error(&refusal, None, None);
+    let length = body.len();
+    let answer = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Answers requests until the client leaves, the server shuts down, or another client needs the place.
+pub async fn serve(
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    http: &Http,
+    services: &Services,
+    mut shutdown: watch::Receiver<bool>,
+    limits: ServerLimits,
+    slot: &Slot,
+) -> anyhow::Result<()> {
+    let metrics = &services.monitor.metrics;
+    let _connected = (
+        metrics.connections.enter(),
+        metrics.http_connections.enter(),
+    );
+    metrics.connections_accepted.increment();
+    let progress = Progress::new(slot);
+    let session = Session {
+        http,
+        services,
+        limits,
+        slot,
+        guest: Mutex::new(services.logins.as_ref().map(|_| Guest {
+            until: Instant::now() + LOGIN_TIMEOUT,
+            _counted: metrics.connections_before_login.enter(),
+        })),
+        known: Mutex::default(),
+        wrong_passwords: AtomicU32::new(0),
+        is_evicted: AtomicBool::new(false),
+        progress: progress.clone(),
+        shutdown: shutdown.clone(),
+    };
+    let stream = Stream::new(reader, writer, slot, progress, limits.client_idle_timeout);
+    let connection = http1::Builder::new()
+        .max_headers(MAX_HEADERS)
+        .max_header_size(MAX_HEAD_BYTES)
+        .max_buf_size(MAX_HEAD_BYTES)
+        .header_read_timeout(None)
+        .serve_connection(stream, service_fn(|request| session.respond(request)));
+    tokio::pin!(connection);
+    if *shutdown.borrow_and_update() {
+        return Ok(());
+    }
+    let mut is_stopping = false;
+    loop {
+        let login_until = session.guest().as_ref().map(|guest| guest.until);
+        tokio::select! {
+            result = &mut connection => {
+                // Clients leave in many ways, and none of them is a problem of the server.
+                if let Err(error) = result {
+                    tracing::debug!(%error, "a connection over HTTP ended early");
+                }
+                return Ok(());
+            }
+            () = slot.evicted() => {
+                metrics.count_connection_error("IDLE_TIMEOUT");
+                return Ok(());
+            }
+            () = sleep_until(login_until.unwrap_or_else(Instant::now)), if login_until.is_some() => {
+                // The time can have changed since then.
+                if session.guest().as_ref().is_some_and(|guest| guest.until <= Instant::now()) {
+                    metrics.count_connection_error("NOAUTH");
+                    return Ok(());
+                }
+            }
+            _ = shutdown.changed(), if !is_stopping => {
+                is_stopping = true;
+                connection.as_mut().graceful_shutdown();
+            }
+        }
+    }
+}
+
+/// A client that has to log in.
+struct Guest<'a> {
+    /// When it must have done that.
+    until: Instant,
+    _counted: Entered<'a>,
+}
+
+/// One connection.
+struct Session<'a> {
+    http: &'a Http,
+    services: &'a Services,
+    limits: ServerLimits,
+    slot: &'a Slot,
+    /// Set as long as nobody has logged in.
+    guest: Mutex<Option<Guest<'a>>>,
+    /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts
+    /// of its address, which someone else can do who guesses passwords there.
+    known: Mutex<Option<Fingerprint>>,
+    wrong_passwords: AtomicU32,
+    /// Set if another client got the place, so that this one can't go on.
+    is_evicted: AtomicBool,
+    progress: Arc<Progress>,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// The connection has to end without an answer.
+#[derive(Debug)]
+struct Evicted;
+
+impl fmt::Display for Evicted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("another client needed the place of this connection")
+    }
+}
+
+impl std::error::Error for Evicted {}
+
+/// Why a request wasn't carried out, or only in part.
+#[derive(Debug)]
+pub struct Failure {
+    refusal: Refusal,
+    status: StatusCode,
+    /// The line of the body that is malformed.
+    line: Option<usize>,
+    /// How many points were stored anyway.
+    points: Option<usize>,
+    /// The methods that the path has.
+    methods: Option<&'static str>,
+    /// Whether the connection has to end.
+    is_last: bool,
+}
+
+impl Failure {
+    fn new(status: StatusCode, refusal: Refusal) -> Self {
+        // What comes after these can't be understood, or isn't wanted.
+        let is_last = matches!(refusal.code, "TIMEOUT" | "TOO_MANY_ATTEMPTS");
+        Self {
+            refusal,
+            status,
+            line: None,
+            points: None,
+            methods: None,
+            is_last,
+        }
+    }
+
+    /// Something that can work later.
+    fn unavailable(refusal: Refusal) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, refusal)
+    }
+
+    /// A write that failed. Unlike a query, it can be a matter of time.
+    fn of_write(refusal: Refusal) -> Self {
+        Self::new(status(refusal.code, true), refusal)
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(status(refusal.code, false), refusal)
+    }
+}
+
+/// The status for each code in `docs/COMMANDS.md`, which says whether it makes sense to try again. All others say that
+/// something is wrong in the server.
+const STATUSES: [(StatusCode, &[&str]); 9] = [
+    (
+        StatusCode::BAD_REQUEST,
+        &[
+            "WRONG_ARITY",
+            "INVALID_ARGUMENT",
+            "INVALID_METRIC",
+            "INVALID_LABELS",
+            "INVALID_NAME",
+            "INVALID_NUMBER",
+            "INVALID_RANGE",
+            "INVALID_MATCHER",
+            "INVALID_REGEX",
+            "INVALID_OPERATION",
+            "INVALID_LAST",
+            "INVALID_BUCKET",
+            "INVALID_GROUPING",
+            "INVALID_RETENTION",
+            "INVALID_RULE",
+            "INVALID_TEXT",
+            "NO_PASSWORD_SET",
+        ],
+    ),
+    (StatusCode::UNAUTHORIZED, &["NOAUTH", "WRONGPASS"]),
+    (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN"]),
+    (StatusCode::NOT_FOUND, &["UNKNOWN_COMMAND", "UNKNOWN_RULE"]),
+    (StatusCode::REQUEST_TIMEOUT, &["TIMEOUT", "IDLE_TIMEOUT"]),
+    (StatusCode::PAYLOAD_TOO_LARGE, &["REQUEST_TOO_LARGE"]),
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &[
+            "BATCH_TOO_LARGE",
+            "SERIES_EXISTS",
+            "SERIES_LIMIT",
+            "SERIES_MEMORY_LIMIT",
+            "METRIC_SERIES_LIMIT",
+            "LABEL_VALUES_LIMIT",
+            "RULE_LIMIT",
+            "SCAN_LIMIT",
+            "RESULT_LIMIT",
+            "COUNT_OVERFLOW",
+            "MEMORY_LIMIT",
+        ],
+    ),
+    (StatusCode::TOO_MANY_REQUESTS, &["TOO_MANY_ATTEMPTS"]),
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        &["DEADLINE_EXCEEDED", "TOO_MANY_CONNECTIONS", "DISK_FULL"],
+    ),
+];
+
+fn status(code: &str, is_write: bool) -> StatusCode {
+    // A query needs too much memory, or finds damage. A write only has to wait until it works again.
+    if is_write && matches!(code, "MEMORY_LIMIT" | "IO") {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let mut statuses = STATUSES.iter();
+    statuses
+        .find(|(_, codes)| codes.contains(&code))
+        .map_or(StatusCode::INTERNAL_SERVER_ERROR, |(status, _)| *status)
+}
+
+impl<'a> Session<'a> {
+    async fn respond(&self, request: Request<Incoming>) -> Result<Response<Answer>, Evicted> {
+        if !self.progress.begin(self.slot) {
+            return Err(Evicted);
+        }
+        let (head, body) = request.into_parts();
+        let expect = head.headers.get(header::EXPECT);
+        let mut body = RequestBody::new(body, expect.is_some());
+        let result = self.answer(&head, &mut body).await;
+        if self.is_evicted.load(Ordering::Relaxed) {
+            return Err(Evicted);
+        }
+        let mut is_last = !body.finish().await;
+        let mut response = result.unwrap_or_else(|failure| {
+            is_last |= failure.is_last;
+            self.refuse(&failure)
+        });
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if is_last {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        self.progress.answer();
+        Ok(response)
+    }
+
+    fn refuse(&self, failure: &Failure) -> Response<Answer> {
+        let Failure {
+            refusal,
+            status,
+            line,
+            points,
+            methods,
+            ..
+        } = failure;
+        let body = json::write_error(refusal, *line, *points);
+        let mut response = self.response(*status, JSON, body);
+        let extra: Option<(HeaderName, HeaderValue)> = match *status {
+            StatusCode::UNAUTHORIZED => Some((
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"nova\", charset=\"UTF-8\""),
+            )),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                Some((header::RETRY_AFTER, RETRY_AFTER))
+            }
+            _ => methods.map(|methods| (header::ALLOW, HeaderValue::from_static(methods))),
+        };
+        response.headers_mut().extend(extra);
+        response
+    }
+
+    fn response(&self, status: StatusCode, kind: HeaderValue, body: String) -> Response<Answer> {
+        let mut response = Response::new(Answer::new(body, None, self.progress.clone()));
+        *response.status_mut() = status;
+        response.headers_mut().insert(header::CONTENT_TYPE, kind);
+        response
+    }
+
+    /// Carries out a request, and counts it.
+    async fn answer(
+        &self,
+        head: &Parts,
+        body: &mut RequestBody,
+    ) -> Result<Response<Answer>, Failure> {
+        let metrics = &self.services.monitor.metrics;
+        let action = match self.route(head).await {
+            Ok(action) => action,
+            Err(failure) => {
+                let kind = match failure.status {
+                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => RequestKind::Auth,
+                    _ => RequestKind::Invalid,
+                };
+                metrics.count_error(kind, failure.refusal.code);
+                return Err(failure);
+            }
+        };
+        let kind = match action {
+            Action::Write => RequestKind::HttpWrite,
+            Action::Query => RequestKind::HttpQuery,
+            Action::Health => return Ok(self.check(self.services.monitor.health(), "ok\n")),
+            Action::Ready => return Ok(self.check(self.services.monitor.readiness(), "ready\n")),
+        };
+        let request = metrics.request(kind);
+        let _running = request.running.enter();
+        let started = std::time::Instant::now();
+        let result = match action {
+            Action::Write => self.write(head, body).await,
+            _ => self.query(head, body).await,
+        };
+        request.duration.record(started.elapsed());
+        if let Err(failure) = &result {
+            metrics.count_error(kind, failure.refusal.code);
+        }
+        result
+    }
+
+    /// Returns what a request asks for, if it may.
+    async fn route(&self, head: &Parts) -> Result<Action, Failure> {
+        self.check_origin(head)?;
+        let path = head.uri.path();
+        let route = ROUTES.iter().find(|route| route.path == path);
+        // Nobody finds out what there is without a login.
+        if route.is_none_or(|route| route.right != Right::Nothing) {
+            self.log_in(&head.headers).await?;
+        }
+        let Some(route) = route else {
+            let paths = ROUTES.map(|route| route.path).join(", ");
+            let message = format!("there is nothing at this path, only at {paths}");
+            return Err(Refusal::new("UNKNOWN_COMMAND", message).into());
+        };
+        let mut methods = route.methods.split(", ");
+        if !methods.any(|method| head.method.as_str() == method) {
+            let message = format!("{} only understands {}", route.path, route.methods);
+            let refusal = Refusal::new("UNKNOWN_COMMAND", message);
+            let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
+            failure.methods = Some(route.methods);
+            return Err(failure);
+        }
+        Ok(route.action)
+    }
+
+    /// Refuses what a web page makes the browser of its visitor send.
+    fn check_origin(&self, head: &Parts) -> Result<(), Refusal> {
+        let refuse = |message| Err(Refusal::new("FORBIDDEN_ORIGIN", message));
+        if head.headers.contains_key(header::ORIGIN) {
+            return refuse("web pages can't send requests to Nova");
+        }
+        if self.services.logins.is_some() || self.http.allow_any_host {
+            return Ok(());
+        }
+        let hosts = head.headers.get_all(header::HOST).iter();
+        let mut hosts = hosts.map(|host| host.to_str().unwrap_or_default());
+        let is_fixed = hosts.all(text::is_fixed_host)
+            && head
+                .uri
+                .authority()
+                .is_none_or(|host| text::is_fixed_host(host.as_str()));
+        if !is_fixed {
+            return refuse(
+                "without a password, requests have to use an IP address or localhost, and not another name",
+            );
+        }
+        Ok(())
+    }
+
+    fn guest(&self) -> MutexGuard<'_, Option<Guest<'a>>> {
+        self.guest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Checks who sends a request, if the server has a password.
+    async fn log_in(&self, headers: &HeaderMap) -> Result<(), Failure> {
+        let header = headers.get(header::AUTHORIZATION);
+        let Some(logins) = &self.services.logins else {
+            if header.is_some() {
+                let message = "the request has a password, but this server has none";
+                return Err(Refusal::new("NO_PASSWORD_SET", message).into());
+            }
+            return Ok(());
+        };
+        let Some(header) = header else {
+            let message = "a password is needed, in the header `Authorization: Basic`";
+            return Err(Refusal::new("NOAUTH", message).into());
+        };
+        let Some(login) = header.to_str().ok().and_then(text::parse_login) else {
+            let message = "the header `Authorization` is malformed. Only `Basic` is supported";
+            return Err(Refusal::new("NOAUTH", message).into());
+        };
+        let fingerprint = logins.fingerprint(&login);
+        if *self.known() == Some(fingerprint) {
+            return Ok(());
+        }
+        self.check_login(logins, &login).await?;
+        *self.known() = Some(fingerprint);
+        Ok(())
+    }
+
+    fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn check_login(
+        &self,
+        logins: &Logins,
+        login: &nova_protocol::Login,
+    ) -> Result<(), Failure> {
+        let started = Instant::now();
+        let result = logins.check(self.slot.origin(), login).await;
+        let mut guest = self.guest();
+        match result {
+            Ok(()) => {
+                if guest.take().is_some() && !self.slot.leave_guests() {
+                    self.is_evicted.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(guest) = &mut *guest {
+                    guest.until += started.elapsed();
+                }
+                let refusal = match error {
+                    LoginError::Wrong => {
+                        Refusal::new("WRONGPASS", "the user or the password is wrong")
+                    }
+                    LoginError::TooMany => Refusal::new(
+                        "TOO_MANY_ATTEMPTS",
+                        "too many passwords from this address wait to be checked; try again later",
+                    ),
+                };
+                let mut failure = Failure::from(refusal);
+                let wrong = self.wrong_passwords.fetch_add(1, Ordering::Relaxed) + 1;
+                failure.is_last |= wrong >= MAX_WRONG_PASSWORDS;
+                Err(failure)
+            }
+        }
+    }
+
+    fn check(&self, result: Result<(), &'static str>, success: &str) -> Response<Answer> {
+        match result {
+            Ok(()) => self.response(StatusCode::OK, TEXT, success.to_owned()),
+            Err(reason) => {
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                self.response(status, TEXT, format!("{reason}\n"))
+            }
+        }
+    }
+
+    /// Reads the body of a request.
+    async fn read(
+        &self,
+        head: &Parts,
+        body: &mut RequestBody,
+        max_bytes: usize,
+    ) -> Result<(String, Received<'a>), Failure> {
+        let encoding = head.headers.get(header::CONTENT_ENCODING);
+        if encoding.is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
+            let message = "compressed requests are not supported";
+            let refusal = Refusal::new("INVALID_ARGUMENT", message);
+            return Err(Failure::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, refusal));
+        }
+        let wait = self.limits.query.timeout;
+        let memory = &self.http.memory.bodies;
+        let reserved = &self.services.monitor.metrics.http_body_bytes;
+        let mut received = body.read(max_bytes, memory, wait, reserved).await?;
+        let text = String::from_utf8(std::mem::take(&mut received.bytes))
+            .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
+        Ok((text, received))
+    }
+
+    async fn write(
+        &self,
+        head: &Parts,
+        body: &mut RequestBody,
+    ) -> Result<Response<Answer>, Failure> {
+        refuse_parameters(head)?;
+        let (text, received) = self.read(head, body, self.http.max_body_bytes).await?;
+        if text.trim_ascii_start().starts_with('[') {
+            let message = "points can't be written as JSON yet, only as lines";
+            return Err(Refusal::new("INVALID_ARGUMENT", message).into());
+        }
+        let bytes = memory_for(&text);
+        let memory = &self.http.memory.points;
+        let memory = memory.reserve(bytes, self.limits.query.timeout).await?;
+        let metrics = &self.services.monitor.metrics;
+        let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
+        // This goes on if the client leaves, and then still needs the memory.
+        let parse = move || (parse_lines(&text), memory);
+        let (points, _memory) = if bytes <= MAX_BYTES_AT_ONCE {
+            parse()
+        } else {
+            task::spawn_blocking(parse)
+                .await
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+        };
+        // The text is gone.
+        drop(received);
+        let points = points.map_err(|Malformed { refusal, line }| {
+            let mut failure = Failure::from(refusal);
+            failure.line = Some(line);
+            failure
+        })?;
+        let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
+        let Outcome { stored, refusal } = points.store(&mut writer).await;
+        if let Some(refusal) = refusal {
+            let mut failure = Failure::of_write(refusal);
+            failure.points = Some(stored);
+            return Err(failure);
+        }
+        Ok(self.response(StatusCode::OK, JSON, json::write_stored(stored)))
+    }
+
+    async fn query(
+        &self,
+        head: &Parts,
+        body: &mut RequestBody,
+    ) -> Result<Response<Answer>, Failure> {
+        let max_bytes = self.limits.max_request_bytes;
+        let text = if head.method == Method::GET {
+            read_query(head.uri.query().unwrap_or_default())?
+        } else {
+            refuse_parameters(head)?;
+            self.read(head, body, max_bytes).await?.0
+        };
+        let text = text.trim_ascii();
+        if text.len() > max_bytes {
+            return Err(too_large(max_bytes));
+        }
+        if text.contains(['\n', '\r']) {
+            let message = "a query has to be on one line";
+            return Err(Refusal::new("INVALID_ARGUMENT", message).into());
+        }
+        let command = parse_query(text, now()).map_err(Refusal::from)?;
+        let queries = &self.services.queries;
+        let answer = queries
+            .answer_with(command, |result, _| json::write_result(&result.series))
+            .await?;
+        let wait = self.limits.client_idle_timeout;
+        let Some(room) = self.services.unsent.hold(answer.len(), wait).await else {
+            let message = "there is no room for the answer, because of those that other clients don't read; \
+                           try again later";
+            let refusal = Refusal::new("MEMORY_LIMIT", message);
+            return Err(Failure::unavailable(refusal));
+        };
+        let answer = Answer::new(answer, Some(room), self.progress.clone());
+        let mut response = Response::new(answer);
+        response.headers_mut().insert(header::CONTENT_TYPE, JSON);
+        Ok(response)
+    }
+}
+
+/// Returns the text of a query from the parameters of an address.
+fn read_query(parameters: &str) -> Result<String, Refusal> {
+    let refuse = |message| Err(Refusal::new("INVALID_ARGUMENT", message));
+    let Some(parameters) = text::parse_parameters(parameters) else {
+        return refuse("the parameters in the address are malformed");
+    };
+    match parameters.as_slice() {
+        [(name, query)] if name == "q" => Ok(query.clone()),
+        _ => refuse("a query needs the parameter `q`, and no other"),
+    }
+}
+
+/// Fails if there are parameters where none belong, because someone expects something from them.
+fn refuse_parameters(head: &Parts) -> Result<(), Refusal> {
+    if head.uri.query().is_none_or(str::is_empty) {
+        return Ok(());
+    }
+    let message = "this path doesn't take parameters in the address when it is used with POST";
+    Err(Refusal::new("INVALID_ARGUMENT", message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future, net::SocketAddr, sync::Arc, time::Duration};
+
+    use hyper::StatusCode;
+    use nova_engine::Engine;
+    use tempfile::{TempDir, tempdir};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::{Instant, sleep, timeout},
+    };
+
+    use super::{STATUSES, status};
+    use crate::{HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
+
+    /// Documented codes that mean that something is wrong in the server.
+    const PROBLEMS: [&str; 3] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED"];
+
+    #[test]
+    fn every_documented_code_has_a_status() {
+        let documentation = include_str!("../../../../docs/COMMANDS.md");
+        let (_, table) = documentation.split_once("| Code | Meaning |\n").unwrap();
+        let rows = table.lines().take_while(|line| line.starts_with('|'));
+        let cells = rows.filter_map(|row| row.split('|').nth(1));
+        // Every second part is between two of these marks.
+        let documented: Vec<_> = cells
+            .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+            .collect();
+        assert!(documented.len() > 30, "{documented:?}");
+        for code in &documented {
+            let is_problem = status(code, false) == StatusCode::INTERNAL_SERVER_ERROR;
+            assert_eq!(is_problem, PROBLEMS.contains(code), "{code} needs a status");
+        }
+        let known = STATUSES.iter().flat_map(|(_, codes)| codes.iter());
+        for code in known.chain(&PROBLEMS) {
+            assert!(documented.contains(code), "{code} is not documented");
+        }
+    }
+
+    struct Server {
+        address: SocketAddr,
+        engine: SharedEngine,
+        monitor: Arc<Monitor>,
+        _directory: TempDir,
+    }
+
+    impl Server {
+        /// In tests, an address can create 1,000 series at once.
+        async fn start(max_new_series_per_second: usize) -> Self {
+            let directory = tempdir().unwrap();
+            let engine = Arc::new(Engine::open(directory.path()).unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let http = HttpAddress {
+                listener,
+                max_body_bytes: 4 * 1024 * 1024,
+                allow_any_host: false,
+            };
+            let limits = ServerLimits {
+                max_new_series_per_second,
+                ..ServerLimits::default()
+            };
+            let monitor = Arc::new(Monitor::default());
+            tokio::spawn(serve(
+                TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                Some(http),
+                Arc::clone(&engine),
+                limits,
+                None,
+                Arc::clone(&monitor),
+                future::pending(),
+            ));
+            Self {
+                address,
+                engine,
+                monitor,
+                _directory: directory,
+            }
+        }
+
+        /// Sends a point for each of some series, and nothing else on this connection.
+        async fn send(&self, name: &str, series: usize) -> TcpStream {
+            let lines = (0..series).map(|number| format!("{name}{{n=\"{number}\"}} 1 1\n"));
+            let body: String = lines.collect();
+            let length = body.len();
+            let request = format!(
+                "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Content-Length: {length}\r\n\r\n{body}"
+            );
+            let mut stream = TcpStream::connect(self.address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        }
+
+        async fn write(&self, name: &str, series: usize) -> (String, Duration) {
+            let started = Instant::now();
+            let mut stream = self.send(name, series).await;
+            rest(&mut stream, started).await
+        }
+    }
+
+    /// Returns everything that arrives until the connection ends, and how long that took.
+    async fn rest(stream: &mut TcpStream, started: Instant) -> (String, Duration) {
+        let mut answer = Vec::new();
+        // It can end with an error if the server didn't read everything.
+        let _ = timeout(Duration::from_secs(20), stream.read_to_end(&mut answer))
+            .await
+            .expect("an end in time");
+        let answer = String::from_utf8(answer).unwrap();
+        (answer, started.elapsed())
+    }
+
+    /// In tests, a head and a body have one second instead of ten.
+    #[tokio::test]
+    async fn slow_clients_are_closed() {
+        let server = Server::start(0).await;
+        let expected = 900..4_000;
+
+        // The whole head has to arrive in time, however regularly a part of it does.
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        let started = Instant::now();
+        let start = "GET /health HTTP/1.1\r\nHost: localhost\r\nX: ";
+        stream.write_all(start.as_bytes()).await.unwrap();
+        let (mut reader, mut writer) = stream.split();
+        let mut answer = [0; 1024];
+        let read = async {
+            let read = timeout(Duration::from_secs(20), reader.read(&mut answer));
+            read.await.expect("an answer in time").unwrap()
+        };
+        let write = async {
+            while writer.write_all(b"x").await.is_ok() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            future::pending::<()>().await;
+        };
+        let read = tokio::select! {
+            read = read => read,
+            () = write => 0,
+        };
+        let answer = String::from_utf8_lossy(&answer[..read]);
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        assert!(expected.contains(&started.elapsed().as_millis()));
+
+        // So does a body.
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        let started = Instant::now();
+        let start =
+            "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\ncpu 1 1\n";
+        stream.write_all(start.as_bytes()).await.unwrap();
+        let (answer, time) = rest(&mut stream, started).await;
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        assert!(answer.contains("\"code\":\"TIMEOUT\""), "{answer}");
+        assert!(expected.contains(&time.as_millis()), "{time:?}");
+        assert_eq!(server.engine.series_count(), 0);
+
+        // There is no such limit between requests.
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        let request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for _ in 0..2 {
+            stream.write_all(request).await.unwrap();
+            let mut answer = [0; 1024];
+            let read = timeout(Duration::from_secs(20), stream.read(&mut answer));
+            let read = read.await.expect("an answer in time").unwrap();
+            assert!(answer[..read].starts_with(b"HTTP/1.1 200 "));
+            sleep(Duration::from_millis(1_500)).await;
+        }
+    }
+
+    /// In tests, all bodies together can take 8 MiB.
+    #[tokio::test]
+    async fn bodies_wait_for_memory() {
+        let server = Server::start(0).await;
+        let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let started = Instant::now();
+        let mut slow = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            slow.push(stream);
+        }
+        sleep(Duration::from_millis(300)).await;
+        let reserved = &server.monitor.metrics.http_body_bytes;
+        assert_eq!(reserved.get(), 8 * 1024 * 1024);
+        // This waits until one of the others is too slow.
+        let (answer, _) = server.write("a", 10).await;
+        assert!(answer.ends_with("{\"points\":10}\n"), "{answer}");
+        assert!(started.elapsed() > Duration::from_millis(900));
+        for mut stream in slow {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        }
+        assert_eq!(reserved.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn creating_many_series_takes_time() {
+        let server = Server::start(500).await;
+        let (answer, _) = server.write("a", 1_000).await;
+        assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
+        // The budget is empty now. Series that exist don't need it.
+        let waiting = async {
+            let (answer, time) = server.write("b", 1_500).await;
+            assert!(answer.ends_with("{\"points\":1500}\n"), "{answer}");
+            assert!(time > Duration::from_millis(300), "{time:?}");
+        };
+        let others = async {
+            for _ in 0..5 {
+                let (answer, time) = server.write("a", 1_000).await;
+                assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
+                assert!(time < Duration::from_millis(300), "{time:?}");
+            }
+        };
+        tokio::join!(waiting, others);
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_too_many_series() {
+        let server = Server::start(1).await;
+        let (answer, time) = server.write("a", 3_000).await;
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.to_lowercase().contains("\r\nretry-after: 1\r\n"));
+        assert!(
+            answer.contains("\"code\":\"DEADLINE_EXCEEDED\""),
+            "{answer}"
+        );
+        let stored = server.engine.series_count();
+        assert!(
+            answer.ends_with(&format!(",\"points\":{stored}}}\n")),
+            "{answer}"
+        );
+        assert!((1..3_000).contains(&stored), "{stored}");
+        assert!(time < Duration::from_secs(15), "{time:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_it_waits_frees_everything() {
+        let server = Server::start(100).await;
+        server.write("a", 1_000).await;
+        // The first part is stored at once. The second one waits for about four seconds because of it.
+        let waiting = server.send("b", 800).await;
+        let connections = &server.monitor.metrics.http_connections;
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(connections.get(), 1);
+        drop(waiting);
+        let closed = async {
+            while connections.get() > 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(1), closed).await.unwrap();
+        // Whoever comes next waits for the first part, but not for series that were never created.
+        let before = server.engine.series_count();
+        let (answer, time) = server.write("c", 100).await;
+        assert!(answer.ends_with("{\"points\":100}\n"), "{answer}");
+        assert!(time < Duration::from_secs(7), "{time:?}");
+        assert!(before < 1_800, "{before}");
+    }
+}

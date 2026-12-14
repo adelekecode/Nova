@@ -27,6 +27,24 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # Nobody else builds this, but it has to stay possible.
+      - name: Build without HTTP
+        run: cargo clippy -p nova-server --all-targets --no-default-features -- -D warnings
+      - name: Use HTTP with curl, as the documentation does
+        run: |
+          cargo build -p nova-server
+          target/debug/nova-server --listen 127.0.0.1:7422 --http-listen 127.0.0.1:7424 \
+            --data-dir "$RUNNER_TEMP/nova-http" --no-banner &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 20 --retry-connrefused --retry-delay 1 --fail --silent --show-error http://127.0.0.1:7424/ready
+          curl --fail-with-body --silent --show-error http://127.0.0.1:7424/v1/write --data-binary '
+          cpu.usage{host="web-01"} 1700000000000 42.5
+          cpu.usage{host="web-02"} 1700000000000 17'
+          answer=$(curl --fail-with-body --silent --show-error --get http://127.0.0.1:7424/v1/query \
+            --data-urlencode 'q=cpu.usage{host=~"web-.*"} 0 1800000000000 LAST 1')
+          echo "$answer"
+          test "$(jq -c '[.series[].points[0][1]]' <<< "$answer")" = '[42.5,17]'
       - name: Test on a full disk
         run: |
           mkdir "$RUNNER_TEMP/small-disk"

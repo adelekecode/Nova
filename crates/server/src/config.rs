@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Address on which Nova answers HTTP requests for its health and metrics, if any.
     pub status_listen: Option<String>,
+    /// Address on which Nova answers HTTP requests that write points and run queries, if any.
+    pub http_listen: Option<String>,
+    /// Most bytes of one HTTP request that writes points.
+    pub http_max_body_bytes: usize,
     /// A file that contains the password which clients need. See [`read_password`](crate::read_password).
     pub password_file: Option<PathBuf>,
     /// Whether other machines can connect although there is no password. See [`check_exposure`](crate::check_exposure).
@@ -48,6 +52,8 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
             status_listen: None,
+            http_listen: None,
+            http_max_body_bytes: 4 * 1024 * 1024,
             password_file: None,
             allow_without_password: false,
             no_banner: false,
@@ -78,6 +84,18 @@ fn settings() -> Vec<Setting> {
              default. Anyone who can reach it can read them",
             |config| &mut config.status_listen,
         ),
+        setting(
+            "http_listen",
+            "Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default",
+            |config| &mut config.http_listen,
+        ),
+        setting(
+            "http_max_body_bytes",
+            "Maximum size of one HTTP request that writes points, in bytes",
+            |config| &mut config.http_max_body_bytes,
+        )
+        .in_bytes()
+        .at_least(1 << 10),
         setting(
             "password_file",
             "File that contains the password which clients need. Without one, Nova only accepts connections from \

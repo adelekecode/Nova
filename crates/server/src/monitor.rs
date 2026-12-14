@@ -27,6 +27,8 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
+    /// Set if there is an address for HTTP.
+    pub(crate) has_http: AtomicBool,
     pub(crate) metrics: ServerMetrics,
 }
 
@@ -53,6 +55,7 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
+            has_http: AtomicBool::new(false),
             metrics: ServerMetrics::default(),
         }
     }
@@ -145,6 +148,12 @@ impl Monitor {
                 "none"
             };
             line("password", &password);
+            let http = if self.has_http.load(Relaxed) {
+                "on, not encrypted"
+            } else {
+                "off"
+            };
+            line("http", &http);
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -327,11 +336,16 @@ pub enum RequestKind {
     Auth,
     /// The request could not be parsed.
     Invalid,
+    /// Points that came over HTTP.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    HttpWrite,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    HttpQuery,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 16] = [
+    const NAMES: [&str; 18] = [
         "ping",
         "write",
         "batch",
@@ -348,6 +362,8 @@ impl RequestKind {
         "connection",
         "auth",
         "invalid",
+        "http_write",
+        "http_query",
     ];
 
     const fn name(self) -> &'static str {
@@ -380,6 +396,10 @@ pub struct ServerMetrics {
     pub connections: Gauge,
     /// Those that still have to log in.
     pub connections_before_login: Gauge,
+    /// Those that use HTTP. They are connections too.
+    pub http_connections: Gauge,
+    /// Memory that is reserved for the bodies of their requests.
+    pub http_body_bytes: Gauge,
     pub connections_accepted: Counter,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
@@ -433,6 +453,16 @@ impl ServerMetrics {
             "nova_connections_before_login",
             "Open client connections that still have to log in.",
             self.connections_before_login.get(),
+        );
+        text.gauge(
+            "nova_http_connections",
+            "Open client connections that use HTTP.",
+            self.http_connections.get(),
+        );
+        text.gauge(
+            "nova_http_body_bytes",
+            "Memory that is reserved for the bodies of HTTP requests, and for their points.",
+            self.http_body_bytes.get(),
         );
         text.counter(
             "nova_connections_accepted",

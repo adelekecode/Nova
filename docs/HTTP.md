@@ -1,0 +1,154 @@
+# HTTP
+
+Any program that can send an HTTP request can write points and run queries, without a client library. The
+[other protocols](COMMANDS.md) need less work for each request and have every command, so use those for programs that
+send a lot.
+
+HTTP is off until the server gets an address for it:
+
+```bash
+cargo run --release -p nova-server -- --http-listen 127.0.0.1:7424
+```
+
+Write two points, and read them again:
+
+```bash
+curl http://127.0.0.1:7424/v1/write --data-binary '
+cpu.usage{host="web-01"} 1700000000000 42.5
+cpu.usage{host="web-02"} 1700000000000 17'
+```
+
+```bash
+curl http://127.0.0.1:7424/v1/query --data-binary 'cpu.usage 0 1800000000000 LAST 1'
+```
+
+| Path | Methods | Meaning |
+| --- | --- | --- |
+| `/v1/write` | `POST` | Write points |
+| `/v1/query` | `GET`, `POST` | Run a query |
+| `/health`, `/ready` | `GET`, `HEAD` | The same as on the [status address](OPERATIONS.md#monitoring), for load balancers |
+
+Paths that start with `/v1/` keep their meaning. Objects in answers can get more fields later, so ignore those that you
+don't know.
+
+## Writing
+
+The body has one point on each line: a series, a time in milliseconds since 1970, and a value, as after
+[`WRITE`](COMMANDS.md). Empty lines are ignored. The headers don't matter, so `curl` works as it is.
+
+```json
+{"points": 2}
+```
+
+- **The answer comes once every point is stored,** under the same [rules](OPERATIONS.md#durability) as for other
+  clients.
+- If anything in the body is malformed, nothing is stored, and the error names the line.
+- If a series has several values for the same time, the last one counts.
+- Times such as `now` aren't allowed, because sending the same request again would then store other points.
+
+**Sending the same request again is always safe.** Do that after `503`, and if the connection ended before the answer.
+Nova stores a body in parts of up to 16 KiB, so some of the points can be there already.
+
+If a point would create more series than a [limit](OPERATIONS.md#configuration-file) allows, the points of all other
+series are still stored, and the error says how many:
+
+```json
+{"error": {"code": "SERIES_LIMIT", "message": "..."}, "points": 1200}
+```
+
+One address can create 100,000 series at once, and then 1,000 [per second](OPERATIONS.md#configuration-file). A request
+that creates more waits, but for at most 10 seconds. After that, it gets the status `503` and says how many points were
+stored. Send it again until it succeeds.
+
+## Queries
+
+A query is the text that comes after [`QUERY`](COMMANDS.md#queries), as in `nova-cli`. It is the body of a `POST`, or the
+parameter `q` of a `GET`:
+
+```bash
+curl --get http://127.0.0.1:7424/v1/query \
+  --data-urlencode 'q=cpu.usage{host=~"web-.*"} 0 1800000000000 AVG EVERY 60000 BY host'
+```
+
+Times can be relative to now, as in `cpu.usage -1h now AVG EVERY 5m`. They count from the clock of the server.
+
+```json
+{"series": [{"metric": "cpu.usage", "labels": {"host": "web-01"}, "points": [[1699999980000, 42.5]]}]}
+```
+
+Each point has a time and a value. JSON has no word for values that aren't finite, so these are strings: `"NaN"`,
+`"inf"`, and `"-inf"`.
+
+## Errors
+
+An error has this body, with one of the [codes](COMMANDS.md) that all clients get and a text for people:
+
+```json
+{"error": {"code": "INVALID_NUMBER", "message": "...", "line": 3}}
+```
+
+| Status | Meaning |
+| --- | --- |
+| 400 | The request is malformed. Sending it again doesn't help |
+| 401 | The password is missing or wrong |
+| 403 | A [web page](#web-pages) sent the request |
+| 404, 405 | The path or the method doesn't exist |
+| 408 | The request took too long to arrive |
+| 413 | The body or the text of the query is too long |
+| 415 | The body is compressed, which isn't supported |
+| 422 | A limit doesn't allow it. Sending it again doesn't help |
+| 429 | Too many wrong passwords came from this address |
+| 500 | The server has a problem, such as a damaged file. Its log says more |
+| 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment |
+
+If a request isn't HTTP at all or has headers that are too long, the answer has a status but no body.
+
+## Passwords
+
+If the server has a [password](OPERATIONS.md#passwords), every request needs it, except those for `/health` and
+`/ready`. The user is `default` or empty. Don't write the password into the command, where other users of the machine
+can see it. Put it into a file that only you can read:
+
+```text
+machine 127.0.0.1 login default password <password>
+```
+
+```bash
+curl --netrc-file nova-netrc http://127.0.0.1:7424/v1/query --data-binary 'cpu.usage -1h now'
+```
+
+**Requests aren't encrypted.** Others on the network can read the password and the data. Use a network that you trust, an
+encrypted tunnel, or a proxy such as Caddy on the same machine that encrypts connections.
+
+A connection can be used for many requests. One without a login is closed after 10 seconds, or after three wrong
+passwords.
+
+## Web pages
+
+A web page could make the browser of its visitor send requests to a server on the same machine or network. Nova refuses
+those with the code `FORBIDDEN_ORIGIN`:
+
+- Requests with the header `Origin`, which browsers add.
+- If there is no password, requests to a name other than `localhost`. An IP address always works. If everyone may read
+  and change all data anyway (`allow_without_password`), any name works.
+
+For a web application, let a server of your own ask Nova. Otherwise, the password would be in the page.
+
+## Limits
+
+| What | Limit | Setting |
+| --- | --- | --- |
+| Body with points | 4 MiB | [`http_max_body_bytes`](OPERATIONS.md#configuration-file) |
+| Text of a query | 256 KiB, or about 16 KiB in an address | `max_request_bytes` |
+| Headers | 16 KiB, and 100 of them | |
+| Time for the headers | 10 seconds | |
+| Time for a body | 10 seconds, and one more for each 16 KiB that arrived | |
+| Bodies of all clients together | 64 MiB, and 128 MiB for their points. Others wait | |
+| Connections | 1024, together with those of the other protocols | `max_connections` |
+
+Queries have the same limits as those of other clients.
+
+If a program closes its side of the connection before it has the answer, as `nc -N` does, Nova takes that for leaving
+and stops the query.
+
+[RFC 0015](rfcs/0015-http.md) explains why HTTP works like this, and what is planned.
