@@ -140,6 +140,8 @@ Nova has not had a release yet.
   others don't. `max_new_series_per_second` changes this, and 0 turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
+- Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
+  less. Clients wait if there are more.
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 

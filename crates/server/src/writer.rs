@@ -12,19 +12,26 @@ use std::{fmt, sync::Arc};
 
 use nova_engine::{Durability, EngineError, PreparedWrite};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{self, JoinHandle},
 };
 
 use crate::{Monitor, SharedEngine, logins::Origin, new_series::NewSeries};
 
 /// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
-/// the memory and log space one group uses. Connections wait for queue space beyond it.
+/// the log space one group uses. Connections wait for queue space beyond it.
 const MAX_GROUP_WRITES: usize = 1024;
+
+/// Most memory that the writes in the queue and those being stored take, in units of [`MEMORY_UNIT`] bytes.
+/// Connections wait for it. Ordinary writes need far less, even if the queue is full.
+const MAX_QUEUED_UNITS: u32 = 64 * 1024;
+const MEMORY_UNIT: usize = 1024;
 
 struct QueuedWrite {
     write: PreparedWrite,
     payment: Payment,
+    /// Its part of the memory, until it is stored.
+    memory: OwnedSemaphorePermit,
     reply: oneshot::Sender<Result<(), CommitError>>,
 }
 
@@ -39,6 +46,9 @@ pub struct Payment {
 #[derive(Clone)]
 pub struct WriteQueue {
     sender: mpsc::Sender<QueuedWrite>,
+    memory: Arc<Semaphore>,
+    /// How much there is of it in all.
+    max_units: u32,
 }
 
 /// Why a write was not committed.
@@ -76,6 +86,7 @@ impl WriteQueue {
         new_series: Arc<NewSeries>,
     ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let max_units = max_units(engine.limits().memory.total_bytes);
         let max_writes = match engine.durability() {
             Durability::Always => 1,
             Durability::Group | Durability::Unsafe => MAX_GROUP_WRITES,
@@ -87,7 +98,12 @@ impl WriteQueue {
                 engine.commit(writes)
             });
         });
-        (Self { sender }, writer)
+        let queue = Self {
+            sender,
+            memory: Arc::new(Semaphore::new(max_units as usize)),
+            max_units,
+        };
+        (queue, writer)
     }
 
     /// Queues a write. Writes take effect in the order in which this returned.
@@ -96,17 +112,30 @@ impl WriteQueue {
         write: PreparedWrite,
         payment: Payment,
     ) -> Result<Commit, CommitError> {
+        let units = write.memory_bytes().div_ceil(MEMORY_UNIT);
+        // One that takes more than there is has to wait until it is alone.
+        let units = u32::try_from(units).map_or(self.max_units, |units| units.min(self.max_units));
+        let memory = Arc::clone(&self.memory).acquire_many_owned(units).await;
         let (reply, result) = oneshot::channel();
         self.sender
             .send(QueuedWrite {
                 write,
                 payment,
+                memory: memory.map_err(|_| CommitError::Stopped)?,
                 reply,
             })
             .await
             .map_err(|_| CommitError::Stopped)?;
         Ok(Commit(result))
     }
+}
+
+/// Returns how much memory writes can take until they are stored, with a limit on all memory of the engine.
+fn max_units(total_bytes: usize) -> u32 {
+    let units = total_bytes / 16 / MEMORY_UNIT;
+    u32::try_from(units).map_or(MAX_QUEUED_UNITS, |units| {
+        units.clamp(1024, MAX_QUEUED_UNITS)
+    })
 }
 
 /// A write that is being stored.
@@ -138,7 +167,7 @@ fn commit_groups(
     while queue.blocking_recv_many(&mut group, max_writes) > 0 {
         let (writes, replies): (Vec<_>, Vec<_>) = group
             .drain(..)
-            .map(|queued| (queued.write, (queued.payment, queued.reply)))
+            .map(|queued| (queued.write, (queued.payment, queued.reply, queued.memory)))
             .unzip();
         let refused = |error| CommitError::Failed(Arc::new(error));
         let results = match commit(writes) {
@@ -148,7 +177,7 @@ fn commit_groups(
                 .collect(),
             Err(error) => vec![Err(refused(error)); replies.len()],
         };
-        for ((payment, reply), result) in replies.into_iter().zip(results) {
+        for ((payment, reply, _memory), result) in replies.into_iter().zip(results) {
             let created = result.as_ref().copied().unwrap_or(0);
             new_series.settle(payment.origin, payment.series, created);
             let result = result.map(drop);
@@ -160,11 +189,19 @@ fn commit_groups(
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Arc, time::Duration};
+
     use nova_engine::{EngineError, PreparedWrite};
     use nova_types::Point;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::{
+        sync::{Semaphore, mpsc, oneshot},
+        task, time,
+    };
 
-    use super::{CommitError, MAX_GROUP_WRITES, Payment, QueuedWrite, commit_groups};
+    use super::{
+        CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Payment, QueuedWrite, WriteQueue,
+        commit_groups, max_units,
+    };
     use crate::{logins::Origin, new_series::NewSeries};
 
     type Reply = oneshot::Receiver<Result<(), CommitError>>;
@@ -184,9 +221,11 @@ mod tests {
                     origin: origin(),
                     series: 1,
                 };
+                let memory = Arc::new(Semaphore::new(1)).try_acquire_owned();
                 let queued = QueuedWrite {
                     write,
                     payment,
+                    memory: memory.unwrap(),
                     reply,
                 };
                 assert!(sender.try_send(queued).is_ok());
@@ -194,6 +233,87 @@ mod tests {
             })
             .collect();
         (receiver, replies)
+    }
+
+    #[tokio::test]
+    async fn writes_wait_for_the_memory_of_those_before() {
+        let write = |labels: usize| {
+            let labels: Vec<_> = (0..labels).map(|label| format!("l{label}=\"1\"")).collect();
+            let series = format!("cpu{{{}}}", labels.join(",")).parse().unwrap();
+            PreparedWrite::point(series, Point::new(100, 1.5)).unwrap()
+        };
+        let payment = Payment {
+            origin: origin(),
+            series: 0,
+        };
+        // Short labels take far more memory than in the log.
+        let large = write(32);
+        assert!(large.memory_bytes() > 2048, "{}", large.memory_bytes());
+        let max_units = u32::try_from(large.memory_bytes().div_ceil(MEMORY_UNIT)).unwrap();
+
+        let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let queue = WriteQueue {
+            sender,
+            memory: Arc::new(Semaphore::new(max_units as usize)),
+            max_units,
+        };
+        let first = queue.submit(large, payment).await.unwrap();
+        // There is a lot of room in the queue, but no memory.
+        let mut second = Box::pin(queue.submit(write(0), payment));
+        let pause = Duration::from_millis(20);
+        assert!(time::timeout(pause, &mut second).await.is_err());
+
+        let writer = task::spawn_blocking(move || {
+            commit_groups(receiver, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+                Ok(writes.iter().map(|_| Ok(0)).collect())
+            });
+        });
+        first.wait().await.unwrap();
+        second.await.unwrap().wait().await.unwrap();
+        // One that takes more than there is doesn't wait forever.
+        let batch = (0..100).map(|time| ("cpu".parse().unwrap(), Point::new(time, 1.0)));
+        let batch = PreparedWrite::batch(batch).unwrap();
+        assert!(batch.memory_bytes() > max_units as usize * MEMORY_UNIT);
+        let stored = queue.submit(batch, payment).await.unwrap();
+        stored.wait().await.unwrap();
+        drop(queue);
+        writer.await.unwrap();
+    }
+
+    /// Counting the text of such a write would be no limit.
+    #[test]
+    fn many_short_labels_count_with_the_memory_that_they_take() {
+        const LABELS: usize = 26;
+        let labels: Vec<_> = ('a'..='z').map(|name| format!("{name}=\"1\"")).collect();
+        let series = |number: usize| format!("m{number}{{{}}}", labels.join(","));
+        let batch = |count: usize| {
+            let records = (0..count).map(|number| {
+                let series = series(number).parse().unwrap();
+                (series, Point::new(1, 1.0))
+            });
+            PreparedWrite::batch(records)
+        };
+        // As many as fit into one write.
+        let count = (1..1_000).find(|&count| batch(count + 1).is_err());
+        let count = count.unwrap();
+        let text: usize = (0..count).map(|number| series(number).len()).sum();
+        let memory = batch(count).unwrap().memory_bytes();
+        // Two strings for each label, and the pieces of memory with their texts.
+        let labels = count * LABELS * (48 + 2 * 16);
+        assert!(labels > 150_000, "{count} series");
+        assert!(memory >= labels && memory > 10 * text, "{memory} {text}");
+    }
+
+    #[test]
+    fn small_servers_keep_less_memory_for_waiting_writes() {
+        for (total, units) in [
+            (0, 1024),
+            (64 * 1024 * 1024, 4 * 1024),
+            (2 * 1024 * 1024 * 1024, 64 * 1024),
+            (usize::MAX, 64 * 1024),
+        ] {
+            assert_eq!(max_units(total), units, "{total}");
+        }
     }
 
     #[test]

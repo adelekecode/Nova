@@ -36,5 +36,6 @@ mod snapshot;
 pub use discovery::Part;
 pub use error::IndexError;
 pub use index::{IndexLimits, SeriesIndex};
+pub use memory::key_bytes;
 pub use pattern::{MAX_COMPILED_PATTERN_BYTES, MAX_PATTERN_BYTES, MAX_PATTERNS};
 pub use select::{Matcher, Patterns};

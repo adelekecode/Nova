@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use nova_engine::{EngineError, PreparedWrite};
+use nova_engine::{EngineError, PreparedWrite, key_bytes};
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, Login, parse, parse_auth,
@@ -46,6 +46,8 @@ use crate::{
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 /// Most writes of one connection that are stored at the same time.
 const MAX_PENDING_WRITES: usize = 1024;
+/// Commands that create series are carried out once they take this many bytes of memory, even if more follow.
+const MAX_CREATION_BYTES: usize = 1024 * 1024;
 /// How much is read at once at first. This doubles while a client sends more.
 const MIN_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -171,6 +173,7 @@ pub async fn serve(
         protocol: None,
         pending: VecDeque::new(),
         creations: Vec::new(),
+        creation_bytes: 0,
         output: Vec::new(),
         sent: 0,
         needs_flush: false,
@@ -257,6 +260,8 @@ struct Session<'a, R, W> {
     /// Commands after the pending writes that create series, and writes among them. They wait for more of
     /// them, so that all are stored together.
     creations: Vec<Creation<'a>>,
+    /// Estimated memory that these take.
+    creation_bytes: usize,
     /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
     sent: usize,
@@ -295,6 +300,21 @@ struct Creation<'a> {
     kind: RequestKind,
     started: Instant,
     running: Entered<'a>,
+}
+
+/// Estimates the memory of a command that creates a series, in bytes. With many short labels, that is far more than
+/// the request had.
+fn creation_bytes(series: Option<&(SeriesKey, CreateOptions)>, writes: Option<&Writes>) -> usize {
+    /// Memory is given out in pieces of at least this size.
+    const SMALLEST: usize = 16;
+    let key = series.map_or(0, |(key, _)| key_bytes(key));
+    let labels = series.map_or(&[][..], |(_, options)| &options.labels);
+    let labels = labels.iter().map(|(name, value)| {
+        size_of::<(String, String)>() + name.len().max(SMALLEST) + value.len().max(SMALLEST)
+    });
+    let parts = writes.map_or(&[][..], |writes| &writes.parts);
+    let parts = parts.iter().map(PreparedWrite::memory_bytes);
+    size_of::<Creation<'_>>() + key + labels.sum::<usize>() + parts.sum::<usize>()
 }
 
 /// A complete request.
@@ -340,7 +360,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 Ok(redis::Request::TimeSeries(command)) => self.execute_redis(command).await,
                 Err(refusal) => self.refuse(RequestKind::Invalid, refusal).await,
             }
-            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES {
+            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES
+                || self.creation_bytes >= MAX_CREATION_BYTES
+            {
                 self.finish_writes().await;
             }
             if self.output.len() >= MAX_OUTPUT_BYTES {
@@ -521,7 +543,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         let result = match timeseries::Prepared::new(command) {
             Ok(timeseries::Prepared::Create(series, options)) => {
-                self.creations.push(Creation {
+                self.collect(Creation {
                     series: Some((series, options)),
                     writes: None,
                     kind,
@@ -534,7 +556,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 let series = create.filter(|_| !existing);
                 // A series that exists already makes no difference to those that are created before this.
                 if series.is_some() || (existing && !self.creations.is_empty()) {
-                    self.creations.push(Creation {
+                    self.collect(Creation {
                         series,
                         writes: Some(writes),
                         kind,
@@ -562,6 +584,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.finish(kind, started, result);
     }
 
+    /// Lets a command wait for more of those that create series.
+    fn collect(&mut self, creation: Creation<'a>) {
+        self.creation_bytes += creation_bytes(creation.series.as_ref(), creation.writes.as_ref());
+        self.creations.push(creation);
+    }
+
     /// Creates all series that wait for it, and starts to store the points that came with them.
     async fn create_series(&mut self) {
         if self.creations.is_empty() {
@@ -570,6 +598,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         // Earlier writes can be what creates one of them.
         self.finish_pending().await;
         let mut creations = std::mem::take(&mut self.creations);
+        self.creation_bytes = 0;
         let mut is_new = Vec::with_capacity(creations.len());
         let mut series = Vec::with_capacity(creations.len());
         for creation in &mut creations {
@@ -1100,7 +1129,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nova_engine::Engine;
+    use nova_engine::{Engine, PreparedWrite};
+    use nova_types::Point;
     use tempfile::tempdir;
     use tokio::{
         io::{
@@ -1113,10 +1143,31 @@ mod tests {
         time::timeout,
     };
 
-    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent, serve};
+    use super::{
+        CreateOptions, MAX_TOTAL_UNSENT_BYTES, Reply, Reservation, Unsent, Writes, creation_bytes,
+        serve,
+    };
     use crate::{
         ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
     };
+
+    /// Otherwise, a client could make the server keep far more than it sent.
+    #[test]
+    fn short_labels_of_new_series_count_with_the_memory_that_they_take() {
+        let options = CreateOptions {
+            retention: None,
+            labels: vec![("a".to_owned(), "1".to_owned()); 1_000],
+        };
+        let series = ("cpu".parse().unwrap(), options);
+        assert!(creation_bytes(Some(&series), None) >= 80 * 1_000);
+        let write = PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0)).unwrap();
+        let bytes = write.memory_bytes();
+        let writes = Writes {
+            parts: vec![write],
+            ..Writes::known(Ok(Reply::ok()))
+        };
+        assert!(creation_bytes(None, Some(&writes)) > bytes);
+    }
 
     #[test]
     fn answers_for_all_clients_share_one_limit() {

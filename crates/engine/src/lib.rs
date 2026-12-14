@@ -43,7 +43,7 @@ pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
 pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
-pub use nova_index::IndexLimits;
+pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
     CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
@@ -231,6 +231,14 @@ impl PreparedWrite {
     #[must_use]
     pub const fn points(&self) -> usize {
         self.records.len()
+    }
+
+    /// Estimates the memory that the write takes until it is stored, in bytes. With many short labels, that is
+    /// far more than the request had.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let keys = self.series().map(key_bytes);
+        self.frame.size() + self.records.capacity() * size_of::<Point>() + keys.sum::<usize>()
     }
 
     /// Returns the series of each point. They can occur several times.

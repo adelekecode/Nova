@@ -117,7 +117,8 @@ impl SeriesIndex {
     }
 }
 
-/// A key as it is shared by both lookup tables, with its two reference counts.
+/// Estimates the memory of a key, in bytes, as it is shared by both lookup tables with its two reference counts.
+#[must_use]
 pub fn key_bytes(key: &SeriesKey) -> usize {
     let labels = key.labels.iter();
     allocated(2 * size_of::<usize>() + size_of::<SeriesKey>())
