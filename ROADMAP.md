@@ -45,7 +45,7 @@ competitor versions, and methodology. Nova stores millions of points per second 
 - [x] Maintainer and reviewer policy
 - [x] Release checklist and changelog process
 - [x] Dependency auditing, license checks, and supply-chain policy
-- [ ] Code coverage reporting with meaningful thresholds for storage and recovery code
+- [x] Code coverage reporting with meaningful thresholds for storage and recovery code
 
 ### Quality baseline
 
@@ -257,9 +257,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] OpenMetrics exposition for Nova internals
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
-- [ ] Go, Python, Java, and TypeScript clients based on demonstrated demand
+- [x] Go, Python, Java, and TypeScript clients based on demonstrated demand
 - [ ] Grafana data-source integration
-- [ ] Docker image, Compose example, and package artifacts
+- [x] Docker image, Compose example, and package artifacts
 
 **Exit criteria**
 

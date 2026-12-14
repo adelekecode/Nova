@@ -1,95 +1,85 @@
 # Plan for the second half
 
-Written on 2026-12-13, against commit `c972c6a`. This plan covers every item that is still open in
-[`ROADMAP.md`](../ROADMAP.md), and divides the work so that several agents can build it.
+Written on 2026-12-13 against commit `c972c6a`, and updated on 2026-12-14 against `35d7b76`. This plan covers every
+item that was open in [`ROADMAP.md`](../ROADMAP.md) then, and divides the work so that several agents can build it.
 
-Nova is meant to be **the Redis for time-series data**. The first half built a careful storage engine. What
-is still missing is mostly what makes Redis pleasant to use: existing clients can't connect, data never
-expires, there is nothing to install, and there are no client libraries. The issues below are therefore
-ordered by how much they help with that, and not by milestone number. An issue keeps its number when the order
-changes.
-
-N-11 was finished after this was written. Its two items and the suggested edits to the internal roadmap are done.
+Nova is meant to be **the Redis for time-series data**. The first half built a careful storage engine. The issues
+below are ordered by how much they make Nova as pleasant to use as Redis, and not by milestone number. An issue
+keeps its number when the order changes.
 
 **In short**
 
-- 80 of 161 items are open. 65 of them are in 33 issues, N-14 to N-46. The other 15 have to wait for real
+- **93 of 161 items are finished, and 68 are open.** 53 of these are in issues, and the other 15 have to wait for real
   users, long tests, special hardware, or money.
-- N-16 (packages and Docker) and N-32 (fuzzing and test gaps) can start now, next to the work on expiry.
-- A first version that others would want to try takes five issues: N-14 to N-18, two of them only in part.
-- The owner has set the next three steps, which the session on `dev` builds in this order: data expiry (N-14), Redis
-  client support (N-15), and an upgrade of `nova-cli` (N-23). Everything else is planned around them.
-- Nine decisions are still open. Five are needed before that first version.
+- **Six issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
+  languages (N-17), `nova-cli` (N-23), and checking and repairing segments (N-31).
+- **Four are done in part:** passwords (N-18), seeing what is stored (N-20), the Rust client (N-21), and the gaps in
+  testing (N-32). [Section 2](#2-issues) says what is missing in each.
+- **Everything that the [first version to try](#6-the-first-version-to-try) needs is built.** It waits for its name
+  and version, which the owner chooses, and for the release checklist.
+- **What comes next depends mostly on the owner.** Deletion (N-19), full disks (N-25), and the new segment format
+  (N-33) each wait for a [decision](#4-decisions-for-the-owner). [Section 3](#3-what-comes-next) lists what can
+  start without one.
 
-Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. Build waves](#3-build-waves) ·
+Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. What comes next](#3-what-comes-next) ·
 [4. Decisions for the owner](#4-decisions-for-the-owner) · [5. Not yet](#5-not-yet) ·
 [6. The first version to try](#6-the-first-version-to-try) · [7. How this was checked](#7-how-this-was-checked) ·
 [8. Suggested edits to the roadmaps](#8-suggested-edits-to-the-roadmaps)
 
 ## 1. What is open
 
-The roadmap shows 79 finished items. N-11 is being finished in another session and closes two more in
-Milestone 3, so this plan counts 81 finished and 80 open. The three lines of the status legend are not
-counted. Items marked `[~]` are built as a library but not used by the server, and count as open.
+The three lines of the status legend are not counted. Items marked `[~]` are built as a library but not used by the
+server, and count as open.
 
 | Milestone | Items | Done | Open | Of these `[~]` | In issues | Not yet |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 Foundation | 15 | 11 | 4 | | 4 | |
+| 0 Foundation | 15 | 12 | 3 | | 3 | |
 | 1 Durable single node | 19 | 19 | 0 | | | |
 | 2 Benchmarks and observability | 10 | 8 | 2 | | 1 | 1 |
-| 3 Memory segments | 11 | 9 | 2 | 1 | 2 | |
-| 4 Segment storage | 11 | 9 | 2 | | 2 | |
+| 3 Memory segments | 11 | 10 | 1 | | 1 | |
+| 4 Segment storage | 11 | 10 | 1 | | 1 | |
 | 5 Compression | 10 | 7 | 3 | 3 | 3 | |
-| 6 Labels and index | 10 | 4 | 6 | 3 | 6 | |
+| 6 Labels and index | 10 | 6 | 4 | 1 | 4 | |
 | 7 Queries | 13 | 10 | 3 | | 3 | |
-| 8 Retention and compaction | 10 | 3 | 7 | | 7 | |
-| 9 Protocols and integrations | 11 | 1 | 10 | | 10 | |
+| 8 Retention and compaction | 10 | 5 | 5 | | 5 | |
+| 9 Protocols and integrations | 11 | 6 | 5 | | 5 | |
 | 10 Production operations | 12 | 0 | 12 | | 9 | 3 |
 | 11 Replication | 10 | 0 | 10 | | 10 | |
 | 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 5 | 4 |
-| **Total** | **161** | **81** | **80** | **7** | **65** | **15** |
+| **Total** | **161** | **93** | **68** | **4** | **53** | **15** |
 
-### Where the roadmap and the code disagree
+### What exists of the open items
 
-The code was read to find out what really exists. No item that is marked as finished looked wrong, although they
-weren't tested again. Several open ones are partly done, and a few facts change how the work should be planned.
+The code was read to find out what really exists. Several open items are partly done, and a few facts change how the
+work should be planned.
 
 **Partly done, although marked as open**
 
 | Item | What exists | What is missing |
 | --- | --- | --- |
-| Flame graph and allocation scripts | `scripts/flamegraph.sh` and `scripts/allocations.sh` | A recorded first run |
-| Property tests | Requests, columns, segments, merges, queries, and the index | The log, the manifest, and index snapshots |
-| Fuzz targets | `protocol`, `wal_replay`, `wal_repair` | Segments, the manifest, and index snapshots. The weekly job has never run on GitHub yet |
-| Coverage | CI reports it | A threshold |
+| Flame graph and allocation scripts | Both scripts, and [the first allocation profiles](../benchmarks/results/2026-12-14-profiling/README.md) | A recorded flame graph |
+| Property tests | Requests of both protocols, columns, the log, segments, the manifest, expiry rules, merges, queries, and the index | `DESCRIPTIONS`, the file with what `TS.CREATE` stores |
+| Fuzz targets | Eight, for both protocols and every other file format of a database. CI checks that they compile | `DESCRIPTIONS`, and a first run on GitHub |
+| Sanitizer and Miri | A weekly job for each | A first run on GitHub |
+| Passwords, rights, and encryption | A password | Users with different rights, and encryption |
 | Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
-| Label explosions | Three limits on series, and the memory limit includes the index | Limits on how fast series are created, and by whom |
-| Tombstones | `crates/index` has them | The server only removes a series if the write that created it failed |
+| Label explosions | Limits on series, labels, and memory, and commands that show what uses them | A limit for each client |
+| Tombstones | Expiry removes series from the index and their points from disk | Deleting by command |
 | Background work | It has a thread of its own, and checkpoints go before merges | Limits on its use of the disk and processor |
-| Segment check | `verify_segment` in `crates/storage` | A command that uses it, and repair |
 | Stable settings | Unknown names in the file are refused | Values aren't checked: `max_connections = 0` is accepted and then refuses every client. A misspelled environment variable is ignored |
 
 **Facts that matter for the plan**
 
-1. **One connection writes one thing at a time.** `handle_connection` in `crates/server/src/lib.rs` waits until a
-   write is on disk before it reads the next request. Redis clients often send thousands of commands at once and
-   then read the answers. Each would get a disk sync of its own, about 200 per second on the test machine.
-   N-15 has to put such writes in the queue together.
-2. **Idle clients are disconnected after 60 seconds.** Redis clients keep connections open in pools, and would see
-   errors.
-3. **A query has to name a metric.** `Selector` always has a metric name, but `TS.MRANGE` and `TS.MGET` select by
-   labels alone. PromQL can do so too. This is a change in `types`, `index`, and `protocol`.
-4. **A batch can't be larger than 16 KiB in the log**, which is about 600 points. Larger requests, from
+1. **`QUERY` has to name a metric.** `Selector` always has a metric name. `TS.MRANGE` and `TS.MGET` select by labels
+   alone in a way of their own, and PromQL needs the same.
+2. **A batch can't be larger than 16 KiB in the log**, which is about 600 points. Larger requests, from
    Prometheus for example, have to be split and are then not stored as one unit.
-5. **Segments aren't divided by time, and those of 512 MiB or more are never merged again.** Expiry can't rely on
-   merging alone to free their space.
-6. **Log records don't say when they were written.** Restoring a database to a point in time isn't possible until
+3. **Log records don't say when they were written.** Restoring a database to a point in time isn't possible until
    they do.
-7. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
+4. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
    Nothing stored, and nothing sent to a replica, can use an ID until N-35.
-8. **A setting is written down in eight places in the code.** The next issues add many, so N-24 comes early.
-9. **`Cargo.toml` linked to `github.com/AdelekCode/nova`, which doesn't exist.** This was fixed together with N-11.
+5. **A setting is written down in eight places in the code.** N-24 changes that.
 
 ## 2. Issues
 
@@ -104,25 +94,25 @@ an RFC and several pull requests.
 | ID | Issue | Closes | Size | Needs |
 | --- | --- | ---: | --- | --- |
 | [N-14](#n-14-data-expires) | Data expires (**done**) | 3 | Large | N-11 |
-| [N-15](#n-15-redis-clients-can-connect) | Redis clients can connect (**taken**) | 1 | Large | N-14 |
-| [N-23](#n-23-upgrade-nova-cli) | Upgrade `nova-cli` (**taken**) | 1 | Large | N-15 |
-| [N-16](#n-16-install-nova-in-one-step) | Install Nova in one step | 1 | Medium | |
-| [N-17](#n-17-use-nova-from-python-typescript-go-and-java) | Use Nova from Python, TypeScript, Go, and Java | 1 | Medium | N-15 |
-| [N-18](#n-18-passwords-and-encryption) | Passwords and encryption | 1 | Large | N-15 |
-| [N-19](#n-19-delete-points-and-series) | Delete points and series | 1 | Large | N-14, N-15 |
-| [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored | 3 | Medium | N-15 |
-| [N-21](#n-21-a-rust-client) | A Rust client | 1 | Medium | N-15 |
+| [N-15](#n-15-redis-clients-can-connect) | Redis clients can connect (**done**) | 1 | Large | N-14 |
+| [N-23](#n-23-upgrade-nova-cli) | Upgrade `nova-cli` (**done**) | 1 | Large | N-15 |
+| [N-16](#n-16-install-nova-in-one-step) | Install Nova in one step (**done**, not published) | 1 | Medium | |
+| [N-17](#n-17-use-nova-from-python-typescript-go-and-java) | Use Nova from Python, TypeScript, Go, and Java (**done**) | 1 | Medium | N-15 |
+| [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**password done**) | 1 | Large | N-15 |
+| [N-19](#n-19-delete-points-and-series) | Delete points and series (**waits for the owner**) | 1 | Large | N-14, N-15 |
+| [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**seeing done**) | 3 | Medium | N-15 |
+| [N-21](#n-21-a-rust-client) | A Rust client (**almost done**) | 1 | Medium | N-15 |
 | [N-22](#n-22-rollups) | Rollups | 2 | Large | N-14 |
-| [N-24](#n-24-settings-that-are-checked) | Settings that are checked | 1 | Medium | N-18 |
-| [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow | 3 | Medium | N-14 |
+| [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**taken**) | 1 | Medium | N-18 |
+| [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**waits for the owner**) | 3 | Medium | N-14 |
 | [N-26](#n-26-back-up-and-restore) | Back up and restore | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP | 1 | Medium | N-18, N-24 |
 | [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus | 1 | Medium | N-27 |
 | [N-29](#n-29-answer-promql-queries) | Answer PromQL queries | 1 | Large | N-20, N-27 |
 | [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana | 1 | Small | N-29 |
-| [N-31](#n-31-check-and-repair-segments) | Check and repair segments | 1 | Medium | |
-| [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing | 5 | Medium | |
-| [N-33](#n-33-segment-format-version-2) | Segment format, version 2 | 3 | Large | N-14, N-31 |
+| [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
+| [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
+| [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**waits for the owner**) | 3 | Large | N-14, N-31 |
 | [N-34](#n-34-faster-reads) | Faster reads | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
@@ -142,8 +132,7 @@ listed here, but it is part of the waves in section 3.
 
 ### N-14: Data expires
 
-**Done.** [RFC 0008](rfcs/0008-data-expiry.md) describes it. It closed all three items, so 84 of 161 are finished and
-77 are open. The tables in section 1 show the state before it.
+**Done.** [RFC 0008](rfcs/0008-data-expiry.md) describes it.
 
 **Goal:** Old points disappear and their disk space is freed, without anyone deleting them by hand.
 
@@ -176,7 +165,8 @@ can show a preview.
 
 ### N-15: Redis clients can connect
 
-**Taken by the session that works on `dev`,** after N-14.
+**Done.** [RFC 0009](rfcs/0009-redis-clients.md) describes it, and [REDIS.md](REDIS.md) every difference from Redis.
+CI tests the clients of four languages. `redis-cli` was tried by hand.
 
 **Goal:** A program that uses a normal Redis client can write to and query Nova.
 
@@ -215,7 +205,9 @@ documented, above all for labels and for writing the same timestamp twice.
 
 ### N-23: Upgrade `nova-cli`
 
-**Taken by the session that works on `dev`,** after N-15. It is third in the order of work.
+**Done.** Two points were tested by hand, because automated tests have no terminal and should be short: the live
+views, and exporting and importing a million points. CI does the latter with 60,000. The live views weren't tried on
+Linux.
 
 **Goal:** `nova-cli` is as good to use as `redis-cli`, and shows time series better.
 
@@ -223,7 +215,7 @@ documented, above all for labels and for writing the same timestamp twice.
 
 - "Import/export tools for CSV and line-oriented formats" (Milestone 9)
 
-The rest of this issue has no item in the roadmap, so it isn't part of the 80. Section 8 suggests items for it.
+The rest of this issue has no item in the roadmap. Section 8 suggests items for it.
 
 **Includes:**
 
@@ -234,7 +226,7 @@ The rest of this issue has no item in the roadmap, so it isn't part of the 80. S
 - Relative times such as `-1h`
 - Import and export, with output as a table, JSON, or CSV
 
-**Changes:** `crates/cli`, whose code is now all in `main.rs`. It uses Nova's own protocol.
+**Changes:** `crates/cli`. It uses Nova's own protocol.
 
 **Needs first:** N-15, only because of the order the owner set.
 
@@ -256,6 +248,11 @@ The rest of this issue has no item in the roadmap, so it isn't part of the 80. S
 batches that fit in a request of 8,192 bytes, and several at once, or every batch waits for the disk alone.
 
 ### N-16: Install Nova in one step
+
+**Done, but nothing is published.** CI follows the README's steps for Docker on a fresh machine for every change,
+and has built the programs for all four systems. The release checklist repeats the quick start on a machine with
+nothing but Docker. Only the first release will run the jobs that prepare a draft and publish the image. It needs
+decision [3](#4-decisions-for-the-owner).
 
 **Goal:** Someone without Rust can start Nova with one command.
 
@@ -285,6 +282,9 @@ That is why publishing waits for N-18.
 
 ### N-17: Use Nova from Python, TypeScript, Go, and Java
 
+**Done.** [clients/](../clients/README.md) has the guides and tests. The Python package `nova-timeseries` isn't
+published, and its name and version belong to decision [3](#4-decisions-for-the-owner).
+
 **Goal:** Developers in the four most requested languages have a tested way to use Nova.
 
 **Closes:**
@@ -309,6 +309,10 @@ That is why publishing waits for N-18.
 Run these tests while N-15 is still being reviewed, since fixing the protocol is cheap until then.
 
 ### N-18: Passwords and encryption
+
+**The first pull request is done.** [RFC 0010](rfcs/0010-passwords-and-encryption.md) describes both. **Missing** is
+all of the second one: users with different rights, encrypted connections, and a password for the status address.
+That part of the RFC needs the owner's approval, and encryption needs decision [8](#4-decisions-for-the-owner).
 
 **Goal:** Nova can be reached over a network without letting everyone in.
 
@@ -339,6 +343,8 @@ Run these tests while N-15 is still being reviewed, since fixing the protocol is
 
 ### N-19: Delete points and series
 
+**Waits for the owner,** for decision [10](#4-decisions-for-the-owner).
+
 **Goal:** A user can delete a wrong value, a time range, or a whole series, and it stays deleted.
 
 **Closes:**
@@ -365,6 +371,10 @@ segments and logs tells which is which.
 `TS.DEL` isn't part of the Redis commands that were decided on. Ask the owner before adding it.
 
 ### N-20: See and limit what is stored
+
+**The first three points are done.** [RFC 0011](rfcs/0011-listing-names.md) describes them, with measurements for
+1,000,000 series. **Missing** is the last one: a limit on how fast a client creates series, and a benchmark that
+shows its effect. It needs decision [12](#4-decisions-for-the-owner).
 
 **Goal:** A user can find out which metrics and labels exist and what uses memory, and one client can't fill the
 index.
@@ -394,6 +404,9 @@ index.
 
 ### N-21: A Rust client
 
+**Almost done.** [`nova-client`](../crates/client/README.md) has tests for every point. **Missing:** `nova-bench`
+doesn't use it yet.
+
 **Goal:** Rust programs can use Nova with a client that handles connections, batches, and failures.
 
 **Closes:**
@@ -415,6 +428,8 @@ since that is the main one, and Rust programs that prefer RESP can use a Redis c
 **Size:** Medium. **Main risk:** A public interface is hard to change later. Keep it small.
 
 ### N-22: Rollups
+
+**An RFC is drafted,** with questions for the owner. See decision [13](#4-decisions-for-the-owner).
 
 **Goal:** Nova keeps summaries, such as one value per minute, for longer than the raw points, by itself.
 
@@ -442,6 +457,8 @@ rollups have to match it.
 
 ### N-24: Settings that are checked
 
+**Taken.**
+
 **Goal:** A wrong setting is reported before the server starts, and names of settings stay the same.
 
 **Closes:**
@@ -463,6 +480,8 @@ rollups have to match it.
 `crates/server`.
 
 ### N-25: Keep working when the disk is full or slow
+
+**Waits for the owner,** for decision [11](#4-decisions-for-the-owner).
 
 **Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
 clients.
@@ -491,6 +510,8 @@ clients.
 space needs a dependency, because Nova's own code doesn't use `unsafe`.
 
 ### N-26: Back up and restore
+
+**An RFC is drafted,** with questions for the owner. See decision [13](#4-decisions-for-the-owner).
 
 **Goal:** A running database can be copied, and the copy is known to work.
 
@@ -602,10 +623,12 @@ two need separate functions.
 
 **Size:** Small. **Main risk:** Grafana can send queries outside the supported part of PromQL.
 
-There is also a Redis data source for Grafana that uses `TS.*` commands. Try it once N-15 is done. If it still
+There is also a Redis data source for Grafana that uses `TS.*` commands. It can be tried now. If it still
 works and is maintained, Nova has a chart much earlier.
 
 ### N-31: Check and repair segments
+
+**Done.** [OPERATIONS.md](OPERATIONS.md) describes `nova-server segments` and `nova-server repair`.
 
 **Goal:** An operator can see what is wrong with a damaged database and save everything that is intact.
 
@@ -629,6 +652,13 @@ works and is maintained, Nova has a chart much earlier.
 must not change.
 
 ### N-32: Close the gaps in testing
+
+**Partly done.** The coverage limits, the random tests, and the jobs exist. **Missing:**
+
+- A first run of the weekly checks on GitHub, with all fuzz targets, Miri, and the sanitizer, and repairs of what it
+  finds
+- A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
+- Random tests and a fuzz target for `DESCRIPTIONS`, which came with N-15
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
 
@@ -660,6 +690,8 @@ is found.
 weekly run. On the shared 16 GB machine, only run single test files, and leave the rest to GitHub.
 
 ### N-33: Segment format, version 2
+
+**Waits for the owner,** for decision [10](#4-decisions-for-the-owner).
 
 **Goal:** Files are smaller, and sums and averages don't have to read every point.
 
@@ -999,79 +1031,104 @@ documentation has to say so, and how an operator makes sure.
 **Size:** Large. **Main risk:** Slow reads, and a large library for access to object storage. It is last because
 nobody has more data than a disk holds yet.
 
-## 3. Build waves
+## 3. What comes next
 
-At most three agents work at once, including the session on `dev`. Each has a lane, and the lanes exist because
-of which files are shared:
+**Five sessions can work at once, but only one can build or test at a time,** because they share a machine. So one
+session builds, and the others write, review, or prepare an RFC. The lanes exist because of which files are shared:
 
-- **Engine lane:** whoever changes `crates/engine`, the log, or the manifest. Only one agent at a time.
-- **Server lane:** whoever changes `crates/server` or `crates/protocol`. Only one agent at a time.
+- **Engine lane:** whoever changes `crates/engine`, the log, or the manifest. Only one session at a time.
+- **Server lane:** whoever changes `crates/server` or `crates/protocol`. Only one session at a time.
 - **Separate lane:** new directories, new crates, and crates that nobody else is changing.
 
-| Wave | Engine lane | Server lane | Separate lane |
-| --- | --- | --- | --- |
-| **1, now** | N-14 expiry (done) | used by N-14 | N-16 packages, N-32 testing gaps |
-| **2** | free | N-15 Redis clients (taken) | N-31 segment check, tests for N-17 |
-| **3** | free | N-18 passwords | N-23 `nova-cli` (taken), N-17 other languages |
-| | **First version to try** | | |
-| **4** | N-12 crash matrix (taken) | N-24 settings | N-21 Rust client |
-| **5** | N-19 delete | N-27 HTTP | free |
-| **6** | used by N-20 | N-20 see and limit | N-33 segment format 2 |
-| **7** | N-22 rollups | N-28 Prometheus | N-34 faster reads |
-| **8** | N-25 full or slow disk | N-29 PromQL | free |
-| **9** | N-26 backup | N-37 protocol versions | N-30 Grafana |
-| **10** | N-35 store the index | N-36 preview and record | N-41 replication stream |
-| **11** | N-42 replica | used by N-42 | N-45 failover design |
-| **12** | used by N-43 | N-43 read from replicas | N-38 upgrades |
-| **13** | N-44 promotion | used by N-44 | N-39 failures, then N-40 guides |
-| **14** | N-46 object storage | free | free |
+**Can start now,** the most useful first:
 
-A wave doesn't have to end everywhere before the next begins. An agent can go on when what its issue needs is
-merged and its lane is free.
+| What | Issue | Lane | Builds here |
+| --- | --- | --- | --- |
+| Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
+| Let `nova-bench` use the Rust client | N-21 | Separate | Few |
+| Random tests and a fuzz target for `DESCRIPTIONS` | N-32 | Separate | Few |
+| Write the RFC for HTTP | N-27 | None | None |
+| Write the RFC for PromQL, with the functions of decision 7 | N-29 | None | None |
+| Try the Redis data source in Grafana | N-30 | Separate | One |
+| Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
+| Write the first programs for [examples](../examples/README.md) | N-40 | Separate | Few |
+
+N-24 is being built, and has the server lane.
+
+**Wait for the owner:**
+
+| What | [Decision](#4-decisions-for-the-owner) | What waits for it in turn |
+| --- | ---: | --- |
+| The first release | 3 | Everyone who wants to try Nova |
+| N-19 delete | 10 | N-35, N-36, N-41 |
+| N-33 segment format 2 | 10 | N-34, N-38, N-46 |
+| N-25 full or slow disk | 11 | N-26, N-36 |
+| N-18 encryption | 8 | N-27, N-42 |
+| N-20 limit on new series | 12 | Nothing |
+| N-22 rollups | 13 | Nothing |
+| N-26 backup, after N-25 | 13 | N-36, N-39, N-40, N-41 |
+
+**Wait for other issues:**
+
+| What | Waits for |
+| --- | --- |
+| N-18 users with different rights | N-24, because both change the server's settings, and the owner's approval of the RFC |
+| N-27 HTTP | N-24, and decision 8 |
+| N-28 Prometheus, N-29 PromQL, N-37 protocol versions | N-27 |
+| N-30 Grafana | N-29 |
+| N-34 faster reads | N-33 |
+| N-35 store the index | N-19 |
+| N-36 preview and record | N-18, N-19, N-25, N-26 |
+| N-38 upgrades | N-33, N-35, N-37 |
+| N-39 failures on purpose, N-40 guides | N-26, N-38 |
+| N-41 replication stream | N-19, N-26, and decision 6 |
+| N-42, N-43, N-44, N-45 replicas and failover | N-41, one after the other. N-42 also needs the encryption of N-18 |
+| N-46 object storage | N-33, N-38 |
+
+**Suggested order in the two shared lanes,** if the owner agrees to what is proposed:
+
+| Lane | Order |
+| --- | --- |
+| Engine | N-19, N-25, N-33, N-22, N-26, N-35, N-42, N-44, N-46 |
+| Server | N-24, the rest of N-18, N-27, N-28, N-29, N-37, N-36, N-43 |
+
+This follows what Nova's users would miss first. What the first users report can change it.
 
 **Where lanes touch**
 
-- **N-17** can write its tests in wave 2, against the RFC of N-15, and run them on that branch. It ends in wave 3.
-- **N-18 and N-23** (wave 3) both change `crates/cli`. N-18 only adds a way to give a password, and leaves the rest to
-  N-23.
-- **N-31 and N-15** (wave 2) both change `crates/server/src/main.rs`. N-31 only adds to the `repair` command, and is
-  merged second. It also adds one function to the engine, which is free then.
 - **N-19, N-22, and N-26** each add commands. The engine part comes first. The few lines in `crates/protocol` and
   `crates/server` are added at the end, after the issue in the server lane is merged.
 - **N-33 and N-34** change one function in `crates/engine/src/view.rs`. That change is a pull request of its own.
-- **N-22 and N-34** (wave 7) both change `crates/query`. N-22 only adds functions, and is merged second.
+- **N-22 and N-34** both change `crates/query`. N-22 only adds functions, and is merged second.
 - **N-41** reads the log, which belongs to the engine lane. It only adds a way to read, and doesn't change how
   anything is written.
-- **Two issues in one field** have an agent each in waves 1 to 3, because another lane is free or used by the same
-  session. In wave 13, one agent does both, one after the other.
-- **Empty fields** in waves 5 and 8 are room for what the first users report.
 
 **File formats must change in this order,** so that each version is released and tested before the next:
 
 | Order | Issue | What it changes |
 | ---: | --- | --- |
-| 1 | N-14 | Stored retention rules, and perhaps the manifest |
-| 2 | N-19 | A new kind of log record, and deletions in the manifest |
+| 1 | N-14, N-15 (done) | Stored retention rules, and what `TS.CREATE` stores |
+| 2 | N-19 | Stored deletions, and the manifest |
 | 3 | N-33 | Segments, version 2 |
 | 4 | N-22 | Stored rollup rules |
 | 5 | N-26 | The time in log records |
 | 6 | N-35 | The index file, listed in the manifest |
 | 7 | N-46 | The location of segments in the manifest |
 
-**On the shared machine,** only one agent builds or tests at a time. The others write code and run the test of a
-single file. GitHub runs the full checks. Nobody leaves a server running.
+**On the shared machine,** every build and test waits for the same lock. GitHub runs the full checks. Nobody leaves
+a server running.
 
 ## 4. Decisions for the owner
 
 **Already decided,** and not open any more:
 
-- The next three steps, in this order: expiry (N-14), Redis clients (N-15), and `nova-cli` (N-23).
+- The order of the first steps: expiry (N-14), Redis clients (N-15), and `nova-cli` (N-23). All three are done.
 - How far Redis support goes. [N-15](#n-15-redis-clients-can-connect) has the list.
 - Nova's own text protocol stays the main one, with Redis support next to it. There is no binary protocol unless
   measurements show that the text limits Nova.
 
-Of the open decisions, 1 to 5 are needed before the first version. The others can wait until the issue that needs
-them.
+Decisions 1, 2, and 4 were built as recommended. **The first release needs 3 and 5.** 8, 10, 11, 12, and 13 hold up
+work that could go on now. The others can wait until the issue that needs them.
 
 **1. What is a Redis key in Nova, and what happens when a timestamp is written twice?** (N-15)
 
@@ -1134,7 +1191,27 @@ for Prometheus's compression, `snap`, is under BSD-3-Clause. Both licenses are p
 
 One person can merge, release, and answer security reports today. Recommendation: invite a second person once
 someone contributes regularly. Until then, RFCs that wait for the owner are the narrowest point of this plan, so
-set aside time for them, above all for N-15, N-18, N-19, and N-33.
+set aside time for them, above all for N-18, N-19, and N-33.
+
+**10. May new files be unreadable for earlier builds?** (N-19, N-33)
+
+After the first deletion, earlier builds would refuse to open the database, and the same is true once there is a
+segment in the new format. New builds keep reading old files. Recommendation: yes, and both before the first
+release, as nobody depends on going back yet.
+
+**11. What should happen when the disk is almost full?** (N-25)
+
+Recommendation: warn when less than 5 GiB is free, and refuse writes below 512 MiB, with lower limits on small disks.
+Reading, expiry, and deleting go on. This is on by default, and the limits are settings.
+
+**12. How many new series may a client create in a short time?** (N-20)
+
+Recommendation: a limit that is on by default, is so high that ordinary programs never notice it, and can be changed.
+
+**13. How should rollups and backups work?** (N-22, N-26)
+
+The draft of each RFC ends with six questions, and has a recommendation for each. Building can start once they are
+answered.
 
 ## 5. Not yet
 
@@ -1169,28 +1246,30 @@ People will try Nova if this works in five minutes, on a machine that has only D
 
 **This takes five issues:**
 
-| Order | Issue | What is needed of it |
-| ---: | --- | --- |
-| 1 | N-14 Data expires | All of it |
-| 2 | N-15 Redis clients can connect | All of it, including many commands at once |
-| 3 | N-18 Passwords and encryption | Only the first pull request: a password, and no open port without one |
-| 4 | N-17 Other languages | Only the tests and guide for Python and TypeScript |
-| 5 | N-16 Install in one step | Building can start now, and publishing is the last step |
+| Order | Issue | What is needed of it | State |
+| ---: | --- | --- | --- |
+| 1 | N-14 Data expires | All of it | Done |
+| 2 | N-15 Redis clients can connect | All of it, including many commands at once | Done |
+| 3 | N-18 Passwords and encryption | Only the first pull request: a password, and no open port without one | Done |
+| 4 | N-17 Other languages | Only the tests and guide for Python and TypeScript | Done, for all four |
+| 5 | N-16 Install in one step | Building, and then publishing | Publishing is left |
 
-N-14, N-15, and N-18 have to follow each other, because each changes the server. That is the shortest possible
-path, and more agents don't shorten it. N-16 and N-17 run next to them. Waves 1 to 3 therefore lead to this version.
-
-**Good to have, but not required:** N-32 and N-31, because they find and explain damage before strangers do, and the
-upgrade of `nova-cli` (N-23), which is what many people will see first. N-23 runs next to N-18, so it doesn't make
-the path longer. If it isn't complete by then, publish with the parts that are.
+N-31 and N-23 weren't required, but are done too.
 
 **Left out on purpose:** deletion, rollups, HTTP, Prometheus, Grafana, and replicas. The first people to try Nova
-should tell us which of these they miss. The waves after that can be changed by what they say.
+should tell us which of these they miss. What they say can change the order after that.
 
 **Before the tag:** everything in the [release checklist](policies/releases.md#checklist), a first run of all fuzz
 targets, and a sentence in the README that this is a preview.
 
 ## 7. How this was checked
+
+**On 2026-12-14,** each point under "Done when" of the issues that were built was compared with the code, the tests,
+the descriptions of the pull requests, and the runs on GitHub. What nobody has shown to work is named as missing. A
+script counted the items again: every open one is still in exactly one issue or in section 5, and the tables match.
+Nothing was built or run for this update.
+
+**On 2026-12-13,** for the first version:
 
 A script read every list item of `ROADMAP.md` after the status legend and joined lines that were wrapped. It then
 collected every quoted item under "Closes" in section 2 and in the table of section 5, and compared the two lists.
@@ -1206,41 +1285,29 @@ described for N-11, and the result about four logs, come from the session that i
 
 ## 8. Suggested edits to the roadmaps
 
-Another session is changing both files, so these are only suggestions.
+**`ROADMAP.md`,** for the owner to decide, since they change what an item asks for:
 
-**`ROADMAP.md`**
-
-1. Mark the two items of N-11 as finished when it is merged.
-2. Extend the explanation of `[ ]` or add a mark for "partly done". Ten items are, as section 1 shows.
-3. Change "Aggregate pushdown into segment scans" to say that `min`, `max`, and `count` already work that way.
-4. Change "Go, Python, Java, and TypeScript clients based on demonstrated demand" to "Tested support for existing
-   Redis clients in Go, Python, Java, and TypeScript, and packages where there is demand". As it stands, nobody can
-   tell when it is done.
-5. Add to "Versioned native protocol with capability negotiation" that this is the text protocol, and that a binary one
-   depends on measurements.
-6. Merge "Tenant-aware placement and quotas" with the tenant item of Milestone 10, or say how they differ.
-7. Add the features that Redis users expect and that no item names: many commands at once on one connection,
-   deleting a time range, and selecting series by labels alone.
-8. Add items for the upgrade of `nova-cli` (N-23), for example to Milestone 9. They are new, and not part of the 161
-   items that are counted here:
+1. Extend the explanation of `[ ]` or add a mark for "partly done". Ten items are, as section 1 shows.
+2. Change "Aggregate pushdown into segment scans" to say that `min`, `max`, and `count` already work that way.
+3. Change "Go, Python, Java, and TypeScript clients based on demonstrated demand" to "Tested support for existing
+   Redis clients in Go, Python, Java, and TypeScript, and packages where there is demand". That is what was built.
+4. Add to "Versioned native protocol with capability negotiation" that this is the text protocol, and that a binary
+   one depends on measurements.
+5. Merge "Tenant-aware placement and quotas" with the tenant item of Milestone 10, or say how they differ.
+6. Add what Redis users expect and no item names. Many commands at once on one connection, and selecting series by
+   labels alone, are done. Deleting a time range isn't.
+7. Add the upgrade of `nova-cli` (N-23), which is done, for example to Milestone 9. It would be new, and isn't part of
+   the 161 items that are counted here:
    - Completion, hints, and automatic reconnection in `nova-cli`
    - Live views of the server and of a metric, and a latency test
    - Charts in the terminal, and relative times such as `-1h`
    - Output as a table, JSON, or CSV
-9. Change the item about RESP3 to name what was decided: RESP for Nova's own commands, and the most used time-series
+8. Change the item about RESP3 to name what was built: RESP for Nova's own commands, and the most used time-series
    commands of Redis.
-10. Link to this plan.
-
-**`docs/INTERNAL_ROADMAP.md`**
-
-1. Update "Path to 50%": 81 of 161 is the half that the plan aimed for.
-2. Set Milestone 3 to 9 of 11 when N-11 is merged.
-3. Add N-14 to N-46, or a link to section 2, and mark N-14, N-15, and N-23 as taken, in this order.
-4. Remove from the list of what is still open from N-01 to N-13 what has moved: fuzz targets, the coverage
-   threshold, and first runs (N-32), a command for metrics and labels (N-20), and sums in blocks (N-33).
 
 **Other files:**
 
-1. `examples/README.md` lists planned examples and has none. N-17 and N-21 should add the first ones there.
+1. `examples/README.md` lists planned examples and has none. The guides in `clients/` and `crates/client/examples`
+   have the first programs, and could be linked there.
 2. `ARCHITECTURE.md` names Zstandard nowhere but the roadmap does. Only LZ4 is built. Decide in N-33 whether a
    second method is worth it.
