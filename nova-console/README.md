@@ -112,6 +112,8 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 - Each database is a process with a password of its own that only listens inside the container. Requests of users are parsed and checked before they reach it.
 - Of API keys and sessions, only a hash is stored. GitHub's token is used once, to ask who somebody is.
 - The assistant sends Claude the question, the names of metrics and labels with some values of each label, and a summary of the result on the page. The server only passes on commands that read. A question costs about one cent, and each person can ask 40 a day.
+- Saved queries and dashboards are in Postgres, and belong to a database. A dashboard only has commands that read.
+- Imported files are read in the browser. Only their points reach the server, with the same checks as those of programs.
 - The Data page gets new points over a WebSocket from this server, so it only shows live what is written through this server.
 - **There are no backups.** The volume holds the only copy of all databases.
 
@@ -119,6 +121,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 
 ```bash
 node --test nova-console/server/test/console.test.mjs
+node --test nova-console/web/src/import/import.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.

@@ -3,17 +3,19 @@
 //! Nova's own parser reads every command before it is sent. So what is allowed is decided by what a command
 //! means, not by how it is written.
 
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
+use axum::http::StatusCode;
 use nova_protocol::{Command, RetentionCommand};
 use nova_types::{LabelSet, MetricName, Point, SeriesKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::{
     error::{ApiError, ApiResult},
     instances::Instance,
     limits::LIMITS,
-    time::{self, DAY},
+    time::{self, DAY, HOUR, MINUTE, SECOND},
 };
 
 #[derive(Serialize)]
@@ -45,6 +47,96 @@ enum Outcome {
     Text {
         text: String,
     },
+}
+
+impl Answer {
+    /// How many points it has, in all series together.
+    pub fn points(&self) -> usize {
+        match &self.result {
+            Outcome::Series { series } => series.iter().map(|series| series.points.len()).sum(),
+            _ => 0,
+        }
+    }
+
+    /// The answer as a list of rows. Points have the same three columns in every answer, whatever it is about, and
+    /// the labels of their series.
+    pub fn into_table(self) -> Vec<Map<String, Value>> {
+        match self.result {
+            Outcome::Series { series } => {
+                let names = short_names(&series);
+                let mut points: Vec<(i64, f64, usize)> = Vec::new();
+                for (index, one) in series.iter().enumerate() {
+                    points.extend(
+                        one.points
+                            .iter()
+                            .map(|(time, value)| (*time, *value, index)),
+                    );
+                }
+                // Grafana needs the times in order, and this keeps the order of the series at each time.
+                points.sort_by_key(|(time, _, index)| (*time, *index));
+                let rows = points.into_iter().map(|(time, value, index)| {
+                    let labels = series[index].labels.iter();
+                    let mut row: Map<String, Value> = labels
+                        .map(|(name, value)| (name.clone(), json!(value)))
+                        .collect();
+                    // Last, as a label can have the name of a column.
+                    row.insert("series".to_owned(), json!(names[index]));
+                    row.insert("time".to_owned(), json!(time));
+                    row.insert("value".to_owned(), json!(value));
+                    row
+                });
+                rows.collect()
+            }
+            Outcome::Names { names, .. } => {
+                let rows = names.into_iter().map(|name| row([("name", json!(name))]));
+                rows.collect()
+            }
+            Outcome::Counts { columns, rows } => {
+                let rows = rows.into_iter().map(|(name, numbers)| {
+                    let cells = std::iter::once(json!(name))
+                        .chain(numbers.into_iter().map(|number| json!(number)));
+                    row(columns.iter().copied().zip(cells))
+                });
+                rows.collect()
+            }
+            Outcome::Facts { facts } => {
+                let rows = facts
+                    .into_iter()
+                    .map(|(name, value)| row([("name", json!(name)), ("value", json!(value))]));
+                rows.collect()
+            }
+            Outcome::Text { text } => vec![row([("text", json!(text))])],
+        }
+    }
+}
+
+fn row<'a>(cells: impl IntoIterator<Item = (&'a str, Value)>) -> Map<String, Value> {
+    let cells = cells.into_iter();
+    cells
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
+}
+
+/// Short names for the series of one answer: the values of their labels, unless that isn't clear.
+fn short_names(series: &[Series]) -> Vec<String> {
+    let short: Vec<String> = series
+        .iter()
+        .map(|series| {
+            let values: Vec<_> = series.labels.iter().map(|(_, value)| &**value).collect();
+            if values.is_empty() {
+                series.metric.clone()
+            } else {
+                values.join(" ")
+            }
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let is_clear = short.iter().all(|name| seen.insert(name));
+    if is_clear {
+        short
+    } else {
+        series.iter().map(|series| series.key.clone()).collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -242,6 +334,64 @@ fn with_absolute_times(text: &str, now: i64) -> String {
     words.join(" ")
 }
 
+/// The same question about the last `length` milliseconds. Steps that don't fit that are replaced. Commands that
+/// aren't about a period stay as they are.
+pub fn with_period(text: &str, length: i64) -> String {
+    const BEFORE_OPERATION: usize = 4;
+    let mut words = split_words(text);
+    let is = |word: &str, name: &str| word.eq_ignore_ascii_case(name);
+    let has_period = words
+        .first()
+        .is_some_and(|word| is(word, "QUERY") || is(word, "RANGE"));
+    if !has_period || words.len() < BEFORE_OPERATION {
+        return text.to_owned();
+    }
+    words[2] = format!("-{length}ms");
+    "now".clone_into(&mut words[3]);
+    let is_rate = words
+        .get(BEFORE_OPERATION)
+        .is_some_and(|word| is(word, "RATE"));
+    let every = words
+        .iter()
+        .skip(BEFORE_OPERATION)
+        .position(|word| is(word, "EVERY"));
+    if let Some(step) = every.and_then(|index| words.get_mut(BEFORE_OPERATION + index + 1)) {
+        let width = time::parse_length(step).or_else(|| step.parse().ok());
+        let fits = width.is_some_and(|width| width > 0 && (20..=400).contains(&(length / width)));
+        if !fits {
+            *step = format!("{}ms", fitting_step(length, is_rate));
+        }
+    }
+    words.join(" ")
+}
+
+/// A distance between points that fills a period without crowding it. A rate needs several points in each step.
+fn fitting_step(length: i64, is_rate: bool) -> i64 {
+    const STEPS: [i64; 14] = [
+        SECOND,
+        2 * SECOND,
+        5 * SECOND,
+        10 * SECOND,
+        30 * SECOND,
+        MINUTE,
+        2 * MINUTE,
+        5 * MINUTE,
+        10 * MINUTE,
+        15 * MINUTE,
+        30 * MINUTE,
+        HOUR,
+        4 * HOUR,
+        DAY,
+    ];
+    let least = if is_rate {
+        (length / 60).max(10 * SECOND)
+    } else {
+        length / 180
+    };
+    let fitting = STEPS.into_iter().find(|step| *step >= least);
+    fitting.unwrap_or(DAY)
+}
+
 /// Splits at spaces, but not at those between braces or quotes, as Nova does.
 fn split_words(text: &str) -> Vec<String> {
     let (mut words, mut word) = (Vec::new(), String::new());
@@ -286,6 +436,7 @@ pub struct Question {
     /// With `first` and `last`, how many points of each series.
     #[serde(default)]
     count: Option<u32>,
+    /// A length, or `auto` for one that fits the period.
     every: Option<String>,
     /// Labels to combine series by. An empty list combines all of them.
     by: Option<Vec<String>>,
@@ -383,11 +534,13 @@ impl Question {
             }
         }
         if let Some(every) = &self.every {
-            let width = time::parse_length(every)
-                .filter(|width| *width > 0)
-                .ok_or_else(|| {
-                    ApiError::invalid("\"every\" is a length such as \"30s\" or \"5m\".")
-                })?;
+            let width = match every.as_str() {
+                "auto" => Some(fitting_step(to.saturating_sub(from), self.show == "rate")),
+                every => time::parse_length(every).filter(|width| *width > 0),
+            };
+            let width = width.ok_or_else(|| {
+                ApiError::invalid("\"every\" is a length such as \"30s\" or \"5m\", or \"auto\".")
+            })?;
             command = format!("{command} EVERY {width}");
         }
         match self.by.as_deref() {
@@ -441,12 +594,41 @@ impl NewPoint {
     }
 }
 
+/// Reads one point, a list of them, or an object with the list in `points`.
+pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
+    let points = match body {
+        Value::Object(mut body) if body.contains_key("points") => {
+            body.remove("points").unwrap_or_default()
+        }
+        Value::Array(points) => Value::Array(points),
+        point => Value::Array(vec![point]),
+    };
+    let points: Vec<NewPoint> = serde_json::from_value(points).map_err(|error| {
+        ApiError::invalid(format!(
+            "{error}. A point looks like {{\"metric\": \"temperature\", \"labels\": {{\"room\": \
+             \"kitchen\"}}, \"value\": 21.5}}."
+        ))
+    })?;
+    if points.len() > LIMITS.points_per_request {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "TOO_MANY_POINTS",
+            format!(
+                "Send at most {} points in a request.",
+                LIMITS.points_per_request
+            ),
+        ));
+    }
+    let now = time::now();
+    points.into_iter().map(|point| point.read(now)).collect()
+}
+
 /// Stores points after checking what Nova itself doesn't know: the space that a database can use, and mistakes
 /// that would make points disappear at once.
 pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiResult<usize> {
     if instance.disk_bytes().await >= LIMITS.disk_bytes {
         return Err(ApiError::new(
-            axum::http::StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::INSUFFICIENT_STORAGE,
             "DATABASE_FULL",
             "The database has used all of its disk space. Old points make room when they expire.",
         ));
@@ -459,7 +641,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
         }
         if point.timestamp < oldest {
             return Err(ApiError::new(
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 "TIME_TOO_OLD",
                 format!(
                     "The time {} is more than {} days ago, so the point would expire at once. Times are in \
@@ -471,7 +653,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
         }
         if point.timestamp > now + DAY {
             return Err(ApiError::new(
-                axum::http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 "TIME_IN_FUTURE",
                 format!(
                     "The time {} is more than a day in the future.",
@@ -520,6 +702,71 @@ mod tests {
     }
 
     #[test]
+    fn a_question_can_be_about_another_period() {
+        for (saved, asked) in [
+            (
+                "QUERY cpu -1h now AVG EVERY 5m",
+                "QUERY cpu -86400000ms now AVG EVERY 5m",
+            ),
+            (
+                "query cpu -1h now avg every 2s by host",
+                "query cpu -86400000ms now avg every 600000ms by host",
+            ),
+            (
+                "QUERY hits_total -1h now RATE EVERY 10s",
+                "QUERY hits_total -86400000ms now RATE EVERY 1800000ms",
+            ),
+            (
+                r#"QUERY every{a="every 1s"} 1 2 LAST 1"#,
+                r#"QUERY every{a="every 1s"} -86400000ms now LAST 1"#,
+            ),
+            ("TOP METRICS", "TOP METRICS"),
+        ] {
+            assert_eq!(with_period(saved, DAY), asked);
+        }
+    }
+
+    #[test]
+    fn an_answer_becomes_a_table() {
+        let series = |key: &str, points: &[(i64, f64)]| {
+            let points = points.iter().map(|(time, value)| Point::new(*time, *value));
+            Series::new(&key.parse().unwrap(), &points.collect::<Vec<_>>())
+        };
+        let table = |series: Vec<Series>| {
+            let answer = Answer {
+                command: String::new(),
+                took_us: 1,
+                result: Outcome::Series { series },
+            };
+            json!(answer.into_table())
+        };
+        assert_eq!(
+            table(vec![
+                series(r#"t{room="hall"}"#, &[(0, 1.0), (1000, 2.0)]),
+                series(r#"t{room="bar"}"#, &[(1000, 3.0)]),
+            ]),
+            json!([
+                { "time": 0, "series": "hall", "value": 1.0, "room": "hall" },
+                { "time": 1000, "series": "hall", "value": 2.0, "room": "hall" },
+                { "time": 1000, "series": "bar", "value": 3.0, "room": "bar" },
+            ])
+        );
+        // Two series with the same values in different labels need their whole names, and a label can be called
+        // like a column.
+        assert_eq!(
+            table(vec![
+                series(r#"t{time="a"}"#, &[(0, 1.0)]),
+                series(r#"t{room="a"}"#, &[(0, 2.0)]),
+            ]),
+            json!([
+                { "time": 0, "series": "t{time=\"a\"}", "value": 1.0 },
+                { "time": 0, "series": "t{room=\"a\"}", "value": 2.0, "room": "a" },
+            ])
+        );
+        assert_eq!(table(Vec::new()), json!([]));
+    }
+
+    #[test]
     fn questions_become_commands() {
         let command = |json: &str| {
             let question: Question = serde_json::from_str(json).unwrap();
@@ -540,6 +787,11 @@ mod tests {
         assert_eq!(
             command(r#"{"metric":"cpu","from":1,"to":2,"show":"last"}"#).unwrap(),
             "QUERY cpu 1 2 LAST 1"
+        );
+        assert_eq!(
+            command(r#"{"metric":"cpu","from":0,"to":3600000,"show":"avg","every":"auto"}"#)
+                .unwrap(),
+            "QUERY cpu 0 3600000 AVG EVERY 30000"
         );
         for json in [
             r#"{"metric":"cpu 1 2"}"#,

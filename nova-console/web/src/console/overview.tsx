@@ -453,7 +453,11 @@ function Empty() {
         />
       </section>
       <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-3 px-1">
-        <p className="text-sm text-muted">Only looking around?</p>
+        <p className="text-sm text-muted">Have a CSV or Excel file?</p>
+        <LinkButton look="quiet" size="small" icon="file" to="import">
+          Import it
+        </LinkButton>
+        <p className="text-sm text-muted sm:ml-4">Only looking around?</p>
         <Button look="quiet" size="small" isBusy={isBusy} onClick={fill}>
           {isBusy ? "Filling…" : "Fill it with sample data"}
         </Button>

@@ -4,6 +4,7 @@ mod assistant;
 mod auth;
 mod command;
 mod config;
+mod dashboards;
 mod databases;
 mod db;
 mod demo;
@@ -27,7 +28,7 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer};
@@ -155,6 +156,24 @@ fn router(app: Arc<App>) -> Router {
         .route("/databases/{id}/command", post(databases::run))
         .route("/databases/{id}/assistant", post(assistant::ask))
         .route("/databases/{id}/live", get(live::watch))
+        .route("/databases/{id}/points", post(databases::import))
+        .route(
+            "/databases/{id}/saved",
+            get(dashboards::saved).post(dashboards::save),
+        )
+        .route("/databases/{id}/saved/{query}", delete(dashboards::forget))
+        .route(
+            "/databases/{id}/dashboards",
+            get(dashboards::list).post(dashboards::create),
+        )
+        .route(
+            "/databases/{id}/dashboards/{dashboard}",
+            put(dashboards::change).delete(dashboards::delete),
+        )
+        .route(
+            "/databases/{id}/dashboards/{dashboard}/answers",
+            get(dashboards::answers),
+        )
         .route("/databases/{id}/overview", get(overview::show))
         .route(
             "/databases/{id}/keys",

@@ -240,6 +240,58 @@ test("the assistant writes commands that can run, and only those that read", asy
   assert.equal((await bola("POST", `/databases/${shop.id}/assistant`, { turns: [{ is_person: true, text: "Hello" }] })).status, 404);
 });
 
+test("points can be imported in the console", async () => {
+  const time = Date.now() - 60_000;
+  const points = ["north", "south"].map((door, index) => ({ metric: "imported", labels: { door }, time, value: index + 1 }));
+  assert.deepEqual(await ada("POST", `/databases/${shop.id}/points`, points), { status: 200, body: { written: 2 } });
+  assert.deepEqual(codeOf(await ada("POST", `/databases/${shop.id}/points`, [{ ...points[0], time: 1 }])), [400, "TIME_TOO_OLD"]);
+  assert.equal((await bola("POST", `/databases/${shop.id}/points`, points)).status, 404);
+
+  const table = await api("query", key, { metric: "imported", show: "max", every: "auto", format: "table" });
+  assert.deepEqual(table.body.map(({ series, door, value }) => [series, door, value]), [["north", "north", 1], ["south", "south", 2]]);
+  assert.equal((await api("query", key, { metric: "imported", format: "csv" })).status, 400);
+});
+
+test("queries can be saved, and only those that read", async () => {
+  const path = `/databases/${shop.id}/saved`;
+  assert.equal((await ada("POST", path, { name: "Doors", command: "QUERY imported -1h now" })).status, 204);
+  assert.equal((await ada("POST", path, { name: "Doors", command: "QUERY imported -2h now" })).status, 204);
+  assert.equal((await ada("POST", path, { name: "Bad", command: "WRITE a now 1" })).status, 400);
+  const { body } = await ada("GET", path);
+  assert.deepEqual(body.map(({ name, command }) => [name, command]), [["Doors", "QUERY imported -2h now"]]);
+  assert.equal((await bola("GET", path)).status, 404);
+  assert.equal((await ada("DELETE", `${path}/${body[0].id}`)).status, 204);
+  assert.deepEqual((await ada("GET", path)).body, []);
+});
+
+test("a dashboard answers all of its charts, also if one of them fails", async () => {
+  const path = `/databases/${shop.id}/dashboards`;
+  const chart = (command) => ({ title: "Doors", command, view: "chart", is_wide: false });
+  const charts = [chart("QUERY imported -1h now MAX EVERY 1m"), chart("RANGE imported -1h now"), chart("TOP METRICS")];
+  const { status, body: { id } } = await ada("POST", path, { name: "Shop", charts });
+  assert.equal(status, 201);
+  assert.deepEqual((await ada("GET", path)).body, [{ id, name: "Shop", charts }]);
+
+  const { body: answers } = await ada("GET", `${path}/${id}/answers`);
+  assert.deepEqual(answers.map(({ command }) => command), charts.map(({ command }) => command));
+  assert.equal(answers[0].answer.series.length, 2);
+  assert.equal(answers[2].answer.kind, "counts");
+  // Steps of a minute would be too fine for a week.
+  const week = (await ada("GET", `${path}/${id}/answers?range=7d`)).body[0].answer;
+  const [, from, to, every] = week.command.match(/ (\d+) (\d+) MAX EVERY (\d+)/).map(Number);
+  assert.deepEqual([to - from, every], [7 * 86_400_000, 3_600_000]);
+  assert.equal((await ada("GET", `${path}/${id}/answers?range=long`)).status, 400);
+
+  assert.equal((await ada("PUT", `${path}/${id}`, { name: "Doors", charts: [charts[1], charts[0]] })).status, 204);
+  assert.equal((await ada("PUT", `${path}/${id}`, { name: "Doors", charts: [chart("FLUSH")] })).status, 400);
+  assert.equal((await bola("PUT", `${path}/${id}`, { name: "Mine", charts: [] })).status, 404);
+  assert.deepEqual((await ada("GET", path)).body, [{ id, name: "Doors", charts: [charts[1], charts[0]] }]);
+  const more = await Promise.all(Array.from({ length: 10 }, () => ada("POST", path, { name: "More", charts: [] })));
+  assert.ok(more.some((answer) => answer.status === 409));
+  assert.equal((await ada("DELETE", `${path}/${id}`)).status, 204);
+  assert.equal((await ada("GET", `${path}/${id}/answers`)).status, 404);
+});
+
 test("keys can be limited and deleted", async () => {
   const path = `/databases/${shop.id}/keys`;
   const create = async (can_read, can_write) =>

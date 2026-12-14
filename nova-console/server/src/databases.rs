@@ -87,7 +87,7 @@ async fn stats(instance: &Instance) -> Option<Stats> {
 }
 
 /// Finds a database of this person. Those of others look as if they didn't exist.
-async fn find(app: &App, user: &User, id: Uuid) -> ApiResult<Row> {
+pub async fn find(app: &App, user: &User, id: Uuid) -> ApiResult<Row> {
     let client = app.postgres.get().await?;
     let query = format!("SELECT {COLUMNS} FROM databases WHERE id = $1 AND user_id = $2");
     let row = client.query_opt(&query, &[&id, &user.id]).await?;
@@ -393,6 +393,19 @@ pub async fn run(
     ))
 }
 
+/// Stores points that somebody imports in the console, as `/v1/write` does for programs.
+pub async fn import(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Body(body): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    let instance = find_running(&app, &user, id).await?;
+    instance.writes.check()?;
+    let written = command::write(&instance, command::read_points(body)?).await?;
+    Ok(Json(json!({ "written": written })))
+}
+
 pub async fn keys(
     State(app): State<Arc<App>>,
     user: User,
@@ -507,7 +520,7 @@ fn hint(key: &str) -> String {
     key.chars().take(11).collect()
 }
 
-fn check_name(name: &str) -> ApiResult<&str> {
+pub fn check_name(name: &str) -> ApiResult<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
         return Err(ApiError::invalid("A name has 1 to 60 characters."));

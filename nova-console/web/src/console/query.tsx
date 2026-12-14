@@ -5,10 +5,12 @@ import { ExportMenu } from "../data/export.tsx";
 import { Grid } from "../data/grid.tsx";
 import { MetricTree } from "../data/metric-tree.tsx";
 import { arrange, MAX_COLUMNS, sheetOf, usualShape, type Row, type Shape, type Sorting } from "../data/sheet.ts";
+import { isReading } from "../dashboards/commands.ts";
+import { SaveMenu } from "../dashboards/save.tsx";
 import { periodOf, SeriesResult } from "../explore/result.tsx";
-import { call, messageOf, type Answer, type Metric } from "../lib/api.ts";
+import { call, get, messageOf, type Answer, type Metric, type SavedQuery } from "../lib/api.ts";
 import { count, duration, plural } from "../lib/format.ts";
-import { useTitle } from "../lib/hooks.ts";
+import { useResource, useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
 import { Button, IconButton, Problem, Segments } from "../ui/basics.tsx";
 import { Command } from "../ui/code.tsx";
@@ -156,13 +158,13 @@ function Workbench() {
         <MetricTree metrics={known} hasMore={metrics.data?.has_more} onChoose={(metric) => runElsewhere(`QUERY ${metric} -1h now`)} className={isPanelOpen ? "hidden 2xl:flex" : "hidden lg:flex"} />
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="px-4 pt-4 pb-3"><Prompt key={tab.id} input={input} text={tab.text} onChange={(text) => change(tab.id, { text })} onRun={(text) => void run(text)} isBusy={isBusy} history={history} databaseId={database.id} metrics={known} /></div>
-          {entry?.answer ? <Result key={entry.id} entry={entry} answer={entry.answer} onRun={(command) => void run(command)} />
+          {entry?.answer ? <Result key={entry.id} databaseId={database.id} entry={entry} answer={entry.answer} onRun={(command) => void run(command)} />
             : entry?.error ? (
               <div className="space-y-3 px-4 py-2">
                 <Problem>{entry.error}</Problem>
                 {hasAssistant && <Button look="quiet" size="small" icon="assistant" disabled={assistant.isBusy} onClick={() => (showAssistant(true), assistant.ask("Why doesn't this command work, and what should it be?"))}>Ask the assistant to fix it</Button>}
               </div>
-            ) : <Start examples={examplesFor(known)} history={history.slice(0, 8)} onFill={fill} onRun={(command) => void run(command)} />}
+            ) : <Start databaseId={database.id} examples={examplesFor(known)} history={history.slice(0, 8)} onFill={fill} onRun={(command) => void run(command)} />}
         </div>
         {isPanelOpen && <AssistantPanel assistant={assistant} metrics={known} onCommand={runElsewhere} onClose={() => showAssistant(false)} />}
       </div>
@@ -171,10 +173,31 @@ function Workbench() {
 }
 
 /** What can be done with an empty tab. */
-function Start({ examples, history, onFill, onRun }: { examples: ReturnType<typeof examplesFor>; history: string[]; onFill: (command: string) => void; onRun: (command: string) => void }) {
+function Start({ databaseId, examples, history, onFill, onRun }: { databaseId: string; examples: ReturnType<typeof examplesFor>; history: string[]; onFill: (command: string) => void; onRun: (command: string) => void }) {
   const row = "grid w-full gap-x-6 gap-y-0.5 px-4 py-2.5 text-left transition-colors hover:bg-sunken focus-visible:-outline-offset-2";
+  const saved = useResource("saved", (signal) => get<SavedQuery[]>(`/databases/${databaseId}/saved`, signal));
+  const [problem, setProblem] = useState<string>();
+  const forget = async (id: string) => {
+    setProblem(undefined);
+    try { await call("DELETE", `/databases/${databaseId}/saved/${id}`); } catch (error) { setProblem(messageOf(error)); }
+    saved.reload();
+  };
   return (
     <div className="min-h-0 flex-1 space-y-8 overflow-y-auto px-4 pt-4 pb-10">
+      {Boolean(saved.data?.length) && (
+        <section className="@container">
+          <h2 className="title mb-2.5 px-1 text-[15px]">Saved</h2>
+          <ul className="overflow-hidden rounded-xl border border-line bg-surface">
+            {saved.data!.map(({ id, name, command }) => (
+              <li key={id} className="flex items-center border-t border-line first:border-0">
+                <button type="button" onClick={() => onRun(command)} className={`${row} min-w-0 flex-1 @2xl:grid-cols-[16rem_minmax(0,1fr)]`}><span className="truncate text-sm font-semibold">{name}</span><code className="truncate font-mono text-[13px]"><Command>{command}</Command></code></button>
+                <IconButton icon="trash" label={`Remove ${name}`} onClick={() => forget(id)} className="mr-2 shrink-0" />
+              </li>
+            ))}
+          </ul>
+          {problem && <div className="mt-3"><Problem>{problem}</Problem></div>}
+        </section>
+      )}
       <section className="@container">
         <h2 className="title mb-2.5 px-1 text-[15px]">Try one</h2>
         <ul className="overflow-hidden rounded-xl border border-line bg-surface">
@@ -212,7 +235,7 @@ function periodFor(answer: Extract<Answer, { kind: "series" }>): [number, number
   return asked && asked[1] - asked[0] <= (last - first) * 8 ? [Math.max(asked[0], 0), asked[1]] : [first, last];
 }
 
-function Result({ entry, answer, onRun }: { entry: Entry; answer: Answer; onRun: (command: string) => void }) {
+function Result({ databaseId, entry, answer, onRun }: { databaseId: string; entry: Entry; answer: Answer; onRun: (command: string) => void }) {
   // One value for each series isn't a course, so there is nothing to draw.
   const canDraw = answer.kind === "series" && answer.series.some((series) => series.points.length > 1);
   const [view, setView] = useState<View>(canDraw && entry.view === "chart" ? "chart" : "table");
@@ -240,6 +263,7 @@ function Result({ entry, answer, onRun }: { entry: Entry; answer: Answer; onRun:
           {view === "table" && sheet.rows.length > 5 && (
             <label className="relative block min-w-0"><Icon name="search" size={15} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-faint" /><input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} aria-label="Find in the rows" placeholder="Find in the rows" className="h-8 w-44 max-w-full rounded-md border border-line-strong bg-surface pr-2 pl-8 text-[13px] outline-offset-0 placeholder:text-faint" /></label>
           )}
+          {isReading(entry.command) && <SaveMenu database={databaseId} command={entry.command} />}
           <ExportMenu name={entry.command} sheet={sheet} rows={rows} />
         </div>
       </div>

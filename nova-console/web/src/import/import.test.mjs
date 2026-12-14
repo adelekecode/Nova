@@ -1,0 +1,79 @@
+// How files become points. From nova-console/web:
+//
+//   node --test src/import/import.test.mjs
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { workbook } from "../data/xlsx.ts";
+import { guess, missingIn, pointsOf, readNumber, readTime, requestsOf, summarize } from "./plan.ts";
+import { FileProblem, openFile, readRows } from "./read.ts";
+
+const ALL = { oldest: -Infinity, newest: Infinity };
+const rolesOf = (plan) => plan.columns.map(({ role, name }) => (role === "value" || role === "label" ? `${role} ${name}` : role));
+const points = (text, file, change = {}) => {
+  const table = readRows(text), plan = { ...guess(table, file), isUtc: true, ...change };
+  assert.equal(missingIn(plan), undefined);
+  return [...pointsOf(table, plan)].map(({ point, problem }) => problem ?? [point.metric, point.labels, new Date(point.time).toISOString(), point.value]);
+};
+
+test("rows can have quotes, empty lines, and any usual separator", () => {
+  assert.deepEqual(readRows('a,b\r\n"x, ""y""\nz",1\r\n\r\n2,'), { rows: [["a", "b"], ['x, "y"\nz', "1"], ["2", ""]], lines: [1, 2, 5], hasDecimalComma: false });
+  assert.deepEqual(readRows("﻿a;b\n1,5;2").rows, [["a", "b"], ["1,5", "2"]]);
+  assert.deepEqual(readRows("sep=|\na|b,c\n").rows, [["a", "b,c"]]);
+  assert.deepEqual(readRows("a\tb\n1\t2").rows, [["a", "b"], ["1", "2"]]);
+});
+
+test("numbers are read as they are written in different countries", () => {
+  for (const [text, hasComma, value] of [["21.5", false, 21.5], ["1,234.5", false, 1234.5], ["1.234,5", true, 1234.5], ["21,5", true, 21.5], ["−3", false, -3], ["1e3", false, 1000], ["true", false, 1], ["21,5", false, undefined], ["12 apples", false, undefined], ["", false, undefined]]) {
+    assert.equal(readNumber(text, hasComma), value, text);
+  }
+});
+
+test("times are read in the form that was chosen", () => {
+  const at = "2026-12-03T18:30:00.000Z";
+  for (const [text, form] of [
+    ["2026-12-03 18:30", "year"], ["2026-12-03T18:30:00Z", "year"], ["2026-12-03T19:30:00+01:00", "year"], ["2026/12/03 6:30 PM", "year"], ["3 Dec 2026 18:30", "year"],
+    ["03.12.2026 18:30", "day"], ["12/3/26 6:30 pm", "month"], ["1796322600", "s"], ["1796322600000", "ms"], ["1796322600000000000", "ns"],
+  ]) assert.equal(new Date(readTime(text, form, true)).toISOString(), at, text);
+  for (const [text, form] of [["2026-02-30", "year"], ["31/12/2026", "month"], ["Room 2026", "year"], ["", "ms"], ["25:00", "year"]]) assert.equal(readTime(text, form, true), undefined, text);
+});
+
+test("the meaning of columns is guessed", () => {
+  const rows = Array.from({ length: 20 }, (_, index) => `${index},2026-12-14 18:${10 + index},${index % 2 ? "hall" : "kitchen"},${20 + index / 10},${40 + index}`);
+  const table = readRows(`id,Time,Room,Temperature (°C),Humidity %\n${rows.join("\n")}`);
+  const plan = guess(table, "home.csv");
+  assert.deepEqual(rolesOf(plan), ["none", "time", "label room", "value temperature_c", "value humidity_percent"]);
+  const { points, series, metrics, problems } = summarize(table, plan, ALL);
+  assert.deepEqual([points, series, metrics, problems], [40, 4, ["temperature_c", "humidity_percent"], []]);
+});
+
+test("a file without names, with commas in its numbers, or with the date apart still works", () => {
+  const rows = ["21,5", "n/a", "x", "22,5", "23,5", "24,5", "25,5"].map((value, index) => `31.12.2026;18:3${index};${value}`);
+  const at = (minute, value) => ["living_room", {}, `2026-12-31T18:3${minute}:00.000Z`, value];
+  assert.deepEqual(points(rows.join("\n"), "Living room.csv"), [at(0, 21.5), "value", at(3, 22.5), at(4, 23.5), at(5, 24.5), at(6, 25.5)]);
+});
+
+test("a metric can have a column, as in files that were exported here", () => {
+  const rows = ["2026-12-14T18:00:00.000Z,cpu,a,1", "2026-12-14T18:00:00.000Z,memory,b,2", "soon,memory,b,2"];
+  assert.deepEqual(points(`time,metric,host,value\n${rows.join("\n")}`, "x.csv", { form: "year", columns: [["time", "time"], ["metric", "metric"], ["label", "host"], ["value", "value"]].map(([role, name]) => ({ role, name, hasComma: false })) }), [
+    ["cpu", { host: "a" }, "2026-12-14T18:00:00.000Z", 1], ["memory", { host: "b" }, "2026-12-14T18:00:00.000Z", 2], "time",
+  ]);
+});
+
+test("Excel files keep their times, texts, and numbers", async () => {
+  const time = Date.UTC(2026, 11, 14, 18, 30, 15);
+  const columns = [{ name: "time", kind: "time" }, { name: "room", kind: "text" }, { name: "value", kind: "number" }];
+  const blob = await workbook(columns, [{ cells: [time, "a & b <c>", 21.5] }, { cells: [time + 60_000, "hall", -3] }]);
+  const { sheets } = await openFile(new File([blob], "export.xlsx"));
+  assert.equal(sheets.length, 1);
+  assert.deepEqual((await sheets[0].read()).rows, [["time", "room", "value"], ["2026-12-14 18:30:15", "a & b <c>", "21.5"], ["2026-12-14 18:31:15", "hall", "-3"]]);
+  await assert.rejects(openFile(new File([new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 1])], "old.xls")), FileProblem);
+});
+
+test("requests are small enough, and leave out what can't be stored", () => {
+  const table = readRows(`time,value\n${Array.from({ length: 25 }, (_, index) => `${1_796_322_600_000 + index},${index}`).join("\n")}`);
+  const plan = guess(table, "a.csv");
+  const allowed = { oldest: 1_796_322_600_005, newest: Infinity };
+  assert.deepEqual([...requestsOf(table, plan, allowed, 0, { points: 8, bytes: 1e6 })].map(({ points }) => points), [8, 8, 4]);
+  const small = [...requestsOf(table, plan, allowed, 0, { points: 100, bytes: 500 })];
+  assert.ok(small.length > 1 && small.every(({ body, points }) => body.length < 500 && JSON.parse(body).length === points));
+});

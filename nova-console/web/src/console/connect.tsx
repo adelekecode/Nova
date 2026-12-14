@@ -19,6 +19,7 @@ import {
   Snippets,
   writeSnippets,
 } from "../ui/code.tsx";
+import { Grafana } from "./grafana.tsx";
 import { NewKey } from "./new-database.tsx";
 import { Page, PageHeader, useDatabase, Waiting } from "./shell.tsx";
 
@@ -95,6 +96,7 @@ export function Connect() {
           />
         </div>
       </section>
+      <Grafana />
       <Keys
         id={database.id}
         limit={session!.limits.keys}

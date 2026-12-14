@@ -11,6 +11,7 @@ import { Palette } from "./palette.tsx";
 export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
   ["explore", "Explore", "explore"],
+  ["dashboards", "Dashboards", "dashboards"],
   ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],
@@ -78,7 +79,7 @@ export function Shell({ user }: { user: User }) {
 
         <nav aria-label="Database" className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0">
           {id && current && PAGES.map(([path, name, icon]) => (
-            <NavLink key={path} end to={`/app/${id}${path && `/${path}`}`} className={({ isActive }) => `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`}>
+            <NavLink key={path} end={!path} to={`/app/${id}${path && `/${path}`}`} className={({ isActive }) => `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`}>
               <Icon name={icon} className="shrink-0 max-sm:hidden" />{name}
             </NavLink>
           ))}

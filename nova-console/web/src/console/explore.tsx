@@ -5,11 +5,13 @@ import { Board, type Found } from "../explore/board.tsx";
 import { Elsewhere } from "../explore/elsewhere.tsx";
 import { Example } from "../explore/example.tsx";
 import { MetricList } from "../explore/metric-list.tsx";
+import { SaveMenu } from "../dashboards/save.tsx";
 import { RecentViews, useRecent } from "../explore/recent.tsx";
 import { periodOf } from "../explore/result.tsx";
 import { Sentence } from "../explore/sentence.tsx";
 import { Strip } from "../explore/strip.tsx";
 import {
+  commandOf,
   EARLIER,
   everyOf,
   fittingEvery,
@@ -296,6 +298,7 @@ function Workbench() {
           <div className="flex items-center gap-1 @max-4xl:hidden">
             <RecentViews views={recent} />
             <CopyButton text={location.href} label="Copy link" />
+            <SaveMenu database={database.id} command={commandOf(view)} />
           </div>
         </header>
         <div className="grid items-start gap-x-6 gap-y-4 @4xl:grid-cols-[14.5rem_minmax(0,1fr)]">
@@ -372,6 +375,12 @@ function Workbench() {
                   <span className="flex items-center gap-1 @4xl:hidden">
                     <RecentViews views={recent} align="left" />
                     <CopyButton text={location.href} label="Copy link" />
+                    <SaveMenu
+                      database={database.id}
+                      command={commandOf(view)}
+                      side="above"
+                      align="left"
+                    />
                   </span>
                 </Elsewhere>
               </>

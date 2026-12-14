@@ -25,6 +25,8 @@ QUERY temperature -24h now AVG EVERY 15m BY room
 
 **+** opens another query beside this one. Each keeps its result until you close the page. [Run commands](run-commands) explains the language.
 
+To keep a query, choose **Save**: under a name, or as a chart on a [dashboard](dashboards).
+
 ## Work with the result
 
 | You want to | Do this |

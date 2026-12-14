@@ -34,6 +34,8 @@ The example for Python needs the package `requests`, which `pip install requests
 
 In **Explore**, choose `temperature` again. Your desk is now one of the rooms, with a single dot.
 
+If you have numbers in a spreadsheet already, you can also [import the file](import).
+
 ## Make it a line
 
 A line needs more points. This program sends one every two seconds, until you stop it with Ctrl-C:

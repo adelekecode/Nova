@@ -5,6 +5,8 @@ export const OUTLINE = [
     ["first-chart", "Your first chart", "From nothing to a chart of your own numbers"],
     ["charts", "Read your charts", "What the overview tells you, and how to ask about one metric"],
     ["query-data", "Query and see your data", "Ask in your own words, export, and watch points arrive"],
+    ["dashboards", "Dashboards and saved queries", "Keep the charts you look at every day together"],
+    ["import", "Import a file", "Numbers from a CSV or Excel file, without any code"],
     ["not-yet", "What Nova can't do yet", "Read this before you rely on it"],
   ]],
   ["Use it over HTTP", [
@@ -26,6 +28,7 @@ export const OUTLINE = [
     ["sensor", "A sensor or a script", "Readings that survive a bad connection"],
     ["servers", "Servers", "Processor, memory, and requests of each machine"],
     ["ai-tokens", "AI tokens and costs", "What each model uses, and what it costs"],
+    ["grafana", "Grafana", "Show Nova in the dashboards that you have already"],
     ["prices", "Prices", "Follow a price, and find its highs and lows"],
   ]],
   ["Run Nova yourself", [

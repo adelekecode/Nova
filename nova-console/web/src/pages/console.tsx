@@ -1,8 +1,10 @@
 import { Navigate, Route, Routes } from "react-router";
 import { Databases } from "../console/databases.tsx";
 import { Connect } from "../console/connect.tsx";
+import { DashboardsPage } from "../console/dashboards.tsx";
 import { DataPage } from "../console/data.tsx";
 import { Explore } from "../console/explore.tsx";
+import { ImportPage } from "../console/import.tsx";
 import { Overview } from "../console/overview.tsx";
 import { QueryPage } from "../console/query.tsx";
 import { SettingsPage } from "../console/settings.tsx";
@@ -23,8 +25,10 @@ export default function Console() {
         <Route path=":id" element={<DatabaseFrame />}>
           <Route index element={<Overview />} />
           <Route path="explore" element={<Explore />} />
+          <Route path="dashboards/:dashboard?" element={<DashboardsPage />} />
           <Route path="data" element={<DataPage />} />
           <Route path="query" element={<QueryPage />} />
+          <Route path="import" element={<ImportPage />} />
           <Route path="connect" element={<Connect />} />
           <Route path="settings" element={<SettingsPage />} />
         </Route>

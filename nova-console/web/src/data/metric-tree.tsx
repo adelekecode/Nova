@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Metric } from "../lib/api.ts";
 import { count, plural } from "../lib/format.ts";
 import { Icon, type IconName } from "../ui/icons.tsx";
 
-type Props = { metrics: Metric[]; hasMore?: boolean; current?: string; onChoose: (metric: string) => void; first?: { value: string; name: string; icon: IconName }; className?: string };
+type Props = { metrics: Metric[]; hasMore?: boolean; current?: string; onChoose: (metric: string) => void; first?: { value: string; name: string; icon: IconName }; last?: ReactNode; className?: string };
 
 /** What a database holds, as a list beside the data. */
-export function MetricTree({ metrics, hasMore, current, onChoose, first, className = "" }: Props) {
+export function MetricTree({ metrics, hasMore, current, onChoose, first, last, className = "" }: Props) {
   const [text, setText] = useState("");
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   const found = metrics.filter((metric) => words.every((word) => metric.name.toLowerCase().includes(word)));
@@ -34,6 +34,7 @@ export function MetricTree({ metrics, hasMore, current, onChoose, first, classNa
         {!found.length && <li className="px-2.5 py-2 text-[13px] text-muted">{metrics.length ? "No metric is called that." : "There are no metrics yet."}</li>}
         {hasMore && <li className="px-2.5 py-2 text-[13px] text-muted">These are the first {metrics.length}.</li>}
       </ul>
+      {last && <div className="border-t border-line p-2">{last}</div>}
     </nav>
   );
 }

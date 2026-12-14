@@ -82,6 +82,16 @@ function Browser() {
           name: "Everything, live",
           icon: "overview",
         }}
+        last={
+          <Link
+            to="../import"
+            relative="path"
+            className="flex h-9 items-center gap-2 rounded-md px-2.5 text-[13px] font-semibold text-muted hover:bg-sunken hover:text-ink"
+          >
+            <Icon name="file" size={16} />
+            Import a file
+          </Link>
+        }
         className="hidden lg:flex"
       />
       <label className="block border-b border-line bg-surface p-3 lg:hidden">

@@ -80,6 +80,16 @@ function Search({ onClose, databases, current, openNew, toggleTheme }: Props) {
         icon: "table",
         run: () => navigate("/app"),
       },
+      ...(current
+        ? [
+            {
+              name: "Import a file",
+              kind: "Action",
+              icon: "file" as const,
+              run: () => navigate(`/app/${current.id}/import`),
+            },
+          ]
+        : []),
       { name: "New database", kind: "Action", icon: "plus", run: openNew },
       {
         name: "Switch between light and dark",

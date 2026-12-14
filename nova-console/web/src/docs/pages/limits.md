@@ -7,6 +7,8 @@ The console is free while Nova is a preview. Limits make sure that one database 
 | Databases | {{limits.databases}} for each account |
 | Keys | {{limits.keys}} for each database |
 | Series | {{limits.series}} in each database |
+| Dashboards | {{limits.dashboards}} for each database, with {{limits.charts}} charts each |
+| Saved queries | {{limits.saved_queries}} for each database |
 | Time | Points are kept for {{limits.retention_ms}}, counted from their own time |
 
 Old points disappear by themselves. Nobody has to clean up.

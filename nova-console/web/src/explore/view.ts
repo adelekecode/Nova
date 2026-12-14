@@ -116,6 +116,16 @@ export const questionOf = (view: View): Question => ({
   ...(view.by && { by: view.by === "*" ? [] : [view.by] }),
 });
 
+const quoted = (text: string) => `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+
+/** The view as a command whose times move on, so that it can be asked again later. */
+export function commandOf(view: View): string {
+  const where = view.where.map(({ label, value, isNot }) => `${label}${isNot ? "!=" : "="}${quoted(value)}`).join(",");
+  const start = view.period ? `-${Math.max(Math.round(lengthOf(view) / 1000), 1)}s` : `-${view.range}`;
+  const by = view.by === "*" ? " COMBINED" : view.by && ` BY ${view.by}`;
+  return `QUERY ${view.metric}${where && `{${where}}`} ${start} now ${view.show.toUpperCase()} EVERY ${everyOf(view)}${by}`;
+}
+
 /** Another metric, with what still makes sense for it. */
 export const withMetric = (view: View, metric: string, canRate = true): View => ({
   ...view, metric, by: "", where: [], every: "", form: view.form === "stack" ? undefined : view.form,

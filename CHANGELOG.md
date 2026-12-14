@@ -9,7 +9,8 @@ Nova has not had a release yet.
 ### Added
 
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
-  it: in charts, as a table, and live while points arrive. An assistant writes queries from plain words.
+  it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
+  Grafana, and has an assistant that writes queries from plain words.
   [How to run and host it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
