@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +15,15 @@ use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
 use nova_types::{Point, SeriesKey};
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
+
+/// Lets only one of these tests run at a time.
+///
+/// A process that one of them starts holds copies of all open files for a moment, which includes the lock
+/// of a database that another one has open. That database would stay locked after it was closed.
+fn run_alone() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn run(data_directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nova-server"))
@@ -49,6 +59,7 @@ fn damaged_database() -> TempDir {
 
 #[test]
 fn damaged_database_can_be_checked_repaired_and_started() {
+    let _alone = run_alone();
     let directory = damaged_database();
     let wal_path = directory.path().join("nova.wal");
     let damaged = fs::read(&wal_path).unwrap();
@@ -99,13 +110,17 @@ fn database_with_damaged_segment() -> (TempDir, PathBuf) {
         let series = name.parse::<SeriesKey>().unwrap();
         engine.write(series, &Point::new(timestamp, value)).unwrap();
     };
+    // Reads already use a segment before the manifest lists it. If the engine closes between these, the
+    // next start writes it again from the log. The manifest takes 32 bytes, and 8 for each segment.
+    let manifest = directory.path().join("segments/MANIFEST");
+    let listed = || (fs::metadata(&manifest).unwrap().len() - 32) / 8;
     // Every two points fill a segment.
-    for (position, value) in [1.5, 2.5].into_iter().enumerate() {
+    for (count, value) in [(1, 1.5), (2, 2.5)] {
         write("cpu", 100, value);
         write("mem", 200, value);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while engine.disk_segment_count() <= position {
-            assert!(Instant::now() < deadline, "no segment was written");
+        while listed() < count {
+            assert!(Instant::now() < deadline, "no segment was committed");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -126,6 +141,7 @@ fn text(output: &Output) -> String {
 
 #[test]
 fn segments_can_be_listed_checked_and_repaired() {
+    let _alone = run_alone();
     let (directory, path) = database_with_damaged_segment();
     let damaged = fs::read(&path).unwrap();
 
@@ -183,6 +199,7 @@ fn segments_can_be_listed_checked_and_repaired() {
 
 #[test]
 fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
+    let _alone = run_alone();
     let (directory, path) = database_with_damaged_segment();
     let mut contents = fs::read(&path).unwrap();
     contents.pop();
@@ -206,6 +223,7 @@ fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
 /// Restoring a backup in their place would replace newer data.
 #[test]
 fn segments_that_may_be_intact_are_not_called_damaged() {
+    let _alone = run_alone();
     let (directory, path) = database_with_damaged_segment();
     let check = |expected: &str| {
         let output = run(directory.path(), &["repair"]);
