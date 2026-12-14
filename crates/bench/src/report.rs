@@ -1,6 +1,6 @@
 //! Result calculation and output.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
@@ -100,9 +100,39 @@ pub struct ScenarioResult {
     /// Only known for a server that `nova-bench` started itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_usage: Option<ServerUsage>,
+    /// Only written to a file of its own.
+    #[serde(skip)]
+    pub longest_waits: LongestWaits,
+}
+
+/// The longest wait for a write in every second of a scenario.
+#[derive(Debug, Default)]
+pub struct LongestWaits {
+    /// When the first of these seconds started.
+    pub from: Option<SystemTime>,
+    /// By the second in which the write was due, or sent if there was no schedule. Zero if there was none.
+    pub seconds: Vec<Duration>,
 }
 
 impl ScenarioResult {
+    /// The columns of [`ScenarioResult::longest_wait_rows`].
+    pub const LONGEST_WAITS_HEADER: &str = "clients,batch_size,unix_seconds,longest_ms\n";
+
+    /// Returns the longest wait for every second as CSV, with the time at which the second started, so that
+    /// it can be compared with the server's log.
+    pub fn longest_wait_rows(&self) -> String {
+        let LongestWaits { from, seconds } = &self.longest_waits;
+        let from = from.and_then(|from| from.duration_since(UNIX_EPOCH).ok());
+        let from = from.unwrap_or_default().as_secs_f64();
+        let rows = (0_u32..).zip(seconds).map(|(second, longest)| {
+            let (clients, batch_size) = (self.clients, self.batch_size);
+            let time = from + f64::from(second);
+            let longest = longest.as_secs_f64() * 1000.0;
+            format!("{clients},{batch_size},{time:.3},{longest:.3}\n")
+        });
+        rows.collect()
+    }
+
     pub fn print(&self) {
         println!(
             "{:>7} {:>6} {}",

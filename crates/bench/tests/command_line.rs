@@ -39,9 +39,17 @@ fn measures_a_scheduled_load_with_reads_and_compares_results() {
             "--burst=10",
             "--readers=1",
             "--json=result.json",
+            "--longest-waits=waits.csv",
         ],
     );
     assert!(output.status.success(), "{output:?}");
+    let waits = fs::read_to_string(directory.path().join("waits.csv")).unwrap();
+    let (header, rows) = waits.split_once('\n').unwrap();
+    assert_eq!(header, "clients,batch_size,unix_seconds,longest_ms");
+    assert!(
+        rows.starts_with("2,5,") && rows.lines().count() == 1,
+        "{waits}"
+    );
     // Temporary databases are deleted.
     assert_eq!(
         fs::read_dir(directory.path().join("databases"))

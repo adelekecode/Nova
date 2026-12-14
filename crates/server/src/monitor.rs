@@ -453,6 +453,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.memory_wait.total().as_secs_f64(),
     );
     text.histogram(
+        "nova_checkpoint_wait_seconds",
+        "Time that each segment in memory waited until writing it to disk started.",
+        &metrics.checkpoint_wait_seconds,
+    );
+    text.histogram(
         "nova_checkpoint_duration_seconds",
         "Time to write each segment from memory to disk.",
         &metrics.checkpoint_seconds,

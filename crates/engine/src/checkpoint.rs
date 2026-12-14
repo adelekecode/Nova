@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 
 use crate::{
     EngineError, Shared, logs,
-    memory::{self, Segment},
+    memory::{self, Sealed},
     merge_policy::{FINISHED_BYTES, next_merge},
     removal_policy::Plan,
     retention::{Cutoffs, Settling},
@@ -411,7 +411,7 @@ impl Checkpointer {
             };
             let segment = if sealed.segment.is_empty() {
                 None
-            } else if let Some(segment) = self.write_segment(&sealed.segment)? {
+            } else if let Some(segment) = self.write_segment(&sealed)? {
                 self.uncommitted.push(Arc::clone(&segment));
                 Some(segment)
             } else {
@@ -429,11 +429,10 @@ impl Checkpointer {
     }
 
     /// Writes a segment, or returns `None` if the engine closes in the meantime.
-    fn write_segment(
-        &mut self,
-        segment: &Segment,
-    ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+    fn write_segment(&mut self, sealed: &Sealed) -> Result<Option<Arc<DiskSegment>>, EngineError> {
         let started = Instant::now();
+        let waited = started.duration_since(sealed.since);
+        let segment = &sealed.segment;
         let ids: Vec<_> = segment.series().collect();
         let mut series = Vec::with_capacity(ids.len());
         for ids in ids.chunks(KEYS_PER_LOCK) {
@@ -459,9 +458,18 @@ impl Checkpointer {
         self.shared.reach(Stage::SegmentWritten)?;
         let written = writer.finish()?;
         let metrics = &self.shared.metrics;
-        metrics.checkpoint_seconds.record(started.elapsed());
+        let took = started.elapsed();
+        metrics.checkpoint_wait_seconds.record(waited);
+        metrics.checkpoint_seconds.record(took);
         metrics.checkpoint_bytes.add(written.file_bytes());
-        debug!(path = %written.path().display(), points = written.points(), "wrote a segment");
+        debug!(
+            path = %written.path().display(),
+            points = written.points(),
+            bytes = written.file_bytes(),
+            ?waited,
+            ?took,
+            "wrote a segment"
+        );
         Ok(Some(Arc::new(written)))
     }
 
@@ -690,14 +698,17 @@ impl Checkpointer {
         let expired = merge.expired();
         let segment = merge.finish()?;
         let metrics = &self.shared.metrics;
-        metrics.merge_seconds.record(started.elapsed());
+        let took = started.elapsed();
+        metrics.merge_seconds.record(took);
         if let Some(segment) = &segment {
             metrics.merge_bytes.add(segment.file_bytes());
             debug!(
                 path = %segment.path().display(),
                 points = segment.points(),
+                bytes = segment.file_bytes(),
                 expired,
                 inputs = inputs.len(),
+                ?took,
                 "merged segments"
             );
         }
@@ -1233,6 +1244,7 @@ pub mod tests {
         assert_eq!(metrics.log_append_writes.count(), 3);
         assert!(metrics.log_bytes.get() > 1_500 * 16);
         assert_eq!(metrics.checkpoint_seconds.count(), 3);
+        assert_eq!(metrics.checkpoint_wait_seconds.count(), 3);
         assert_eq!(metrics.merge_seconds.count(), 1);
         // Everything is in the one segment that the merge wrote.
         assert_eq!((status.disk_segments, status.points), (1, 1_500));

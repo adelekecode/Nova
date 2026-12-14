@@ -90,6 +90,9 @@ struct LoadArguments {
     /// Also write the results to this file as JSON.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Also write the longest wait of every second to this file as CSV, to find out what the server did then.
+    #[arg(long)]
+    longest_waits: Option<PathBuf>,
     /// Data to write.
     #[arg(long, value_enum, default_value_t)]
     dataset: Dataset,
@@ -207,6 +210,11 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         }
     }
 
+    if let (Some(path), Some(report)) = (arguments.longest_waits, &report) {
+        let rows = report.results.iter().map(ScenarioResult::longest_wait_rows);
+        let csv = ScenarioResult::LONGEST_WAITS_HEADER.to_owned() + &rows.collect::<String>();
+        fs::write(&path, csv).with_context(|| format!("failed to write {}", path.display()))?;
+    }
     if let (Some(path), Some(report)) = (arguments.json, report) {
         let json = serde_json::to_string_pretty(&report)?;
         fs::write(&path, json + "\n")

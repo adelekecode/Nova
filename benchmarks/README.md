@@ -14,6 +14,7 @@ By default, every client sends its next write as soon as the last one is acknowl
   server can't hide the writes that had to wait.
 - `--readers` adds clients that run `RANGE` during the writes.
 - `--durability` and `--max-unsynced-ms` set when the temporary server acknowledges writes.
+- `--longest-waits` saves the longest wait of every second, to find out what the server did then.
 - `--shards` divides the clients among several databases, to compare with a single writer.
 
 Results include memory, processor time, database size, and restart time when `nova-bench` starts the

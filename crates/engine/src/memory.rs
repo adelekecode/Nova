@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     sync::Arc,
+    time::Instant,
 };
 
 use nova_index::{IndexError, IndexLimits, SeriesIndex};
@@ -69,6 +70,8 @@ pub struct Sealed {
     pub segment: Arc<Segment>,
     /// If set, this segment and those before it hold everything in the logs before this one.
     pub next_log: Option<u64>,
+    /// When it was sealed.
+    pub since: Instant,
 }
 
 impl Memory {
@@ -188,6 +191,7 @@ impl Memory {
         self.sealed.push_back(Sealed {
             segment: Arc::new(segment),
             next_log,
+            since: Instant::now(),
         });
     }
 
