@@ -220,16 +220,6 @@ fn check_parts(
         series,
         values,
     };
-    for metric in METRICS.iter().chain(&["none"]) {
-        let is_known = metrics.keys().any(|known| known.as_str() == *metric);
-        assert_eq!(index.has_name(&NameKind::Metric, metric), is_known);
-    }
-    for name in MATCHED_NAMES {
-        assert_eq!(
-            index.has_name(&NameKind::Label, name),
-            values.contains_key(name)
-        );
-    }
     for limit in [1, 2, 3, 100] {
         let found = collect(limit, |after| {
             index.names_after(&NameKind::Metric, after, limit)
@@ -252,10 +242,6 @@ fn check_parts(
             let expected = values.get(name).into_iter().flatten();
             let expected = expected.map(|(value, series)| (*value, (*series, 0)));
             assert_eq!(found, expected.map(counted).collect::<Vec<_>>());
-            for value in &found {
-                assert!(index.has_name(&kind, &value.name));
-            }
-            assert!(!index.has_name(&kind, "none"));
         }
     }
 }

@@ -6,7 +6,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -14,7 +14,7 @@ use nova_index::{Matcher, Part};
 use nova_query::{Cancellation, Execution, Limits, QueryError, SystemClock};
 use nova_types::{Counted, Listed, NameKind, Selector, SeriesKey};
 
-use crate::{Description, Engine, descriptions::description_bytes, view::index_error};
+use crate::{Description, Engine, view::index_error};
 
 /// How many names or series to look at before writes get a turn.
 const PER_PART: usize = 256;
@@ -34,7 +34,7 @@ pub struct Names {
 /// How much memory some series use, in bytes. All numbers are estimates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MemoryUse {
-    /// How many series these are.
+    /// How many of the series have points.
     pub series: usize,
     /// The names, labels, and tables to find series by.
     pub index_bytes: usize,
@@ -133,34 +133,35 @@ impl Engine {
         let mut after = None;
         loop {
             execution.check()?;
-            let mut part = self.indexed_names(kind, after.as_deref(), PER_PART);
-            descriptions.count(kind, &mut part.items);
-            part.items
-                .into_iter()
-                .try_for_each(|name| found.add(name))?;
-            if part.next.is_none() {
-                break;
+            // Both are read up to the same name, so that each name is counted once, whatever happens to its series
+            // in between.
+            let indexed = self.indexed_names(kind, after.as_deref(), PER_PART);
+            let described = descriptions.names_after(kind, after.as_deref(), PER_PART);
+            let described = part_of(described, PER_PART);
+            let ends = [&indexed.next, &described.next];
+            let end = ends.into_iter().flatten().min().cloned();
+            let mut names: BTreeMap<String, Counted> = BTreeMap::new();
+            for name in indexed.items.into_iter().chain(described.items) {
+                if end.as_ref().is_some_and(|end| name.name > *end) {
+                    continue;
+                }
+                match names.entry(name.name.clone()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(name);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().series += name.series;
+                        entry.get_mut().values += name.values;
+                    }
+                }
             }
-            after = part.next;
-        }
-        after = None;
-        loop {
-            execution.check()?;
-            let part = part_of(
-                descriptions.names_after(kind, after.as_deref(), PER_PART),
-                PER_PART,
-            );
-            let mut items = part.items;
-            items.retain(|name| name.series > 0);
-            // The others were counted together with the index.
-            let memory = self.shared.read_memory();
-            items.retain(|name| !memory.index.has_name(kind, &name.name));
-            drop(memory);
-            items.into_iter().try_for_each(|name| found.add(name))?;
-            if part.next.is_none() {
+            // Descriptions also have the names in the keys of series without points, which don't count.
+            names.retain(|_, name| name.series > 0);
+            names.into_values().try_for_each(|name| found.add(name))?;
+            if end.is_none() {
                 return Ok(found.finish());
             }
-            after = part.next;
+            after = end;
         }
     }
 
@@ -191,9 +192,9 @@ impl Engine {
         let mut total = MemoryUse::default();
         let mut waiting = Vec::with_capacity(PER_MEMORY_PART);
         self.for_each_match(selector, &execution, |series, description| {
-            total.series += 1;
-            total.description_bytes +=
-                description.map_or(0, |description| description_bytes(series, description));
+            total.description_bytes += description.map_or(0, |description| {
+                self.shared.descriptions.bytes_of(series, description)
+            });
             waiting.push(Arc::clone(series));
             if waiting.len() == PER_MEMORY_PART {
                 self.add_memory(&waiting, &mut total);
@@ -214,6 +215,7 @@ impl Engine {
                 continue;
             };
             ids.push(id);
+            total.series += 1;
             total.index_bytes += memory.index.series_bytes(key).unwrap_or(0);
             total.point_bytes += memory.active().series_bytes(id);
         }
@@ -288,6 +290,11 @@ impl Engine {
                     found(series, description.as_deref())?;
                     if description.is_some() {
                         described.insert(Arc::clone(series));
+                        let bytes = described.capacity() * size_of::<(Arc<SeriesKey>, u8)>();
+                        let max_bytes = execution.limits().max_memory_bytes;
+                        if bytes as u64 > max_bytes {
+                            return Err(QueryError::MemoryLimit(max_bytes));
+                        }
                     }
                 }
             }

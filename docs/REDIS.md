@@ -72,6 +72,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Negative timestamps** | Refused | Allowed, for times before 1970 |
 | **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
 | **Labels in Nova's own commands** | | `LIST`, `TOP`, and `MEMORY` know those from `LABELS` too. `QUERY` and `RETENTION SET` only know the labels in the key |
+| **`MEMORY`** | `MEMORY STATS`, `DOCTOR`, `USAGE`, ... | Nova's own [command](COMMANDS.md#what-uses-memory). What follows it is the name of a metric, so `MEMORY STATS` isn't an error |
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
 | **`COUNT` with `AGGREGATION`** | Returns the first buckets | The same, but all buckets in the range count towards the [limits on queries](COMMANDS.md#formats-and-limits) |
 | **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |

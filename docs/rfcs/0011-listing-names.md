@@ -56,9 +56,9 @@ LIST 1 END cpu.usage{host="web 1"}
 ```
 
 `MORE` says that there is at least one other name after the last one. Words are separated by single spaces. A name
-with any character that the name of a metric can't have is in quotes, with `\"` and `\\` as in the values of labels.
-Names in commands are written in the same way. Series are never in quotes, because they only have spaces between
-braces. In RESP, the answer is the same text, and a name with a space needs its quotes in the argument, too.
+that can't be the name of a metric is in quotes, with `\"` and `\\` as in the values of labels. That includes every name
+over 255 bytes. One that is written like a series, such as `cpu{a="b"}`, needs none. Names in commands are written in the
+same way. Series are never in quotes, because they only have spaces between braces. In RESP, the answer is the same text, and a name with a space needs its quotes in the argument, too.
 
 A new code, `INVALID_NAME`, says that a name starts with a quote but isn't written correctly. All commands now keep the
 words between quotes together if an argument starts with one. No argument of an earlier command can, so only the code of
@@ -105,6 +105,7 @@ All numbers are estimates in bytes, made in the same way as the limit on memory.
   `max_memory_bytes` limits.
 - With one, they are those of the series that match. Text and tables that series share are divided among them. So the
   metrics together use about as much as the database does, and a label that only one series has shows in that series.
+- `series` only counts those with points, in both cases.
 
 ### What counts in a list
 

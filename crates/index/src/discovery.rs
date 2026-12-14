@@ -48,20 +48,6 @@ impl SeriesIndex {
         }
     }
 
-    /// Returns whether some series has a name.
-    #[must_use]
-    pub fn has_name(&self, kind: &NameKind, name: &str) -> bool {
-        let found = match kind {
-            NameKind::Metric => self.metrics.get(name),
-            NameKind::Label => self.labels.get(name).map(|label| &label.series),
-            NameKind::ValueOf(label) => {
-                let label = self.labels.get(label);
-                label.and_then(|label| label.values.get(name))
-            }
-        };
-        found.is_some_and(|series| series.live() > 0)
-    }
-
     /// Returns series in ascending order of identifier, starting after one. Looks at no more than `limit`
     /// of them.
     ///

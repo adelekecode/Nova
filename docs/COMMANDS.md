@@ -125,6 +125,9 @@ MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segm
 | `segment_index_bytes` | Where the points on disk are |
 | `description_bytes` | What was given with `TS.CREATE` |
 
+`series` is the number of these series that have points. What follows the command is always a selector. So `MEMORY STATS`,
+which Redis has, shows the metric `STATS`.
+
 ## Retention
 
 Points are kept forever unless there is a limit. The server's [setting](OPERATIONS.md#data-expiry) is the default

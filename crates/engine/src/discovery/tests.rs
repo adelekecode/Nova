@@ -1,6 +1,7 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    thread,
 };
 
 use nova_query::{Cancellation, Limits};
@@ -241,6 +242,37 @@ fn the_largest_names_come_first() {
 }
 
 #[test]
+fn the_largest_names_are_counted_once_while_others_write() {
+    const PODS: usize = 4 * PER_PART;
+    let (engine, _directory) = engine();
+    let described = (0..PODS).map(|pod| {
+        let pod = pod.to_string();
+        (key(&format!("created-{pod}")), describe(&[("pod", &pod)]))
+    });
+    let created = engine.create_many_series(described.collect());
+    assert!(created.iter().all(Result::is_ok));
+
+    // Every value is only in a description at first, and then in the key of another series too.
+    let pods = NameKind::ValueOf("pod".to_owned());
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for pod in 0..PODS {
+                let series = key(&format!(r#"cpu{{pod="{pod}"}}"#));
+                let write = PreparedWrite::batch([(series, Point::new(1, 1.0))]).unwrap();
+                engine.commit(vec![write]).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            let found = largest(&engine, &pods, usize::MAX);
+            let names: HashSet<_> = found.iter().map(|(name, ..)| name).collect();
+            assert_eq!((found.len(), names.len()), (PODS, PODS));
+        }
+    });
+    let found = largest(&engine, &pods, usize::MAX);
+    assert!(found.iter().all(|(_, series, _)| *series == 2));
+}
+
+#[test]
 fn memory_is_divided_among_series() {
     let directory = tempdir().unwrap();
     let limits = EngineLimits {
@@ -277,7 +309,7 @@ fn memory_is_divided_among_series() {
     let (cpu, mem, all) = (use_of(Some("cpu")), use_of(Some("mem")), use_of(None));
     assert_eq!(
         (cpu.series, mem.series, all.series),
-        (11, hosts - 10, hosts)
+        (10, hosts - 10, hosts)
     );
     assert!(all.point_bytes > 0 && all.segment_index_bytes > 0);
     for (part, whole) in [
@@ -302,7 +334,6 @@ fn memory_is_divided_among_series() {
     assert!(one.index_bytes > 100 && one.index_bytes < cpu.index_bytes / 5);
     let created = use_of(Some(r#"cpu{room="hall"}"#));
     let only_description = MemoryUse {
-        series: 1,
         description_bytes: all.description_bytes,
         ..MemoryUse::default()
     };

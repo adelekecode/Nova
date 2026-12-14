@@ -87,15 +87,19 @@ impl SeriesIndex {
         };
         let labels = key.labels.iter().map(|(name, value)| {
             let label = self.labels.get(name);
-            let name_bytes = label.map_or(allocated(name.len()), |_| 0);
+            let name_bytes = label.map_or(allocated(name.len()) + FIRST_POSTING_BYTES, |_| {
+                POSTING_BYTES
+            });
             let value_bytes = if label.is_some_and(|label| label.values.contains_key(value)) {
                 POSTING_BYTES
             } else {
-                tree_entry_bytes::<String, Postings>()
+                let values = label.map_or(0, |label| label.values.len());
+                let new_entries = tree_entries(values + 1) - tree_entries(values);
+                new_entries * tree_entry_bytes::<String, Postings>()
                     + allocated(value.len())
                     + FIRST_POSTING_BYTES
             };
-            name_bytes + POSTING_BYTES + value_bytes
+            name_bytes + value_bytes
         });
         key_bytes(key) + metric + labels.sum::<usize>()
     }
@@ -136,12 +140,16 @@ fn table_bytes<K, V>(table: &HashMap<K, V>) -> usize {
 
 /// Nodes of a tree are partly empty, and the nodes above them take a little space too.
 fn tree_bytes<K, V>(tree: &BTreeMap<K, V>) -> usize {
-    let entries = if tree.is_empty() {
+    tree_entries(tree.len()) * tree_entry_bytes::<K, V>()
+}
+
+/// Returns how many entries a tree has space for, apart from what is empty in every tree.
+fn tree_entries(used: usize) -> usize {
+    if used == 0 {
         0
     } else {
-        tree.len().max(FIRST_TREE_ENTRIES)
-    };
-    entries * tree_entry_bytes::<K, V>()
+        used.max(FIRST_TREE_ENTRIES)
+    }
 }
 
 const fn tree_entry_bytes<K, V>() -> usize {
@@ -215,18 +223,34 @@ mod tests {
         assert!(bytes(&index, &alone) > bytes(&index, &shared) + 50);
     }
 
+    fn check(index: &SeriesIndex) {
+        let (exact, estimate) = (index.memory_bytes(), index.approximate_bytes());
+        assert!(
+            (exact * 3 / 4..=exact * 3 / 2).contains(&estimate),
+            "{estimate} of {exact} for {} series",
+            index.len()
+        );
+    }
+
+    #[test]
+    fn running_estimate_includes_new_names_of_labels() {
+        for values in [1, 3, 20] {
+            let mut index = SeriesIndex::default();
+            for series in 0..2_000 {
+                let name = |label: usize| format!("label_{}_{label}", series / values);
+                let labels = (0..16).map(|label| (name(label), series.to_string()));
+                let labels = LabelSet::new(labels).unwrap();
+                let key = SeriesKey::new(MetricName::new("cpu").unwrap(), labels);
+                index.get_or_create(&key).unwrap();
+            }
+            check(&index);
+        }
+    }
+
     #[test]
     fn running_estimate_stays_close_to_the_exact_sum() {
         let mut index = SeriesIndex::default();
         let mut ids = Vec::new();
-        let check = |index: &SeriesIndex| {
-            let (exact, estimate) = (index.memory_bytes(), index.approximate_bytes());
-            assert!(
-                (exact * 3 / 4..=exact * 3 / 2).contains(&estimate),
-                "{estimate} of {exact} for {} series",
-                index.len()
-            );
-        };
         for series in 0..20_000 {
             let metric = MetricName::new(format!("metric-{}", series % 7)).unwrap();
             let labels = LabelSet::new([
