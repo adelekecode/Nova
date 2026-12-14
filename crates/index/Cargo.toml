@@ -8,14 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-crc32fast.workspace = true
 nova-types.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

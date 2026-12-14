@@ -208,10 +208,11 @@ a readable index, the repair is refused.
 The target recovery chain is:
 
 ```text
-manifest -> immutable segments + snapshot -> replay recent WAL tail -> serve
+manifest -> immutable segments -> replay recent WAL tail -> serve
 ```
 
-This bounds recovery time. WAL truncation only occurs after the corresponding checkpoint and
+This bounds recovery time. The index of series is created again at each start, for the reasons in
+[RFC 0025](docs/rfcs/0025-store-the-index.md). WAL truncation only occurs after the corresponding checkpoint and
 segments are durable.
 
 ## Data expiry
@@ -268,9 +269,8 @@ crates/
 ```
 
 The log's records are specified in [RFC 0003](docs/rfcs/0003-labels.md), and the formats of segments
-and snapshots in [RFC 0001](docs/rfcs/0001-segment-storage.md),
-[RFC 0014](docs/rfcs/0014-segment-format-2.md),
-[`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
+in [RFC 0001](docs/rfcs/0001-segment-storage.md), [RFC 0014](docs/rfcs/0014-segment-format-2.md), and
+[`compression/FORMAT.md`](crates/compression/FORMAT.md).
 Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
 
 More client crates should be introduced when real implementations

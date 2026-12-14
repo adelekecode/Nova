@@ -12,7 +12,6 @@ use proptest::{
     prelude::*,
     sample::{Index, select},
 };
-use tempfile::tempdir;
 
 const METRICS: &[&str] = &["cpu", "mem"];
 const HOSTS: &[&str] = &["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"];
@@ -52,7 +51,6 @@ enum Step {
     Create(SeriesKey),
     Remove(Index),
     Compact,
-    Reload,
     Select(Selector),
 }
 
@@ -87,7 +85,6 @@ fn steps() -> impl Strategy<Value = Step> {
         14 => any::<Index>().prop_map(Step::Remove),
         10 => selectors().prop_map(Step::Select),
         2 => Just(Step::Compact),
-        1 => Just(Step::Reload),
     ]
 }
 
@@ -165,18 +162,10 @@ fn apply(index: &mut SeriesIndex, model: &mut Model, step: Step) {
             index.compact();
             assert_eq!(index.tombstones(), 0);
         }
-        Step::Reload => *index = reload(index),
         Step::Select(selector) => {
             assert_eq!(index.select(&selector).unwrap(), model.select(&selector));
         }
     }
-}
-
-fn reload(index: &SeriesIndex) -> SeriesIndex {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("index");
-    index.save(&path).unwrap();
-    SeriesIndex::load(&path, IndexLimits::default()).unwrap()
 }
 
 /// Compares everything an index can tell with the model.
@@ -304,7 +293,6 @@ proptest! {
         }
 
         check(&index, &model, &selectors);
-        check(&reload(&index), &model, &selectors);
         index.compact();
         check(&index, &model, &selectors);
     }

@@ -194,7 +194,6 @@ build would report `invalid labels` as damage.
 | --- | --- |
 | `DESCRIPTIONS` | Lengths have 32 bits, and a record holds 1 MiB, so there is enough room. The reader has to accept the new rule. An older build can't read such a name, refuses to start, and deletes nothing |
 | `RULES` | The selectors are text. A rule with a new escape needs the [next version](0019-rollups.md#rules-next-version) of the file. The file has at most 64 MiB, and `RETENTION SET` refuses more, as today |
-| Snapshot of the index (`crates/index/src/snapshot.rs`) | All its lengths have one byte. It isn't used yet, so it can be changed when it is |
 | `MANIFEST`, `DELETIONS` | None, apart from selectors in the second, as in `RULES` |
 
 The list of strings in `crates/compression/src/dictionary.rs` is made for at most 255 bytes each
@@ -228,7 +227,7 @@ the server writes any. They accept 12,800 bytes in answers, and refuse more than
 
 ### Tools and documents
 
-- **Fuzzing:** the targets for the log, its repair, segments, descriptions, the snapshot of the index, and the
+- **Fuzzing:** the targets for the log, its repair, segments, descriptions, and the
   protocol get the new rule and the new kind of record. Their longest input has to be above 16 KiB, so that it can
   have a long series.
 - **Documents that name the old limits:**
@@ -243,7 +242,7 @@ the server writes any. They accept 12,800 bytes in answers, and refuse more than
 | RFC 0003, 0009, and 0011 | A line at the limits that points to this RFC. The rest describes how it was |
 | RFC 0017 and 0019 | Nothing. They already name the new limits |
 | `CHANGELOG.md` | One entry, and what earlier builds do |
-| Comments in `crates/types` and `crates/index/src/snapshot.rs`, and the message for wrong names | The numbers |
+| Comments in `crates/types`, and the message for wrong names | The numbers |
 
 ## Other characters in names of labels
 
