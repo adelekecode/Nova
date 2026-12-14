@@ -26,6 +26,12 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check the settings without starting the server.
+    ///
+    /// This does everything that the server does before it opens the database, so run it with the same file,
+    /// environment, options, and user. It doesn't look at the database or at whether the addresses are in use.
+    /// Exits with 0 if the settings are valid, even if there are warnings, and with 1 if not.
+    CheckConfig,
     /// Print a new password that is hard to guess.
     Password,
     /// Check a stopped server's logs and segments for damage, and optionally leave out the damaged parts.
@@ -73,6 +79,14 @@ async fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }
+        Some(Command::CheckConfig) => {
+            for warning in warnings {
+                println!("warning: {warning}");
+            }
+            prepare(&config).await?;
+            println!("The settings are valid.");
+            return Ok(ExitCode::SUCCESS);
+        }
         Some(Command::Password) | None => {}
     }
     for warning in warnings {
@@ -83,13 +97,19 @@ async fn main() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Serves the database until the process is asked to stop.
-async fn run(config: ServerConfig) -> anyhow::Result<()> {
+/// What the server needs before it opens the database.
+struct Prepared {
+    password: Option<Password>,
+    addresses: Vec<SocketAddr>,
+    status_addresses: Vec<SocketAddr>,
+}
+
+/// Checks everything that can be checked without changing anything.
+async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     let password = read_password(
         config.password_file.as_deref(),
         std::env::var(PASSWORD_VARIABLE),
     )?;
-    // The database stays untouched if this fails.
     let addresses = resolve("listen", &config.listen).await?;
     check_exposure(
         &addresses,
@@ -102,28 +122,48 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
             "there is no password: everyone who can connect may read and change all data"
         );
     }
-
-    // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
-    let shutdown = shutdown_signal()?;
-    let monitor = Arc::new(Monitor::default());
-    // Before opening the engine, since replaying logs can take a while.
-    if let Some(address) = &config.status_listen {
-        let addresses = resolve("status_listen", address).await?;
-        if addresses.iter().any(is_reachable) {
-            warn!(
-                status_listen = address,
-                "everyone who can connect to the status address may read it"
-            );
-        }
-        let listener = bind(address, &addresses).await?;
-        info!(status_address = %listener.local_addr()?, "Nova answers status requests");
-        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+    let status_addresses = match &config.status_listen {
+        Some(address) => resolve("status_listen", address).await?,
+        None => Vec::new(),
+    };
+    if let Some(address) = &config.status_listen
+        && status_addresses.iter().any(is_reachable)
+    {
+        warn!(
+            status_listen = address,
+            "everyone who can connect to the status address may read it"
+        );
     }
     if config.engine.durability == Durability::Unsafe {
         warn!(
             max_unsynced = ?config.engine.max_unsynced,
             "the durability is unsafe: if this machine loses power, acknowledged writes are lost"
         );
+    }
+    Ok(Prepared {
+        password,
+        addresses,
+        status_addresses,
+    })
+}
+
+/// Serves the database until the process is asked to stop.
+async fn run(config: ServerConfig) -> anyhow::Result<()> {
+    // The database stays untouched if this fails.
+    let Prepared {
+        password,
+        addresses,
+        status_addresses,
+    } = prepare(&config).await?;
+
+    // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
+    let shutdown = shutdown_signal()?;
+    let monitor = Arc::new(Monitor::default());
+    // Before opening the engine, since replaying logs can take a while.
+    if let Some(address) = &config.status_listen {
+        let listener = bind(address, &status_addresses).await?;
+        info!(status_address = %listener.local_addr()?, "Nova answers status requests");
+        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();

@@ -65,3 +65,65 @@ fn the_log_names_variables_without_effect() {
     assert!(text.contains("listen can't be used"), "{text}");
     assert!(!text.contains("hunter2"), "{text}");
 }
+
+/// Whatever keeps the server from starting also fails here, and nothing else does.
+#[test]
+fn settings_can_be_checked_without_starting() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let file = directory.path().join("nova.toml");
+    let check = |contents: &str, variables: &[(&str, &str)]| {
+        std::fs::write(&file, contents).unwrap();
+        let output = run(
+            &data,
+            variables,
+            &["check-config", "--config", file.to_str().unwrap()],
+        );
+        (output.status.code(), text(&output))
+    };
+    let good = "The settings are valid.\n";
+    assert_eq!(check("max_series = 5", &[]), (Some(0), good.to_owned()));
+
+    let (code, text) = check("max_series = 0", &[("NOVA_MAX_SERIE", "hunter2")]);
+    assert_eq!(code, Some(0));
+    assert!(text.contains("warning: max_series in line 1 of "), "{text}");
+    assert!(
+        text.contains("warning: the environment variable NOVA_MAX_SERIE has no effect"),
+        "{text}"
+    );
+    assert!(text.ends_with(good) && !text.contains("hunter2"), "{text}");
+
+    for (contents, variables, expected) in [
+        (
+            "max_connections = 0",
+            &[][..],
+            "must be a whole number of at least 1",
+        ),
+        ("max_conections = 5", &[], "is not a setting"),
+        ("listen = \"nowhere\"", &[], "listen can't be used"),
+        (
+            "status_listen = \"127.0.0.1\"",
+            &[],
+            "status_listen can't be used",
+        ),
+        ("listen = \"0.0.0.0:7422\"", &[], "has no password"),
+        (
+            "password_file = \"/nonexistent\"",
+            &[],
+            "the password file /nonexistent",
+        ),
+        (
+            "",
+            &[("NOVA_PASSWORD", "hunter2")],
+            "NOVA_PASSWORD is invalid",
+        ),
+    ] {
+        let (code, text) = check(contents, variables);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            !text.contains("are valid") && !text.contains("hunter2"),
+            "{text}"
+        );
+    }
+}

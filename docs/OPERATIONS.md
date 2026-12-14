@@ -265,3 +265,14 @@ environment variables, which win over the file.** In environment variables, `tru
 - The log has a warning for numbers that are so low that they probably aren't meant, such as 0 for `max_series`, and
   for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
 - Neither shows the value of an environment variable, because it could be a password.
+
+Check the settings without starting the server, for example before you restart it with a new file:
+
+```bash
+cargo run -p nova-server -- check-config --config nova.toml
+```
+
+This does everything that the server does before it opens the database, such as reading the password and looking up the
+addresses. So run it on the same machine, as the same user, and with the same environment variables. It changes nothing,
+also works while the server runs, and doesn't look at the database or at whether an address is in use. It exits with 0 if
+the settings are valid, even if there are warnings, and with 1 if not.

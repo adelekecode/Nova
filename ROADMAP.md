@@ -269,7 +269,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 10 — production operations
 
-- [ ] Stable configuration schema and validation
+- [x] Stable configuration schema and validation
 - [ ] Online backup and verified restore
 - [ ] Point-in-time recovery boundaries
 - [ ] Authentication, authorization, and TLS
