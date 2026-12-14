@@ -136,6 +136,15 @@ pub enum WalError {
     InvalidMetric,
 }
 
+/// Returns whether something failed because the disk, or the part of it that this user may fill, is full.
+#[must_use]
+pub fn is_disk_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 impl WalError {
     /// A stable, machine-readable identifier for this error, suitable for wire responses and
     /// client-side matching. Unlike the [`std::fmt::Display`] message, this string does not
@@ -143,6 +152,7 @@ impl WalError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Io(error) if is_disk_full(error) => "DISK_FULL",
             Self::Io(_) => "IO",
             Self::Corrupt(_) => "CORRUPT",
             Self::BatchTooLarge => "BATCH_TOO_LARGE",
@@ -683,6 +693,9 @@ mod tests {
         assert_eq!(WalError::InvalidMetric.code(), "INVALID_METRIC");
         let io_error = std::io::Error::other("disk full");
         assert_eq!(WalError::Io(io_error).code(), "IO");
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(WalError::Io(kind.into()).code(), "DISK_FULL");
+        }
     }
 
     #[test]

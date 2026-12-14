@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_index::Matcher;
-use nova_storage::{StoredRule, load_rules, store_rules};
+use nova_storage::{StoredRule, load_rules};
 use nova_types::{MatchKind, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
 use crate::{EngineError, descriptions::Descriptions};
@@ -183,10 +183,11 @@ impl SharedRules {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
-    /// Changes the list of rules, on disk first. Nothing changes if `change` returns false.
+    /// Changes the list of rules, on disk first, which `store` does. Nothing changes if `change` returns
+    /// false.
     pub fn change(
         &self,
-        directory: &Path,
+        store: impl Fn(&[StoredRule]) -> Result<(), EngineError>,
         change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
     ) -> Result<bool, EngineError> {
         let _changing = self.hold();
@@ -198,11 +199,11 @@ impl SharedRules {
         let stored = to_stored(&rules);
         let descriptions = Arc::clone(&before.descriptions);
         let rules = Arc::new(Rules::new(before.default, rules, descriptions)?);
-        if let Err(error) = store_rules(directory, &stored) {
+        if let Err(error) = store(&stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that
             // were refused could apply after a restart.
-            let _ = store_rules(directory, &to_stored(&before.list()));
-            return Err(error.into());
+            let _ = store(&to_stored(&before.list()));
+            return Err(error);
         }
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
         Ok(true)
@@ -296,4 +297,4 @@ impl Settling {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

@@ -23,6 +23,7 @@ use crate::{
         tests::{hook, limits},
     },
     descriptions::{Description, Descriptions},
+    disk::tests::{FakeDisk, LIMITS},
     merge_policy::FAN_OUT,
 };
 
@@ -130,30 +131,30 @@ fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
 
 // How an engine uses the rules.
 
-const HOUR: i64 = 60 * 60 * 1000;
+pub const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
 /// A time for tests to start at.
-const START: i64 = 1_000 * DAY;
+pub const START: i64 = 1_000 * DAY;
 const DELAY: Duration = Duration::from_secs(600);
 
 /// A clock that only moves when a test says so.
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<Moment>>);
+pub struct TestClock(Arc<Mutex<Moment>>);
 
 impl TestClock {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Moment {
             wall: START,
             steady: Duration::ZERO,
         })))
     }
 
-    fn now(&self) -> Moment {
+    pub fn now(&self) -> Moment {
         *self.0.lock().unwrap()
     }
 
     /// Lets time pass.
-    fn advance(&self, millis: i64) {
+    pub fn advance(&self, millis: i64) {
         let mut now = self.0.lock().unwrap();
         now.wall += millis;
         now.steady += Duration::from_millis(millis.unsigned_abs());
@@ -165,17 +166,19 @@ impl TestClock {
     }
 }
 
-struct Setup {
-    clock: TestClock,
-    retention: &'static str,
-    delay: Duration,
-    segment_points: usize,
+pub struct Setup {
+    pub clock: TestClock,
+    pub disk: FakeDisk,
+    pub retention: &'static str,
+    pub delay: Duration,
+    pub segment_points: usize,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
             clock: TestClock::new(),
+            disk: FakeDisk::default(),
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
@@ -184,11 +187,11 @@ impl Default for Setup {
 }
 
 impl Setup {
-    fn open(&self, directory: &Path) -> Engine {
+    pub fn open(&self, directory: &Path) -> Engine {
         self.open_with(directory, |_| Ok(()))
     }
 
-    fn open_with(
+    pub fn open_with(
         &self,
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
@@ -197,11 +200,13 @@ impl Setup {
             limits: limits(self.segment_points),
             retention: self.retention.parse().unwrap(),
             expiry_delay: self.delay,
+            disk: LIMITS,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
+            disk: Some(self.disk.look()),
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()
@@ -212,23 +217,23 @@ fn key_selector(text: &str) -> Selector {
     text.parse().unwrap()
 }
 
-fn key(text: &str) -> SeriesKey {
+pub fn key(text: &str) -> SeriesKey {
     text.parse().unwrap()
 }
 
 /// Writes points in one batch. If they fill a segment, they get one of their own.
-fn write(engine: &Engine, series: &str, timestamps: impl IntoIterator<Item = i64>) {
+pub fn write(engine: &Engine, series: &str, timestamps: impl IntoIterator<Item = i64>) {
     let points = timestamps.into_iter();
     let records = points.map(|timestamp| (key(series), Point::new(timestamp, 1.0)));
     engine.write_batch(records.collect::<Vec<_>>()).unwrap();
 }
 
-fn read(engine: &Engine, series: &str) -> Vec<i64> {
+pub fn read(engine: &Engine, series: &str) -> Vec<i64> {
     let points = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
     points.iter().map(|point| point.timestamp).collect()
 }
 
-fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+pub fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
@@ -240,7 +245,7 @@ fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
 }
 
 /// Waits until the background thread has looked at everything as it is now, and done what it wants to.
-fn let_it_run(engine: &Engine) {
+pub fn let_it_run(engine: &Engine) {
     let signals = &engine.shared.signals;
     let before = signals.sweeps();
     wait_until("the background thread", || {
@@ -253,7 +258,7 @@ fn let_it_run(engine: &Engine) {
     });
 }
 
-fn files(directory: &Path) -> usize {
+pub fn files(directory: &Path) -> usize {
     let entries = fs::read_dir(directory.join("segments")).unwrap();
     let paths = entries.map(|entry| entry.unwrap().path());
     paths
@@ -1116,7 +1121,7 @@ fn a_failed_checkpoint_is_repeated_before_merging() {
                 at.store(5, Ordering::SeqCst);
                 return Err(io::Error::other("disk full"));
             }
-            (5, stage) => {
+            (5, stage) if stage != Stage::SpaceNeeded => {
                 seen.lock().unwrap().get_or_insert(stage);
             }
             _ => {}
@@ -1331,6 +1336,8 @@ enum Step {
     Set(usize, &'static str),
     Remove(usize),
     Restart,
+    /// The disk has this many free bytes from now on.
+    Disk(u64),
 }
 
 const SERIES: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
@@ -1345,6 +1352,7 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(rule, retention)| Step::Set(rule, retention)),
         1 => (0..RULES.len()).prop_map(Step::Remove),
         1 => Just(Step::Restart),
+        2 => select(vec![0, 5_000, 9_000, 15_000, 500_000]).prop_map(Step::Disk),
     ]
 }
 
@@ -1355,7 +1363,8 @@ proptest! {
     ///
     /// - No expired point is visible.
     /// - Every point that never expired is.
-    /// - What is visible has the value that was written last.
+    /// - What is visible has the value that was written last, unless that was refused because the disk was
+    ///   full.
     #[test]
     fn agrees_with_a_model(
         steps in prop::collection::vec(step(), 1..40),
@@ -1366,7 +1375,12 @@ proptest! {
         let setup = Setup { retention: default, segment_points: 5, ..Setup::default() };
         let open = || {
             let calls = AtomicUsize::new(0);
+            let disk = setup.disk.clone();
+            let reserve = directory.path().join("RESERVE");
             setup.open_with(directory.path(), move |stage| {
+                if stage == Stage::SpaceNeeded {
+                    return disk.allocate(&reserve);
+                }
                 // An engine can't be opened while its log can't be synchronized.
                 let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
@@ -1381,21 +1395,28 @@ proptest! {
             match step {
                 Step::Write(points) => {
                     let now = setup.clock.now().wall;
-                    let records: Vec<_> = points.into_iter().map(|(series, hours)| {
+                    let points: Vec<_> = points.into_iter().map(|(series, hours)| {
                         value += 1.0;
-                        let timestamp = now - hours * HOUR;
-                        model.insert((series, timestamp), value);
-                        (key(SERIES[series]), Point::new(timestamp, value))
+                        ((series, now - hours * HOUR), value)
                     }).collect();
-                    engine.write_batch(records).unwrap();
+                    let records = points.iter().map(|&((series, timestamp), value)| {
+                        (key(SERIES[series]), Point::new(timestamp, value))
+                    });
+                    match engine.write_batch(records) {
+                        Ok(()) => model.extend(points),
+                        Err(error) => prop_assert_eq!(error.code(), "DISK_FULL"),
+                    }
                 }
                 Step::Advance(hours) => setup.clock.advance(hours * HOUR),
                 Step::Set(rule, retention) => {
-                    engine.set_retention(RULES[rule].parse().unwrap(), retention.parse().unwrap()).unwrap();
+                    let result = engine.set_retention(RULES[rule].parse().unwrap(), retention.parse().unwrap());
+                    prop_assert!(result.is_ok() || setup.disk.is_full());
                 }
                 Step::Remove(rule) => {
-                    engine.remove_retention(RULES[rule].parse().unwrap()).unwrap();
+                    let result = engine.remove_retention(RULES[rule].parse().unwrap());
+                    prop_assert!(result.is_ok() || setup.disk.is_full());
                 }
+                Step::Disk(free) => setup.disk.set_free(free),
                 Step::Restart => {
                     drop(engine);
                     engine = open();

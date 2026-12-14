@@ -25,6 +25,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - name: Test on a full disk
+        run: |
+          mkdir "$RUNNER_TEMP/small-disk"
+          sudo mount -t tmpfs -o size=64m,mode=1777 tmpfs "$RUNNER_TEMP/small-disk"
+          NOVA_TEST_DISK="$RUNNER_TEMP/small-disk" cargo test -p nova-server --all-features --test full_disk
       # The tests have built the server and the examples in Rust already.
       - uses: actions/setup-python@v7.1.0
         with:

@@ -1,7 +1,8 @@
 # RFC 0012: Full and slow disks
 
-- Status: proposed. [Finding free space](#finding-it) and the warnings are implemented in `crates/engine` and
-  `crates/storage`; `nova_checkpoint_wait_seconds` and the script for measuring a slow disk too
+- Status: proposed. [Free space](#free-space), [both limits](#two-limits), and what happens
+  [on a full disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. The
+  [limit on merging](#limiting-merges) is planned, and so far only has what is needed to measure it
 - Roadmap: Milestones 3 and 8
 
 ## Problem
@@ -53,15 +54,15 @@ A thread `nova-disk` looks every second, and once before the database is opened.
 hang on a network disk. So writes, metrics, and the checkpoint thread never do it themselves, and nothing waits for
 this thread, not even closing the database. If the last look is older than 30 seconds, `/status` says so.
 
-Once writes are refused, Nova will also subtract what it wrote itself to logs and segments since the last look, so that
-a fast writer is noticed without waiting for the next one.
+For writes, Nova also subtracts what it added to logs since the last look started, so that a fast writer is noticed
+without waiting for the next one. Segments don't count there. There is room for them below the second limit.
 
 ## Two limits
 
 | Setting | Default | Below it |
 | --- | --- | --- |
 | `warn_free_disk_bytes` | 5 GiB, but at most 15% of the disk | A warning in the log, `/status`, and a metric |
-| `min_free_disk_bytes` | 512 MiB, but at most 5% of the disk | **So far:** another warning. **Planned:** writes are refused |
+| `min_free_disk_bytes` | 512 MiB, but at most 5% of the disk | Writes are refused |
 
 Zero turns a limit off. A value that was set is used as it is, without the percentage. If only one of them is set, the
 default of the other is adjusted, so that the warning never comes second. If both are set that way, the
@@ -73,23 +74,24 @@ server doesn't start.
 
 Each limit ends at 1.25 times its value, so that a checkpoint or a merge doesn't switch it on and off.
 
-### Refused writes (planned)
+### Refused writes
 
-The code is `DISK_FULL`: "the disk has only N bytes left; nothing was written".
+The code is `DISK_FULL`: "the disk is almost full, with only N bytes left; nothing was written".
 
 - A whole group of writes is refused before any series is created. Acknowledged writes still become durable.
-- A write that fails because the disk is full gets the same code instead of `IO`. Clients then need one rule: the disk is
-  full, nothing was written, try again later.
+- A write that fails because the disk is full gets the same code instead of `IO`. Clients then need one rule: the disk
+  is full, nothing was written, try again later.
+- While the free space can't be found out, nothing is refused. Nobody could tell then when there is space again.
 - `/health` and `/ready` don't change, for the reasons in [RFC 0006](0006-health-and-metrics.md#what-counts-as-healthy).
 
-## On a full disk (planned)
+## On a full disk
 
 | | Between the limits | Below the second | No space at all |
 | --- | --- | --- | --- |
 | Reads and queries | yes | yes | yes |
 | Writes | yes | `DISK_FULL` | `DISK_FULL` |
 | Moving points from memory to disk | yes | yes | one at a time, from the reserve |
-| Deleting whole expired segments | yes | yes, at once | yes, from the reserve |
+| Deleting whole expired segments | yes | yes | yes, from the reserve |
 | `RETENTION SET` and `REMOVE` | yes | yes | yes, from the reserve |
 | Rewriting segments for expiry, and merging | if there is room | no | no |
 | Starting | yes | yes | yes |
@@ -98,21 +100,45 @@ The code is `DISK_FULL`: "the disk has only N bytes left; nothing was written".
 Otherwise a smaller one is tried, and the rest waits. A merge that is running gives up when the second limit is
 reached, which frees its unfinished file.
 
-Expiry doesn't wait for the next regular look at expired points then. The delay after changes of the clock or the rules
-still applies, because a full disk is no reason to delete data by mistake.
+Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
+
+Expired points are looked for every minute as usual, and the delay after changes of the clock or the rules still
+applies. A full disk is no reason to delete data by mistake. One rule needs help, though: points are only deleted if
+they have also expired compared with the newest point, in case the clock is wrong. If every write is refused, that point
+never gets newer, and the disk would stay full. So the timestamps of refused writes count too. If no client
+tries to write, nothing more is deleted.
 
 ### The reserve
 
-The second limit can't guarantee anything, because other programs use the disk too. So Nova keeps a file `RESERVE` of
-64 MiB in the data directory, written with random bytes, since some file systems store zeros in no space.
+The second limit can't guarantee anything, because other programs use the disk too. So Nova keeps a file `RESERVE` in
+the data directory. It takes 5% of the disk, but at most 64 MiB, and consists of random bytes, since some file systems
+store zeros in no space.
 
-1. The manifest, `RULES`, `DESCRIPTIONS`, a new log, or a checkpoint fails because the disk is full.
+1. A new log, a checkpoint's segment, the manifest, or `RULES` can't be written because the disk is full.
 2. Nova deletes `RESERVE` and tries the same step once more.
-3. It writes the file again once the free space is 64 MiB above the point where writes are accepted again.
+3. It writes the file again once there is enough space, as below.
 
-A failed write from a client never uses it. 64 MiB is enough for thousands of manifests, and for most checkpoints: a
-million points took about 4 MiB in RFC 0004. Another program can take the space between steps 1 and 2. The step
-then fails as it does now, and is tried again.
+The file only exists once the disk fills up: when less is free than the first limit, or so little that the file just
+fits above the second one. It is never written if writes would then be refused earlier. So a database on a disk with
+much space has no such file, and neither has one without the second limit.
+
+A failed write from a client never uses it. Neither do descriptions of series, because creating a series is a write as
+well. 64 MiB is enough for thousands of manifests, and for most checkpoints: a million points took about 4 MiB in
+RFC 0004. Another program can take the space between steps 1 and 2. The step then fails as before, and is tried again.
+
+**Why it depends on the disk.** APFS reports free space that can't be used. Once the disk is full, not even an empty
+file fits until more than this is free again, so a smaller reserve would free space without any effect:
+
+| Size of the disk | Free when nothing fits | The reserve |
+| ---: | ---: | ---: |
+| 67 MB | 1.9 MB | 3.4 MB |
+| 268 MB | 5.9 MB | 13 MB |
+| 1.1 GB | 22 MB | 54 MB |
+| 8.6 GB | 34 MB | 67 MB |
+| 69 GB | 21 MB | 67 MB |
+| 429 GB | 38 MB | 67 MB |
+
+These are single measurements on macOS 26. HFS+ doesn't do this, and other systems were not measured.
 
 This doesn't help where deleting frees nothing at once, such as with snapshots.
 
@@ -167,15 +193,17 @@ should stay off by default.
 - **Free space can't be found out.** The last numbers stay, `/status` names the reason, and the log has one
   line about it. Nothing else changes.
 - **The disk hangs.** The thread hangs with it. `/status` gives the age of the last numbers.
-- **The disk has less space than a limit when the server starts.** The server starts, with a warning.
+- **The disk has less space than a limit when the server starts.** The server starts, with a warning. Below the second
+  limit, it refuses writes from the beginning.
+- **`segments` is on another disk.** The reserve is in the data directory, so it doesn't help if only that disk is full.
 
 ## Compatibility
 
 No file format changes. Databases that were opened with this version can be opened with earlier ones, which ignore
 `RESERVE`. New lines appear in `/status`, and new metrics.
 
-Once writes are refused, **a server that is almost out of space after an upgrade refuses writes that the old version
-accepted.** The release notes must say so, with the setting that turns it off.
+**A server that is almost out of space after an upgrade refuses writes that the old version
+accepted.** The release notes must say so, and that `min_free_disk_bytes = 0` turns it off.
 
 ## Observability and security
 
@@ -195,20 +223,21 @@ None of this contains names or values from clients. The status address shows how
 
 - Values around each limit, up and down, so that the state doesn't flap, and the defaults for disks of any size.
 - A look that fails, and one that never returns. Closing the watch doesn't wait for it.
-- A real server whose limits are above any disk's size has to report both, and still store writes.
-
-Planned, with refused writes:
-
+- A real server whose limits are above any disk's size has to report both, and refuse writes but answer reads.
 - The random test of expiry also gets random free space, and steps that fail because the disk is full. Nothing
-  acknowledged may be missing, and refused writes must leave nothing, not even a series.
+  acknowledged may be missing, and refused writes must leave nothing.
 - Every step that can use the reserve fails once, and must succeed then.
-- A server on a really full disk: start it, read, set a shorter limit, and wait until writes are accepted again.
+- The power is lost after the disk was full, from each synchronization on that the engine does, with and without a
+  reserve. What could not be synchronized counts as lost, even if a later attempt succeeds. Everything confirmed must
+  still be there.
+- A server on a really full disk: fill it, read, start the server again with a shorter limit, and wait until it accepts
+  writes. This needs a small disk of its own, which `NOVA_TEST_DISK` names. CI creates one in memory.
 
 ## Open questions
 
 - Should both limits stay on by default, with these values? They are starting values and not measured. The cost of the
   second one will be that writes stop while there is still some space.
-- Is a reserve of 64 MiB in every data directory acceptable? Without it, a disk with no space left needs help by hand,
-  because not even expired data can be deleted.
-- Should writes that fail now with `IO` because the disk is full get `DISK_FULL`?
+- Is a reserve of up to 64 MiB acceptable? Without it, a disk with no space left needs help by hand, because not even
+  expired data can be deleted. The implementation assumes that it is.
+- Should writes that failed with `IO` because the disk is full get `DISK_FULL`? The implementation assumes so.
 - What is the default limit on merging? This needs the measurements.

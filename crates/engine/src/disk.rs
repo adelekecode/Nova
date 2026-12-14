@@ -5,7 +5,10 @@
 use std::{
     io,
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -16,11 +19,18 @@ use tracing::{info, warn};
 use crate::{SEGMENTS_DIRECTORY_NAME, logs};
 
 /// How often the disk is looked at.
-pub const PERIOD: Duration = Duration::from_secs(1);
+const PERIOD: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(1)
+};
 /// Room for the largest merge, 4 GiB, above the other limit.
 const WARN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Room for the segments that wait in memory.
 const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
+/// The largest size of the file that keeps space for Nova itself. APFS needs up to 40 MB of free space before even an
+/// empty file fits, and deleting less than that doesn't help.
+const MAX_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// When the disk with the database counts as almost full.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -28,13 +38,13 @@ pub struct DiskLimits {
     /// Free bytes below which there is a warning, or zero for none. The default is 5 GiB, but at most 15% of
     /// the disk.
     pub warn_free_bytes: Option<u64>,
-    /// Free bytes that should always remain, or zero for no limit. The default is 512 MiB, but at most 5% of the
-    /// disk. So far, going below it only causes another warning.
+    /// Free bytes below which writes are refused, or zero for no limit. The default is 512 MiB, but at most 5% of
+    /// the disk. Unless it is zero, Nova also keeps 5% of the disk for itself, up to 64 MiB, once the disk fills up.
     pub min_free_bytes: Option<u64>,
 }
 
 impl DiskLimits {
-    /// Never warns.
+    /// Never warns, and never refuses writes.
     pub const OFF: Self = Self {
         warn_free_bytes: Some(0),
         min_free_bytes: Some(0),
@@ -90,9 +100,16 @@ pub struct DiskLimit {
 }
 
 impl DiskLimit {
+    /// Returns how many free bytes it takes until the limit doesn't apply anymore.
+    #[must_use]
+    pub const fn ends_at(self) -> u64 {
+        self.bytes.saturating_add(self.bytes / 4)
+    }
+
     fn update(self, bytes: u64, free: u64) -> Self {
+        let next = Self { bytes, ..self };
         let end = if self.is_reached {
-            bytes.saturating_add(bytes / 4)
+            next.ends_at()
         } else {
             bytes
         };
@@ -100,6 +117,21 @@ impl DiskLimit {
             bytes,
             is_reached: free < end,
         }
+    }
+}
+
+impl DiskStatus {
+    /// Returns how much space Nova should keep for itself now. It does so only once the disk fills up, and not
+    /// anymore if that would make writes fail.
+    fn reserve_bytes(&self) -> Option<u64> {
+        if self.minimum.bytes == 0 {
+            return None;
+        }
+        let bytes = (self.size_bytes / 20).min(MAX_RESERVE_BYTES);
+        let possible_from = self.minimum.ends_at().saturating_add(bytes);
+        let filling_up_at = self.warning.bytes.max(possible_from.saturating_add(bytes));
+        let is_due = (possible_from..filling_up_at).contains(&self.free_bytes);
+        (bytes > 0 && is_due).then_some(bytes)
     }
 }
 
@@ -138,6 +170,8 @@ pub struct DiskWatch {
 struct State {
     last: Mutex<Last>,
     stop: Condvar,
+    /// Bytes that Nova added to logs since the last look started.
+    written: AtomicU64,
 }
 
 #[derive(Default)]
@@ -150,10 +184,13 @@ struct Last {
 impl DiskWatch {
     /// Looks at the disk for the first time and starts the thread. Returns `None` where the system has no way
     /// to find out about free space.
+    ///
+    /// The thread calls `on_change` once a limit is reached or left, or when Nova should start to keep space for
+    /// itself.
     pub fn start(
         limits: DiskLimits,
-        period: Duration,
         look: impl Fn() -> io::Result<DiskUse> + Send + 'static,
+        on_change: impl Fn() + Send + 'static,
     ) -> io::Result<Option<Self>> {
         let first = look();
         if matches!(&first, Err(error) if error.kind() == io::ErrorKind::Unsupported) {
@@ -165,8 +202,14 @@ impl DiskWatch {
         let thread = thread::Builder::new()
             .name("nova-disk".into())
             .spawn(move || {
-                while !shared.wait_for_stop(period) {
-                    shared.update(limits, look());
+                while !shared.wait_for_stop(PERIOD) {
+                    let written = shared.written.load(Relaxed);
+                    let found = look();
+                    // What is written during the look may count twice until the next one.
+                    shared.written.fetch_sub(written, Relaxed);
+                    if shared.update(limits, found) {
+                        on_change();
+                    }
                 }
             })?;
         Ok(Some(Self { state, thread }))
@@ -180,6 +223,41 @@ impl DiskWatch {
 
     pub fn is_running(&self) -> bool {
         !self.thread.is_finished()
+    }
+
+    /// Counts bytes that were just written, so that a fast writer is noticed before the next look.
+    pub fn add_written(&self, bytes: u64) {
+        self.state.written.fetch_add(bytes, Relaxed);
+    }
+
+    /// Returns how many bytes are left if they are too few for writes.
+    pub fn shortage(&self) -> Option<u64> {
+        let (free, minimum) = self.free()?;
+        (minimum.is_reached || free < minimum.bytes).then_some(free)
+    }
+
+    /// Returns whether a file of some size can be written without reaching the limit.
+    pub fn has_room_for(&self, bytes: u64) -> bool {
+        self.free().is_none_or(|(free, minimum)| {
+            !minimum.is_reached && free.saturating_sub(bytes) >= minimum.bytes
+        })
+    }
+
+    /// Returns how much space Nova should keep for itself, if it should now.
+    pub fn reserve_bytes(&self) -> Option<u64> {
+        let last = self.state.lock();
+        last.status
+            .filter(|_| last.failure.is_none())?
+            .reserve_bytes()
+    }
+
+    /// Returns the free bytes and the limit for writes, unless they are unknown. Old numbers don't count, since
+    /// nobody could tell when there is space again.
+    fn free(&self) -> Option<(u64, DiskLimit)> {
+        let last = self.state.lock();
+        let status = last.status.filter(|_| last.failure.is_none())?;
+        let written = self.state.written.load(Relaxed);
+        Some((status.free_bytes.saturating_sub(written), status.minimum))
     }
 }
 
@@ -203,7 +281,8 @@ impl State {
             .is_stopping
     }
 
-    fn update(&self, limits: DiskLimits, found: io::Result<DiskUse>) {
+    /// Returns whether something changed that others may wait for.
+    fn update(&self, limits: DiskLimits, found: io::Result<DiskUse>) -> bool {
         let mut last = self.lock();
         let DiskUse { space, log_bytes } = match found {
             Ok(found) => found,
@@ -212,10 +291,11 @@ impl State {
                     warn!(%error, "failed to find out how much space is left on the disk");
                 }
                 last.failure = Some(error.to_string());
-                return;
+                return false;
             }
         };
         last.failure = None;
+        let reserved_before = last.status.and_then(|status| status.reserve_bytes());
         let (warn, min) = limits.resolve(space.size_bytes);
         let (warning, minimum) = last
             .status
@@ -233,7 +313,7 @@ impl State {
 
         for (what, before, now) in [
             ("the limit for warnings", warning, status.warning),
-            ("the minimum", minimum, status.minimum),
+            ("the limit for writes", minimum, status.minimum),
         ] {
             let (free_bytes, limit_bytes) = (status.free_bytes, now.bytes);
             if now.is_reached && !before.is_reached {
@@ -248,8 +328,11 @@ impl State {
                 );
             }
         }
+        warning.is_reached != status.warning.is_reached
+            || minimum.is_reached != status.minimum.is_reached
+            || reserved_before != status.reserve_bytes()
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

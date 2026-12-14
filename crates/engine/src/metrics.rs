@@ -85,6 +85,8 @@ pub struct EngineStatus {
     pub disk: Option<DiskStatus>,
     /// Why the disk could not be looked at again since then.
     pub disk_failure: Option<String>,
+    /// Whether merging segments, or removing expired points from them, waits until the disk has more space.
+    pub is_waiting_for_room: bool,
 }
 
 /// The errors in [`EngineStatus`].
@@ -94,4 +96,6 @@ pub struct Failures {
     pub sync: Option<String>,
     pub checkpoint: Option<String>,
     pub merge: Option<String>,
+    /// Not a failure, but also a reason why the number of segments grows.
+    pub is_waiting_for_room: bool,
 }

@@ -52,8 +52,11 @@ Nova has not had a release yet.
 - `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
   share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
   loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
-- Nova warns before its disk is full: below 5 GiB of free space, and again below 512 MiB, or less on small disks.
-  `warn_free_disk_bytes` and `min_free_disk_bytes` change this. [What to do then](docs/OPERATIONS.md#disk-space)
+- Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
+  Both are less on small disks. Reads go on, and Nova can still delete expired data then. If a server has that little
+  space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and
+  `warn_free_disk_bytes` the warning. [What to do then](docs/OPERATIONS.md#disk-space)
+- Writes that fail because the disk is full get the error `DISK_FULL` instead of `IO`.
 - `status_listen` sets an address that answers HTTP requests for `/health`, `/ready`, `/metrics`, and
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,

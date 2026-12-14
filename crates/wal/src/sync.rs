@@ -20,8 +20,8 @@ use std::{
 /// what they failed to write and then report success.
 pub fn file(file: &File) -> io::Result<()> {
     #[cfg(feature = "watch-sync")]
-    if watch::is_handled(watch::Synced::File(file)) {
-        return Ok(());
+    if let Some(result) = watch::ask(watch::Synced::File(file)) {
+        return result;
     }
     #[expect(clippy::disallowed_methods, reason = "this is the only place for it")]
     file.sync_data()
@@ -35,8 +35,8 @@ pub fn file(file: &File) -> io::Result<()> {
 pub fn directory(path: &Path) -> io::Result<()> {
     let path = or_current(path);
     #[cfg(feature = "watch-sync")]
-    if watch::is_handled(watch::Synced::Directory(path)) {
-        return Ok(());
+    if let Some(result) = watch::ask(watch::Synced::Directory(path)) {
+        return result;
     }
     #[cfg(unix)]
     {
@@ -113,6 +113,7 @@ fn or_current(path: &Path) -> &Path {
 pub mod watch {
     use std::{
         fs::File,
+        io,
         path::Path,
         sync::{Arc, PoisonError, RwLock},
     };
@@ -126,13 +127,15 @@ pub mod watch {
         Directory(&'a Path),
     }
 
-    /// Returns whether it took care of something itself. The disk isn't asked then.
-    type Watcher = dyn Fn(Synced<'_>) -> bool + Send + Sync;
+    /// Returns how it went if it took care of something itself. The disk isn't asked then.
+    type Watcher = dyn Fn(Synced<'_>) -> Option<io::Result<()>> + Send + Sync;
 
     static WATCHERS: RwLock<Vec<Arc<Watcher>>> = RwLock::new(Vec::new());
 
     /// Calls a function before anything is made durable, until the returned value is dropped.
-    pub fn watch(watcher: impl Fn(Synced<'_>) -> bool + Send + Sync + 'static) -> Watch {
+    pub fn watch(
+        watcher: impl Fn(Synced<'_>) -> Option<io::Result<()>> + Send + Sync + 'static,
+    ) -> Watch {
         let watcher: Arc<Watcher> = Arc::new(watcher);
         let mut watchers = WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
         watchers.push(Arc::clone(&watcher));
@@ -150,12 +153,15 @@ pub mod watch {
         }
     }
 
-    pub(super) fn is_handled(synced: Synced<'_>) -> bool {
+    pub(super) fn ask(synced: Synced<'_>) -> Option<io::Result<()>> {
         let watchers = WATCHERS.read().unwrap_or_else(PoisonError::into_inner);
         let watchers = watchers.clone();
         // All of them are called, even if the first one took care of it.
-        let handled = watchers.iter().filter(|watcher| watcher(synced));
-        handled.count() > 0
+        let answers: Vec<_> = watchers
+            .iter()
+            .filter_map(|watcher| watcher(synced))
+            .collect();
+        answers.into_iter().reduce(io::Result::and)
     }
 }
 

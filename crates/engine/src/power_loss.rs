@@ -4,11 +4,14 @@
 //! any combination: the contents of files, and their names in a directory. So the tests take the place of the
 //! disk and remember what was synchronized. Whenever the engine asks to synchronize something, they work out
 //! which states losing power could leave at that moment, and open a database in each of them.
+//!
+//! The disk can also be full from any of these moments on.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io,
+    io, mem,
+    ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -23,10 +26,14 @@ use nova_storage::sync::watch::{Synced, Watch, watch};
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
-use crate::{Description, Engine, EngineOptions, checkpoint::tests::limits};
+use crate::{
+    Description, DiskLimits, Engine, EngineError, EngineOptions, checkpoint::tests::limits,
+};
 
 /// Neither directory exists at first.
 const DATABASE: &str = "new/database";
+/// The file that keeps space for the time when the disk is full.
+const RESERVE: &str = "RESERVE";
 
 /// Files and directories by their paths. Directories have no contents.
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
@@ -43,6 +50,9 @@ enum Node {
 struct Contents {
     now: Vec<u8>,
     durable: Vec<u8>,
+    /// The part that could not be synchronized, until the file is cut before it. Some systems drop such a part,
+    /// but still show it and report success later.
+    dropped: Option<Range<usize>>,
 }
 
 /// Everything in a directory, and what of it is durable.
@@ -80,6 +90,7 @@ impl State {
                 state.files.push(Contents {
                     now: contents.clone(),
                     durable: contents.clone(),
+                    dropped: None,
                 });
                 Node::File(state.files.len() - 1)
             });
@@ -209,6 +220,33 @@ impl State {
 }
 
 impl Contents {
+    fn needs_space(&self) -> bool {
+        !self.durable.starts_with(&self.now)
+    }
+
+    fn set(&mut self, now: Vec<u8>) {
+        self.dropped = self.dropped.take().filter(|part| now.len() > part.start);
+        self.now = now;
+    }
+
+    fn sync(&mut self) {
+        self.durable.clone_from(&self.now);
+        if let Some(part) = &self.dropped {
+            let end = part.end.min(self.durable.len());
+            self.durable[part.start..end].fill(0);
+        }
+    }
+
+    fn fail_to_sync(&mut self) {
+        let same = self.now.iter().zip(&self.durable);
+        let first = same.take_while(|(now, durable)| now == durable).count();
+        let start = self
+            .dropped
+            .as_ref()
+            .map_or(first, |part| part.start.min(first));
+        self.dropped = Some(start..self.now.len());
+    }
+
     /// A log is only ever added to.
     fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
         let added = self.now.strip_prefix(&self.durable[..]);
@@ -224,7 +262,7 @@ impl Contents {
 }
 
 /// How many steps of a test are stored, at least and at most.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 struct Progress {
     confirmed: usize,
     started: usize,
@@ -252,6 +290,19 @@ struct Inner {
     progress: Progress,
     /// Whether to collect images.
     images: Option<Images>,
+    space: Space,
+}
+
+/// Whether the disk still has space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Space {
+    Plenty,
+    /// Nothing more fits after synchronizing this many times. Images are only collected from then on.
+    UntilSynced(usize),
+    /// Deleting the file that Nova keeps for this makes room.
+    Full {
+        has_reserve: bool,
+    },
 }
 
 #[derive(Default)]
@@ -263,7 +314,7 @@ struct Images {
 }
 
 impl Disk {
-    fn new(state: State, progress: Progress, collect: bool) -> (Arc<Self>, Watch) {
+    fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
         let directory = tempdir().unwrap();
         let numbers = state.write(directory.path());
         let disk = Arc::new(Self {
@@ -274,6 +325,7 @@ impl Disk {
                 open: Vec::new(),
                 progress,
                 images: collect.then(Images::default),
+                space,
             }),
         });
         let watched = Arc::clone(&disk);
@@ -289,8 +341,8 @@ impl Disk {
         self.inner.lock().unwrap()
     }
 
-    /// Returns whether this was about something on this disk.
-    fn sync(&self, synced: Synced<'_>) -> bool {
+    /// Returns how it went if this was about something on this disk.
+    fn sync(&self, synced: Synced<'_>) -> Option<io::Result<()>> {
         let root = self.directory.path();
         let is_mine = match synced {
             Synced::Directory(path) => path.starts_with(root),
@@ -305,7 +357,7 @@ impl Disk {
         let mut inner = self.lock();
         // Without images, nobody asks what is durable.
         if !is_mine || inner.images.is_none() {
-            return is_mine;
+            return is_mine.then_some(Ok(()));
         }
         inner.update(root);
         let event = match synced {
@@ -321,15 +373,21 @@ impl Disk {
                 format!("synchronizing file {:?}", path.map(|(path, _)| path))
             }
         };
+        inner.use_space(&self.database().join(RESERVE));
         inner.collect(&event);
         // What changed since is not covered.
+        let is_full = matches!(inner.space, Space::Full { .. });
         let state = &mut inner.state;
         match synced {
             Synced::Directory(path) => {
                 let path = path.strip_prefix(root).unwrap();
-                state.durable.retain(|name, _| name.parent() != Some(path));
-                let names = state.now.iter();
-                let names = names.filter(|(name, _)| name.parent() == Some(path));
+                let is_in = |name: &Path| name.parent() == Some(path);
+                let mut names = state.now.iter().filter(|(name, _)| is_in(name));
+                if is_full && names.any(|(name, node)| state.durable.get(name) != Some(node)) {
+                    return Some(Err(io::ErrorKind::StorageFull.into()));
+                }
+                state.durable.retain(|name, _| !is_in(name));
+                let names = state.now.iter().filter(|(name, _)| is_in(name));
                 let names: Vec<_> = names.map(|(name, node)| (name.clone(), *node)).collect();
                 state.durable.extend(names);
             }
@@ -338,11 +396,21 @@ impl Disk {
                 // Otherwise it was deleted in the meantime.
                 if let Some(&file) = inner.numbers.get(&number) {
                     let contents = &mut inner.state.files[file];
-                    contents.durable.clone_from(&contents.now);
+                    if is_full && contents.needs_space() {
+                        contents.fail_to_sync();
+                        return Some(Err(io::ErrorKind::StorageFull.into()));
+                    }
+                    contents.sync();
                 }
             }
         }
-        true
+        Some(Ok(()))
+    }
+
+    /// Returns whether there was none.
+    fn make_room(&self) -> bool {
+        let before = mem::replace(&mut self.lock().space, Space::Plenty);
+        matches!(before, Space::Full { .. })
     }
 
     fn collect(&self, event: &str) {
@@ -353,6 +421,16 @@ impl Disk {
 }
 
 impl Inner {
+    fn use_space(&mut self, reserve: &Path) {
+        let has_reserve = reserve.exists();
+        self.space = match self.space {
+            Space::UntilSynced(0) => Space::Full { has_reserve },
+            Space::UntilSynced(times) => Space::UntilSynced(times - 1),
+            Space::Full { has_reserve: true } if !has_reserve => Space::Plenty,
+            other => other,
+        };
+    }
+
     /// Looks at what is in the directory now.
     fn update(&mut self, root: &Path) {
         let (found, contents) = at_one_moment(|| {
@@ -375,7 +453,7 @@ impl Inner {
                 self.open.push(open);
                 self.state.files.len() - 1
             });
-            self.state.files[file].now = contents;
+            self.state.files[file].set(contents);
         }
         let node = |entry: Entry| match entry.number {
             Some(number) => Node::File(self.numbers[&number]),
@@ -386,7 +464,8 @@ impl Inner {
     }
 
     fn collect(&mut self, event: &str) {
-        let Some(images) = &mut self.images else {
+        let is_early = matches!(self.space, Space::UntilSynced(_));
+        let Some(images) = self.images.as_mut().filter(|_| !is_early) else {
             return;
         };
         let progress = self.progress;
@@ -423,6 +502,10 @@ fn list(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(root.join(&directory))? {
             let entry = entry?;
+            // Nothing is ever read from this one.
+            if entry.file_name() == RESERVE {
+                continue;
+            }
             let (path, metadata) = (directory.join(entry.file_name()), entry.metadata()?);
             let is_directory = metadata.is_dir();
             if is_directory {
@@ -515,13 +598,13 @@ fn steps() -> Vec<Step> {
 }
 
 impl Step {
-    fn apply(&self, engine: &Engine) {
+    fn apply(&self, engine: &Engine) -> Result<(), EngineError> {
         match self {
             Self::Write(points) => {
                 let points = points.iter();
                 let points =
                     points.map(|&(name, time, value)| (series(name), Point::new(time, value)));
-                engine.write_batch(points).unwrap();
+                engine.write_batch(points)
             }
             Self::Describe(name, value) => {
                 let description = Description {
@@ -529,13 +612,12 @@ impl Step {
                     labels: vec![("kind".to_owned(), (*value).to_owned())],
                 };
                 let created = engine.create_many_series(vec![(series(name), description)]);
-                created.into_iter().collect::<Result<(), _>>().unwrap();
+                created.into_iter().collect()
             }
             Self::Keep(name, years) => {
                 let retention = Retention::from_millis(years * YEAR);
-                engine
-                    .set_retention(name.parse().unwrap(), retention)
-                    .unwrap();
+                let set = engine.set_retention(name.parse().unwrap(), retention);
+                set.map(drop)
             }
         }
     }
@@ -581,10 +663,10 @@ fn look(engine: &Engine) -> Seen {
     seen
 }
 
-/// Waits until the background thread has nothing left to do.
+/// Waits until the background thread has nothing left to do, or only to try again what failed.
 fn wait_until_idle(engine: &Engine) {
     let started = Instant::now();
-    while !engine.shared.signals.is_waiting() {
+    while !engine.shared.signals.is_waiting() && engine.status().checkpoint_failure.is_none() {
         assert!(started.elapsed() < Duration::from_secs(30));
         thread::sleep(Duration::from_millis(1));
     }
@@ -608,6 +690,8 @@ impl Test {
         Self {
             options: EngineOptions {
                 limits: limits(4),
+                // The disk that this test runs on may be almost full.
+                disk: DiskLimits::OFF,
                 ..EngineOptions::default()
             },
             steps: steps(),
@@ -627,14 +711,17 @@ impl Test {
     /// Does one step, which only counts as stored once it is confirmed.
     fn step(&self, engine: &Engine, disk: &Disk, number: usize) {
         disk.lock().progress.started = number + 1;
-        self.steps[number].apply(engine);
+        while let Err(error) = self.steps[number].apply(engine) {
+            disk.collect("the next attempt");
+            assert!(error.is_disk_full() && disk.make_room(), "{error}");
+        }
         disk.lock().progress.confirmed = number + 1;
     }
 
     /// Opens a database in some state, and checks that everything confirmed is there. Then goes on
     /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
     fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
-        let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect);
+        let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect, Space::Plenty);
         let result = self.open(&disk).and_then(|engine| {
             let seen = look(&engine);
             let Progress { confirmed, started } = image.progress;
@@ -705,11 +792,7 @@ impl Test {
 #[test]
 fn nothing_confirmed_is_lost_with_the_power() {
     let test = Test::new();
-    let start = Progress {
-        confirmed: 0,
-        started: 0,
-    };
-    let (disk, watch) = Disk::new(State::default(), start, true);
+    let (disk, watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
     let mut engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
         test.step(&engine, &disk, number);
@@ -737,5 +820,71 @@ fn nothing_confirmed_is_lost_with_the_power() {
     assert!(images.after_losing_power.len() > 100 && again.len() > 300);
     let (while_recovering, _) = test.recover_all(&again, false);
     problems.extend(while_recovering);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Runs all steps on a disk that is full from some moment on, until a client notices it. Returns the images from
+/// then on, or `None` if the disk was never full, and adds what failed in the background and whether Nova used the
+/// space that it keeps.
+fn fill_up(
+    test: &Test,
+    synced: usize,
+    has_reserve: bool,
+    counts: &mut [u64; 2],
+) -> Option<Vec<Image>> {
+    let space = Space::UntilSynced(synced);
+    let (disk, watch) = Disk::new(State::default(), Progress::default(), true, space);
+    let engine = test.open(&disk).or_else(|_| {
+        assert!(disk.make_room());
+        test.open(&disk)
+    });
+    let engine = engine.unwrap();
+    let reserve = disk.database().join(RESERVE);
+    if has_reserve {
+        fs::write(&reserve, "space").unwrap();
+    }
+    for number in 0..test.steps.len() {
+        test.step(&engine, &disk, number);
+        wait_until_idle(&engine);
+        disk.collect("the next step");
+    }
+    let was_full = !matches!(disk.lock().space, Space::UntilSynced(_));
+    disk.make_room();
+    let started = Instant::now();
+    while engine.status().checkpoint_failure.is_some() {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    counts[0] += engine.metrics().checkpoint_failures.get();
+    counts[1] += u64::from(has_reserve && !reserve.exists());
+    drop(engine);
+    drop(watch);
+    let images = disk.lock().images.take().unwrap();
+    was_full.then_some(images.after_losing_power)
+}
+
+/// A step that fails because the disk is full leaves things that are not durable, and is repeated later.
+#[test]
+fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
+    let test = Test::new();
+    let (mut images, mut seen) = (Vec::new(), HashSet::new());
+    let mut counts = [0; 2];
+    for has_reserve in [false, true] {
+        for synced in 0.. {
+            let Some(found) = fill_up(&test, synced, has_reserve, &mut counts) else {
+                // Otherwise, this would not test everything.
+                assert!(synced > 30, "only {synced}");
+                break;
+            };
+            images.extend(found.into_iter().filter(|image| {
+                let tree = image.state.tree(&HashSet::new(), &Fates::new());
+                seen.insert((tree, image.progress))
+            }));
+        }
+    }
+    assert!(counts.iter().all(|&count| count > 10), "{counts:?}");
+    let (problems, _) = test.recover_all(&images, false);
+    assert!(images.len() > 500, "{}", images.len());
     assert!(problems.is_empty(), "{problems:#?}");
 }

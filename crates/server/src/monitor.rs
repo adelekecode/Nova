@@ -103,8 +103,8 @@ impl Monitor {
 
     /// Fails unless the server accepts commands.
     ///
-    /// A full disk doesn't count. Reads still work then, and without writes nothing would show that
-    /// there is space again.
+    /// A full disk doesn't count. Reads still work then, and clients that stopped writing wouldn't find out
+    /// when there is space again.
     pub(crate) fn readiness(&self) -> Result<(), &'static str> {
         match *self.lock_phase() {
             Phase::Starting => return Err("starting"),
@@ -218,6 +218,9 @@ impl Monitor {
                 problems.push(format!("{what}: {}", failure.replace('\n', " ")));
             }
         }
+        if status.is_waiting_for_room {
+            problems.push(WAITING_FOR_ROOM.to_owned());
+        }
         if let Some(disk) = &status.disk {
             problems.extend(disk_problem(disk));
             let age = disk.checked_at.elapsed();
@@ -268,10 +271,10 @@ impl Monitor {
 fn disk_problem(disk: &DiskStatus) -> Option<String> {
     let free = disk.free_bytes;
     if disk.minimum.is_reached {
-        let limit = disk.minimum.bytes;
+        let resume = disk.minimum.ends_at();
         Some(format!(
-            "the disk is almost full: {free} bytes are left, and at least {limit} should be \
-             (min_free_disk_bytes)"
+            "writes are refused because the disk is almost full: {free} bytes are left, and it takes {resume} \
+             (min_free_disk_bytes and a quarter)"
         ))
     } else if disk.warning.is_reached {
         let limit = disk.warning.bytes;
@@ -287,6 +290,8 @@ fn disk_problem(disk: &DiskStatus) -> Option<String> {
 /// The disk is looked at every second, unless it hangs.
 const DISK_STATUS_MAX_AGE: Duration = Duration::from_secs(30);
 
+const WAITING_FOR_ROOM: &str = "the disk has too little space to merge segments or to clean them of expired points; \
+                                segments that have expired completely are still deleted";
 const WRITER_STOPPED: &str = "the task that stores writes has ended; restart the server";
 const BACKGROUND_STOPPED: &str = "a background thread has ended; restart the server";
 

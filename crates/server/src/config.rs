@@ -123,9 +123,8 @@ fn settings() -> Vec<Setting> {
         ),
         setting(
             "min_free_disk_bytes",
-            "Free bytes that should always remain on the disk, or 0 for no limit. The default is 512 MiB, but at \
-             most 5% of the disk. So far, going below it only causes another warning. Later versions will refuse \
-             writes",
+            "Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is \
+             512 MiB, but at most 5% of the disk",
             |config| &mut config.engine.disk.min_free_bytes,
         ),
         setting(

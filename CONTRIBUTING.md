@@ -45,6 +45,9 @@ recovery and corruption tests and explain compatibility implications.
 To work on one crate, name it: `cargo test -p nova-wal`. [ARCHITECTURE.md](ARCHITECTURE.md#crate-boundaries)
 says what each crate is responsible for.
 
+The test of a disk that is really full only runs if `NOVA_TEST_DISK` names a directory on a small disk that it can
+fill up, as [CI](.github/workflows/ci.yml) does.
+
 CI also runs the tests on macOS, and checks the
 [minimum Rust version](docs/policies/rust-versions.md) and [dependencies](docs/policies/dependencies.md).
 It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than

@@ -61,6 +61,8 @@ Hiding can be undone, but deleting can't. So points are only deleted if all of t
   or less than a second clock that can't be set.
 - **There are newer points.** For deleting, "now" is never later than the newest point in the database. A clock
   that is a year ahead hides everything, but doesn't delete what is recent compared with the newest point.
+  Timestamps of writes that were refused because [the disk is full](0012-full-and-slow-disks.md#on-a-full-disk) count
+  as well.
 
 The second condition has two consequences. If nothing is written to the database anymore, expired points stay
 hidden but their files remain. And one point with a timestamp in the far future makes it useless, so only the
@@ -130,7 +132,7 @@ The default limit isn't stored, so it is whatever the server was started with.
 | The clock jumps back | Expired points that still exist are visible again until it is corrected |
 | A limit is too short by mistake | Points are hidden. Raising it within the delay loses nothing |
 | `retention` is missing at a restart | Points that still exist are visible again, and nothing expires except by rules |
-| The disk is full | Whole segments can be deleted. Writing one again fails, and is tried again later. `nova_failing{task="merge"}` is 1 |
+| The disk is full | Whole segments are deleted, also with [no space left](0012-full-and-slow-disks.md#the-reserve). Writing others again waits until there is room |
 | `RULES` is lost | Only the default limit applies. Points that a rule kept for longer are deleted after the delay |
 | A change of a rule can't be stored | The command fails, and the earlier rules stay. If even that can't be made certain, either may be found after a restart |
 | A segment is damaged | It can't be written again, and is deleted once every point in it has expired |

@@ -55,8 +55,9 @@ impl StorageError {
     /// A stable, machine-readable identifier for this error. Unlike the [`fmt::Display`] message,
     /// this string does not change across releases.
     #[must_use]
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
+            Self::Io { source, .. } if nova_wal::is_disk_full(source) => "DISK_FULL",
             Self::Io { .. } => "IO",
             Self::Damaged { .. } | Self::DamagedBlock(_) => "CORRUPT",
             Self::UnsupportedVersion { .. } => "UNSUPPORTED_VERSION",
@@ -147,5 +148,20 @@ impl fmt::Display for BlockFault {
             Self::Points => formatter.write_str("points do not match the index"),
             Self::Unreadable => formatter.write_str("the disk can't read it"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, path::Path};
+
+    use super::StorageError;
+
+    #[test]
+    fn a_full_disk_has_a_code_of_its_own() {
+        let code = |kind| StorageError::io(Path::new("segments"), io::Error::from(kind)).code();
+        assert_eq!(code(io::ErrorKind::StorageFull), "DISK_FULL");
+        assert_eq!(code(io::ErrorKind::QuotaExceeded), "DISK_FULL");
+        assert_eq!(code(io::ErrorKind::PermissionDenied), "IO");
     }
 }

@@ -12,6 +12,7 @@ mod metrics;
 #[cfg(all(test, unix))]
 mod power_loss;
 mod removal_policy;
+mod reserve;
 mod retention;
 mod segments;
 mod view;
@@ -19,8 +20,12 @@ mod view;
 use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
@@ -45,9 +50,11 @@ pub use nova_storage::{
     MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
-    LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord, sync,
+    LogEnd, Segment as DiskSegment, SegmentStore, StoredRule, Wal, WalError, WalFrame, WalRecord,
+    store_rules, sync,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
+use reserve::Reserve;
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
@@ -78,8 +85,6 @@ pub struct Engine {
     checkpointer: Option<JoinHandle<()>>,
     /// Only runs if writes are acknowledged before they are synchronized.
     syncer: Option<JoinHandle<()>>,
-    /// Missing on systems that don't tell how much space is left.
-    disk: Option<DiskWatch>,
 }
 
 /// What the engine shares with its background threads.
@@ -97,7 +102,13 @@ struct Shared {
     log: Mutex<ActiveLog>,
     unsynced: Mutex<Unsynced>,
     directory: PathBuf,
-    signals: Signals,
+    signals: Arc<Signals>,
+    /// Missing on systems that don't tell how much space is left.
+    disk: Option<DiskWatch>,
+    reserve: Reserve,
+    /// The newest timestamp of writes that the disk had no space for. See
+    /// [`Shared::newest`].
+    newest_refused: AtomicI64,
     metrics: EngineMetrics,
     failures: Mutex<Failures>,
     hook: Hook,
@@ -124,6 +135,9 @@ struct Hook {
     /// Replaces both clocks.
     #[cfg(test)]
     clock: Option<Box<dyn Fn() -> Moment + Send + Sync>>,
+    /// Replaces looking at the disk.
+    #[cfg(test)]
+    disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -228,6 +242,10 @@ pub enum EngineError {
     /// A log that holds acknowledged writes does not exist.
     #[error("log {} is missing; restore it from a backup", .0.display())]
     MissingLog(PathBuf),
+    /// The disk has only this many bytes left, which are kept for deleting and moving data. Nothing was
+    /// written. See [`DiskLimits::min_free_bytes`].
+    #[error("the disk is almost full, with only {0} bytes left; nothing was written")]
+    DiskFull(u64),
     /// Memory is full. Nothing was written.
     #[error("the memory limit of {0} bytes is reached")]
     MemoryLimit(usize),
@@ -272,6 +290,7 @@ impl EngineError {
             Self::Index(error) => error.code(),
             Self::Storage(error) => error.code(),
             Self::MissingLog(_) => "MISSING_LOG",
+            Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
@@ -283,6 +302,11 @@ impl EngineError {
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
+    }
+
+    /// Returns whether a step failed because there is no space left.
+    fn is_disk_full(&self) -> bool {
+        self.code() == "DISK_FULL"
     }
 
     /// Returns whether the log is damaged, so that [`repair_logs`] can recover its intact writes.
@@ -335,7 +359,7 @@ impl Engine {
     fn open_with_hook(
         directory: &Path,
         options: impl Into<EngineOptions>,
-        hook: Hook,
+        #[cfg_attr(not(test), expect(unused_mut, reason = "only tests replace the disk"))] mut hook: Hook,
     ) -> Result<Self, EngineError> {
         let EngineOptions {
             limits,
@@ -374,9 +398,15 @@ impl Engine {
             None => (0, Wal::create(logs::path(directory, 0))?),
         };
 
-        let watched = directory.to_owned();
-        let disk = DiskWatch::start(disk, disk::PERIOD, move || DiskUse::of(&watched))
-            .map_err(WalError::from)?;
+        let signals = Arc::new(Signals::default());
+        let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
+            let directory = directory.to_owned();
+            Box::new(move || DiskUse::of(&directory))
+        };
+        #[cfg(test)]
+        let look = hook.disk.take().unwrap_or(look);
+        let woken = Arc::clone(&signals);
+        let disk = DiskWatch::start(disk, look, move || woken.request()).map_err(WalError::from)?;
 
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
@@ -395,7 +425,10 @@ impl Engine {
             }),
             unsynced: Mutex::default(),
             directory: directory.to_owned(),
-            signals: Signals::default(),
+            signals,
+            disk,
+            reserve: Reserve::new(directory),
+            newest_refused: AtomicI64::new(i64::MIN),
             metrics: EngineMetrics::default(),
             failures: Mutex::default(),
             hook,
@@ -407,7 +440,6 @@ impl Engine {
             shared,
             checkpointer: Some(checkpointer),
             syncer: None,
-            disk,
         };
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().index.set_limits(limits.series);
@@ -466,8 +498,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writes cannot be stored in the WAL. None of them is then visible or
-    /// kept.
+    /// Returns an error if the writes cannot be stored in the WAL, or [`EngineError::DiskFull`] if the disk has
+    /// too little space left. None of them is then visible or kept.
     pub fn commit(
         &self,
         writes: Vec<PreparedWrite>,
@@ -487,6 +519,11 @@ impl Engine {
         let mut log = shared.lock_log();
         let points = writes.iter().map(|write| write.records.len()).sum();
         shared.sync_if_due(&mut log, points)?;
+        if let Some(free) = shared.disk_shortage() {
+            let records = writes.iter().flat_map(|write| &write.records);
+            shared.note_refused(records.map(|record| record.point.timestamp));
+            return Err(EngineError::DiskFull(free));
+        }
         shared.make_room(&mut log, points);
         let mut created = Vec::new();
         let mut frames = Vec::with_capacity(writes.len());
@@ -535,7 +572,12 @@ impl Engine {
             // Those that existed were kept for this write, even if all of their points expired meanwhile.
             let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
             memory.forget_unused(series);
-            return Err(error.into());
+            let error = EngineError::from(error);
+            if error.is_disk_full() {
+                let points = accepted.iter().flatten();
+                shared.note_refused(points.map(|(_, point)| point.timestamp));
+            }
+            return Err(error);
         }
         shared.metrics.points_written.add(accepted_points as u64);
         memory.insert(accepted.into_iter().flatten());
@@ -703,7 +745,11 @@ impl Engine {
         &self,
         change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
     ) -> Result<bool, EngineError> {
-        let is_changed = self.shared.rules.change(&self.shared.directory, change)?;
+        let store = |rules: &[StoredRule]| {
+            let store = || Ok(store_rules(&self.shared.directory, rules)?);
+            self.shared.with_reserve(store)
+        };
+        let is_changed = self.shared.rules.change(store, change)?;
         // There can be something to remove for the first time.
         self.shared.signals.request();
         Ok(is_changed)
@@ -734,6 +780,10 @@ impl Engine {
         &self,
         series: Vec<(SeriesKey, Description)>,
     ) -> Vec<Result<(), EngineError>> {
+        if let Some(free) = self.shared.disk_shortage() {
+            let refuse = |_| Err(EngineError::DiskFull(free));
+            return series.into_iter().map(refuse).collect();
+        }
         let could_expire = self.shared.rules.get().can_expire();
         let has_points = |series: &SeriesKey| {
             let is_known = self.shared.read_memory().index.id(series).is_some();
@@ -872,7 +922,7 @@ impl Engine {
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
         let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
-        let (disk_status, disk_failure) = match &self.disk {
+        let (disk_status, disk_failure) = match &self.shared.disk {
             Some(disk) => disk.status(),
             None => (None, None),
         };
@@ -889,13 +939,14 @@ impl Engine {
             unsynced_for: self.shared.unsynced_for(),
             is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
                 && self.syncer.as_ref().is_none_or(is_running)
-                && self.disk.as_ref().is_none_or(DiskWatch::is_running),
+                && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
             merge_failure: failures.merge,
             disk: disk_status,
             disk_failure,
+            is_waiting_for_room: failures.is_waiting_for_room,
         }
     }
 
@@ -1033,6 +1084,9 @@ impl Shared {
             metrics.log_append_writes.record(frames.len());
             let bytes: usize = frames.iter().map(WalFrame::size).sum();
             metrics.log_bytes.add(bytes as u64);
+            if let Some(disk) = &self.disk {
+                disk.add_written(bytes as u64);
+            }
             self.lock_failures().log = None;
         }
         result
@@ -1044,10 +1098,12 @@ impl Shared {
     /// complete. If this fails, the old log stays in use, and the next commit tries again.
     fn replace_log(&self, log: &mut ActiveLog) {
         let number = log.number + 1;
+        let create = || Ok(Wal::create(logs::path(&self.directory, number))?);
         let created = self
             .sync_contents(log)
-            .and_then(|()| Wal::create(logs::path(&self.directory, number)))
-            .and_then(|wal| self.reach(Stage::LogCreated).map(|()| wal));
+            .map_err(EngineError::from)
+            .and_then(|()| self.with_reserve(create))
+            .and_then(|wal| Ok(self.reach(Stage::LogCreated).map(|()| wal)?));
 
         match created {
             Ok(wal) => {
@@ -1091,6 +1147,50 @@ impl Shared {
             let started = Instant::now();
             self.signals.wait_for_progress(is_done);
             self.metrics.memory_wait.add(started.elapsed());
+        }
+    }
+
+    /// Returns the newest timestamp that a client wrote, or tried to while the disk was full.
+    ///
+    /// Points only leave the disk if they have expired by then, in case the clock is wrong. Without the writes
+    /// that were refused, nothing would expire anymore on a full disk, and it would stay full.
+    fn newest(&self) -> Option<i64> {
+        let stored = self.read_memory().newest()?;
+        Some(stored.max(self.newest_refused.load(Relaxed)))
+    }
+
+    /// Remembers the timestamps of writes that the disk had no space for. See [`Shared::newest`].
+    fn note_refused(&self, timestamps: impl Iterator<Item = i64>) {
+        if let Some(newest) = timestamps.max() {
+            self.newest_refused.fetch_max(newest, Relaxed);
+        }
+    }
+
+    /// Returns how many bytes the disk has left if they are too few for writes.
+    fn disk_shortage(&self) -> Option<u64> {
+        self.disk.as_ref()?.shortage()
+    }
+
+    /// Returns whether the disk has room for a file of some size that isn't urgent.
+    fn has_room_for_file(&self, bytes: u64) -> bool {
+        let disk = self.disk.as_ref();
+        disk.is_none_or(|disk| disk.has_room_for(bytes))
+    }
+
+    /// Runs a step that writes to the disk, but that Nova needs to free memory or space. If the disk is full,
+    /// this gives up the space that was kept for such steps, and tries once more.
+    fn with_reserve<T>(
+        &self,
+        mut step: impl FnMut() -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let mut attempt = || {
+            #[cfg(test)]
+            self.reach(Stage::SpaceNeeded)?;
+            step()
+        };
+        match attempt() {
+            Err(error) if error.is_disk_full() && self.reserve.release() => attempt(),
+            result => result,
         }
     }
 
