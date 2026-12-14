@@ -17,7 +17,7 @@ use nova_server::{
     Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure, is_reachable,
     load_config, print_banner, read_password, serve_monitored, serve_status,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -177,6 +177,8 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
+    // If another program has the address, the database stays untouched, and nobody waits for its logs.
+    try_address(&addresses).map_err(|error| explain_bind_error(error, "listen", &config.listen))?;
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
@@ -237,6 +239,34 @@ async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>
     Ok(addresses)
 }
 
+/// Checks whether one of the addresses is free, and leaves it free.
+///
+/// The server only takes the address once the database is open, so that clients are refused until then. If the
+/// address was taken earlier, without listening, macOS would let them wait instead.
+fn try_address(addresses: &[SocketAddr]) -> io::Result<()> {
+    let mut result = Err(ErrorKind::AddrNotAvailable.into());
+    for address in addresses {
+        result = try_one_address(*address);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn try_one_address(address: SocketAddr) -> io::Result<()> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // As `TcpListener::bind` does. Otherwise, a server can't start again while the system still remembers
+    // connections of the last one.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)
+}
+
 /// Listens on the first address that is free. They were looked up before, so that the name can't stand for
 /// others by now.
 async fn bind(
@@ -291,4 +321,31 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>>
             .await
             .context("failed to listen for shutdown signal")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{ErrorKind, try_address};
+
+    #[tokio::test]
+    async fn trying_an_address_leaves_it_free() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let error = try_address(&[address]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        // One that is free is enough.
+        try_address(&[address, "127.0.0.1:0".parse().unwrap()]).unwrap();
+
+        // It is also free while the system remembers a connection that the server closed.
+        let client = TcpStream::connect(address).await.unwrap();
+        drop(listener.accept().await.unwrap());
+        drop((client, listener));
+        try_address(&[address]).unwrap();
+        // Clients are refused until the server listens, and don't wait.
+        let error = TcpStream::connect(address).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+        TcpListener::bind(address).await.unwrap();
+    }
 }

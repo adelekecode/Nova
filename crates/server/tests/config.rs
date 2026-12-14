@@ -139,27 +139,29 @@ fn settings_can_be_checked_without_starting() {
 }
 
 #[test]
-fn an_address_that_is_taken_is_explained() {
+fn an_address_that_is_taken_is_explained_and_changes_nothing() {
     let directory = tempdir().unwrap();
     let data = directory.path().join("data");
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = other.local_addr().unwrap().to_string();
-    // This one is used before the database is opened.
-    let output = run(
-        &data,
-        &[("NO_COLOR", ""), ("NOVA_MAX_SERIE", "1")],
-        &["--status-listen", &address],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let text = text(&output);
-    let expected = format!(
-        "another program uses {address} already, maybe another Nova server. Stop it, or choose another address \
-         with --status-listen"
-    );
-    assert!(text.contains(&expected), "{text}");
-    // Without a terminal, the log has no colors, even if nobody asked for that.
-    assert!(
-        text.contains("WARN") && !text.contains('\u{1b}'),
-        "{text:?}"
-    );
+    for option in ["--listen", "--status-listen"] {
+        // This also checks that there is no new directory.
+        let output = run(
+            &data,
+            &[("NO_COLOR", ""), ("NOVA_MAX_SERIE", "1")],
+            &[option, &address],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let text = text(&output);
+        let expected = format!(
+            "another program uses {address} already, maybe another Nova server. Stop it, or choose another address \
+         with {option}"
+        );
+        assert!(text.contains(&expected), "{text}");
+        // Without a terminal, the log has no colors, even if nobody asked for that.
+        assert!(
+            text.contains("WARN") && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+    }
 }
