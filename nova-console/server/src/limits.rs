@@ -75,7 +75,7 @@ impl RateLimit {
     }
 
     /// Takes one request, or returns how long to wait for it.
-    fn take(&self) -> Result<(), Duration> {
+    pub fn take(&self) -> Result<(), Duration> {
         self.take_at(Instant::now())
     }
 

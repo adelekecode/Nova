@@ -130,7 +130,9 @@ export function guess(table: Table, file: string): Plan {
   // "value" says nothing about what was measured. The name of the file often does.
   const values = columns.filter((column) => column.role === "value");
   if (values.length === 1 && (!hasNames || /^(values?|val|v|y|reading|readings|measurement|data|wert|valor)$/.test(values[0]!.name))) values[0]!.name = subjectOf(file);
-  return { hasNames, columns, form: forms[time] ?? "year", isUtc: false };
+  // Such as "time (UTC)", which is also how Excel files from here say it.
+  const isUtc = /(^|[^a-z])(utc|gmt)([^a-z]|$)/i.test(heads[time] ?? "");
+  return { hasNames, columns, form: forms[time] ?? "year", isUtc };
 }
 
 /** Why this can't be imported yet, for the person who has to change it. */

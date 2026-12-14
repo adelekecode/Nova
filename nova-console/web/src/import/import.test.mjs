@@ -65,7 +65,9 @@ test("Excel files keep their times, texts, and numbers", async () => {
   const blob = await workbook(columns, [{ cells: [time, "a & b <c>", 21.5] }, { cells: [time + 60_000, "hall", -3] }]);
   const { sheets } = await openFile(new File([blob], "export.xlsx"));
   assert.equal(sheets.length, 1);
-  assert.deepEqual((await sheets[0].read()).rows, [["time", "room", "value"], ["2026-12-14 18:30:15", "a & b <c>", "21.5"], ["2026-12-14 18:31:15", "hall", "-3"]]);
+  const table = await sheets[0].read();
+  assert.equal(guess(table, "export.xlsx").isUtc, true);
+  assert.deepEqual(table.rows, [["time (UTC)", "room", "value"], ["2026-12-14 18:30:15", "a & b <c>", "21.5"], ["2026-12-14 18:31:15", "hall", "-3"]]);
   await assert.rejects(openFile(new File([new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 1])], "old.xls")), FileProblem);
 });
 
