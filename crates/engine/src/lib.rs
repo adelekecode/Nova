@@ -201,8 +201,9 @@ impl PreparedWrite {
     ///
     /// # Errors
     ///
-    /// Returns an error if the point cannot be encoded.
+    /// Returns an error if the series has a label that is reserved, or the point cannot be encoded.
     pub fn point(series: SeriesKey, point: Point) -> Result<Self, EngineError> {
+        check_writable(&series)?;
         let frame = WalFrame::record(&series, &point)?;
         Ok(Self {
             records: vec![WalRecord { series, point }],
@@ -214,17 +215,25 @@ impl PreparedWrite {
     ///
     /// # Errors
     ///
-    /// Returns an error if the batch is too large for one WAL frame.
+    /// Returns an error if a series has a label that is reserved, or the batch is too large for one WAL frame.
     pub fn batch(
         records: impl IntoIterator<Item = (SeriesKey, Point)>,
     ) -> Result<Self, EngineError> {
         let records: Vec<_> = records
             .into_iter()
-            .map(|(series, point)| WalRecord { series, point })
-            .collect();
+            .map(|(series, point)| check_writable(&series).map(|()| WalRecord { series, point }))
+            .collect::<Result<_, _>>()?;
         let frame = WalFrame::batch(&records)?;
         Ok(Self { records, frame })
     }
+}
+
+/// Replaying a log doesn't check this, since a database can have such series already.
+fn check_writable(series: &SeriesKey) -> Result<(), EngineError> {
+    series
+        .labels
+        .check_writable()
+        .map_err(EngineError::InvalidLabels)
 }
 
 /// Engine errors.
@@ -258,9 +267,9 @@ pub enum EngineError {
     /// A series was described that exists already.
     #[error("the series already exists")]
     SeriesExists,
-    /// The labels that describe a series are malformed.
+    /// A series to write has a label that is reserved, or the labels that describe one are malformed.
     #[error("{0}")]
-    InvalidDescription(InvalidLabels),
+    InvalidLabels(InvalidLabels),
     /// There would be too many descriptions, or they would use too much memory.
     #[error("the limit on described series is reached, or the description is too long")]
     DescriptionLimit,
@@ -295,7 +304,7 @@ impl EngineError {
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::SeriesExists => "SERIES_EXISTS",
-            Self::InvalidDescription(_) => "INVALID_LABELS",
+            Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
             Self::StoredDescription(_) => "CORRUPT",
@@ -1379,7 +1388,7 @@ mod tests {
         time::Duration,
     };
 
-    use nova_storage::{Wal, WalError};
+    use nova_storage::{Wal, WalError, WalFrame, WalRecord};
     use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 
@@ -1435,6 +1444,41 @@ mod tests {
         drop(engine);
         let engine = Engine::open(directory.path()).unwrap();
         assert_eq!(engine.range(&metric, 0, 300).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_reserved_label_is_refused_but_still_read_and_replayed() {
+        let directory = tempdir().unwrap();
+        let reserved: SeriesKey = r#"cpu{__name__="a",host="b"}"#.parse().unwrap();
+        let (one, two) = (Point::new(1, 1.0), Point::new(2, 2.0));
+        let engine = Engine::open(directory.path()).unwrap();
+        let batch = [(series("cpu"), one.clone()), (reserved.clone(), two)];
+        for result in [
+            engine.write(reserved.clone(), &one),
+            engine.write_batch(batch),
+        ] {
+            assert_eq!(result.unwrap_err().code(), "INVALID_LABELS");
+        }
+        assert_eq!(engine.range(&series("cpu"), 0, 9).unwrap(), []);
+
+        // As a version without this rule wrote it.
+        let records = vec![WalRecord {
+            series: reserved.clone(),
+            point: one.clone(),
+        }];
+        let frame = WalFrame::batch(&records).unwrap();
+        let written = engine.commit(vec![PreparedWrite { records, frame }]);
+        assert!(written.unwrap().iter().all(Result::is_ok));
+        drop(engine);
+        // Once from the log, and once from a segment.
+        for _ in 0..2 {
+            let engine = Engine::open(directory.path()).unwrap();
+            assert_eq!(
+                engine.range(&reserved, 0, 9).unwrap(),
+                std::slice::from_ref(&one)
+            );
+            engine.flush().unwrap();
+        }
     }
 
     #[test]

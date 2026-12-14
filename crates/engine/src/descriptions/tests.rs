@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
+use nova_storage::{DescriptionFile, StoredDescription};
 use nova_types::{
     LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES,
     Point, Retention, SeriesKey,
@@ -204,6 +205,35 @@ fn queries_read_exactly_the_series_they_name() {
     });
     let expected = ["a", "b"].map(|name| (name.to_owned(), vec![1, 2]));
     assert_eq!(found.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_reserved_label_is_refused_but_found_in_an_existing_file() {
+    let directory = tempdir().unwrap();
+    let engine = open(directory.path());
+    let reserved = r#"a{__name__="x"}"#;
+    for (series, description) in [("a", labels(&[("__name__", "x")])), (reserved, labels(&[]))] {
+        let error = engine.create_series(key(series), description).unwrap_err();
+        assert_eq!(error.code(), "INVALID_LABELS");
+        assert!(!engine.has_series(&key(series)));
+    }
+    drop(engine);
+
+    // As a version without this rule wrote it.
+    let (mut file, ..) = DescriptionFile::open(directory.path()).unwrap();
+    let stored = [
+        ("b", vec![("__name__".into(), "x".into())]),
+        (reserved, vec![]),
+    ];
+    let stored = stored.map(|(series, labels)| StoredDescription {
+        series: series.to_owned(),
+        retention_ms: None,
+        labels,
+    });
+    assert_eq!(file.add(&stored).unwrap(), 2);
+    drop(file);
+    let engine = open(directory.path());
+    assert_eq!(find(&engine, &["__name__=x"]), [reserved, "b"]);
 }
 
 #[test]

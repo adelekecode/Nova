@@ -28,6 +28,10 @@ A series is a metric name with optional labels, such as `cpu.usage` or
 spaces, and `"` and `\` are written as `\"` and `\\`. The same metric with other labels, or without
 any, is a different series. `RANGE` reads exactly the series it names.
 
+The label `__name__` is reserved, because it stands for the name of the metric in Prometheus. Nova refuses to write to a
+series that has it, however the write arrives, and `nova-cli` doesn't import such points. Databases from before this rule
+still open, and all commands that read still find these series.
+
 ## Queries
 
 `QUERY` selects every series of a metric, or those that match conditions on their labels:
@@ -215,7 +219,7 @@ identifier that a client can match on without parsing the human-readable message
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
 | `INVALID_ARGUMENT` | A Redis client sent several words as one argument; nothing was carried out. [What an argument can be](REDIS.md#commands) |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
-| `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
+| `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many, or a write has the label `__name__`, which is [reserved](#commands) |
 | `INVALID_NAME` | A name in quotes isn't written correctly |
 | `INVALID_NUMBER` | A timestamp, value, or count couldn't be parsed |
 | `INVALID_RANGE` | `start` was greater than `end` |

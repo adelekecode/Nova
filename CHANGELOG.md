@@ -121,6 +121,8 @@ Nova has not had a release yet.
   variables that start with `NOVA_` but have no effect, lead to a warning in the log. Names and defaults stay the same.
 - A limit of 0, such as `max_series = 0`, stops the server at the start. It never meant that there is no limit, but that
   everything is refused. To refuse new series but keep the others, set `max_series` to 1.
+- Writes to a series with a label called `__name__` are refused, because Prometheus uses it for the name of the metric.
+  Such series that exist already can still be read. [What is reserved](docs/COMMANDS.md#commands)
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.

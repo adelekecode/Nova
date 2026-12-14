@@ -251,6 +251,43 @@ async fn series_are_created_written_and_read() {
     expect(&mut stream, &request, "*2\r\n:1\r\n+1\r\n").await;
 }
 
+/// Prometheus and `PromQL` use this name for the metric.
+#[tokio::test]
+async fn a_reserved_label_is_refused_on_every_way_in() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let error = "the label name __name__ is reserved, because it stands for the name of the metric in Prometheus";
+    let refused = format!("-INVALID_LABELS {error}\r\n");
+    let key = r#"a{__name__="x"}"#;
+    for words in [
+        &["WRITE", key, "1", "2"][..],
+        &["BATCH", "a", "1", "2", key, "1", "2"],
+        &["TS.CREATE", key],
+        &["TS.CREATE", "a", "LABELS", "__name__", "x"],
+        &["TS.ADD", key, "1", "2"],
+        &["TS.ADD", "a", "1", "2", "LABELS", "__name__", "x"],
+    ] {
+        expect(&mut stream, &command(words), &refused).await;
+    }
+    expect(
+        &mut stream,
+        &command(&["LIST", "METRICS"]),
+        "$10\r\nLIST 0 END\r\n",
+    )
+    .await;
+    // The other points are stored, as with every error of this command.
+    let words = ["TS.MADD", "a", "1", "2", key, "1", "2", "b", "3", "4"];
+    expect(
+        &mut stream,
+        &command(&words),
+        &format!("*3\r\n:1\r\n{refused}:3\r\n"),
+    )
+    .await;
+    // Conditions can still use the name.
+    let words = ["RANGE", key, "0", "9"];
+    expect(&mut stream, &command(&words), "$9\r\nPOINTS 0 \r\n").await;
+}
+
 #[tokio::test]
 async fn series_are_found_by_their_labels() {
     let server = Server::start(ServerLimits::default()).await;
