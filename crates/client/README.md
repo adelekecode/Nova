@@ -1,0 +1,45 @@
+# nova-client
+
+A Rust library for programs that use Nova. It needs [Tokio](https://tokio.rs) and is not on crates.io yet, so
+add it from the repository:
+
+```toml
+[dependencies]
+nova-client = { git = "https://github.com/adelekecode/Nova" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use nova_client::{Client, Operation, Point};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::connect("127.0.0.1:7422").await?;
+    let series = r#"cpu{host="web-01"}"#.parse()?;
+
+    client.write(&series, Point::new(1_000, 0.5)).await?;
+    let points = client.range(&series, 0..=2_000).await?;
+    let newest = client.query(&"cpu".parse()?, 0..=2_000, Operation::Last(1)).await?;
+    println!("{points:?} {newest:?}");
+    Ok(())
+}
+```
+
+It does these things by itself:
+
+- It keeps connections open and shares them, up to a maximum.
+- It divides many points into batches that the server accepts, and can collect points that arrive one by one.
+- It has time limits for connecting, for waiting until a connection is free, and for answers.
+- It connects again when the server was restarted, and repeats what is safe to repeat.
+
+**Know this before you write:** if the connection is lost before the server has answered, nobody knows whether a
+write was stored. The client then reports an error, and doesn't write again. If every point has only one source,
+as with most measurements, writing twice is harmless, and `Options::repeat_writes(true)` makes the client do it.
+
+The documentation has [all rules about failures](src/lib.rs), every setting, and more examples:
+
+```bash
+cargo doc -p nova-client --no-deps --open
+```
+
+[`examples/temperatures.rs`](examples/temperatures.rs) is a complete program.

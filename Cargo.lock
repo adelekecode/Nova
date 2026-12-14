@@ -542,6 +542,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nova-engine",
+ "nova-protocol",
+ "nova-query",
+ "nova-server",
+ "nova-types",
+ "nova-wal",
+ "proptest",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "nova-compression"
 version = "0.1.0"
 dependencies = [

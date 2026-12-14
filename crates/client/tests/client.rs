@@ -1,0 +1,648 @@
+//! The client against a real server, also over a network that fails.
+
+mod support;
+
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+use nova_client::{
+    Aggregation, Client, Error, Function, LabelMatcher, MatchKind, Operation, Options, Point,
+    Retention, Selector, SeriesKey,
+};
+use nova_server::ServerLimits;
+use support::{Fault, Network, Server};
+use tempfile::tempdir;
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+const ALL: std::ops::RangeInclusive<i64> = i64::MIN..=i64::MAX;
+
+fn cpu() -> SeriesKey {
+    r#"cpu{host="web 01",rack="a\"b\\"}"#.parse().unwrap()
+}
+
+fn points(count: i64) -> Vec<Point> {
+    let timestamps = 0..count;
+    #[expect(clippy::cast_precision_loss, reason = "the numbers are small")]
+    let points = timestamps.map(|timestamp| Point::new(timestamp, timestamp as f64 / 8.0));
+    points.collect()
+}
+
+async fn write_points(client: &Client, series: &SeriesKey, points: &[Point]) -> Result<(), Error> {
+    let points = points.iter().map(|point| (series, point.clone()));
+    client.write_many(points).await
+}
+
+/// Waits until a condition holds, for at most ten seconds.
+async fn eventually(mut condition: impl FnMut() -> bool) {
+    let waiting = async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), waiting).await.unwrap();
+}
+
+#[tokio::test]
+async fn points_come_back_as_they_were_written() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    client.ping().await.unwrap();
+
+    let series = cpu();
+    assert_eq!(client.range(&series, ALL).await.unwrap(), []);
+    let extremes = [
+        Point::new(i64::MIN, f64::MAX),
+        Point::new(-1, -0.0),
+        Point::new(0, 0.1 + 0.2),
+        Point::new(1, f64::MIN_POSITIVE / 2.0),
+        Point::new(2, f64::NEG_INFINITY),
+        Point::new(i64::MAX, 1e16),
+    ];
+    for point in &extremes {
+        client.write(&series, point.clone()).await.unwrap();
+    }
+    let read = client.range(&series, ALL).await.unwrap();
+    assert_eq!(read, extremes);
+    assert!(read[1].value.is_sign_negative());
+    let one = client.range(&series, 0..=0).await.unwrap();
+    assert_eq!(one, extremes[2..3]);
+
+    client
+        .write(&series, Point::new(0, f64::NAN))
+        .await
+        .unwrap();
+    assert!(
+        client.range(&series, 0..=0).await.unwrap()[0]
+            .value
+            .is_nan()
+    );
+
+    #[expect(clippy::reversed_empty_ranges, reason = "the server has to refuse it")]
+    let error = client.range(&series, 1..=0).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Refused { code, .. } if code == "INVALID_RANGE"),
+        "{error}"
+    );
+    assert!(!error.is_uncertain());
+}
+
+#[tokio::test]
+async fn many_points_are_divided_into_batches_that_the_server_accepts() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+
+    // Far more than fit into the requests that are sent at once.
+    let points = points(30_000);
+    write_points(&client, &cpu(), &points).await.unwrap();
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap(), points);
+
+    // The last value counts, also when the two are in different batches.
+    let twice = points.iter().chain(&points[..1]).enumerate();
+    let twice = twice.map(|(index, point)| {
+        let value = if index == points.len() { 7.0 } else { 5.0 };
+        (cpu(), Point::new(point.timestamp, value))
+    });
+    client.write_many(twice).await.unwrap();
+    let first = client.range(&cpu(), 0..=1).await.unwrap();
+    assert_eq!(first, [Point::new(0, 7.0), Point::new(1, 5.0)]);
+
+    client.write_many::<SeriesKey>([]).await.unwrap();
+}
+
+#[tokio::test]
+async fn queries_select_and_aggregate() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    for (host, value) in [("a", 1.0), ("b", 3.0)] {
+        for timestamp in [0, 10] {
+            let series = format!(r#"load{{host="{host}",region="eu 1"}}"#);
+            let point = Point::new(timestamp, value);
+            client.write(&series.parse().unwrap(), point).await.unwrap();
+        }
+    }
+
+    let all: Selector = "load".parse().unwrap();
+    assert_eq!(
+        client
+            .query(&all, ALL, Operation::Points)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let one = r#"load{host=~"a|c",region!="us",!rack}"#.parse().unwrap();
+    for (operation, timestamp) in [(Operation::First(1), 0), (Operation::Last(1), 10)] {
+        let result = client.query(&one, ALL, operation).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].points, [Point::new(timestamp, 1.0)]);
+    }
+
+    for (function, expected) in [
+        (Function::Min, 1.0),
+        (Function::Max, 3.0),
+        (Function::Sum, 4.0),
+        (Function::Count, 2.0),
+        (Function::Avg, 2.0),
+    ] {
+        for group_by in [vec![], vec!["region".to_owned()]] {
+            let operation = Operation::Aggregate(Aggregation {
+                function,
+                bucket_width: Some(10),
+                group_by: Some(group_by),
+            });
+            let result = client.query(&all, 0..=10, operation).await.unwrap();
+            assert_eq!(result.len(), 1);
+            let expected = [Point::new(0, expected), Point::new(10, expected)];
+            assert_eq!(result[0].points, expected, "{function:?}");
+        }
+    }
+    let rate = Operation::Aggregate(Aggregation {
+        function: Function::Rate,
+        bucket_width: None,
+        group_by: None,
+    });
+    assert_eq!(client.query(&all, ALL, rate).await.unwrap().len(), 2);
+}
+
+/// Label names and values in queries can be any text, so they could hold another request.
+#[tokio::test]
+async fn text_in_a_query_can_not_become_another_request() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    let attack = "x\nWRITE planted 1 1";
+
+    for (name, value) in [("host", attack), (attack, "a"), (r#"a="b"} 0 1 x{"#, "a")] {
+        let selector = Selector {
+            metric: "cpu".parse::<SeriesKey>().unwrap().metric,
+            matchers: vec![LabelMatcher {
+                name: name.to_owned(),
+                kind: MatchKind::Equal,
+                value: value.to_owned(),
+            }],
+        };
+        let query = client.query(&selector, ALL, Operation::Points).await;
+        assert!(matches!(query, Err(Error::Invalid(_))), "{query:?}");
+        let set = client.set_retention(&selector, Retention::FOREVER).await;
+        assert!(matches!(set, Err(Error::Invalid(_))), "{set:?}");
+    }
+    for label in [attack, "a b", "a,b", ""] {
+        let operation = Operation::Aggregate(Aggregation {
+            function: Function::Max,
+            bucket_width: None,
+            group_by: Some(vec![label.to_owned()]),
+        });
+        let query = client.query(&"cpu".parse().unwrap(), ALL, operation).await;
+        assert!(
+            matches!(query, Err(Error::Invalid(_))),
+            "{label}: {query:?}"
+        );
+    }
+    let planted = "planted".parse().unwrap();
+    assert_eq!(client.range(&planted, ALL).await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn retention_can_be_read_and_changed() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    let selector: Selector = r#"cpu{env="a test"}"#.parse().unwrap();
+    let month: Retention = "30d".parse().unwrap();
+
+    assert!(client.retention().await.unwrap().rules.is_empty());
+    client.set_retention(&selector, month).await.unwrap();
+    let list = client.retention().await.unwrap();
+    assert_eq!(list.default, Retention::FOREVER);
+    assert_eq!(list.rules, [(selector.clone(), month)]);
+    assert!(client.remove_retention(&selector).await.unwrap());
+    assert!(!client.remove_retention(&selector).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_restart_goes_unnoticed() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let address = server.address.to_string();
+    let client = Client::connect(&address).await.unwrap();
+    client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+
+    // The connection that the client has kept is closed now.
+    server.stop().await;
+    let server = Server::start_at(&address, directory.path(), ServerLimits::default()).await;
+    client.write(&cpu(), Point::new(2, 2.0)).await.unwrap();
+
+    // The server comes back only after the first attempts have failed.
+    server.stop().await;
+    let restart = async {
+        sleep(Duration::from_millis(250)).await;
+        Server::start_at(&address, directory.path(), ServerLimits::default()).await
+    };
+    let series = cpu();
+    let (_server, write, read) = tokio::join!(
+        restart,
+        client.write(&series, Point::new(3, 3.0)),
+        client.range(&series, 1..=2),
+    );
+    write.unwrap();
+    assert_eq!(read.unwrap().len(), 2);
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn says_that_nothing_was_sent_if_there_is_no_server() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let address = server.address.to_string();
+    let options = Options::new(&address).retries(1);
+    let client = options.clone().connect().await.unwrap();
+    server.stop().await;
+
+    let error = client.write(&cpu(), Point::new(1, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::Connect { .. }), "{error}");
+    assert!(error.to_string().contains(&address));
+    assert!(!error.is_uncertain());
+    assert!(options.connect().await.is_err());
+}
+
+/// Something else can listen at the address, and may never say anything.
+#[tokio::test]
+async fn other_servers_are_recognized() {
+    for greeting in [Some("HTTP/1.1 400 Bad Request\r\n"), None] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = Options::new(listener.local_addr().unwrap().to_string())
+            .connect_timeout(Duration::from_millis(100))
+            .retries(0);
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if let Some(greeting) = greeting {
+                stream.write_all(greeting.as_bytes()).await.unwrap();
+            }
+            stream
+        };
+        let (client, _stream) = tokio::join!(options.connect(), server);
+        let error = client.unwrap_err();
+        assert!(matches!(error, Error::Connect { .. }), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_without_an_answer_is_only_repeated_if_asked_for() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let client = Client::connect(&address).await.unwrap();
+
+    network.fail_after(0, Fault::Cut);
+    let error = client.write(&cpu(), Point::new(1, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::Lost(_)), "{error}");
+    assert!(error.is_uncertain());
+    // In this case, it was stored.
+    network.fail_after(0, Fault::Cut);
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 1);
+    assert!(network.has_failed(), "the read was repeated");
+
+    let repeating = Options::new(&address)
+        .repeat_writes(true)
+        .connect()
+        .await
+        .unwrap();
+    network.fail_after(0, Fault::Cut);
+    repeating.write(&cpu(), Point::new(2, 2.0)).await.unwrap();
+    assert!(network.has_failed());
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 2);
+
+    // Changes of rules are never repeated.
+    network.fail_after(0, Fault::Cut);
+    let selector = "cpu".parse().unwrap();
+    let error = repeating.remove_retention(&selector).await.unwrap_err();
+    assert!(matches!(error, Error::Lost(_)), "{error}");
+}
+
+/// The server only says so if it didn't read the request, so this is harmless.
+#[tokio::test]
+async fn a_write_that_came_too_late_for_its_connection_is_sent_again() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let client = Client::connect(&address).await.unwrap();
+
+    network.fail_after(0, Fault::Evict);
+    client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+    assert!(network.has_failed());
+
+    let client = Options::new(&address).retries(0).connect().await.unwrap();
+    network.fail_after(0, Fault::Evict);
+    let error = client.write(&cpu(), Point::new(1, 1.0)).await.unwrap_err();
+    assert!(!error.is_uncertain(), "{error}");
+}
+
+/// If the first attempt may have been stored, a second one that can't be sent changes nothing about that.
+#[tokio::test]
+async fn a_failed_repetition_does_not_hide_that_a_write_may_be_stored() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let options = Options::new(&address).repeat_writes(true);
+    let client = options.connect().await.unwrap();
+
+    network.fail_after(0, Fault::Break);
+    let error = client.write(&cpu(), Point::new(1, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::Lost(_)), "{error}");
+    assert_eq!(server.engine.status().points, 1);
+    // Nothing was sent this time.
+    let error = client.write(&cpu(), Point::new(2, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::Connect { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn an_interrupted_large_write_goes_on_where_it_stopped() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let options = Options::new(&address)
+        .repeat_writes(true)
+        .max_request_bytes(200);
+    let client = options.connect().await.unwrap();
+    let points = points(2_000);
+    let answers = || network.answers.swap(0, Ordering::SeqCst);
+
+    write_points(&client, &"first0".parse().unwrap(), &points)
+        .await
+        .unwrap();
+    let requests = answers();
+    for interruption in [0, 1, 30, 100] {
+        network.fail_after(interruption, Fault::Cut);
+        let series = format!("cpu{interruption:03}").parse().unwrap();
+        write_points(&client, &series, &points).await.unwrap();
+        assert_eq!(
+            answers(),
+            requests,
+            "only what had no answer was sent again"
+        );
+        assert!(network.has_failed(), "{interruption} of {requests}");
+        assert_eq!(client.range(&series, ALL).await.unwrap(), points);
+        answers();
+    }
+}
+
+#[tokio::test]
+async fn a_slow_server_does_not_mix_up_answers() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let limit = Duration::from_secs(1);
+    let options = Options::new(&address)
+        .max_connections(1)
+        .answer_timeout(limit);
+    let client = options.connect().await.unwrap();
+
+    for is_read in [false, true] {
+        network.fail_after(0, Fault::Hold);
+        let started = Instant::now();
+        let error = if is_read {
+            client.range(&cpu(), ALL).await.unwrap_err()
+        } else {
+            client.write(&cpu(), Point::new(1, 1.0)).await.unwrap_err()
+        };
+        assert!(matches!(error, Error::Timeout), "{error}");
+        assert!(error.is_uncertain());
+        assert!(started.elapsed() >= limit);
+        // This would get the answer to the request before, if the connection was still in use.
+        assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 1);
+    }
+
+    // The same if the caller doesn't want to wait any longer.
+    network.fail_after(0, Fault::Hold);
+    let series = cpu();
+    let write = client.write(&series, Point::new(2, 1.0));
+    assert!(timeout(limit / 4, write).await.is_err());
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn requests_wait_for_a_connection() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let client = Options::new(&address)
+        .max_connections(3)
+        .connect()
+        .await
+        .unwrap();
+
+    let mut tasks = JoinSet::new();
+    for task in 0..50 {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let series = format!("task{task}").parse().unwrap();
+            for point in points(10) {
+                client.write(&series, point).await.unwrap();
+            }
+            assert_eq!(client.range(&series, ALL).await.unwrap(), points(10));
+        });
+    }
+    tasks.join_all().await;
+    assert_eq!(network.most_connections.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_full_pool_refuses_requests_after_a_while() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let options = Options::new(&address)
+        .max_connections(0)
+        .pool_timeout(Duration::from_millis(100));
+    let client = options.connect().await.unwrap();
+
+    network.fail_after(0, Fault::Hold);
+    let series = cpu();
+    let held = client.write(&series, Point::new(1, 1.0));
+    tokio::pin!(held);
+    assert!(timeout(Duration::from_millis(50), &mut held).await.is_err());
+    let error = client.ping().await.unwrap_err();
+    assert!(matches!(error, Error::Busy), "{error}");
+    assert!(!error.is_uncertain());
+}
+
+#[tokio::test]
+async fn clients_share_a_server_that_has_no_place_left() {
+    let directory = tempdir().unwrap();
+    let limits = ServerLimits {
+        max_connections: 1,
+        client_idle_timeout: Duration::from_secs(1),
+        ..ServerLimits::default()
+    };
+    let server = Server::start_at("127.0.0.1:0", directory.path(), limits).await;
+    let options = Options::new(server.address.to_string());
+    let first = options.clone().connect().await.unwrap();
+
+    let error = options.clone().retries(0).connect().await.unwrap_err();
+    assert!(matches!(error, Error::Connect { .. }), "{error}");
+    let source = std::error::Error::source(&error).unwrap().to_string();
+    assert!(source.contains("TOO_MANY_CONNECTIONS"), "{source}");
+
+    // Once the other connection was idle for long enough, the server closes it.
+    let second = options.retries(5).connect().await.unwrap();
+    second.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+    sleep(limits.client_idle_timeout).await;
+    first.write(&cpu(), Point::new(2, 1.0)).await.unwrap();
+}
+
+#[tokio::test]
+async fn refusals_are_reported() {
+    let directory = tempdir().unwrap();
+    let limits = ServerLimits {
+        max_request_bytes: 100,
+        ..ServerLimits::default()
+    };
+    let server = Server::start_at("127.0.0.1:0", directory.path(), limits).await;
+    let options = Options::new(server.address.to_string()).repeat_writes(true);
+
+    // The client is told a limit that the server doesn't have.
+    let client = options.clone().connect().await.unwrap();
+    let error = write_points(&client, &cpu(), &points(5)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Refused { code, .. } if code == "REQUEST_TOO_LARGE"),
+        "{error}"
+    );
+    // The server closes the connection after that.
+    client.ping().await.unwrap();
+
+    let client = options.max_request_bytes(100).connect().await.unwrap();
+    write_points(&client, &cpu(), &points(50)).await.unwrap();
+    let long = format!("cpu{{host=\"{}\"}}", "a".repeat(100))
+        .parse()
+        .unwrap();
+    let error = client.write(&long, Point::new(1, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::TooLarge { limit: 100 }), "{error}");
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap(), points(50));
+}
+
+#[tokio::test]
+async fn closing_waits_for_requests_and_refuses_later_ones() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let client = Client::connect(&address).await.unwrap();
+
+    let mut tasks = JoinSet::new();
+    for timestamp in 0..20 {
+        let client = client.clone();
+        tasks.spawn(async move { client.write(&cpu(), Point::new(timestamp, 1.0)).await });
+    }
+    eventually(|| server.engine.status().points > 0).await;
+    let other = client.clone();
+    client.close().await;
+    other.close().await;
+    let error = other.ping().await.unwrap_err();
+    assert!(matches!(error, Error::Closed), "{error}");
+    eventually(|| network.connections.load(Ordering::SeqCst) == 0).await;
+    let stored = tasks
+        .join_all()
+        .await
+        .iter()
+        .filter(|write| write.is_ok())
+        .count();
+    assert_eq!(server.engine.status().points, stored);
+}
+
+#[tokio::test]
+async fn a_writer_sends_full_batches_at_once_and_others_after_a_while() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let address = server.address.to_string();
+    let status = || server.engine.status().points;
+
+    // Without a flush, a batch that isn't full waits for the delay.
+    let delay = Duration::from_millis(300);
+    let client = Options::new(&address)
+        .batch_delay(delay)
+        .connect()
+        .await
+        .unwrap();
+    let mut writer = client.writer();
+    let started = Instant::now();
+    writer.write(&cpu(), Point::new(0, 0.0)).await.unwrap();
+    eventually(|| status() == 1).await;
+    assert!(started.elapsed() >= delay);
+
+    // Full batches and a flush don't wait.
+    let client = Options::new(&address)
+        .batch_delay(Duration::from_secs(1000))
+        .connect()
+        .await
+        .unwrap();
+    let mut writer = client.writer();
+    let points = points(3_000);
+    for point in &points {
+        writer.write(&cpu(), point.clone()).await.unwrap();
+    }
+    eventually(|| status() > 2_000).await;
+    writer.flush().await.unwrap();
+    assert_eq!(client.range(&cpu(), ALL).await.unwrap(), points);
+    writer.flush().await.unwrap();
+
+    // What a dropped writer was given is still sent.
+    writer.write(&cpu(), Point::new(-1, 0.0)).await.unwrap();
+    drop(writer);
+    eventually(|| status() == 3_001).await;
+}
+
+#[tokio::test]
+async fn a_writer_reports_failures_until_the_next_flush() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let (network, address) = Network::start(server.address).await;
+    let client = Options::new(&address)
+        .batch_delay(Duration::ZERO)
+        .max_request_bytes(100)
+        .connect()
+        .await
+        .unwrap();
+    let mut writer = client.writer();
+    let long = "a".repeat(100).parse().unwrap();
+    let error = writer.write(&long, Point::new(1, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::TooLarge { .. }), "{error}");
+
+    network.fail_after(0, Fault::Cut);
+    writer.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+    let waiting = async {
+        while writer.write(&cpu(), Point::new(2, 1.0)).await.is_ok() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), waiting).await.unwrap();
+    assert!(writer.write(&cpu(), Point::new(3, 1.0)).await.is_err());
+    let error = writer.flush().await.unwrap_err();
+    assert!(error.is_uncertain(), "{error}");
+
+    // After that, it works as before.
+    writer.write(&cpu(), Point::new(4, 1.0)).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(client.range(&cpu(), 3..=4).await.unwrap().len(), 1);
+
+    client.close().await;
+    writer.write(&cpu(), Point::new(5, 1.0)).await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+    assert!(matches!(error, Error::Closed), "{error}");
+}
+
+#[test]
+fn clients_can_be_used_from_any_thread() {
+    fn check<T: Send + Sync + std::fmt::Debug>() {}
+    check::<Client>();
+    check::<nova_client::Writer>();
+    check::<Error>();
+}

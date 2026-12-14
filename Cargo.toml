@@ -2,6 +2,7 @@
 members = [
     "crates/bench",
     "crates/cli",
+    "crates/client",
     "crates/compression",
     "crates/engine",
     "crates/index",
@@ -30,6 +31,7 @@ crc32fast = "1.4"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 getrandom = "0.4"
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+nova-client = { path = "crates/client" }
 nova-compression = { path = "crates/compression" }
 nova-engine = { path = "crates/engine" }
 nova-index = { path = "crates/index" }

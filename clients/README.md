@@ -12,6 +12,8 @@ Nova speaks the protocol of Redis, so you use the Redis client that your languag
 These are the versions that we test. [REDIS.md](../docs/REDIS.md) describes every command, and what is different
 from Redis.
 
+Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol.
+
 ## How this is tested
 
 [`checks.txt`](checks.txt) lists what has to work. Each language has one program that checks all of it, with
