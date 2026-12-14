@@ -498,11 +498,11 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    for command in [
-        "BATCH keep 1 1 keep 2 2 drop 1 3",
-        "DELETE keep 1 1",
-        "DELETE drop ALL",
-    ] {
+    // Points can reach the disk before they are deleted. A segment is then only written again at once if that removes at
+    // least as much as it keeps.
+    let dropped: Vec<_> = (1..=100).map(|n| format!("drop {n} {n}.5")).collect();
+    let batch = format!("BATCH keep 1 1 keep 2 2 {}", dropped.join(" "));
+    for command in [batch.as_str(), "DELETE keep 1 1", "DELETE drop ALL"] {
         assert_eq!(client.send(command).await, "OK");
     }
     assert_number(metric(status, "nova_deletions_total").await, 2.0);
@@ -514,7 +514,7 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
     process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
     assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 1 2 2");
-    assert_eq!(client.send("RANGE drop 0 9").await, "POINTS 0");
+    assert_eq!(client.send("RANGE drop 0 999").await, "POINTS 0");
     // Once the points have left the first log, the next start finds that nothing has the deleted ones anymore.
     let moved = async {
         // Without its points, the first log still exists as a marker.
