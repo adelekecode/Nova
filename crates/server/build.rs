@@ -1,9 +1,14 @@
 //! Embeds build metadata (git commit and rustc version) into `nova-server` at compile time.
 //!
 //! Both lookups degrade to `"unknown"` on failure (for example, when building from a source
-//! archive with no `.git` directory) rather than failing the build.
+//! archive with no `.git` directory) rather than failing the build. A build that has no `.git`
+//! directory but knows its commit, such as that of the container image, passes it in
+//! `NOVA_COMMIT`.
 
-use std::process::Command;
+use std::{env, process::Command};
+
+/// How much of a commit's hash is shown.
+const SHA_LENGTH: usize = 8;
 
 fn main() {
     println!("cargo:rustc-env=NOVA_BUILD_GIT_SHA={}", git_sha());
@@ -11,6 +16,7 @@ fn main() {
         "cargo:rustc-env=NOVA_BUILD_RUSTC_VERSION={}",
         rustc_version()
     );
+    println!("cargo:rerun-if-env-changed=NOVA_COMMIT");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     // HEAD itself only changes on a branch switch, while its log also changes on every commit.
@@ -18,8 +24,26 @@ fn main() {
 }
 
 fn git_sha() -> String {
+    given_sha().unwrap_or_else(checked_out_sha)
+}
+
+/// The commit in `NOVA_COMMIT`. Empty means not given, so that callers can always pass it on.
+///
+/// Anything but a hash fails the build: a wrong commit is worse than none.
+fn given_sha() -> Option<String> {
+    let commit = env::var("NOVA_COMMIT")
+        .ok()
+        .filter(|commit| !commit.is_empty())?;
+    assert!(
+        commit.len() >= SHA_LENGTH && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "NOVA_COMMIT has to be a commit hash of at least {SHA_LENGTH} digits, not {commit:?}"
+    );
+    Some(commit[..SHA_LENGTH].to_ascii_lowercase())
+}
+
+fn checked_out_sha() -> String {
     Command::new("git")
-        .args(["rev-parse", "--short=8", "HEAD"])
+        .args(["rev-parse", &format!("--short={SHA_LENGTH}"), "HEAD"])
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -28,7 +52,7 @@ fn git_sha() -> String {
 }
 
 fn rustc_version() -> String {
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     Command::new(rustc)
         .arg("--version")
         .output()

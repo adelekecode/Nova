@@ -1,0 +1,314 @@
+//! What a command consists of, for completing it and for showing what is missing.
+
+/// Commands of the server and of the client, in the order in which they are offered.
+pub const COMMANDS: &[&str] = &[
+    "PING",
+    "WRITE",
+    "BATCH",
+    "RANGE",
+    "QUERY",
+    "EXPLAIN",
+    "RETENTION",
+    "INFO",
+    "HELP",
+    "CLEAR",
+    "DOCTOR",
+    "QUIT",
+    "EXIT",
+];
+
+const FUNCTIONS: &[&str] = &["LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
+const WRITE: &[&str] = &["<series>", "<timestamp-ms>", "<value>"];
+const NEXT_WRITE: &[&str] = &["[<series> <timestamp-ms> <value> ...]"];
+const RANGE: &[&str] = &["<series>", "<start-ms>", "<end-ms>"];
+const QUERY: &[&str] = &["<selector>", "<start-ms>", "<end-ms>", "[<operation>]"];
+const EXPLAIN: &[&str] = &[
+    "QUERY",
+    "<selector>",
+    "<start-ms>",
+    "<end-ms>",
+    "[<operation>]",
+];
+const EVERY: &[&str] = &["[EVERY <ms>]", GROUPING];
+const GROUPING: &str = "[BY <label>,... | COMBINED]";
+
+/// What can follow the beginning of a command.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Following {
+    /// Words of the language that can come next. Anything else is up to the user.
+    pub keywords: &'static [&'static str],
+    /// Everything that is still missing or possible, for people.
+    pub arguments: &'static [&'static str],
+}
+
+impl Following {
+    const fn arguments(arguments: &'static [&'static str]) -> Self {
+        Self {
+            keywords: &[],
+            arguments,
+        }
+    }
+
+    /// Whether the command can't continue, because it is complete or wrong.
+    pub fn is_empty(self) -> bool {
+        self.keywords.is_empty() && self.arguments.is_empty()
+    }
+}
+
+/// Returns what can follow these complete words.
+pub fn following(words: &[&str]) -> Following {
+    let Some((name, arguments)) = words.split_first() else {
+        return Following {
+            keywords: COMMANDS,
+            arguments: &[],
+        };
+    };
+    match name.to_ascii_uppercase().as_str() {
+        "WRITE" => positional(WRITE, arguments),
+        "BATCH" if arguments.is_empty() => Following::arguments(WRITE),
+        "BATCH" if arguments.len().is_multiple_of(WRITE.len()) => Following::arguments(NEXT_WRITE),
+        "BATCH" => Following::arguments(&WRITE[arguments.len() % WRITE.len()..]),
+        "RANGE" => positional(RANGE, arguments),
+        "QUERY" => query(arguments),
+        "EXPLAIN" => match arguments.split_first() {
+            None => Following {
+                keywords: &EXPLAIN[..1],
+                arguments: EXPLAIN,
+            },
+            Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => query(arguments),
+            Some(_) => Following::default(),
+        },
+        "RETENTION" => retention(arguments),
+        _ => Following::default(),
+    }
+}
+
+fn positional(expected: &'static [&'static str], given: &[&str]) -> Following {
+    Following::arguments(expected.get(given.len()..).unwrap_or_default())
+}
+
+fn retention(arguments: &[&str]) -> Following {
+    let Some((action, arguments)) = arguments.split_first() else {
+        return Following {
+            keywords: &["SET", "REMOVE"],
+            arguments: &["[SET <selector> <limit> | REMOVE <selector>]"],
+        };
+    };
+    match action.to_ascii_uppercase().as_str() {
+        "SET" => Following {
+            keywords: if arguments.len() == 1 {
+                &["FOREVER"]
+            } else {
+                &[]
+            },
+            ..positional(&["<selector>", "<limit>"], arguments)
+        },
+        "REMOVE" => positional(&["<selector>"], arguments),
+        _ => Following::default(),
+    }
+}
+
+fn query(arguments: &[&str]) -> Following {
+    let Some((function, options)) = arguments.get(3..).and_then(<[_]>::split_first) else {
+        return Following {
+            keywords: if arguments.len() == 3 { FUNCTIONS } else { &[] },
+            ..positional(QUERY, arguments)
+        };
+    };
+    let function = function.to_ascii_uppercase();
+    if function == "LAST" {
+        return positional(&["<count>"], options);
+    }
+    if !FUNCTIONS.contains(&function.as_str()) {
+        return Following::default();
+    }
+    match options {
+        [] => Following {
+            keywords: &["EVERY", "BY", "COMBINED"],
+            arguments: EVERY,
+        },
+        [every] if every.eq_ignore_ascii_case("EVERY") => Following::arguments(&["<ms>", GROUPING]),
+        [every, _] if every.eq_ignore_ascii_case("EVERY") => Following {
+            keywords: &["BY", "COMBINED"],
+            arguments: &[GROUPING],
+        },
+        [.., by] if by.eq_ignore_ascii_case("BY") && matches!(options.len(), 1 | 3) => {
+            Following::arguments(&["<label>,..."])
+        }
+        _ => Following::default(),
+    }
+}
+
+/// The beginning of a command, split where the cursor is.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Beginning<'a> {
+    /// The words before the one that the cursor is in or behind.
+    pub words: Vec<&'a str>,
+    /// The word that the cursor is in or behind, which is empty after a space.
+    pub current: &'a str,
+    /// Whether the braces of the current word are still open.
+    pub in_labels: bool,
+}
+
+/// Splits into words like the server does: whitespace between braces doesn't separate them, since
+/// values of labels can contain it.
+pub fn split(input: &str) -> Beginning<'_> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    let (mut in_labels, mut in_value, mut escaped) = (false, false, false);
+    for (position, byte) in input.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if in_value {
+            escaped = byte == b'\\';
+            in_value = byte != b'"';
+        } else if in_labels {
+            in_value = byte == b'"';
+            in_labels = byte != b'}';
+        } else if byte == b'{' {
+            in_labels = true;
+        } else if byte.is_ascii_whitespace() {
+            if start < position {
+                words.push(&input[start..position]);
+            }
+            start = position + 1;
+        }
+    }
+    Beginning {
+        words,
+        current: &input[start..],
+        in_labels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COMMANDS, FUNCTIONS, following, split};
+
+    /// What is shown as missing after some words, and the words that are offered.
+    fn after(words: &str) -> (String, String) {
+        let following = following(&words.split(' ').collect::<Vec<_>>());
+        (following.arguments.join(" "), following.keywords.join(" "))
+    }
+
+    fn missing(words: &str) -> String {
+        after(words).0
+    }
+
+    #[test]
+    fn knows_what_each_command_still_needs() {
+        for (words, expected) in [
+            ("PING", ""),
+            ("write", "<series> <timestamp-ms> <value>"),
+            ("WRITE cpu 1", "<value>"),
+            ("WRITE cpu 1 2", ""),
+            ("WRITE cpu 1 2 3", ""),
+            ("BATCH", "<series> <timestamp-ms> <value>"),
+            ("BATCH cpu 1 2", "[<series> <timestamp-ms> <value> ...]"),
+            ("BATCH cpu 1 2 cpu", "<timestamp-ms> <value>"),
+            ("RANGE cpu", "<start-ms> <end-ms>"),
+            ("QUERY cpu 1", "<end-ms> [<operation>]"),
+            (
+                "EXPLAIN",
+                "QUERY <selector> <start-ms> <end-ms> [<operation>]",
+            ),
+            ("EXPLAIN query cpu", "<start-ms> <end-ms> [<operation>]"),
+            ("EXPLAIN WRITE", ""),
+            ("RETENTION", "[SET <selector> <limit> | REMOVE <selector>]"),
+            ("RETENTION set", "<selector> <limit>"),
+            ("RETENTION SET cpu", "<limit>"),
+            ("RETENTION SET cpu 1d", ""),
+            ("RETENTION REMOVE", "<selector>"),
+            ("RETENTION REMOVE cpu", ""),
+            ("DELETE cpu", ""),
+        ] {
+            assert_eq!(missing(words), expected, "{words}");
+        }
+    }
+
+    #[test]
+    fn knows_the_operations_of_queries() {
+        for (operation, expected, keywords) in [
+            ("", "[<operation>]", "LAST MIN MAX SUM COUNT AVG RATE"),
+            (" LAST", "<count>", ""),
+            (" LAST 5", "", ""),
+            (
+                " avg",
+                "[EVERY <ms>] [BY <label>,... | COMBINED]",
+                "EVERY BY COMBINED",
+            ),
+            (" AVG every", "<ms> [BY <label>,... | COMBINED]", ""),
+            (
+                " AVG EVERY 60000",
+                "[BY <label>,... | COMBINED]",
+                "BY COMBINED",
+            ),
+            (" AVG BY", "<label>,...", ""),
+            (" AVG EVERY 60000 BY", "<label>,...", ""),
+            (
+                " AVG EVERY BY",
+                "[BY <label>,... | COMBINED]",
+                "BY COMBINED",
+            ),
+            (" AVG BY BY", "", ""),
+            (" AVG BY host", "", ""),
+            (" AVG COMBINED", "", ""),
+            (" MEDIAN", "", ""),
+        ] {
+            let words = format!("QUERY cpu 0 9{operation}");
+            assert_eq!(after(&words), (expected.into(), keywords.into()), "{words}");
+            assert_eq!(after(&format!("EXPLAIN {words}")), after(&words));
+        }
+    }
+
+    /// Words that are offered have to be ones that the server accepts.
+    #[test]
+    fn agrees_with_the_parser_of_the_server() {
+        for command in [
+            "PING",
+            "INFO",
+            "WRITE cpu 1 2",
+            "BATCH cpu 1 2 cpu 2 3",
+            "RANGE cpu 1 2",
+            "QUERY cpu 1 2",
+            "EXPLAIN QUERY cpu 1 2 LAST 1",
+            "QUERY cpu 1 2 AVG EVERY 5 BY host",
+            "QUERY cpu 1 2 AVG EVERY 5 COMBINED",
+            "QUERY cpu 1 2 AVG BY host",
+            "RETENTION",
+            "RETENTION SET cpu FOREVER",
+            "RETENTION REMOVE cpu",
+        ] {
+            assert!(nova_protocol::parse(command).is_ok(), "{command}");
+        }
+        for function in &FUNCTIONS[1..] {
+            let command = format!("QUERY cpu 1 2 {function}");
+            assert!(nova_protocol::parse(&command).is_ok(), "{command}");
+        }
+        // Commands that need arguments are known, and only refused because these are missing.
+        for command in &COMMANDS[1..6] {
+            let error = nova_protocol::parse(command).unwrap_err();
+            assert!(
+                *command == "EXPLAIN" || error.code() == "WRONG_ARITY",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn splits_like_the_server() {
+        let beginning = split(r#" RANGE  cpu{host="a } \" b", az="1"} 1"#);
+        assert_eq!(
+            beginning.words,
+            ["RANGE", r#"cpu{host="a } \" b", az="1"}"#]
+        );
+        assert_eq!(beginning.current, "1");
+        assert!(!beginning.in_labels);
+
+        assert_eq!(split("PING ").current, "");
+        for open in ["RANGE cpu{", r#"RANGE cpu{host="a b"#] {
+            assert!(split(open).in_labels, "{open}");
+            assert_eq!(split(open).words, ["RANGE"]);
+        }
+    }
+}

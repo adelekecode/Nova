@@ -11,6 +11,9 @@ run one.
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
+| `RETENTION` | Show [how long points are kept](#retention) |
+| `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
+| `RETENTION REMOVE <selector>` | Remove such a rule |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -48,6 +51,33 @@ A query sees all data as it was at one moment, and writes continue while it runs
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
 [RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+
+## Retention
+
+Points are kept forever unless there is a limit. The server's [setting](OPERATIONS.md#data-expiry) is the default
+for all series, and rules set other limits for some of them:
+
+```text
+RETENTION SET cpu.usage 30d
+RETENTION SET cpu.usage{env="test"} 12h
+RETENTION SET billing.total forever
+RETENTION REMOVE cpu.usage
+```
+
+A limit is `forever`, or a whole number with a unit: `ms`, `s`, `m`, `h`, `d`, `w`, or `y` (365 days). Selectors are
+those of [queries](#queries). If several rules match a series, the one with the most conditions applies, and of
+those with as many, the one that keeps points for longer. Setting a rule with the same conditions again changes
+it, and `REMOVE` needs exactly its conditions.
+
+A rule is stored and in effect when `OK` arrives. It also applies to points that exist already: **those that are
+too old disappear from results at once, and are deleted a little later**. Until then, raising the limit brings
+them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's settings.
+
+`RETENTION` answers with the default, the number of rules, and the selector and limit of each:
+
+```text
+RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
+```
 
 ## Formats and limits
 
@@ -100,6 +130,8 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RANGE` | `start` was greater than `end` |
 | `INVALID_MATCHER`, `INVALID_REGEX` | A condition on a label is malformed |
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
+| `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
+| `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
@@ -124,9 +156,19 @@ OK
 ```
 
 The interactive CLI keeps one server connection open, supports line editing and command history,
-and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`. History is
-stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
-different file or `--no-history` to disable it.
+and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`.
+
+The Tab key completes commands and the words of a query, such as `AVG`, `EVERY`, and `BY`, or lists them
+if there are several. Gray text behind the cursor shows what is still missing. If it starts with the rest of
+a word, the right arrow key accepts that. With `--no-color` there are no hints, because they would look like
+something you typed.
+
+History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
+different file or `--no-history` to disable it. A command is stored there before it runs.
+
+In a terminal, control characters in an answer are shown as symbols, such as `␛`, so that they can't change the
+terminal. Output that goes elsewhere has them unchanged. A command can't contain a line break, because the server
+reads each line as a command of its own.
 
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
@@ -146,6 +188,26 @@ The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTOR
 ```bash
 printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
 ```
+
+If the server was restarted, or closed the connection because nothing was sent for a while, the next command
+connects again by itself. When there is no server, the prompt changes to `not connected>`, and each command
+tries again.
+
+The connection can also be lost after a command was sent, but before its answer arrived. Then:
+
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, and `RETENTION` without a rule are sent once more, since they
+  don't change anything.
+- Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
+  carried out. Read the data to find out, or send the same points again. That replaces them with
+  themselves, unless another client wrote to the same timestamps since.
+
+Commands from a pipe stop at the first one without an answer. The CLI then reports the number of its line, and
+exits with status 1. Several lines that were pasted into the interactive session stop there as well, but the
+session goes on.
+
+Connecting fails after 10 seconds. There is no time limit for answers, since a query can take long. Ctrl-C stops
+waiting: the interactive session goes on with a new connection, and any other use of the CLI ends. A write may
+then have been carried out or not.
 
 For connection diagnostics, run:
 

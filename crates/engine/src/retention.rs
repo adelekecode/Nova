@@ -1,0 +1,269 @@
+//! Which points have expired.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    time::Duration,
+};
+
+use nova_index::Matcher;
+use nova_storage::{StoredRule, load_rules, store_rules};
+use nova_types::{MatchKind, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
+
+use crate::EngineError;
+
+/// Most rules in one database, since each can be compared with every series of its metric.
+pub const MAX_RETENTION_RULES: usize = 1000;
+/// Most regular expressions in all rules together. Each can take up to 256 KiB of memory.
+const MAX_RULE_PATTERNS: usize = 100;
+
+/// How long to keep the points of some series, instead of the limit for the whole database.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetentionRule {
+    /// The series that the rule is for.
+    pub selector: Selector,
+    /// How long to keep their points.
+    pub retention: Retention,
+}
+
+/// The limits for all series.
+#[derive(Debug, Default)]
+pub struct Rules {
+    /// For series that no rule matches.
+    default: Retention,
+    /// The first rule that matches a series applies.
+    by_metric: HashMap<MetricName, Vec<(Matcher, Retention)>>,
+    /// The shortest of all limits.
+    shortest: Retention,
+}
+
+impl Rules {
+    /// Prepares rules for use.
+    ///
+    /// If several match a series, the one with the most conditions applies, since it was made for fewer
+    /// series. Of those with as many, the one that keeps points for longer applies.
+    fn new(default: Retention, mut rules: Vec<RetentionRule>) -> Result<Self, EngineError> {
+        let matchers = || rules.iter().flat_map(|rule| &rule.selector.matchers);
+        if let Some(matcher) = matchers().find(|matcher| !is_valid_label_name(&matcher.name)) {
+            let reason = format!("`{}` is not a valid label name", matcher.name);
+            return Err(EngineError::InvalidRule(reason));
+        }
+        let is_pattern = |kind| matches!(kind, MatchKind::Regex | MatchKind::NotRegex);
+        let patterns = matchers().filter(|matcher| is_pattern(matcher.kind));
+        if rules.len() > MAX_RETENTION_RULES || patterns.count() > MAX_RULE_PATTERNS {
+            return Err(EngineError::RuleLimit);
+        }
+
+        rules.sort_by_key(|rule| {
+            let RetentionRule {
+                selector,
+                retention,
+            } = rule;
+            std::cmp::Reverse((selector.matchers.len(), *retention))
+        });
+        let limits = rules.iter().map(|rule| rule.retention);
+        let mut prepared = Self {
+            default,
+            by_metric: HashMap::new(),
+            shortest: limits.min().map_or(default, |limit| limit.min(default)),
+        };
+        for RetentionRule {
+            selector,
+            retention,
+        } in rules
+        {
+            let metric = selector.metric.clone();
+            let rule = (Matcher::compile(selector)?, retention);
+            prepared.by_metric.entry(metric).or_default().push(rule);
+        }
+        Ok(prepared)
+    }
+
+    /// Returns whether finding the limits of many series of a metric can take long.
+    fn has_conditions(&self, metric: &MetricName) -> bool {
+        let rules = self.by_metric.get(metric).into_iter().flatten();
+        let mut conditions = rules.map(|(matcher, _)| &matcher.selector().matchers);
+        conditions.any(|matchers| !matchers.is_empty())
+    }
+
+    /// Returns how long the points of a series are kept.
+    fn of(&self, key: &SeriesKey) -> Retention {
+        let rules = self.by_metric.get(&key.metric).into_iter().flatten();
+        let mut matching = rules.filter(|(matcher, _)| matcher.matches(key));
+        matching.next().map_or(self.default, |rule| rule.1)
+    }
+
+    pub const fn default_retention(&self) -> Retention {
+        self.default
+    }
+
+    /// Returns whether the points of any series can expire.
+    pub fn can_expire(&self) -> bool {
+        self.shortest != Retention::FOREVER
+    }
+
+    /// Returns the rules in a fixed order.
+    pub fn list(&self) -> Vec<RetentionRule> {
+        let rules = self.by_metric.values().flatten();
+        let mut rules: Vec<_> = rules
+            .map(|(matcher, retention)| RetentionRule {
+                selector: matcher.selector().clone(),
+                retention: *retention,
+            })
+            .collect();
+        rules.sort_by_cached_key(|rule| rule.selector.to_string());
+        rules
+    }
+}
+
+/// The rules in use, and the file they are kept in.
+#[derive(Debug)]
+pub struct SharedRules {
+    current: RwLock<Arc<Rules>>,
+    /// Locked while the rules change.
+    change: Mutex<()>,
+}
+
+impl SharedRules {
+    /// Reads the rules of a database.
+    pub fn load(directory: &Path, default: Retention) -> Result<Self, EngineError> {
+        let rules = load_rules(directory)?.into_iter().map(|rule| {
+            let selector = rule.selector.parse().map_err(|error| {
+                EngineError::InvalidRule(format!("`{}` was stored, but {error}", rule.selector))
+            })?;
+            Ok(RetentionRule {
+                selector,
+                retention: Retention::from_millis(rule.retention_ms),
+            })
+        });
+        let rules = Rules::new(default, rules.collect::<Result<_, EngineError>>()?)?;
+        Ok(Self {
+            current: RwLock::new(Arc::new(rules)),
+            change: Mutex::new(()),
+        })
+    }
+
+    pub fn get(&self) -> Arc<Rules> {
+        let current = self.current.read();
+        Arc::clone(&current.unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Prevents any change of the rules while the result is kept.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.change.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the list of rules, on disk first. Nothing changes if `change` returns false.
+    pub fn change(
+        &self,
+        directory: &Path,
+        change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
+    ) -> Result<bool, EngineError> {
+        let _changing = self.hold();
+        let before = self.get();
+        let mut rules = before.list();
+        if !change(&mut rules) {
+            return Ok(false);
+        }
+        let stored = to_stored(&rules);
+        let rules = Arc::new(Rules::new(before.default, rules)?);
+        if let Err(error) = store_rules(directory, &stored) {
+            // The new file can be in place although it isn't certain to stay. Without this, rules that
+            // were refused could apply after a restart.
+            let _ = store_rules(directory, &to_stored(&before.list()));
+            return Err(error.into());
+        }
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
+        Ok(true)
+    }
+}
+
+fn to_stored(rules: &[RetentionRule]) -> Vec<StoredRule> {
+    let stored = |rule: &RetentionRule| StoredRule {
+        selector: rule.selector.to_string(),
+        retention_ms: rule.retention.millis().map_or(0, std::num::NonZero::get),
+    };
+    rules.iter().map(stored).collect()
+}
+
+/// Where the points to keep start for every series, at one moment.
+#[derive(Clone, Debug)]
+pub struct Cutoffs {
+    rules: Arc<Rules>,
+    now: i64,
+}
+
+impl Cutoffs {
+    pub const fn new(rules: Arc<Rules>, now: i64) -> Self {
+        Self { rules, now }
+    }
+
+    /// Returns the first timestamp of a series that has not expired.
+    pub fn of(&self, key: &SeriesKey) -> i64 {
+        self.rules.of(key).cutoff(self.now)
+    }
+
+    /// Returns whether calculating this for many series of a metric can take long.
+    pub fn is_costly_for(&self, metric: &MetricName) -> bool {
+        self.rules.has_conditions(metric)
+    }
+
+    /// Returns whether everything that has expired according to `earlier` still has, because neither the
+    /// rules nor the clock were changed in between.
+    pub fn confirm(&self, earlier: &Self) -> bool {
+        Arc::ptr_eq(&self.rules, &earlier.rules) && self.now >= earlier.now
+    }
+
+    /// Returns a timestamp from which no point of any series has expired.
+    pub fn latest(&self) -> i64 {
+        self.rules.shortest.cutoff(self.now)
+    }
+}
+
+/// A moment on two clocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Moment {
+    /// What time it is, in milliseconds since 1970. This clock can be wrong, and can be set.
+    pub wall: i64,
+    /// For how long the engine has been open. This clock never jumps, but may stand still while the
+    /// machine sleeps.
+    pub steady: Duration,
+}
+
+/// How far the clocks can drift apart between two checks before the wall clock counts as having been set.
+const MAX_DRIFT_MS: u64 = 60_000;
+
+/// Tells for how long the wall clock and the rules have been the same.
+#[derive(Debug)]
+pub struct Settling {
+    rules: Arc<Rules>,
+    last: Moment,
+    since: Duration,
+}
+
+impl Settling {
+    pub const fn start(rules: Arc<Rules>, now: Moment) -> Self {
+        Self {
+            rules,
+            last: now,
+            since: now.steady,
+        }
+    }
+
+    /// Returns for how long neither the rules nor the wall clock were changed.
+    pub fn check(&mut self, rules: &Arc<Rules>, now: Moment) -> Duration {
+        let steady = now.steady.saturating_sub(self.last.steady);
+        let steady = i64::try_from(steady.as_millis()).unwrap_or(i64::MAX);
+        let expected = self.last.wall.saturating_add(steady);
+        if now.wall.abs_diff(expected) > MAX_DRIFT_MS || !Arc::ptr_eq(rules, &self.rules) {
+            self.rules = Arc::clone(rules);
+            self.since = now.steady;
+        }
+        self.last = now;
+        now.steady.saturating_sub(self.since)
+    }
+}
+
+#[cfg(test)]
+mod tests;

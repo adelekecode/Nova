@@ -2,8 +2,8 @@
 
 use nova_query::{Aggregation, Function, Operation, SeriesResult};
 use nova_types::{
-    LabelMatcher, LabelSet, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, Point, Selector,
-    SeriesKey,
+    LabelMatcher, LabelSet, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, Point, Retention,
+    Selector, SeriesKey,
 };
 use proptest::{
     collection::{btree_map, vec},
@@ -12,7 +12,10 @@ use proptest::{
     sample::select,
 };
 
-use crate::{Command, QueryCommand, WriteCommand, parse, parse_result, write_result};
+use crate::{
+    Command, QueryCommand, RetentionCommand, RetentionList, WriteCommand, parse, parse_result,
+    parse_retention_list, write_result, write_retention_list,
+};
 
 fn metric() -> impl Strategy<Value = MetricName> {
     let characters = ('a'..='z')
@@ -108,10 +111,30 @@ fn operation() -> impl Strategy<Value = Operation> {
     ]
 }
 
+fn selector() -> impl Strategy<Value = Selector> {
+    (metric(), vec(matcher(), 0..5)).prop_map(|(metric, matchers)| Selector { metric, matchers })
+}
+
+fn retention() -> impl Strategy<Value = Retention> {
+    prop_oneof![
+        any::<u64>().prop_map(Retention::from_millis),
+        (0_u64..1_000).prop_map(|days| Retention::from_millis(days * 24 * 60 * 60 * 1000)),
+    ]
+}
+
+fn retention_command() -> impl Strategy<Value = RetentionCommand> {
+    prop_oneof![
+        Just(RetentionCommand::List),
+        (selector(), retention()).prop_map(|(selector, retention)| RetentionCommand::Set {
+            selector,
+            retention
+        }),
+        selector().prop_map(|selector| RetentionCommand::Remove { selector }),
+    ]
+}
+
 fn query() -> impl Strategy<Value = QueryCommand> {
-    let selector = (metric(), vec(matcher(), 0..5))
-        .prop_map(|(metric, matchers)| Selector { metric, matchers });
-    (selector, any::<i64>(), any::<i64>(), operation()).prop_map(
+    (selector(), any::<i64>(), any::<i64>(), operation()).prop_map(
         |(selector, start, end, operation)| QueryCommand {
             selector,
             start,
@@ -147,6 +170,7 @@ fn command() -> impl Strategy<Value = Command> {
         }),
         query().prop_map(Command::Query),
         query().prop_map(Command::Explain),
+        retention_command().prop_map(Command::Retention),
     ]
 }
 
@@ -184,6 +208,25 @@ fn words(command: &Command) -> Vec<String> {
         Command::Explain(query) => std::iter::once("EXPLAIN".to_owned())
             .chain(query_words(query))
             .collect(),
+        Command::Retention(command) => {
+            let words = match command {
+                RetentionCommand::List => vec![],
+                RetentionCommand::Set {
+                    selector,
+                    retention,
+                } => vec![
+                    "Set".to_owned(),
+                    selector_text(selector),
+                    retention.to_string(),
+                ],
+                RetentionCommand::Remove { selector } => {
+                    vec!["REMOVE".to_owned(), selector_text(selector)]
+                }
+            };
+            std::iter::once("RETENTION".to_owned())
+                .chain(words)
+                .collect()
+        }
     }
 }
 
@@ -251,6 +294,12 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "EVERY",
         "BY",
         "COMBINED",
+        "RETENTION",
+        "set",
+        "REMOVE",
+        "30d",
+        "forever",
+        "18446744073709551615y",
         "host,rack",
         "cpu{host=~\"a.*\",!rack}",
         "cpu{host!}",
@@ -291,6 +340,15 @@ proptest! {
     #[test]
     fn query_results_round_trip(result in result()) {
         prop_assert_eq!(parse_result(&write_result(&result)), Ok(result));
+    }
+
+    #[test]
+    fn retention_lists_round_trip(
+        default in retention(),
+        rules in vec((selector(), retention()), 0..5),
+    ) {
+        let list = RetentionList { default, rules };
+        prop_assert_eq!(parse_retention_list(&write_retention_list(&list)), Ok(list));
     }
 
     #[test]

@@ -75,6 +75,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_merge_duration_seconds` | histogram | Time to merge segments |
 | `nova_merge_written_bytes_total` | counter | Bytes of merged segments |
 | `nova_merge_failures_total` | counter | Failed attempts |
+| `nova_points_expired_total`, `nova_series_expired_total` | counter | Points that were removed because they had [expired](0008-data-expiry.md), and series without any points left |
 | `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |

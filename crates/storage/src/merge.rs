@@ -1,8 +1,8 @@
-//! Combining several segments into one.
+//! Combining several segments into one, or leaving points out of one.
 
 use std::{fs::File, sync::Arc};
 
-use nova_types::Point;
+use nova_types::{Point, SeriesKey};
 
 use crate::{MAX_BLOCK_POINTS, Segment, SegmentWriter, StorageError, segment::open_file};
 
@@ -18,6 +18,10 @@ pub struct SegmentMerge {
     /// Where each input with points left for the current series is, oldest input first.
     cursors: Vec<Cursor>,
     writer: SegmentWriter,
+    /// Whether the writer has any series.
+    has_series: bool,
+    /// Points that were left out because they expired.
+    expired: u64,
     is_complete: bool,
 }
 
@@ -79,6 +83,8 @@ impl SegmentMerge {
                 .collect::<Result<_, StorageError>>()?,
             cursors: Vec::new(),
             writer,
+            has_series: false,
+            expired: 0,
             is_complete: false,
         })
     }
@@ -86,12 +92,15 @@ impl SegmentMerge {
     /// Merges some more points: about one block, or the rest of a series if that is less. Returns
     /// whether there are more.
     ///
+    /// `keep_from` returns the first timestamp to keep of a series. Earlier points are left out, and
+    /// so are series without any others. It is called once for each series, in ascending order.
+    ///
     /// # Errors
     ///
     /// Returns an error if an input cannot be read or is damaged, or if writing fails. The merge can
     /// then only be dropped.
-    pub fn step(&mut self) -> Result<bool, StorageError> {
-        if self.cursors.is_empty() && !self.start_series()? {
+    pub fn step(&mut self, keep_from: impl Fn(&SeriesKey) -> i64) -> Result<bool, StorageError> {
+        if self.cursors.is_empty() && !self.start_series(keep_from)? {
             self.is_complete = true;
             return Ok(false);
         }
@@ -115,7 +124,15 @@ impl SegmentMerge {
         Ok(true)
     }
 
-    /// Makes the new segment durable under its final name and opens it.
+    /// Returns how many points were left out so far because they are too old, counting those that an
+    /// input replaced in another one as well.
+    #[must_use]
+    pub const fn expired(&self) -> u64 {
+        self.expired
+    }
+
+    /// Makes the new segment durable under its final name and opens it. Returns `None` if it would be
+    /// empty, since every point was left out.
     ///
     /// It is not live until it replaces its inputs with [`crate::SegmentStore::replace`].
     ///
@@ -123,37 +140,59 @@ impl SegmentMerge {
     ///
     /// Returns [`StorageError::InvalidInput`] if the merge is not complete, or another error if the
     /// segment cannot be written.
-    pub fn finish(self) -> Result<Segment, StorageError> {
+    pub fn finish(self) -> Result<Option<Segment>, StorageError> {
         if !self.is_complete {
             return Err(StorageError::InvalidInput("the merge is not complete"));
         }
-        self.writer.finish()
+        if !self.has_series {
+            return Ok(None);
+        }
+        self.writer.finish().map(Some)
     }
 
-    /// Moves on to the next series that any input has. Returns false if there is none.
-    fn start_series(&mut self) -> Result<bool, StorageError> {
+    /// Moves on to the next series with points to keep in any input. Returns false if there is none.
+    fn start_series(
+        &mut self,
+        keep_from: impl Fn(&SeriesKey) -> i64,
+    ) -> Result<bool, StorageError> {
         let next_key = |input: &Input| input.segment.key_at(input.next_series).cloned();
-        let Some(key) = self.inputs.iter().filter_map(next_key).min() else {
-            return Ok(false);
-        };
-        self.writer.start_series(&key)?;
-        for (position, input) in self.inputs.iter_mut().enumerate() {
-            if input.segment.key_at(input.next_series) == Some(&key) {
-                self.cursors.push(Cursor {
-                    input: position,
-                    series: input.next_series,
-                    next_block: 0,
-                    points: Vec::new(),
-                    position: 0,
-                });
-                input.next_series += 1;
+        while let Some(key) = self.inputs.iter().filter_map(next_key).min() {
+            let start = keep_from(&key);
+            for (position, input) in self.inputs.iter_mut().enumerate() {
+                if input.segment.key_at(input.next_series) == Some(&key) {
+                    let series = input.next_series;
+                    input.next_series += 1;
+                    // Blocks that are left out don't have to be read, so damage to them doesn't matter.
+                    let (next_block, points) = input.segment.blocks_before(series, start);
+                    self.expired += points;
+                    self.cursors.push(Cursor {
+                        input: position,
+                        series,
+                        next_block,
+                        points: Vec::new(),
+                        position: 0,
+                    });
+                }
+            }
+            let mut position = 0;
+            while let Some(cursor) = self.cursors.get_mut(position) {
+                if cursor.refill(&self.inputs)? {
+                    // The first block that isn't left out has at least one point to keep.
+                    let points = &cursor.points;
+                    cursor.position = points.partition_point(|point| point.timestamp < start);
+                    self.expired += cursor.position as u64;
+                    position += 1;
+                } else {
+                    self.cursors.remove(position);
+                }
+            }
+            if !self.cursors.is_empty() {
+                self.writer.start_series(&key)?;
+                self.has_series = true;
+                return Ok(true);
             }
         }
-        for cursor in &mut self.cursors {
-            // A series always has at least one block, and a block at least one point.
-            cursor.refill(&self.inputs)?;
-        }
-        Ok(true)
+        Ok(false)
     }
 
     /// Writes the point at the earliest timestamp, and those after it that no other input has a say

@@ -1,0 +1,120 @@
+# Builds the container image for every change and tests it the way the README says to use it. Publishes it
+# only when someone publishes a GitHub release. See docs/policies/releases.md.
+name: Container image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Build and restart (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          export NOVA_COMMIT="$(git rev-parse HEAD)"
+          docker compose build
+
+      - name: Start, write, stop, and read again
+        run: |
+          nova() { docker compose exec -T nova nova-cli --raw "$@"; }
+          expect() {
+            if [[ "$2" != "$3" ]]; then
+              echo "::error::$1: expected '$3', got '$2'"
+              exit 1
+            fi
+            echo "$1: $2"
+          }
+
+          docker compose up --detach --wait
+          container=$(docker compose ps --quiet nova)
+
+          info=$(nova INFO)
+          echo "$info"
+          expect "Commit" "$(grep -o 'git=[^ ]*' <<< "$info")" "git=$(git rev-parse HEAD | cut -c1-8)"
+          expect "Architecture" "$(docker image inspect --format '{{.Architecture}}' nova-nova)" "$ARCH"
+          expect "User of the process" "$(docker top "$container" -o pid,uid | awk 'NR == 2 { print $2 }')" 65532
+          expect "Open port" "$(docker compose port nova 7422)" 127.0.0.1:7422
+
+          expect "Write" "$(nova WRITE restart.test 1700000000000 42.5)" OK
+
+          # Sends SIGTERM. The exit code is 137 if Nova doesn't stop in time and is killed.
+          docker compose stop
+          expect "Exit code" "$(docker inspect --format '{{.State.ExitCode}}' "$container")" 0
+
+          # A new container, so that the point can only come from the volume.
+          docker compose down
+          docker compose up --detach --wait
+          expect "Read" "$(nova RANGE restart.test 0 1800000000000)" "POINTS 1 1700000000000 42.5"
+        env:
+          ARCH: ${{ matrix.arch }}
+
+      - name: Show the log
+        if: failure()
+        run: docker compose logs
+
+      # The image that was tested is the one that is published.
+      - name: Keep the image for publishing
+        if: github.event_name == 'release'
+        run: docker save nova-nova | gzip > "image-$ARCH.tar.gz"
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the GitHub container registry
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Push both images under one name
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' isn't 'v' followed by a version"
+            exit 1
+          fi
+          # Names in the registry are in lower case.
+          name="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          for arch in amd64 arm64; do
+            docker load --input "image-$arch.tar.gz"
+            docker tag nova-nova "$name-$arch"
+            docker push "$name-$arch"
+          done
+          docker buildx imagetools create --tag "$name" "$name-amd64" "$name-arm64"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          TOKEN: ${{ github.token }}

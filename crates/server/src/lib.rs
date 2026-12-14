@@ -11,6 +11,7 @@ use std::{
     io::{self, ErrorKind, IsTerminal},
     net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,9 +20,9 @@ use anyhow::{Context, anyhow, ensure};
 pub use monitor::Monitor;
 use monitor::RequestKind;
 use nova_engine::{Durability, Engine, EngineError, EngineOptions, PreparedWrite};
-use nova_protocol::{Command, parse};
+use nova_protocol::{Command, RetentionCommand, RetentionList, parse, write_retention_list};
 use nova_query::Limits;
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, Retention, SeriesKey};
 use queries::{Answer, Queries};
 use serde::{Deserialize, Deserializer, de::Error as _};
 pub use status::serve_status;
@@ -97,7 +98,8 @@ pub struct ServerConfig {
     pub no_banner: bool,
     /// TCP runtime limits.
     pub limits: ServerLimits,
-    /// Limits on the series that clients can create and on memory, and when writes are acknowledged.
+    /// Limits on the series that clients can create and on memory, when writes are acknowledged, and how
+    /// long points are kept.
     pub engine: EngineOptions,
 }
 
@@ -129,6 +131,10 @@ pub struct ServerConfigOverrides {
     pub durability: Option<Durability>,
     /// Override for [`EngineOptions::max_unsynced`], in milliseconds.
     pub max_unsynced_ms: Option<u64>,
+    /// Override for [`EngineOptions::retention`].
+    pub retention: Option<Retention>,
+    /// Override for [`EngineOptions::expiry_delay`], in milliseconds.
+    pub expiry_delay_ms: Option<u64>,
     /// Override for [`ServerLimits::max_connections`].
     pub max_connections: Option<usize>,
     /// Override for [`ServerLimits::max_request_bytes`].
@@ -168,9 +174,12 @@ struct ConfigFile {
     data_dir: Option<PathBuf>,
     status_listen: Option<String>,
     no_banner: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_durability")]
+    #[serde(default, deserialize_with = "deserialize_text")]
     durability: Option<Durability>,
     max_unsynced_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_text")]
+    retention: Option<Retention>,
+    expiry_delay_ms: Option<u64>,
     max_connections: Option<usize>,
     max_request_bytes: Option<usize>,
     client_idle_timeout_ms: Option<u64>,
@@ -188,11 +197,11 @@ struct ConfigFile {
     query_timeout_ms: Option<u64>,
 }
 
-fn deserialize_durability<'de, D: Deserializer<'de>>(
+fn deserialize_text<'de, T: FromStr<Err: Display>, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Durability>, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    name.parse().map(Some).map_err(D::Error::custom)
+) -> Result<Option<T>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    text.parse().map(Some).map_err(D::Error::custom)
 }
 
 impl From<ConfigFile> for ServerConfigOverrides {
@@ -204,6 +213,8 @@ impl From<ConfigFile> for ServerConfigOverrides {
             no_banner: value.no_banner,
             durability: value.durability,
             max_unsynced_ms: value.max_unsynced_ms,
+            retention: value.retention,
+            expiry_delay_ms: value.expiry_delay_ms,
             max_connections: value.max_connections,
             max_request_bytes: value.max_request_bytes,
             client_idle_timeout_ms: value.client_idle_timeout_ms,
@@ -277,6 +288,11 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
             .map(|name| name.parse().context("NOVA_DURABILITY is invalid"))
             .transpose()?,
         max_unsynced_ms: parse_optional_u64_env("NOVA_MAX_UNSYNCED_MS")?,
+        retention: std::env::var("NOVA_RETENTION")
+            .ok()
+            .map(|limit| limit.parse().context("NOVA_RETENTION is invalid"))
+            .transpose()?,
+        expiry_delay_ms: parse_optional_u64_env("NOVA_EXPIRY_DELAY_MS")?,
         max_connections: parse_optional_usize_env("NOVA_MAX_CONNECTIONS")?,
         max_request_bytes: parse_optional_usize_env("NOVA_MAX_REQUEST_BYTES")?,
         client_idle_timeout_ms: parse_optional_u64_env("NOVA_CLIENT_IDLE_TIMEOUT_MS")?,
@@ -364,6 +380,12 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     }
     if let Some(max_unsynced_ms) = overrides.max_unsynced_ms {
         config.engine.max_unsynced = Duration::from_millis(max_unsynced_ms);
+    }
+    if let Some(retention) = overrides.retention {
+        config.engine.retention = retention;
+    }
+    if let Some(expiry_delay_ms) = overrides.expiry_delay_ms {
+        config.engine.expiry_delay = Duration::from_millis(expiry_delay_ms);
     }
     if let Some(max_connections) = overrides.max_connections {
         config.limits.max_connections = max_connections;
@@ -862,11 +884,14 @@ async fn execute(command: Command, services: &Services) -> Result<String, Refusa
         }
         Command::Query(query) => queries.answer(query, Answer::Result).await,
         Command::Explain(query) => queries.answer(query, Answer::Explanation).await,
+        Command::Retention(command) => execute_retention(command, engine).await,
         Command::Info => {
             let status = engine.status();
             Ok(format!(
-                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} durability={} metrics={} series={} memory_bytes={} segments={} points={}",
+                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} durability={} retention={} retention_rules={} metrics={} series={} memory_bytes={} segments={} points={}",
                 engine.durability(),
+                engine.default_retention(),
+                engine.retention_rules().len(),
                 status.metrics,
                 status.series,
                 status.memory_bytes,
@@ -874,6 +899,40 @@ async fn execute(command: Command, services: &Services) -> Result<String, Refusa
                 status.points
             ))
         }
+    }
+}
+
+async fn execute_retention(
+    command: RetentionCommand,
+    engine: &SharedEngine,
+) -> Result<String, Refusal> {
+    if command == RetentionCommand::List {
+        let rules = engine.retention_rules().into_iter();
+        return Ok(write_retention_list(&RetentionList {
+            default: engine.default_retention(),
+            rules: rules.map(|rule| (rule.selector, rule.retention)).collect(),
+        }));
+    }
+    let engine = Arc::clone(engine);
+    // Rules are stored before they apply, which blocks on the disk.
+    let is_known = task::spawn_blocking(move || match command {
+        RetentionCommand::List => Ok(true),
+        RetentionCommand::Set {
+            selector,
+            retention,
+        } => engine.set_retention(selector, retention).map(|()| true),
+        RetentionCommand::Remove { selector } => engine.remove_retention(selector),
+    })
+    .await
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    .map_err(|error| Refusal::new(error.code(), error))?;
+    if is_known {
+        Ok("OK".to_owned())
+    } else {
+        Err(Refusal::new(
+            "UNKNOWN_RULE",
+            "there is no retention rule with exactly these conditions",
+        ))
     }
 }
 
@@ -914,6 +973,7 @@ mod tests {
 
     use nova_engine::{Durability, EngineLimits, IndexLimits, MemoryLimits};
     use nova_query::Limits;
+    use nova_types::Retention;
 
     use super::{
         EngineOptions, ServerConfig, ServerConfigOverrides, ServerLimits, load_server_config,
@@ -931,6 +991,8 @@ mod tests {
                 no_banner: Some(true),
                 durability: Some(Durability::Always),
                 max_unsynced_ms: Some(1),
+                retention: Some(Retention::from_millis(1)),
+                expiry_delay_ms: Some(1),
                 max_connections: Some(10),
                 max_request_bytes: Some(100),
                 client_idle_timeout_ms: Some(1_000),
@@ -954,6 +1016,8 @@ mod tests {
                 no_banner: Some(false),
                 durability: Some(Durability::Unsafe),
                 max_unsynced_ms: Some(2),
+                retention: Some(Retention::from_millis(2)),
+                expiry_delay_ms: Some(2),
                 max_connections: Some(20),
                 max_request_bytes: Some(200),
                 client_idle_timeout_ms: Some(2_000),
@@ -977,6 +1041,8 @@ mod tests {
                 no_banner: Some(true),
                 durability: None,
                 max_unsynced_ms: Some(3),
+                retention: None,
+                expiry_delay_ms: Some(3),
                 max_connections: None,
                 max_request_bytes: Some(300),
                 client_idle_timeout_ms: None,
@@ -1031,6 +1097,8 @@ mod tests {
                     },
                     durability: Durability::Unsafe,
                     max_unsynced: Duration::from_millis(3),
+                    retention: Retention::from_millis(2),
+                    expiry_delay: Duration::from_millis(3),
                 },
             }
         );
@@ -1047,6 +1115,8 @@ listen = "127.0.0.1:7777"
 data_dir = "/tmp/nova-test"
 no_banner = true
 durability = "always"
+retention = "30d"
+expiry_delay_ms = 60000
 max_connections = 64
 max_request_bytes = 4096
 client_idle_timeout_ms = 1234
@@ -1066,6 +1136,8 @@ max_series = 5000
         assert_eq!(config.data_dir, PathBuf::from("/tmp/nova-test"));
         assert!(config.no_banner);
         assert_eq!(config.engine.durability, Durability::Always);
+        assert_eq!(config.engine.retention, "30d".parse().unwrap());
+        assert_eq!(config.engine.expiry_delay, Duration::from_secs(60));
         assert_eq!(config.limits.max_connections, 64);
         assert_eq!(config.limits.max_request_bytes, 4096);
         assert_eq!(config.engine.limits.series.series, 5000);
@@ -1077,6 +1149,9 @@ max_series = 5000
         std::fs::write(&path, "durability = \"safe\"").unwrap();
         let error = format!("{:#}", read_config_file(&path).unwrap_err());
         assert!(error.contains("always, group, or unsafe"), "{error}");
+        std::fs::write(&path, "retention = \"0d\"").unwrap();
+        let error = format!("{:#}", read_config_file(&path).unwrap_err());
+        assert!(error.contains("a retention must be forever"), "{error}");
         std::fs::write(&path, "durability = \"unsafe\"\nmax_unsynced_ms = 0").unwrap();
         assert!(load_server_config(Some(&path), ServerConfigOverrides::default()).is_err());
     }

@@ -11,6 +11,7 @@ mod format;
 mod index;
 mod manifest;
 mod merge;
+mod rules;
 mod segment;
 mod segment_writer;
 mod store;
@@ -22,6 +23,7 @@ pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
     inspect, repair,
 };
+pub use rules::{StoredRule, load_rules, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::SegmentStore;

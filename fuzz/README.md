@@ -5,9 +5,13 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 
 | Target | Checks that |
 | --- | --- |
-| `protocol` | Parsing a request line never panics |
+| `protocol` | Parsing a request or a query result never panics, and what was read can be written and read again |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
+| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
+| `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
+| `rules` | Retention rules are read exactly as they were stored, or not at all |
+| `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
 
 ## Running
 
@@ -19,10 +23,16 @@ cargo install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-The WAL targets write a small file for every input. Set `TMPDIR` to a memory-backed directory, such
-as `/dev/shm` on Linux, to make them much faster.
+All targets except `protocol` write small files for every input. Set `TMPDIR` to a memory-backed
+directory, such as `/dev/shm` on Linux, to make them much faster. On macOS, this creates one of 64 MB, and
+`hdiutil detach /Volumes/nova-fuzz` removes it again:
 
-CI runs every target for a few minutes each week and keeps any failing input as a build artifact.
+```bash
+diskutil erasevolume HFS+ nova-fuzz $(hdiutil attach -nomount ram://131072)
+```
+
+CI runs every target for a few minutes each week and keeps any failing input as a build artifact. For
+every change, it only checks that the targets still compile.
 
 ## When a target fails
 
@@ -37,8 +47,21 @@ Then add a normal test that reproduces the problem, so it stays fixed without fu
 2. Add a `[[bin]]` section to `Cargo.toml`.
 3. Add the name to the matrix in `.github/workflows/scheduled.yml` and to the table above.
 
-Formats with checksums reject almost all random input at once. Give the input correct checksums, as
-`write_log` in `src/lib.rs` does, so the decoder behind them is reached too. `write_log` builds the
-frame header itself and has to change when the log format does.
+Formats with checksums reject almost all random input at once. Give the input correct checksums, so the
+decoder behind them is reached too. There are two ways to do it:
 
-Segment files, the manifest, and snapshots don't have targets yet.
+- `write_log` in `src/lib.rs` puts a correct frame header before parts of the input.
+- `segment` and `index_snapshot` build a file that is mostly valid, change a few bytes, and only then
+  compute the checksums. This reaches much deeper. If nothing was changed, the target also knows what the
+  file has to contain.
+
+Before relying on a new target, remove a check from the code it tests, and see whether it notices.
+
+These files build formats by hand, and have to change when the format does:
+
+| Format | Built by |
+| --- | --- |
+| Log | `write_log` in `src/lib.rs` |
+| Segments and the manifest | `crates/storage/tests/storage/layout.rs`, shared with the tests there |
+| Retention rules | `fuzz_targets/rules.rs` |
+| Index snapshots | `fuzz_targets/index_snapshot.rs` |

@@ -1,0 +1,189 @@
+//! Random logs: whatever is written is read back, and damage costs only the writes it hits.
+
+use std::{collections::BTreeMap, fs, ops::Range, path::Path};
+
+use nova_types::{
+    LabelSet, MAX_LABEL_VALUE_BYTES, MAX_METRIC_NAME_BYTES, MetricName, Point, SeriesKey,
+};
+use nova_wal::{LogEnd, Wal, WalError, WalFrame, WalRecord, inspect, repair};
+use proptest::{
+    collection::{btree_map, vec},
+    prelude::*,
+    sample::Index,
+};
+use tempfile::tempdir;
+
+const METRIC: &str = "[a-zA-Z0-9_.:-]{1,12}";
+const LABEL_NAME: &str = "[a-zA-Z_][a-zA-Z0-9_]{0,8}";
+/// One to eight characters of any language, but no control characters.
+const LABEL_VALUE: &str = "\\PC{1,8}";
+
+fn series() -> impl Strategy<Value = SeriesKey> {
+    let metric = prop_oneof![
+        9 => METRIC.boxed(),
+        1 => Just("m".repeat(MAX_METRIC_NAME_BYTES)).boxed(),
+    ];
+    let value = prop_oneof![
+        9 => LABEL_VALUE.boxed(),
+        1 => Just("v".repeat(MAX_LABEL_VALUE_BYTES)).boxed(),
+    ];
+    let labels = prop_oneof![
+        Just(BTreeMap::new()).boxed(),
+        btree_map(LABEL_NAME, value, 1..4).boxed(),
+    ];
+    (metric, labels).prop_map(|(metric, labels)| {
+        SeriesKey::new(
+            MetricName::new(metric).unwrap(),
+            LabelSet::new(labels).unwrap(),
+        )
+    })
+}
+
+/// Points of any series, with any timestamp and any bits as their value.
+fn record() -> impl Strategy<Value = WalRecord> {
+    (series(), any::<i64>(), any::<u64>()).prop_map(|(series, timestamp, bits)| WalRecord {
+        series,
+        point: Point::new(timestamp, f64::from_bits(bits)),
+    })
+}
+
+/// The records of one frame, which is recovered completely or not at all.
+fn write() -> impl Strategy<Value = Vec<WalRecord>> {
+    prop_oneof![vec(record(), 1), vec(record(), 2..6)]
+}
+
+fn frame(records: &[WalRecord]) -> WalFrame {
+    match records {
+        [record] => WalFrame::record(&record.series, &record.point).unwrap(),
+        records => WalFrame::batch(records).unwrap(),
+    }
+}
+
+/// Writes a log with one frame for each write, and returns where in the file each of them is.
+fn write_log(path: &Path, writes: &[Vec<WalRecord>]) -> Vec<Range<usize>> {
+    let frames: Vec<_> = writes.iter().map(|records| frame(records)).collect();
+    Wal::open(path).unwrap().append_frames(&frames).unwrap();
+    let mut end = 0;
+    let ranges = frames.iter().map(|frame| {
+        let start = end;
+        end += frame.size();
+        start..end
+    });
+    ranges.collect()
+}
+
+/// Makes records comparable exactly, including NaN values and the sign of zero.
+fn exact<'a>(records: impl IntoIterator<Item = &'a WalRecord>) -> Vec<(SeriesKey, i64, u64)> {
+    let records = records.into_iter().map(|record| {
+        let WalRecord { series, point } = record;
+        (series.clone(), point.timestamp, point.value.to_bits())
+    });
+    records.collect()
+}
+
+fn replay(path: &Path, end: LogEnd) -> Result<Vec<WalRecord>, WalError> {
+    let mut records = Vec::new();
+    Wal::replay_each(path, end, |record| records.push(record))?;
+    Ok(records)
+}
+
+proptest! {
+    // Every append is synchronized, which takes several milliseconds on some systems.
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn writes_are_replayed_exactly_and_in_order(
+        appends in vec(vec(write(), 0..4), 1..5),
+    ) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut len = 0;
+        for writes in &appends {
+            // Opening the log again each time must not disturb what is already there.
+            len += write_log(&path, writes).last().map_or(0, |range| range.end);
+        }
+
+        let writes = appends.concat();
+        for end in [LogEnd::Open, LogEnd::Closed] {
+            prop_assert_eq!(exact(&replay(&path, end).unwrap()), exact(writes.iter().flatten()));
+            let report = inspect(&path, end).unwrap();
+            prop_assert_eq!(report.len, len as u64);
+            prop_assert_eq!(report.writes, writes.len() as u64);
+            prop_assert_eq!(report.points, writes.concat().len() as u64);
+            prop_assert!(report.damage.is_empty() && report.unfinished.is_none());
+        }
+        prop_assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
+    }
+
+    #[test]
+    fn an_interrupted_append_loses_only_unfinished_writes(
+        writes in vec(write(), 1..6),
+        cut in any::<Index>(),
+        later in write(),
+    ) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let ranges = write_log(&path, &writes);
+        let cut = cut.index(ranges[ranges.len() - 1].end + 1);
+        let complete = ranges.iter().filter(|range| range.end <= cut).count();
+        let complete_len = ranges[..complete].last().map_or(0, |range| range.end);
+        let log = fs::read(&path).unwrap()[..cut].to_vec();
+        fs::write(&path, &log).unwrap();
+
+        // After a closed log, the same cut means that acknowledged writes were lost.
+        let closed = replay(&path, LogEnd::Closed);
+        prop_assert_eq!(closed.is_ok(), cut == complete_len);
+        prop_assert_eq!(&fs::read(&path).unwrap(), &log);
+
+        let unfinished = inspect(&path, LogEnd::Open).unwrap().unfinished;
+        let expected = (cut > complete_len).then_some(complete_len as u64..cut as u64);
+        prop_assert_eq!(unfinished, expected);
+        let mut expected = exact(writes[..complete].iter().flatten());
+        prop_assert_eq!(exact(&replay(&path, LogEnd::Open).unwrap()), &expected[..]);
+        prop_assert_eq!(fs::metadata(&path).unwrap().len(), complete_len as u64);
+
+        write_log(&path, std::slice::from_ref(&later));
+        expected.extend(exact(&later));
+        prop_assert_eq!(exact(&replay(&path, LogEnd::Closed).unwrap()), expected);
+    }
+
+    #[test]
+    fn repair_loses_only_the_writes_that_are_damaged(
+        writes in vec(write(), 1..8),
+        damage in vec((any::<Index>(), any::<Index>(), 1_u8..), 1..4),
+    ) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let ranges = write_log(&path, &writes);
+        let mut log = fs::read(&path).unwrap();
+        // One changed byte per write is always noticed. More could cancel each other out.
+        let damage: BTreeMap<_, _> = damage
+            .into_iter()
+            .map(|(write, byte, mask)| (write.index(writes.len()), (byte, mask)))
+            .collect();
+        for (&write, (byte, mask)) in &damage {
+            log[ranges[write].start + byte.index(ranges[write].len())] ^= mask;
+        }
+        fs::write(&path, &log).unwrap();
+
+        prop_assert!(replay(&path, LogEnd::Open).unwrap_err().is_damage());
+        prop_assert_eq!(&fs::read(&path).unwrap(), &log);
+
+        let repaired = repair(&path, LogEnd::Open).unwrap();
+        prop_assert_eq!(&fs::read(repaired.backup.unwrap()).unwrap(), &log);
+        // Damaged writes that follow each other are reported as one range.
+        let mut expected: Vec<Range<u64>> = Vec::new();
+        for range in damage.keys().map(|&write| &ranges[write]) {
+            let (start, end) = (range.start as u64, range.end as u64);
+            match expected.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => expected.push(start..end),
+            }
+        }
+        let found: Vec<_> = repaired.report.damage.into_iter().map(|range| range.bytes).collect();
+        prop_assert_eq!(found, expected);
+        let intact = writes.iter().enumerate().filter(|(write, _)| !damage.contains_key(write));
+        let intact = exact(intact.flat_map(|(_, records)| records));
+        prop_assert_eq!(exact(&replay(&path, LogEnd::Closed).unwrap()), intact);
+    }
+}

@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
+  `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
+  deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
+  expires unless you set a limit. Earlier builds ignore the limits. Metrics, `/status`, and `INFO` show them.
+- Series whose points have all expired no longer count towards the limits on series.
+- A `Dockerfile` and a Compose example build and start Nova without Rust. The process doesn't run as
+  root, data is kept in a volume, and the port is only open on the local machine.
 - Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands
   and databases without labels work as before. Once labels are written, earlier builds refuse to open the
   database, and **must not be used to repair it**.
@@ -44,8 +51,15 @@ Nova has not had a release yet.
 - Limits on connections, request size, metric names, and idle time.
 - Server settings from a TOML file, environment variables, and command-line options, in increasing
   order of precedence.
-- `INFO` and the startup banner show the version and commit that the server was built from.
+- `INFO` and the startup banner show the version and commit that the server was built from. Builds
+  without a `.git` directory can pass the commit in `NOVA_COMMIT`.
 - `nova-cli` has an interactive mode with command history, colors, and tables.
+- `nova-cli` completes commands and the words of a query with the Tab key, and shows what is missing while
+  you type.
+- `nova-cli` connects again by itself after the server was restarted or closed an idle connection. A write
+  whose answer was lost is reported, and not sent again.
+- `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,
+  and stores each command in the history before it runs.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
@@ -67,4 +81,8 @@ Nova has not had a release yet.
 - Only one server can open a data directory. Two could corrupt each other's log.
 - Shutdown no longer waits forever for clients that stopped reading, and `SIGTERM` now shuts down
   cleanly.
+- `nova-cli` refuses a command that contains a line break. The server read it as several commands, and only the
+  first answer was shown.
+- Ctrl-C stops a command of `nova-cli` that gets no answer. Before, it had no effect in the interactive mode, and
+  then ended the session with an error.
 - A batch that is too large returns `BATCH_TOO_LARGE` instead of `CORRUPT`.

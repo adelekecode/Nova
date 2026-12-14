@@ -12,7 +12,10 @@ cargo-fuzz = true
 [dependencies]
 crc32fast = "1.4"
 libfuzzer-sys = "0.4"
+nova-compression = { path = "../crates/compression" }
+nova-index = { path = "../crates/index" }
 nova-protocol = { path = "../crates/protocol" }
+nova-storage = { path = "../crates/storage" }
 nova-types = { path = "../crates/types" }
 nova-wal = { path = "../crates/wal" }
 tempfile = "3.20"
@@ -38,7 +41,33 @@ test = false
 doc = false
 bench = false
 
-# Decoders for segment files, the manifest, and snapshots each get a target here.
+[[bin]]
+name = "segment"
+path = "fuzz_targets/segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_snapshot"
+path = "fuzz_targets/index_snapshot.rs"
+test = false
+doc = false
+bench = false
 
 # Keeps this package out of the main workspace, because it needs a nightly compiler.
 [workspace]

@@ -29,6 +29,8 @@ pub struct SegmentStore {
     segments: Vec<Arc<Segment>>,
     orphans: Vec<PathBuf>,
     next_number: u64,
+    /// The last attempt to replace the manifest failed, so the one on disk may be that one.
+    is_uncertain: bool,
 }
 
 impl SegmentStore {
@@ -87,6 +89,7 @@ impl SegmentStore {
             segments,
             orphans,
             next_number,
+            is_uncertain: false,
         })
     }
 
@@ -169,7 +172,8 @@ impl SegmentStore {
     }
 
     /// Starts to write the points of several segments to a new one. Where the inputs hold a point for
-    /// the same series and timestamp, only the one from the latest input is kept.
+    /// the same series and timestamp, only the one from the latest input is kept. A single input can be
+    /// used to leave out points that are too old, see [`SegmentMerge::step`].
     ///
     /// The inputs must be in the order of [`SegmentStore::segments`].
     ///
@@ -196,10 +200,7 @@ impl SegmentStore {
         replaced: &[Arc<Segment>],
         merged: &Arc<Segment>,
     ) -> Result<(), StorageError> {
-        let numbers: Vec<_> = replaced
-            .iter()
-            .map(|segment| self.number_of(segment))
-            .collect::<Result<_, _>>()?;
+        let numbers = self.numbers_of(replaced)?;
         let mut live = self.manifest.segments.clone();
         let start = numbers
             .first()
@@ -222,6 +223,56 @@ impl SegmentStore {
         Ok(())
     }
 
+    /// Removes live segments with all of their points, in one step.
+    ///
+    /// Their files are deleted as with [`SegmentStore::replace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if a segment is not live. Otherwise returns an error if the
+    /// manifest cannot be written, which means the same as for [`SegmentStore::replace`].
+    pub fn remove(&mut self, removed: &[Arc<Segment>]) -> Result<(), StorageError> {
+        let numbers: HashSet<_> = self.numbers_of(removed)?.into_iter().collect();
+        let mut live = self.manifest.segments.clone();
+        live.retain(|number| !numbers.contains(number));
+        if self.manifest.segments.len() - live.len() != removed.len() {
+            return Err(StorageError::InvalidInput(
+                "the removed segments are not live or not distinct",
+            ));
+        }
+        self.store_manifest(self.manifest.first_log, live)?;
+        let paths: HashSet<_> = removed.iter().map(|segment| segment.path()).collect();
+        for segment in self
+            .segments
+            .extract_if(.., |segment| paths.contains(segment.path()))
+        {
+            segment.remove_when_unused();
+        }
+        Ok(())
+    }
+
+    /// Gives up on replacing or removing live segments, also after an attempt that failed. A merged
+    /// segment that was meant to take their place is deleted once nothing uses it anymore.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if the merged segment is live. Otherwise returns an error if
+    /// the manifest has to be written again and that fails. After a restart, either side might then turn
+    /// out to be live, so the call has to be repeated.
+    pub fn abandon(&mut self, merged: Option<&Arc<Segment>>) -> Result<(), StorageError> {
+        let number = merged.map(|merged| self.number_of(merged)).transpose()?;
+        if number.is_some_and(|number| self.manifest.segments.contains(&number)) {
+            return Err(StorageError::InvalidInput("the segment is live"));
+        }
+        if self.is_uncertain {
+            self.store_manifest(self.manifest.first_log, self.manifest.segments.clone())?;
+        }
+        if let Some(merged) = merged {
+            merged.remove_when_unused();
+        }
+        Ok(())
+    }
+
     /// Replaces the manifest, here only if that succeeds on disk.
     fn store_manifest(&mut self, first_log: u64, segments: Vec<u64>) -> Result<(), StorageError> {
         let manifest = Manifest {
@@ -233,7 +284,9 @@ impl SegmentStore {
             first_log,
             segments,
         };
+        self.is_uncertain = true;
         manifest.store(&self.directory)?;
+        self.is_uncertain = false;
         self.manifest = manifest;
         Ok(())
     }
@@ -268,6 +321,11 @@ impl SegmentStore {
             };
         }
         Ok(())
+    }
+
+    fn numbers_of(&self, segments: &[Arc<Segment>]) -> Result<Vec<u64>, StorageError> {
+        let segments = segments.iter();
+        segments.map(|segment| self.number_of(segment)).collect()
     }
 
     fn number_of(&self, segment: &Segment) -> Result<u64, StorageError> {

@@ -206,6 +206,15 @@ manifest -> immutable segments + snapshot -> replay recent WAL tail -> serve
 This bounds recovery time. WAL truncation only occurs after the corresponding checkpoint and
 segments are durable.
 
+## Data expiry
+
+Every series has a limit on the age of its points, from a setting or from a stored rule. Reads calculate the
+first timestamp that is still visible and leave out the rest, so a point disappears on time whether or not it was
+deleted. A background thread later deletes whole segments, or writes them again without what has expired. It
+removes older versions of a point before newer ones, so no tombstones are needed. It only deletes when the clock
+and the limits have been steady for a while, and never relative to a time later than the newest point.
+[RFC 0008](docs/rfcs/0008-data-expiry.md) has the details.
+
 ## Background work
 
 Foreground execution should not perform unbounded compression, compaction, retention, snapshot,

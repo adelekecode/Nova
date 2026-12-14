@@ -1,4 +1,4 @@
-# Checks whose result can change without a change to the code.
+# Checks whose result can change without a change to the code, or that take too long for every change.
 name: Scheduled checks
 
 on:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol, wal_replay, wal_repair]
+        target: [protocol, wal_replay, wal_repair, segment, manifest, rules, index_snapshot]
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -29,7 +29,7 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=300
         env:
-          # The WAL targets write a file for every input, which is much faster in memory.
+          # Most targets write files for every input, which is much faster in memory.
           TMPDIR: /dev/shm
       - name: Keep the failing input
         if: failure()
@@ -38,6 +38,56 @@ jobs:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts
           if-no-files-found: ignore
+
+  # Runs tests in an interpreter that reports undefined behavior. Nova has no unsafe code, but relies
+  # on that of the standard library and its dependencies.
+  miri:
+    name: Miri on nova-${{ matrix.crate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: types
+          # The skipped tests use the most data that a column can hold.
+          - crate: compression
+            skip: --skip the_longest
+          # The skipped tests repeat what others check with many random series.
+          - crate: index
+            skip: "--skip model:: --skip round_trip::"
+    env:
+      CRATE: nova-${{ matrix.crate }}
+      SKIP: ${{ matrix.skip }}
+      # The tests of snapshots need real files.
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri,rust-src
+      # Not quoted, because it holds several options.
+      - run: cargo +nightly miri test -p "$CRATE" -- $SKIP
+
+  # Reports threads that use the same memory without synchronizing. Covers the tests that run Nova's
+  # threads in their own process. Those that start a server as a separate process are left out.
+  threads:
+    name: ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      # The standard library is built too. Otherwise, its own synchronization would look like a mistake.
+      - run: >
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p nova-engine -p nova-metrics -p nova-server -p nova-storage
+          --lib --test storage --test status --test tcp
 
   advisories:
     name: New dependency advisories

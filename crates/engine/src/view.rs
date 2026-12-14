@@ -16,7 +16,10 @@ use nova_query::{
 use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
 use nova_types::{Selector, SeriesId, SeriesKey};
 
-use crate::memory::{Memory, Segment};
+use crate::{
+    memory::{Memory, Segment},
+    retention::Cutoffs,
+};
 
 /// How many series to match with regular expressions before checking the query's limits.
 const SERIES_PER_CHECK: usize = 64;
@@ -27,11 +30,18 @@ const SERIES_PER_CHECK: usize = 64;
 /// from the active segment are copied. While the view exists, the memory of its segments is not
 /// released, and their files are not deleted.
 pub struct View {
-    series: Vec<(Arc<SeriesKey>, SeriesId)>,
+    series: Vec<VisibleSeries>,
     /// Oldest first.
     disk: Arc<Vec<Arc<DiskSegment>>>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
+}
+
+/// A series with the first timestamp that the query can see.
+pub struct VisibleSeries {
+    key: Arc<SeriesKey>,
+    id: SeriesId,
+    start: i64,
 }
 
 impl View {
@@ -40,22 +50,27 @@ impl View {
     pub fn open<'a>(
         query: &Query,
         execution: &mut Execution,
+        cutoffs: &Cutoffs,
         read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
     ) -> Result<Self, QueryError> {
         execution.check()?;
         let selector = query.selector();
         let patterns = Patterns::compile(selector).map_err(index_error)?;
-        let matched = match_patterns(selector, &patterns, execution, &read_memory)?;
+        let prepared = prepare(selector, &patterns, cutoffs, execution, &read_memory)?;
+        // Only series that were created since then are missing.
+        let start_of = |id, key: &SeriesKey| match prepared.get(&id) {
+            Some(start) => *start,
+            None => patterns.matches(key).then(|| cutoffs.of(key)),
+        };
 
         let memory = read_memory();
-        let mut ids = memory.index.select_without_patterns(selector);
-        ids.retain(|id| {
-            // Only series that were created since then are missing.
-            matched.get(id).copied().unwrap_or_else(|| {
-                let key = memory.index.key(*id);
-                key.is_some_and(|key| patterns.matches(key))
-            })
+        let ids = memory.index.select_without_patterns(selector);
+        let found = ids.into_iter().filter_map(|id| {
+            let key = memory.index.shared_key(id)?;
+            let first_visible = start_of(id, &key)?;
+            Some((id, key, first_visible))
         });
+        let ids: Vec<_> = found.collect();
         let max_series = execution.limits().max_series;
         if ids.len() > max_series {
             return Err(QueryError::SeriesLimit(max_series));
@@ -67,17 +82,20 @@ impl View {
         };
         let (start, end) = (query.range().start(), query.range().end());
         let mut recent = Segment::default();
-        for &id in &ids {
+        let mut series = Vec::with_capacity(ids.len());
+        for (id, key, first_visible) in ids {
+            let start = start.max(first_visible);
+            if start > end {
+                continue;
+            }
             let bytes = recent.copy_last(memory.active(), id, start, end, last);
             execution.hold_memory(bytes as u64)?;
+            series.push(VisibleSeries { key, id, start });
         }
         let mut segments = memory.sealed();
         segments.push(Arc::new(recent));
         Ok(Self {
-            series: ids
-                .into_iter()
-                .filter_map(|id| Some((memory.index.shared_key(id)?, id)))
-                .collect(),
+            series,
             disk: memory.disk(),
             memory: segments,
         })
@@ -100,30 +118,38 @@ pub struct Reader<'a> {
     files: RefCell<OpenFiles<'a>>,
 }
 
-/// Matches the series that satisfy a selector's other conditions with its regular expressions.
-fn match_patterns<'a>(
+/// Does what can take long for every series that satisfies a selector's simple conditions: matches its
+/// regular expressions, and finds the first visible timestamp of those that match. The rules for that may
+/// have regular expressions too. Returns nothing if neither takes long.
+fn prepare<'a>(
     selector: &Selector,
     patterns: &Patterns,
+    cutoffs: &Cutoffs,
     execution: &Execution,
     read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
-) -> Result<HashMap<SeriesId, bool>, QueryError> {
-    if patterns.is_empty() {
+) -> Result<HashMap<SeriesId, Option<i64>>, QueryError> {
+    if patterns.is_empty() && !cutoffs.is_costly_for(&selector.metric) {
         return Ok(HashMap::new());
     }
     let memory = read_memory();
     let ids = memory.index.select_without_patterns(selector);
+    let max_series = execution.limits().max_series;
+    if patterns.is_empty() && ids.len() > max_series {
+        return Err(QueryError::SeriesLimit(max_series));
+    }
     let candidates: Vec<_> = ids
         .into_iter()
         .filter_map(|id| Some((id, memory.index.shared_key(id)?)))
         .collect();
     drop(memory);
 
-    let mut matched = HashMap::with_capacity(candidates.len());
+    let start_of = |key: &SeriesKey| patterns.matches(key).then(|| cutoffs.of(key));
+    let mut prepared = HashMap::with_capacity(candidates.len());
     for some in candidates.chunks(SERIES_PER_CHECK) {
         execution.check()?;
-        matched.extend(some.iter().map(|(id, key)| (*id, patterns.matches(key))));
+        prepared.extend(some.iter().map(|(id, key)| (*id, start_of(key))));
     }
-    Ok(matched)
+    Ok(prepared)
 }
 
 /// Part of a series that can be read on its own.
@@ -134,7 +160,7 @@ pub enum Chunk<'a> {
 }
 
 impl<'a> Source for Reader<'a> {
-    type Series = &'a (Arc<SeriesKey>, SeriesId);
+    type Series = &'a VisibleSeries;
     type Chunk = Chunk<'a>;
 
     /// Lists the series that the view was opened for, whatever the selector.
@@ -145,13 +171,19 @@ impl<'a> Source for Reader<'a> {
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError> {
         let series = self.view.series.iter().take(limit);
         Ok(series
-            .map(|series| (SeriesKey::clone(&series.0), series))
+            .map(|series| (SeriesKey::clone(&series.key), series))
             .collect())
+    }
+
+    fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
+        let start = series.start.max(range.start());
+        // Series that expired before the end of the range are not part of the view.
+        TimeRange::new(start, range.end()).unwrap_or(range)
     }
 
     fn chunks(
         &self,
-        (key, id): &Self::Series,
+        VisibleSeries { key, id, .. }: &Self::Series,
         range: TimeRange,
     ) -> Result<Vec<ChunkInfo<Chunk<'a>>>, SourceError> {
         let (start, end) = (range.start(), range.end());

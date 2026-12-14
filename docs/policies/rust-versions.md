@@ -4,7 +4,8 @@
   checks it on every pull request. Trouble with a later stable version is a bug.
 - **Development version.** `rust-toolchain.toml` pins the compiler used for formatting, lints, and tests,
   so that results don't depend on when they were run. It is never older than the minimum.
-- **Nightly.** Only fuzzing uses it. Nothing that Nova ships may need it.
+- **Nightly.** Only the weekly checks use it: fuzzing, Miri, and ThreadSanitizer. Nothing that Nova ships
+  may need it.
 
 ## Raising the minimum
 

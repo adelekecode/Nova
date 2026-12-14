@@ -1,24 +1,29 @@
 //! Moves sealed memory segments to disk in the background, then deletes the logs they came from.
-//! When nothing is waiting for that, it merges small segments on disk into larger ones.
+//! When nothing is waiting for that, it removes expired points and merges small segments on disk into
+//! larger ones.
 //!
-//! RFC 0001 and RFC 0004 describe why the order of steps loses nothing when a crash interrupts it.
+//! RFC 0001 and RFC 0004 describe why the order of steps loses nothing when a crash interrupts it, and
+//! RFC 0008 how points expire.
 
 use std::{
     collections::HashSet,
     io,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use nova_storage::{Segment as DiskSegment, SegmentStore, StorageError};
+use nova_types::SeriesKey;
 use tracing::{debug, warn};
 
 use crate::{
     EngineError, Shared, logs,
     memory::{self, Segment},
     merge_policy::{FINISHED_BYTES, next_merge},
+    removal_policy::Plan,
+    retention::{Cutoffs, Settling},
 };
 
 /// How long to wait before repeating a failed step. It doubles up to a maximum.
@@ -32,6 +37,15 @@ const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
 const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
+/// How often to look for expired points.
+const EXPIRY_PERIOD: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(60)
+};
+/// For how long points can stay in memory if they can expire. Only points on disk are removed, and with
+/// few writes, it could take forever until a segment is full.
+const MAX_MEMORY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Points between two steps at which tests interrupt an engine.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -54,10 +68,14 @@ pub enum Stage {
     MergePublished,
     /// The manifest lists the merged segment instead of those it was merged from.
     MergeCommitted,
-    /// Reads use the merged segment, and the files it was merged from are gone.
+    /// Reads use the merged segment, and the files it was merged from are gone. Removing expired points
+    /// goes through the same stages.
     MergedFilesRemoved,
     /// Acknowledged writes are about to be synchronized.
     LogSync,
+    /// Writes are about to be added to the log. Their series exist, but may not have any points.
+    #[cfg(test)]
+    Append,
 }
 
 /// What writers and the background thread tell each other.
@@ -84,6 +102,9 @@ struct State {
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
+    /// How often the thread started to look for expired points.
+    #[cfg(test)]
+    sweeps: u64,
 }
 
 impl Signals {
@@ -169,6 +190,12 @@ impl Signals {
         !state.stopping
     }
 
+    /// Returns how often the background thread started to look for expired points.
+    #[cfg(test)]
+    pub fn sweeps(&self) -> u64 {
+        self.lock().sweeps
+    }
+
     #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         let state = self.lock();
@@ -212,9 +239,43 @@ impl Retry {
 /// A merged segment that is complete, but has not replaced its inputs everywhere.
 struct Merged {
     inputs: Vec<Arc<DiskSegment>>,
-    segment: Arc<DiskSegment>,
+    /// Not set if every point of the inputs has expired.
+    segment: Option<Arc<DiskSegment>>,
+    /// Points of the inputs that were left out because they expired.
+    expired: u64,
+    /// The limits that decided this.
+    cutoffs: Option<Cutoffs>,
     /// Whether the manifest lists it.
     is_live: bool,
+}
+
+/// Which points a merge can leave out.
+struct Keep {
+    /// Not set if nothing can be removed now.
+    cutoffs: Option<Cutoffs>,
+    /// The segments before the inputs.
+    older: Vec<Arc<DiskSegment>>,
+}
+
+impl Keep {
+    /// Returns the first timestamp to keep of a series.
+    ///
+    /// An older segment may hold earlier values of its expired points, which must be removed first. See
+    /// [`Plan`].
+    fn from(&self, key: &SeriesKey) -> i64 {
+        let Some(cutoffs) = &self.cutoffs else {
+            return i64::MIN;
+        };
+        let cutoff = cutoffs.of(key);
+        let has_expired = |segment: &Arc<DiskSegment>| {
+            let series = segment.get(key);
+            series.is_some_and(|series| series.blocks(i64::MIN, cutoff.saturating_sub(1)).len() > 0)
+        };
+        if self.older.iter().any(has_expired) {
+            return i64::MIN;
+        }
+        cutoff
+    }
 }
 
 /// The background thread's state.
@@ -236,12 +297,18 @@ pub struct Checkpointer {
     merge_retry: Retry,
     /// When to try merging again after a failure.
     merge_at: Option<Instant>,
+    /// When to look for expired points next.
+    expiry_at: Instant,
+    settling: Settling,
+    /// The log that takes new writes and when that was first seen, if it has points.
+    memory_since: Option<(u64, Duration)>,
 }
 
 impl Checkpointer {
     /// Starts the thread. The logs before the store's first log must have been removed.
     pub fn start(shared: Arc<Shared>, store: SegmentStore) -> io::Result<JoinHandle<()>> {
         let first_log = store.first_log();
+        let settling = Settling::start(shared.rules.get(), shared.now());
         // There can be segments to merge already.
         shared.signals.request();
         let checkpointer = Self {
@@ -256,6 +323,9 @@ impl Checkpointer {
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
+            expiry_at: Instant::now(),
+            settling,
+            memory_since: None,
         };
         thread::Builder::new()
             .name("nova-checkpoint".into())
@@ -275,11 +345,14 @@ impl Checkpointer {
     }
 
     fn next_wait(&self) -> Wait {
-        match (self.checkpoint_retry.delay, self.merge_at) {
-            (Some(pause), _) => Wait::Pause(pause),
-            (None, Some(time)) => Wait::RequestUntil(time),
-            (None, None) => Wait::Request,
+        if let Some(pause) = self.checkpoint_retry.delay {
+            return Wait::Pause(pause);
         }
+        let can_expire = self.shared.rules.get().can_expire();
+        let expiry_at = can_expire.then_some(self.expiry_at);
+        // After a failure, looking for expired points has to wait as well.
+        let next = self.merge_at.or(expiry_at);
+        next.map_or(Wait::Request, Wait::RequestUntil)
     }
 
     /// Moves sealed segments to disk. Returns whether that succeeded.
@@ -299,13 +372,16 @@ impl Checkpointer {
         result.is_ok()
     }
 
-    /// Merges segments until there are few enough. A failure never affects writes.
+    /// Removes expired points, and merges segments until there are few enough. A failure never affects
+    /// writes.
     fn try_merge(&mut self) {
-        if let Err(error) = self.merge_segments() {
+        // An earlier attempt may have stopped before this.
+        let result = self.use_merged().and_then(|()| self.merge_segments());
+        if let Err(error) = result {
             let retry = self.merge_retry.fail();
             self.shared.metrics.merge_failures.increment();
             self.shared.lock_failures().merge = Some(error.to_string());
-            warn!(%error, ?retry, "failed to merge segments");
+            warn!(%error, ?retry, "failed to merge segments or to remove expired points");
             self.merge_at = Some(Instant::now() + retry);
         } else {
             self.shared.lock_failures().merge.clone_from(&self.damage);
@@ -393,10 +469,133 @@ impl Checkpointer {
         Ok(())
     }
 
+    /// Returns which points can be removed now. Reads already leave out more than these.
+    ///
+    /// A clock that is wrong would expire everything. So there are none while the clock or the rules were
+    /// changed recently, and time is never later than the newest point.
+    fn removable(&mut self) -> Option<Cutoffs> {
+        let rules = self.shared.rules.get();
+        let now = self.shared.now();
+        let settled = self.settling.check(&rules, now);
+        if settled < self.shared.expiry_delay || !rules.can_expire() {
+            return None;
+        }
+        let newest = self.shared.read_memory().newest()?;
+        Some(Cutoffs::new(rules, now.wall.min(newest)))
+    }
+
+    /// Removes expired points from the segments on disk, as long as that is worthwhile.
+    fn remove_expired(&mut self) -> Result<(), EngineError> {
+        if Instant::now() < self.expiry_at || !self.shared.rules.get().can_expire() {
+            return Ok(());
+        }
+        self.expiry_at = Instant::now() + EXPIRY_PERIOD;
+        #[cfg(test)]
+        self.shared.signals.report(|state| state.sweeps += 1);
+        self.seal_old_points();
+        let Some(cutoffs) = self.removable() else {
+            return Ok(());
+        };
+        let mut plan = Plan::new(cutoffs);
+        // One that can't be written again must not keep others from being deleted.
+        let mut blocked = self.damaged.clone();
+        let mut first_error = None;
+        // Until the rules or the clock change.
+        while self.is_current(Some(plan.cutoffs())) {
+            let segments = self.store.segments().to_vec();
+            for segment in &segments {
+                if plan.measure(segment) && !self.let_checkpoint_run() {
+                    return Ok(());
+                }
+            }
+            let whole = plan.whole(&segments);
+            if !whole.is_empty() {
+                let inputs: Vec<_> = whole
+                    .iter()
+                    .map(|&position| Arc::clone(&segments[position]))
+                    .collect();
+                self.merged = Some(Merged {
+                    expired: inputs.iter().map(|segment| segment.points()).sum(),
+                    inputs,
+                    segment: None,
+                    cutoffs: Some(plan.cutoffs().clone()),
+                    is_live: false,
+                });
+                self.use_merged()?;
+                continue;
+            }
+            let Some(position) = plan.next_rewrite(&segments, &blocked) else {
+                break;
+            };
+            let input = Arc::clone(&segments[position]);
+            let path = input.path().to_owned();
+            let keep = Keep {
+                cutoffs: Some(plan.cutoffs().clone()),
+                // None of them is in the way, which is how this one was chosen.
+                older: Vec::new(),
+            };
+            match self.merge_or_skip(vec![input], &keep) {
+                Ok(true) => blocked.extend(self.damaged.iter().cloned()),
+                Ok(false) => return Ok(()),
+                // What was written has to be used or given up first.
+                Err(error) if self.merged.is_some() => return Err(error),
+                Err(error) => {
+                    blocked.insert(path);
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Returns whether everything that has expired according to some limits can still be removed.
+    fn is_current(&mut self, cutoffs: Option<&Cutoffs>) -> bool {
+        let now = self.removable();
+        now.zip(cutoffs)
+            .is_some_and(|(now, earlier)| now.confirm(earlier))
+    }
+
+    /// Moves points to disk if writes may be waiting for that. Returns false if the caller has to stop,
+    /// because that failed or the engine closes.
+    fn let_checkpoint_run(&mut self) -> bool {
+        let signals = &self.shared.signals;
+        !signals.is_stopping() && (!signals.take_request() || self.try_checkpoint())
+    }
+
+    /// Moves points to disk that have been in memory for long.
+    fn seal_old_points(&mut self) {
+        // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
+        let mut log = match self.shared.log.try_lock() {
+            Ok(log) => log,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if self.shared.read_memory().active().is_empty() {
+            self.memory_since = None;
+            return;
+        }
+        let now = self.shared.now().steady;
+        match self.memory_since {
+            Some((number, since)) if number == log.number => {
+                if now.saturating_sub(since) >= MAX_MEMORY_AGE {
+                    self.shared.replace_log(&mut log);
+                }
+            }
+            _ => self.memory_since = Some((log.number, now)),
+        }
+    }
+
     fn merge_segments(&mut self) -> Result<(), EngineError> {
-        // An earlier attempt may have stopped before this.
-        self.use_merged()?;
+        let mut removed = Ok(());
         loop {
+            // Here, so that it has its turn even if there is always something to merge. If it fails,
+            // merging may still work.
+            if let Err(error) = self.remove_expired() {
+                if self.merged.is_some() {
+                    return Err(error);
+                }
+                removed = Err(error);
+            }
             let sizes = self.store.segments().iter().map(|segment| {
                 let is_damaged = self.damaged.contains(segment.path());
                 // This keeps it and the segments on either side of it apart.
@@ -407,29 +606,46 @@ impl Checkpointer {
                 }
             });
             let Some(range) = next_merge(&sizes.collect::<Vec<_>>()) else {
-                return Ok(());
+                if removed.is_err() {
+                    // The next attempt after a failure includes this.
+                    self.expiry_at = Instant::now();
+                }
+                return removed;
+            };
+            let keep = Keep {
+                cutoffs: self.removable(),
+                older: self.store.segments()[..range.start].to_vec(),
             };
             let inputs = self.store.segments()[range].to_vec();
-            match self.merge(&inputs) {
-                Ok(Some(segment)) => {
-                    self.merged = Some(Merged {
-                        inputs,
-                        segment,
-                        is_live: false,
-                    });
-                    self.shared.reach(Stage::MergePublished)?;
-                    self.use_merged()?;
-                }
-                // Something else is more important. It ends with another call of this function.
-                Ok(None) => return Ok(()),
-                Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
-                    warn!(%damage, "a segment cannot be merged");
-                    self.shared.metrics.merge_failures.increment();
-                    self.damage = Some(damage.to_string());
-                    self.damaged.insert(damage.path);
-                }
-                Err(error) => return Err(error),
+            if !self.merge_or_skip(inputs, &keep)? {
+                return Ok(());
             }
+        }
+    }
+
+    /// Lets a merged segment replace its inputs, or remembers that one of them is damaged. Returns false
+    /// if something else is more important. It ends with another call of [`Checkpointer::try_merge`].
+    fn merge_or_skip(
+        &mut self,
+        inputs: Vec<Arc<DiskSegment>>,
+        keep: &Keep,
+    ) -> Result<bool, EngineError> {
+        match self.merge(inputs, keep) {
+            Ok(None) => Ok(false),
+            Ok(merged) => {
+                self.merged = merged;
+                self.shared.reach(Stage::MergePublished)?;
+                self.use_merged()?;
+                Ok(true)
+            }
+            Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
+                warn!(%damage, "a segment cannot be merged");
+                self.shared.metrics.merge_failures.increment();
+                self.damage = Some(damage.to_string());
+                self.damaged.insert(damage.path);
+                Ok(true)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -437,53 +653,131 @@ impl Checkpointer {
     /// closes, or if points cannot be moved from memory to disk in the meantime.
     fn merge(
         &mut self,
-        inputs: &[Arc<DiskSegment>],
-    ) -> Result<Option<Arc<DiskSegment>>, EngineError> {
+        inputs: Vec<Arc<DiskSegment>>,
+        keep: &Keep,
+    ) -> Result<Option<Merged>, EngineError> {
         let started = Instant::now();
-        let mut merge = self.store.start_merge(inputs)?;
-        while merge.step()? {
+        let mut merge = self.store.start_merge(&inputs)?;
+        while merge.step(|key| keep.from(key))? {
             self.shared.reach(Stage::Merging)?;
-            if self.shared.signals.is_stopping() {
-                return Ok(None);
-            }
-            // Writes may be waiting for this. The new segments follow all inputs, so the merge can
-            // go on afterwards.
-            if self.shared.signals.take_request() && !self.try_checkpoint() {
+            // The new segments follow all inputs, so the merge can go on afterwards.
+            if !self.let_checkpoint_run() {
                 return Ok(None);
             }
         }
         self.shared.reach(Stage::MergeWritten)?;
-        let merged = merge.finish()?;
+        let expired = merge.expired();
+        let segment = merge.finish()?;
         let metrics = &self.shared.metrics;
         metrics.merge_seconds.record(started.elapsed());
-        metrics.merge_bytes.add(merged.file_bytes());
-        debug!(
-            path = %merged.path().display(),
-            points = merged.points(),
-            inputs = inputs.len(),
-            "merged segments"
-        );
-        Ok(Some(Arc::new(merged)))
+        if let Some(segment) = &segment {
+            metrics.merge_bytes.add(segment.file_bytes());
+            debug!(
+                path = %segment.path().display(),
+                points = segment.points(),
+                expired,
+                inputs = inputs.len(),
+                "merged segments"
+            );
+        }
+        Ok(Some(Merged {
+            inputs,
+            segment: segment.map(Arc::new),
+            expired,
+            cutoffs: keep.cutoffs.clone(),
+            is_live: false,
+        }))
     }
 
-    /// Lets the merged segment, if there is one, replace its inputs.
+    /// Lets the merged segment, if there is one, replace its inputs. Then removes the series from the index
+    /// that have no points left.
+    ///
+    /// If points were left out that may be needed now, because the rules or the clock were changed, it is
+    /// given up instead.
     fn use_merged(&mut self) -> Result<(), EngineError> {
-        let Some(merged) = &mut self.merged else {
+        let Some(mut merged) = self.merged.take() else {
             return Ok(());
         };
         if !merged.is_live {
-            self.store.replace(&merged.inputs, &merged.segment)?;
-            merged.is_live = true;
-            self.shared.reach(Stage::MergeCommitted)?;
+            match self.make_live(&merged) {
+                Ok(true) => merged.is_live = true,
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    self.merged = Some(merged);
+                    return Err(error);
+                }
+            }
+            self.shared.metrics.expired_points.add(merged.expired);
+            if let Err(error) = self.shared.reach(Stage::MergeCommitted) {
+                self.merged = Some(merged);
+                return Err(error.into());
+            }
         }
-        let segment = Arc::clone(&merged.segment);
         self.shared
             .write_memory()
-            .replace_disk_segments(&merged.inputs, segment);
+            .replace_disk_segments(&merged.inputs, merged.segment.clone());
+        if merged.expired > 0 {
+            self.remove_unused_series(&merged.inputs);
+        }
         // The inputs' files are removed here, or by the last read that still uses them.
-        self.merged = None;
+        drop(merged);
         self.shared.reach(Stage::MergedFilesRemoved)?;
         Ok(())
+    }
+
+    /// Changes the manifest. Returns false if that isn't right anymore.
+    fn make_live(&mut self, merged: &Merged) -> Result<bool, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        if merged.expired > 0 {
+            // Whoever changes a rule now waits for this. Once they know that it changed, nothing is
+            // removed that it keeps.
+            let _unchanged = shared.rules.hold();
+            if self.is_current(merged.cutoffs.as_ref()) {
+                self.replace_inputs(merged)?;
+                return Ok(true);
+            }
+            debug!("gave up removing points because the rules or the clock were changed");
+            self.store.abandon(merged.segment.as_ref())?;
+            return Ok(false);
+        }
+        self.replace_inputs(merged)?;
+        Ok(true)
+    }
+
+    fn replace_inputs(&mut self, merged: &Merged) -> Result<(), EngineError> {
+        match &merged.segment {
+            Some(segment) => self.store.replace(&merged.inputs, segment)?,
+            None => self.store.remove(&merged.inputs)?,
+        }
+        Ok(())
+    }
+
+    /// Removes those series of some replaced segments from the index that have no points anymore.
+    fn remove_unused_series(&mut self, replaced: &[Arc<DiskSegment>]) {
+        let series = replaced.iter().flat_map(|segment| segment.series());
+        let mut keys: Vec<_> = series.map(|series| series.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for keys in keys.chunks(KEYS_PER_LOCK) {
+            if self.shared.signals.is_stopping() {
+                // They are missing anyway when the database is opened again.
+                return;
+            }
+            if self.shared.signals.take_request() {
+                self.try_checkpoint();
+            }
+            // Including segments that aren't in the manifest yet. Only this thread moves points to disk,
+            // so there can't be any new ones until they are removed.
+            let disk = self.shared.read_memory().disk();
+            let is_on_disk = |key| disk.iter().any(|segment| segment.get(key).is_some());
+            let unused: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|key| !is_on_disk(key))
+                .collect();
+            let removed = self.shared.write_memory().remove_unused(&unused);
+            self.shared.metrics.expired_series.add(removed);
+        }
     }
 }
 
@@ -552,6 +846,7 @@ pub mod tests {
     pub fn hook(call: impl Fn(Stage) -> std::io::Result<()> + Send + Sync + 'static) -> Hook {
         Hook {
             call: Some(Box::new(call)),
+            ..Hook::default()
         }
     }
 
@@ -707,6 +1002,10 @@ pub mod tests {
             let (images, current) = (Arc::clone(&images), Arc::clone(&current));
             let path = directory.path().to_owned();
             hook(move |stage| {
+                // The write isn't in the log yet, so there is nothing new to recover.
+                if stage == Stage::Append {
+                    return Ok(());
+                }
                 let operation = *current.lock().unwrap();
                 let directory = copy_at_one_moment(&path);
                 images.lock().unwrap().push(Image {
@@ -1084,7 +1383,10 @@ pub mod tests {
     #[test]
     fn closing_does_not_wait_for_a_failing_disk() {
         let directory = tempdir().unwrap();
-        let fail = hook(|_| Err(Error::other("injected failure")));
+        let fail = hook(|stage| match stage {
+            Stage::Append => Ok(()),
+            _ => Err(Error::other("injected failure")),
+        });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
         let mut model = Model::new();
         for operation in operations() {
@@ -1099,7 +1401,7 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated => Ok(()),
+            Stage::LogCreated | Stage::Append => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
