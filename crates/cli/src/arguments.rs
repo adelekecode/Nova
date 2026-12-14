@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
 
+use crate::output::Format;
+
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 7422;
 
@@ -13,6 +15,10 @@ const DEFAULT_PORT: u16 = 7422;
     version,
     about = "Command-line client for Nova",
     disable_help_flag = true
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an option of its own"
 )]
 pub struct Arguments {
     /// Print help.
@@ -28,8 +34,14 @@ pub struct Arguments {
     #[arg(short = 'p', long, default_value_t = DEFAULT_PORT, env = "NOVA_PORT")]
     pub port: u16,
     /// Print raw server responses without terminal formatting.
-    #[arg(long)]
+    #[arg(long, group = "format")]
     pub raw: bool,
+    /// Print one line of JSON for each command.
+    #[arg(long, group = "format")]
+    pub json: bool,
+    /// Print CSV with a header, and errors to the error output.
+    #[arg(long, group = "format")]
+    pub csv: bool,
     /// Disable ANSI colors.
     #[arg(long)]
     pub no_color: bool,
@@ -47,6 +59,15 @@ pub struct Arguments {
 }
 
 impl Arguments {
+    pub fn format(&self) -> Format {
+        match (self.raw, self.json, self.csv) {
+            (true, _, _) => Format::Raw,
+            (_, true, _) => Format::Json,
+            (_, _, true) => Format::Csv,
+            _ => Format::Table,
+        }
+    }
+
     pub fn server_address(&self) -> String {
         self.address
             .clone()
@@ -56,7 +77,7 @@ impl Arguments {
 
 #[cfg(test)]
 mod tests {
-    use super::Arguments;
+    use super::{Arguments, Format};
     use clap::Parser as _;
 
     #[test]
@@ -67,6 +88,8 @@ mod tests {
             host: "localhost".to_owned(),
             port: 9999,
             raw: false,
+            json: false,
+            csv: false,
             no_color: false,
             no_history: false,
             history_file: None,
@@ -84,6 +107,8 @@ mod tests {
             host: "localhost".to_owned(),
             port: 9999,
             raw: false,
+            json: false,
+            csv: false,
             no_color: false,
             no_history: false,
             history_file: None,
@@ -101,6 +126,26 @@ mod tests {
 
         assert_eq!(arguments.server_address(), "localhost:9999");
         assert_eq!(arguments.command, ["PING"]);
+    }
+
+    #[test]
+    fn formats_exclude_each_other() {
+        let parse = |flags: &[&str]| Arguments::try_parse_from([&["nova-cli"], flags].concat());
+        for (flags, format) in [
+            (&[][..], Format::Table),
+            (&["--raw"], Format::Raw),
+            (&["--json"], Format::Json),
+            (&["--csv"], Format::Csv),
+        ] {
+            assert_eq!(parse(flags).unwrap().format(), format);
+        }
+        assert!(parse(&["--json", "--csv"]).is_err());
+    }
+
+    #[test]
+    fn times_before_now_are_not_taken_for_options() {
+        let arguments = Arguments::try_parse_from(["nova-cli", "RANGE", "cpu", "-1h", "now"]);
+        assert_eq!(arguments.unwrap().command, ["RANGE", "cpu", "-1h", "now"]);
     }
 
     #[test]

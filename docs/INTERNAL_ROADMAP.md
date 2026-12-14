@@ -81,6 +81,7 @@ machines, or real users stay open until that evidence exists.
 - [x] `nova-cli` shorthand `-h`/`-p` host and port flags to match common client conventions,
   while keeping `--help` available
 - [x] `nova-cli` completion with the Tab key, hints while typing, and automatic reconnection (N-23)
+- [x] `nova-cli` relative times, output as JSON or CSV, and import and export of files (N-23)
 
 ### Still open from the original slice checklist (see `ROADMAP.md`)
 

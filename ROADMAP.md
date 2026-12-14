@@ -255,7 +255,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset
 - [x] OpenMetrics exposition for Nova internals
-- [ ] Import/export tools for CSV and line-oriented formats
+- [x] Import/export tools for CSV and line-oriented formats
 - [ ] Rust client with connection pooling, batching, retries, and timeouts
 - [ ] Go, Python, Java, and TypeScript clients based on demonstrated demand
 - [ ] Grafana data-source integration

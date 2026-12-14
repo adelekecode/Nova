@@ -102,8 +102,8 @@ network that you trust.**
 
 ## What comes next
 
-1. **A better `nova-cli`.** It completes commands already. Relative times, import and export, live views, and
-   charts in the terminal follow.
+1. **A better `nova-cli`.** It already completes commands, understands times such as `-1h`, and imports and exports
+   files. Live views and charts in the terminal follow.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 

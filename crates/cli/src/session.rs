@@ -1,8 +1,8 @@
 //! Reading commands from a terminal or from a pipe.
 
-use std::{env, io, ops::ControlFlow, path::PathBuf};
+use std::{env, io, path::PathBuf};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::signal::ctrl_c;
 
@@ -11,10 +11,23 @@ use crate::{
     connection::Client,
     doctor::run_doctor_on_connection,
     editor::CommandHelper,
-    output::{OutputMode, colorize, print_response},
+    output::{OutputMode, colorize, is_refused, print_response},
+    syntax::{Beginning, split},
+    times::{now, resolve},
+    transfer::Transfer,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Done,
+    /// The server answered with an error.
+    Refused,
+    /// The user wants to end the session.
+    Quit,
+}
 
 type LineEditor = Editor<CommandHelper, DefaultHistory>;
 
@@ -25,7 +38,7 @@ pub async fn run_repl(
     client: &mut Client,
     output: OutputMode,
     history_path: Option<PathBuf>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Outcome> {
     let mut editor = line_editor(output)?;
     load_history(&mut editor, history_path.as_ref());
 
@@ -54,8 +67,8 @@ pub async fn run_repl(
                     )),
                 };
                 match result {
-                    Ok(ControlFlow::Continue(())) => {}
-                    Ok(ControlFlow::Break(())) => return Ok(()),
+                    Ok(Outcome::Done | Outcome::Refused) => {}
+                    Ok(Outcome::Quit) => return Ok(Outcome::Quit),
                     Err(error) => {
                         println!("{}", colorize(output.color, "31", &format!("{error:#}")));
                     }
@@ -68,26 +81,33 @@ pub async fn run_repl(
             Err(ReadlineError::Signal(_)) => {}
             Err(ReadlineError::Eof) => {
                 println!();
-                return Ok(());
+                return Ok(Outcome::Quit);
             }
             Err(error) => return Err(error).context("failed to read interactive input"),
         }
     }
 }
 
-/// Runs commands from a pipe or a file, and stops at the first without an answer.
-pub async fn run_stdin_commands(client: &mut Client, output: OutputMode) -> anyhow::Result<()> {
+/// Runs commands from a pipe or a file, and stops at the first without an answer. The outcome says
+/// whether any command was refused.
+pub async fn run_stdin_commands(
+    client: &mut Client,
+    output: OutputMode,
+) -> anyhow::Result<Outcome> {
+    let mut outcome = Outcome::Done;
     for (index, line) in io::stdin().lines().enumerate() {
         for command in commands(&line?) {
-            let flow = run_command(client, command, output)
+            let result = run_command(client, command, output)
                 .await
                 .with_context(|| format!("stopped at line {} of the input", index + 1))?;
-            if flow.is_break() {
-                return Ok(());
+            match result {
+                Outcome::Done => {}
+                Outcome::Refused => outcome = Outcome::Refused,
+                Outcome::Quit => return Ok(outcome),
             }
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Runs what was typed, or several lines that were pasted at once. Stops at the first command without
@@ -96,21 +116,21 @@ async fn run_lines(
     client: &mut Client,
     input: &str,
     output: OutputMode,
-) -> anyhow::Result<ControlFlow<()>> {
+) -> anyhow::Result<Outcome> {
     let mut commands = commands(input);
     while let Some(command) = commands.next() {
         let result = run_command(client, command, output).await;
         let left = commands.clone().count();
-        let flow = if result.is_err() && left > 0 {
+        let outcome = if result.is_err() && left > 0 {
             result.with_context(|| format!("stopped at {command}, with {left} more not run"))?
         } else {
             result?
         };
-        if flow.is_break() {
-            return Ok(flow);
+        if outcome == Outcome::Quit {
+            return Ok(outcome);
         }
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(Outcome::Done)
 }
 
 /// Returns the lines that aren't empty.
@@ -118,21 +138,46 @@ fn commands(input: &str) -> impl Iterator<Item = &str> + Clone {
     input.lines().map(str::trim).filter(|line| !line.is_empty())
 }
 
-/// Runs one command and prints the result. Breaks if it ends the session.
-async fn run_command(
+/// Runs one command and prints the result.
+pub async fn run_command(
     client: &mut Client,
     command: &str,
     output: OutputMode,
-) -> anyhow::Result<ControlFlow<()>> {
+) -> anyhow::Result<Outcome> {
     match parse_local_command(command) {
-        Some(LocalCommand::Quit) => return Ok(ControlFlow::Break(())),
+        Some(LocalCommand::Quit) => return Ok(Outcome::Quit),
         Some(LocalCommand::Doctor) => {
             run_doctor_on_connection(client, output).await;
         }
         Some(local) => run_local_command(local, output)?,
-        None => print_response(&client.send(command).await?, output),
+        None => {
+            if let Some(transfer) = parse_transfer(command) {
+                transfer?.run(client, output).await?;
+                return Ok(Outcome::Done);
+            }
+            let response = client.send(&resolve(command, now())).await?;
+            print_response(&response, output);
+            if is_refused(&response) {
+                return Ok(Outcome::Refused);
+            }
+        }
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(Outcome::Done)
+}
+
+fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+    let Beginning {
+        mut words, current, ..
+    } = split(command);
+    words.push(current);
+    let transfer = Transfer::parse(&words, now())?;
+    Some(transfer.and_then(|transfer| {
+        ensure!(
+            !transfer.reads_standard_input(),
+            "the commands come from the standard input themselves, so import a file"
+        );
+        Ok(transfer)
+    }))
 }
 
 fn line_editor(output: OutputMode) -> anyhow::Result<LineEditor> {
@@ -180,14 +225,8 @@ fn save_history(editor: &mut LineEditor, path: Option<&PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlFlow, OutputMode, run_lines};
+    use super::{Outcome, OutputMode, run_lines};
     use crate::connection::tests::{Answers, client_of, received};
-
-    const OUTPUT: OutputMode = OutputMode {
-        color: false,
-        raw: true,
-        terminal: false,
-    };
 
     #[tokio::test]
     async fn pasted_lines_stop_at_the_first_without_an_answer() {
@@ -197,7 +236,7 @@ mod tests {
         let error = run_lines(
             &mut client,
             "WRITE a 1 1\n\nWRITE a 2 2\nWRITE a 3 3\n",
-            OUTPUT,
+            OutputMode::default(),
         )
         .await
         .unwrap_err();
@@ -213,8 +252,8 @@ mod tests {
     #[tokio::test]
     async fn pasted_lines_stop_at_quit() {
         let (mut client, commands) = client_of(&[&["PONG\n"]]).await;
-        let flow = run_lines(&mut client, "PING\nQUIT\nPING", OUTPUT).await;
-        assert_eq!(flow.unwrap(), ControlFlow::Break(()));
+        let flow = run_lines(&mut client, "PING\nQUIT\nPING", OutputMode::default()).await;
+        assert_eq!(flow.unwrap(), Outcome::Quit);
         assert_eq!(received(commands), ["PING"]);
     }
 }

@@ -201,12 +201,130 @@ or split host and port, matching common database-client conventions:
 cargo run -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
 ```
 
-The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, `--raw`, and
-`--no-color`. Piped input is accepted and reuses one connection:
+The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
+input is accepted and reuses one connection:
 
 ```bash
 printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
 ```
+
+### Relative times
+
+Wherever a command takes a time, the CLI also accepts one that is relative to now:
+
+```text
+nova> WRITE cpu.usage now 42.5
+nova> RANGE cpu.usage -1h now
+nova> QUERY cpu.usage -7d now AVG EVERY 1h
+```
+
+- `now` is the current time, `-1h` is an hour ago, and `+5m` is in five minutes. `now-1h` means the same as `-1h`.
+- The units are `ms`, `s`, `m` for minutes, `h`, `d`, `w`, and `y` for 365 days. They can be combined, as in
+  `-1h30m`.
+- The period after `EVERY` can have these units too.
+- A number without a unit is a timestamp in milliseconds, even if it is negative: `-1000` is one second before 1970.
+
+The CLI turns these into milliseconds before it sends the command, with the clock of the computer it runs on.
+The server itself only accepts milliseconds.
+
+### Output for other programs
+
+Answers are shown as tables by default. One of these options changes that:
+
+| Option | Output |
+| --- | --- |
+| `--json` | One line of JSON for each command |
+| `--csv` | CSV with a header |
+| `--raw` | What the server sent, as described above |
+
+```bash
+nova-cli --json QUERY 'cpu{region="lagos"}' -1h now LAST 1
+[{"metric":"cpu","labels":{"host":"web-01","region":"lagos"},"points":[{"timestamp":1700000000000,"value":42.5}]}]
+
+nova-cli --csv RANGE cpu.usage -1h now
+timestamp,value
+1700000000000,42.5
+```
+
+- Numbers can be read back exactly. JSON has no numbers for infinity and for values that aren't a number, so these are
+  the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`.
+- `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO` and
+  `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
+- `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
+  `limit` in CSV, where the first row has no selector and is for all other series.
+- A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
+- The exit status is 1 if the server refused a command, in every format.
+
+Output that doesn't go to a terminal has no colors, and the CLI adds no control characters to it.
+
+### Import and export
+
+`IMPORT` and `EXPORT` move points between files and the server. They are commands of the CLI, and the server only sees
+`BATCH` and `QUERY`.
+
+```text
+IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
+EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+```
+
+```bash
+nova-cli EXPORT cpu.csv 'cpu{region="lagos"}' -30d now
+nova-cli IMPORT cpu.csv
+gunzip --stdout cpu.jsonl.gz | nova-cli IMPORT - AS jsonl
+```
+
+The end of the file's name gives its format: `.csv`, `.jsonl` or `.ndjson`, and `.lp` or `.line`. Any other name
+needs `AS`. The name `-` stands for the standard input or output, which only works outside of the interactive session. Inside
+it, names of files can't contain spaces.
+
+| Format | Content |
+| --- | --- |
+| `csv` | A first line that names the columns, and a line for each point |
+| `jsonl` | JSON Lines, such as `{"metric":"cpu","labels":{"host":"web-01"},"timestamp":1700000000000,"value":42.5}` |
+| `influx` | The line protocol of InfluxDB, for imports only |
+
+**CSV** needs the columns `timestamp`, in milliseconds, and `value`, in any order. The series is given in one of three
+ways:
+
+- A column `series`, such as `cpu{host="web-01"}`. Exports have this form. Its quotes are doubled, as always in CSV.
+- A column `metric`. Every other column is then a label, and empty fields mean that the series doesn't have it.
+- `INTO <series>`, if all points belong to one. This reads what `--csv RANGE` prints.
+
+**InfluxDB's format** has several fields in a line. Each becomes a series of its own:
+
+```text
+cpu,host=web-01 usage=42.5,idle=57.5 1700000000000000000
+```
+
+This gives `cpu.usage{host="web-01"}` and `cpu.idle{host="web-01"}`. A field called `value` gets the name of the
+measurement alone. `true` and `false` become 1 and 0. Fields with text are left out and counted, because Nova stores only
+numbers. Integers above 2<sup>53</sup> are rounded.
+
+Timestamps are nanoseconds unless `PRECISION` says otherwise, and are rounded down to
+milliseconds. If two points of a series fall into the same millisecond, the later line replaces the earlier one. Lines
+without a timestamp get the time at which the import started.
+
+How both behave:
+
+- Numbers stay the same bit for bit, except that all kinds of "not a number" become one.
+- The memory they need doesn't depend on the size of the file.
+- An import stops at the first wrong line and reports its number. Everything before that line is stored. When you have corrected
+  the file, import it again.
+- An import that is interrupted, for example with Ctrl-C, has stored some of the points, and not always those of the first
+  lines. Import the file again to complete it.
+- Importing a file again is safe, because points that are stored already are replaced with themselves. Lines in InfluxDB's
+  format without a timestamp are the exception: they get a new one each time, and are stored again.
+- An import sends several batches at once, over up to 16 connections. A batch has at most 8,192 bytes and takes at most
+  16 KiB in the server's log, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
+  series, the last one counts, as if they had been written one after the other.
+- If the connection is lost during an import, the CLI reports the lines whose points may or may not be stored.
+- Points that are older than their [limit](#retention) are imported and counted like all others, but they have expired
+  already: no query or export returns them, and they are deleted later.
+- An export reads one part after the other. Writes that happen at the same time may be missing. It
+  never replaces an existing file, and a file only gets its name when it is complete.
+- An export covers one metric, because the server can't list its metrics yet.
+
+### Lost connections
 
 If the server was restarted, or closed the connection because nothing was sent for a while, the next command
 connects again by itself. When there is no server, the prompt changes to `not connected>`, and each command
@@ -228,7 +346,9 @@ Connecting fails after 10 seconds. There is no time limit for answers, since a q
 waiting: the interactive session goes on with a new connection, and any other use of the CLI ends. A write may
 then have been carried out or not.
 
-For connection diagnostics, run:
+### Diagnostics
+
+To check the connection, run:
 
 ```bash
 cargo run -p nova-cli -- DOCTOR

@@ -10,6 +10,8 @@ pub const COMMANDS: &[&str] = &[
     "EXPLAIN",
     "RETENTION",
     "INFO",
+    "IMPORT",
+    "EXPORT",
     "HELP",
     "CLEAR",
     "DOCTOR",
@@ -17,19 +19,26 @@ pub const COMMANDS: &[&str] = &[
     "EXIT",
 ];
 
-const FUNCTIONS: &[&str] = &["FIRST", "LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
-const WRITE: &[&str] = &["<series>", "<timestamp-ms>", "<value>"];
-const NEXT_WRITE: &[&str] = &["[<series> <timestamp-ms> <value> ...]"];
-const RANGE: &[&str] = &["<series>", "<start-ms>", "<end-ms>"];
-const QUERY: &[&str] = &["<selector>", "<start-ms>", "<end-ms>", "[<operation>]"];
-const EXPLAIN: &[&str] = &[
-    "QUERY",
-    "<selector>",
-    "<start-ms>",
-    "<end-ms>",
-    "[<operation>]",
+const IMPORT: &[&str] = &[
+    "<file>",
+    "[INTO <series>]",
+    "[PRECISION ns|us|ms|s]",
+    "[AS csv|jsonl|influx]",
 ];
-const EVERY: &[&str] = &["[EVERY <ms>]", GROUPING];
+const EXPORT: &[&str] = &[
+    "<file>",
+    "<selector>",
+    "[<start>",
+    "<end>]",
+    "[AS csv|jsonl]",
+];
+const FUNCTIONS: &[&str] = &["FIRST", "LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
+const WRITE: &[&str] = &["<series>", "<time>", "<value>"];
+const NEXT_WRITE: &[&str] = &["[<series> <time> <value> ...]"];
+const RANGE: &[&str] = &["<series>", "<start>", "<end>"];
+const QUERY: &[&str] = &["<selector>", "<start>", "<end>", "[<operation>]"];
+const EXPLAIN: &[&str] = &["QUERY", "<selector>", "<start>", "<end>", "[<operation>]"];
+const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
 
 /// What can follow the beginning of a command.
@@ -79,6 +88,43 @@ pub fn following(words: &[&str]) -> Following {
             Some(_) => Following::default(),
         },
         "RETENTION" => retention(arguments),
+        "IMPORT" => match arguments {
+            [] => Following::arguments(IMPORT),
+            [.., option] if arguments.len() % 2 == 0 => {
+                match option.to_ascii_uppercase().as_str() {
+                    "INTO" => Following::arguments(&["<series>"]),
+                    "PRECISION" => Following {
+                        keywords: &["NS", "US", "MS", "S"],
+                        arguments: &["ns|us|ms|s"],
+                    },
+                    "AS" => Following {
+                        keywords: &["CSV", "JSONL", "INFLUX"],
+                        arguments: &["csv|jsonl|influx"],
+                    },
+                    _ => Following::default(),
+                }
+            }
+            _ => Following {
+                keywords: &["INTO", "PRECISION", "AS"],
+                arguments: &IMPORT[1..],
+            },
+        },
+        "EXPORT" => match arguments {
+            [_, _, .., option] if option.eq_ignore_ascii_case("AS") => Following {
+                keywords: &["CSV", "JSONL"],
+                arguments: &["csv|jsonl"],
+            },
+            [_, _] => Following {
+                keywords: &["AS"],
+                arguments: &EXPORT[2..],
+            },
+            [_, _, _, _] if !arguments[2].eq_ignore_ascii_case("AS") => Following {
+                keywords: &["AS"],
+                arguments: &EXPORT[4..],
+            },
+            [_, _, _, _, ..] => Following::default(),
+            _ => Following::arguments(&EXPORT[arguments.len()..]),
+        },
         _ => Following::default(),
     }
 }
@@ -127,7 +173,9 @@ fn query(arguments: &[&str]) -> Following {
             keywords: &["EVERY", "BY", "COMBINED"],
             arguments: EVERY,
         },
-        [every] if every.eq_ignore_ascii_case("EVERY") => Following::arguments(&["<ms>", GROUPING]),
+        [every] if every.eq_ignore_ascii_case("EVERY") => {
+            Following::arguments(&["<period>", GROUPING])
+        }
         [every, _] if every.eq_ignore_ascii_case("EVERY") => Following {
             keywords: &["BY", "COMBINED"],
             arguments: &[GROUPING],
@@ -199,20 +247,17 @@ mod tests {
     fn knows_what_each_command_still_needs() {
         for (words, expected) in [
             ("PING", ""),
-            ("write", "<series> <timestamp-ms> <value>"),
+            ("write", "<series> <time> <value>"),
             ("WRITE cpu 1", "<value>"),
             ("WRITE cpu 1 2", ""),
             ("WRITE cpu 1 2 3", ""),
-            ("BATCH", "<series> <timestamp-ms> <value>"),
-            ("BATCH cpu 1 2", "[<series> <timestamp-ms> <value> ...]"),
-            ("BATCH cpu 1 2 cpu", "<timestamp-ms> <value>"),
-            ("RANGE cpu", "<start-ms> <end-ms>"),
-            ("QUERY cpu 1", "<end-ms> [<operation>]"),
-            (
-                "EXPLAIN",
-                "QUERY <selector> <start-ms> <end-ms> [<operation>]",
-            ),
-            ("EXPLAIN query cpu", "<start-ms> <end-ms> [<operation>]"),
+            ("BATCH", "<series> <time> <value>"),
+            ("BATCH cpu 1 2", "[<series> <time> <value> ...]"),
+            ("BATCH cpu 1 2 cpu", "<time> <value>"),
+            ("RANGE cpu", "<start> <end>"),
+            ("QUERY cpu 1", "<end> [<operation>]"),
+            ("EXPLAIN", "QUERY <selector> <start> <end> [<operation>]"),
+            ("EXPLAIN query cpu", "<start> <end> [<operation>]"),
             ("EXPLAIN WRITE", ""),
             ("RETENTION", "[SET <selector> <limit> | REMOVE <selector>]"),
             ("RETENTION set", "<selector> <limit>"),
@@ -220,6 +265,20 @@ mod tests {
             ("RETENTION SET cpu 1d", ""),
             ("RETENTION REMOVE", "<selector>"),
             ("RETENTION REMOVE cpu", ""),
+            ("EXPORT a", "<selector> [<start> <end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu", "[<start> <end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu 1", "<end>] [AS csv|jsonl]"),
+            ("EXPORT a cpu 1 2", "[AS csv|jsonl]"),
+            ("EXPORT a cpu 1 2 AS", "csv|jsonl"),
+            ("EXPORT a cpu as", "csv|jsonl"),
+            ("EXPORT a cpu as csv", ""),
+            (
+                "IMPORT",
+                "<file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]",
+            ),
+            ("IMPORT a into", "<series>"),
+            ("IMPORT a into cpu as", "csv|jsonl|influx"),
+            ("IMPORT a precision", "ns|us|ms|s"),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
@@ -235,10 +294,10 @@ mod tests {
             (" FIRST", "<count>", ""),
             (
                 " avg",
-                "[EVERY <ms>] [BY <label>,... | COMBINED]",
+                "[EVERY <period>] [BY <label>,... | COMBINED]",
                 "EVERY BY COMBINED",
             ),
-            (" AVG every", "<ms> [BY <label>,... | COMBINED]", ""),
+            (" AVG every", "<period> [BY <label>,... | COMBINED]", ""),
             (
                 " AVG EVERY 60000",
                 "[BY <label>,... | COMBINED]",
