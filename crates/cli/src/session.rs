@@ -16,6 +16,7 @@ use crate::{
     syntax::{Beginning, split},
     times::{now, resolve},
     transfer::Transfer,
+    view::View,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -160,6 +161,10 @@ pub async fn run_command(
                 transfer?.run(client, output).await?;
                 return Ok(Outcome::Done);
             }
+            if let Some(view) = View::parse(&words_of(command), now()) {
+                view?.run(client, output).await?;
+                return Ok(Outcome::Done);
+            }
             let response = client.send(&resolve(command, now())).await?;
             print_response(&response, output);
             if is_refused(&response) {
@@ -204,12 +209,17 @@ async fn authenticate(
     })
 }
 
-fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+/// Splits a command like the server does.
+fn words_of(command: &str) -> Vec<&str> {
     let Beginning {
         mut words, current, ..
     } = split(command);
     words.push(current);
-    let transfer = Transfer::parse(&words, now())?;
+    words
+}
+
+fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+    let transfer = Transfer::parse(&words_of(command), now())?;
     Some(transfer.and_then(|transfer| {
         ensure!(
             !transfer.reads_standard_input(),

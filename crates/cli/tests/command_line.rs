@@ -108,3 +108,49 @@ fn other_programs_can_read_the_output() {
     }
     server.stop();
 }
+
+#[test]
+fn charts_and_measurements_work_without_a_terminal() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path(), "127.0.0.1:0".parse().unwrap());
+    let run = |arguments: &[&str]| {
+        let result = nova_cli(server.address).args(arguments).output().unwrap();
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(!output.contains(|c: char| c.is_control() && c != '\n'));
+        let error = String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), output, error)
+    };
+    run(&[
+        "BATCH", "cpu", "0", "1", "cpu", "500", "90", "cpu", "999", "2.5",
+    ]);
+
+    let (status, chart, _) = run(&["CHART", "cpu", "0", "1000"]);
+    assert_eq!(status, Some(0));
+    assert!(
+        chart.starts_with("cpu  last 2.5, lowest 1, highest 90\n"),
+        "{chart}"
+    );
+    assert!(chart.contains("1970-01-01 00:00:01 UTC\n"), "{chart}");
+    let (status, chart, _) = run(&["CHART", "cpu", "0", "1000", "COUNT", "EVERY", "1s"]);
+    assert_eq!(status, Some(0));
+    assert!(chart.contains("last 3, lowest 3, highest 3\n"), "{chart}");
+    let (status, _, error) = run(&["CHART", "cpu", "0", "1000", "MEDIAN"]);
+    assert_eq!(status, Some(1));
+    assert!(error.contains("INVALID_OPERATION"), "{error}");
+
+    for view in ["LIVE cpu", "TOP"] {
+        let (status, output, error) = run(&view.split(' ').collect::<Vec<_>>());
+        assert_eq!((status, output.as_str()), (Some(1), ""), "{view}");
+        assert!(error.contains("needs a terminal"), "{error}");
+    }
+
+    let (status, latency, _) = run(&["--json", "LATENCY", "100ms"]);
+    assert_eq!(status, Some(0));
+    let latency: serde_json::Value = serde_json::from_str(&latency).unwrap();
+    assert!(latency["answers"].as_u64() > Some(0), "{latency}");
+    assert!(
+        latency["max_us"].as_u64() >= latency["min_us"].as_u64(),
+        "{latency}"
+    );
+    server.stop();
+}

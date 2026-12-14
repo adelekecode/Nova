@@ -12,6 +12,7 @@ mod session;
 mod syntax;
 mod times;
 mod transfer;
+mod view;
 
 use std::{
     env,
@@ -32,6 +33,7 @@ use crate::{
     session::{Outcome, history_path, run_command, run_repl, run_stdin_commands},
     times::now,
     transfer::Transfer,
+    view::View,
 };
 
 #[tokio::main]
@@ -104,6 +106,9 @@ async fn main() -> anyhow::Result<ExitCode> {
         // These words can contain spaces, unlike those of commands that are typed here.
         if let Some(transfer) = Transfer::parse(&words, now()) {
             transfer?.run(&mut client, output).await?;
+            Ok(Outcome::Done)
+        } else if let Some(view) = View::parse(&words, now()) {
+            view?.run(&mut client, output).await?;
             Ok(Outcome::Done)
         } else {
             run_command(&mut client, &words.join(" "), output).await
