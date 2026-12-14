@@ -77,8 +77,8 @@ work should be planned.
    Prometheus for example, have to be split and are then not stored as one unit.
 3. **Log records don't say when they were written.** Restoring a database to a point in time isn't possible until
    they do.
-4. **Series IDs change at each restart.** The index can be saved to a file, but the engine never does that.
-   Nothing stored, and nothing sent to a replica, can use an ID until N-35.
+4. **Series IDs change at each restart.** Nothing stored, and nothing sent to a replica, can use an ID.
+   [RFC 0025](rfcs/0025-store-the-index.md) explains why it stays this way.
 5. **A setting is declared once,** in `crates/server/src/config.rs`. Everything else about it follows from that.
 
 ## 2. Issues
@@ -114,10 +114,10 @@ an RFC and several pull requests.
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**begun**) | 3 | Large | N-14, N-31 |
 | [N-34](#n-34-faster-reads) | Faster reads | 4 | Medium | N-33 |
-| [N-35](#n-35-store-the-index) | Store the index | 2 | Large | N-19 |
+| [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
-| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-35, N-37 |
+| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-37 |
 | [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream | 2 | Large | N-19, N-26 |
@@ -769,6 +769,10 @@ if it is measured and written down.
 
 ### N-35: Store the index
 
+**Done on 15 December 2026: the index isn't stored.** It was measured, and a start became slower with it.
+[RFC 0025](rfcs/0025-store-the-index.md) has the numbers and what would change this. The rest of this section is the
+plan as it was.
+
 **Goal:** A series keeps its number for good, and a restart with many series is fast.
 
 **Closes:**
@@ -863,7 +867,7 @@ isn't what limits writes. Only a measurement that shows otherwise should change 
 **Changes:** New policy and guide in `docs/`, a `nova-server migrate` command, `crates/storage`, golden files, and
 CI.
 
-**Needs first:** N-33 and N-35, which change formats, and N-37.
+**Needs first:** N-33, which changes a format, and N-37.
 
 **Done when:**
 
@@ -1161,10 +1165,9 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | N-28 Prometheus | N-27, and longer names |
 | N-30 Grafana | N-29 |
 | N-34 faster reads | N-33 |
-| N-35 store the index | Nothing any more, but it changes the same files as N-33 and N-26, so it comes after them |
 | N-36 preview and record | N-18, N-26 |
 | N-37 protocol versions | N-27 |
-| N-38 upgrades | N-33, N-35, N-37 |
+| N-38 upgrades | N-33, N-37 |
 | N-39 failures on purpose, the rest of N-40 | N-26, N-38 |
 | N-41 replication stream | N-26, and decision 6 |
 | N-42, N-43, N-44, N-45 replicas and failover | N-41, one after the other. N-42 also needs the encryption of N-18 |
@@ -1174,7 +1177,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 
 | Lane | Order |
 | --- | --- |
-| Engine | N-33 and longer names, N-26, N-22, N-35, N-42, N-44, N-46 |
+| Engine | N-33 and longer names, N-26, N-22, N-42, N-44, N-46 |
 | Server | N-27, the rest of N-18, N-29, N-28, N-37, N-36, N-43 |
 
 This follows what Nova's users would miss first. What the first users report can change it.
@@ -1197,8 +1200,7 @@ This follows what Nova's users would miss first. What the first users report can
 | 3 | N-33, and longer names | Segments, version 2, and how long names can be |
 | 4 | N-26 | Nothing for complete backups. The time in log records comes with restoring to a moment |
 | 5 | N-22 | Stored rollup rules |
-| 6 | N-35 | The index file, listed in the manifest |
-| 7 | N-46 | The location of segments in the manifest |
+| 6 | N-46 | The location of segments in the manifest |
 
 **On the shared machine,** every build and test waits for the same lock. GitHub runs the full checks. Nobody leaves
 a server running.
