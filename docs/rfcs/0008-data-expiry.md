@@ -66,19 +66,22 @@ The second condition has two consequences. If nothing is written to the database
 hidden but their files remain. And one point with a timestamp in the far future makes it useless, so only the
 first one protects then.
 
-Raising a limit, or removing a rule, makes every point visible again that wasn't deleted yet.
+Raising a limit, or removing a rule, makes every point visible again that wasn't deleted yet. Points that the new
+limit keeps are never deleted after the command returned: right before files are replaced, the limits and the clock
+are checked again, and a result that relied on old ones is thrown away. A change of a rule waits for that moment.
 
 ## How points are deleted
 
 The background thread that moves points to disk looks for expired ones every minute:
 
-1. **A segment in which every point has expired** is removed from the manifest, and its file is deleted. This
-   reads nothing, and works for damaged files too.
+1. **Segments in which every point has expired** are removed from the manifest, all in one step, and their files
+   are deleted. This reads nothing, and works for damaged files and on a full disk too.
 2. **A segment in which some have expired** is written again without them. This costs disk traffic, so it
    happens if at least half of it has expired, or if any point has been expired for 24 hours.
 3. **Merges** leave expired points out, since they write every point anyway.
 
-Segments of any size are covered, including those that are too large to be merged. Disk space is therefore
+If one segment can't be written again, the others still are. Moving points from memory to disk goes first, also in
+between. Segments of any size are covered, including those that are too large to be merged. Disk space is therefore
 freed at most 24 hours, the delay, and a few minutes after points expire. If expired points are a large share,
 it is minutes. Points in memory are moved to disk after 24 hours if anything can expire, so that they are
 covered too.
@@ -93,13 +96,13 @@ Databases often write tombstones, which say that older values are gone. Nova doe
 removes values in order. If a point was written twice, two segments can hold different values, and reads use the
 newer one. If that one were deleted first and the limit raised later, the older value would be back, although it
 had been replaced. So before anything is removed from a segment, the same time of the same series is removed
-from every older segment. If an older one is damaged and can't be written again, the newer one waits, until
+from every older segment, or in the same step. If an older one is damaged and can't be written again, the newer one waits, until
 everything in the damaged one has expired.
 
 ### Series
 
 A series without any points leaves the index, and no longer counts towards the limits. A series to which a write
-is being stored stays.
+is being stored stays, and leaves if that write fails.
 
 ## Stored rules
 
@@ -112,7 +115,8 @@ The file `RULES` in the data directory, with numbers in little-endian order:
 | End | CRC-32 of all rules as a `u32` |
 
 Every change writes a new file and swaps it in. Without the file, there are no rules. If it is damaged, the server
-doesn't start, because guessing a rule could delete data. Other kinds of rules, such as for rollups, can be added
+doesn't start, because guessing a rule could delete data. A file that is missing can't be noticed, so a backup has to
+include it. Other kinds of rules, such as for rollups, can be added
 with a new version.
 
 The default limit isn't stored, so it is whatever the server was started with.
@@ -127,6 +131,8 @@ The default limit isn't stored, so it is whatever the server was started with.
 | A limit is too short by mistake | Points are hidden. Raising it within the delay loses nothing |
 | `retention` is missing at a restart | Points that still exist are visible again, and nothing expires except by rules |
 | The disk is full | Whole segments can be deleted. Writing one again fails, and is tried again later. `nova_failing{task="merge"}` is 1 |
+| `RULES` is lost | Only the default limit applies. Points that a rule kept for longer are deleted after the delay |
+| A change of a rule can't be stored | The command fails, and the earlier rules stay. If even that can't be made certain, either may be found after a restart |
 | A segment is damaged | It can't be written again, and is deleted once every point in it has expired |
 
 ## Compatibility
@@ -157,7 +163,26 @@ every value. Passwords are issue N-18. The limits on rules and on regular expres
 - Four threads write to series that expire between their writes.
 - A real server deletes points with its own clock.
 - `RULES` has a fuzz target, and random round trips with damage.
-- Expiry was broken on purpose in 17 ways, to see whether a test notices.
+- Limits and the clock are changed while points are being removed, writes fail while their series expires, and the
+  disk is full for everything but deleting.
+- Expiry was broken on purpose in 28 ways, to see whether a test notices.
+
+## Measurements
+
+On an Apple laptop with other programs running, so these are rough. Four clients wrote batches of 10 points for 8
+seconds, while 9 of 12 million points expired in four segments of which each had some to keep.
+
+| Durability `group` | Points per second | 99 % of writes within | Longest write |
+| --- | ---: | ---: | ---: |
+| Nothing expires, two runs | 4,065 and 4,000 | 13 and 17 ms | 33 and 49 ms |
+| 9 million points are removed, two runs | 4,011 and 4,010 | 16 and 20 ms | 25 and 24 ms |
+
+Removing them took about a second, and the database shrank from 84 to 22 MiB. With `unsafe`, where writes don't wait
+for the disk, runs of the same kind differed by more than the two kinds did, so no effect could be seen.
+
+Many series that expire at once do cause a pause. The index is cleaned up in one go, and writes and reads wait for
+that: in a separate test with 400,000 series, up to 166 ms, and the slowest write took 256 to 387 ms. Expect two to
+three times as much with a million.
 
 ## Alternatives
 
@@ -171,4 +196,7 @@ every value. Passwords are issue N-18. The limits on rules and on regular expres
 
 ## Open questions
 
-- Whether a large index should be cleaned up in smaller steps. See the measurements.
+- How a large index can be cleaned up in smaller steps. Issue N-20 already has to shorten what writes wait for in the
+  index, so it belongs there.
+- Whether the manifest should record that `RULES` has to exist, so that a lost file is noticed. That needs a new
+  version of the manifest, which deleting points (N-19) may need too.

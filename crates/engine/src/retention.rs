@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -80,6 +80,13 @@ impl Rules {
         Ok(prepared)
     }
 
+    /// Returns whether finding the limits of many series of a metric can take long.
+    fn has_conditions(&self, metric: &MetricName) -> bool {
+        let rules = self.by_metric.get(metric).into_iter().flatten();
+        let mut conditions = rules.map(|(matcher, _)| &matcher.selector().matchers);
+        conditions.any(|matchers| !matchers.is_empty())
+    }
+
     /// Returns how long the points of a series are kept.
     fn of(&self, key: &SeriesKey) -> Retention {
         let rules = self.by_metric.get(&key.metric).into_iter().flatten();
@@ -142,30 +149,42 @@ impl SharedRules {
         Arc::clone(&current.unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Prevents any change of the rules while the result is kept.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.change.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Changes the list of rules, on disk first. Nothing changes if `change` returns false.
     pub fn change(
         &self,
         directory: &Path,
         change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
     ) -> Result<bool, EngineError> {
-        let _changing = self.change.lock().unwrap_or_else(PoisonError::into_inner);
+        let _changing = self.hold();
         let before = self.get();
         let mut rules = before.list();
         if !change(&mut rules) {
             return Ok(false);
         }
-        let stored: Vec<_> = rules
-            .iter()
-            .map(|rule| StoredRule {
-                selector: rule.selector.to_string(),
-                retention_ms: rule.retention.millis().map_or(0, std::num::NonZero::get),
-            })
-            .collect();
+        let stored = to_stored(&rules);
         let rules = Arc::new(Rules::new(before.default, rules)?);
-        store_rules(directory, &stored)?;
+        if let Err(error) = store_rules(directory, &stored) {
+            // The new file can be in place although it isn't certain to stay. Without this, rules that
+            // were refused could apply after a restart.
+            let _ = store_rules(directory, &to_stored(&before.list()));
+            return Err(error.into());
+        }
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
         Ok(true)
     }
+}
+
+fn to_stored(rules: &[RetentionRule]) -> Vec<StoredRule> {
+    let stored = |rule: &RetentionRule| StoredRule {
+        selector: rule.selector.to_string(),
+        retention_ms: rule.retention.millis().map_or(0, std::num::NonZero::get),
+    };
+    rules.iter().map(stored).collect()
 }
 
 /// Where the points to keep start for every series, at one moment.
@@ -183,6 +202,17 @@ impl Cutoffs {
     /// Returns the first timestamp of a series that has not expired.
     pub fn of(&self, key: &SeriesKey) -> i64 {
         self.rules.of(key).cutoff(self.now)
+    }
+
+    /// Returns whether calculating this for many series of a metric can take long.
+    pub fn is_costly_for(&self, metric: &MetricName) -> bool {
+        self.rules.has_conditions(metric)
+    }
+
+    /// Returns whether everything that has expired according to `earlier` still has, because neither the
+    /// rules nor the clock were changed in between.
+    pub fn confirm(&self, earlier: &Self) -> bool {
+        Arc::ptr_eq(&self.rules, &earlier.rules) && self.now >= earlier.now
     }
 
     /// Returns a timestamp from which no point of any series has expired.

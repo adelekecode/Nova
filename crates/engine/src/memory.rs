@@ -121,6 +121,19 @@ impl Memory {
         self.storing.clear();
     }
 
+    /// Removes those of some series from the index that have no points, for example because a write to
+    /// them failed.
+    pub fn forget_unused(&mut self, series: impl IntoIterator<Item = SeriesId>) {
+        for id in series {
+            let Some(key) = self.index.shared_key(id) else {
+                continue;
+            };
+            if !self.disk.iter().any(|segment| segment.get(&key).is_some()) {
+                self.remove_unused(&[&key]);
+            }
+        }
+    }
+
     /// Removes those of some series from the index that have no points in memory. The caller has made
     /// sure that they have none on disk. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
@@ -206,30 +219,31 @@ impl Memory {
         Arc::make_mut(&mut self.disk).push(segment);
     }
 
-    /// Replaces segments on disk that follow each other with the one they were merged into, if that has
-    /// any points.
+    /// Replaces segments on disk that follow each other with the one they were merged into. Without one,
+    /// the segments are removed, and don't have to follow each other. Does nothing a second time.
     pub fn replace_disk_segments(
         &mut self,
         replaced: &[Arc<DiskSegment>],
         merged: Option<Arc<DiskSegment>>,
     ) {
-        let is_first = |segment| {
-            replaced
-                .first()
-                .is_some_and(|first| Arc::ptr_eq(first, segment))
-        };
-        let Some(start) = self.disk.iter().position(is_first) else {
-            return;
-        };
-        for segment in replaced {
+        let replaced: HashSet<_> = replaced.iter().map(Arc::as_ptr).collect();
+        let mut merged = merged;
+        let mut disk = Vec::with_capacity(self.disk.len());
+        for segment in self.disk.iter() {
+            if !replaced.contains(&Arc::as_ptr(segment)) {
+                disk.push(Arc::clone(segment));
+                continue;
+            }
             self.disk_points -= usize::try_from(segment.points()).unwrap_or(usize::MAX);
             self.disk_index_bytes -= segment.index_bytes();
+            // It takes the place of the first one.
+            if let Some(merged) = merged.take() {
+                self.disk_points += usize::try_from(merged.points()).unwrap_or(usize::MAX);
+                self.disk_index_bytes += merged.index_bytes();
+                disk.push(merged);
+            }
         }
-        if let Some(segment) = &merged {
-            self.disk_points += usize::try_from(segment.points()).unwrap_or(usize::MAX);
-            self.disk_index_bytes += segment.index_bytes();
-        }
-        Arc::make_mut(&mut self.disk).splice(start..start + replaced.len(), merged);
+        self.disk = Arc::new(disk);
     }
 
     /// Returns the segments on disk, oldest first.
