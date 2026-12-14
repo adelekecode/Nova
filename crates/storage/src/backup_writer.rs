@@ -1,0 +1,367 @@
+//! Writes the directory of a backup, which has its name only once everything in it is complete and durable.
+
+use std::{
+    collections::HashSet,
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
+    io, mem,
+    path::{Path, PathBuf},
+};
+
+use nova_types::SeriesKey;
+use nova_wal::sync;
+
+use crate::{
+    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Segment, StorageError,
+    StoredDeletion, StoredDescription, StoredRule,
+    backup::{self, SEGMENTS_DIRECTORY},
+    copy_segment, deletions, descriptions,
+    files::{TEMPORARY_SUFFIX, sync_parent},
+    manifest::{self, Manifest, RequiredFiles},
+    rules, store, store_deletions, store_no_descriptions, store_rules,
+};
+
+/// Ends the name of a directory that is not a complete backup.
+const PARTIAL_SUFFIX: &str = ".partial";
+/// Whoever writes a backup has a lock on this file. Its name can't be that of a backup.
+const LOCK_FILE_NAME: &str = ".lock";
+
+/// What a backup says about the database, besides its files.
+#[derive(Clone, Debug)]
+pub struct BackupState {
+    /// See [`Backup::timestamp`].
+    pub timestamp: i64,
+    /// See [`Backup::retention_ms`].
+    pub retention_ms: u64,
+    /// See [`Backup::version`].
+    pub version: String,
+    /// The generation of the store, see [`SegmentStore::generation`](crate::SegmentStore::generation).
+    pub generation: u64,
+    /// The log after all that the segments replace, see
+    /// [`SegmentStore::first_log`](crate::SegmentStore::first_log).
+    pub first_log: u64,
+    /// The numbers of all segments in their order, see
+    /// [`SegmentStore::numbers`](crate::SegmentStore::numbers).
+    pub segments: Vec<u64>,
+    /// The files without which the database must not be opened, see
+    /// [`SegmentStore::required_files`](crate::SegmentStore::required_files).
+    pub required: RequiredFiles,
+}
+
+/// A backup that is being written. Dropping it removes everything that was written.
+#[derive(Debug)]
+pub struct BackupWriter {
+    path: PathBuf,
+    partial: PathBuf,
+    files: Vec<BackupEntry>,
+    points: u64,
+    descriptions: Option<DescriptionFile>,
+    leftovers: Vec<PathBuf>,
+    is_renamed: bool,
+    /// Released last, so that nobody else finds the directory before it is removed.
+    _lock: File,
+}
+
+impl BackupWriter {
+    /// Starts a backup with a name in the directory of all backups, and removes what interrupted ones left there.
+    ///
+    /// The directory of all backups has to exist. If it is missing, its disk is probably not mounted, and a new one
+    /// would be on the wrong disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if the name isn't allowed, [`StorageError::BackupRunning`] if another
+    /// backup is being written, [`StorageError::BackupExists`] if there is one with this name, or another error if
+    /// nothing can be created.
+    pub fn start(directory: &Path, name: &str) -> Result<Self, StorageError> {
+        check_name(name)?;
+        let lock = lock(directory)?;
+        let leftovers = remove_leftovers(directory)?;
+        let path = directory.join(name);
+        let exists = path
+            .try_exists()
+            .map_err(|error| StorageError::io(&path, error))?;
+        if exists {
+            return Err(StorageError::BackupExists(path));
+        }
+        let partial = directory.join(format!("{name}{PARTIAL_SUFFIX}"));
+        let builder = &mut DirBuilder::new();
+        // It has everything that is in the database.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+        builder
+            .create(&partial)
+            .map_err(|error| StorageError::io(&partial, error))?;
+        let writer = Self {
+            path,
+            partial,
+            files: Vec::new(),
+            points: 0,
+            descriptions: None,
+            leftovers,
+            is_renamed: false,
+            _lock: lock,
+        };
+        let segments = writer.partial.join(SEGMENTS_DIRECTORY);
+        builder
+            .create(&segments)
+            .map_err(|error| StorageError::io(&segments, error))?;
+        Ok(writer)
+    }
+
+    /// Returns directories of interrupted backups that could not be removed, or that have files which are not from
+    /// Nova.
+    #[must_use]
+    pub fn leftovers(&self) -> &[PathBuf] {
+        &self.leftovers
+    }
+
+    /// Copies a segment as [`copy_segment`] does. The result is `None` if `go_on` said so, and the backup can only be
+    /// dropped then.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`copy_segment`].
+    pub fn add_segment(
+        &mut self,
+        segment: &Segment,
+        keep_from: impl Fn(&SeriesKey) -> i64,
+        go_on: impl FnMut(u64) -> bool,
+    ) -> Result<Option<CopiedSegment>, StorageError> {
+        let copied = copy_segment(segment, &self.partial, keep_from, go_on)?;
+        if let Some(copied) = &copied {
+            self.files.push(copied.entry.clone());
+            self.points += segment.points();
+        }
+        Ok(copied)
+    }
+
+    /// Stores the limits that operators have set. A database that requires its file of limits needs this even if there
+    /// are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they can't be written.
+    pub fn add_rules(&mut self, rules: &[StoredRule]) -> Result<(), StorageError> {
+        store_rules(&self.partial, rules)?;
+        self.list(BackupFile::Rules)
+    }
+
+    /// Stores the deletions that still apply to points in the segments. A database that requires its file of deletions
+    /// needs this even if there are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they can't be written.
+    pub fn add_deletions(&mut self, deletions: &[StoredDeletion]) -> Result<(), StorageError> {
+        store_deletions(&self.partial, deletions)?;
+        self.list(BackupFile::Deletions)
+    }
+
+    /// Stores descriptions of series, after those of earlier calls. A database that requires its file of descriptions
+    /// needs this even if there are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they can't be written. The backup can only be dropped then.
+    pub fn add_descriptions(
+        &mut self,
+        mut descriptions: &[StoredDescription],
+    ) -> Result<(), StorageError> {
+        let file = match &mut self.descriptions {
+            Some(file) => file,
+            none => {
+                store_no_descriptions(&self.partial)?;
+                none.insert(DescriptionFile::open(&self.partial)?.0)
+            }
+        };
+        while !descriptions.is_empty() {
+            let count = file.add(descriptions)?;
+            descriptions = &descriptions[count..];
+        }
+        Ok(())
+    }
+
+    /// Writes the manifest and the list of files, and gives the directory its name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segments in `state` are not those that were added, if a required file was not added,
+    /// or if something can't be written. There is no backup then, unless only the last step failed: it is complete
+    /// then, but might not survive a loss of power.
+    pub fn finish(mut self, state: BackupState) -> Result<Backup, StorageError> {
+        let added = self.files.iter().filter_map(|entry| match entry.file {
+            BackupFile::Segment(number) => Some(number),
+            _ => None,
+        });
+        let added: HashSet<_> = added.collect();
+        if added != state.segments.iter().copied().collect() {
+            return Err(StorageError::InvalidInput(
+                "the backup has other segments than the database",
+            ));
+        }
+        if self.descriptions.take().is_some() {
+            self.list(BackupFile::Descriptions)?;
+        }
+        if !backup::has_all(&self.files, state.required) {
+            return Err(StorageError::InvalidInput(
+                "the backup lacks a file that the database requires",
+            ));
+        }
+        let manifest = Manifest {
+            generation: state.generation,
+            first_log: state.first_log,
+            segments: state.segments,
+            required: state.required,
+        };
+        manifest.store(&self.partial.join(SEGMENTS_DIRECTORY))?;
+        self.list(BackupFile::Manifest)?;
+        let backup = Backup {
+            timestamp: state.timestamp,
+            retention_ms: state.retention_ms,
+            version: state.version,
+            points: self.points,
+            files: mem::take(&mut self.files),
+        };
+        // This also makes the name of the directory with the segments durable.
+        backup.store(&self.partial)?;
+        fs::rename(&self.partial, &self.path)
+            .map_err(|error| StorageError::io(&self.partial, error))?;
+        self.is_renamed = true;
+        sync_parent(&self.path)?;
+        Ok(backup)
+    }
+
+    /// Adds a file that is complete to the list.
+    fn list(&mut self, file: BackupFile) -> Result<(), StorageError> {
+        let path = file.path(&self.partial);
+        let contents = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
+        self.files.push(BackupEntry {
+            file,
+            bytes: contents.len() as u64,
+            checksum: crc32fast::hash(&contents),
+            damaged_blocks: 0,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for BackupWriter {
+    fn drop(&mut self) {
+        if !self.is_renamed {
+            // Windows can't remove files that are open.
+            self.descriptions = None;
+            // Otherwise, the next backup does this.
+            let _ = remove_partial(&self.partial);
+        }
+    }
+}
+
+/// Returns an error unless this can be the name of a backup. It must not lead to another directory, or look like the
+/// name of something else here.
+fn check_name(name: &str) -> Result<(), StorageError> {
+    let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    let partial = PARTIAL_SUFFIX.as_bytes();
+    // Some file systems don't distinguish upper and lower case.
+    let is_partial = name
+        .as_bytes()
+        .last_chunk::<{ PARTIAL_SUFFIX.len() }>()
+        .is_some_and(|end| end.eq_ignore_ascii_case(partial));
+    if name.is_empty() || !name.bytes().all(is_allowed) || name.starts_with('.') || is_partial {
+        return Err(StorageError::InvalidInput(
+            "the name of a backup can have letters, digits, `-`, `_`, and `.`, but can't start with a dot or end \
+             with `.partial`",
+        ));
+    }
+    Ok(())
+}
+
+/// The system releases the lock when the file is closed, also after a crash.
+fn lock(directory: &Path) -> Result<File, StorageError> {
+    let path = directory.join(LOCK_FILE_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| StorageError::io(&path, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StorageError::BackupRunning(directory.to_owned())),
+        Err(TryLockError::Error(error)) => Err(StorageError::io(&path, error)),
+    }
+}
+
+/// Removes the directories of interrupted backups, and returns those that stay.
+fn remove_leftovers(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let read_error = |error| StorageError::io(directory, error);
+    let mut kept = Vec::new();
+    for entry in fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name();
+        let is_partial = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(PARTIAL_SUFFIX))
+            .is_some_and(|name| check_name(name).is_ok());
+        // Links are never followed.
+        let is_directory = entry.file_type().map_err(read_error)?.is_dir();
+        if is_partial && is_directory && !matches!(remove_partial(&entry.path()), Ok(true)) {
+            kept.push(entry.path());
+        }
+    }
+    Ok(kept)
+}
+
+/// Removes the directory of a backup that isn't complete. If it has anything that isn't from Nova, nothing is removed,
+/// and the result is `false`.
+fn remove_partial(partial: &Path) -> io::Result<bool> {
+    let segments = partial.join(SEGMENTS_DIRECTORY);
+    let mut files = Vec::new();
+    let mut has_segments = false;
+    for entry in fs::read_dir(partial)? {
+        let entry = entry?;
+        if entry.file_name() == SEGMENTS_DIRECTORY && entry.file_type()?.is_dir() {
+            has_segments = true;
+        } else if is_file_of(&entry, |name| {
+            let others = [
+                rules::FILE_NAME,
+                deletions::FILE_NAME,
+                descriptions::FILE_NAME,
+            ];
+            name == backup::FILE_NAME || others.contains(&name)
+        })? {
+            files.push(entry.path());
+        } else {
+            return Ok(false);
+        }
+    }
+    if has_segments {
+        for entry in fs::read_dir(&segments)? {
+            let entry = entry?;
+            let is_ours = |name: &str| {
+                name == manifest::FILE_NAME || store::parse_segment_name(name).is_some()
+            };
+            if !is_file_of(&entry, is_ours)? {
+                return Ok(false);
+            }
+            files.push(entry.path());
+        }
+    }
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    if has_segments {
+        fs::remove_dir(segments)?;
+    }
+    fs::remove_dir(partial)?;
+    sync::parent(partial)?;
+    Ok(true)
+}
+
+/// Returns whether a file has a name that Nova uses, or had before it was complete.
+fn is_file_of(entry: &fs::DirEntry, is_ours: impl Fn(&str) -> bool) -> io::Result<bool> {
+    let name = entry.file_name();
+    let is_ours = name
+        .to_str()
+        .is_some_and(|name| is_ours(name.strip_suffix(TEMPORARY_SUFFIX).unwrap_or(name)));
+    Ok(is_ours && entry.file_type()?.is_file())
+}

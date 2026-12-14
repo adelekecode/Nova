@@ -132,6 +132,12 @@ impl SegmentStore {
         &self.segments
     }
 
+    /// Returns the numbers of the live segments, in the same order. The names of their files have them.
+    #[must_use]
+    pub fn numbers(&self) -> &[u64] {
+        &self.manifest.segments
+    }
+
     /// Returns the number of the first log that has to be replayed. Everything in the logs before
     /// it is in the live segments.
     #[must_use]

@@ -7,6 +7,7 @@
 
 mod backup;
 mod backup_check;
+mod backup_writer;
 mod deletions;
 mod descriptions;
 mod error;
@@ -24,6 +25,7 @@ mod store;
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
+pub use backup_writer::{BackupState, BackupWriter};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
 };

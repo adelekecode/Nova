@@ -49,6 +49,12 @@ pub enum StorageError {
     /// A directory has no file `BACKUP`, so it is no backup, or not a complete one.
     #[error("{} is not a complete backup, because it has no file BACKUP", .0.display())]
     NoBackup(PathBuf),
+    /// There is a backup with this name.
+    #[error("{} exists already; backups are never replaced", .0.display())]
+    BackupExists(PathBuf),
+    /// Another backup is being written to this directory.
+    #[error("another backup is being written to {}", .0.display())]
+    BackupRunning(PathBuf),
     /// The caller passed something that cannot be stored.
     #[error("invalid input: {0}")]
     InvalidInput(&'static str),
@@ -67,6 +73,8 @@ impl StorageError {
             Self::MissingSegment(_) => "MISSING_SEGMENT",
             Self::MissingManifest(_) => "MISSING_MANIFEST",
             Self::NoBackup(_) => "NO_BACKUP",
+            Self::BackupExists(_) => "BACKUP_EXISTS",
+            Self::BackupRunning(_) => "BACKUP_RUNNING",
             Self::InvalidInput(_) => "INVALID_INPUT",
         }
     }
