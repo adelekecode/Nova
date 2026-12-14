@@ -6,11 +6,12 @@ use nova_types::{Point, SeriesKey};
 
 use crate::{
     Aggregation, Cancellation, Clock, Explain, Incomplete, Limits, Operation, Query, QueryError,
-    Source,
+    Selection, Source, Summaries, TimeRange,
     aggregate::{Partial, Summary},
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece},
+    summarize::{summarize, whole_periods},
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
@@ -128,6 +129,26 @@ impl<'a> Execution<'a> {
     pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
         run(query, source, self.limits, self.budget)
     }
+
+    /// Computes every function that can be combined, for whole periods of `width` milliseconds and in one
+    /// pass over the points.
+    ///
+    /// This covers every period that has a timestamp in `touched`, and each from its start to its end. So no
+    /// result is ever about only a part of a period. Periods without points don't appear.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the width isn't positive, and otherwise the same errors as [`execute`].
+    pub fn summarize<S: Source>(
+        self,
+        selection: impl Into<Selection>,
+        touched: TimeRange,
+        width: i64,
+        source: &S,
+    ) -> Result<Summaries, QueryError> {
+        let query = whole_periods(selection.into(), touched, width)?;
+        summarize(&query, source, self.limits, self.budget)
+    }
 }
 
 /// Runs a query to completion on the current thread.
@@ -152,6 +173,29 @@ fn run<S: Source>(
     limits: &Limits,
     mut budget: Budget,
 ) -> Result<QueryResult, QueryError> {
+    let found = find(query, source, limits, &mut budget)?;
+    let series = match query.operation() {
+        Operation::Points | Operation::First(_) | Operation::Last(_) => {
+            select(query, source, &found, &mut budget)?
+        }
+        Operation::Aggregate(aggregation) => {
+            aggregate(query, aggregation, source, &found, &mut budget)?
+        }
+    };
+    Ok(QueryResult {
+        series,
+        explain: budget.explain,
+        incomplete: budget.incomplete,
+    })
+}
+
+/// Finds the series to read, in ascending order of their keys.
+pub fn find<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<(SeriesKey, S::Series)>, QueryError> {
     budget.check()?;
     // One more than allowed shows that there are too many.
     let mut found = source.find_series(query.selection(), limits.max_series.saturating_add(1))?;
@@ -169,20 +213,7 @@ fn run<S: Source>(
             problem: "series is listed more than once",
         });
     }
-
-    let series = match query.operation() {
-        Operation::Points | Operation::First(_) | Operation::Last(_) => {
-            select(query, source, &found, &mut budget)?
-        }
-        Operation::Aggregate(aggregation) => {
-            aggregate(query, aggregation, source, &found, &mut budget)?
-        }
-    };
-    Ok(QueryResult {
-        series,
-        explain: budget.explain,
-        incomplete: budget.incomplete,
-    })
+    Ok(found)
 }
 
 /// Returns the points of each series, or only the first or last ones.
@@ -258,32 +289,7 @@ fn aggregate<S: Source>(
                 group.insert(BTreeMap::new())
             }
         };
-        let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
-        let mut current: Option<(Bucket, Partial)> = None;
-        loop {
-            let piece = merge.next(budget)?;
-            let finished = current.take_if(|(bucket, _)| {
-                piece
-                    .as_ref()
-                    .is_none_or(|piece| piece.first_timestamp() > bucket.end)
-            });
-            if let Some((bucket, partial)) = finished
-                && let Some(summary) = partial.finish()
-            {
-                add_row(rows, bucket.start, &summary, budget)?;
-            }
-            let Some(piece) = piece else { break };
-            if piece.is_end() {
-                continue;
-            }
-            let (_, partial) = current.get_or_insert_with(|| {
-                let timestamp = piece.first_timestamp();
-                let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());
-                (bucket, Partial::new(function))
-            });
-            partial.add(&piece)?;
-        }
-        merge.close(budget);
+        add_series(query, aggregation, source, series, rows, budget)?;
     }
 
     Ok(groups
@@ -297,6 +303,44 @@ fn aggregate<S: Source>(
                 .collect(),
         })
         .collect())
+}
+
+/// Aggregates one series by bucket, and adds the results to the rows of its group.
+pub fn add_series<S: Source>(
+    query: &Query,
+    aggregation: &Aggregation,
+    source: &S,
+    series: &(SeriesKey, S::Series),
+    rows: &mut BTreeMap<i64, Summary>,
+    budget: &mut Budget,
+) -> Result<(), QueryError> {
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
+    let mut current: Option<(Bucket, Partial)> = None;
+    loop {
+        let piece = merge.next(budget)?;
+        let finished = current.take_if(|(bucket, _)| {
+            piece
+                .as_ref()
+                .is_none_or(|piece| piece.first_timestamp() > bucket.end)
+        });
+        if let Some((bucket, partial)) = finished
+            && let Some(summary) = partial.finish()
+        {
+            add_row(rows, bucket.start, &summary, budget)?;
+        }
+        let Some(piece) = piece else { break };
+        if piece.is_end() {
+            continue;
+        }
+        let (_, partial) = current.get_or_insert_with(|| {
+            let timestamp = piece.first_timestamp();
+            let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());
+            (bucket, Partial::new(aggregation.function))
+        });
+        partial.add(&piece)?;
+    }
+    merge.close(budget);
+    Ok(())
 }
 
 fn add_row(
@@ -328,7 +372,7 @@ fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
 }
 
 /// Estimates the memory a key takes.
-fn key_bytes(key: &SeriesKey) -> u64 {
+pub fn key_bytes(key: &SeriesKey) -> u64 {
     let labels: usize = key
         .labels
         .iter()

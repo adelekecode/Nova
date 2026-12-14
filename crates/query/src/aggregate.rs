@@ -7,7 +7,7 @@ use crate::{Function, QueryError, merge::Piece};
 /// Everything needed to compute any function except a rate.
 #[derive(Clone, Copy)]
 pub struct Summary {
-    count: u64,
+    pub count: u64,
     pub min: f64,
     pub max: f64,
     pub sum: Sum,

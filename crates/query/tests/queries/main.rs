@@ -8,4 +8,5 @@ mod properties;
 mod reference;
 mod semantics;
 mod statistics;
+mod summaries;
 mod support;
