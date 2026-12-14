@@ -48,7 +48,21 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           npm ci --ignore-scripts --prefix clients/typescript
-          python clients/check.py typescript
+          npm ci --ignore-scripts --prefix clients/typescript/package
+          python clients/check.py typescript typescript/package
+      # What somebody gets who installs our package, without anything else from this repository.
+      - name: Nova's package for Node.js in an empty project
+        if: ${{ !cancelled() }}
+        run: |
+          package="$PWD/$(npm pack ./clients/typescript/package | tail -1)"
+          cd "$(mktemp -d)"
+          echo '{ "type": "module" }' > package.json
+          npm install --no-audit --no-fund "$package" typescript@7.0.2
+          echo 'import { connect, NotConnected } from "nova-timeseries";
+          const error: unknown = await connect("localhost:1").catch((reason) => reason);
+          if (!(error instanceof NotConnected)) throw error;' > app.ts
+          npx tsc --ignoreConfig --noEmit --strict --module nodenext --types "" app.ts
+          node app.ts
 
       - uses: actions/setup-go@v7.1.0
         if: ${{ !cancelled() }}

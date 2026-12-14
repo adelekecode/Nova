@@ -33,6 +33,10 @@ Nova has not had a release yet.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - [A small package for Python](clients/python/package/README.md) on top of redis-py. It writes points in batches, keeps them
   while the server is away, and reads the answers to `QUERY`, `RANGE`, `LIST`, and `RETENTION`. It isn't published yet.
+- [A package for Node.js](clients/typescript/package/README.md), for which nobody needs to know a command of Nova or Redis:
+  `await nova.write("temperature", { room: "kitchen" }, 21.5)` and
+  `await nova.query("temperature").last("24h").average().every("1h")`. It writes in batches, keeps points while the server is away,
+  and hands back those that couldn't be stored. It isn't published yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
   into batches, has time limits, logs in with a password, and connects again after a restart. A write that may
   have been stored already is only repeated if you allow it.

@@ -1,9 +1,13 @@
 /typescript/node_modules/
+/typescript/package/node_modules/
+/typescript/package/dist/
+*.tgz
 /java/target/
 /python/package/build/
 __pycache__/
 # The programs in the guides, while check.py runs them.
 /python/guide.py
 /typescript/guide.ts
+/typescript/package/guide.ts
 /go/guide.go
 /java/Guide.java

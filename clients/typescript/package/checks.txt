@@ -1,0 +1,17 @@
+stores a write when its promise is fulfilled
+stores nothing that a writer only collects
+stores everything when flush or close is done
+writes 10,000 points of two series
+writes every number and every time
+keeps text from others within its label
+refuses the names that the server refuses
+replaces a value that is written again
+runs every kind of query
+finds series by conditions
+takes the lines of nova-cli
+lists metrics, labels, values, and series
+shows the retention
+reports points that the server refuses, and stores the others
+hands back points when the server is away
+stores points that were written while the server restarted
+reads again after a restart

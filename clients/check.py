@@ -1,6 +1,6 @@
 """Checks that the usual Redis client of a language works with Nova.
 
-    python3 clients/check.py python python/package
+    python3 clients/check.py python python/package typescript/package
     python3 clients/check.py typescript go java --server target/release/nova-server
 
 Starts a server of its own with an empty database. For each language, this runs the checks in versions 2 and 3
@@ -25,7 +25,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # "before" looks for mistakes in both files without running them. Each language is a directory.
 LANGUAGES = {
     "python": {"run": [sys.executable], "checks": "checks.py", "guide": "guide.py"},
-    # Our own package has its own list of checks.
+    # Our own packages have their own lists of checks.
     "python/package": {
         "run": [sys.executable],
         "checks": "checks.py",
@@ -34,6 +34,16 @@ LANGUAGES = {
         "settings": {"NOVA_MAX_SERIES_PER_METRIC": "2000"},
     },
     "typescript": {"run": ["node"], "checks": "checks.ts", "guide": "guide.ts", "before": [["npx", "tsc"]]},
+    "typescript/package": {
+        "run": ["node"],
+        "checks": "checks.ts",
+        "guide": "guide.ts",
+        # The build comes first, because the checks and the guide use the package as others do.
+        "before": [["npm", "run", "--silent", "build"], ["npx", "tsc"], ["npm", "test", "--silent"]],
+        "settings": {"NOVA_MAX_SERIES_PER_METRIC": "2000"},
+        # Which version it speaks is up to the package.
+        "protocols": [3],
+    },
     "go": {
         "run": ["go", "run"],
         "checks": "checks.go",
@@ -173,7 +183,7 @@ def check(language, program):
             if subprocess.run(words, cwd=HERE / language).returncode != 0:
                 return [f"`{' '.join(words)}` found mistakes"]
         problems = []
-        for protocol in (2, 3):
+        for protocol in LANGUAGES[language].get("protocols", [2, 3]):
             print(f"{language}, version {protocol} of the protocol", flush=True)
             problems += run_checks(language, protocol, server)
         print(f"{language}, guide", flush=True)
