@@ -52,7 +52,7 @@ In JSON, each backslash is written twice: `"192\\.168\\..*"`. A question can hav
 
 ## See what there is
 
-To find out which labels and values a metric has, look at the lists in **Explore**, or [send a command](run-commands):
+To find out which labels and values a metric has, choose **+ filter** in **Explore**, or [send a command](run-commands):
 
 ```nova
 LIST LABELS temperature

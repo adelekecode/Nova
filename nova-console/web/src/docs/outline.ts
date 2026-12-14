@@ -3,6 +3,7 @@ export const OUTLINE = [
   ["Start", [
     ["what-nova-is", "What Nova is", "Points, series, metrics, and labels, without any code"],
     ["first-chart", "Your first chart", "From nothing to a chart of your own numbers"],
+    ["charts", "Read your charts", "What the overview tells you, and how to ask about one metric"],
     ["not-yet", "What Nova can't do yet", "Read this before you rely on it"],
   ]],
   ["Use it over HTTP", [

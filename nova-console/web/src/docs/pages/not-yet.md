@@ -10,10 +10,10 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 
 | Missing | What it means for you |
 | --- | --- |
-| Backups and export | To keep a copy, ask for the points with your own program and store them. |
+| Backups | To keep a copy of every point, ask for them with your own program and store them. **Download as CSV** in [Explore](charts#take-it-with-you) only saves the values of the chart. |
 | Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. |
 | Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. |
-| Alerts | Nova doesn't tell you when a value is too high. A program of yours has to ask. |
+| Alerts | Nova doesn't send you a message. The [overview](charts#when-is-a-series-silent) shows which series stopped, but only while you look. |
 | Teams | A database belongs to one account. Others can only use it through a [key](keys). |
 | Requests from web pages | Only programs on a server or computer can use the API. [Why that is](keys#keep-a-key-out-of-web-pages) |
 
