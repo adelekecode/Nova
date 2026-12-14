@@ -1265,8 +1265,10 @@ impl Shared {
             self.reach(Stage::SpaceNeeded)?;
             step()
         };
+        let was_kept = self.reserve.exists();
         match attempt() {
-            Err(error) if error.is_disk_full() && self.reserve.release() => attempt(),
+            // Another step can have given it up in the meantime, which made room for this one too.
+            Err(error) if error.is_disk_full() && (self.reserve.release() || was_kept) => attempt(),
             result => result,
         }
     }

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_storage::DiskSpace;
+use nova_storage::{DiskSpace, WalError};
 use nova_types::Point;
 use tempfile::tempdir;
 
@@ -446,6 +446,32 @@ fn every_step_that_frees_space_can_use_what_was_kept() {
     }
     // Two logs, two segments, two manifests, two old logs, the rule, and the removal.
     assert_eq!(failed_step, 10);
+}
+
+/// Such as a write that starts a new log while the background thread writes a segment.
+#[test]
+fn steps_at_the_same_time_can_share_what_was_kept() {
+    let directory = tempdir().unwrap();
+    let engine = open(&Setup::default(), directory.path());
+    let attempt = |is_kept: bool| {
+        if is_kept {
+            std::fs::write(directory.path().join("RESERVE"), b"space").unwrap();
+        }
+        let mut attempts = 0;
+        let result = engine.shared.with_reserve(|| {
+            attempts += 1;
+            if attempts == 1 {
+                // The other step is faster.
+                engine.shared.reserve.release();
+                return Err(WalError::from(io::Error::from(io::ErrorKind::StorageFull)).into());
+            }
+            Ok(())
+        });
+        (result.is_ok(), attempts)
+    };
+    assert_eq!(attempt(true), (true, 2));
+    // Trying again can't help if there was nothing to give up.
+    assert_eq!(attempt(false), (false, 1));
 }
 
 #[test]

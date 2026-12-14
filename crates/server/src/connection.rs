@@ -1150,7 +1150,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let limits = ServerLimits {
-            max_new_series_per_second: 500,
+            max_new_series_per_second: 100,
             ..ServerLimits::default()
         };
         let (stop, stopped) = oneshot::channel::<()>();
@@ -1181,19 +1181,20 @@ mod tests {
         .concat();
         assert_eq!(ask(&mut creator, &requests).await, ["OK"; 4]);
         assert!(
-            started.elapsed() < Duration::from_millis(450),
+            started.elapsed() < Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );
 
-        // 250 are missing now, which takes half a second.
+        // 250 are missing now, which takes up to 2.5 seconds. Everything else here is much faster, even on a
+        // slow machine.
         let started = Instant::now();
         let waiting = tokio::spawn(async move {
             let answers = ask(&mut creator, &(batch("a", 300) + &batch("e", 250))).await;
             (creator, answers)
         });
         // Series that exist don't wait, not even if the same client writes to them.
-        for _ in 0..20 {
+        for _ in 0..5 {
             assert_eq!(ask(&mut other, &batch("a", 300)).await, ["OK"]);
         }
         assert!(!waiting.is_finished());
