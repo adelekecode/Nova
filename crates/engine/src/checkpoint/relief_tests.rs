@@ -261,6 +261,19 @@ fn new_series_leave_room_for_the_points_of_all() {
     }
 }
 
+/// Waits until a number no longer changes, and returns it.
+fn wait_until_stuck<T: PartialEq>(count: impl Fn() -> T) -> T {
+    let mut before = count();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let now = count();
+        if now == before {
+            return now;
+        }
+        before = now;
+    }
+}
+
 #[test]
 fn reads_go_on_while_writes_wait_for_a_merge() {
     let directory = tempdir().unwrap();
@@ -287,15 +300,53 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
         });
         has_started.recv().unwrap();
         // Until a write waits.
-        let mut before = usize::MAX;
-        while before != written.load(Ordering::SeqCst) {
-            before = written.load(Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(100));
-        }
+        let before = wait_until_stuck(|| written.load(Ordering::SeqCst));
         assert!(before < rounds);
         assert_complete(&engine, SERIES, before);
         assert_eq!(written.load(Ordering::SeqCst), before);
         resume.send(()).unwrap();
+    });
+    assert_complete(&engine, SERIES, rounds);
+}
+
+/// A merge can take much longer than confirmed writes may be in danger, and the write that waits for it keeps the
+/// log locked.
+#[test]
+fn nothing_stays_in_danger_while_writes_wait_for_a_merge() {
+    let directory = tempdir().unwrap();
+    let (started, has_started) = mpsc::channel();
+    let (resume, is_resumed) = mpsc::channel::<()>();
+    let is_resumed = Mutex::new(is_resumed);
+    let merges = AtomicUsize::new(0);
+    let pause = hook(move |stage| {
+        if stage == Stage::MergeWritten && merges.fetch_add(1, Ordering::Relaxed) == 3 {
+            started.send(()).unwrap();
+            let _ = is_resumed.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    let options = EngineOptions {
+        limits: tight(),
+        durability: Durability::Unsafe,
+        // Only a write that has to wait synchronizes the log.
+        max_unsynced: Duration::from_secs(1_000),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, pause).unwrap();
+    let rounds = 60 * ROUNDS;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..rounds {
+                write_round(&engine, SERIES, round).unwrap();
+            }
+        });
+        has_started.recv().unwrap();
+        // Until a write waits. The log has points by then that aren't in any segment.
+        wait_until_stuck(|| engine.metrics().log_append_seconds.count());
+        let is_safe = engine.status().unsynced_for.is_zero();
+        let has_recent = !engine.shared.read_memory().active().is_empty();
+        resume.send(()).unwrap();
+        assert!(is_safe && has_recent, "{is_safe} {has_recent}");
     });
     assert_complete(&engine, SERIES, rounds);
 }

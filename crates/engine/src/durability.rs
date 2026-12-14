@@ -114,12 +114,8 @@ impl Shared {
     ///
     /// This keeps the promise of [`Durability::Unsafe`] however slow the disk is. While the disk
     /// fails, it refuses writes.
-    pub fn sync_if_due(&self, log: &mut ActiveLog, points: usize) -> Result<(), WalError> {
-        // Without room, the next writes can wait for long while they keep the log locked.
-        if log.is_suspect
-            || self.unsynced_for() >= self.max_unsynced
-            || !self.read_memory().has_room_for(points)
-        {
+    pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), WalError> {
+        if log.is_suspect || self.unsynced_for() >= self.max_unsynced {
             self.sync_log(log)?;
         }
         Ok(())

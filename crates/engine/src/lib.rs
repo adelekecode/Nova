@@ -551,13 +551,13 @@ impl Engine {
         let shared = &self.shared;
         let mut log = shared.lock_log();
         let points = writes.iter().map(|write| write.records.len()).sum();
-        shared.sync_if_due(&mut log, points)?;
+        shared.sync_if_due(&mut log)?;
         if let Some(free) = shared.disk_shortage() {
             let records = writes.iter().flat_map(|write| &write.records);
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
         }
-        shared.make_room(&mut log, points);
+        shared.make_room(&mut log, points)?;
         let mut created = Vec::new();
         let mut frames = Vec::with_capacity(writes.len());
         let mut accepted = Vec::with_capacity(writes.len());
@@ -1194,7 +1194,14 @@ impl Shared {
 
     /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
     /// because the indexes of segments take up the memory, waits for segments to be merged.
-    fn make_room(&self, log: &mut ActiveLog, points: usize) {
+    ///
+    /// Fails if the log can't be synchronized before that.
+    fn make_room(&self, log: &mut ActiveLog, points: usize) -> Result<(), WalError> {
+        if self.read_memory().has_room_for(points) {
+            return Ok(());
+        }
+        // This can take long and keeps the log locked, so nothing else could synchronize it.
+        self.sync_log(log)?;
         self.wait_for_room(points, false);
         let memory = self.read_memory();
         let is_worth_sealing = !memory.has_room_for(points) && memory.is_worth_sealing();
@@ -1210,6 +1217,7 @@ impl Shared {
             self.signals.request_relief();
             self.wait_for_room(points, true);
         }
+        Ok(())
     }
 
     /// Waits until there is room for a number of points, or no sealed segment is left to release. With
