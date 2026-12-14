@@ -467,8 +467,9 @@ impl Checkpointer {
             if is_merge_due {
                 self.try_merge();
             }
-            if self.is_failing() && self.has_made_room {
-                self.try_checkpoint();
+            if self.is_failing() && self.has_made_room && self.try_checkpoint() {
+                // Nothing could be merged before that, and writes may need it.
+                shared.signals.request();
             }
             let is_exhausted = self.was_short;
             shared
@@ -719,7 +720,12 @@ impl Checkpointer {
         }
         self.expiry_at = Instant::now() + EXPIRY_PERIOD;
         #[cfg(test)]
-        self.shared.signals.report(|state| state.sweeps += 1);
+        {
+            if let Some(period) = self.shared.hook.removal_period {
+                self.expiry_at = Instant::now() + period;
+            }
+            self.shared.signals.report(|state| state.sweeps += 1);
+        }
         if self.shared.rules.get().can_expire() {
             self.seal_old_points();
         }

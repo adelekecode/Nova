@@ -154,6 +154,9 @@ struct Hook {
     /// Runs when a write has made room for its points, and has not checked yet whether there is still enough.
     #[cfg(test)]
     made_room: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Replaces the time between two looks for expired and deleted points.
+    #[cfg(test)]
+    removal_period: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
@@ -206,6 +209,53 @@ impl From<EngineLimits> for EngineOptions {
             limits,
             ..Self::default()
         }
+    }
+}
+
+/// What becomes of several writes.
+struct Resolved {
+    /// The points of each write that was accepted.
+    accepted: Vec<Vec<(SeriesId, Point)>>,
+    /// The series that were created for these, in order.
+    created: Vec<SeriesId>,
+    /// How many of them each write created, or why it was refused.
+    results: Vec<Result<usize, EngineError>>,
+    /// Set if one was refused because there was no room.
+    refused: Option<MemoryFull>,
+}
+
+impl Resolved {
+    /// Finds or creates the series of those writes that there is room for. See [`Memory::resolve`] for `is_careful`.
+    fn new(memory: &mut Memory, writes: &[PreparedWrite], is_careful: bool) -> Self {
+        let mut resolved = Self {
+            accepted: Vec::with_capacity(writes.len()),
+            created: Vec::new(),
+            results: Vec::with_capacity(writes.len()),
+            refused: None,
+        };
+        let mut bytes = 0;
+        for write in writes {
+            let created_before = resolved.created.len();
+            let expected = bytes + write.points() * memory::POINT_BYTES;
+            let result = memory.check_room(expected).and_then(|()| {
+                memory.resolve(&write.records, expected, is_careful, &mut resolved.created)
+            });
+            resolved.results.push(match result {
+                Ok(points) => {
+                    bytes = expected;
+                    resolved.accepted.push(points);
+                    Ok(resolved.created.len() - created_before)
+                }
+                Err(error) => {
+                    memory.forget(resolved.created.drain(created_before..));
+                    if let EngineError::MemoryLimit(full) = &error {
+                        resolved.refused = Some(*full);
+                    }
+                    Err(error)
+                }
+            });
+        }
+        resolved
     }
 }
 
@@ -677,68 +727,53 @@ impl Engine {
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
         }
-        let mut created = Vec::new();
-        let mut frames = Vec::with_capacity(writes.len());
-        let mut accepted = Vec::with_capacity(writes.len());
-        let mut results = Vec::with_capacity(writes.len());
-        let mut accepted_points = 0;
-        let mut is_refused = false;
-
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
-        let mut memory = loop {
-            let had_room = shared.make_room(&mut log, points)?;
+        let mut needed = points * memory::POINT_BYTES;
+        let mut includes_series = false;
+        let (mut memory, resolved) = loop {
+            let had_room = shared.make_room(&mut log, needed)?;
             #[cfg(test)]
             if let Some(call) = &shared.hook.made_room {
                 call();
             }
-            let memory = shared.write_memory();
+            let mut memory = shared.write_memory();
             // If the index of a segment has just taken up the room, merging can make some again. This ends, because no
             // other write can add points meanwhile.
-            if !had_room || memory.has_room_for(points) {
-                break memory;
+            if had_room && !memory.has_room(needed) {
+                continue;
             }
+            // New series need room as well. They are only counted if there may be too little, since that takes time.
+            let can_make_more = had_room && !includes_series;
+            let mut resolved = Resolved::new(&mut memory, &writes, can_make_more);
+            if !can_make_more || resolved.refused.is_none() {
+                break (memory, resolved);
+            }
+            memory.forget(resolved.created.drain(..));
+            let series = writes.iter().flat_map(PreparedWrite::series);
+            needed += memory.index.growth_bytes_of_all(series);
+            includes_series = true;
         };
-        for write in writes {
-            let created_before = created.len();
-            let expected_points = accepted_points + write.records.len();
-            // Checked before creating any series, since the index keeps a trace of removed ones for
-            // a while, and afterwards to include the size of the new series.
-            let resolved = if memory.has_room_for(expected_points) {
-                match memory.resolve(write.records, &mut created) {
-                    Ok(_) if !memory.has_room_for(expected_points) => {
-                        Err(EngineError::MemoryLimit(memory.refuse()))
-                    }
-                    resolved => resolved,
-                }
-            } else {
-                Err(EngineError::MemoryLimit(memory.refuse()))
-            };
-            results.push(match resolved {
-                Ok(points) => {
-                    accepted_points = expected_points;
-                    frames.push(write.frame);
-                    accepted.push(points);
-                    Ok(created.len() - created_before)
-                }
-                Err(error) => {
-                    memory.forget(created.drain(created_before..));
-                    is_refused |= matches!(error, EngineError::MemoryLimit(_));
-                    Err(error)
-                }
-            });
+        let Resolved {
+            accepted,
+            created,
+            mut results,
+            refused,
+        } = resolved;
+        let accepted_points: usize = accepted.iter().map(Vec::len).sum();
+        let is_accepted = writes.into_iter().zip(&results);
+        let frames: Vec<_> = is_accepted
+            .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
+            .collect();
+        if let Some(full) = refused {
+            memory.warn_of_refusal(full);
         }
         memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
         let new_keys: Vec<_> = created
             .iter()
             .map(|id| memory.index.shared_key(*id))
             .collect();
-        // New series can need more room than there was. If some can be made, a later attempt succeeds.
-        let needs_relief = is_refused && memory.is_short();
         drop(memory);
-        if needs_relief {
-            shared.signals.request_relief();
-        }
 
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
@@ -1275,7 +1310,7 @@ impl Shared {
                     drop(memory);
                     is_split = true;
                     self.signals.request();
-                    self.wait_for_room(1, false);
+                    self.wait_for_room(memory::POINT_BYTES, false);
                 }
             })?;
             if let Some(error) = index_error {
@@ -1363,46 +1398,46 @@ impl Shared {
         Ok(())
     }
 
-    /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
+    /// Tries to free a number of bytes for points and new series by waiting for points to move to disk. If that can't help,
     /// because the indexes of segments take up the memory, waits for segments to be merged.
     ///
     /// Returns whether that worked. The room can be gone again right afterwards, because the index of a segment can
     /// take up more than its points did. Fails if the log can't be synchronized before waiting.
-    fn make_room(&self, log: &mut ActiveLog, points: usize) -> Result<bool, WalError> {
-        if self.read_memory().has_room_for(points) {
+    fn make_room(&self, log: &mut ActiveLog, bytes: usize) -> Result<bool, WalError> {
+        if self.read_memory().has_room(bytes) {
             return Ok(true);
         }
         // This can take long and keeps the log locked, so nothing else could synchronize it.
         self.sync_log(log)?;
-        if self.wait_for_room(points, false) {
+        if self.wait_for_room(bytes, false) {
             return Ok(true);
         }
         let memory = self.read_memory();
-        let is_worth_sealing = !memory.has_room_for(points) && memory.is_worth_sealing();
+        let is_worth_sealing = !memory.has_room(bytes) && memory.is_worth_sealing();
         drop(memory);
         if is_worth_sealing {
             self.replace_log(log);
-            if self.wait_for_room(points, false) {
+            if self.wait_for_room(bytes, false) {
                 return Ok(true);
             }
         }
         let memory = self.read_memory();
-        if memory.has_room_for(points) || !memory.is_short() {
-            return Ok(memory.has_room_for(points));
+        if memory.has_room(bytes) || !memory.is_short() {
+            return Ok(memory.has_room(bytes));
         }
         drop(memory);
         self.signals.request_relief();
-        Ok(self.wait_for_room(points, true))
+        Ok(self.wait_for_room(bytes, true))
     }
 
-    /// Waits until there is room for a number of points, or no sealed segment is left to release. With
+    /// Waits until a number of bytes are free, or no sealed segment is left to release. With
     /// `includes_merges`, also waits for everything else that the background thread has to do. Returns whether there
     /// was room in the end.
-    fn wait_for_room(&self, points: usize, includes_merges: bool) -> bool {
+    fn wait_for_room(&self, bytes: usize, includes_merges: bool) -> bool {
         let mut has_room = false;
         let mut is_done = |is_busy: bool| {
             let memory = self.read_memory();
-            has_room = memory.has_room_for(points);
+            has_room = memory.has_room(bytes);
             let can_wait = memory.oldest_sealed().is_some() || (includes_merges && is_busy);
             has_room || !can_wait
         };

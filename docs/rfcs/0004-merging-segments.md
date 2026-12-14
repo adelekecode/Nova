@@ -62,7 +62,8 @@ that follow each other can then be merged, unless one is finished. What a merge 
 entry for each series that neighboring segments have in common, and the blocks that it fills up. Nova chooses the merge that frees the most memory
 for each byte that it writes. It doesn't start one that frees less than 1/64 of the limit.
 
-A write that finds no room waits for this. It is refused once there is nothing left to merge, or merging fails.
+A write that finds no room for its points or its new series waits for this. It is refused once there is nothing left to
+merge, or merging fails.
 Until something changes, further writes are refused at once and start no work. Every merge leaves at least one segment
 less, so this always ends.
 

@@ -171,6 +171,10 @@ Nova has not had a release yet.
   the server was killed could be lost in the same way.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
+- After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could
+  happen with nearly full memory, if expired or deleted data had made the room on the disk.
+- Writes that create series were refused with `MEMORY_LIMIT` if there was room for their points, but not for the new series
+  as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log

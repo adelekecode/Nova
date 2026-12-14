@@ -1,6 +1,6 @@
 //! Estimating how much memory an index uses.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nova_types::{MetricName, SeriesId, SeriesKey};
 
@@ -106,6 +106,31 @@ impl SeriesIndex {
         key_bytes(key) + metric + labels.sum::<usize>()
     }
 
+    /// Estimates the most that [`SeriesIndex::approximate_bytes`] grows if those of some series are added that don't
+    /// exist yet. They can occur several times.
+    #[must_use]
+    pub fn growth_bytes_of_all<'a>(&self, keys: impl IntoIterator<Item = &'a SeriesKey>) -> usize {
+        let is_new = |key: &&SeriesKey| !self.ids.contains_key(*key);
+        let new: HashSet<_> = keys.into_iter().filter(is_new).collect();
+        let (mut metrics, mut names) = (HashSet::new(), HashSet::new());
+        let mut bytes = 0;
+        for key in &new {
+            if !self.metrics.contains_key(&key.metric) {
+                metrics.insert(&key.metric);
+            }
+            let unknown = key.labels.iter().map(|(name, _)| name);
+            names.extend(unknown.filter(|name| !self.labels.contains_key(*name)));
+            // Each is counted as if it were the only one, which can leave out the place of a value in its tree.
+            bytes += self.growth_bytes(key)
+                + key.labels.iter().len() * tree_entry_bytes::<String, Postings>();
+        }
+        bytes
+            + table_growth(&self.ids, new.len())
+            + table_growth(&self.keys, new.len())
+            + tree_growth(&self.metrics, metrics.len())
+            + tree_growth(&self.labels, names.len())
+    }
+
     /// Replaces the running estimate with an exact sum.
     pub(crate) fn recount_bytes(&mut self) {
         self.content_bytes = self.memory_bytes() - self.own_table_bytes();
@@ -166,7 +191,26 @@ fn entry_bytes(name: &str, postings: &Postings) -> usize {
 
 /// Hash tables leave an eighth of their slots empty and keep a byte of metadata for each.
 fn table_bytes<K, V>(table: &HashMap<K, V>) -> usize {
-    allocated(table.capacity() * 8 / 7 * (size_of::<(K, V)>() + 1))
+    slot_bytes::<K, V>(table.capacity() * 8 / 7)
+}
+
+const fn slot_bytes<K, V>(slots: usize) -> usize {
+    allocated(slots * (size_of::<(K, V)>() + 1))
+}
+
+/// Returns the most that a table can grow by when a number of entries are added.
+fn table_growth<K, V>(table: &HashMap<K, V>, added: usize) -> usize {
+    let len = table.len() + added;
+    if len <= table.capacity() {
+        return 0;
+    }
+    // The number of slots is always a power of two.
+    let slots = (len * 8 / 7 + 1).next_power_of_two().max(4);
+    slot_bytes::<K, V>(slots).saturating_sub(table_bytes(table))
+}
+
+fn tree_growth<K, V>(tree: &BTreeMap<K, V>, added: usize) -> usize {
+    (tree_entries(tree.len() + added) - tree_entries(tree.len())) * tree_entry_bytes::<K, V>()
 }
 
 /// Nodes of a tree are partly empty, and the nodes above them take a little space too.
@@ -222,6 +266,42 @@ mod tests {
         index.compact();
         let compacted = index.memory_bytes();
         assert!(compacted < full / 5, "{compacted} of {full}");
+    }
+
+    /// Adds more and more series at once, some of which exist, until every table has grown several times.
+    #[test]
+    fn the_growth_is_known_before_series_are_added() {
+        let key = |number: usize| {
+            let metric = MetricName::new(format!("metric-{}", number / 40)).unwrap();
+            let labels = [
+                ("host".to_owned(), format!("web-{number:05}")),
+                ("region".to_owned(), format!("region-{}", number % 9)),
+                (
+                    format!("label-{}", number / 60),
+                    "x".repeat(number % 50 + 1),
+                ),
+            ];
+            SeriesKey::new(metric, LabelSet::new(labels).unwrap())
+        };
+        let mut index = SeriesIndex::default();
+        let mut next = 0;
+        for added in (1..60).chain([1; 30]) {
+            let keys: Vec<_> = (next.max(5) - 5..next + added).map(key).collect();
+            let before = index.approximate_bytes();
+            let expected = index.growth_bytes_of_all(keys.iter().chain(&keys));
+            for key in &keys {
+                index.get_or_create(key).unwrap();
+            }
+            let growth = index.approximate_bytes() - before;
+            // Without other series, all of these look like the first ones with their labels.
+            let most = if next == 0 { 10 * growth } else { 4 * growth };
+            assert!(
+                (growth..=most).contains(&expected),
+                "{expected} for {growth} at {next}"
+            );
+            assert_eq!(index.growth_bytes_of_all(&keys), 0);
+            next += added;
+        }
     }
 
     #[test]

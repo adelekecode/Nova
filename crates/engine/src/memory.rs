@@ -18,7 +18,7 @@ use crate::EngineError;
 use crate::deletions::Deletions;
 
 /// What a point can add to memory while its buffer has unused space from growing.
-const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
+pub const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
 /// What a late point takes on average, as a tree's nodes are partly empty.
 const LATE_POINT_BYTES: usize = 32;
 /// How often the log says that writes are refused, as long as they are.
@@ -171,26 +171,44 @@ impl Memory {
         self.active.log = number;
     }
 
-    /// Finds or creates the series of every record, adding those it creates to `created`.
+    /// Finds or creates the series of every record, adding those it creates to `created`. There must be room for
+    /// `bytes` already.
+    ///
+    /// With `is_careful`, nothing is created if the new series may not have room next to these bytes. Removed series
+    /// leave a trace in the index for a while, which could take the room of other writes.
     pub fn resolve(
         &mut self,
-        records: Vec<WalRecord>,
+        records: &[WalRecord],
+        bytes: usize,
+        is_careful: bool,
         created: &mut Vec<SeriesId>,
     ) -> Result<Vec<(SeriesId, Point)>, EngineError> {
-        records
-            .into_iter()
-            .map(|WalRecord { series, point }| {
-                let id = if let Some(id) = self.index.id(&series) {
-                    id
-                } else {
-                    self.check_room_for_series()?;
-                    let id = self.index.get_or_create(&series)?;
-                    created.push(id);
-                    id
-                };
-                Ok((id, point))
-            })
-            .collect()
+        let known = records.iter().map(|WalRecord { series, point }| {
+            let id = self.index.id(series)?;
+            Some((id, point.clone()))
+        });
+        if let Some(known) = known.collect() {
+            return Ok(known);
+        }
+        self.check_room_for_series()?;
+        if is_careful {
+            let series = records.iter().map(|record| &record.series);
+            self.check_room(bytes + self.index.growth_bytes_of_all(series))?;
+        }
+        let resolved = records.iter().map(|WalRecord { series, point }| {
+            let id = if let Some(id) = self.index.id(series) {
+                id
+            } else {
+                self.check_room_for_series()?;
+                let id = self.index.get_or_create(series)?;
+                created.push(id);
+                id
+            };
+            Ok((id, point.clone()))
+        });
+        let resolved = resolved.collect::<Result<_, EngineError>>()?;
+        self.check_room(bytes)?;
+        Ok(resolved)
     }
 
     /// Refuses new series from now on if they don't leave enough room for points.
@@ -317,7 +335,20 @@ impl Memory {
 
     /// Returns whether there is room for a number of points that were not inserted yet.
     pub fn has_room_for(&self, points: usize) -> bool {
-        self.bytes() + points * POINT_BYTES <= self.limits.total_bytes
+        self.has_room(points * POINT_BYTES)
+    }
+
+    /// Returns whether a number of bytes are free.
+    pub fn has_room(&self, bytes: usize) -> bool {
+        self.bytes().saturating_add(bytes) <= self.limits.total_bytes
+    }
+
+    /// Returns an error if fewer bytes are free.
+    pub fn check_room(&self, bytes: usize) -> Result<(), EngineError> {
+        if self.has_room(bytes) {
+            return Ok(());
+        }
+        Err(EngineError::MemoryLimit(self.usage()))
     }
 
     /// Returns whether so little memory is left that segments should be merged to free some of it.
@@ -333,15 +364,13 @@ impl Memory {
         self.limits.total_bytes / 64
     }
 
-    /// Returns why a write is refused when there is no room. The log says so as well, but not for every write.
-    pub fn refuse(&mut self) -> MemoryFull {
-        let full = self.usage();
+    /// Writes to the log that writes are refused and why, but not for every write.
+    pub fn warn_of_refusal(&mut self, full: MemoryFull) {
         let is_due = |warned: Instant| warned.elapsed() >= WARNING_PERIOD;
         if self.warned.is_none_or(is_due) {
             warn!("writes are refused because {full}");
             self.warned = Some(Instant::now());
         }
-        full
     }
 
     /// Inserts points in order.

@@ -23,7 +23,8 @@ use super::{
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
-    MemoryLimits, Shared,
+    MemoryLimits, PreparedWrite, Shared,
+    memory::POINT_BYTES,
     retention::{Moment, tests::wait_until},
 };
 
@@ -568,6 +569,58 @@ fn a_write_makes_room_again_if_it_is_gone() {
     assert_complete(&engine, 1, 2 * ROUNDS + 1);
 }
 
+/// The points of a write can have room although its new series don't.
+#[test]
+fn a_write_makes_room_for_its_new_series() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_limits(directory.path(), tight()).unwrap();
+    for round in 0..2 * ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until_idle(&engine);
+    assert_eq!(engine.disk_segment_count(), 2);
+
+    let fill = || {
+        let mut memory = engine.shared.write_memory();
+        // Otherwise, what fills the memory here would count as series.
+        memory.limits_series = false;
+        let free = tight().memory.total_bytes - memory.bytes();
+        memory.description_bytes += free - 3 * POINT_BYTES;
+        assert!(memory.has_room_for(3) && !memory.has_room_for(4));
+    };
+    let write = |number| {
+        let point = Point::new(timestamp(2 * ROUNDS), value(2 * ROUNDS, number));
+        PreparedWrite::point(key(number), point).unwrap()
+    };
+    let commit = || {
+        engine
+            .commit([SERIES, 0, SERIES + 1].map(write).into())
+            .unwrap()
+    };
+    fill();
+    let results: Vec<_> = commit().into_iter().map(Result::unwrap).collect();
+    assert_eq!(results, [1, 0, 1]);
+    assert_eq!(engine.disk_segment_count(), 1);
+    assert_complete(&engine, 1, 2 * ROUNDS + 1);
+
+    // Nothing is left to merge now. What has room is still stored.
+    fill();
+    let refused = engine.commit([1, SERIES + 2, 2].map(write).into()).unwrap();
+    assert!(
+        matches!(refused[..], [Ok(0), Err(EngineError::MemoryLimit(_)), _]),
+        "{refused:?}"
+    );
+    assert!(!engine.has_series(&key(SERIES + 2)));
+    for number in [SERIES, SERIES + 1] {
+        let points = engine.range(&key(number), i64::MIN, i64::MAX).unwrap();
+        assert_eq!(points.len(), 1);
+    }
+    drop(engine);
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_complete(&engine, 2, 2 * ROUNDS + 1);
+    assert_eq!(engine.series_count(), SERIES + 2);
+}
+
 #[test]
 fn a_damaged_segment_stays_where_it_is() {
     let directory = tempdir().unwrap();
@@ -596,6 +649,64 @@ fn a_damaged_segment_stays_where_it_is() {
     assert!(engine.range(&key(0), i64::MIN, i64::MAX).is_err());
     let found = engine.range(&key(1), i64::MIN, i64::MAX).unwrap();
     assert_eq!(found.len(), 60 * ROUNDS);
+}
+
+/// While points can't move to disk, nothing is merged. That has to be made up for as soon as they can again.
+#[test]
+fn merging_goes_on_once_a_deletion_has_made_room_on_the_disk() {
+    let directory = tempdir().unwrap();
+    let opened: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let is_full = Arc::new(AtomicBool::new(false));
+    let call = {
+        let (opened, is_full) = (Arc::clone(&opened), Arc::clone(&is_full));
+        move |stage| {
+            if stage == Stage::SegmentWritten && is_full.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            if stage == Stage::MergedFilesRemoved && is_full.swap(false, Ordering::SeqCst) {
+                // Once the next segment is on disk, this and the indexes of two segments take up all of the memory.
+                let shared = opened.get().and_then(Weak::upgrade).unwrap();
+                let mut memory = shared.write_memory();
+                let used = memory.usage().series + 2 * memory.disk_index_bytes();
+                memory.description_bytes += tight().memory.total_bytes - used;
+            }
+            Ok(())
+        }
+    };
+    let hook = Hook {
+        // Looking for points to remove would also merge segments.
+        removal_period: Some(Duration::from_secs(1_000)),
+        ..hook(call)
+    };
+    let engine = Engine::open_with_hook(directory.path(), tight(), hook).unwrap();
+    opened.set(Arc::downgrade(&engine.shared)).unwrap();
+    let deleted: SeriesKey = "deleted".parse().unwrap();
+    for round in 0..ROUNDS {
+        let points = (0..SERIES).map(|number| Point::new(timestamp(round * SERIES + number), 1.0));
+        let records = points.map(|point| (deleted.clone(), point));
+        engine.write_batch(records).unwrap();
+    }
+    for round in 0..ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until_idle(&engine);
+    assert_eq!(engine.disk_segment_count(), 2);
+
+    is_full.store(true, Ordering::SeqCst);
+    for round in ROUNDS..2 * ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until("the failure", || {
+        engine.metrics().checkpoint_failures.get() > 0
+    });
+    engine.delete_series(deleted, i64::MIN, i64::MAX).unwrap();
+    wait_until("the deletion", || {
+        !is_full.load(Ordering::SeqCst) && engine.shared.signals.is_waiting()
+    });
+    let last = Point::new(timestamp(2 * ROUNDS), value(2 * ROUNDS, 0));
+    engine.write(key(0), &last).unwrap();
+    assert_eq!(engine.disk_segment_count(), 1);
+    assert_complete(&engine, 1, 2 * ROUNDS + 1);
 }
 
 #[test]
