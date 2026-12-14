@@ -232,6 +232,10 @@ pub enum EngineError {
     /// There would be too many descriptions, or they would use too much memory.
     #[error("the limit on described series is reached, or the description is too long")]
     DescriptionLimit,
+    /// Storing the description of a series failed, so it wasn't created. Series that were to be created
+    /// together can have the same error.
+    #[error(transparent)]
+    NotCreated(Arc<StorageError>),
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
@@ -260,6 +264,7 @@ impl EngineError {
             Self::SeriesExists => "SERIES_EXISTS",
             Self::InvalidDescription(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
+            Self::NotCreated(error) => error.code(),
             Self::StoredDescription(_) => "CORRUPT",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
@@ -504,7 +509,8 @@ impl Engine {
         if let Err(error) = appended {
             memory.forget(created);
             // Those that existed were kept for this write, even if all of their points expired meanwhile.
-            memory.forget_unused(accepted.into_iter().flatten().map(|(id, _)| id));
+            let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
+            memory.forget_unused(series);
             return Err(error.into());
         }
         shared.metrics.points_written.add(accepted_points as u64);

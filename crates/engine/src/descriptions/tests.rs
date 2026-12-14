@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
 use nova_types::{LabelFilter, Point, SeriesKey};
@@ -238,6 +238,14 @@ fn series_are_created_together() {
     let codes: Vec<_> = codes.map(EngineError::code).collect();
     assert_eq!(codes[0], "IO");
     assert_eq!(codes[4], "IO");
+    // The disk was only tried once.
+    let (EngineError::NotCreated(first), EngineError::NotCreated(last)) = (
+        results[0].as_ref().unwrap_err(),
+        results[4].as_ref().unwrap_err(),
+    ) else {
+        panic!("{results:?}");
+    };
+    assert!(Arc::ptr_eq(first, last));
     assert!(!engine.has_series(&key("b")));
 }
 

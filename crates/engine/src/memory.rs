@@ -122,8 +122,8 @@ impl Memory {
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to
-    /// them failed.
-    pub fn forget_unused(&mut self, series: impl IntoIterator<Item = SeriesId>) {
+    /// them failed. This looks at every segment on disk for each series, so that each is only wanted once.
+    pub fn forget_unused(&mut self, series: HashSet<SeriesId>) {
         for id in series {
             let Some(key) = self.index.shared_key(id) else {
                 continue;

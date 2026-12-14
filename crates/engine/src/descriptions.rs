@@ -198,11 +198,8 @@ impl Descriptions {
         let stored: Vec<_> = stored.collect();
         let mut accepted = accepted.into_iter();
         let mut next = 0;
-        // After a failure, each is tried alone, so that each gets an error of its own.
-        let mut together = stored.len();
         while next < stored.len() {
-            let end = (next + together).min(stored.len());
-            match file.add(&stored[next..end]) {
+            match file.add(&stored[next..]) {
                 Ok(count) => {
                     let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
                     for (_, series, description) in accepted.by_ref().take(count) {
@@ -210,15 +207,20 @@ impl Descriptions {
                     }
                     next += count;
                 }
-                Err(_) if together > 1 => together = 1,
-                Err(error) => {
+                // This only says something about the first one.
+                Err(StorageError::InvalidInput(_)) => {
                     if let Some((position, ..)) = accepted.next() {
-                        results[position] = Err(match error {
-                            StorageError::InvalidInput(_) => EngineError::DescriptionLimit,
-                            error => error.into(),
-                        });
+                        results[position] = Err(EngineError::DescriptionLimit);
                     }
                     next += 1;
+                }
+                // The others would most likely fail too, and each would have to wait for the disk.
+                Err(error) => {
+                    let error = Arc::new(error);
+                    for (position, ..) in accepted.by_ref() {
+                        results[position] = Err(EngineError::NotCreated(Arc::clone(&error)));
+                    }
+                    break;
                 }
             }
         }
