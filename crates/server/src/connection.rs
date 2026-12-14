@@ -1450,9 +1450,10 @@ mod tests {
             let labels: Vec<_> = labels.collect();
             format!("WRITE cpu{{{}}} 1 1\n", labels.join(","))
         };
-        // Each counts 7 times, so there is budget for 142 at once. The rest takes more than a second.
+        // Each counts at least 6 times, so there is budget for 166 at once. The rest takes at least 2 seconds.
+        // If each counted once, none would wait.
         let started = Instant::now();
-        for number in 0..160 {
+        for number in 0..200 {
             assert_eq!(ask(&mut client, &write(number)).await, ["OK"]);
         }
         assert!(
@@ -1460,7 +1461,7 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(engine.series_count(), 160);
+        assert_eq!(engine.series_count(), 200);
     }
 
     #[tokio::test]

@@ -145,7 +145,7 @@ async fn writes_of_a_connection_keep_their_order_while_they_wait_for_memory() {
     // So many short labels take more than 10 times as much memory as text.
     let labels: Vec<_> = ('a'..='z').map(|name| format!("{name}=\"1\"")).collect();
     let labels = labels.join(",");
-    let commands: String = (0..ROUNDS)
+    let commands: Vec<_> = (0..ROUNDS)
         .map(|round| {
             let points = (0..60).map(|number| format!(" m{number}{{{labels}}} {round} {round}"));
             let points: Vec<_> = points.collect();
@@ -155,6 +155,7 @@ async fn writes_of_a_connection_keep_their_order_while_they_wait_for_memory() {
             )
         })
         .collect();
+    let commands = commands.concat();
 
     let stream = TcpStream::connect(address).await.unwrap();
     let (reader, mut writer) = stream.into_split();
