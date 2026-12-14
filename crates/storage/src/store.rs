@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
@@ -49,6 +50,19 @@ impl SegmentStore {
     /// Returns an error if the manifest is damaged, or is missing although there are segments, or
     /// if any live segment is missing, unreadable, or has a damaged index.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        Self::open_sharing(directory, Arc::new)
+    }
+
+    /// Like [`SegmentStore::open`], but segments keep what `share` returns for each of their keys. Without this,
+    /// a series that is in many segments takes up the memory for its key in each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentStore::open`]. `share` can have been called by then.
+    pub fn open_sharing(
+        directory: impl Into<PathBuf>,
+        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Result<Self, StorageError> {
         let directory = directory.into();
         fs::create_dir_all(&directory)
             .and_then(|()| sync::parent(&directory))
@@ -76,7 +90,7 @@ impl SegmentStore {
         let segments = manifest
             .segments
             .iter()
-            .map(|&number| open_live(segment_path(&directory, number)))
+            .map(|&number| open_live(segment_path(&directory, number), &mut share))
             .collect::<Result<_, _>>()?;
         let next_number = manifest
             .segments
@@ -463,8 +477,11 @@ pub fn live_paths(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
     Ok(paths.collect())
 }
 
-pub fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
-    match Segment::open(&path) {
+pub fn open_live(
+    path: PathBuf,
+    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+) -> Result<Arc<Segment>, StorageError> {
+    match Segment::open_sharing(path.clone(), share) {
         Ok(segment) => Ok(Arc::new(segment)),
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
             Err(StorageError::MissingSegment(path))

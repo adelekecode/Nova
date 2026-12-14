@@ -914,7 +914,7 @@ impl Checkpointer {
             .map(|(pair, sizes)| {
                 let can_merge = sizes.iter().all(|&size| size < FINISHED_BYTES);
                 if can_merge && !self.shared.signals.is_stopping() {
-                    common_key_bytes(&pair[0], &pair[1])
+                    bytes_saved_by_merging(&pair[0], &pair[1])
                 } else {
                     0
                 }
@@ -1112,17 +1112,14 @@ impl Checkpointer {
     }
 }
 
-/// Returns the size of the keys that are in the indexes of both segments.
-fn common_key_bytes(one: &DiskSegment, other: &DiskSegment) -> usize {
+/// Estimates how much less memory the indexes of two segments take once they are merged.
+fn bytes_saved_by_merging(one: &DiskSegment, other: &DiskSegment) -> usize {
     let mut others = other.series().peekable();
     let mut bytes = 0;
     for series in one.series() {
         while others.next_if(|other| other.key() < series.key()).is_some() {}
-        if others
-            .next_if(|other| other.key() == series.key())
-            .is_some()
-        {
-            bytes += series.key_bytes();
+        if let Some(other) = others.next_if(|other| other.key() == series.key()) {
+            bytes += series.bytes_saved_by_merging(&other);
         }
     }
     bytes
@@ -1223,6 +1220,18 @@ pub mod tests {
         }
     }
 
+    /// The memory for keys is only counted in the index of all series, so no segment may have a copy.
+    pub fn assert_keys_are_shared(engine: &Engine) {
+        let memory = engine.shared.read_memory();
+        for segment in memory.disk().iter() {
+            for series in segment.series() {
+                let id = memory.index.id(series.key());
+                let key = id.and_then(|id| memory.index.shared_key(id)).unwrap();
+                assert!(Arc::ptr_eq(&key, series.shared_key()), "{key}");
+            }
+        }
+    }
+
     /// Waits until the background thread has nothing left to do. Only the active log is left then, next
     /// to the marker for log 0.
     pub fn wait_until_idle(engine: &Engine) {
@@ -1240,6 +1249,7 @@ pub mod tests {
         let segments = engine.shared.read_memory().disk();
         let files = list_files(&directory.join("segments")).unwrap();
         assert_eq!(files.len(), segments.len() + 1, "{files:?}");
+        assert_keys_are_shared(engine);
     }
 
     /// Every file below a directory, with what changes when it is written.

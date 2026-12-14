@@ -517,7 +517,9 @@ impl Engine {
         // The names of the descriptions and the rules, which have just been read, may not be durable yet, because
         // the last process can have ended before that. Opening the store takes care of it. So does everything that
         // the engine does to the logs below, before anyone can rely on them.
-        let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
+        let mut memory = Memory::new(limits.memory);
+        let segments = directory.join(SEGMENTS_DIRECTORY_NAME);
+        let mut store = SegmentStore::open_sharing(segments, |key| memory.index.share(key))?;
         store.require_next(existing);
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
@@ -525,13 +527,9 @@ impl Engine {
         logs::remove_before(directory, store.first_log())?;
 
         let last_deletion = deletions.last_log();
-        let mut memory = Memory::new(limits.memory);
         memory.description_bytes = descriptions.bytes();
         memory.set_deletions(Arc::new(deletions));
         for segment in store.segments() {
-            for series in segment.series() {
-                memory.index.get_or_create(series.key())?;
-            }
             memory.add_disk_segment(Arc::clone(segment));
         }
         let logs = logs::live(directory, store.first_log())?;

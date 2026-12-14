@@ -133,6 +133,73 @@ fn small_blocks_become_full_ones() {
 }
 
 #[test]
+fn merging_saves_as_much_memory_as_expected() {
+    let ramp = |start: i64, count: usize| -> Vec<_> {
+        (start..).take(count).map(|time| (time, 1.0)).collect()
+    };
+    let full = MAX_BLOCK_POINTS;
+    // Full blocks stay as they are, and two small ones become one.
+    for (first, second) in [
+        (full, full),
+        (3 * full, 10),
+        (10, 10),
+        (full + 10, full + 20),
+    ] {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let segments = [
+            commit(&mut store, &one("cpu", &ramp(0, first))),
+            commit(&mut store, &one("cpu", &ramp(1_000_000, second))),
+        ];
+        let [a, b] = [&segments[0], &segments[1]].map(|segment| segment.series().next().unwrap());
+        let expected = a.bytes_saved_by_merging(&b);
+        assert_eq!(expected, b.bytes_saved_by_merging(&a));
+        let before: usize = segments.iter().map(|segment| segment.index_bytes()).sum();
+        let saved = before - merge(&mut store, &segments).unwrap().index_bytes();
+        // Nearly, because places that stay free in the last block are divided among both.
+        assert!(
+            saved.abs_diff(expected) < 2,
+            "{first} {second}: {saved} {expected}"
+        );
+    }
+}
+
+#[test]
+fn segments_share_their_keys() {
+    let directory = tempdir().unwrap();
+    let keys: Vec<_> = ["a", "b", "c"].map(|name| Arc::new(key(name, &[]))).into();
+    let is_shared = |segment: &Segment, expected: &[usize]| {
+        let found: Vec<_> = segment.series().map(|series| series.shared_key()).collect();
+        assert_eq!(found.len(), expected.len());
+        let mut pairs = found.iter().zip(expected);
+        assert!(pairs.all(|(found, &expected)| Arc::ptr_eq(found, &keys[expected])));
+    };
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    for (time, present) in [(1, [0, 1]), (2, [1, 2])] {
+        let mut writer = store.create_segment().unwrap();
+        for series in present {
+            writer
+                .add_series(&keys[series], points(&[(time, 1.0)]))
+                .unwrap();
+        }
+        let segment = Arc::new(writer.finish().unwrap());
+        is_shared(&segment, &present);
+        store.commit(&[segment], 0).unwrap();
+    }
+    drop(store);
+
+    let share = |found: SeriesKey| {
+        let mut keys = keys.iter();
+        Arc::clone(keys.find(|key| ***key == found).unwrap())
+    };
+    let mut store = SegmentStore::open_sharing(directory.path(), share).unwrap();
+    let segments = store.segments().to_vec();
+    is_shared(&segments[0], &[0, 1]);
+    is_shared(&segments[1], &[1, 2]);
+    is_shared(&merge(&mut store, &segments).unwrap(), &[0, 1, 2]);
+}
+
+#[test]
 fn series_can_end_where_a_step_does() {
     let directory = tempdir().unwrap();
     let mut store = SegmentStore::open(directory.path()).unwrap();

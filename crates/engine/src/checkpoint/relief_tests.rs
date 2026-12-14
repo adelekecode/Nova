@@ -19,7 +19,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{
     Stage,
-    tests::{copy_at_one_moment, hook, wait_until_idle},
+    tests::{assert_keys_are_shared, copy_at_one_moment, hook, wait_until_idle},
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
@@ -31,12 +31,12 @@ const SERIES: usize = 200;
 /// Rounds of one point for each series until a segment is full.
 const ROUNDS: usize = 5;
 
-/// Enough for [`SERIES`] series and the indexes of four segments. Ordinary merging leaves up to two segments of
+/// Enough for [`SERIES`] series and the indexes of about five segments. Ordinary merging leaves up to two segments of
 /// each size, and more sizes the more points there are.
 fn tight() -> EngineLimits {
     EngineLimits {
         memory: MemoryLimits {
-            total_bytes: 512 * 1024,
+            total_bytes: 288 * 1024,
             segment_points: SERIES * ROUNDS,
             ..MemoryLimits::default()
         },
@@ -690,7 +690,7 @@ proptest! {
             ..EngineLimits::default()
         };
         let little = EngineLimits {
-            memory: MemoryLimits { total_bytes: 448 * 1024, segment_points: 400, ..MemoryLimits::default() },
+            memory: MemoryLimits { total_bytes: 288 * 1024, segment_points: 400, ..MemoryLimits::default() },
             ..EngineLimits::default()
         };
         let mut engine = open_with_retention(small.path(), little, retention, &now);
@@ -718,6 +718,7 @@ proptest! {
                 while !engine.shared.signals.is_waiting() {
                     thread::sleep(Duration::from_millis(1));
                 }
+                assert_keys_are_shared(&engine);
             }
             let oldest = if expires { now.load(Ordering::SeqCst) - 1_000 } else { i64::MIN };
             for number in (0..SERIES).step_by(9) {

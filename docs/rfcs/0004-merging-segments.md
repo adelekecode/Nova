@@ -52,13 +52,14 @@ either side of them. This limits a merged segment to 4 GiB.
 
 ### Merging earlier when memory is short
 
-The index of every segment is in memory, with the key of each of its series. With many series, the 7 segments of
-each level can take up more memory than there is, and nothing but a merge frees it.
+The index of every segment is in memory. It takes 32 bytes for each of its series, and 64 for each block. The keys are
+shared with the index of all series, so they don't take up memory for every segment. With many series, the 7 segments
+of each level can still take up more memory than there is, and nothing but a merge frees it.
 
 So segments are merged earlier once the index of all series and the indexes of segments take up three quarters of
 `max_memory_bytes`. The rest has to be enough for the points of one segment and for its index. Any 2 to 8 segments
-that follow each other can then be merged, unless one is finished. A merge keeps the key of a series once, so it
-frees at least the keys that neighboring segments have in common. Nova chooses the merge that frees the most memory
+that follow each other can then be merged, unless one is finished. What a merge frees is an
+entry for each series that neighboring segments have in common, and the blocks that it fills up. Nova chooses the merge that frees the most memory
 for each byte that it writes. It doesn't start one that frees less than 1/64 of the limit.
 
 A write that finds no room waits for this. It is refused once there is nothing left to merge, or merging fails.

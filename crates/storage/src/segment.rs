@@ -4,7 +4,10 @@ use std::{
     fs::{self, File},
     iter,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nova_compression::{CodecError, decode_timestamps, decode_values};
@@ -59,9 +62,16 @@ impl Segment {
     /// Returns an error if the file cannot be read, has an unsupported version, or its header,
     /// footer, or index is damaged.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        let path = path.into();
+        Self::open_sharing(path.into(), Arc::new)
+    }
+
+    /// Like [`Segment::open`], but keeps what `share` returns for each key, in ascending order.
+    pub(crate) fn open_sharing(
+        path: PathBuf,
+        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Result<Self, StorageError> {
         let file = open_file(&path)?;
-        let (series, file_bytes) = read_index(&path, &file)?;
+        let (series, file_bytes) = read_index(&path, &file, share)?;
         let blocks = || series.iter().flat_map(|entry| &entry.blocks);
         let points = blocks().map(|block| u64::from(block.stats.count)).sum();
         let first = blocks().map(|block| block.stats.start).min();
@@ -112,7 +122,7 @@ impl Segment {
     }
 
     /// Returns the key of the series at a position in key order.
-    pub(crate) fn key_at(&self, series: usize) -> Option<&SeriesKey> {
+    pub(crate) fn key_at(&self, series: usize) -> Option<&Arc<SeriesKey>> {
         self.series.get(series).map(|entry| &entry.key)
     }
 
@@ -151,7 +161,7 @@ impl Segment {
         block.read_from(file).map(Some)
     }
 
-    /// Estimates how much memory the index uses, in bytes. This visits every series.
+    /// Estimates how much memory the index uses, in bytes, without the keys. This visits every series.
     #[must_use]
     pub fn index_bytes(&self) -> usize {
         self.series().map(|series| series.index_bytes()).sum()
@@ -171,7 +181,7 @@ impl Segment {
     pub fn get(&self, key: &SeriesKey) -> Option<SegmentSeries<'_>> {
         let found = self
             .series
-            .binary_search_by(|entry| entry.key.cmp(key))
+            .binary_search_by(|entry| (*entry.key).cmp(key))
             .ok()?;
         Some(SegmentSeries {
             segment: self,
@@ -190,26 +200,37 @@ pub struct SegmentSeries<'a> {
 impl<'a> SegmentSeries<'a> {
     /// The series' identity.
     #[must_use]
-    pub const fn key(&self) -> &'a SeriesKey {
+    pub fn key(&self) -> &'a SeriesKey {
         &self.entry.key
     }
 
-    /// Estimates how much memory the series uses in the index of its segment, in bytes.
+    /// The series' identity, in the form that the segment shares with others.
     #[must_use]
-    pub fn index_bytes(&self) -> usize {
-        self.key_bytes() + self.entry.blocks.capacity() * size_of::<BlockEntry>()
+    pub const fn shared_key(&self) -> &'a Arc<SeriesKey> {
+        &self.entry.key
     }
 
-    /// Returns the part of [`SegmentSeries::index_bytes`] that doesn't depend on the number of points. Merging
-    /// two segments that both have the series frees at least this much.
+    /// Estimates how much memory the series uses in the index of its segment, in bytes. The key isn't part of it,
+    /// because segments share it with each other and with the index of all series.
     #[must_use]
-    pub fn key_bytes(&self) -> usize {
-        let key = &self.entry.key;
-        let labels = key.labels.iter();
-        let label_bytes: usize = labels
-            .map(|(name, value)| name.len() + value.len() + 2 * size_of::<String>())
-            .sum();
-        size_of::<SeriesEntry>() + key.metric.as_str().len() + label_bytes
+    pub fn index_bytes(&self) -> usize {
+        size_of::<SeriesEntry>() + self.entry.blocks.capacity() * size_of::<BlockEntry>()
+    }
+
+    /// Estimates how much less memory the index takes, in bytes, once this and the same series in another segment
+    /// are merged.
+    ///
+    /// A merge fills the blocks up. So what it saves of them depends on the places that aren't used.
+    #[must_use]
+    pub fn bytes_saved_by_merging(&self, other: &Self) -> usize {
+        let unused = |series: &Self| -> usize {
+            let blocks = series.entry.blocks.iter();
+            blocks
+                .map(|block| MAX_BLOCK_POINTS - block.stats.count as usize)
+                .sum()
+        };
+        let unused = unused(self).min(unused(other));
+        size_of::<SeriesEntry>() + unused * size_of::<BlockEntry>() / MAX_BLOCK_POINTS
     }
 
     /// Returns the blocks that can hold points from `start` to `end` inclusive, in time order.
@@ -358,7 +379,7 @@ impl<'a> SegmentBlock<'a> {
     pub(crate) fn damaged(&self, fault: BlockFault) -> DamagedBlock {
         DamagedBlock {
             path: self.series.segment.path.clone(),
-            series: self.series.entry.key.clone(),
+            series: self.series.key().clone(),
             block: self.position,
             bytes: self.entry().bytes.clone(),
             fault,
@@ -452,7 +473,11 @@ pub fn footer_for(len: u64, checksum: u32) -> Option<[u8; FOOTER_BYTES]> {
 }
 
 /// Returns the index and the size of the file.
-fn read_index(path: &Path, file: &File) -> Result<(Vec<SeriesEntry>, u64), StorageError> {
+fn read_index(
+    path: &Path,
+    file: &File,
+    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+) -> Result<(Vec<SeriesEntry>, u64), StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);
 
@@ -486,7 +511,7 @@ fn read_index(path: &Path, file: &File) -> Result<(Vec<SeriesEntry>, u64), Stora
     if footer(&index) != Some(found) {
         return Err(damaged("index checksum mismatch"));
     }
-    let series = index::decode(&index, index_start).map_err(damaged)?;
+    let series = index::decode(&index, index_start, share).map_err(damaged)?;
     Ok((series, len))
 }
 

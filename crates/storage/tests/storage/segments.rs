@@ -1,6 +1,6 @@
 //! Segment files: writing, range reads, and damage.
 
-use std::{fs, path::PathBuf, thread};
+use std::{fs, path::PathBuf, sync::Arc, thread};
 
 use nova_storage::{
     BlockFault, MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore, StorageError, verify_segment,
@@ -90,7 +90,7 @@ fn statistics_describe_blocks_without_reading_them() {
 
 #[test]
 fn invalid_input_is_rejected_and_leaves_nothing_behind() {
-    let (first, second) = (key("a", &[]), key("b", &[]));
+    let [first, second] = ["a", "b"].map(|name| Arc::new(key(name, &[])));
     let one = points(&[(1, 1.0)]);
     let cases = [
         vec![(&second, one.clone()), (&first, one.clone())],
@@ -352,7 +352,7 @@ fn a_timestamp_repeated_across_a_block_boundary_is_rejected() {
     points.push(points[MAX_BLOCK_POINTS - 1].clone());
     let mut writer = store.create_segment().unwrap();
     assert!(matches!(
-        writer.add_series(&key("load", &[]), points),
+        writer.add_series(&Arc::new(key("load", &[])), points),
         Err(StorageError::InvalidInput(_))
     ));
 }

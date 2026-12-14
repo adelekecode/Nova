@@ -203,8 +203,8 @@ impl Memory {
 
     /// Returns an error if there are so many series that points would soon have no room.
     ///
-    /// Series can take three quarters of the memory. Each counts twice, because the index of a segment on disk
-    /// has an entry of about the same size for every series in it.
+    /// Series can take three quarters of the memory. Each counts twice, because every segment on disk that has the
+    /// series needs some memory for it too. With short names, this is enough for about six segments.
     pub fn check_room_for_series(&self) -> Result<(), EngineError> {
         self.check_room_with(self.description_bytes)
     }
