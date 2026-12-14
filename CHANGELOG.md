@@ -8,6 +8,8 @@ Nova has not had a release yet.
 
 ### Added
 
+- **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
+  in with `AUTH`. Guessing is slowed down for the address that tries. [How to use it](docs/OPERATIONS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
   the most common time-series commands of Redis, such as `TS.ADD` and `TS.MRANGE`. [REDIS.md](docs/REDIS.md) lists
   these and every difference from Redis.
@@ -71,6 +73,9 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
+  container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
+  environment, and are then open to everyone.
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.

@@ -5,8 +5,10 @@ production or sensitive data.
 
 ## What Nova doesn't protect against yet
 
-- There is no authentication or encryption. Anyone who can reach the port can read and write everything, so
-  keep it on `127.0.0.1` or a network that you trust. The same is true of the status address.
+- Connections are not encrypted. Anyone between a client and the server can read the password and all data, so
+  keep the port on `127.0.0.1` or a network that you trust, or use an encrypted tunnel.
+- There is one password for everything. Whoever has it can read, change, and expire all data.
+- The status address has no password. It shows no points and no names of series.
 - Files are not encrypted. Protect the data directory with file permissions.
 
 These are known and planned. Everything else is worth a report, for example a request or a damaged file that

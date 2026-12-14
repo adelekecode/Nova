@@ -2,7 +2,9 @@
 
 mod commands;
 mod connection;
+mod logins;
 mod monitor;
+mod password;
 mod queries;
 mod redis;
 mod slots;
@@ -22,10 +24,12 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, ensure};
+use logins::{Logins, Origin};
 pub use monitor::Monitor;
 use nova_engine::{Durability, Engine, EngineOptions};
 use nova_query::Limits;
 use nova_types::Retention;
+pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
 use queries::Queries;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use slots::Slots;
@@ -98,6 +102,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Address on which Nova answers HTTP requests for its health and metrics, if any.
     pub status_listen: Option<String>,
+    /// A file that contains the password which clients need. See [`read_password`].
+    pub password_file: Option<PathBuf>,
+    /// Whether other machines can connect although there is no password. See [`check_exposure`].
+    pub allow_without_password: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -113,6 +121,8 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
             status_listen: None,
+            password_file: None,
+            allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
@@ -129,6 +139,10 @@ pub struct ServerConfigOverrides {
     pub data_dir: Option<PathBuf>,
     /// Override for [`ServerConfig::status_listen`].
     pub status_listen: Option<String>,
+    /// Override for [`ServerConfig::password_file`].
+    pub password_file: Option<PathBuf>,
+    /// Override for [`ServerConfig::allow_without_password`].
+    pub allow_without_password: Option<bool>,
     /// Override for [`ServerConfig::no_banner`].
     pub no_banner: Option<bool>,
     /// Override for [`EngineOptions::durability`].
@@ -177,6 +191,8 @@ struct ConfigFile {
     listen: Option<String>,
     data_dir: Option<PathBuf>,
     status_listen: Option<String>,
+    password_file: Option<PathBuf>,
+    allow_without_password: Option<bool>,
     no_banner: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_text")]
     durability: Option<Durability>,
@@ -214,6 +230,8 @@ impl From<ConfigFile> for ServerConfigOverrides {
             listen: value.listen,
             data_dir: value.data_dir,
             status_listen: value.status_listen,
+            password_file: value.password_file,
+            allow_without_password: value.allow_without_password,
             no_banner: value.no_banner,
             durability: value.durability,
             max_unsynced_ms: value.max_unsynced_ms,
@@ -277,8 +295,24 @@ pub fn load_server_config(
 fn read_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
+    // An error about this line would repeat it.
+    ensure!(
+        !contents.lines().any(is_password),
+        "the config file {} contains a password. Such files are often shared, so put it in a file of its \
+         own, and name that with password_file",
+        path.display()
+    );
     toml::from_str(&contents)
         .with_context(|| format!("failed to parse config file {}", path.display()))
+}
+
+/// Returns whether a line of a configuration file sets a password.
+fn is_password(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(key, _)| {
+        let key = key.trim().trim_matches(['"', '\'']);
+        key.to_ascii_lowercase().contains("password")
+            && !matches!(key, "password_file" | "allow_without_password")
+    })
 }
 
 fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
@@ -286,6 +320,8 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
         listen: std::env::var("NOVA_LISTEN").ok(),
         data_dir: std::env::var_os("NOVA_DATA_DIR").map(PathBuf::from),
         status_listen: std::env::var("NOVA_STATUS_LISTEN").ok(),
+        password_file: std::env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from),
+        allow_without_password: parse_optional_bool_env("NOVA_ALLOW_WITHOUT_PASSWORD")?,
         no_banner: parse_optional_bool_env("NOVA_NO_BANNER")?,
         durability: std::env::var("NOVA_DURABILITY")
             .ok()
@@ -375,6 +411,12 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     }
     if let Some(status_listen) = overrides.status_listen {
         config.status_listen = Some(status_listen);
+    }
+    if let Some(password_file) = overrides.password_file {
+        config.password_file = Some(password_file);
+    }
+    if let Some(allow_without_password) = overrides.allow_without_password {
+        config.allow_without_password = allow_without_password;
     }
     if let Some(no_banner) = overrides.no_banner {
         config.no_banner = no_banner;
@@ -519,27 +561,35 @@ pub async fn serve_with_limits_until_shutdown(
     limits: ServerLimits,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    serve_monitored(listener, engine, limits, Arc::default(), shutdown).await
+    serve_monitored(listener, engine, limits, None, Arc::default(), shutdown).await
 }
 
-/// Does the same as [`serve_with_limits_until_shutdown`], and reports what happens to a monitor.
+/// Does the same as [`serve_with_limits_until_shutdown`], and reports what happens to a monitor. If there is
+/// a password, clients need it.
 ///
 /// # Errors
 ///
-/// Returns an error if the shutdown future reports one, or if the engine cannot be flushed.
+/// Returns an error if the shutdown future reports one, if the engine cannot be flushed, or if the system
+/// has no random numbers.
 pub async fn serve_monitored(
     listener: TcpListener,
     engine: SharedEngine,
     limits: ServerLimits,
+    password: Option<&Password>,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     tokio::pin!(shutdown);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let slots = Slots::new(limits.max_connections, limits.client_idle_timeout);
+    let logins = password.map(Logins::new).transpose()?.map(Arc::new);
+    let slots = Slots::new(
+        limits.max_connections,
+        limits.client_idle_timeout,
+        logins.is_some(),
+    );
     let (queue, write_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
-    monitor.start(&engine, limits);
+    monitor.start(&engine, limits, logins.is_some());
     let services = Services {
         engine: Arc::clone(&engine),
         queue,
@@ -550,13 +600,14 @@ pub async fn serve_monitored(
             Arc::clone(&monitor),
         ),
         monitor: Arc::clone(&monitor),
+        logins,
     };
 
     loop {
         tokio::select! {
             (mut stream, peer) = accept(&listener) => {
                 drain_finished_connections(&mut connections);
-                let Some(slot) = slots.enter() else {
+                let Some(slot) = slots.enter(Origin::new(peer.ip())) else {
                     monitor.metrics.count_connection_error("TOO_MANY_CONNECTIONS");
                     if let Err(error) = connection::reject(&mut stream).await {
                         warn!(%peer, %error, "failed to reject connection");
@@ -620,6 +671,8 @@ struct Services {
     queue: WriteQueue,
     queries: Queries,
     monitor: Arc<Monitor>,
+    /// Set if clients have to log in.
+    logins: Option<Arc<Logins>>,
 }
 
 /// Waits for the next connection, however many attempts fail.
@@ -674,6 +727,8 @@ mod tests {
                 listen: Some("127.0.0.1:7000".to_owned()),
                 data_dir: Some(PathBuf::from("/config")),
                 status_listen: Some("127.0.0.1:7001".to_owned()),
+                password_file: Some(PathBuf::from("/config-password")),
+                allow_without_password: Some(true),
                 no_banner: Some(true),
                 durability: Some(Durability::Always),
                 max_unsynced_ms: Some(1),
@@ -699,6 +754,8 @@ mod tests {
                 listen: Some("127.0.0.1:8000".to_owned()),
                 data_dir: Some(PathBuf::from("/env")),
                 status_listen: Some("127.0.0.1:8001".to_owned()),
+                password_file: Some(PathBuf::from("/env-password")),
+                allow_without_password: Some(false),
                 no_banner: Some(false),
                 durability: Some(Durability::Unsafe),
                 max_unsynced_ms: Some(2),
@@ -724,6 +781,8 @@ mod tests {
                 listen: Some("127.0.0.1:9000".to_owned()),
                 data_dir: None,
                 status_listen: None,
+                password_file: None,
+                allow_without_password: None,
                 no_banner: Some(true),
                 durability: None,
                 max_unsynced_ms: Some(3),
@@ -753,6 +812,8 @@ mod tests {
                 listen: "127.0.0.1:9000".to_owned(),
                 data_dir: PathBuf::from("/env"),
                 status_listen: Some("127.0.0.1:8001".to_owned()),
+                password_file: Some(PathBuf::from("/env-password")),
+                allow_without_password: false,
                 no_banner: true,
                 limits: ServerLimits {
                     max_connections: 20,
@@ -840,5 +901,30 @@ max_series = 5000
         assert!(error.contains("a retention must be forever"), "{error}");
         std::fs::write(&path, "durability = \"unsafe\"\nmax_unsynced_ms = 0").unwrap();
         assert!(load_server_config(Some(&path), ServerConfigOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn a_config_file_names_the_password_file_but_holds_no_password() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nova.toml");
+        let settings = "password_file = \"/run/secrets/nova\"\nallow_without_password = true";
+        std::fs::write(&path, settings).unwrap();
+        let config = load_server_config(Some(&path), ServerConfigOverrides::default()).unwrap();
+        assert_eq!(
+            config.password_file,
+            Some(PathBuf::from("/run/secrets/nova"))
+        );
+        assert!(config.allow_without_password);
+
+        for line in [
+            "password = \"hunter2\"",
+            "  \"Password\"=hunter2",
+            "nova_password = 'hunter2",
+        ] {
+            std::fs::write(&path, format!("listen = \"127.0.0.1:1\"\n{line}")).unwrap();
+            let error = format!("{:#}", read_config_file(&path).unwrap_err());
+            assert!(error.contains("password_file"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 }

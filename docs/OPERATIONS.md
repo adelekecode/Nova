@@ -66,6 +66,43 @@ start, since guessing a limit could delete data. Restore that file from a backup
 again. If you remove it, start the server with a limit that is long enough until then.
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.
 
+## Passwords
+
+Nova only listens on an address that other machines can reach if it has a password. Make one and start the server
+with it:
+
+```bash
+cargo run -p nova-server -- password > nova-password
+chmod 600 nova-password
+cargo run -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+```
+
+A password has 16 to 128 bytes without spaces. The server reads it once, so changing it needs a restart. The data
+doesn't depend on it, so a lost password can simply be replaced.
+
+| Setting | Environment | |
+| --- | --- | --- |
+| `password_file` | `NOVA_PASSWORD_FILE` | **Recommended.** The file with the password |
+| | `NOVA_PASSWORD` | The password itself. `docker inspect` and some crash reports show it |
+| `allow_without_password` | `NOVA_ALLOW_WITHOUT_PASSWORD` | `true` lets everyone who can connect read and change all data |
+
+There is no option for the password itself, because other users of the machine could see it. The configuration
+file can't contain it either.
+
+- If there is a password, **it is needed on every address**, also on 127.0.0.1.
+- Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client.
+- After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
+  clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
+  `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
+- A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+
+**Connections aren't encrypted yet.** Others on the network can read the password, so use a network that you trust or
+an encrypted tunnel, such as SSH or WireGuard.
+
+In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
+owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
+the file. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+
 ## Monitoring
 
 Nova can answer HTTP requests about itself on a separate address. This is off by default:
@@ -84,7 +121,7 @@ cargo run -p nova-server -- --status-listen 127.0.0.1:7423
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
-There is no password, so only use an address that others can't reach. Both addresses need file handles, one
+This address has no password, so only use one that others can't reach. Both addresses need file handles, one
 for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
 
 ## Repairing a damaged log
@@ -116,6 +153,8 @@ start. Restore the data directory from a backup in both cases.
 listen = "127.0.0.1:7422"
 data_dir = "./nova-data"
 status_listen = "127.0.0.1:7423"
+password_file = "/etc/nova/password"
+allow_without_password = false
 no_banner = false
 durability = "group"
 max_unsynced_ms = 1000
@@ -141,10 +180,11 @@ query_timeout_ms = 30000
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`,
-`NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
+`NOVA_PASSWORD_FILE`, `NOVA_ALLOW_WITHOUT_PASSWORD`, `NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
 `NOVA_EXPIRY_DELAY_MS`, `NOVA_MAX_CONNECTIONS`,
 `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
 `NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
 `NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
 `NOVA_MAX_QUERY_SERIES`, `NOVA_MAX_QUERY_SCANNED_POINTS`, `NOVA_MAX_QUERY_RESULT_POINTS`,
-`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`.
+`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`. `NOVA_PASSWORD` has no
+setting in the file.

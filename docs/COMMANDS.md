@@ -5,6 +5,7 @@ run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series c
 
 | Command | Meaning |
 | --- | --- |
+| `AUTH [<user>] <password>` | [Log in](#logging-in), if the server has a password |
 | `PING` | Check server health |
 | `WRITE <series> <timestamp-ms> <value>` | Write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Write multiple points as one atomic WAL frame |
@@ -79,6 +80,19 @@ them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's set
 RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
 ```
 
+## Logging in
+
+If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
+
+```text
+AUTH 3f1c...
+OK
+```
+
+Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The only user is
+`default`, who doesn't have to be named. The answer to a wrong password takes a second, and the third ends the connection.
+A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
+
 ## Formats and limits
 
 Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
@@ -139,6 +153,10 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
+| `NOAUTH` | The command needs a login, or the client took too long to log in |
+| `WRONGPASS` | The user or the password is wrong |
+| `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
+| `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A log is damaged, see [Repairing a damaged log](OPERATIONS.md#repairing-a-damaged-log), or a segment is |

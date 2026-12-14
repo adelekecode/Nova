@@ -26,7 +26,7 @@ impl ServerProcess {
         Self::spawn_with(data_directory, &[])
     }
 
-    /// Starts a server like [`ServerProcess::spawn`], with additional arguments.
+    /// Starts a server like [`ServerProcess::spawn`], with additional arguments. They can have another address.
     pub fn spawn_with(data_directory: &Path, arguments: &[&str]) -> Self {
         Self::start(
             Command::new(env!("CARGO_BIN_EXE_nova-server")),
@@ -50,10 +50,13 @@ impl ServerProcess {
     }
 
     fn start(mut command: Command, data_directory: &Path, arguments: &[&str]) -> Self {
+        if !arguments.contains(&"--listen") {
+            command.args(["--listen", "127.0.0.1:0"]);
+        }
         let mut child = command
             .env_clear()
             .env("NO_COLOR", "1")
-            .args(["--no-banner", "--listen", "127.0.0.1:0", "--data-dir"])
+            .args(["--no-banner", "--data-dir"])
             .arg(data_directory)
             .args(arguments)
             .stdout(Stdio::piped())

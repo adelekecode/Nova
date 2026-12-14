@@ -1,5 +1,6 @@
 //! Nova's intentionally small v0.1 text protocol.
 
+mod login;
 #[cfg(test)]
 mod properties;
 mod query;
@@ -9,6 +10,7 @@ pub mod timeseries;
 
 use std::str::FromStr;
 
+pub use login::{DEFAULT_USER, Login, parse_auth};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, SeriesKey};
 pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
 pub use retention::{

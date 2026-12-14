@@ -1,12 +1,13 @@
 mod repair_command;
 
-use std::{future::Future, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{future::Future, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use nova_engine::{Durability, Engine};
 use nova_server::{
-    Monitor, ServerConfigOverrides, load_server_config, print_banner, serve_monitored, serve_status,
+    Monitor, PASSWORD_VARIABLE, Password, ServerConfig, ServerConfigOverrides, check_exposure,
+    is_reachable, load_server_config, print_banner, read_password, serve_monitored, serve_status,
 };
 use nova_types::Retention;
 use tokio::net::TcpListener;
@@ -31,6 +32,14 @@ struct Arguments {
     /// default. Anyone who can reach it can read them.
     #[arg(long)]
     status_listen: Option<String>,
+    /// File that contains the password which clients need. Without one, Nova only accepts connections from
+    /// this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since
+    /// other users of the machine can see those.
+    #[arg(long)]
+    password_file: Option<PathBuf>,
+    /// Let everyone who can connect read and change all data.
+    #[arg(long)]
+    allow_without_password: bool,
     /// When writes are acknowledged: after a disk synchronization each (always), after one that they
     /// share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged
     /// writes.
@@ -103,6 +112,8 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print a new password that is hard to guess.
+    Password,
     /// Check a stopped server's logs for damage, and optionally remove the damaged parts.
     ///
     /// Without --apply, nothing is changed. Exits with 0 if they are intact or were repaired, 2 if
@@ -121,12 +132,18 @@ async fn main() -> anyhow::Result<ExitCode> {
         .init();
 
     let arguments = Arguments::parse();
+    if let Some(Command::Password) = arguments.command {
+        println!("{}", Password::generate()?.reveal());
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = load_server_config(
         arguments.config.as_deref(),
         ServerConfigOverrides {
             listen: arguments.listen,
             data_dir: arguments.data_dir,
             status_listen: arguments.status_listen,
+            password_file: arguments.password_file,
+            allow_without_password: arguments.allow_without_password.then_some(true),
             no_banner: arguments.no_banner.then_some(true),
             durability: arguments.durability,
             max_unsynced_ms: arguments.max_unsynced_ms,
@@ -153,12 +170,43 @@ async fn main() -> anyhow::Result<ExitCode> {
         return repair_command::run(&config.data_dir, apply);
     }
 
+    run(config).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Serves the database until the process is asked to stop.
+async fn run(config: ServerConfig) -> anyhow::Result<()> {
+    let password = read_password(
+        config.password_file.as_deref(),
+        std::env::var(PASSWORD_VARIABLE),
+    )?;
+    // The database stays untouched if this fails.
+    let addresses = resolve(&config.listen).await?;
+    check_exposure(
+        &addresses,
+        password.is_some(),
+        config.allow_without_password,
+    )?;
+    if password.is_none() && addresses.iter().any(is_reachable) {
+        warn!(
+            listen = config.listen,
+            "there is no password: everyone who can connect may read and change all data"
+        );
+    }
+
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
     let monitor = Arc::new(Monitor::default());
     // Before opening the engine, since replaying logs can take a while.
     if let Some(address) = &config.status_listen {
-        let listener = bind(address).await?;
+        let addresses = resolve(address).await?;
+        if addresses.iter().any(is_reachable) {
+            warn!(
+                status_listen = address,
+                "everyone who can connect to the status address may read it"
+            );
+        }
+        let listener = bind(address, &addresses).await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
@@ -182,7 +230,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         }
     })?;
     let engine = Arc::new(engine);
-    let listener = bind(&config.listen).await?;
+    let listener = bind(&config.listen, &addresses).await?;
     let address = listener
         .local_addr()
         .context("failed to read the listening address")?;
@@ -192,12 +240,32 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     info!(%address, data_dir = %config.data_dir.display(), "Nova is ready");
 
-    serve_monitored(listener, engine, config.limits, monitor, shutdown).await?;
-    Ok(ExitCode::SUCCESS)
+    let limits = config.limits;
+    serve_monitored(
+        listener,
+        engine,
+        limits,
+        password.as_ref(),
+        monitor,
+        shutdown,
+    )
+    .await
 }
 
-async fn bind(address: &str) -> anyhow::Result<TcpListener> {
-    TcpListener::bind(address)
+/// Returns all addresses that a name with a port stands for.
+async fn resolve(address: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    let addresses: Vec<_> = tokio::net::lookup_host(address)
+        .await
+        .with_context(|| format!("failed to look up {address}"))?
+        .collect();
+    ensure!(!addresses.is_empty(), "{address} stands for no address");
+    Ok(addresses)
+}
+
+/// Listens on the first address that is free. They were looked up before, so that the name can't stand for
+/// others by now.
+async fn bind(address: &str, addresses: &[SocketAddr]) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(addresses)
         .await
         .with_context(|| format!("failed to bind {address}"))
 }

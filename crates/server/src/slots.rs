@@ -1,20 +1,30 @@
 //! Which connections are open, and which of them can be closed to make room for another.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use tokio::sync::Notify;
 
+use crate::logins::Origin;
+
+/// Most connections that can wait for a login, if there are enough places. At most half of them can.
+const MAX_GUESTS: usize = 128;
+
 /// The open connections.
 ///
 /// A connection that waits for its client for long stays open, because programs often keep some ready for
 /// later. It only has to go when there are too many and another client wants to connect.
+///
+/// Those that still have to log in are guests. There are fewer places for them, so that nobody without a
+/// password can take all.
 pub struct Slots {
     max: usize,
     idle_timeout: Duration,
+    /// Whether new connections are guests.
+    needs_login: bool,
     state: Mutex<State>,
 }
 
@@ -22,6 +32,8 @@ pub struct Slots {
 struct State {
     next: u64,
     open: HashMap<u64, Arc<Waiting>>,
+    /// Those that still have to log in, with the oldest first.
+    guests: BTreeMap<u64, Origin>,
 }
 
 #[derive(Default)]
@@ -40,32 +52,66 @@ enum Since {
 }
 
 impl Slots {
-    pub fn new(max: usize, idle_timeout: Duration) -> Arc<Self> {
+    pub fn new(max: usize, idle_timeout: Duration, needs_login: bool) -> Arc<Self> {
         Arc::new(Self {
             max,
             idle_timeout,
+            needs_login,
             state: Mutex::default(),
         })
     }
 
     /// Returns a place for a new connection, or `None` if every other one is in use. This may ask the
     /// connection that has been idle for the longest time to close.
-    pub fn enter(self: &Arc<Self>) -> Option<Slot> {
+    pub fn enter(self: &Arc<Self>, origin: Origin) -> Option<Slot> {
         let mut state = lock(&self.state);
+        if self.needs_login {
+            self.make_room_for_guest(&mut state);
+        }
         if state.open.len() >= self.max {
             let idlest = self.idlest(&state)?;
             // It doesn't count anymore, although it may take a moment to close.
             state.open.remove(&idlest);
+            state.guests.remove(&idlest);
         }
         let id = state.next;
         state.next += 1;
         let waiting = Arc::new(Waiting::default());
         state.open.insert(id, Arc::clone(&waiting));
+        if self.needs_login {
+            state.guests.insert(id, origin);
+        }
         Some(Slot {
             slots: Arc::clone(self),
             id,
+            origin,
             waiting,
         })
+    }
+
+    /// Closes a guest if there are too many. It is the oldest from the address that has the most of them, so
+    /// nobody can push out the guests from other addresses.
+    fn make_room_for_guest(&self, state: &mut State) {
+        let max = MAX_GUESTS.min(self.max / 2).max(1);
+        if state.guests.len() < max {
+            return;
+        }
+        let mut counts: HashMap<Origin, usize> = HashMap::new();
+        for origin in state.guests.values() {
+            *counts.entry(*origin).or_default() += 1;
+        }
+        let most = counts.values().max().copied();
+        let oldest = state.guests.iter();
+        let oldest = oldest.map(|(id, origin)| (*id, counts[origin]));
+        let mut oldest = oldest.filter(|(_, count)| Some(*count) == most);
+        let Some((id, _)) = oldest.next() else {
+            return;
+        };
+        state.guests.remove(&id);
+        if let Some(waiting) = state.open.remove(&id) {
+            *lock(&waiting.since) = Since::Evicted;
+            waiting.evicted.notify_one();
+        }
     }
 
     /// Finds the connection that has been idle for the longest time, and evicts it.
@@ -94,6 +140,7 @@ impl Slots {
 pub struct Slot {
     slots: Arc<Slots>,
     id: u64,
+    origin: Origin,
     waiting: Arc<Waiting>,
 }
 
@@ -117,6 +164,26 @@ impl Slot {
         true
     }
 
+    /// Returns where the client connects from.
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// Says that the client has logged in. Returns false if it was evicted before that.
+    pub fn leave_guests(&self) -> bool {
+        lock(&self.slots.state).guests.remove(&self.id).is_some()
+    }
+
+    /// Says that the client has to log in again.
+    pub fn join_guests(&self) {
+        let mut state = lock(&self.slots.state);
+        // Not if it is evicted already.
+        if state.open.contains_key(&self.id) && !state.guests.contains_key(&self.id) {
+            self.slots.make_room_for_guest(&mut state);
+            state.guests.insert(self.id, self.origin);
+        }
+    }
+
     /// Waits until the connection has to make room for another.
     pub async fn evicted(&self) {
         self.waiting.evicted.notified().await;
@@ -125,7 +192,9 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.slots.state).open.remove(&self.id);
+        let mut state = lock(&self.slots.state);
+        state.open.remove(&self.id);
+        state.guests.remove(&self.id);
     }
 }
 
@@ -137,43 +206,84 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::{thread::sleep, time::Duration};
 
-    use super::Slots;
+    use super::{MAX_GUESTS, Origin, Slots};
 
     const TIMEOUT: Duration = Duration::from_millis(10);
 
+    fn origin(number: u8) -> Origin {
+        Origin::new([10, 0, 0, number].into())
+    }
+
     #[test]
     fn the_longest_idle_connection_makes_room() {
-        let slots = Slots::new(3, TIMEOUT);
-        let [working, first, second] = [(); 3].map(|()| slots.enter().unwrap());
+        let slots = Slots::new(3, TIMEOUT, false);
+        let [working, first, second] = [(); 3].map(|()| slots.enter(origin(1)).unwrap());
         assert!(working.begin());
         first.wait();
         sleep(TIMEOUT);
         second.wait();
         // Waiting on doesn't make it younger.
         first.wait();
-        let new = slots.enter().unwrap();
+        let new = slots.enter(origin(1)).unwrap();
         assert!(!first.begin());
         assert!(second.begin() && working.begin());
 
         // None of the others has been idle for long enough.
         new.wait();
-        assert!(slots.enter().is_none());
+        assert!(slots.enter(origin(1)).is_none());
         // The evicted one has no place to give back.
         drop(first);
-        assert!(slots.enter().is_none());
+        assert!(slots.enter(origin(1)).is_none());
         drop(second);
-        assert!(slots.enter().is_some());
+        assert!(slots.enter(origin(1)).is_some());
     }
 
     #[test]
     fn a_request_in_time_keeps_the_connection() {
-        let slots = Slots::new(1, TIMEOUT);
-        let only = slots.enter().unwrap();
+        let slots = Slots::new(1, TIMEOUT, false);
+        let only = slots.enter(origin(1)).unwrap();
         only.wait();
         sleep(TIMEOUT);
         assert!(only.begin());
-        assert!(slots.enter().is_none());
+        assert!(slots.enter(origin(1)).is_none());
         only.wait();
-        assert!(slots.enter().is_none());
+        assert!(slots.enter(origin(1)).is_none());
+    }
+
+    #[test]
+    fn guests_only_push_out_those_from_the_same_address() {
+        let slots = Slots::new(1_000, TIMEOUT, true);
+        let quiet = slots.enter(origin(1)).unwrap();
+        let client = slots.enter(origin(2)).unwrap();
+        assert!(client.leave_guests());
+        let attackers: Vec<_> = (0..MAX_GUESTS * 3)
+            .map(|_| slots.enter(origin(2)).unwrap())
+            .collect();
+        let open: Vec<_> = attackers.iter().map(super::Slot::begin).collect();
+        let evicted = MAX_GUESTS * 2 + 1;
+        assert!(open[..evicted].iter().all(|is_open| !is_open));
+        assert!(open[evicted..].iter().all(|is_open| *is_open));
+        assert!(!attackers[0].leave_guests(), "it was evicted");
+        assert!(quiet.begin() && client.begin());
+
+        // An evicted one has no place to come back to.
+        attackers[0].join_guests();
+        assert!(!attackers[0].begin() && attackers[evicted].begin());
+        // But one that has to log in again takes the place of a guest.
+        client.join_guests();
+        assert!(client.begin() && !attackers[evicted].begin());
+        drop(attackers);
+        drop(client);
+        assert!(quiet.leave_guests());
+        assert!(super::lock(&slots.state).guests.is_empty());
+        assert_eq!(super::lock(&slots.state).open.len(), 1);
+    }
+
+    #[test]
+    fn half_of_the_places_are_not_for_guests() {
+        let slots = Slots::new(4, TIMEOUT, true);
+        let guests = [1, 2, 3].map(|number| slots.enter(origin(number)).unwrap());
+        assert!(!guests[0].begin(), "the oldest of those with one each");
+        assert!(guests[1].begin() && guests[2].begin());
     }
 }

@@ -1,7 +1,7 @@
 //! The commands that clients of Redis can send. Those of Nova itself are among them.
 
 use nova_protocol::{
-    Command, ParseError, parse,
+    Command, Login, ParseError, parse,
     resp::{Reply, Version},
     timeseries::{self, TimeSeriesCommand},
 };
@@ -17,6 +17,8 @@ pub enum Request {
     TimeSeries(TimeSeriesCommand),
     /// Facts about the server.
     Info,
+    /// A user and a password.
+    Login(Login),
     /// Something about the connection, which needs no data.
     Connection(Connection),
 }
@@ -28,8 +30,8 @@ pub enum Connection {
     Ping(Option<Vec<u8>>),
     /// Sends back what it was sent.
     Echo(Vec<u8>),
-    /// Chooses the version of the protocol, and asks who answers.
-    Hello(Option<Version>),
+    /// Chooses the version of the protocol, and asks who answers. It can log in at the same time.
+    Hello(Option<Version>, Option<Login>),
     /// Something that is accepted because it makes no difference, such as the client's name.
     Accept,
     /// Asks for the name of the connection, which isn't kept.
@@ -50,6 +52,13 @@ pub enum Connection {
 /// Most client libraries send this command around a pipeline unless they are told not to.
 const NO_TRANSACTIONS: &str = "MULTI is not supported, and the commands after it are carried out one by \
      one. Use a pipeline without a transaction, such as pipeline(transaction=False) in Python";
+
+/// Returns whether clients can send a command before they have logged in.
+pub fn is_for_guests(name: &[u8]) -> bool {
+    [&b"AUTH"[..], b"HELLO", b"RESET", b"QUIT"]
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
 
 /// Parses a request. The name of a command can be in lower case.
 pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
@@ -79,16 +88,17 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
     }
     let connection = match (upper.as_str(), arguments) {
         ("PING", []) => Connection::Ping(None),
-        ("HELLO", arguments) => Connection::Hello(parse_hello(arguments)?),
+        ("HELLO", arguments) => {
+            let (version, login) = parse_hello(arguments)?;
+            Connection::Hello(version, login)
+        }
         ("QUIT", []) => Connection::Quit,
         ("RESET", []) => Connection::Reset,
         ("SELECT", [database]) if database == "0" => Connection::Accept,
         ("SELECT", [_]) => return Err(Refusal::new("ERR", "there is only database 0")),
-        ("AUTH", [_] | [_, _]) => {
-            return Err(Refusal::new(
-                "ERR",
-                "AUTH was sent, but this server has no passwords",
-            ));
+        ("AUTH", words @ ([_] | [_, _])) => {
+            let login = Login::parse(words.iter().map(String::as_str))?;
+            return Ok(Request::Login(login));
         }
         ("CLIENT", [action, arguments @ ..]) => parse_client(action, arguments)?,
         ("COMMAND", arguments) => {
@@ -127,9 +137,9 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
 }
 
 /// Parses `HELLO [version [AUTH user password] [SETNAME name]]`.
-fn parse_hello(arguments: &[String]) -> Result<Option<Version>, Refusal> {
+fn parse_hello(arguments: &[String]) -> Result<(Option<Version>, Option<Login>), Refusal> {
     let Some((version, mut options)) = arguments.split_first() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let version = match version.as_str() {
         "2" => Version::Two,
@@ -140,19 +150,18 @@ fn parse_hello(arguments: &[String]) -> Result<Option<Version>, Refusal> {
         }
         _ => return Err(Refusal::new("NOPROTO", "unsupported protocol version")),
     };
+    let mut login = None;
     while let Some((option, rest)) = options.split_first() {
         options = match (option.to_ascii_uppercase().as_str(), rest) {
             ("SETNAME", [_, rest @ ..]) => rest,
-            ("AUTH", [_, _, ..]) => {
-                return Err(Refusal::new(
-                    "ERR",
-                    "AUTH was sent, but this server has no passwords",
-                ));
+            ("AUTH", [user, password, rest @ ..]) => {
+                login = Some(Login::parse([user.as_str(), password])?);
+                rest
             }
             _ => return Err(Refusal::new("ERR", "syntax error in HELLO")),
         };
     }
-    Ok(Some(version))
+    Ok((Some(version), login))
 }
 
 fn parse_client(action: &str, arguments: &[String]) -> Result<Connection, Refusal> {
@@ -179,7 +188,7 @@ impl Connection {
         match self {
             Self::Ping(None) => Reply::Simple("PONG".to_owned()),
             Self::Ping(Some(message)) | Self::Echo(message) => Reply::Bytes(message),
-            Self::Hello(chosen) => {
+            Self::Hello(chosen, _) => {
                 *version = chosen.unwrap_or(*version);
                 let number = match version {
                     Version::Two => 2,
@@ -211,7 +220,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use nova_protocol::{
-        Command,
+        Command, Login,
         resp::{Reply, Version},
     };
 
@@ -245,14 +254,21 @@ mod tests {
     #[test]
     fn what_clients_send_when_they_connect_is_accepted() {
         for (words, expected) in [
-            (&["HELLO", "3"][..], Connection::Hello(Some(Version::Three))),
+            (
+                &["HELLO", "3"][..],
+                Connection::Hello(Some(Version::Three), None),
+            ),
             (
                 &["hello", "2", "setname", "me"],
-                Connection::Hello(Some(Version::Two)),
+                Connection::Hello(Some(Version::Two), None),
             ),
-            (&["HELLO"], Connection::Hello(None)),
+            (&["HELLO"], Connection::Hello(None, None)),
             (&["CLIENT", "SETINFO", "LIB-NAME", "x"], Connection::Accept),
             (&["client", "setname", "x"], Connection::Accept),
+            (
+                &["HELLO", "3", "AUTH", "ann", "secret", "SETNAME", "me"],
+                Connection::Hello(Some(Version::Three), Login::parse(["ann", "secret"]).ok()),
+            ),
             (&["SELECT", "0"], Connection::Accept),
             (&["COMMAND"], Connection::Commands { docs: false }),
             (&["COMMAND", "DOCS"], Connection::Commands { docs: true }),
@@ -297,9 +313,9 @@ mod tests {
     #[test]
     fn the_version_lasts_until_it_is_changed() {
         let mut version = Version::Two;
-        let hello = Connection::Hello(Some(Version::Three)).answer(&mut version, 1);
+        let hello = Connection::Hello(Some(Version::Three), None).answer(&mut version, 1);
         assert!(matches!(hello, Reply::Map(_)));
-        Connection::Hello(None).answer(&mut version, 1);
+        Connection::Hello(None, None).answer(&mut version, 1);
         assert_eq!(version, Version::Three);
         Connection::Reset.answer(&mut version, 1);
         assert_eq!(version, Version::Two);

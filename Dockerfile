@@ -28,8 +28,8 @@ COPY LICENSE /usr/share/doc/nova/LICENSE
 # write to it.
 COPY --from=build --chown=65532:65532 /out/data /data
 
-# A container has its own 127.0.0.1, which nothing outside can reach. Nova has no password yet, so
-# only publish this port where everyone who can connect may read and change the data.
+# A container has its own 127.0.0.1, which nothing outside can reach. So Nova listens on all addresses, and only
+# starts with a password in NOVA_PASSWORD or NOVA_PASSWORD_FILE, or with NOVA_ALLOW_WITHOUT_PASSWORD=true.
 # These come before a configuration file. Use --listen and --data-dir to change them.
 ENV NOVA_LISTEN=0.0.0.0:7422 \
     NOVA_DATA_DIR=/data

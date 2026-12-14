@@ -24,4 +24,5 @@ Copy [the template](template.md) to the next number.
 - [0007: Durability modes](0007-durability-modes.md)
 - [0008: Data expiry](0008-data-expiry.md)
 - [0009: Redis clients](0009-redis-clients.md)
+- [0010: Passwords and encryption](0010-passwords-and-encryption.md)
 

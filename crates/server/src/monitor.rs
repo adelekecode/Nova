@@ -42,6 +42,7 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
+    has_password: bool,
 }
 
 impl Default for Monitor {
@@ -58,10 +59,14 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits) {
+    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
-        let _ = self.serving.set(Serving { engine, limits });
+        let _ = self.serving.set(Serving {
+            engine,
+            limits,
+            has_password,
+        });
         *self.lock_phase() = Phase::Running;
     }
 
@@ -130,6 +135,16 @@ impl Monitor {
                 "connections",
                 &format_args!("{connections} of {}", limits.max_connections),
             );
+            line(
+                "connections_before_login",
+                &metrics.connections_before_login.get(),
+            );
+            let password = if serving.has_password {
+                "needed"
+            } else {
+                "none"
+            };
+            line("password", &password);
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -246,13 +261,15 @@ pub enum RequestKind {
     Create,
     /// What clients of Redis ask about the connection itself.
     Connection,
+    /// A login, also as a part of `HELLO`.
+    Auth,
     /// The request could not be parsed.
     Invalid,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "ping",
         "write",
         "batch",
@@ -263,6 +280,7 @@ impl RequestKind {
         "info",
         "create",
         "connection",
+        "auth",
         "invalid",
     ];
 
@@ -290,6 +308,8 @@ impl From<&Command> for RequestKind {
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
     pub connections: Gauge,
+    /// Those that still have to log in.
+    pub connections_before_login: Gauge,
     pub connections_accepted: Counter,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
@@ -336,6 +356,11 @@ impl ServerMetrics {
             "nova_connections",
             "Open client connections.",
             self.connections.get(),
+        );
+        text.gauge(
+            "nova_connections_before_login",
+            "Open client connections that still have to log in.",
+            self.connections_before_login.get(),
         );
         text.counter(
             "nova_connections_accepted",
@@ -545,7 +570,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -572,7 +597,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
         let commit = queue.submit(write.unwrap()).await.unwrap();
@@ -588,7 +613,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());

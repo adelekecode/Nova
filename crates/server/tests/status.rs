@@ -98,7 +98,7 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            serve_monitored(listener, engine, limits, monitor, shutdown)
+            serve_monitored(listener, engine, limits, None, monitor, shutdown)
                 .await
                 .unwrap();
         });

@@ -11,7 +11,7 @@ though:** it only stores time series, and has no `SET`, `GET`, or other data typ
 
 ## Connect
 
-Use your client as always, with port 7422 and no password:
+Use your client as always, with port 7422:
 
 ```text
 $ redis-cli -p 7422
@@ -26,8 +26,8 @@ There are guides for [Python](../clients/python/README.md), [TypeScript](../clie
 [Go](../clients/go/README.md), and [Java](../clients/java/README.md), whose clients [are tested](../clients/README.md).
 Other clients should work too if they support version 2 or 3 of the protocol. Please report one that doesn't.
 
-**Anyone who can reach the server can read and change everything**, because Nova has no passwords and no encryption
-yet. Keep it on a network that you trust.
+If the server [has a password](OPERATIONS.md#passwords), set it in your client as you would for Redis. The user is
+`default`, or left out. Connections aren't encrypted yet, so keep Nova on a network that you trust.
 
 ## Commands
 
@@ -40,7 +40,8 @@ yet. Keep it on a network that you trust.
 | `TS.MGET FILTER condition ...` | `LATEST`, `WITHLABELS`, `SELECTED_LABELS` |
 | `TS.RANGE key from to` | `LATEST`, `COUNT`, `FILTER_BY_VALUE`, `AGGREGATION`, `BUCKETTIMESTAMP`, `ALIGN 0` |
 | `TS.MRANGE from to FILTER condition ...` | The same, and `WITHLABELS`, `SELECTED_LABELS` |
-| `PING`, `ECHO`, `HELLO`, `QUIT`, `RESET` | `SETNAME` of `HELLO` |
+| `PING`, `ECHO`, `HELLO`, `QUIT`, `RESET` | `AUTH` and `SETNAME` of `HELLO` |
+| `AUTH` | With or without the user `default` |
 | `SELECT 0` | |
 | `CLIENT` | `ID`, `GETNAME`, `SETNAME`, `SETINFO` |
 | `INFO` | Any section, which makes no difference |
@@ -78,7 +79,8 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands |
 | **Transactions** | `MULTI` and `EXEC` | Refused. Use a pipeline without a transaction, such as `pipeline(transaction=False)` in Python |
 | **Databases** | 16 | Only database 0 |
-| **Passwords** | `AUTH` | Refused |
+| **Users** | Many, with rights | Only `default`, who can do everything |
+| **Wrong passwords** | Answered at once | Answered after a second. The third ends the connection |
 | **Errors** | `ERR` or another code, and a text | The same. Nova's own commands also have [more codes](COMMANDS.md#formats-and-limits), such as `INVALID_NUMBER` |
 | **When a write is confirmed** | Before it is on the disk, with the usual settings | When it is on the disk, unless `durability` is `unsafe` |
 | **Size of a request** | 512 MB for each argument | 256 KiB for all arguments, set with [`max_request_bytes`](OPERATIONS.md#configuration-file). A pipeline can be larger, because this counts for each command |

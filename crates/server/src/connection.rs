@@ -15,7 +15,7 @@ use anyhow::anyhow;
 use nova_engine::EngineError;
 use nova_metrics::Entered;
 use nova_protocol::{
-    Command, parse,
+    Command, Login, parse, parse_auth,
     resp::{self, MalformedRequest, Reply, Version},
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
@@ -27,12 +27,13 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::watch,
-    time::timeout,
+    time::{self, sleep_until, timeout},
 };
 
 use crate::{
     ServerLimits, Services,
     commands::{self, Prepared, Refusal},
+    logins::LoginError,
     monitor::RequestKind,
     redis::{self, Connection},
     slots::Slot,
@@ -52,6 +53,17 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// requests of a pipeline before they read the first answer, so this decides how long one can be.
 const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
 
+/// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client can accept no bytes of an answer before it has logged in.
+const GUEST_STALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// The longest request before that.
+const MAX_GUEST_REQUEST_BYTES: usize = 1024;
+/// The connection is closed once this many bytes of answers were not taken by the client before that.
+const MAX_GUEST_UNSENT_BYTES: usize = 256 * 1024;
+/// The connection is closed after this many wrong passwords.
+const MAX_WRONG_PASSWORDS: u32 = 3;
+
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
     stream
@@ -65,7 +77,7 @@ pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
 pub async fn serve(
     stream: TcpStream,
     services: &Services,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     limits: ServerLimits,
     slot: &Slot,
 ) -> anyhow::Result<()> {
@@ -85,16 +97,21 @@ pub async fn serve(
         output: Vec::new(),
         sent: 0,
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        guest: None,
+        wrong_passwords: 0,
+        shutdown,
     };
+    session.forget_login();
     loop {
         let end = session.answer_all().await?;
         session.finish_writes().await;
-        if end || *shutdown.borrow() {
+        if end || *session.shutdown.borrow() {
             session.send().await?;
             break;
         }
         session.send_some()?;
         let has_unsent = session.unsent() > 0;
+        let login_until = session.guest.as_ref().map(|guest| guest.until);
         if !has_unsent {
             slot.wait();
         }
@@ -114,7 +131,12 @@ pub async fn serve(
                 session.send().await?;
                 break;
             }
-            changed = shutdown.changed() => {
+            () = sleep_until(login_until.unwrap_or_else(time::Instant::now)), if login_until.is_some() => {
+                session.say_goodbye();
+                session.send().await?;
+                break;
+            }
+            changed = session.shutdown.changed() => {
                 if changed.is_err() {
                     break;
                 }
@@ -150,6 +172,17 @@ struct Session<'a> {
     sent: usize,
     /// Tells this connection apart from all others since the server started.
     id: i64,
+    /// Set as long as the client has to log in.
+    guest: Option<Guest<'a>>,
+    wrong_passwords: u32,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// A client that has to log in.
+struct Guest<'a> {
+    /// When it must have done that.
+    until: time::Instant,
+    _counted: Entered<'a>,
 }
 
 /// A write whose answer comes next, after those before it.
@@ -199,7 +232,12 @@ impl<'a> Session<'a> {
             self.input.consume(request.length);
             match request.command {
                 Ok(redis::Request::Connection(command)) => {
-                    if self.manage(command).await {
+                    if self.manage(command).await? {
+                        return Ok(true);
+                    }
+                }
+                Ok(redis::Request::Login(login)) => {
+                    if self.authenticate(&login).await? {
                         return Ok(true);
                     }
                 }
@@ -214,6 +252,9 @@ impl<'a> Session<'a> {
             if self.output.len() >= MAX_OUTPUT_BYTES {
                 self.send_some()?;
             }
+            if self.guest.is_some() && self.unsent() >= MAX_GUEST_UNSENT_BYTES {
+                return Ok(true);
+            }
             if self.unsent() >= MAX_UNSENT_BYTES {
                 self.send().await?;
             }
@@ -223,7 +264,19 @@ impl<'a> Session<'a> {
     /// Reads the next request, or returns `None` if its end hasn't arrived. Fails if nothing after it can
     /// be understood.
     fn next_request(&mut self) -> Result<Option<Request>, Refusal> {
-        let max_bytes = self.limits.max_request_bytes;
+        let is_guest = self.guest.is_some();
+        let max_bytes = if is_guest {
+            MAX_GUEST_REQUEST_BYTES.min(self.limits.max_request_bytes)
+        } else {
+            self.limits.max_request_bytes
+        };
+        let too_large = || {
+            if is_guest {
+                login_needed()
+            } else {
+                too_large(max_bytes)
+            }
+        };
         loop {
             let input = self.input.rest();
             let Some(&first) = input.first() else {
@@ -236,7 +289,8 @@ impl<'a> Session<'a> {
             });
             match protocol {
                 Protocol::Text => {
-                    let Some(line) = self.input.line(max_bytes)? else {
+                    let line = self.input.line(max_bytes).map_err(|TooLong| too_large())?;
+                    let Some(line) = line else {
                         return Ok(None);
                     };
                     let length = line.len();
@@ -244,17 +298,18 @@ impl<'a> Session<'a> {
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     let line = std::str::from_utf8(line)
                         .map_err(|_| Refusal::new("INVALID_TEXT", "the line is not valid UTF-8"))?;
-                    let command = parse(line).map(redis::Request::Nova);
-                    return Ok(Some(Request {
-                        command: command.map_err(Refusal::from),
-                        length,
-                    }));
+                    let command = match parse_auth(line) {
+                        Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
+                        None if is_guest => Err(login_needed()),
+                        None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
+                    };
+                    return Ok(Some(Request { command, length }));
                 }
                 Protocol::Resp(_) => {
                     let request =
                         resp::read_request(input, max_bytes).map_err(|error| match error {
                             MalformedRequest::Syntax => Refusal::new("ERR", error),
-                            MalformedRequest::TooLarge => too_large(max_bytes),
+                            MalformedRequest::TooLarge => too_large(),
                         })?;
                     let Some(request) = request else {
                         return Ok(None);
@@ -264,7 +319,11 @@ impl<'a> Session<'a> {
                         self.input.consume(length);
                         continue;
                     }
-                    let command = redis::parse_request(&request.arguments);
+                    let command = if is_guest && !redis::is_for_guests(request.arguments[0]) {
+                        Err(login_needed())
+                    } else {
+                        redis::parse_request(&request.arguments)
+                    };
                     return Ok(Some(Request { command, length }));
                 }
             }
@@ -427,16 +486,118 @@ impl<'a> Session<'a> {
     }
 
     /// Answers a question about the connection. Returns whether it has to end.
-    async fn manage(&mut self, command: Connection) -> bool {
-        let Some(Protocol::Resp(version)) = &mut self.protocol else {
-            return true;
-        };
+    async fn manage(&mut self, mut command: Connection) -> anyhow::Result<bool> {
         let started = Instant::now();
+        // Answers to earlier requests depend on the version that this can change.
+        self.finish_writes().await;
+        if let Connection::Hello(_, login) = &mut command {
+            let refusal = match login.take() {
+                Some(login) => match self.log_in(&login).await? {
+                    LoginResult::Done => None,
+                    LoginResult::Refused(refusal) => Some(refusal),
+                    LoginResult::Gone => return Ok(true),
+                },
+                None => self.guest.is_some().then(login_needed),
+            };
+            if let Some(refusal) = refusal {
+                return Ok(self.refuse_login(started, refusal));
+            }
+        }
+        if command == Connection::Reset {
+            self.forget_login();
+        }
+        let Some(Protocol::Resp(version)) = &mut self.protocol else {
+            return Ok(true);
+        };
         let is_end = command == Connection::Quit;
         let reply = command.answer(version, self.id);
-        self.finish_writes().await;
         self.finish(RequestKind::Connection, started, Ok(reply));
+        Ok(is_end)
+    }
+
+    /// Answers `AUTH`. Returns whether the connection has to end.
+    async fn authenticate(&mut self, login: &Login) -> anyhow::Result<bool> {
+        let started = Instant::now();
+        self.finish_writes().await;
+        match self.log_in(login).await? {
+            LoginResult::Done => {
+                self.finish(RequestKind::Auth, started, Ok(Reply::ok()));
+                Ok(false)
+            }
+            LoginResult::Refused(refusal) => Ok(self.refuse_login(started, refusal)),
+            LoginResult::Gone => Ok(true),
+        }
+    }
+
+    /// Answers a login that failed. Returns whether the connection has to end.
+    fn refuse_login(&mut self, started: Instant, refusal: Refusal) -> bool {
+        let is_end =
+            refusal.code == TOO_MANY_ATTEMPTS || self.wrong_passwords >= MAX_WRONG_PASSWORDS;
+        self.finish(RequestKind::Auth, started, Err(refusal));
         is_end
+    }
+
+    /// Checks a user and a password. A connection stays what it was unless they are right.
+    async fn log_in(&mut self, login: &Login) -> anyhow::Result<LoginResult> {
+        let Some(logins) = &self.services.logins else {
+            let is_resp = matches!(self.protocol, Some(Protocol::Resp(_)));
+            let code = if is_resp { "ERR" } else { "NO_PASSWORD_SET" };
+            let message = "AUTH was sent, but this server has no password";
+            return Ok(LoginResult::Refused(Refusal::new(code, message)));
+        };
+        // This can take a while, and the answers before it are ready.
+        self.send_some()?;
+        let before = time::Instant::now();
+        let result = tokio::select! {
+            result = logins.check(self.slot.origin(), login) => result,
+            () = self.slot.evicted() => {
+                self.say_goodbye();
+                return Ok(LoginResult::Gone);
+            }
+            _ = self.shutdown.changed() => return Ok(LoginResult::Gone),
+        };
+        match result {
+            Ok(()) => {
+                if self.guest.is_some() && !self.slot.leave_guests() {
+                    self.say_goodbye();
+                    return Ok(LoginResult::Gone);
+                }
+                self.guest = None;
+                Ok(LoginResult::Done)
+            }
+            Err(error) => {
+                if let Some(guest) = &mut self.guest {
+                    guest.until += before.elapsed();
+                }
+                Ok(LoginResult::Refused(match error {
+                    LoginError::Wrong => {
+                        self.wrong_passwords += 1;
+                        Refusal::new("WRONGPASS", "the user or the password is wrong")
+                    }
+                    LoginError::TooMany => Refusal::new(
+                        TOO_MANY_ATTEMPTS,
+                        "too many passwords from this address wait to be checked; try again later",
+                    ),
+                }))
+            }
+        }
+    }
+
+    /// Makes the client log in, if the server has a password.
+    fn forget_login(&mut self) {
+        if self.services.logins.is_none() {
+            return;
+        }
+        self.slot.join_guests();
+        self.guest = Some(Guest {
+            until: time::Instant::now() + LOGIN_TIMEOUT,
+            _counted: self
+                .services
+                .monitor
+                .metrics
+                .connections_before_login
+                .enter(),
+        });
     }
 
     /// Answers a request that can't be carried out.
@@ -490,23 +651,29 @@ impl<'a> Session<'a> {
 
     /// Says why the connection ends. Clients of Redis don't expect an answer without a question.
     fn say_goodbye(&mut self) {
+        let refusal = if self.guest.is_some() {
+            login_needed()
+        } else {
+            let timeout = self.limits.client_idle_timeout.as_millis();
+            let message = format!("connection idle for more than {timeout} ms");
+            Refusal::new("IDLE_TIMEOUT", message)
+        };
         let metrics = &self.services.monitor.metrics;
-        metrics.count_connection_error("IDLE_TIMEOUT");
+        metrics.count_connection_error(refusal.code);
         if !matches!(self.protocol, Some(Protocol::Resp(_))) {
-            self.answer(Err(Refusal::new(
-                "IDLE_TIMEOUT",
-                format!(
-                    "connection idle for more than {} ms",
-                    self.limits.client_idle_timeout.as_millis()
-                ),
-            )));
+            self.answer(Err(refusal));
         }
     }
 
     /// Sends all answers, however long the client takes.
     async fn send(&mut self) -> anyhow::Result<()> {
         let unsent = &self.output[self.sent..];
-        write_response(&mut self.writer, unsent, self.limits.client_idle_timeout).await?;
+        let stall_timeout = if self.guest.is_some() {
+            GUEST_STALL_TIMEOUT.min(self.limits.client_idle_timeout)
+        } else {
+            self.limits.client_idle_timeout
+        };
+        write_response(&mut self.writer, unsent, stall_timeout).await?;
         self.sent = self.output.len();
         self.forget_sent();
         Ok(())
@@ -543,12 +710,32 @@ impl<'a> Session<'a> {
     }
 }
 
+const TOO_MANY_ATTEMPTS: &str = "TOO_MANY_ATTEMPTS";
+
+/// What became of a login.
+enum LoginResult {
+    Done,
+    Refused(Refusal),
+    /// The connection has to end without an answer.
+    Gone,
+}
+
+fn login_needed() -> Refusal {
+    Refusal::new(
+        "NOAUTH",
+        "Authentication required. Send AUTH <password> first",
+    )
+}
+
 fn too_large(max_bytes: usize) -> Refusal {
     Refusal::new(
         "REQUEST_TOO_LARGE",
         format!("request exceeds maximum of {max_bytes} bytes"),
     )
 }
+
+/// A line that is longer than allowed.
+struct TooLong;
 
 /// What has arrived but was not used yet.
 struct Input {
@@ -583,12 +770,12 @@ impl Input {
 
     /// Returns the next line with its end, or `None` if that hasn't arrived. Fails if the line is longer
     /// than allowed.
-    fn line(&mut self, max_bytes: usize) -> Result<Option<&[u8]>, Refusal> {
+    fn line(&mut self, max_bytes: usize) -> Result<Option<&[u8]>, TooLong> {
         let rest = &self.bytes[self.start..];
         let end = rest[self.searched..].iter().position(|&byte| byte == b'\n');
         let length = end.map_or(rest.len(), |end| self.searched + end + 1);
         if length > max_bytes {
-            return Err(too_large(max_bytes));
+            return Err(TooLong);
         }
         if end.is_none() {
             self.searched = length;
