@@ -40,11 +40,43 @@ pub fn next_merge(sizes: &[u64]) -> Option<Range<usize>> {
     next
 }
 
+/// Returns the positions of the segments to merge next when memory is short, or `None` if no merge would free
+/// at least `least` bytes of it.
+///
+/// `sizes` are the segments' sizes in bytes, oldest first. `freed` says for each segment but the first how many
+/// bytes of memory it frees to merge it with the one before. The result frees the most memory for each byte that
+/// is written. It keeps to the same limits as [`next_merge`], and there is one segment less after every merge, so
+/// this ends as well.
+pub fn next_relief(sizes: &[u64], freed: &[usize], least: usize) -> Option<Range<usize>> {
+    let mut best: Option<(Range<usize>, u128, u128)> = None;
+    for start in 0..sizes.len() {
+        let (mut memory, mut written) = (0, 0);
+        let end = sizes.len().min(start + FAN_OUT);
+        for position in start..end {
+            if sizes[position] >= FINISHED_BYTES {
+                break;
+            }
+            written += u128::from(sizes[position]);
+            if position == start {
+                continue;
+            }
+            memory += freed[position - 1] as u128;
+            let is_better = best
+                .as_ref()
+                .is_none_or(|(_, most, cost)| memory * cost > most * written);
+            if memory >= least.max(1) as u128 && is_better {
+                best = Some((start..position + 1, memory, written));
+            }
+        }
+    }
+    best.map(|(range, ..)| range)
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::{FAN_OUT, FINISHED_BYTES, next_merge};
+    use super::{FAN_OUT, FINISHED_BYTES, next_merge, next_relief};
 
     const MIB: u64 = 1024 * 1024;
 
@@ -99,6 +131,32 @@ mod tests {
         }
         // 1,000 is between the sixth and seventh power of three.
         assert!(written <= 7 * 1_000 * MIB, "{}", written / MIB);
+    }
+
+    #[test]
+    fn relief_frees_the_most_memory_for_what_it_writes() {
+        // The large one would have to be written again, and frees no more than the others.
+        assert_eq!(next_relief(&[100, 1, 1], &[10, 10], 1), Some(1..3));
+        // Two are enough, and more than `FAN_OUT` are never merged at once.
+        assert_eq!(next_relief(&[1, 1], &[10], 10), Some(0..2));
+        assert_eq!(next_relief(&[1; 10], &[10; 9], 1), Some(0..FAN_OUT));
+    }
+
+    #[test]
+    fn relief_that_frees_too_little_is_left_alone() {
+        assert_eq!(next_relief(&[], &[], 0), None);
+        assert_eq!(next_relief(&[1], &[], 0), None);
+        assert_eq!(next_relief(&[1, 1], &[0], 0), None);
+        assert_eq!(next_relief(&[1, 1], &[9], 10), None);
+        // Together they free enough.
+        assert_eq!(next_relief(&[1, 1, 1], &[9, 9], 10), Some(0..3));
+    }
+
+    #[test]
+    fn relief_never_merges_a_finished_segment() {
+        let sizes = [1, FINISHED_BYTES, 1, 1];
+        assert_eq!(next_relief(&sizes, &[100, 100, 1], 1), Some(2..4));
+        assert_eq!(next_relief(&sizes[..3], &[100, 100], 1), None);
     }
 
     proptest! {

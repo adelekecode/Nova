@@ -38,8 +38,8 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
-pub use memory::MemoryLimits;
 use memory::{Memory, Segment};
+pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
 pub use metrics::{EngineMetrics, EngineStatus};
 use nova_index::IndexError;
@@ -256,8 +256,8 @@ pub enum EngineError {
     #[error("the disk is almost full, with only {0} bytes left; nothing was written")]
     DiskFull(u64),
     /// Memory is full. Nothing was written.
-    #[error("the memory limit of {0} bytes is reached")]
-    MemoryLimit(usize),
+    #[error("{0}")]
+    MemoryLimit(MemoryFull),
     /// A rule is malformed. The message says how.
     #[error("invalid retention rule: {0}")]
     InvalidRule(String),
@@ -539,6 +539,7 @@ impl Engine {
         let mut accepted = Vec::with_capacity(writes.len());
         let mut results = Vec::with_capacity(writes.len());
         let mut accepted_points = 0;
+        let mut is_refused = false;
 
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
@@ -546,16 +547,17 @@ impl Engine {
         for write in writes {
             let created_before = created.len();
             let expected_points = accepted_points + write.records.len();
-            let full = || EngineError::MemoryLimit(shared.limits.memory.total_bytes);
             // Checked before creating any series, since the index keeps a trace of removed ones for
             // a while, and afterwards to include the size of the new series.
             let resolved = if memory.has_room_for(expected_points) {
                 match memory.resolve(write.records, &mut created) {
-                    Ok(_) if !memory.has_room_for(expected_points) => Err(full()),
+                    Ok(_) if !memory.has_room_for(expected_points) => {
+                        Err(EngineError::MemoryLimit(memory.refuse()))
+                    }
                     resolved => resolved.map_err(EngineError::from),
                 }
             } else {
-                Err(full())
+                Err(EngineError::MemoryLimit(memory.refuse()))
             };
             results.push(match resolved {
                 Ok(points) => {
@@ -566,12 +568,18 @@ impl Engine {
                 }
                 Err(error) => {
                     memory.forget(created.drain(created_before..));
+                    is_refused |= matches!(error, EngineError::MemoryLimit(_));
                     Err(error)
                 }
             });
         }
         memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
+        // New series can need more room than there was. If some can be made, a later attempt succeeds.
+        let needs_relief = is_refused && memory.is_short();
         drop(memory);
+        if needs_relief {
+            shared.signals.request_relief();
+        }
 
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
@@ -1045,7 +1053,7 @@ impl Shared {
                     drop(memory);
                     is_split = true;
                     self.signals.request();
-                    self.wait_for_room(1);
+                    self.wait_for_room(1, false);
                 }
             })?;
             if let Some(error) = index_error {
@@ -1134,25 +1142,35 @@ impl Shared {
         }
     }
 
-    /// Tries to make room for a number of points by waiting for others to move to disk.
+    /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
+    /// because the indexes of segments take up the memory, waits for segments to be merged.
     fn make_room(&self, log: &mut ActiveLog, points: usize) {
-        self.wait_for_room(points);
+        self.wait_for_room(points, false);
         let memory = self.read_memory();
         let is_worth_sealing = !memory.has_room_for(points) && memory.is_worth_sealing();
         drop(memory);
         if is_worth_sealing {
             self.replace_log(log);
-            self.wait_for_room(points);
+            self.wait_for_room(points, false);
+        }
+        let memory = self.read_memory();
+        let needs_relief = !memory.has_room_for(points) && memory.is_short();
+        drop(memory);
+        if needs_relief {
+            self.signals.request_relief();
+            self.wait_for_room(points, true);
         }
     }
 
-    /// Waits until there is room for a number of points, or no sealed segment is left to release.
-    fn wait_for_room(&self, points: usize) {
-        let is_done = || {
+    /// Waits until there is room for a number of points, or no sealed segment is left to release. With
+    /// `includes_merges`, also waits for everything else that the background thread has to do.
+    fn wait_for_room(&self, points: usize, includes_merges: bool) {
+        let is_done = |is_busy: bool| {
             let memory = self.read_memory();
-            memory.has_room_for(points) || memory.oldest_sealed().is_none()
+            let can_wait = memory.oldest_sealed().is_some() || (includes_merges && is_busy);
+            memory.has_room_for(points) || !can_wait
         };
-        if !is_done() {
+        if !is_done(true) {
             let started = Instant::now();
             self.signals.wait_for_progress(is_done);
             self.metrics.memory_wait.add(started.elapsed());

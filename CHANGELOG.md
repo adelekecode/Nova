@@ -135,6 +135,8 @@ Nova has not had a release yet.
 - A batch can take 16 KiB in the log instead of 1 KiB.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
+- With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
+  for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 
 ### Fixed
 

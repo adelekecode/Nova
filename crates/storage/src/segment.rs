@@ -192,15 +192,19 @@ impl<'a> SegmentSeries<'a> {
     /// Estimates how much memory the series uses in the index of its segment, in bytes.
     #[must_use]
     pub fn index_bytes(&self) -> usize {
-        let SeriesEntry { key, blocks, .. } = self.entry;
+        self.key_bytes() + self.entry.blocks.capacity() * size_of::<BlockEntry>()
+    }
+
+    /// Returns the part of [`SegmentSeries::index_bytes`] that doesn't depend on the number of points. Merging
+    /// two segments that both have the series frees at least this much.
+    #[must_use]
+    pub fn key_bytes(&self) -> usize {
+        let key = &self.entry.key;
         let labels = key.labels.iter();
         let label_bytes: usize = labels
             .map(|(name, value)| name.len() + value.len() + 2 * size_of::<String>())
             .sum();
-        size_of::<SeriesEntry>()
-            + key.metric.as_str().len()
-            + label_bytes
-            + blocks.capacity() * size_of::<BlockEntry>()
+        size_of::<SeriesEntry>() + key.metric.as_str().len() + label_bytes
     }
 
     /// Returns the blocks that can hold points from `start` to `end` inclusive, in time order.

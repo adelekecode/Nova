@@ -195,9 +195,12 @@ files are merged into larger ones in the background. That needs free space for t
 can be as large as 4 GiB.
 
 Memory for points and series is limited to about 1 GiB (`max_memory_bytes`). Writes that reach the limit
-wait for points to move to disk. They are refused with `MEMORY_LIMIT` if the disk is failing, or if
-series and segment indexes alone fill the memory. The limit doesn't cover responses being built, so
-reading millions of points at once needs extra memory.
+wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
+and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
+Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
+nothing is left to merge. The message and the log say how much each takes. Then raise `max_memory_bytes`, or
+[keep points for a shorter time](#retention). The limit doesn't cover responses being built, so reading millions of
+points at once needs extra memory.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
