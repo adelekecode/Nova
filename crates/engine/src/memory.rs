@@ -334,6 +334,7 @@ impl Memory {
     }
 
     /// Returns whether there is room for a number of points that were not inserted yet.
+    #[cfg(test)]
     pub fn has_room_for(&self, points: usize) -> bool {
         self.has_room(points * POINT_BYTES)
     }
