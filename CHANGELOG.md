@@ -142,6 +142,8 @@ Nova has not had a release yet.
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
   less. Clients wait if there are more.
+- `/status`, two metrics, and the log say when memory is short, or when most series exist that the limits allow.
+  [How to watch this](docs/OPERATIONS.md#monitoring)
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
 

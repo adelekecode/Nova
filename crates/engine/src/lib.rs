@@ -634,6 +634,9 @@ impl Engine {
         }
         shared.metrics.points_written.add(accepted_points as u64);
         memory.insert(accepted.into_iter().flatten());
+        if !created.is_empty() {
+            memory.warn_of_series();
+        }
         let is_full = memory.is_full();
         drop(memory);
         if is_full {
@@ -874,6 +877,7 @@ impl Engine {
         let results = self.shared.descriptions.add(series, &has_points);
         let mut memory = self.shared.write_memory();
         memory.description_bytes = self.shared.descriptions.bytes();
+        memory.warn_of_series();
         drop(memory);
         let mut created = limited.iter().zip(&results).filter_map(|(series, result)| {
             let series = series.as_ref();
@@ -1001,6 +1005,7 @@ impl Engine {
             Some(disk) => disk.status(),
             None => (None, None),
         };
+        let is_exhausted = self.shared.signals.is_exhausted();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         EngineStatus {
@@ -1008,6 +1013,8 @@ impl Engine {
             series: memory.index.len(),
             points: memory.points(),
             memory_bytes: memory.bytes(),
+            memory_shortage: (is_exhausted && memory.is_short()).then(|| memory.usage()),
+            series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),

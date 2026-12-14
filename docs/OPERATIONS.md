@@ -120,7 +120,8 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | `/status` | A summary, and what is wrong at the moment |
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
-`nova_failing`. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+`nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
+or while writes are refused for that reason. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
 ### Disk space
 

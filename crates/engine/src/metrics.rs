@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use nova_metrics::{Counter, Durations, Sizes, Stopwatch};
 
-use crate::DiskStatus;
+use crate::{DiskStatus, MemoryFull};
 
 /// What an engine counted and timed since it was opened. Replaying logs is not included.
 #[derive(Debug, Default)]
@@ -60,6 +60,11 @@ pub struct EngineStatus {
     pub points: usize,
     /// Estimated memory for series, points, and the indexes of segments on disk.
     pub memory_bytes: usize,
+    /// What takes up the memory, if series and the indexes of segments leave so little for points that writes are
+    /// refused or may be soon, and merging segments doesn't help.
+    pub memory_shortage: Option<MemoryFull>,
+    /// What is wrong if there are nearly too many series.
+    pub series_warning: Option<String>,
     /// Segments in memory that wait to be moved to disk.
     pub sealed_segments: usize,
     /// Segments on disk.
