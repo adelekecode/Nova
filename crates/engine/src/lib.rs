@@ -116,10 +116,14 @@ struct Shared {
     _directory_lock: File,
 }
 
+/// Size after which a log ends, even if its points don't fill a segment. This bounds what a start has to read.
+const MAX_LOG_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The log that takes new writes.
 struct ActiveLog {
     number: u64,
     wal: Wal,
+    bytes: u64,
     /// Whether the last attempt to replace it failed, so that this is reported only once.
     is_stuck: bool,
     /// Whether acknowledged writes may be missing from it, because the disk failed. Writes are refused
@@ -432,9 +436,13 @@ impl Engine {
             memory.add_disk_segment(Arc::clone(segment));
         }
         let logs = logs::live(directory, store.first_log())?;
-        let (number, wal) = match logs.last() {
-            Some(last) => (last.number, Wal::open(&last.path)?),
-            None => (0, Wal::create(logs::path(directory, 0))?),
+        let (number, wal, bytes) = match logs.last() {
+            Some(last) => {
+                let wal = Wal::open(&last.path)?;
+                let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
+                (last.number, wal, bytes)
+            }
+            None => (0, Wal::create(logs::path(directory, 0))?, 0),
         };
 
         let signals = Arc::new(Signals::default());
@@ -459,6 +467,7 @@ impl Engine {
             log: Mutex::new(ActiveLog {
                 number,
                 wal,
+                bytes,
                 is_stuck: false,
                 is_suspect: false,
             }),
@@ -637,7 +646,7 @@ impl Engine {
         if !created.is_empty() {
             memory.warn_of_series();
         }
-        let is_full = memory.is_full();
+        let is_full = memory.is_full() || log.bytes >= MAX_LOG_BYTES;
         drop(memory);
         if is_full {
             shared.replace_log(&mut log);
@@ -1166,6 +1175,7 @@ impl Shared {
             metrics.log_append_writes.record(frames.len());
             let bytes: usize = frames.iter().map(WalFrame::size).sum();
             metrics.log_bytes.add(bytes as u64);
+            log.bytes += bytes as u64;
             if let Some(disk) = &self.disk {
                 disk.add_written(bytes as u64);
             }
@@ -1192,6 +1202,7 @@ impl Shared {
                 *log = ActiveLog {
                     number,
                     wal,
+                    bytes: 0,
                     is_stuck: false,
                     is_suspect: false,
                 };

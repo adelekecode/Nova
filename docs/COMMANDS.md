@@ -197,7 +197,7 @@ that does on the same connection. All clients behind one proxy count as one addr
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
 an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
-can be as large as 4 GiB.
+can be as large as 4 GiB. A log also ends once it has 1 GiB, even if its points take less than 64 MiB in memory.
 
 Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
 20% more, and queries need memory too. **Set a lower limit if the machine or container has less than 4 GiB**, or the
