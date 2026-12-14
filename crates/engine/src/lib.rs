@@ -11,7 +11,7 @@ mod logs;
 mod memory;
 mod merge_policy;
 mod metrics;
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
 mod removal_policy;
 mod required;
