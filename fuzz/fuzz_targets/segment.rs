@@ -1,8 +1,14 @@
-//! A segment must return exactly the points that its index describes, or say which are damaged.
+//! A segment must return exactly the points that its index describes, or say which are damaged. So must its copy in a
+//! backup, whatever happened to the file meanwhile.
 
 #![no_main]
 
-use std::{path::Path, sync::Arc};
+use std::{
+    fs,
+    ops::Range,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
 use libfuzzer_sys::fuzz_target;
 use nova_compression::{TimestampCodec, ValueCodec};
@@ -15,12 +21,13 @@ use nova_fuzz::{
     write_file,
 };
 use nova_storage::{
-    BlockFault, BlockStats, MAX_BLOCK_POINTS, Segment, SegmentReport, SegmentSeries, SegmentStore,
-    StorageError, verify_segment,
+    BackupFile, BlockFault, BlockStats, MAX_BLOCK_POINTS, Segment, SegmentReport, SegmentSeries,
+    SegmentStore, StorageError, copy_segment, verify_segment,
 };
 use nova_types::{
     LabelSet, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, Point, STORED_LABEL_BYTES, SeriesKey, Sum,
 };
+use tempfile::TempDir;
 
 const COLUMNS: [Columns; 5] = [
     PLAIN,
@@ -48,8 +55,20 @@ const COLUMNS: [Columns; 5] = [
 
 /// The byte that stands for a series with many blocks.
 const MANY_BLOCKS: u8 = 0x8E;
+/// How many series of an input can have that many. The file is opened for each block, so with 90 of them, one input took
+/// 9 seconds.
+const MOST_WITH_MANY: usize = 2;
+
+/// Has a segment that is copied, and the backup with the copy.
+static COPIES: LazyLock<TempDir> = LazyLock::new(|| {
+    let directory = tempfile::tempdir().expect("create a temporary directory");
+    fs::create_dir(directory.path().join("segments")).expect("create the directory for copies");
+    directory
+});
 
 fuzz_target!(|input: &[u8]| {
+    // From the end, so that everything else in an input keeps its meaning.
+    let (input, accident) = input.split_last_chunk().unwrap_or((input, &[0; 4]));
     let mut input = Input(input);
     let choice = usize::from(input.byte());
     let columns = &COLUMNS[choice % COLUMNS.len()];
@@ -89,6 +108,7 @@ fuzz_target!(|input: &[u8]| {
                     layout::assert_holds(&opened, &series);
                 }
             }
+            check_copy(&segment, *accident, start);
             check_merge(&path, opened, &report, start);
         }
         Err(error) => {
@@ -104,6 +124,7 @@ fuzz_target!(|input: &[u8]| {
 fn series(input: &mut Input) -> Vec<Series> {
     let mut series = Vec::new();
     let mut name = 0_u16;
+    let mut with_many = 0;
     while !input.is_empty() {
         let choices = input.byte();
         // Mostly the next name, and sometimes the same one again.
@@ -128,7 +149,8 @@ fn series(input: &mut Input) -> Vec<Series> {
             }
         };
         let mut timestamp = i64::from(input.byte().cast_signed());
-        let blocks = if choices == MANY_BLOCKS {
+        let blocks = if choices == MANY_BLOCKS && with_many < MOST_WITH_MANY {
+            with_many += 1;
             // Enough for two pages of the index, which would hardly ever happen otherwise.
             let times = (0..600).map(|step| timestamp.wrapping_add(step));
             times.map(|time| vec![Point::new(time, 1.5)]).collect()
@@ -300,6 +322,124 @@ fn check_range(series: &SegmentSeries, start: i64, end: i64) {
         (Err(found), Err(expected)) => assert_eq!(found.to_string(), expected.to_string()),
         (found, expected) => panic!("{found:?} instead of {expected:?}"),
     }
+}
+
+/// Returns the file after something happened to it.
+fn damage(segment: &[u8], [kind, low, high, byte]: [u8; 4]) -> Vec<u8> {
+    let mut damaged = segment.to_vec();
+    let position = segment.len() * usize::from(u16::from_le_bytes([low, high])) / 0x1_0000;
+    match kind % 4 {
+        0 => {}
+        // One byte, because a checksum always finds that.
+        1 => damaged[position] ^= byte,
+        2 => damaged.truncate(position),
+        _ => damaged.extend(vec![byte; 1 + position]),
+    }
+    damaged
+}
+
+/// A block as its index describes it, with the bits of all numbers, and what reading it gives.
+#[derive(Debug, PartialEq)]
+struct Described {
+    /// Which series it is. Names can be long, and one series can have many blocks.
+    series: usize,
+    bytes: Range<u64>,
+    times: (i64, i64),
+    counts: (u32, Option<u32>),
+    numbers: [Option<u64>; 4],
+    points: Result<Vec<(i64, u64)>, BlockFault>,
+}
+
+fn describe(segment: &Segment) -> Vec<Described> {
+    let blocks = segment.series().enumerate().flat_map(|(number, series)| {
+        let blocks = series.blocks(i64::MIN, i64::MAX);
+        let blocks: Vec<_> = blocks
+            .map(|block| {
+                let stats = block.stats();
+                let numbers = [Some(stats.min), Some(stats.max), stats.sum, stats.last];
+                Described {
+                    series: number,
+                    bytes: block.file_range(),
+                    times: (stats.start, stats.end),
+                    counts: (stats.count, stats.markers),
+                    numbers: numbers.map(|number| number.map(f64::to_bits)),
+                    points: match block.read() {
+                        Ok(points) => Ok(bits(&points)),
+                        Err(StorageError::DamagedBlock(damage)) => Err(damage.fault),
+                        Err(error) => panic!("{error}"),
+                    },
+                }
+            })
+            .collect();
+        blocks
+    });
+    blocks.collect()
+}
+
+/// A copy must have every block that is still intact and the index that was read before, and must count the others.
+fn check_copy(intact: &[u8], accident: [u8; 4], keep_from: i64) {
+    let number = 7;
+    let path = COPIES.path().join(format!("{number:020}.seg"));
+    fs::write(&path, intact).expect("write the segment");
+    let segment = Segment::open(&path).expect("it could be opened before");
+    let series: Vec<_> = segment
+        .series()
+        .map(|series| series.key().clone())
+        .collect();
+    let mut expected = describe(&segment);
+
+    let damaged = damage(intact, accident);
+    fs::write(&path, &damaged).expect("damage the segment");
+    // Nothing else can go wrong here, so a copy always succeeds.
+    let copied = copy_segment(&segment, COPIES.path(), |_| keep_from, |_| true);
+    let copied = copied.expect("copy the segment").expect("it goes on");
+    let file = BackupFile::Segment(number);
+    let copy = contents(&file.path(COPIES.path()));
+    assert_eq!(contents(&path), damaged);
+    assert_eq!(copied.entry.file, file);
+    assert_eq!(copied.entry.bytes, copy.len() as u64);
+    assert_eq!(copied.entry.checksum, crc32fast::hash(&copy));
+
+    // What the disk can't read is zero, and everything before and after the blocks is intact.
+    let ranges: Vec<_> = expected.iter().map(|block| range(&block.bytes)).collect();
+    let mut damaged_blocks = 0;
+    for (block, bytes) in expected.iter_mut().zip(&ranges) {
+        let found = damaged.get(bytes.clone());
+        let zeros = vec![0; bytes.len()];
+        assert_eq!(&copy[bytes.clone()], found.unwrap_or(&zeros));
+        // The input can also have changed a checksum in the index.
+        let is_intact =
+            found == Some(&intact[bytes.clone()]) && block.points != Err(BlockFault::Checksum);
+        damaged_blocks += u32::from(!is_intact && block.times.1 >= keep_from);
+        if copy[bytes.clone()] != intact[bytes.clone()] {
+            block.points = Err(BlockFault::Checksum);
+        }
+    }
+    assert_eq!(copied.entry.damaged_blocks, damaged_blocks);
+    let outside = |file: &[u8]| {
+        let start = ranges.first().map_or(0, |first| first.start);
+        let end = ranges.last().map_or(0, |last| last.end);
+        (file.len() == intact.len()).then(|| [&file[..start], &file[end..]].concat())
+    };
+    let is_usable = outside(&damaged) == outside(intact);
+    assert_eq!(copied.is_original_usable, is_usable);
+    if is_usable {
+        assert!(copy == damaged);
+    }
+
+    let opened = Segment::open(file.path(COPIES.path())).expect("the copy has an intact index");
+    assert!(
+        opened
+            .series()
+            .map(|series| series.key().clone())
+            .eq(series)
+    );
+    assert_eq!(describe(&opened), expected);
+}
+
+fn range(bytes: &Range<u64>) -> Range<usize> {
+    let position = |position: u64| usize::try_from(position).expect("the file is short");
+    position(bytes.start)..position(bytes.end)
 }
 
 /// Merging a segment with itself must keep every point from a time on, and must not hide damage to them.
