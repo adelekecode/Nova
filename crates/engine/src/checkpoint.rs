@@ -506,7 +506,12 @@ impl Checkpointer {
         if let Err(error) = &result {
             let retry = self.checkpoint_retry.fail();
             self.shared.metrics.checkpoint_failures.increment();
-            warn!(%error, ?retry, "failed to move points from memory to disk");
+            warn!(
+                %error,
+                ?retry,
+                see = "docs/guides/problems/checkpoint-failed.md",
+                "failed to move points from memory to disk"
+            );
         } else {
             self.checkpoint_retry.delay = None;
         }
@@ -530,7 +535,12 @@ impl Checkpointer {
             relief_at = Some(Instant::now() + started.elapsed().max(RELIEF_RETRY));
             self.shared.metrics.merge_failures.increment();
             self.shared.lock_failures().merge = Some(error.to_string());
-            warn!(%error, ?retry, "failed to merge segments or to remove points");
+            warn!(
+                %error,
+                ?retry,
+                see = "docs/guides/problems/merge-failed.md",
+                "failed to merge segments or to remove points"
+            );
             self.merge_at = Some(Instant::now() + retry);
         } else if !self.is_failing() {
             self.shared.lock_failures().merge.clone_from(&self.damage);
@@ -945,7 +955,7 @@ impl Checkpointer {
                 Ok(true)
             }
             Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
-                warn!(%damage, "a segment cannot be merged");
+                warn!(%damage, see = "docs/guides/problems/merge-failed.md", "a segment cannot be merged");
                 self.shared.metrics.merge_failures.increment();
                 self.damage = Some(damage.to_string());
                 self.damaged.insert(damage.path);

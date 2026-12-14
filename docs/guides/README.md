@@ -10,6 +10,7 @@ every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), 
 | [Keep data for a limited time](expiry.md) | How old points disappear by themselves, and how to undo a mistake |
 | [Delete points](deleting.md) | How to remove a wrong value, a series, or everything from a test |
 | [When the disk is full](full-disk.md) | How to notice it early, and how to make room |
+| [Problems that `/status` shows](problems/README.md) | For each one: whether data is at risk, what to do, and when it is over |
 | [Use Nova from a Redis client](redis.md) | How to write and read points with the commands of Redis |
 
 For programs, there are guides for [Python, TypeScript, Go, and Java](../../clients/README.md), and for

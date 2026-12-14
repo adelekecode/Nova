@@ -902,13 +902,14 @@ workflow.
 
 **Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Six
 [guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, and Redis clients, and CI follows
-all but the first. **Missing:**
+all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
+`/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
 - Guides about backups and upgrades, once these are built
 - The guide to capacity. Keeping each name once in memory and segment format 2 change how much memory and disk a series
   needs, so numbers from before would soon be wrong
 - Running Nova as a service with systemd, which has to be tried on Linux
-- A page for each problem that `/status` and the metrics can show. Only a full disk has one
+- Following the pages about problems. Only those about a full disk were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
@@ -1094,7 +1095,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | A complete weekly run on GitHub, and repairs of what it finds | N-32 | Separate |
 | The benchmark for new series | N-20 | Separate |
 | Measuring a slow disk | N-25 | Separate |
-| Running Nova with systemd, and a page for each problem that `/status` shows. The guide to capacity comes after N-33 | N-40 | Separate |
+| Running Nova with systemd. The guide to capacity comes after N-33 | N-40 | Separate |
 | Try the Redis data source in Grafana | N-30 | Separate |
 
 **Wait for the owner:**

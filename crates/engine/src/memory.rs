@@ -269,7 +269,7 @@ impl Memory {
         if self.warned_of_series.is_none_or(is_due)
             && let Some(warning) = self.series_warning()
         {
-            warn!("{warning}");
+            warn!(see = "docs/guides/problems/many-series.md", "{warning}");
             self.warned_of_series = Some(Instant::now());
         }
     }
@@ -369,7 +369,10 @@ impl Memory {
     pub fn warn_of_refusal(&mut self, full: MemoryFull) {
         let is_due = |warned: Instant| warned.elapsed() >= WARNING_PERIOD;
         if self.warned.is_none_or(is_due) {
-            warn!("writes are refused because {full}");
+            warn!(
+                see = "docs/guides/problems/memory-short.md",
+                "writes are refused because {full}"
+            );
             self.warned = Some(Instant::now());
         }
     }

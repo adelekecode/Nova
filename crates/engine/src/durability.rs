@@ -173,7 +173,11 @@ impl Shared {
 
     fn finish_sync(&self, log: &mut ActiveLog, started: Instant, result: &Result<(), WalError>) {
         if let Err(error) = result {
-            warn!(%error, "failed to synchronize the log; writes are refused until it succeeds");
+            warn!(
+                %error,
+                see = "docs/guides/problems/sync-failed.md",
+                "failed to synchronize the log; writes are refused until it succeeds"
+            );
             log.is_suspect = true;
             self.lock_unsynced().fail();
             self.metrics.log_sync_failures.increment();

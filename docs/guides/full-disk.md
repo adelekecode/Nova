@@ -26,7 +26,7 @@ monitoring, look from time to time:
 curl -s http://127.0.0.1:7423/status
 ```
 
-Lines that start with `problem:` say what is wrong.
+Lines that start with `problem:` say what is wrong, and name [the page](problems/README.md) that helps.
 
 ## Make room
 
@@ -36,18 +36,21 @@ You don't have to stop Nova for this. Go through the list until writes work agai
    each disk is, and `du -sh *` what takes the space in a directory. **Never delete files from Nova's data directory
    yourself.**
 2. **Keep points for a shorter time.** [Set a limit](expiry.md), for example `nova-cli RETENTION SET cpu 30d`. Nova
-   waits 10 minutes before it deletes anything, in case it was a mistake.
+   waits 10 minutes before it deletes anything, in case it was a mistake, and looks for expired points once a minute.
 3. **[Delete](deleting.md) what nobody needs,** such as series from a test.
 4. **Make the disk larger,** or move to a larger one as below.
 
-**Begin with the first step if the disk is completely full.** Steps 2 and 3 are accepted then too, and hide the points
-at once. But only files in which no point is needed anymore are removed right away. The others have to be written again
-without these points, which needs free space for the new file. If there isn't enough, nothing gets smaller until you
-have made some room in another way. Nova then goes on by itself, after a minute at most. `/status` says so, for example:
+Steps 2 and 3 also work if the disk is completely full, and hide the points at once. Files in which no point is needed
+anymore are then removed, which takes no space. Files with points that are still needed have to be written again without
+the others, and that needs as much free space as the file has now. If there isn't enough, `/status` says so, and Nova
+goes on by itself once you have made room in another way:
 
 ```text
-problem: the disk has too little space to merge segments or to clean them of expired or deleted points; segments without any points left are still deleted
+problem: the disk has too little space to merge segments or to clean them of expired or deleted points; segments without any points left are still deleted; see docs/guides/problems/waiting-for-room.md
 ```
+
+So a shorter time usually helps, because old points are together in files. Deleting one series of many often doesn't,
+because its points are spread over all files.
 
 Nova accepts writes again by itself, once there is a quarter more space than the limit. Clients that got `DISK_FULL`
 should send the same points again later. Nothing of a refused write was stored.
@@ -77,7 +80,7 @@ nova-server --data-dir ./practice --min-free-disk-bytes 100000GiB --status-liste
 $ nova-cli WRITE cpu now 42.5
 ERR DISK_FULL the disk is almost full, with only 18233688064 bytes left; nothing was written
 $ curl -s http://127.0.0.1:7423/status | grep problem
-problem: writes are refused because the disk is almost full: 18233688064 bytes are left, and it takes 134217728000000 (min_free_disk_bytes and a quarter)
+problem: writes are refused because the disk is almost full: 18233688064 bytes are left, and it takes 134217728000000 (min_free_disk_bytes and a quarter); see docs/guides/problems/disk-full.md
 $ curl -s http://127.0.0.1:7423/metrics | grep nova_disk_low
 ...
 nova_disk_low{limit="minimum"} 1

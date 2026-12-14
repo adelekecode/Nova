@@ -148,7 +148,7 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | `/health` | 200, or 503 if the server has to be restarted |
 | `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
-| `/status` | A summary, and what is wrong at the moment |
+| `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
