@@ -811,6 +811,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_log_never_continues_an_old_one() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut wal = Wal::create(&path).unwrap();
+        wal.append(&series("cpu.usage"), &Point::new(100, 1.5))
+            .unwrap();
+        drop(wal);
+
+        assert!(Wal::create(&path).is_err());
+        assert_eq!(Wal::replay(&path).unwrap().len(), 1);
+    }
+
+    #[test]
     fn complete_corrupt_frames_fail_without_repair() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");

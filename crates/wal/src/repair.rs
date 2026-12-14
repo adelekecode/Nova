@@ -195,8 +195,9 @@ fn keep_original(path: &Path) -> io::Result<PathBuf> {
 
 /// Copies a file without ever replacing an existing one.
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut input = File::open(from)?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let copied = io::copy(&mut File::open(from)?, &mut output).and_then(|_| sync::file(&output));
+    let copied = io::copy(&mut input, &mut output).and_then(|_| sync::file(&output));
     if copied.is_err() {
         let _ = fs::remove_file(to);
     }
@@ -381,6 +382,20 @@ mod tests {
         assert_eq!(fs::read(&second).unwrap(), b"second damaged log");
         assert!(copy_new(&path, &second).is_err());
         assert_eq!(fs::read(second).unwrap(), b"second damaged log");
+    }
+
+    /// This is how the original is kept on a file system without hard links.
+    #[test]
+    fn a_copy_is_complete_or_does_not_exist() {
+        let (directory, path) = log_file(b"damaged log");
+        let copy = directory.path().join("copy");
+        copy_new(&path, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"damaged log");
+
+        let missing = directory.path().join("missing");
+        let copy = directory.path().join("copy of nothing");
+        assert!(copy_new(&missing, &copy).is_err());
+        assert!(!copy.exists());
     }
 
     #[test]

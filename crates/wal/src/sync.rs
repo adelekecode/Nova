@@ -181,6 +181,11 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_a_directory_is_in_the_current_one() {
+        parent(Path::new("Cargo.toml")).unwrap();
+    }
+
+    #[test]
     fn only_impossible_synchronizations_are_ignored() {
         // EPERM, EACCES, EINVAL, and EROFS, then what a file system without the function answers.
         let unsupported: &[i32] = if cfg!(target_vendor = "apple") {
