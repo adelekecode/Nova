@@ -86,6 +86,12 @@ async fn a_client_connects_and_uses_nova_commands() {
         (&["PING"], "+PONG\r\n"),
         (&["PING", "a\r\nb"], "$4\r\na\r\nb\r\n"),
         (&["WRITE", "cpu", "1", "2.5"], "+OK\r\n"),
+        // Not two points, and none of them is stored.
+        (
+            &["BATCH", "cpu 2 5 cpu", "3", "4"],
+            "-INVALID_ARGUMENT the argument `cpu 2 5 cpu` has more than one word. Send each word as an argument of \
+             its own\r\n",
+        ),
         (&["RANGE", "cpu", "0", "9"], "$14\r\nPOINTS 1 1 2.5\r\n"),
         (&["GET", "x"], "-ERR unknown command 'GET'\r\n"),
         (&["COMMAND", "DOCS"], "%0\r\n"),

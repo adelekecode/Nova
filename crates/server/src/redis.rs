@@ -1,7 +1,7 @@
 //! The commands that clients of Redis can send. Those of Nova itself are among them.
 
 use nova_protocol::{
-    Command, Login, ParseError, parse,
+    Command, Login, ParseError, parse_arguments,
     resp::{Reply, Version},
     timeseries::{self, TimeSeriesCommand},
 };
@@ -118,11 +118,9 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
             return Err(Refusal::new("ERR", message));
         }
         _ => {
-            // As one line of Nova's own protocol. Nothing in it can end that line early, because it is
-            // parsed as a whole.
-            let line = std::iter::once(name).chain(arguments);
-            let line = line.map(String::as_str).collect::<Vec<_>>().join(" ");
-            return match parse(&line) {
+            let words = std::iter::once(name).chain(arguments);
+            let words: Vec<_> = words.map(String::as_str).collect();
+            return match parse_arguments(&words) {
                 Ok(command) => Ok(Request::Nova(command)),
                 // Clients recognize the words that Redis uses for this.
                 Err(ParseError::UnknownCommand) => Err(Refusal::new(
@@ -249,6 +247,16 @@ mod tests {
             parse(&words),
             Ok(Request::Nova(Command::Write { .. }))
         ));
+    }
+
+    #[test]
+    fn an_argument_never_adds_words_to_a_command() {
+        let refused = parse(&["BATCH", "cpu 1 5 mem", "1", "2"]);
+        let message = "INVALID_ARGUMENT the argument `cpu 1 5 mem` has more than one word. Send each word as an \
+                       argument of its own";
+        assert_eq!(refused, Err(message.to_owned()));
+        let unknown = parse(&["SET", "a", "b c"]);
+        assert_eq!(unknown, Err("ERR unknown command 'SET'".to_owned()));
     }
 
     #[test]

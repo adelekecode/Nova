@@ -15,9 +15,9 @@ use proptest::{
 };
 
 use crate::{
-    Command, ListCommand, NameList, QueryCommand, RetentionCommand, RetentionList, TopCommand,
-    WriteCommand, parse, parse_list, parse_result, parse_retention_list, write_list, write_result,
-    write_retention_list,
+    Command, ListCommand, NameList, ParseError, QueryCommand, RetentionCommand, RetentionList,
+    TopCommand, WriteCommand, next_word, parse, parse_arguments, parse_list, parse_result,
+    parse_retention_list, write_list, write_result, write_retention_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -423,6 +423,16 @@ fn plausible_word() -> impl Strategy<Value = String> {
     ]
 }
 
+/// What a program may pass on as one argument, with any number of words.
+fn argument() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => plausible_word(),
+        2 => vec(plausible_word(), 0..5).prop_map(|words| words.join(" ")),
+        1 => series().prop_map(|key| key.to_string()),
+        1 => select(vec![" ", "cpu 1 5 mem", " cpu", "1\n", "\"} 1"]).prop_map(str::to_owned),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -434,6 +444,59 @@ proptest! {
     #[test]
     fn plausible_text_never_panics(words in vec(plausible_word(), 0..12)) {
         let _ = parse(&words.join(" "));
+    }
+
+    /// What a program passes on as one argument can't add words to a command, whatever it is.
+    #[test]
+    fn no_argument_gives_more_than_one_word(
+        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY"]),
+        arguments in vec(argument(), 0..8),
+    ) {
+        let mut all = vec![name];
+        all.extend(arguments.iter().map(String::as_str));
+        let line = all.join(" ");
+        let mut words = Vec::new();
+        let mut rest = line.as_str();
+        while let Ok(Some((word, after))) = next_word(rest) {
+            let end = line.len() - after.len();
+            words.push(end - word.len()..end);
+            rest = after;
+        }
+        let mut start = 0;
+        let mut is_one_each = true;
+        for argument in &all {
+            let end = start + argument.len();
+            let touched = words.iter().filter(|word| word.start < end && word.end > start);
+            is_one_each &= touched.count() <= 1;
+            start = end + 1;
+        }
+        let expected = parse(&line);
+        match parse_arguments(&all) {
+            Err(ParseError::SeveralWords(_)) => prop_assert!(!is_one_each),
+            command => {
+                prop_assert!(is_one_each || command == Err(ParseError::UnknownCommand));
+                prop_assert_eq!(command, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_valid_command_can_be_split_at_every_space(command in command()) {
+        let line = words(&command).join(" ");
+        let split: Vec<_> = line.split(' ').collect();
+        prop_assert_eq!(parse_arguments(&split), parse(&line));
+    }
+
+    /// Labels can have any characters, and what is in the place of a series never adds a point.
+    #[test]
+    fn a_batch_never_has_more_points_than_were_passed_on(writes in vec(write(), 1..4), more in argument()) {
+        let words = words(&Command::Batch { writes: writes.clone() });
+        let mut arguments: Vec<_> = words.iter().map(String::as_str).collect();
+        prop_assert_eq!(parse_arguments(&arguments), Ok(Command::Batch { writes: writes.clone() }));
+        arguments[1] = &more;
+        if let Ok(Command::Batch { writes: found }) = parse_arguments(&arguments) {
+            prop_assert!(found.len() <= writes.len());
+        }
     }
 
     #[test]

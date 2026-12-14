@@ -1,5 +1,6 @@
 //! Nova's intentionally small v0.1 text protocol.
 
+mod arguments;
 mod list;
 mod login;
 #[cfg(test)]
@@ -12,6 +13,7 @@ pub mod timeseries;
 
 use std::str::FromStr;
 
+pub use arguments::parse_arguments;
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Selector, SeriesKey};
@@ -87,6 +89,9 @@ pub enum ParseError {
     /// A command has the wrong number of arguments.
     #[error("wrong number of arguments")]
     WrongArity,
+    /// One argument of a Redis client holds several words. Contains the start of it.
+    #[error("the argument `{0}` has more than one word. Send each word as an argument of its own")]
+    SeveralWords(String),
     /// The metric name is invalid.
     #[error("invalid metric name")]
     InvalidMetric,
@@ -122,6 +127,7 @@ impl ParseError {
         match self {
             Self::UnknownCommand => "UNKNOWN_COMMAND",
             Self::WrongArity => "WRONG_ARITY",
+            Self::SeveralWords(_) => "INVALID_ARGUMENT",
             Self::InvalidMetric => "INVALID_METRIC",
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::InvalidMatcher(_) => "INVALID_MATCHER",

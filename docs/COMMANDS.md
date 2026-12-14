@@ -213,6 +213,7 @@ identifier that a client can match on without parsing the human-readable message
 | --- | --- |
 | `UNKNOWN_COMMAND` | The command name isn't recognized |
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
+| `INVALID_ARGUMENT` | A Redis client sent several words as one argument; nothing was carried out. [What an argument can be](REDIS.md#commands) |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
 | `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
 | `INVALID_NAME` | A name in quotes isn't written correctly |
