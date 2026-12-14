@@ -13,7 +13,7 @@ mod segments;
 mod view;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -50,6 +50,8 @@ use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
 const SEGMENTS_DIRECTORY_NAME: &str = "segments";
+/// Series that a search by labels takes at once while it holds a lock.
+const SERIES_PER_LOCK: usize = 1024;
 
 /// Durable time-series engine.
 ///
@@ -758,30 +760,66 @@ impl Engine {
     /// Finds the series of any metric that satisfy all filters, with the labels of their keys or of their
     /// descriptions, in ascending order. Some of them may not have any points.
     ///
+    /// The search ends once it has found `max` of them, which are then any of those there are.
+    ///
     /// At least one filter should require a value. Otherwise, nothing is found, because every series would
     /// have to be looked at.
     #[must_use]
-    pub fn find_series(&self, filters: &[LabelFilter]) -> Vec<SeriesKey> {
-        let mut smallest: Option<HashSet<Arc<SeriesKey>>> = None;
-        for filter in filters.iter().filter(|filter| filter.requires_value()) {
-            let mut found = HashSet::new();
-            self.shared.descriptions.find(filter, &mut found);
+    pub fn find_series(&self, filters: &[LabelFilter], max: usize) -> Vec<SeriesKey> {
+        let descriptions = &self.shared.descriptions;
+        let count = |filter: &&LabelFilter| {
             let memory = self.shared.read_memory();
-            for value in &filter.values {
-                found.extend(memory.index.with_label(&filter.name, value).cloned());
+            let values = filter.values.iter().map(|value| {
+                memory.index.count_with_label(&filter.name, value)
+                    + descriptions.count_with_label(&filter.name, value)
+            });
+            values.sum::<usize>()
+        };
+        let required = filters.iter().filter(|filter| filter.requires_value());
+        let Some(LabelFilter { name, values, .. }) = required.min_by_key(count) else {
+            return Vec::new();
+        };
+
+        let mut found = BTreeSet::new();
+        // Takes series in parts, so that writes don't have to wait for long. Returns whether there are enough.
+        let mut add_all = |next_part: &mut dyn FnMut() -> Vec<Arc<SeriesKey>>| {
+            loop {
+                let part = next_part();
+                let is_last = part.len() < SERIES_PER_LOCK;
+                let part = part.into_iter();
+                for series in part.filter(|series| descriptions.matches(series, filters)) {
+                    found.insert(series);
+                    if found.len() >= max {
+                        return true;
+                    }
+                }
+                if is_last {
+                    return false;
+                }
             }
-            drop(memory);
-            if smallest.as_ref().is_none_or(|set| found.len() < set.len()) {
-                smallest = Some(found);
+        };
+        for value in values {
+            let mut skipped = 0;
+            let mut described = || {
+                let part = descriptions.with_label(name, value, skipped, SERIES_PER_LOCK);
+                skipped += part.len();
+                part
+            };
+            let mut last = None;
+            let mut with_points = || {
+                let memory = self.shared.read_memory();
+                let part = memory.index.with_label(name, value, last);
+                let part = part.take(SERIES_PER_LOCK).map(|(id, series)| {
+                    last = Some(id);
+                    Arc::clone(series)
+                });
+                part.collect()
+            };
+            if add_all(&mut described) || add_all(&mut with_points) {
+                break;
             }
         }
-        let found = smallest.into_iter().flatten();
-        let mut found: Vec<_> = found
-            .filter(|series| self.shared.descriptions.matches(series, filters))
-            .map(|series| SeriesKey::clone(&series))
-            .collect();
-        found.sort_unstable();
-        found
+        found.iter().map(|key| SeriesKey::clone(key)).collect()
     }
 
     /// Returns what the engine counted and timed since it was opened.

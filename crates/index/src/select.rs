@@ -170,10 +170,27 @@ impl SeriesIndex {
 
 impl SeriesIndex {
     /// Returns the series of any metric that have a label with a value, in ascending order of identifier.
-    pub fn with_label(&self, name: &str, value: &str) -> impl Iterator<Item = &Arc<SeriesKey>> {
-        let label = self.labels.get(name);
-        let ids = ids(label.and_then(|label| label.values.get(value)));
-        ids.iter().filter_map(|id| self.keys.get(id))
+    /// They start with the first one after `after`, so that a caller can release a lock in between.
+    pub fn with_label(
+        &self,
+        name: &str,
+        value: &str,
+        after: Option<SeriesId>,
+    ) -> impl Iterator<Item = (SeriesId, &Arc<SeriesKey>)> {
+        let ids = ids(self.label_postings(name, value));
+        let start = ids.partition_point(|&id| Some(id) <= after);
+        let keys = ids[start..].iter();
+        keys.filter_map(|&id| Some((id, self.keys.get(&id)?)))
+    }
+
+    /// Returns how many series of any metric have a label with a value.
+    #[must_use]
+    pub fn count_with_label(&self, name: &str, value: &str) -> usize {
+        self.label_postings(name, value).map_or(0, Postings::live)
+    }
+
+    fn label_postings(&self, name: &str, value: &str) -> Option<&Postings> {
+        self.labels.get(name)?.values.get(value)
     }
 }
 

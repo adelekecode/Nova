@@ -249,14 +249,23 @@ impl Descriptions {
         self.read().bytes
     }
 
-    /// Adds the series to `found` that have one of the values that a filter requires.
-    pub fn find(&self, filter: &LabelFilter, found: &mut HashSet<Arc<SeriesKey>>) {
+    /// Returns how many described series have a label with a value.
+    pub fn count_with_label(&self, name: &str, value: &str) -> usize {
+        self.read().with_label(name, value).len()
+    }
+
+    /// Returns at most `count` of the described series that have a label with a value, without the first
+    /// `skipped`. The order never changes.
+    pub fn with_label(
+        &self,
+        name: &str,
+        value: &str,
+        skipped: usize,
+        count: usize,
+    ) -> Vec<Arc<SeriesKey>> {
         let state = self.read();
-        let Some(values) = state.by_label.get(&filter.name) else {
-            return;
-        };
-        let series = filter.values.iter().filter_map(|value| values.get(value));
-        found.extend(series.flatten().cloned());
+        let series = state.with_label(name, value).iter();
+        series.skip(skipped).take(count).cloned().collect()
     }
 
     /// Returns whether a series satisfies all filters, with the labels of its key or its description.
@@ -288,6 +297,13 @@ impl State {
             state.insert(series, description);
         }
         Ok(state)
+    }
+
+    fn with_label(&self, name: &str, value: &str) -> &[Arc<SeriesKey>] {
+        let values = self.by_label.get(name);
+        values
+            .and_then(|values| values.get(value))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Adds a description. If there is one for the series already, that stays.

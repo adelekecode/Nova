@@ -241,7 +241,8 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
                 (vec![series], wanted, None)
             }
             Read::Many(search, wanted) => (
-                engine.find_series(&search.filters),
+                // One more than allowed, to notice that there are too many.
+                engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
                 wanted,
                 Some(search.labels),
             ),

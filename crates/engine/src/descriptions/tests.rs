@@ -5,7 +5,7 @@ use nova_types::{LabelFilter, Point, SeriesKey};
 use tempfile::tempdir;
 
 use super::Description;
-use crate::{Engine, EngineError, EngineLimits, EngineOptions, IndexLimits};
+use crate::{Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, SERIES_PER_LOCK};
 
 fn open(directory: &Path) -> Engine {
     Engine::open(directory).unwrap()
@@ -40,7 +40,7 @@ fn filter(text: &str) -> LabelFilter {
 
 fn find(engine: &Engine, filters: &[&str]) -> Vec<String> {
     let filters: Vec<_> = filters.iter().map(|text| filter(text)).collect();
-    let found = engine.find_series(&filters);
+    let found = engine.find_series(&filters, usize::MAX);
     found.iter().map(ToString::to_string).collect()
 }
 
@@ -305,4 +305,44 @@ fn descriptions_use_a_limited_part_of_memory() {
     drop(engine);
     let engine = Engine::open_with_options(directory.path(), options()).unwrap();
     assert_eq!(engine.memory_bytes(), before + used);
+}
+
+#[test]
+fn many_series_are_found_in_parts_and_up_to_a_limit() {
+    let directory = tempdir().unwrap();
+    let engine = open(directory.path());
+    // More than one part of each kind, and one that is exactly full.
+    for (count, env) in [(SERIES_PER_LOCK, "full"), (2 * SERIES_PER_LOCK + 5, "more")] {
+        let described = (0..count).map(|index| {
+            let name = format!("described-{env}-{index:05}");
+            // A few have the label in their key, and points as well. They are found in both places.
+            if index < 3 {
+                (key(&format!(r#"{name}{{env="{env}"}}"#)), labels(&[]))
+            } else {
+                (key(&name), labels(&[("env", env)]))
+            }
+        });
+        let described: Vec<_> = described.collect();
+        let names = described.iter().map(|(series, _)| series.clone());
+        let written = names
+            .take(3)
+            .chain((0..count).map(|index| key(&format!(r#"written-{index:05}{{env="{env}"}}"#))));
+        let written: Vec<_> = written.map(|series| (series, Point::new(1, 1.0))).collect();
+        let created = engine.create_many_series(described);
+        assert!(created.iter().all(Result::is_ok));
+        for part in written.chunks(100) {
+            engine.write_batch(part.to_vec()).unwrap();
+        }
+        let filter = [filter(&format!("env={env}"))];
+        let found = engine.find_series(&filter, usize::MAX);
+        assert_eq!(found.len(), 2 * count);
+        assert!(found.is_sorted());
+        for max in [1, count, count + 1, 2 * count - 1] {
+            assert_eq!(engine.find_series(&filter, max).len(), max);
+        }
+    }
+    // Series that don't satisfy the other filter don't count.
+    let filters = ["env=full,more", "env!=more"].map(filter);
+    let found = engine.find_series(&filters, 2 * SERIES_PER_LOCK + 1);
+    assert_eq!(found.len(), 2 * SERIES_PER_LOCK);
 }
