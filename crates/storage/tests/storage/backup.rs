@@ -204,7 +204,7 @@ fn a_fault_of_the_disk_or_of_a_block_says_what_it_is() {
     assert_eq!(reason, "can't be read: the disk is broken");
     let error = StorageError::InvalidInput("it is too new");
     let reason = FaultReason::Unusable(error).to_string();
-    assert_eq!(reason, "can't be used: it is too new");
+    assert_eq!(reason, "can't be used: invalid input: it is too new");
 }
 
 #[test]
