@@ -58,3 +58,17 @@ fn typical_columns_become_smaller() {
         assert!(achieved >= value_ratio, "{name}: {achieved}");
     }
 }
+
+/// Builds from before the decimal codec can't read it, so it is only used where it saves something.
+#[test]
+fn decimal_is_not_used_when_another_codec_is_as_small() {
+    let values = [160.0, 27.0, 6.75];
+    let len = V::Decimal.encoded_len(&values);
+    assert_eq!(len, V::Xor.encoded_len(&values));
+    assert!(
+        len < V::Plain
+            .encoded_len(&values)
+            .min(V::Runs.encoded_len(&values))
+    );
+    assert_eq!(V::smallest_for(&values), V::Xor);
+}

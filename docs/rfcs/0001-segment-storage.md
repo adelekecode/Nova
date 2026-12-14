@@ -306,8 +306,8 @@ No data is lost or changed, and a build that knows the codec reads everything ag
 wrote. Nothing converts blocks back, so anyone who may want to go back needs a copy of the data directory from
 before the upgrade.
 
-The decimal codec is only used where it makes a column smaller than every other codec does. Columns of 4,096
-values, on an Apple M4:
+The decimal codec is only used where it makes a column smaller than every other codec does. If another one is
+equally small, that one is used, so that older builds can read the block. Columns of 4,096 values, on an Apple M4:
 
 | Values | Before | Now | Read before | Read now |
 | --- | ---: | ---: | ---: | ---: |
@@ -322,9 +322,10 @@ Sizes are in bytes for each value, and speeds in million values per second on on
 `nova-bench`, timestamps and values together shrink from 2.87 to 1.36 bytes per point for `infrastructure`, from
 4.05 to 1.95 for `iot`, and from 6.75 to 1.90 for `financial`. That leaves out names and indexes.
 
-Finding the smallest encoding takes longer, since there is one more to try: 5 to 15 nanoseconds for a value
-instead of 2 to 11. This happens in the background, when points are
-moved to disk and when segments are merged.
+Encoding takes longer, since there is one more codec to try: 5 to 15 nanoseconds for a value instead of 2 to 11,
+for the data in this table. The worst case found is whole numbers divided by 10^22, where every number of decimal
+places has to be tried: two measurements gave 54 and 65 nanoseconds. Encoding happens in the background, when points
+are moved to disk and when segments are merged.
 
 ## Security
 

@@ -186,4 +186,4 @@ must accept all of them. Nova computes the exact size of each encoding without p
 uses the smallest. If sizes are equal, it prefers the first in this order:
 
 - Timestamps: plain, delta runs, delta, delta of delta.
-- Values: plain, value runs, decimal, XOR.
+- Values: plain, value runs, XOR, decimal.

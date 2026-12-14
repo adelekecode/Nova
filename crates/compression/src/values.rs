@@ -23,8 +23,9 @@ pub enum ValueCodec {
 
 impl ValueCodec {
     /// Every codec. When several encode a column equally well, the first of them is used, so the
-    /// ones with the simplest decoders are first.
-    pub const ALL: [Self; 4] = [Self::Plain, Self::Runs, Self::Decimal, Self::Xor];
+    /// ones with the simplest decoders are first. `Decimal` is last, because it was added later, and
+    /// builds from before can't read it.
+    pub const ALL: [Self; 4] = [Self::Plain, Self::Runs, Self::Xor, Self::Decimal];
 
     /// Returns the codec with the smallest encoding of these values. The sizes are computed
     /// exactly, without producing the encodings.
