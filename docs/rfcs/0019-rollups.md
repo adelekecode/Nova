@@ -85,10 +85,10 @@ the values would no longer fit together.
 The last row holds for every protocol. Prometheus has names with colons too, for its recording rules. If it sends a
 series whose name a rollup has, only that series is refused, as RFC 0017 describes.
 
-**A new rollup covers what is there already.** It starts with the first period that lies entirely within the limit
-for the points. Until it has caught up, its values are hidden, and `ROLLUP` shows how far it is. Nova doesn't know
-which points an earlier, shorter limit has removed. Right after a limit was raised, some of the old periods
-therefore only have what is left.
+**A new rollup covers what is there already.** It starts with the first period that lies entirely within the limit for
+the points when the rule is created. Until it has caught up, its values are hidden, and `ROLLUP` shows how far it is.
+Nova doesn't know which points an earlier, shorter limit has removed. Right after a limit was raised, some of the old
+periods therefore only have what is left.
 
 **Removing a rule keeps the values.** They become ordinary series. So that the default limit doesn't delete them,
 the same step adds rules for `RETENTION` with the limit that they had. From then on, deleting points of `cpu`
@@ -292,13 +292,14 @@ version of them as well. Whoever comes second takes the next number, and keeps w
 
 ### `RULES`, next version
 
-Version 1 only has limits. In the next one, the header is followed by the next free number for a rollup (`u64`),
-and then by entries that each start with their kind:
+Version 1 only has limits. In version 2, the header is followed by the next free number for a rollup (`u64`), or 0 if
+there are none, and then by entries that each start with their kind (one byte). They are in the order of their kinds:
 
 | Kind | Fields |
 | ---: | --- |
 | 1 | A limit, as in version 1 |
-| 2 | A rollup, see below |
+| 2 | A rollup, see below. They are in the order of their numbers |
+| 3 | The default limit of a [restored database](0020-backup-and-restore.md), `u64`. At most one |
 
 | Size | Field of a rollup |
 | ---: | --- |
@@ -306,6 +307,7 @@ and then by entries that each start with their kind:
 | 1 | 1 if it is being removed, otherwise 0 |
 | 8 | Width in milliseconds, `u64` |
 | 8 | Limit in milliseconds, `u64`, where 0 means forever |
+| 8 | When it was created, `i64`, but not later than the newest point at that time |
 | 4 | Functions, `u32`, one bit each: 1 `MIN`, 2 `MAX`, 4 `SUM`, 8 `COUNT` |
 | 1 | What the output is, 0 for a name with the labels of the source. Other values are for part 3 |
 | 4 and variable | Length and text of the selector |
@@ -315,12 +317,13 @@ The checksum stays at the end. Unknown bits, kinds, or outputs are an error.
 
 ### Manifest, next version
 
-The list of segments is followed by the state of each rollup:
+Version 3 starts like version 2, with the files that the database needs. `RULES` is always one of them. The number of
+segments (`u64`) is now in front of their list. The state of each rollup follows it, up to the checksum, in the order
+of their numbers:
 
 | Size | Field |
 | ---: | --- |
-| 4 | Number of entries, `u32` |
-| 8 | For each: the number of the rollup, `u64` |
+| 8 | The number of the rollup, `u64` |
 | 8 | How many segments at the start of the list are done, `u64` |
 | 8 | The complete time, `i64`. Afterwards it only goes on in memory, until the manifest changes for another reason |
 | 8 | The frozen time, `i64` |
@@ -334,8 +337,7 @@ first and leave it last, so a crash never leads to this.
 
 ### `DELETIONS`, next version
 
-A deletion that concerns rollups has a second list after its own fields, so that it stays one entry, with one
-selector:
+In version 2, each deletion has a second list after its own fields, so that it stays one entry, with one selector:
 
 | Size | Field |
 | ---: | --- |

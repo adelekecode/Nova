@@ -163,6 +163,9 @@ bit without its file means that the file was lost. Every new manifest has the bi
 A bit that a build doesn't know is an error with `UNSUPPORTED_VERSION`, like a newer version, and not damage. As long as no
 file is required, version 1 is written, and version 2 without any bit is damage.
 
+**Version 3** also has the state of each rollup. [RFC 0019](0019-rollups.md#manifest-next-version) describes it. It is only
+written if there are any.
+
 ## Reading
 
 Opening a segment reads its header, footer, and index. The index stays in memory, and the file is opened

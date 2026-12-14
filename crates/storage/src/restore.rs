@@ -10,7 +10,8 @@ use std::{
 use nova_wal::sync;
 
 use crate::{
-    BackupEntry, BackupFile, RequiredFiles, Segment, SegmentMerge, SegmentWriter, StorageError,
+    BackupEntry, BackupFile, RequiredFiles, RollupProgress, Segment, SegmentMerge, SegmentWriter,
+    StorageError,
     backup::SEGMENTS_DIRECTORY,
     files::UnpublishedFile,
     manifest::{self, Manifest},
@@ -33,6 +34,10 @@ pub struct RestoreWriter {
     manifest: Manifest,
     /// The numbers of the new database.
     segments: Vec<u64>,
+    /// The numbers that these have in the backup.
+    sources: Vec<u64>,
+    /// The number in the backup of the segment that is written again.
+    rewritten: Option<u64>,
     next_number: u64,
     buffer: Vec<u8>,
 }
@@ -62,6 +67,8 @@ impl RestoreWriter {
             directory: directory.to_owned(),
             manifest,
             segments: Vec::new(),
+            sources: Vec::new(),
+            rewritten: None,
             next_number: next_number.max(next_segment),
             buffer: vec![0; PART_BYTES],
         })
@@ -115,6 +122,7 @@ impl RestoreWriter {
         output.publish()?;
         if let BackupFile::Segment(number) = entry.file {
             self.segments.push(number);
+            self.sources.push(number);
         }
         Ok(())
     }
@@ -129,6 +137,7 @@ impl RestoreWriter {
         self.next_number = number
             .checked_add(1)
             .ok_or(StorageError::InvalidInput("segment numbers are used up"))?;
+        self.rewritten = segment_number(segment);
         let name = store::segment_name(number);
         let path = self.directory.join(SEGMENTS_DIRECTORY).join(name);
         SegmentMerge::new(std::slice::from_ref(segment), SegmentWriter::create(path)?)
@@ -142,10 +151,29 @@ impl RestoreWriter {
     pub fn add(&mut self, segment: &Segment) -> Result<(), StorageError> {
         let is_here = segment.path().parent() == Some(&self.directory.join(SEGMENTS_DIRECTORY));
         let number = segment_number(segment).filter(|_| is_here);
-        self.segments.push(number.ok_or(StorageError::InvalidInput(
-            "the segment belongs to another database",
-        ))?);
+        let (Some(number), Some(source)) = (number, self.rewritten.take()) else {
+            return Err(StorageError::InvalidInput(
+                "the segment belongs to another database",
+            ));
+        };
+        self.segments.push(number);
+        self.sources.push(source);
         Ok(())
+    }
+
+    /// Notes the time before which points were left out that a rollup would need to calculate a value again.
+    pub fn freeze_rollup(&mut self, number: u64, frozen: i64) {
+        let mut rollups = self.manifest.rollups.iter_mut();
+        if let Some(rollup) = rollups.find(|rollup| rollup.number == number) {
+            rollup.frozen = rollup.frozen.max(frozen);
+        }
+    }
+
+    /// Returns how far each rollup was in the backup. The segments that it is done with are the first of
+    /// [`RestoreWriter::numbers`].
+    #[must_use]
+    pub fn rollups(&self) -> &[RollupProgress] {
+        &self.manifest.rollups
     }
 
     /// Writes the manifest. From then on, the directory has a database. It needs every file with limits and deletions
@@ -154,12 +182,19 @@ impl RestoreWriter {
     /// # Errors
     ///
     /// Returns an error if the manifest can't be written.
-    pub fn finish(self, first_log: u64) -> Result<(), StorageError> {
+    pub fn finish(mut self, first_log: u64) -> Result<(), StorageError> {
+        for rollup in &mut self.manifest.rollups {
+            // Some of the segments that it was done with can have been left out.
+            let done = self.manifest.segments.iter().zip(0..rollup.done_segments);
+            let kept = done.filter(|(number, _)| self.sources.contains(number));
+            rollup.done_segments = kept.count() as u64;
+        }
         let manifest = Manifest {
             generation: self.manifest.generation.saturating_add(1),
             first_log,
             required: RequiredFiles::existing(&self.directory)?,
             segments: self.segments,
+            rollups: self.manifest.rollups,
         };
         manifest.store(&self.directory.join(SEGMENTS_DIRECTORY))
     }

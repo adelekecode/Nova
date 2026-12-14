@@ -163,6 +163,7 @@ impl SharedRules {
         StoredRules {
             limits: to_stored(rules),
             default_ms: self.stored_default,
+            ..StoredRules::default()
         }
     }
 

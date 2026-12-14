@@ -235,6 +235,7 @@ impl Deletions {
                 Target::Series(series) => StoredTarget::Series(series.to_string()),
                 Target::Matching(matcher) => StoredTarget::Matching(matcher.selector().to_string()),
             },
+            rollups: Vec::new(),
         };
         self.list.iter().map(stored).collect()
     }

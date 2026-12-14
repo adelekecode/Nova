@@ -11,13 +11,14 @@ use nova_storage::{RequiredFiles, SegmentStore, StorageError};
 /// Most segment files to create for one input.
 const MAX_FILES: usize = 16;
 
-/// What an intact manifest says: the files that must exist, the generation, the first log, and the live segments.
-type State = (u32, u64, u64, Vec<u64>);
+/// What an intact manifest says: the files that must exist, the generation, the first log, the live segments, and the
+/// rollups.
+type State = (u32, u64, u64, Vec<u64>, Vec<layout::Rollup>);
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
     let kind = input.byte();
-    let version = u32::from(input.byte() % 4);
+    let version = u32::from(input.byte() % 5);
     let absent = usize::from(input.byte());
 
     // Three in four manifests have correct checksums.
@@ -34,9 +35,9 @@ fuzz_target!(|input: &[u8]| {
     let first_log = SegmentStore::read_first_log(directory);
     assert_eq!(
         first_log.ok(),
-        expected.as_ref().map(|(_, _, first_log, _)| *first_log)
+        expected.as_ref().map(|(_, _, first_log, ..)| *first_log)
     );
-    let Some((files, generation, first_log, segments)) = expected else {
+    let Some((files, generation, first_log, segments, rollups)) = expected else {
         let error = SegmentStore::open(directory).expect_err("the manifest is not intact");
         assert!(
             matches!(error.code(), "CORRUPT" | "UNSUPPORTED_VERSION"),
@@ -81,6 +82,15 @@ fuzz_target!(|input: &[u8]| {
     ] {
         assert_eq!(store.required_files().contains(file), files & bit != 0);
     }
+    let found = store.rollups().iter().map(|found| {
+        (
+            found.number,
+            found.done_segments,
+            found.complete,
+            found.frozen,
+        )
+    });
+    assert_eq!(found.collect::<Vec<_>>(), rollups);
     let found: Vec<_> = store
         .segments()
         .iter()
@@ -89,14 +99,15 @@ fuzz_target!(|input: &[u8]| {
     assert_eq!(found, names);
     assert!(store.orphans().is_empty());
 
-    commit(&mut store, files, &path, &manifest, &segments);
+    commit(&mut store, files, &path, &manifest, &segments, &rollups);
 });
 
-/// Reads a manifest as RFC 0001 describes it, or returns `None` if any part of it is wrong.
+/// Reads a manifest as RFCs 0001 and 0019 describe it, or returns `None` if any part of it is wrong.
 fn read(manifest: &[u8]) -> Option<State> {
     let body_of = |version| manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
-    let (body, checksum) = body_of(1).or_else(|| body_of(2))?.split_last_chunk()?;
-    // The second version starts with the files that the database needs. There are three, and it needs at least one.
+    let body = body_of(1).or_else(|| body_of(2)).or_else(|| body_of(3))?;
+    let (body, checksum) = body.split_last_chunk()?;
+    // Later versions start with the files that the database needs. There are three, and it needs at least one.
     let (files, fields) = if body_of(1).is_some() {
         (0, body)
     } else {
@@ -112,16 +123,45 @@ fn read(manifest: &[u8]) -> Option<State> {
     let [generation, first_log, segments @ ..] = &numbers[..] else {
         return None;
     };
+    // The third version has the number of segments, and ends with at least one rollup.
+    let (segments, rollups) = if body_of(3).is_some() {
+        let (&count, rest) = segments.split_first()?;
+        rest.split_at_checked(usize::try_from(count).ok()?)?
+    } else {
+        (segments, &[][..])
+    };
+    let (rollups, left) = rollups.as_chunks();
+    let rollups: Vec<_> = rollups
+        .iter()
+        .map(|&[number, done, complete, frozen]| {
+            (number, done, complete.cast_signed(), frozen.cast_signed())
+        })
+        .collect();
+    let are_rollups_right = rollups.is_empty() != body_of(3).is_some()
+        && left.is_empty()
+        && (rollups.is_empty() || files & 2 != 0)
+        && rollups.is_sorted_by(|earlier, later| earlier.0 < later.0)
+        && rollups
+            .iter()
+            .all(|rollup| rollup.1 <= segments.len() as u64);
     let mut sorted = segments.to_vec();
     sorted.sort_unstable();
     let is_intact = u32::from_le_bytes(*checksum) == crc32fast::hash(body)
         && rest.is_empty()
+        && are_rollups_right
         && sorted.is_sorted_by(|earlier, later| earlier < later);
-    is_intact.then(|| (files, *generation, *first_log, segments.to_vec()))
+    is_intact.then(|| (files, *generation, *first_log, segments.to_vec(), rollups))
 }
 
 /// The next manifest must follow from this one, or leave it alone.
-fn commit(store: &mut SegmentStore, files: u32, path: &Path, manifest: &[u8], segments: &[u64]) {
+fn commit(
+    store: &mut SegmentStore,
+    files: u32,
+    path: &Path,
+    manifest: &[u8],
+    segments: &[u64],
+    rollups: &[layout::Rollup],
+) {
     let (generation, first_log) = (store.generation(), store.first_log());
     if let Some(earlier) = first_log.checked_sub(1) {
         assert!(store.commit(&[], earlier).is_err());
@@ -131,7 +171,7 @@ fn commit(store: &mut SegmentStore, files: u32, path: &Path, manifest: &[u8], se
     if store.commit(&[], next_log).is_ok() {
         assert_eq!(
             contents(path),
-            layout::manifest_requiring(files, generation + 1, next_log, segments)
+            layout::manifest_with_rollups(files, generation + 1, next_log, segments, rollups)
         );
     } else {
         assert_eq!(generation, u64::MAX);

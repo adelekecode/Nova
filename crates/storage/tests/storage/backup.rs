@@ -53,6 +53,7 @@ fn deletion(selector: &str) -> StoredDeletion {
         start: 0,
         end: 1000,
         target: StoredTarget::Matching(selector.to_owned()),
+        rollups: Vec::new(),
     }
 }
 

@@ -7,12 +7,14 @@ use std::str;
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
-use nova_storage::{StoredDeletion, StoredTarget, load_deletions, store_deletions};
+use nova_storage::{
+    DeletedValues, RollupFunctions, StoredDeletion, StoredTarget, load_deletions, store_deletions,
+};
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
     let kind = input.byte();
-    let version = u32::from(input.byte() % 8 == 7) + 1;
+    let version = [1, 1, 1, 2, 2, 2, 2, 3][usize::from(input.byte() % 8)];
 
     // Three in four files have correct checksums.
     let file = if kind % 4 == 3 {
@@ -42,9 +44,11 @@ fuzz_target!(|input: &[u8]| {
     assert_eq!(contents(&path), file);
 });
 
-/// Reads the file as the RFC about deleting points describes it, or returns `None` if any part of it is wrong.
+/// Reads the file as RFCs 0013 and 0019 describe it, or returns `None` if any part of it is wrong.
 fn read(file: &[u8]) -> Option<Vec<StoredDeletion>> {
-    let body = file.strip_prefix(&layout::header(*b"NVDL", 1)[..])?;
+    let has_rollups = file.starts_with(&layout::header(*b"NVDL", 2));
+    let version = if has_rollups { 2 } else { 1 };
+    let body = file.strip_prefix(&layout::header(*b"NVDL", version)[..])?;
     let (mut body, checksum) = body.split_last_chunk()?;
     if u32::from_le_bytes(*checksum) != crc32fast::hash(body) {
         return None;
@@ -59,8 +63,18 @@ fn read(file: &[u8]) -> Option<Vec<StoredDeletion>> {
         let time = |index: usize| i64::from_le_bytes(numbers[index]);
         let (&kind, rest) = rest.split_first()?;
         let (len, rest) = rest.split_first_chunk()?;
-        let (text, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        let (text, mut rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
         let text = str::from_utf8(text).ok()?.to_owned();
+        let mut rollups = Vec::new();
+        if has_rollups {
+            let (count, values) = rest.split_first_chunk()?;
+            rest = values;
+            for _ in 0..u32::from_le_bytes(*count) {
+                let (values, after) = read_values(rest)?;
+                rollups.push(values);
+                rest = after;
+            }
+        }
         let (first_log, first_segment) = (number(0), number(1));
         if kind > 1 || time(3) > time(4) || first_log < least.0 || first_segment < least.1 {
             return None;
@@ -77,8 +91,41 @@ fn read(file: &[u8]) -> Option<Vec<StoredDeletion>> {
             } else {
                 StoredTarget::Matching(text)
             },
+            rollups,
         });
         body = rest;
     }
-    Some(deletions)
+    // Only what needs the second version is stored in it.
+    let is_needed = deletions
+        .iter()
+        .any(|deletion| !deletion.rollups.is_empty());
+    (is_needed == has_rollups).then_some(deletions)
+}
+
+/// Reads the values that are deleted from one rollup, and returns the rest too.
+fn read_values(entry: &[u8]) -> Option<(DeletedValues, &[u8])> {
+    let (len, entry) = entry.split_first_chunk()?;
+    let (name, entry) = entry.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    let (bits, entry) = entry.split_first_chunk()?;
+    let (start, entry) = entry.split_first_chunk()?;
+    let (end, entry) = entry.split_first_chunk()?;
+    let (&again, entry) = entry.split_first()?;
+    let (bits, start) = (u32::from_le_bytes(*bits), i64::from_le_bytes(*start));
+    let known = [
+        (1, RollupFunctions::MIN),
+        (2, RollupFunctions::MAX),
+        (4, RollupFunctions::SUM),
+        (8, RollupFunctions::COUNT),
+    ];
+    let functions = known.into_iter().filter(|(bit, _)| bits & bit != 0);
+    let values = DeletedValues {
+        name: str::from_utf8(name).ok()?.to_owned(),
+        functions: functions.fold(RollupFunctions::default(), |all, (_, one)| all.with(one)),
+        start,
+        end: i64::from_le_bytes(*end),
+        recalculate_first: again & 1 != 0,
+        recalculate_last: again & 2 != 0,
+    };
+    let is_right = (1..16).contains(&bits) && start <= values.end && again < 4;
+    is_right.then_some((values, entry))
 }

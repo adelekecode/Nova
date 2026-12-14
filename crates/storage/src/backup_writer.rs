@@ -11,8 +11,8 @@ use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
-    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Segment, StorageError,
-    StoredDeletion, StoredDescription, StoredRules,
+    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, RollupProgress, Segment,
+    StorageError, StoredDeletion, StoredDescription, StoredRules,
     backup::{self, SEGMENTS_DIRECTORY},
     copy_segment, deletions, descriptions,
     files::{TEMPORARY_SUFFIX, sync_parent},
@@ -45,6 +45,8 @@ pub struct BackupState {
     /// The files without which the database must not be opened, see
     /// [`SegmentStore::required_files`](crate::SegmentStore::required_files).
     pub required: RequiredFiles,
+    /// How far each rollup is, see [`SegmentStore::rollups`](crate::SegmentStore::rollups).
+    pub rollups: Vec<RollupProgress>,
 }
 
 /// A backup that is being written. Dropping it removes everything that was written.
@@ -212,6 +214,7 @@ impl BackupWriter {
             first_log: state.first_log,
             segments: state.segments,
             required: state.required,
+            rollups: state.rollups,
         };
         manifest.store(&self.partial.join(SEGMENTS_DIRECTORY))?;
         self.list(BackupFile::Manifest)?;

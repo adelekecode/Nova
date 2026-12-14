@@ -7,6 +7,11 @@
 //! - a byte that is 0 if it names one series, and 1 if it has a selector
 //! - the length of that text as a `u32`, followed by the text
 //!
+//! Version 2 is only used if a deletion is also for values of rollups. Each deletion is then followed by the number of
+//! rollups as a `u32`, and for each of them by its name, its functions, the first and the last deleted timestamp of its
+//! values as `i64`s, and a byte that says which periods have to be calculated again: 1 for the first, 2 for the last, and
+//! 3 for both. `docs/rfcs/0019-rollups.md` describes this list.
+//!
 //! A checksum of all deletions ends the file. `docs/rfcs/0013-deleting-points.md` describes how they are used.
 
 use std::{
@@ -19,11 +24,14 @@ use crate::{
     StorageError,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
+    rollups::{DeletedValues, Unreadable},
 };
 
 pub const FILE_NAME: &str = "DELETIONS";
 const MAGIC: [u8; 4] = *b"NVDL";
 const VERSION: u32 = 1;
+/// Builds that only know the first version would show deleted values, so they must not open it.
+const VERSION_WITH_ROLLUPS: u32 = 2;
 /// Longest file that is read, which bounds the memory that this can use.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -43,6 +51,8 @@ pub struct StoredDeletion {
     pub end: i64,
     /// Whose points are deleted.
     pub target: StoredTarget,
+    /// The values of rollups that are deleted with them.
+    pub rollups: Vec<DeletedValues>,
 }
 
 /// Whose points a deletion is for, as text.
@@ -96,7 +106,15 @@ pub fn store_deletions(directory: &Path, deletions: &[StoredDeletion]) -> Result
 }
 
 fn encode(deletions: &[StoredDeletion]) -> Option<Vec<u8>> {
-    let mut bytes = format::header(MAGIC, VERSION).to_vec();
+    let has_rollups = deletions
+        .iter()
+        .any(|deletion| !deletion.rollups.is_empty());
+    let mut bytes = if has_rollups {
+        format::header(MAGIC, VERSION_WITH_ROLLUPS).to_vec()
+    } else {
+        // Every build that knows deletions can read this.
+        format::header(MAGIC, VERSION).to_vec()
+    };
     for deletion in deletions {
         bytes.extend_from_slice(&deletion.first_log.to_le_bytes());
         bytes.extend_from_slice(&deletion.first_segment.to_le_bytes());
@@ -110,6 +128,12 @@ fn encode(deletions: &[StoredDeletion]) -> Option<Vec<u8>> {
         bytes.push(kind);
         bytes.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
         bytes.extend_from_slice(text.as_bytes());
+        if has_rollups {
+            bytes.extend_from_slice(&u32::try_from(deletion.rollups.len()).ok()?.to_le_bytes());
+            for values in &deletion.rollups {
+                values.encode(&mut bytes)?;
+            }
+        }
     }
     let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
     bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -121,17 +145,18 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Vec<StoredDeletion>, StorageError
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to hold deletions"))?;
-    format::check_header(path, *header, MAGIC, &[VERSION])?;
+    let version = format::check_header(path, *header, MAGIC, &[VERSION, VERSION_WITH_ROLLUPS])?;
+    let has_rollups = version == VERSION_WITH_ROLLUPS;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to hold deletions"))?;
     if crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(damaged("checksum mismatch"));
     }
-    decode_body(body).map_err(damaged)
+    decode_body(body, has_rollups).map_err(|error| error.in_file(path, version))
 }
 
-fn decode_body(body: &[u8]) -> Result<Vec<StoredDeletion>, &'static str> {
+fn decode_body(body: &[u8], has_rollups: bool) -> Result<Vec<StoredDeletion>, Unreadable> {
     let mut reader = ByteReader::new(body);
     let mut deletions: Vec<StoredDeletion> = Vec::new();
     while !reader.is_empty() {
@@ -143,12 +168,19 @@ fn decode_body(body: &[u8]) -> Result<Vec<StoredDeletion>, &'static str> {
         let len = usize::try_from(reader.u32()?).map_err(|_| "a selector is too long")?;
         let text = std::str::from_utf8(reader.bytes(len)?).map_err(|_| "a selector is not text")?;
         if start > end {
-            return Err("a deletion ends before it starts");
+            return Err(Unreadable::Damaged("a deletion ends before it starts"));
         }
         if let Some(last) = deletions.last()
             && (last.first_log > first_log || last.first_segment > first_segment)
         {
-            return Err("the deletions are out of order");
+            return Err(Unreadable::Damaged("the deletions are out of order"));
+        }
+        let mut rollups = Vec::new();
+        if has_rollups {
+            // Nothing is reserved for this number, because it isn't trusted.
+            for _ in 0..reader.u32()? {
+                rollups.push(DeletedValues::decode(&mut reader)?);
+            }
         }
         deletions.push(StoredDeletion {
             first_log,
@@ -159,9 +191,13 @@ fn decode_body(body: &[u8]) -> Result<Vec<StoredDeletion>, &'static str> {
             target: match kind {
                 0 => StoredTarget::Series(text.to_owned()),
                 1 => StoredTarget::Matching(text.to_owned()),
-                _ => return Err("a deletion is of an unknown kind"),
+                _ => return Err(Unreadable::Damaged("a deletion is of an unknown kind")),
             },
+            rollups,
         });
+    }
+    if has_rollups && deletions.iter().all(|deletion| deletion.rollups.is_empty()) {
+        return Err(Unreadable::Damaged("version 2 holds nothing that needs it"));
     }
     Ok(deletions)
 }
@@ -172,8 +208,10 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions};
-    use crate::StorageError;
+    use super::{
+        HEADER_BYTES, StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
+    };
+    use crate::{DeletedValues, RollupFunctions, StorageError};
 
     fn deletions() -> Vec<StoredDeletion> {
         vec![
@@ -184,6 +222,7 @@ mod tests {
                 start: -5,
                 end: 6,
                 target: StoredTarget::Series("cpu".into()),
+                rollups: Vec::new(),
             },
             StoredDeletion {
                 first_log: 2,
@@ -192,15 +231,38 @@ mod tests {
                 start: i64::MIN,
                 end: i64::MAX,
                 target: StoredTarget::Matching(r#"cpu{host="wéb 1"}"#.into()),
+                rollups: Vec::new(),
             },
         ]
+    }
+
+    /// Both are for values of rollups too, the second one for two of them.
+    fn with_rollups() -> Vec<StoredDeletion> {
+        let values = |name: &str, start, end| DeletedValues {
+            name: name.to_owned(),
+            functions: RollupFunctions::MAX,
+            start,
+            end,
+            recalculate_first: start == 0,
+            recalculate_last: end == 9,
+        };
+        let mut deletions = deletions();
+        deletions[0].rollups = vec![values("é", -1, 9)];
+        deletions[1].rollups = vec![values("", 0, 0), values("cpu:1m", 0, 9)];
+        deletions
     }
 
     #[test]
     fn deletions_are_replaced_as_a_whole() {
         let directory = tempdir().unwrap();
         assert_eq!(load_deletions(directory.path()).unwrap(), None);
-        for deletions in [deletions(), deletions()[..1].to_vec(), Vec::new()] {
+        for deletions in [
+            deletions(),
+            deletions()[..1].to_vec(),
+            with_rollups(),
+            [&with_rollups()[..1], &deletions()[1..]].concat(),
+            Vec::new(),
+        ] {
             store_deletions(directory.path(), &deletions).unwrap();
             assert_eq!(load_deletions(directory.path()).unwrap(), Some(deletions));
         }
@@ -220,12 +282,45 @@ mod tests {
         assert_eq!(bytes.len(), 64);
         store_deletions(directory.path(), &deletions()[1..]).unwrap();
         assert_eq!(fs::read(deletions_path(directory.path())).unwrap()[52], 1);
+
+        store_deletions(directory.path(), &with_rollups()[..1]).unwrap();
+        let bytes = fs::read(deletions_path(directory.path())).unwrap();
+        assert_eq!(&bytes[..8], b"NVDL\x02\0\0\0");
+        assert_eq!(&bytes[52..64], b"\0\x03\0\0\0cpu\x01\0\0\0");
+        assert_eq!(&bytes[64..74], "\x02\0\0\0é\x02\0\0\0".as_bytes());
+        assert_eq!(&bytes[74..90], [-1, 9_i64].map(i64::to_le_bytes).concat());
+        assert_eq!(bytes[90], 2);
+        assert_eq!(bytes.len(), 95);
+    }
+
+    #[test]
+    fn values_that_newer_builds_delete_are_not_ignored() {
+        let directory = tempdir().unwrap();
+        let path = deletions_path(directory.path());
+        store_deletions(directory.path(), &with_rollups()[..1]).unwrap();
+        let intact = fs::read(&path).unwrap();
+        for (position, value, code) in [
+            (70, 16, "UNSUPPORTED_VERSION"),
+            (70, 0, "CORRUPT"),
+            (90, 4, "UNSUPPORTED_VERSION"),
+            (89, 0x80, "CORRUPT"),
+            (60, 0, "CORRUPT"),
+        ] {
+            let mut bytes = intact.clone();
+            bytes[position] = value;
+            let end = bytes.len() - 4;
+            let checksum = crc32fast::hash(&bytes[HEADER_BYTES..end]);
+            bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            let error = load_deletions(directory.path()).unwrap_err();
+            assert_eq!(error.code(), code, "{position}");
+        }
     }
 
     #[test]
     fn any_damage_is_found() {
         let directory = tempdir().unwrap();
-        store_deletions(directory.path(), &deletions()).unwrap();
+        store_deletions(directory.path(), &with_rollups()).unwrap();
         let path = deletions_path(directory.path());
         let intact = fs::read(&path).unwrap();
         for position in 0..intact.len() {

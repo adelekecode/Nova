@@ -547,6 +547,7 @@ impl Shared {
                 first_log: store.first_log(),
                 segments: store.numbers().to_vec(),
                 required: RequiredFiles::default(),
+                rollups: store.rollups().to_vec(),
             },
             cutoffs: Cutoffs::new(
                 rules,

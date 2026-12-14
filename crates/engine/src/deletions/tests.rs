@@ -1352,6 +1352,7 @@ fn a_database_is_not_opened_without_its_deletions() {
         start: 0,
         end: 0,
         target: nova_storage::StoredTarget::Series("cpu".into()),
+        rollups: Vec::new(),
     });
     nova_storage::store_deletions(directory.path(), &later).unwrap();
     assert_eq!(open().err().unwrap().code(), "MISSING_LOG");
