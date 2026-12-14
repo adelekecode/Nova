@@ -30,3 +30,4 @@ Copy [the template](template.md) to the next number.
 - [0015: Write and query over HTTP](0015-http.md)
 - [0017: Receive data from Prometheus](0017-receive-data-from-prometheus.md)
 - [0018: Answer PromQL queries](0018-promql.md)
+- [0019: Rollups](0019-rollups.md)
