@@ -50,7 +50,7 @@ competitor versions, and methodology. Nova stores millions of points per second 
 ### Quality baseline
 
 - [x] Formatting, strict linting, unit tests, and documentation tests in CI
-- [ ] Property-based tests for parsers and persistent formats
+- [x] Property-based tests for parsers and persistent formats
 - [ ] Fuzz targets for protocol, WAL, segment, and snapshot decoders
 - [ ] Sanitizer and Miri jobs for critical unsafe-free code paths
 - [x] Cross-platform CI for Linux and macOS
