@@ -214,27 +214,9 @@ pub async fn serve_monitored(
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let new_series = Arc::new(NewSeries::new(limits.max_new_series_per_second));
-    let (queue, write_task) = WriteQueue::start(
-        Arc::clone(&engine),
-        Arc::clone(&monitor),
-        Arc::clone(&new_series),
-    );
-    monitor.start(&engine, limits, logins.is_some());
-    let services = Services {
-        engine: Arc::clone(&engine),
-        queue,
-        queries: Queries::new(
-            Arc::clone(&engine),
-            limits.max_concurrent_queries,
-            limits.query,
-            Arc::clone(&monitor),
-        ),
-        monitor: Arc::clone(&monitor),
-        unsent: Arc::default(),
-        new_series,
-        logins,
-    };
+    let needs_login = logins.is_some();
+    let (services, write_task) = Services::start(&engine, limits, logins, &monitor);
+    monitor.start(&engine, limits, needs_login);
     let address = listener
         .local_addr()
         .context("failed to read the listening address")?;
@@ -255,8 +237,10 @@ pub async fn serve_monitored(
                 let services = services.clone();
                 let shutdown_receiver = shutdown_receiver.clone();
                 connections.spawn(async move {
+                    let (reader, writer) = stream.into_split();
                     let result = connection::serve(
-                        stream,
+                        reader,
+                        writer,
                         &services,
                         shutdown_receiver,
                         limits,
@@ -315,6 +299,39 @@ struct Services {
     new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
+}
+
+impl Services {
+    /// Also returns the task that stores writes, which ends once nobody has these services anymore.
+    fn start(
+        engine: &SharedEngine,
+        limits: ServerLimits,
+        logins: Option<Arc<Logins>>,
+        monitor: &Arc<Monitor>,
+    ) -> (Self, task::JoinHandle<()>) {
+        let new_series = Arc::new(NewSeries::new(limits.max_new_series_per_second));
+        let (queue, write_task) = WriteQueue::start(
+            Arc::clone(engine),
+            Arc::clone(monitor),
+            Arc::clone(&new_series),
+        );
+        let queries = Queries::new(
+            Arc::clone(engine),
+            limits.max_concurrent_queries,
+            limits.query,
+            Arc::clone(monitor),
+        );
+        let services = Self {
+            engine: Arc::clone(engine),
+            queue,
+            queries,
+            monitor: Arc::clone(monitor),
+            unsent: Arc::default(),
+            new_series,
+            logins,
+        };
+        (services, write_task)
+    }
 }
 
 /// Waits for the next connection, however many attempts fail.
