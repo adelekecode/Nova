@@ -218,10 +218,8 @@ async fn series_are_created_written_and_read() {
             "TS.RANGE a - + COUNT 1 AGGREGATION count 1000 BUCKETTIMESTAMP +",
             "*1\r\n*2\r\n:2000\r\n+2\r\n",
         ),
-        (
-            "TS.RANGE a 5 1",
-            "-INVALID_RANGE range start must be less than or equal to range end\r\n",
-        ),
+        ("TS.RANGE a 5 1", "*0\r\n"),
+        ("TS.RANGE a 5 1 AGGREGATION max 10", "*0\r\n"),
         ("MULTI x", "-ERR unknown command 'MULTI'\r\n"),
         ("TS.NOPE", "-ERR unknown command 'TS.NOPE'\r\n"),
     ] {
@@ -291,6 +289,11 @@ async fn series_are_found_by_their_labels() {
         (
             "3",
             "TS.MRANGE 1 2 FILTER room=hall x=1",
+            format!("%1\r\n{b}*3\r\n%0\r\n{none}*0\r\n"),
+        ),
+        (
+            "3",
+            "TS.MRANGE 2 1 FILTER room=hall x=1",
             format!("%1\r\n{b}*3\r\n%0\r\n{none}*0\r\n"),
         ),
         ("3", "TS.MGET FILTER room=cellar", "%0\r\n".to_owned()),

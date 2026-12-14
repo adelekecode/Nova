@@ -73,6 +73,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
 | **Labels in Nova's own commands** | | `QUERY` and `RETENTION SET` only know the labels in the key, not those from `LABELS` |
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
+| **`COUNT` with `AGGREGATION`** | Returns the first buckets | The same, but all buckets in the range count towards the [limits on queries](COMMANDS.md#formats-and-limits) |
 | **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |
 | **`ALIGN`** | Any time | Only 0, the default. Buckets start at multiples of their width |
 | **`EMPTY`, `FILTER_BY_TS`, `GROUPBY`, `IGNORE`** | Supported | Refused. [`QUERY ... BY`](COMMANDS.md#queries) can replace `GROUPBY` |

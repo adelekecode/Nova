@@ -24,6 +24,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, ensure};
+use connection::Unsent;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
 use nova_engine::{Durability, Engine, EngineOptions};
@@ -600,6 +601,7 @@ pub async fn serve_monitored(
             Arc::clone(&monitor),
         ),
         monitor: Arc::clone(&monitor),
+        unsent: Arc::default(),
         logins,
     };
 
@@ -671,6 +673,8 @@ struct Services {
     queue: WriteQueue,
     queries: Queries,
     monitor: Arc<Monitor>,
+    /// Answers that wait for clients.
+    unsent: Arc<Unsent>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
 }

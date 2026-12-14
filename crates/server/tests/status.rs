@@ -149,6 +149,17 @@ async fn health_and_readiness_follow_the_life_of_a_server() {
     assert_eq!(get(status, "/ready").await, (503, "stopping\n".to_owned()));
 }
 
+/// An answer can have an error for each point of a batch.
+#[tokio::test]
+async fn errors_that_are_a_part_of_an_answer_are_counted() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut redis = server.connect().await;
+    let request = "*7\r\n$7\r\nTS.MADD\r\n$1\r\nx\r\n$1\r\n1\r\n$3\r\nbad\r\n$1\r\nx\r\n$3\r\nbad\r\n$1\r\n1\r";
+    assert_eq!(redis.send(request).await, "*2");
+    let errors = r#"nova_errors_total{command="batch",code="ERR"}"#;
+    assert_number(metric(server.status, errors).await, 2.0);
+}
+
 #[tokio::test]
 async fn metrics_count_what_clients_do() {
     let limits = ServerLimits {

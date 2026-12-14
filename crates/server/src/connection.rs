@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
-    sync::atomic::{AtomicI64, Ordering},
+    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use nova_engine::EngineError;
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, Login, parse, parse_auth,
-    resp::{self, MalformedRequest, Reply, Version},
+    resp::{self, MalformedRequest, Reply, Start, Version},
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
 use nova_types::SeriesKey;
@@ -64,6 +64,48 @@ const MAX_GUEST_UNSENT_BYTES: usize = 256 * 1024;
 /// The connection is closed after this many wrong passwords.
 const MAX_WRONG_PASSWORDS: u32 = 3;
 
+/// How many bytes of answers can wait in this way for all clients together, without the first
+/// [`MAX_OUTPUT_BYTES`] of each.
+const MAX_TOTAL_UNSENT_BYTES: usize = 128 * 1024 * 1024;
+
+/// How many bytes of answers wait for clients that don't take them, without the first few of each.
+#[derive(Debug, Default)]
+pub struct Unsent(AtomicUsize);
+
+/// The part of one connection.
+struct Reservation<'a> {
+    total: &'a Unsent,
+    bytes: usize,
+}
+
+impl Reservation<'_> {
+    /// Changes the size of this part. Returns false, and changes nothing, if there would be too many in all.
+    fn resize(&mut self, bytes: usize) -> bool {
+        let total = &self.total.0;
+        if bytes <= self.bytes {
+            total.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+        } else {
+            let more = bytes - self.bytes;
+            let add = |total: usize| {
+                let total = total.checked_add(more)?;
+                (total <= MAX_TOTAL_UNSENT_BYTES).then_some(total)
+            };
+            let added = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+            if added.is_err() {
+                return false;
+            }
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.total.0.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
     stream
@@ -96,6 +138,10 @@ pub async fn serve(
         creations: Vec::new(),
         output: Vec::new(),
         sent: 0,
+        reservation: Reservation {
+            total: &services.unsent,
+            bytes: 0,
+        },
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         guest: None,
         wrong_passwords: 0,
@@ -170,6 +216,8 @@ struct Session<'a> {
     /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
     sent: usize,
+    /// What the answers that were not sent take of the memory for those of all clients.
+    reservation: Reservation<'a>,
     /// Tells this connection apart from all others since the server started.
     id: i64,
     /// Set as long as the client has to log in.
@@ -255,7 +303,8 @@ impl<'a> Session<'a> {
             if self.guest.is_some() && self.unsent() >= MAX_GUEST_UNSENT_BYTES {
                 return Ok(true);
             }
-            if self.unsent() >= MAX_UNSENT_BYTES {
+            let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
+            if self.unsent() >= MAX_UNSENT_BYTES || !self.reservation.resize(waiting) {
                 self.send().await?;
             }
         }
@@ -306,13 +355,20 @@ impl<'a> Session<'a> {
                     return Ok(Some(Request { command, length }));
                 }
                 Protocol::Resp(_) => {
-                    let request =
+                    if input.len() < self.input.needed {
+                        return Ok(None);
+                    }
+                    let start =
                         resp::read_request(input, max_bytes).map_err(|error| match error {
                             MalformedRequest::Syntax => Refusal::new("ERR", error),
                             MalformedRequest::TooLarge => too_large(),
                         })?;
-                    let Some(request) = request else {
-                        return Ok(None);
+                    let request = match start {
+                        Start::Request(request) => request,
+                        Start::Incomplete { needed } => {
+                            self.input.needed = needed;
+                            return Ok(None);
+                        }
                     };
                     let length = request.length;
                     if request.arguments.is_empty() {
@@ -622,7 +678,10 @@ impl<'a> Session<'a> {
                 };
                 stored.push(result.map_err(Refusal::from));
             }
-            self.finish(write.kind, write.started, write.answer.finish(stored));
+            let metrics = &self.services.monitor.metrics;
+            let count = |code| metrics.count_error(write.kind, code);
+            let result = write.answer.finish(stored, count);
+            self.finish(write.kind, write.started, result);
         }
     }
 
@@ -676,6 +735,7 @@ impl<'a> Session<'a> {
         write_response(&mut self.writer, unsent, stall_timeout).await?;
         self.sent = self.output.len();
         self.forget_sent();
+        self.reservation.resize(0);
         Ok(())
     }
 
@@ -690,6 +750,9 @@ impl<'a> Session<'a> {
             }
         }
         self.forget_sent();
+        let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
+        // This only gives something back. Asking for more is up to the caller, who can wait.
+        self.reservation.resize(waiting.min(self.reservation.bytes));
         Ok(())
     }
 
@@ -745,6 +808,8 @@ struct Input {
     start: usize,
     /// How many bytes of that part were searched for the end of a line, without success.
     searched: usize,
+    /// How long that part must be before it can contain a complete request, as far as is known.
+    needed: usize,
     read_bytes: usize,
 }
 
@@ -755,6 +820,7 @@ impl Input {
             bytes: Vec::new(),
             start: 0,
             searched: 0,
+            needed: 0,
             read_bytes: MIN_READ_BYTES,
         }
     }
@@ -766,6 +832,7 @@ impl Input {
     fn consume(&mut self, length: usize) {
         self.start += length;
         self.searched = 0;
+        self.needed = 0;
     }
 
     /// Returns the next line with its end, or `None` if that hasn't arrived. Fails if the line is longer
@@ -829,4 +896,30 @@ async fn write_response(
         response = &response[written..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent};
+
+    #[test]
+    fn answers_for_all_clients_share_one_limit() {
+        let total = Unsent::default();
+        let reservation = || Reservation {
+            total: &total,
+            bytes: 0,
+        };
+        let (mut first, mut second) = (reservation(), reservation());
+        assert!(first.resize(MAX_TOTAL_UNSENT_BYTES - 10));
+        assert!(second.resize(10));
+        assert!(!second.resize(11));
+        // What was refused changes nothing, and what is given back can be used by others.
+        assert!(first.resize(5));
+        assert!(second.resize(MAX_TOTAL_UNSENT_BYTES - 5));
+        assert!(!first.resize(usize::MAX));
+        drop(second);
+        assert!(first.resize(MAX_TOTAL_UNSENT_BYTES));
+        drop(first);
+        assert!(reservation().resize(MAX_TOTAL_UNSENT_BYTES));
+    }
 }

@@ -172,8 +172,13 @@ fn write_many(points: Vec<Result<NewPoint, nova_protocol::timeseries::TimeSeries
 }
 
 impl WriteAnswer {
-    /// Returns the answer, given what became of each part.
-    pub fn finish(self, parts: Vec<Result<(), Refusal>>) -> Result<Reply, Refusal> {
+    /// Returns the answer, given what became of each part. Errors that are only a part of the answer are
+    /// given to `count_error` too.
+    pub fn finish(
+        self,
+        parts: Vec<Result<(), Refusal>>,
+        count_error: impl Fn(&'static str),
+    ) -> Result<Reply, Refusal> {
         let (answers, sizes) = match self {
             Self::Known(answer) => return answer,
             Self::Ok => {
@@ -195,7 +200,10 @@ impl WriteAnswer {
                 let stored = results.next().unwrap_or(Ok(()));
                 stored.map(|()| Reply::Integer(timestamp))
             });
-            answer.unwrap_or_else(|refusal| Reply::Error(refusal.to_resp()))
+            answer.unwrap_or_else(|refusal| {
+                count_error(refusal.code);
+                Reply::Error(refusal.to_resp())
+            })
         });
         Ok(Reply::Array(answers.collect()))
     }
@@ -243,10 +251,13 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
             let error = QueryError::SeriesLimit(max_series);
             return Err(Refusal::new(error.code(), error));
         }
-        let query = wanted.query(series.clone());
-        let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-        let found = runner.query(&query)?.series.into_iter();
-        let mut found: HashMap<_, _> = found.map(|found| (found.key, found.points)).collect();
+        let mut found = HashMap::new();
+        if !wanted.is_empty() {
+            let query = wanted.query(series.clone());
+            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            let series = runner.query(&query)?.series.into_iter();
+            found.extend(series.map(|found| (found.key, found.points)));
+        }
         // Also series without any points.
         let mut points = |series: &SeriesKey| {
             let points = found.remove(series).unwrap_or_default();
@@ -268,6 +279,11 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
 }
 
 impl Wanted {
+    /// Whether no point can be in the range. Redis doesn't see a mistake in that.
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Range(options) if options.start > options.end)
+    }
+
     fn query(&self, series: Vec<SeriesKey>) -> Result<Query, QueryError> {
         let (range, operation) = match self {
             Self::Newest => (TimeRange::new(i64::MIN, i64::MAX)?, Operation::Last(1)),

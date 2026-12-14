@@ -4,23 +4,28 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nova_protocol::resp::read_request;
+use nova_protocol::resp::{Start, read_request};
 
 const MAX_BYTES: usize = 4096;
 
 fuzz_target!(|input: &[u8]| {
     let mut rest = input;
-    while let Ok(Some(request)) = read_request(rest, MAX_BYTES) {
+    while let Ok(Start::Request(request)) = read_request(rest, MAX_BYTES) {
         let length = request.length;
         assert!((2..=MAX_BYTES).contains(&length));
-        assert_eq!(read_request(&rest[..length], MAX_BYTES), Ok(Some(request)));
+        let start = read_request(&rest[..length], MAX_BYTES);
+        assert_eq!(start, Ok(Start::Request(request)));
         for end in 0..length.min(64) {
-            assert_eq!(read_request(&rest[..end], MAX_BYTES), Ok(None));
+            let start = read_request(&rest[..end], MAX_BYTES);
+            let Ok(Start::Incomplete { needed }) = start else {
+                panic!("a part of a request was taken for one");
+            };
+            assert!(end < needed && needed <= length);
         }
         rest = &rest[length..];
     }
     // What is incomplete may only be kept as long as it can become a request.
-    if read_request(rest, MAX_BYTES) == Ok(None) {
-        assert!(rest.len() < MAX_BYTES);
+    if let Ok(Start::Incomplete { needed }) = read_request(rest, MAX_BYTES) {
+        assert!(rest.len() < needed && needed <= MAX_BYTES);
     }
 });

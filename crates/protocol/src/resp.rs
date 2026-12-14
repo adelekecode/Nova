@@ -41,7 +41,20 @@ pub struct Request<'a> {
     pub length: usize,
 }
 
-/// Reads the request at the start of `input`, or returns `None` if its end is missing.
+/// What some input starts with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Start<'a> {
+    /// A request that has arrived completely.
+    Request(Request<'a>),
+    /// A part of a request.
+    Incomplete {
+        /// How long the input must be at least before it is worth looking at it again. A large request
+        /// that arrives in many pieces would otherwise be read from the start for each of them.
+        needed: usize,
+    },
+}
+
+/// Reads the request at the start of `input`.
 ///
 /// What a request announces is checked before it arrives, so that at most `max_bytes` have to be kept
 /// for one that is incomplete.
@@ -49,25 +62,24 @@ pub struct Request<'a> {
 /// # Errors
 ///
 /// Returns an error if no further input could make this a request of at most `max_bytes`.
-pub fn read_request(
-    input: &[u8],
-    max_bytes: usize,
-) -> Result<Option<Request<'_>>, MalformedRequest> {
+pub fn read_request(input: &[u8], max_bytes: usize) -> Result<Start<'_>, MalformedRequest> {
     // Clients can end a list of commands with an empty line, or send an array that is missing.
     for empty in [b"\r\n".as_slice(), b"*-1\r\n"] {
         if input.starts_with(empty) {
-            return Ok(Some(Request {
+            return Ok(Start::Request(Request {
                 arguments: Vec::new(),
                 length: empty.len(),
             }));
         }
         if !input.is_empty() && input != b"*" && empty.starts_with(input) {
-            return Ok(None);
+            return Ok(Start::Incomplete {
+                needed: input.len() + 1,
+            });
         }
     }
     let mut reader = Reader { input, position: 0 };
     let Some(count) = reader.header(b'*')? else {
-        return reader.incomplete(1, max_bytes);
+        return reader.incomplete(0, max_bytes);
     };
     if count > MAX_ARGUMENTS {
         return Err(MalformedRequest::TooLarge);
@@ -77,7 +89,7 @@ pub fn read_request(
     let mut arguments = Vec::new();
     for remaining in (0..count).rev() {
         let Some(length) = reader.header(b'$')? else {
-            return reader.incomplete(1, max_bytes);
+            return reader.incomplete((remaining + 1) * 6, max_bytes);
         };
         let needed = length.saturating_add(2 + remaining * 6);
         reader.require(needed, max_bytes)?;
@@ -85,7 +97,9 @@ pub fn read_request(
             .input
             .get(reader.position..reader.position + length + 2)
         else {
-            return Ok(None);
+            return Ok(Start::Incomplete {
+                needed: reader.position + needed,
+            });
         };
         let Some(argument) = argument.strip_suffix(b"\r\n") else {
             return Err(MalformedRequest::Syntax);
@@ -93,7 +107,7 @@ pub fn read_request(
         reader.position += length + 2;
         arguments.push(argument);
     }
-    Ok(Some(Request {
+    Ok(Start::Request(Request {
         arguments,
         length: reader.position,
     }))
@@ -104,7 +118,7 @@ struct Reader<'a> {
     position: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     /// Reads a line such as `$12`, or returns `None` if its end is missing.
     fn header(&mut self, kind: u8) -> Result<Option<usize>, MalformedRequest> {
         let rest = &self.input[self.position..];
@@ -149,10 +163,14 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// The result for a request that ends in the middle of a header.
-    fn incomplete<T>(&self, bytes: usize, max_bytes: usize) -> Result<Option<T>, MalformedRequest> {
+    /// The result for a request that ends in the middle of a header, at which at least `bytes` follow.
+    fn incomplete(&self, bytes: usize, max_bytes: usize) -> Result<Start<'a>, MalformedRequest> {
         let rest = self.input.len() - self.position;
-        self.require(rest + bytes, max_bytes).map(|()| None)
+        let bytes = bytes.max(rest + 1);
+        self.require(bytes, max_bytes)?;
+        Ok(Start::Incomplete {
+            needed: self.position + bytes,
+        })
     }
 }
 
@@ -250,7 +268,20 @@ fn number(value: f64) -> String {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{MAX_ARGUMENTS, MalformedRequest, Reply, Request, Version, read_request};
+    use super::{MAX_ARGUMENTS, MalformedRequest, Reply, Request, Start, Version};
+
+    fn read_request(
+        input: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Request<'_>>, MalformedRequest> {
+        match super::read_request(input, max_bytes)? {
+            Start::Request(request) => Ok(Some(request)),
+            Start::Incomplete { needed } => {
+                assert!(needed > input.len() && needed <= max_bytes);
+                Ok(None)
+            }
+        }
+    }
 
     fn encode(arguments: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = format!("*{}\r\n", arguments.len()).into_bytes();
@@ -367,6 +398,21 @@ mod tests {
         assert_eq!(written(&bulk, Version::Two), "$4\r\na\r\nb\r\n");
     }
 
+    /// Otherwise, sending a large request byte by byte would keep the processor busy for seconds.
+    #[test]
+    fn a_request_in_pieces_is_not_looked_at_for_each() {
+        let request = encode(&vec![b"1".to_vec(); 10_000]);
+        let (mut looks, mut length) = (0, 1);
+        while let Start::Incomplete { needed } =
+            super::read_request(&request[..length], usize::MAX).unwrap()
+        {
+            looks += 1;
+            length = needed;
+        }
+        assert_eq!(length, request.len());
+        assert!(looks < 30, "{looks}");
+    }
+
     proptest! {
         /// Requests are read however they are cut, and never take bytes of the next one.
         #[test]
@@ -377,7 +423,12 @@ mod tests {
             let bytes = encode(&arguments);
             let max_bytes = bytes.len();
             for end in 0..max_bytes {
-                prop_assert_eq!(read_request(&bytes[..end], max_bytes), Ok(None));
+                let start = super::read_request(&bytes[..end], max_bytes);
+                let Ok(Start::Incomplete { needed }) = start else {
+                    panic!("{end} bytes are no request");
+                };
+                // More than that would mean that a complete request has to wait for the next one.
+                prop_assert!(end < needed && needed <= max_bytes);
             }
             let input = [bytes.as_slice(), &rest].concat();
             let request = read_request(&input, max_bytes).unwrap().unwrap();
