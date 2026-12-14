@@ -246,15 +246,12 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
     })?;
     let engine = Arc::new(engine);
+    info!(data_dir = %config.data_dir.display(), "opened the database");
     let listener = bind(&config.listen, &addresses).await?;
-    let address = listener
-        .local_addr()
-        .context("failed to read the listening address")?;
 
     if !config.no_banner {
         print_banner(&config.listen, &config.data_dir);
     }
-    info!(%address, data_dir = %config.data_dir.display(), "Nova is ready");
 
     let limits = config.limits;
     serve_monitored(
