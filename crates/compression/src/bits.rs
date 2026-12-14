@@ -101,9 +101,42 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Reads numbers of the same width, at most 56 bits, that were written as a bit stream of their own, and
+/// moves `bytes` past them. Faster than a [`BitReader`], because the length is only checked once.
+pub fn unpack(bytes: &mut &[u8], width: usize, numbers: &mut [u64]) -> Result<(), CodecError> {
+    if width == 0 {
+        numbers.fill(0);
+        return Ok(());
+    }
+    let bits = numbers.len() * width;
+    let packed = bytes
+        .split_off(..bits.div_ceil(8))
+        .ok_or(CodecError::Corrupt)?;
+    let unused = packed.len() * 8 - bits;
+    if packed
+        .last()
+        .is_some_and(|last| (last.trailing_zeros() as usize) < unused)
+    {
+        return Err(CodecError::Corrupt);
+    }
+    // A number starts within the first of 8 bytes, so these always hold all of it.
+    let shift = 64 - width;
+    for (position, number) in numbers.iter_mut().enumerate() {
+        let start = position * width;
+        let rest = &packed[start / 8..];
+        let word = rest.first_chunk().copied().unwrap_or_else(|| {
+            let mut word = [0; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            word
+        });
+        *number = (u64::from_be_bytes(word) << (start % 8)) >> shift;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BitReader, BitWriter};
+    use super::{BitReader, BitWriter, unpack};
     use crate::CodecError;
 
     #[test]
@@ -157,5 +190,42 @@ mod tests {
         assert_eq!(finish_after(&[0b1010_0001], 3), Err(CodecError::Corrupt));
         assert_eq!(finish_after(&[0b1010_0000, 0], 3), Err(CodecError::Corrupt));
         assert_eq!(finish_after(&[0, 0], 8), Err(CodecError::Corrupt));
+    }
+
+    #[test]
+    fn numbers_of_one_width_are_unpacked_at_once() {
+        for width in 0..=56 {
+            for count in 0..20_u64 {
+                let mask = (1 << width) - 1;
+                let numbers: Vec<_> = (0..count)
+                    .map(|number| number.wrapping_mul(0x9E37_79B9_7F4A_7C15) & mask)
+                    .collect();
+                let mut packed = Vec::new();
+                if width > 0 {
+                    let mut writer = BitWriter::new(&mut packed);
+                    for number in &numbers {
+                        writer.write(*number, width);
+                    }
+                    writer.finish();
+                }
+                let len = packed.len();
+                packed.push(0xFF);
+                let mut rest = &packed[..];
+                let mut found = vec![9; numbers.len()];
+                assert_eq!(unpack(&mut rest, width, &mut found), Ok(()));
+                assert_eq!((found, rest), (numbers, &[0xFF][..]), "{width} bits");
+
+                if let Some(short) = len.checked_sub(1) {
+                    let mut found = vec![0; usize::try_from(count).unwrap()];
+                    let cut = unpack(&mut &packed[..short], width, &mut found);
+                    assert_eq!(cut, Err(CodecError::Corrupt));
+                }
+            }
+        }
+        let mut numbers = [0; 3];
+        assert_eq!(
+            unpack(&mut &[0b1010_0001][..], 1, &mut numbers),
+            Err(CodecError::Corrupt)
+        );
     }
 }

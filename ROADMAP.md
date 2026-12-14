@@ -170,6 +170,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Delta and delta-of-delta timestamp codecs
 - [x] Gorilla-style XOR codec for floating-point values
 - [x] Run-length encoding for repeated values and regular intervals
+- [x] Decimal codec for values with few decimal places, and for counters
 - [~] Dictionary encoding for repeated labels and metadata
 - [~] Optional LZ4/Zstandard compression for appropriate blocks
 - [x] Codec selection by measured data characteristics

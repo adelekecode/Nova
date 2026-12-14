@@ -10,12 +10,16 @@ pub struct Dataset {
     pub values: Vec<f64>,
 }
 
-pub fn datasets() -> [Dataset; 5] {
+pub fn datasets() -> [Dataset; 9] {
     [
         regular(),
         jittered(),
         constant(),
         slowly_changing(),
+        one_decimal(),
+        two_decimals(),
+        counter(),
+        full_precision(),
         random(),
     ]
 }
@@ -75,6 +79,59 @@ fn slowly_changing() -> Dataset {
         name: "slowly changing",
         timestamps,
         values,
+    }
+}
+
+/// A sensor with one decimal place that changes a little each time.
+fn one_decimal() -> Dataset {
+    let mut random = Random::new();
+    let mut tenths = 215;
+    every_ten_seconds("one decimal", || {
+        tenths += random.below(11) - 5;
+        f64::from(tenths) / 10.0
+    })
+}
+
+/// A price in cents that moves by up to 20 cents.
+fn two_decimals() -> Dataset {
+    let mut random = Random::new();
+    let mut cents = 1_234_500;
+    every_ten_seconds("two decimals", || {
+        cents += random.below(41) - 20;
+        f64::from(cents) / 100.0
+    })
+}
+
+/// A count of requests that grows by a different number each time, and starts again once.
+fn counter() -> Dataset {
+    let mut random = Random::new();
+    let (mut count, mut readings) = (5_000_000, 0);
+    every_ten_seconds("counter", || {
+        readings += 1;
+        count = if readings == POINTS / 2 {
+            0
+        } else {
+            count + random.below(51)
+        };
+        f64::from(count)
+    })
+}
+
+/// An average of three readings, which has no short decimal form in most cases.
+fn full_precision() -> Dataset {
+    let mut random = Random::new();
+    let mut sum = 645;
+    every_ten_seconds("full precision", || {
+        sum += random.below(11) - 5;
+        f64::from(sum) / 30.0
+    })
+}
+
+fn every_ten_seconds(name: &'static str, mut value: impl FnMut() -> f64) -> Dataset {
+    Dataset {
+        name,
+        timestamps: (0..POINTS).map(|index| second(index * 10)).collect(),
+        values: (0..POINTS).map(|_| value()).collect(),
     }
 }
 

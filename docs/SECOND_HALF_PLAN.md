@@ -60,7 +60,7 @@ work should be planned.
 | Item | What exists | What is missing |
 | --- | --- | --- |
 | Flame graph and allocation scripts | Both scripts, and [the first allocation profiles](../benchmarks/results/2026-12-14-profiling/README.md) | A recorded flame graph |
-| Fuzz targets | Nine, for both protocols and every file format of a database. CI checks that they compile | A first run on GitHub |
+| Fuzz targets | Ten, for both protocols and every file format of a database. CI checks that they compile | A first run on GitHub |
 | Sanitizer and Miri | A weekly job for each | A first run on GitHub |
 | Passwords, rights, and encryption | A password | Users with different rights, and encryption |
 | Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
