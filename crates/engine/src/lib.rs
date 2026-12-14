@@ -1,6 +1,7 @@
 //! Nova's single-node time-series engine.
 
 mod checkpoint;
+mod counting;
 mod descriptions;
 mod discovery;
 mod disk;
@@ -31,6 +32,7 @@ use std::{
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use counting::most_counted;
 pub use descriptions::Description;
 use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
@@ -538,7 +540,8 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. Those that
+    /// Returns one result for each write, in order, with the number of series that it created. Large ones count
+    /// several times, see [`counted`](Self::counted), and those that
     /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
     /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
     /// order, and only after all of them are stored.
@@ -658,7 +661,8 @@ impl Engine {
             let keys = new_keys.by_ref().take(*created).flatten();
             *created = keys
                 .filter(|key| shared.descriptions.get(key).is_none())
-                .count();
+                .map(|key| self.counted(&key))
+                .sum();
         }
         Ok(results)
     }

@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use nova_engine::{EngineError, PreparedWrite, key_bytes};
+use nova_engine::{EngineError, PreparedWrite, key_bytes, most_counted};
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, Login, parse, parse_auth,
@@ -608,16 +608,20 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
         let engine = &self.services.engine;
         let missing = |(series, _): &&(SeriesKey, CreateOptions)| !engine.has_series(series);
-        let expected = series.iter().filter(missing).count();
+        let missing = series.iter().filter(missing);
+        let expected = missing
+            .map(|(series, options)| most_counted(series, &options.labels))
+            .sum();
         self.wait_for_new_series(expected).await;
         let results = timeseries::create(&self.services.engine, series).await;
-        let created = results.iter().filter(|result| result.is_ok()).count();
+        let created = results.iter().flatten().sum();
         let new_series = &self.services.new_series;
         new_series.settle(self.slot.origin(), expected, created);
         let mut results = results.into_iter();
         for (creation, is_new) in creations.into_iter().zip(is_new) {
             let result = if is_new { results.next() } else { None };
-            let writes = match (result.unwrap_or(Ok(())), creation.writes) {
+            let result = result.map_or(Ok(()), |result| result.map(drop));
+            let writes = match (result, creation.writes) {
                 (Ok(()) | Err(EngineError::SeriesExists), Some(writes)) => writes,
                 (Ok(()), None) => Writes::known(Ok(Reply::ok())),
                 (Err(EngineError::SeriesExists), None) => {
@@ -661,18 +665,20 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Takes the series that a write could create from the budget of the address, and waits if there are too
-    /// many. Returns how many it took.
+    /// many. Returns how many it took, where large ones count several times.
     async fn pay_for_new_series(&mut self, write: &PreparedWrite) -> usize {
         let Services {
             engine, new_series, ..
         } = self.services;
         // Usually, nobody has to look whether the series exist.
-        if new_series.reserve(self.slot.origin(), write.points()) {
-            return write.points();
+        let most = write.most_counted();
+        if new_series.reserve(self.slot.origin(), most) {
+            return most;
         }
         let series: HashSet<_> = write.series().collect();
         let is_new = |series: &&SeriesKey| !engine.has_series(series);
-        let new = series.into_iter().filter(is_new).count();
+        let new = series.into_iter().filter(is_new);
+        let new = new.map(|series| most_counted(series, &[])).sum();
         self.wait_for_new_series(new).await;
         new
     }
@@ -1387,6 +1393,41 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn long_series_count_several_times() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            max_new_series_per_second: 100,
+            ..ServerLimits::default()
+        };
+        tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            Arc::clone(&engine),
+            limits,
+            future::pending(),
+        ));
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        let write = |number: usize| {
+            let labels = (0..32).map(|label| format!(r#"{label:a>64}="{number:x>255}""#));
+            let labels: Vec<_> = labels.collect();
+            format!("WRITE cpu{{{}}} 1 1\n", labels.join(","))
+        };
+        // Each counts 7 times, so there is budget for 142 at once. The rest takes more than a second.
+        let started = Instant::now();
+        for number in 0..160 {
+            assert_eq!(ask(&mut client, &write(number)).await, ["OK"]);
+        }
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(engine.series_count(), 160);
     }
 
     #[tokio::test]

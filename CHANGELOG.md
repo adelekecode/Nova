@@ -139,7 +139,8 @@ Nova has not had a release yet.
   Every write is still synchronized before it is acknowledged.
 - `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
 - One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
-  others don't. `max_new_series_per_second` changes this, and 0 turns it off.
+  others don't. A series with long labels counts several times. `max_new_series_per_second` changes the limit, and 0
+  turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is

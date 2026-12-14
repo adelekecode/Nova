@@ -3,6 +3,8 @@
 //!
 //! Nothing is refused. A write that creates series waits, and TCP then slows the client down. Writes to series that
 //! exist don't wait, not even if they come from the same address, unless they follow such a write on its connection.
+//!
+//! A series that takes much memory counts as several. [`nova_engine::Engine::counted`] says how many.
 
 use std::{
     collections::HashMap,

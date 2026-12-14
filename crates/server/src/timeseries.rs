@@ -209,11 +209,11 @@ impl WriteAnswer {
     }
 }
 
-/// Creates series, and returns what became of each.
+/// Creates series, and returns what became of each, with how much it [counts](Engine::counted).
 pub async fn create(
     engine: &SharedEngine,
     series: Vec<(SeriesKey, CreateOptions)>,
-) -> Vec<Result<(), EngineError>> {
+) -> Vec<Result<usize, EngineError>> {
     let engine = Arc::clone(engine);
     let series = series.into_iter().map(|(series, options)| {
         let description = Description {
@@ -222,9 +222,15 @@ pub async fn create(
         };
         (series, description)
     });
-    let series = series.collect();
+    let series: Vec<_> = series.collect();
     // This blocks on the disk.
-    task::spawn_blocking(move || engine.create_many_series(series))
+    let create = move || {
+        let keys: Vec<_> = series.iter().map(|(series, _)| series.clone()).collect();
+        let results = engine.create_many_series(series).into_iter().zip(keys);
+        let count = |(result, series): (Result<(), _>, _)| result.map(|()| engine.counted(&series));
+        results.map(count).collect()
+    };
+    task::spawn_blocking(create)
         .await
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }

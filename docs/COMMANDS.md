@@ -193,6 +193,7 @@ up memory.
 One client address can create 100,000 series at once, and then 1,000 per second (`max_new_series_per_second`).
 Writes that create more wait, and nothing is refused. Writes to existing series don't wait, unless they follow one
 that does on the same connection. All clients behind one proxy count as one address. Set it to 0 for a large import.
+Nearly all series count once. Those with long labels count once for each 4 KiB of memory that they take.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
 an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small

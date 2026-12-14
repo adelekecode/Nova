@@ -14,6 +14,8 @@ const POSTING_BYTES: usize = 2 * size_of::<SeriesId>();
 const FIRST_TREE_ENTRIES: usize = 7;
 /// The smallest allocation of a posting list.
 const FIRST_POSTING_BYTES: usize = 4 * size_of::<SeriesId>();
+/// The most that one series takes in the lookup tables, which have just grown or have only one entry.
+const MOST_TABLE_BYTES: usize = 128;
 
 impl SeriesIndex {
     /// Estimates the memory the index uses, in bytes.
@@ -129,6 +131,34 @@ pub fn key_bytes(key: &SeriesKey) -> usize {
             .sum::<usize>()
 }
 
+/// Estimates the most memory that a new series can take, in bytes, with labels that it has next to those in its key.
+///
+/// [`SeriesIndex::series_bytes`] is as much if no other series has one of its labels, and otherwise less.
+#[must_use]
+pub fn most_series_bytes(key: &SeriesKey, more_labels: &[(String, String)]) -> usize {
+    // Text is stored with the series, and where series are found by it.
+    let entry = |bytes: usize, name: &str| bytes + 2 * allocated(name.len()) + FIRST_POSTING_BYTES;
+    let per_label = size_of::<(String, String)>()
+        + tree_entry_bytes::<String, Label>()
+        + tree_entry_bytes::<String, Postings>();
+    let label = |(name, value)| entry(per_label, name) + entry(0, value);
+    let more_labels = more_labels
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()));
+    allocated(2 * size_of::<usize>() + size_of::<SeriesKey>())
+        + MOST_TABLE_BYTES
+        + entry(
+            tree_entry_bytes::<MetricName, Postings>(),
+            key.metric.as_str(),
+        )
+        + key
+            .labels
+            .iter()
+            .chain(more_labels)
+            .map(label)
+            .sum::<usize>()
+}
+
 /// What a table entry refers to, without the entry itself.
 fn entry_bytes(name: &str, postings: &Postings) -> usize {
     allocated(name.len()) + allocated(postings.allocated_bytes())
@@ -165,6 +195,7 @@ const fn allocated(bytes: usize) -> usize {
 mod tests {
     use nova_types::{LabelSet, MetricName, SeriesKey};
 
+    use super::most_series_bytes;
     use crate::SeriesIndex;
 
     #[test]
@@ -222,6 +253,29 @@ mod tests {
         index.get_or_create(&shared).unwrap();
         index.get_or_create(&alone).unwrap();
         assert!(bytes(&index, &alone) > bytes(&index, &shared) + 50);
+    }
+
+    #[test]
+    fn no_new_series_takes_more_than_the_most() {
+        let mut index = SeriesIndex::default();
+        for series in 0..3_000_usize {
+            // Some labels are in many series, and some only in one.
+            let labels = (0..series % 24).map(|label| {
+                let name = format!("n{label:n>0$}", 1 + series * 7 % 63);
+                let value = if label % 3 == 0 { series } else { label };
+                (name, format!("{value:v>0$}", 1 + series * 11 % 255))
+            });
+            let metric =
+                MetricName::new(format!("m{:m>1$}", series / 5, 1 + series % 250)).unwrap();
+            let key = SeriesKey::new(metric, LabelSet::new(labels).unwrap());
+            index.get_or_create(&key).unwrap();
+            let (bytes, most) = (
+                index.series_bytes(&key).unwrap(),
+                most_series_bytes(&key, &[]),
+            );
+            assert!(bytes <= most, "{bytes} of {most} for {key}");
+            assert!(series > 0 || bytes > most / 2, "{bytes} of {most}");
+        }
     }
 
     fn check(index: &SeriesIndex) {
