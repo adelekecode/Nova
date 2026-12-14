@@ -5,7 +5,11 @@ use std::{fmt::Write, num::NonZeroUsize};
 use nova_types::{Counted, InvalidSelector, InvalidSeries, NameKind, Selector, unquote};
 use thiserror::Error;
 
-use crate::{ParseError, number, split_words, write_name};
+use crate::{
+    ParseError,
+    mistakes::{Number, forms},
+    number, split_words, write_name,
+};
 
 /// A parsed `TOP` command.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,21 +27,27 @@ pub struct TopCommand {
 /// ```
 pub fn parse_top(arguments: &str) -> Result<TopCommand, ParseError> {
     let words = split_words(arguments)?;
-    let (what, mut rest) = words.split_first().ok_or(ParseError::WrongArity)?;
+    let (what, mut rest) = words
+        .split_first()
+        .ok_or(ParseError::WrongArity(forms::TOP))?;
     let kind = match what.to_ascii_uppercase().as_str() {
         "METRICS" => NameKind::Metric,
         "LABELS" => NameKind::Label,
         "VALUES" => {
-            let (label, after) = rest.split_first().ok_or(ParseError::WrongArity)?;
+            let (label, after) = rest
+                .split_first()
+                .ok_or(ParseError::WrongArity(forms::TOP))?;
             rest = after;
             NameKind::ValueOf(unquote(label).ok_or(ParseError::InvalidName)?)
         }
-        _ => return Err(ParseError::UnknownCommand),
+        _ => return Err(ParseError::UnknownCommand(Some(forms::TOP))),
     };
     let limit = match rest {
         [] => None,
-        [keyword, count] if keyword.eq_ignore_ascii_case("LIMIT") => Some(number(count)?),
-        _ => return Err(ParseError::WrongArity),
+        [keyword, count] if keyword.eq_ignore_ascii_case("LIMIT") => {
+            Some(number(count, Number::Limit)?)
+        }
+        _ => return Err(ParseError::WrongArity(forms::TOP)),
     };
     Ok(TopCommand { kind, limit })
 }
@@ -52,7 +62,7 @@ pub fn parse_memory(arguments: &str) -> Result<Option<Selector>, ParseError> {
     match words[..] {
         [] => Ok(None),
         [selector] => Ok(Some(selector.parse()?)),
-        _ => Err(ParseError::WrongArity),
+        _ => Err(ParseError::WrongArity(forms::MEMORY)),
     }
 }
 

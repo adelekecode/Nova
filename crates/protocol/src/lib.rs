@@ -3,6 +3,7 @@
 mod arguments;
 mod list;
 mod login;
+mod mistakes;
 #[cfg(test)]
 mod properties;
 mod query;
@@ -16,6 +17,8 @@ use std::str::FromStr;
 pub use arguments::parse_arguments;
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
+pub use mistakes::{InvalidNumber, shown};
+use mistakes::{Number, forms};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Selector, SeriesKey};
 pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
 pub use retention::{
@@ -84,11 +87,16 @@ pub enum Command {
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum ParseError {
     /// The command is empty or unknown.
-    #[error("unknown command")]
-    UnknownCommand,
-    /// A command has the wrong number of arguments.
-    #[error("wrong number of arguments")]
-    WrongArity,
+    ///
+    /// Contains how to write the command if only its second word is wrong.
+    #[error("unknown command{}", .0.map_or_else(
+        || ". Nova only stores time series, and docs/COMMANDS.md lists its commands".to_owned(),
+        |form| format!(", expected {form}"),
+    ))]
+    UnknownCommand(Option<&'static str>),
+    /// A command has the wrong number of arguments. Contains how to write it.
+    #[error("wrong number of arguments, expected {0}")]
+    WrongArity(&'static str),
     /// One argument of a Redis client holds several words. Contains the start of it.
     #[error("the argument `{0}` has more than one word. Send each word as an argument of its own")]
     SeveralWords(String),
@@ -111,8 +119,8 @@ pub enum ParseError {
     #[error(r#"a name that starts with a quote must end with one, and have \ before every other " and \"#)]
     InvalidName,
     /// A number could not be parsed.
-    #[error("invalid number")]
-    InvalidNumber,
+    #[error("{0}")]
+    InvalidNumber(InvalidNumber),
     /// The time to keep points for is malformed.
     #[error("{0}")]
     InvalidRetention(InvalidRetention),
@@ -125,15 +133,15 @@ impl ParseError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::UnknownCommand => "UNKNOWN_COMMAND",
-            Self::WrongArity => "WRONG_ARITY",
+            Self::UnknownCommand(_) => "UNKNOWN_COMMAND",
+            Self::WrongArity(_) => "WRONG_ARITY",
             Self::SeveralWords(_) => "INVALID_ARGUMENT",
             Self::InvalidMetric => "INVALID_METRIC",
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::InvalidMatcher(_) => "INVALID_MATCHER",
             Self::InvalidOperation => "INVALID_OPERATION",
             Self::InvalidName => "INVALID_NAME",
-            Self::InvalidNumber => "INVALID_NUMBER",
+            Self::InvalidNumber(_) => "INVALID_NUMBER",
             Self::InvalidRetention(_) => "INVALID_RETENTION",
         }
     }
@@ -163,16 +171,16 @@ impl From<InvalidSelector> for ParseError {
 ///
 /// Returns [`ParseError`] when the command, arity, series, or numeric arguments are invalid.
 pub fn parse(input: &str) -> Result<Command, ParseError> {
-    let (name, arguments) = next_word(input)?.ok_or(ParseError::UnknownCommand)?;
+    let (name, arguments) = next_word(input)?.ok_or(ParseError::UnknownCommand(None))?;
     match name.to_ascii_uppercase().as_str() {
-        "PING" => words::<0>(arguments).map(|[]| Command::Ping),
-        "INFO" => words::<0>(arguments).map(|[]| Command::Info),
+        "PING" => words::<0>(arguments, forms::PING).map(|[]| Command::Ping),
+        "INFO" => words::<0>(arguments, forms::INFO).map(|[]| Command::Info),
         "WRITE" => {
             let WriteCommand {
                 series,
                 timestamp,
                 value,
-            } = write(words(arguments)?)?;
+            } = write(words(arguments, forms::WRITE)?)?;
             Ok(Command::Write {
                 series,
                 timestamp,
@@ -183,7 +191,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             let words = split_words(arguments)?;
             let (points, rest) = words.as_chunks();
             if points.is_empty() || !rest.is_empty() {
-                return Err(ParseError::WrongArity);
+                return Err(ParseError::WrongArity(forms::BATCH));
             }
             let writes = points
                 .iter()
@@ -193,44 +201,49 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             Ok(Command::Batch { writes })
         }
         "RANGE" => {
-            let [series, start, end] = words(arguments)?;
+            let [series, start, end] = words(arguments, forms::RANGE)?;
             Ok(Command::Range {
                 series: series.parse()?,
-                start: number(start)?,
-                end: number(end)?,
+                start: number(start, Number::Timestamp)?,
+                end: number(end, Number::Timestamp)?,
             })
         }
-        "QUERY" => query::parse(arguments).map(Command::Query),
+        "QUERY" => query::parse(arguments, forms::QUERY).map(Command::Query),
         "EXPLAIN" => match next_word(arguments)? {
             Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => {
-                query::parse(arguments).map(Command::Explain)
+                query::parse(arguments, forms::EXPLAIN).map(Command::Explain)
             }
-            _ => Err(ParseError::UnknownCommand),
+            _ => Err(ParseError::UnknownCommand(Some(forms::EXPLAIN))),
         },
         "RETENTION" => retention::parse(arguments).map(Command::Retention),
         "LIST" => list::parse(arguments).map(Command::List),
         "TOP" => size::parse_top(arguments).map(Command::Top),
         "MEMORY" => size::parse_memory(arguments).map(Command::Memory),
-        _ => Err(ParseError::UnknownCommand),
+        _ => Err(ParseError::UnknownCommand(None)),
     }
 }
 
 fn write([series, timestamp, value]: [&str; 3]) -> Result<WriteCommand, ParseError> {
     Ok(WriteCommand {
         series: series.parse()?,
-        timestamp: number(timestamp)?,
-        value: number(value)?,
+        timestamp: number(timestamp, Number::Timestamp)?,
+        value: number(value, Number::Value)?,
     })
 }
 
-fn number<T: FromStr>(word: &str) -> Result<T, ParseError> {
-    word.parse().map_err(|_| ParseError::InvalidNumber)
+fn number<T: FromStr>(word: &str, expected: Number) -> Result<T, ParseError> {
+    word.parse()
+        .map_err(|_| ParseError::InvalidNumber(InvalidNumber::new(expected, word)))
 }
 
-fn words<const N: usize>(input: &str) -> Result<[&str; N], ParseError> {
+/// Splits the arguments of a command that has a certain number of them. Errors show `form`.
+fn words<'a, const N: usize>(
+    input: &'a str,
+    form: &'static str,
+) -> Result<[&'a str; N], ParseError> {
     split_words(input)?
         .try_into()
-        .map_err(|_| ParseError::WrongArity)
+        .map_err(|_| ParseError::WrongArity(form))
 }
 
 fn split_words(mut input: &str) -> Result<Vec<&str>, ParseError> {
@@ -273,7 +286,7 @@ fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, ParseError, parse};
+    use super::{Command, InvalidNumber, Number, ParseError, forms, parse};
 
     #[test]
     fn parses_write_case_insensitively() {
@@ -290,8 +303,14 @@ mod tests {
 
     #[test]
     fn rejects_bad_arity() {
-        assert_eq!(parse("RANGE cpu 1"), Err(ParseError::WrongArity));
-        assert_eq!(parse("BATCH cpu 1"), Err(ParseError::WrongArity));
+        assert_eq!(
+            parse("RANGE cpu 1"),
+            Err(ParseError::WrongArity(forms::RANGE))
+        );
+        assert_eq!(
+            parse("BATCH cpu 1"),
+            Err(ParseError::WrongArity(forms::BATCH))
+        );
     }
 
     #[test]
@@ -318,7 +337,10 @@ mod tests {
         );
         assert_eq!(
             parse("BATCH cpu.usage nope 42.5"),
-            Err(ParseError::InvalidNumber)
+            Err(ParseError::InvalidNumber(InvalidNumber::new(
+                Number::Timestamp,
+                "nope"
+            )))
         );
     }
 
@@ -358,14 +380,20 @@ mod tests {
             parse(r#"WRITE {a="1"} 1 2"#),
             Err(ParseError::InvalidMetric)
         );
-        assert_eq!(parse(r#"WRITE cpu{a="1"} 1"#), Err(ParseError::WrongArity));
+        assert_eq!(
+            parse(r#"WRITE cpu{a="1"} 1"#),
+            Err(ParseError::WrongArity(forms::WRITE))
+        );
     }
 
     #[test]
     fn error_codes_are_stable() {
-        assert_eq!(ParseError::UnknownCommand.code(), "UNKNOWN_COMMAND");
-        assert_eq!(ParseError::WrongArity.code(), "WRONG_ARITY");
+        assert_eq!(ParseError::UnknownCommand(None).code(), "UNKNOWN_COMMAND");
+        assert_eq!(ParseError::WrongArity(forms::WRITE).code(), "WRONG_ARITY");
         assert_eq!(ParseError::InvalidMetric.code(), "INVALID_METRIC");
-        assert_eq!(ParseError::InvalidNumber.code(), "INVALID_NUMBER");
+        assert_eq!(
+            ParseError::InvalidNumber(InvalidNumber::new(Number::Value, "")).code(),
+            "INVALID_NUMBER"
+        );
     }
 }

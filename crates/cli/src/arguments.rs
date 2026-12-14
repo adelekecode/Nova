@@ -61,6 +61,12 @@ pub struct Arguments {
     /// Command history file path.
     #[arg(long, env = "NOVA_CLI_HISTORY")]
     pub history_file: Option<PathBuf>,
+    /// The password in `redis-cli`. It is only known so that the error can say what to do instead.
+    #[arg(short = 'a', hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub password: Option<String>,
+    /// The number of the database in `redis-cli`.
+    #[arg(short = 'n', hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub database: Option<String>,
     /// Command and arguments, for example: WRITE cpu 1000 42.5
     ///
     /// When omitted, nova-cli starts an interactive session against the server.
@@ -75,6 +81,21 @@ impl Arguments {
             (_, true, _) => Format::Json,
             (_, _, true) => Format::Csv,
             _ => Format::Table,
+        }
+    }
+
+    /// Says what to do instead of an option that only `redis-cli` has. Never repeats its value.
+    pub fn mistake(&self) -> Option<&'static str> {
+        if self.password.is_some() {
+            Some(
+                "there is no option -a, because other users can see the command line, and your shell keeps it in \
+                 its history. Put the password into a file and give its name with --password-file or \
+                 NOVA_PASSWORD_FILE, or set NOVA_PASSWORD",
+            )
+        } else if self.database.is_some() {
+            Some("there is no option -n, because a server has only one database")
+        } else {
+            None
         }
     }
 
@@ -104,6 +125,8 @@ mod tests {
             no_color: false,
             no_history: false,
             history_file: None,
+            password: None,
+            database: None,
             command: Vec::new(),
         };
 
@@ -124,6 +147,8 @@ mod tests {
             no_color: false,
             no_history: false,
             history_file: None,
+            password: None,
+            database: None,
             command: Vec::new(),
         };
 
@@ -138,6 +163,24 @@ mod tests {
 
         assert_eq!(arguments.server_address(), "localhost:9999");
         assert_eq!(arguments.command, ["PING"]);
+    }
+
+    #[test]
+    fn options_of_redis_are_explained() {
+        for (flags, expected) in [
+            (&["-a", "hunter2", "PING"][..], "--password-file"),
+            (&["-ahunter2"], "--password-file"),
+            (&["-a"], "--password-file"),
+            (&["-n", "1"], "only one database"),
+        ] {
+            let arguments = Arguments::try_parse_from([&["nova-cli"], flags].concat()).unwrap();
+            let mistake = arguments.mistake().unwrap();
+            assert!(mistake.contains(expected), "{flags:?}: {mistake}");
+        }
+        // After the start of a command, they are words of it.
+        let arguments = Arguments::try_parse_from(["nova-cli", "PING", "-a", "-n"]).unwrap();
+        assert_eq!(arguments.mistake(), None);
+        assert_eq!(arguments.command, ["PING", "-a", "-n"]);
     }
 
     #[test]

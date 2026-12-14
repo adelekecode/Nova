@@ -5,7 +5,11 @@ use std::{borrow::Cow, num::NonZeroUsize};
 use nova_types::{InvalidSelector, InvalidSeries, Listed, Selector, SeriesKey, quote, unquote};
 use thiserror::Error;
 
-use crate::{ParseError, number, split_words};
+use crate::{
+    ParseError,
+    mistakes::{Number, forms},
+    number, split_words,
+};
 
 /// A parsed `LIST` command.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,12 +34,16 @@ pub fn parse(arguments: &str) -> Result<ListCommand, ParseError> {
         ParseError::InvalidLabels(InvalidSeries::Syntax) => InvalidSelector::Syntax.into(),
         error => error,
     })?;
-    let (what, mut rest) = words.split_first().ok_or(ParseError::WrongArity)?;
+    let (what, mut rest) = words
+        .split_first()
+        .ok_or(ParseError::WrongArity(forms::LIST))?;
     let listed = match what.to_ascii_uppercase().as_str() {
         "METRICS" => Listed::Metrics,
         "LABELS" => Listed::Labels(optional_selector(&mut rest)?),
         "VALUES" => {
-            let (label, after) = rest.split_first().ok_or(ParseError::WrongArity)?;
+            let (label, after) = rest
+                .split_first()
+                .ok_or(ParseError::WrongArity(forms::LIST))?;
             rest = after;
             Listed::Values {
                 label: unquote(label).ok_or(ParseError::InvalidName)?,
@@ -43,11 +51,13 @@ pub fn parse(arguments: &str) -> Result<ListCommand, ParseError> {
             }
         }
         "SERIES" => {
-            let (selector, after) = rest.split_first().ok_or(ParseError::WrongArity)?;
+            let (selector, after) = rest
+                .split_first()
+                .ok_or(ParseError::WrongArity(forms::LIST))?;
             rest = after;
             Listed::Series(selector.parse()?)
         }
-        _ => return Err(ParseError::UnknownCommand),
+        _ => return Err(ParseError::UnknownCommand(Some(forms::LIST))),
     };
 
     let mut after = None;
@@ -66,11 +76,11 @@ pub fn parse(arguments: &str) -> Result<ListCommand, ParseError> {
     if let [keyword, count, others @ ..] = rest
         && keyword.eq_ignore_ascii_case("LIMIT")
     {
-        limit = Some(number(count)?);
+        limit = Some(number(count, Number::Limit)?);
         rest = others;
     }
     if !rest.is_empty() {
-        return Err(ParseError::WrongArity);
+        return Err(ParseError::WrongArity(forms::LIST));
     }
     Ok(ListCommand {
         listed,

@@ -1,9 +1,16 @@
 mod repair_command;
 mod segments_command;
 
-use std::{future::Future, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    future::Future,
+    io::{self, ErrorKind, IsTerminal},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine};
 use nova_server::{
@@ -57,7 +64,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
+    // Other programs and files get no colors, nor does anyone who doesn't want them.
+    let has_colors = io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     tracing_subscriber::fmt()
+        .with_ansi(has_colors)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova=info".into()))
         .init();
 
@@ -162,7 +173,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let monitor = Arc::new(Monitor::default());
     // Before opening the engine, since replaying logs can take a while.
     if let Some(address) = &config.status_listen {
-        let listener = bind(address, &status_addresses).await?;
+        let listener = bind("status_listen", address, &status_addresses).await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
@@ -184,7 +195,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     })?;
     let engine = Arc::new(engine);
     info!(data_dir = %config.data_dir.display(), "opened the database");
-    let listener = bind(&config.listen, &addresses).await?;
+    let listener = bind("listen", &config.listen, &addresses).await?;
 
     if !config.no_banner {
         print_banner(&config.listen, &config.data_dir);
@@ -206,7 +217,18 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let addresses: Vec<_> = tokio::net::lookup_host(address)
         .await
-        .with_context(|| format!("{setting} can't be used: failed to look up {address}"))?
+        .map_err(|error| {
+            let reason = match error.kind() {
+                // It wasn't looked up at all.
+                ErrorKind::InvalidInput => {
+                    return anyhow!(
+                        "{setting} can't be used: {address} is not a host and a port, such as 127.0.0.1:7422"
+                    );
+                }
+                _ => format!("{setting} can't be used: failed to look up {address}"),
+            };
+            anyhow::Error::new(error).context(reason)
+        })?
         .collect();
     ensure!(
         !addresses.is_empty(),
@@ -217,10 +239,28 @@ async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>
 
 /// Listens on the first address that is free. They were looked up before, so that the name can't stand for
 /// others by now.
-async fn bind(address: &str, addresses: &[SocketAddr]) -> anyhow::Result<TcpListener> {
+async fn bind(
+    setting: &str,
+    address: &str,
+    addresses: &[SocketAddr],
+) -> anyhow::Result<TcpListener> {
     TcpListener::bind(addresses)
         .await
-        .with_context(|| format!("failed to bind {address}"))
+        .map_err(|error| explain_bind_error(error, setting, address))
+}
+
+/// Says what to do if another program has the address, which is usually a server that runs already.
+fn explain_bind_error(error: io::Error, setting: &str, address: &str) -> anyhow::Error {
+    let text = if error.kind() == ErrorKind::AddrInUse {
+        format!(
+            "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
+             address with --{}",
+            setting.replace('_', "-")
+        )
+    } else {
+        format!("failed to listen on {address}")
+    };
+    anyhow::Error::new(error).context(text)
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container

@@ -128,7 +128,7 @@ pub fn print_banner(listen: &str, data_dir: &Path) {
         format!("Nova {VERSION}"),
         "A Redis-inspired time-series database".to_owned(),
         String::new(),
-        format!("Port       {listen}"),
+        format!("Address    {listen}"),
         format!("PID        {}", std::process::id()),
         format!("Data dir   {}", data_dir.display()),
         format!("Build      {GIT_SHA} ({PROFILE})"),

@@ -93,12 +93,15 @@ async fn a_client_connects_and_uses_nova_commands() {
              its own\r\n",
         ),
         (&["RANGE", "cpu", "0", "9"], "$14\r\nPOINTS 1 1 2.5\r\n"),
-        (&["GET", "x"], "-ERR unknown command 'GET'\r\n"),
+        (
+            &["GET", "x"],
+            "-ERR unknown command 'GET'. Nova only stores time series, and docs/REDIS.md lists its commands\r\n",
+        ),
         (&["COMMAND", "DOCS"], "%0\r\n"),
         (&["COMMAND"], "*0\r\n"),
         (
             &["WRITE", "cpu", "1"],
-            "-WRONG_ARITY wrong number of arguments\r\n",
+            "-WRONG_ARITY wrong number of arguments, expected WRITE <series> <timestamp-ms> <value>\r\n",
         ),
         (&["RESET"], "+RESET\r\n"),
         (&["CLIENT", "GETNAME"], "$-1\r\n"),
@@ -124,8 +127,8 @@ async fn requests_sent_ahead_are_answered_in_order() {
         &["RANGE", "cpu", "0", "9"],
     ];
     let request: String = words.into_iter().map(command).collect();
-    let expected = "+OK\r\n$12\r\nPOINTS 1 1 1\r\n-INVALID_NUMBER invalid number\r\n+OK\r\n+PONG\r\n\
-                    $12\r\nPOINTS 1 1 2\r\n";
+    let expected = "+OK\r\n$12\r\nPOINTS 1 1 1\r\n-INVALID_NUMBER the timestamp `x` is not a whole number of \
+                    milliseconds since 1970\r\n+OK\r\n+PONG\r\n$12\r\nPOINTS 1 1 2\r\n";
     expect(&mut stream, &request, expected).await;
 
     // Also if it arrives in pieces, and in Nova's own protocol.
@@ -138,7 +141,8 @@ async fn requests_sent_ahead_are_answered_in_order() {
     expect(&mut stream, "", expected).await;
     let mut stream = server.connect().await;
     let request = "WRITE mem 1 1\nRANGE mem 0 9\nNOPE\nWRITE mem 1 2\r\nRANGE mem 0 9\n";
-    let expected = "OK\nPOINTS 1 1 1\nERR UNKNOWN_COMMAND unknown command\nOK\nPOINTS 1 1 2\n";
+    let expected = "OK\nPOINTS 1 1 1\nERR UNKNOWN_COMMAND unknown command. Nova only stores time series, and docs/COMMANDS.md \
+                    lists its commands\nOK\nPOINTS 1 1 2\n";
     expect(&mut stream, request, expected).await;
 }
 
@@ -226,8 +230,14 @@ async fn series_are_created_written_and_read() {
         ),
         ("TS.RANGE a 5 1", "*0\r\n"),
         ("TS.RANGE a 5 1 AGGREGATION max 10", "*0\r\n"),
-        ("MULTI x", "-ERR unknown command 'MULTI'\r\n"),
-        ("TS.NOPE", "-ERR unknown command 'TS.NOPE'\r\n"),
+        (
+            "MULTI x",
+            "-ERR unknown command 'MULTI'. Nova only stores time series, and docs/REDIS.md lists its commands\r\n",
+        ),
+        (
+            "TS.NOPE",
+            "-ERR unknown command 'TS.NOPE'. docs/REDIS.md lists those that Nova has\r\n",
+        ),
     ] {
         let words: Vec<_> = words.split(' ').collect();
         expect(&mut stream, &command(&words), expected).await;

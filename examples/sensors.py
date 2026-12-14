@@ -82,4 +82,9 @@ def store_averages(nova, start, end):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except redis.AuthenticationError as error:
+        sys.exit(f"{error}. Is the password in NOVA_PASSWORD?")
+    except redis.ConnectionError as error:
+        sys.exit(f"{error} Is the server running?")

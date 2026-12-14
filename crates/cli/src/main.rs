@@ -8,6 +8,7 @@ mod doctor;
 mod editor;
 mod login;
 mod names;
+mod notes;
 mod output;
 mod session;
 mod syntax;
@@ -22,7 +23,7 @@ use std::{
 };
 
 use anyhow::ensure;
-use clap::Parser;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{
     arguments::Arguments,
@@ -30,8 +31,8 @@ use crate::{
     connection::{Access, Ask, Client, SendError, explain},
     doctor::run_doctor,
     login::{Login, PASSWORD_VARIABLE, ask, auth_arguments},
-    output::OutputMode,
-    session::{Outcome, history_path, run_command, run_repl, run_stdin_commands},
+    output::{Format, OutputMode},
+    session::{Outcome, history_path, run_arguments, run_repl, run_stdin_commands},
     times::now,
     transfer::Transfer,
     view::View,
@@ -41,11 +42,18 @@ use crate::{
 async fn main() -> anyhow::Result<ExitCode> {
     let arguments = Arguments::parse();
     let _ = arguments.help;
+    if let Some(mistake) = arguments.mistake() {
+        let error = Arguments::command().error(ErrorKind::UnknownArgument, mistake);
+        error.exit();
+    }
     let terminal = io::stdout().is_terminal();
+    // Commands from a pipe can't wait for a person.
+    let has_person = io::stdin().is_terminal();
     let output = OutputMode {
         format: arguments.format(),
         color: terminal && !arguments.no_color,
         terminal,
+        notes: terminal && has_person && arguments.format() == Format::Table,
     };
 
     // The words can also be one argument.
@@ -72,8 +80,6 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // Commands from a pipe can't wait for a person.
-    let has_person = io::stdin().is_terminal();
     let mut client = Client::connect(access(&arguments)?, has_person.then_some(ask as Ask))
         .await
         .map_err(explain)?;
@@ -112,7 +118,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             view?.run(&mut client, output).await?;
             Ok(Outcome::Done)
         } else {
-            run_command(&mut client, &words.join(" "), output).await
+            run_arguments(&mut client, &arguments.command, output).await
         }
     }?;
     Ok(match outcome {

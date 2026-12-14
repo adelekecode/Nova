@@ -1,9 +1,6 @@
 //! Commands from clients that send each word on its own, as those of Redis do.
 
-use crate::{Command, ParseError, next_word, parse};
-
-/// Most characters of an argument in an error.
-const SHOWN_CHARACTERS: usize = 64;
+use crate::{Command, ParseError, next_word, parse, shown};
 
 /// Parses a command that arrived as a name and arguments, with the same words as in a line.
 ///
@@ -19,11 +16,10 @@ pub fn parse_arguments(arguments: &[&str]) -> Result<Command, ParseError> {
     let line = arguments.join(" ");
     let command = parse(&line);
     // For commands that don't exist, clients have to see just that.
-    if command != Err(ParseError::UnknownCommand)
+    if !matches!(command, Err(ParseError::UnknownCommand(_)))
         && let Some(argument) = with_several_words(arguments, &line)
     {
-        let shown = argument.trim_ascii().chars().take(SHOWN_CHARACTERS);
-        return Err(ParseError::SeveralWords(shown.collect()));
+        return Err(ParseError::SeveralWords(shown(argument)));
     }
     command
 }
@@ -87,7 +83,7 @@ mod tests {
     fn an_argument_never_adds_words() {
         for (arguments, expected) in [
             (&["BATCH", "cpu 1 5 mem", "1", "2"][..], "cpu 1 5 mem"),
-            (&["BATCH", "cpu", "1", "5\nmem 1 2"], "5\nmem 1 2"),
+            (&["BATCH", "cpu", "1", "5\nmem 1 2"], r"5\nmem 1 2"),
             (&["WRITE", "cpu 1 2"], "cpu 1 2"),
             (&["WRITE cpu", "1", "2"], "WRITE cpu"),
             (&["RETENTION SET", "cpu", "1d"], "RETENTION SET"),
@@ -119,6 +115,6 @@ mod tests {
         }
         let long = format!("{} 1 2", "ä".repeat(100_000));
         let error = parse_arguments(&["WRITE", &long]).unwrap_err();
-        assert_eq!(error, ParseError::SeveralWords("ä".repeat(64)));
+        assert_eq!(error, ParseError::SeveralWords("ä".repeat(64) + "..."));
     }
 }

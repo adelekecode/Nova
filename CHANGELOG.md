@@ -8,6 +8,9 @@ Nova has not had a release yet.
 
 ### Added
 
+- Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
+  Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
+  times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log

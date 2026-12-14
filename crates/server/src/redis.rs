@@ -3,6 +3,7 @@
 use nova_protocol::{
     Command, Login, ParseError, parse_arguments,
     resp::{Reply, Version},
+    shown,
     timeseries::{self, TimeSeriesCommand},
 };
 
@@ -122,11 +123,9 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
             let words: Vec<_> = words.map(String::as_str).collect();
             return match parse_arguments(&words) {
                 Ok(command) => Ok(Request::Nova(command)),
-                // Clients recognize the words that Redis uses for this.
-                Err(ParseError::UnknownCommand) => Err(Refusal::new(
-                    "ERR",
-                    format!("unknown command '{}'", shorten(name)),
-                )),
+                Err(ParseError::UnknownCommand(form)) => {
+                    Err(Refusal::new("ERR", unknown_command(name, form)))
+                }
                 Err(error) => Err(error.into()),
             };
         }
@@ -169,14 +168,21 @@ fn parse_client(action: &str, arguments: &[String]) -> Result<Connection, Refusa
         ("ID", []) => Ok(Connection::Id),
         _ => Err(Refusal::new(
             "ERR",
-            format!("unknown subcommand '{}' of CLIENT", shorten(action)),
+            format!("unknown subcommand '{}' of CLIENT", shown(action)),
         )),
     }
 }
 
-/// Returns at most as much of a name as is useful in a message.
-fn shorten(name: &str) -> String {
-    name.chars().take(64).collect()
+/// Says that there is no such command. Clients recognize the first words, which are those of Redis.
+fn unknown_command(name: &str, form: Option<&str>) -> String {
+    // What follows in the same argument can be a password, as in `AUTH secret`.
+    let name = shown(name.split_ascii_whitespace().next().unwrap_or_default());
+    match form {
+        Some(form) => format!("unknown command '{name}', expected {form}"),
+        None => format!(
+            "unknown command '{name}'. Nova only stores time series, and docs/REDIS.md lists its commands"
+        ),
+    }
 }
 
 impl Connection {
@@ -256,7 +262,9 @@ mod tests {
                        argument of its own";
         assert_eq!(refused, Err(message.to_owned()));
         let unknown = parse(&["SET", "a", "b c"]);
-        assert_eq!(unknown, Err("ERR unknown command 'SET'".to_owned()));
+        let message = "ERR unknown command 'SET'. Nova only stores time series, and docs/REDIS.md lists its \
+                       commands";
+        assert_eq!(unknown, Err(message.to_owned()));
     }
 
     #[test]
@@ -290,10 +298,21 @@ mod tests {
     #[test]
     fn errors_start_with_a_code() {
         for (words, expected) in [
-            (&["GET", "x"][..], "ERR unknown command 'GET'"),
+            (
+                &["GET", "x"][..],
+                "ERR unknown command 'GET'. Nova only stores time series, and docs/REDIS.md lists its commands",
+            ),
+            (
+                &["TOP", "x"],
+                "ERR unknown command 'TOP', expected TOP METRICS, TOP LABELS, or TOP VALUES <label>, with \
+                 optional LIMIT <count>",
+            ),
             (&["HELLO", "4"], "NOPROTO unsupported protocol version"),
             (&["SELECT", "1"], "ERR there is only database 0"),
-            (&["WRITE", "cpu", "x", "1"], "INVALID_NUMBER invalid number"),
+            (
+                &["WRITE", "cpu", "1", "1,5"],
+                "INVALID_NUMBER the value `1,5` is not a number",
+            ),
             (
                 &["PING", "a", "b"],
                 "ERR wrong number of arguments for 'ping' command",
@@ -316,6 +335,25 @@ mod tests {
         }
         let refusal = parse_request(&[b"\xff"]).unwrap_err();
         assert_eq!(refusal.code, "INVALID_TEXT");
+    }
+
+    /// Some programs send a whole line as one argument, and a password can be in it.
+    #[test]
+    fn nothing_of_a_login_is_repeated() {
+        for words in [
+            &["AUTH hunter2"][..],
+            &["AUTH hunter2", "hunter2"],
+            &["AUTH", "hunter2", "hunter2", "hunter2"],
+            &["HELLO 3 AUTH default hunter2"],
+            &["HELLO", "hunter2"],
+            &["HELLO", "3", "AUTH", "hunter2"],
+            &["HELLO", "3", "hunter2"],
+            &["TS.AUTH hunter2"],
+            &["AUHT", "hunter2"],
+        ] {
+            let error = parse(words).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

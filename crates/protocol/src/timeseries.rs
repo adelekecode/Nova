@@ -6,7 +6,7 @@ use nova_query::Function;
 use nova_types::{LabelFilter, Retention, SeriesKey};
 use thiserror::Error;
 
-use crate::WriteCommand;
+use crate::{WriteCommand, shown};
 
 /// A parsed command.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +149,7 @@ impl Buckets {
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum TimeSeriesError {
     /// The name starts like one of these commands, but there is no such command.
-    #[error("unknown command '{0}'")]
+    #[error("unknown command '{0}'. docs/REDIS.md lists those that Nova has")]
     UnknownCommand(String),
     /// The wrong number of arguments for a command.
     #[error("wrong number of arguments for '{0}' command")]
@@ -243,12 +243,14 @@ pub fn parse(name: &str, arguments: &[String]) -> Parsed<TimeSeriesCommand> {
             let mut options = Options(arguments);
             while let Some(option) = options.next() {
                 if option != "LATEST" && !search.accept(&option, &mut options)? {
-                    return unsupported(shorten(&option));
+                    return unsupported(shown(&option));
                 }
             }
             Ok(TimeSeriesCommand::GetMany(search.finish()?))
         }
-        _ => Err(TimeSeriesError::UnknownCommand(shorten(name))),
+        _ => Err(TimeSeriesError::UnknownCommand(shown(
+            name.split_ascii_whitespace().next().unwrap_or_default(),
+        ))),
     }
 }
 
@@ -267,11 +269,6 @@ fn point(series: &str, timestamp: &str, value: &str) -> Parsed<NewPoint> {
         timestamp,
         value: value.parse().or_else(|_| wrong("invalid value"))?,
     })
-}
-
-/// Returns at most as much of a word as is useful in a message.
-fn shorten(word: &str) -> String {
-    word.chars().take(64).collect()
 }
 
 /// Options that were not read yet.
@@ -320,7 +317,7 @@ fn create_options(words: &[String]) -> Parsed<CreateOptions> {
                 Some(policy) => {
                     return unsupported(format!(
                         "{option} {}, or any other than LAST,",
-                        shorten(policy)
+                        shown(policy)
                     ));
                 }
                 None => return wrong("Unknown DUPLICATE_POLICY"),
@@ -337,7 +334,7 @@ fn create_options(words: &[String]) -> Parsed<CreateOptions> {
                     .collect();
                 break;
             }
-            _ => return unsupported(shorten(&option)),
+            _ => return unsupported(shown(&option)),
         }
     }
     Ok(found)
@@ -409,7 +406,7 @@ fn range_options(
             _ => {
                 let search = search.get_or_insert_with(PartialSearch::default);
                 if !search.accept(&option, &mut options)? {
-                    return unsupported(shorten(&option));
+                    return unsupported(shown(&option));
                 }
             }
         }
@@ -738,7 +735,10 @@ mod tests {
                 "TS.CREATE",
                 "wrong number of arguments for 'ts.create' command",
             ),
-            ("TS.INFO a", "unknown command 'TS.INFO'"),
+            (
+                "TS.INFO a",
+                "unknown command 'TS.INFO'. docs/REDIS.md lists those that Nova has",
+            ),
             ("TS.CREATE a RETENTION x", "TSDB: Couldn't parse RETENTION"),
             ("TS.CREATE a LABELS x", "TSDB: Couldn't parse LABELS"),
             (

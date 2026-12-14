@@ -18,13 +18,14 @@ const MINUTE: i64 = 60_000;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let address = std::env::args().nth(1);
-    let client = Options::new(address.as_deref().unwrap_or("127.0.0.1:7422"))
+    let mut options = Options::new(address.as_deref().unwrap_or("127.0.0.1:7422"))
         .answer_timeout(Duration::from_secs(10))
         // Each point comes from one sensor, so writing it twice is harmless.
-        .repeat_writes(true)
-        .connect()
-        .await
-        .context("is the server running?")?;
+        .repeat_writes(true);
+    if let Ok(password) = std::env::var("NOVA_PASSWORD") {
+        options = options.password(password);
+    }
+    let client = options.connect().await.context("is the server running?")?;
 
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let end = i64::try_from(now.as_millis())?;
