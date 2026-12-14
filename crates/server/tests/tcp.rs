@@ -225,7 +225,7 @@ async fn nothing_in_an_http_request_is_carried_out() {
         assert!(answer.is_empty() || answer.starts_with("ERR HTTP_NOT_SUPPORTED "));
         assert!(answer.lines().count() <= 1, "{answer}");
     }
-    assert_eq!(send(address, "RANGE planted 0 9").await, "POINTS 0");
+    assert_eq!(send(address, "RANGE planted 0 9").await, "POINTS 0 ");
     // This is no such request.
     let limit = r#"RETENTION REMOVE a{b="GET / HTTP/1.1"}"#;
     assert!(!send(address, limit).await.contains("HTTP_NOT"));
