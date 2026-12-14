@@ -76,6 +76,9 @@ pub enum Stage {
     /// Writes are about to be added to the log. Their series exist, but may not have any points.
     #[cfg(test)]
     Append,
+    /// A series that is about to be created has no points yet.
+    #[cfg(test)]
+    Describe,
 }
 
 /// What writers and the background thread tell each other.
@@ -1390,7 +1393,7 @@ pub mod tests {
     fn closing_does_not_wait_for_a_failing_disk() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::Append => Ok(()),
+            Stage::Append | Stage::Describe => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -1407,7 +1410,7 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated | Stage::Append => Ok(()),
+            Stage::LogCreated | Stage::Append | Stage::Describe => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();

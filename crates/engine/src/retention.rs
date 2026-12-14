@@ -28,16 +28,16 @@ pub struct RetentionRule {
 }
 
 /// The limits for all series.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Rules {
     /// For series that no rule matches.
     default: Retention,
     /// The first rule that matches a series applies.
-    by_metric: HashMap<MetricName, Vec<(Matcher, Retention)>>,
+    by_metric: Arc<HashMap<MetricName, Vec<(Matcher, Retention)>>>,
     /// The shortest of these limits.
     shortest: Retention,
-    /// Limits that clients gave when they created series. These can be added without new rules, because there
-    /// are no points yet that they could apply to.
+    /// Limits that clients gave when they created series. These are added without new rules, because there are
+    /// usually no points yet that they could apply to. Otherwise, see [`SharedRules::renew`].
     descriptions: Arc<Descriptions>,
 }
 
@@ -70,12 +70,8 @@ impl Rules {
             std::cmp::Reverse((selector.matchers.len(), *retention))
         });
         let limits = rules.iter().map(|rule| rule.retention);
-        let mut prepared = Self {
-            default,
-            by_metric: HashMap::new(),
-            shortest: limits.min().map_or(default, |limit| limit.min(default)),
-            descriptions,
-        };
+        let shortest = limits.min().map_or(default, |limit| limit.min(default));
+        let mut by_metric: HashMap<_, Vec<_>> = HashMap::new();
         for RetentionRule {
             selector,
             retention,
@@ -83,9 +79,14 @@ impl Rules {
         {
             let metric = selector.metric.clone();
             let rule = (Matcher::compile(selector)?, retention);
-            prepared.by_metric.entry(metric).or_default().push(rule);
+            by_metric.entry(metric).or_default().push(rule);
         }
-        Ok(prepared)
+        Ok(Self {
+            default,
+            by_metric: Arc::new(by_metric),
+            shortest,
+            descriptions,
+        })
     }
 
     /// Returns whether finding the limits of many series of a metric can take long.
@@ -172,6 +173,14 @@ impl SharedRules {
     /// Prevents any change of the rules while the result is kept.
     pub fn hold(&self) -> MutexGuard<'_, ()> {
         self.change.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the rules count as changed, although they are the same. A removal that is running is then given
+    /// up, and the next one waits as after any other change.
+    pub fn renew(&self) {
+        let _changing = self.hold();
+        let rules = Arc::new(Rules::clone(&self.get()));
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
     /// Changes the list of rules, on disk first. Nothing changes if `change` returns false.

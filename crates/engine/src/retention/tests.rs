@@ -1014,6 +1014,47 @@ fn a_series_can_be_created_with_a_limit_of_its_own() {
     check(&setup.open(directory.path()));
 }
 
+/// Another client writes to a series while it is created with a limit of its own, and a removal starts that
+/// doesn't know this limit yet.
+#[test]
+fn a_limit_applies_to_points_that_were_written_while_it_was_stored() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let step = Arc::new(AtomicUsize::new(0));
+    let at = Arc::clone(&step);
+    let engine = setup.open_with(directory.path(), move |stage| {
+        let next = match (stage, at.load(Ordering::SeqCst)) {
+            (Stage::Describe, 0) => 1,
+            (Stage::Merging, 1) => 2,
+            _ => return Ok(()),
+        };
+        at.store(next, Ordering::SeqCst);
+        wait_until("permission", || at.load(Ordering::SeqCst) >= next + 2);
+        Ok(())
+    });
+    let reached = |expected| {
+        wait_until("a step", || step.load(Ordering::SeqCst) == expected);
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let description = Description {
+                retention: Some(Retention::FOREVER),
+                labels: Vec::new(),
+            };
+            engine.create_series(key("cpu"), description).unwrap();
+        });
+        reached(1);
+        let old = START - 3 * DAY;
+        write(&engine, "cpu", [old, old + 1, START, START + 1]);
+        reached(2);
+        step.store(3, Ordering::SeqCst);
+    });
+    assert_eq!(read(&engine, "cpu").len(), 4);
+    step.store(4, Ordering::SeqCst);
+    let_it_run(&engine);
+    assert_eq!(read(&engine, "cpu").len(), 4);
+}
+
 /// A limit is raised, or the clock corrected, while the removal that relied on it is running.
 #[test]
 fn points_stay_if_the_limit_or_the_clock_changes_during_their_removal() {
@@ -1238,7 +1279,7 @@ proptest! {
             let calls = AtomicUsize::new(0);
             setup.open_with(directory.path(), move |stage| {
                 // An engine can't be opened while its log can't be synchronized.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
         };

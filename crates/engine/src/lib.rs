@@ -705,8 +705,27 @@ impl Engine {
         series: Vec<(SeriesKey, Description)>,
     ) -> Vec<Result<(), EngineError>> {
         let could_expire = self.shared.rules.get().can_expire();
-        let has_points = |series: &SeriesKey| self.shared.read_memory().index.id(series).is_some();
+        let has_points = |series: &SeriesKey| {
+            let is_known = self.shared.read_memory().index.id(series).is_some();
+            #[cfg(test)]
+            let _ = self.shared.reach(Stage::Describe);
+            is_known
+        };
+        let limited = series.iter().map(|(series, description)| {
+            let limit = description.retention;
+            limit.map(|_| series.clone())
+        });
+        let limited: Vec<_> = limited.collect();
         let results = self.shared.descriptions.add(series, &has_points);
+        let mut created = limited.iter().zip(&results).filter_map(|(series, result)| {
+            let series = series.as_ref();
+            series.filter(|_| result.is_ok())
+        });
+        // Somebody else can have written to one of them after the check for points. A removal that has
+        // started doesn't know the limit, so it must not go on if it can affect these points.
+        if created.any(|series| self.shared.is_on_disk(series)) {
+            self.shared.rules.renew();
+        }
         if could_expire != self.shared.rules.get().can_expire() {
             self.shared.signals.request();
         }
@@ -855,6 +874,17 @@ impl Drop for Engine {
 }
 
 impl Shared {
+    /// Returns whether a segment on disk has points of a series.
+    fn is_on_disk(&self, series: &SeriesKey) -> bool {
+        let memory = self.read_memory();
+        if memory.index.id(series).is_none() {
+            return false;
+        }
+        let disk = memory.disk();
+        drop(memory);
+        disk.iter().any(|segment| segment.get(series).is_some())
+    }
+
     /// Reads logs into memory, in order.
     ///
     /// Memory is moved to disk along the way, so that logs of any size can be replayed.
