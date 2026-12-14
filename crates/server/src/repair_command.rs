@@ -6,6 +6,7 @@ use anyhow::Context;
 use nova_engine::{
     CheckedSegment, LogReport, LostBlock, inspect_logs, inspect_segments, repair_logs,
 };
+use nova_types::Retention;
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
 /// and from errors, which exit with 1.
@@ -14,11 +15,13 @@ pub const DAMAGE_FOUND: u8 = 2;
 const MAX_LISTED_RANGES: usize = 20;
 
 /// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
-pub fn run(data_directory: &Path, apply: bool) -> anyhow::Result<ExitCode> {
+///
+/// `retention` is the limit of series that no stored rule matches.
+pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<ExitCode> {
     // Neither needs the other, so an error in one doesn't prevent saving what is in the other.
     let logs = run_logs(data_directory, apply);
     println!();
-    let segments = run_segments(data_directory, apply);
+    let segments = run_segments(data_directory, retention, apply);
     let (logs_damaged, segments_damaged) = match (logs, segments) {
         (Ok(logs), Ok(segments)) => (logs, segments),
         (Err(logs), Err(segments)) => {
@@ -72,8 +75,8 @@ fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
 }
 
 /// Returns whether there was damage.
-fn run_segments(data_directory: &Path, apply: bool) -> anyhow::Result<bool> {
-    let inspection = inspect_segments(data_directory).with_context(|| {
+fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<bool> {
+    let inspection = inspect_segments(data_directory, retention).with_context(|| {
         format!(
             "failed to check the segments in {}; they were not changed",
             data_directory.display()
@@ -166,7 +169,9 @@ fn print_lost(lost: &LostBlock) {
     let points = counted(u64::from(stats.count), "point");
     let Some((start, end)) = lost.span() else {
         println!(
-            "    nothing, since {points} had expired already (bytes {} to {}: {})",
+            "    nothing visible: {points} from {} to {}, which have expired (bytes {} to {}: {})",
+            stats.start,
+            stats.end,
             damage.bytes.start,
             damage.bytes.end - 1,
             damage.fault
@@ -181,11 +186,11 @@ fn print_lost(lost: &LostBlock) {
         damage.bytes.end - 1,
         damage.fault
     );
-    let (Some(first), Some(last)) = (earlier.first.first(), earlier.last) else {
+    let (Some(first), Some(until)) = (earlier.first.first(), earlier.last) else {
         return;
     };
     println!(
-        "    Older segments have {} from {} to {last}. What the lost points had",
+        "    Older segments have {} from {} to {until}. What the lost points had",
         counted(earlier.points, "value"),
         first.timestamp
     );

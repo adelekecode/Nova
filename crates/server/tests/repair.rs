@@ -157,6 +157,10 @@ fn segments_can_be_listed_checked_and_repaired() {
     ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
+    // The timestamps are from 1970, so no visible point is lost if there is any limit.
+    let output = text(&run(directory.path(), &["repair", "--retention", "1d"]));
+    let expected = "nothing visible: 1 point from 100 to 100, which have expired";
+    assert!(output.contains(expected), "{output}");
     assert_eq!(fs::read(&path).unwrap(), damaged);
 
     let repair = run(directory.path(), &["repair", "--apply"]);

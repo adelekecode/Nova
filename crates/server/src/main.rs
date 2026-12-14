@@ -9,6 +9,7 @@ use nova_engine::{Durability, Engine};
 use nova_server::{
     Monitor, ServerConfigOverrides, load_server_config, print_banner, serve_monitored, serve_status,
 };
+use nova_types::Retention;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -40,6 +41,15 @@ struct Arguments {
     /// milliseconds.
     #[arg(long)]
     max_unsynced_ms: Option<u64>,
+    /// How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are
+    /// ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some
+    /// series.
+    #[arg(long, global = true)]
+    retention: Option<Retention>,
+    /// Expired points are never returned, but only deleted once the clock and the limits haven't been
+    /// changed for this long, in milliseconds. Until then, a mistake can be undone.
+    #[arg(long)]
+    expiry_delay_ms: Option<u64>,
     /// Maximum number of concurrently active TCP connections.
     #[arg(long)]
     max_connections: Option<usize>,
@@ -130,6 +140,8 @@ async fn main() -> anyhow::Result<ExitCode> {
             no_banner: arguments.no_banner.then_some(true),
             durability: arguments.durability,
             max_unsynced_ms: arguments.max_unsynced_ms,
+            retention: arguments.retention,
+            expiry_delay_ms: arguments.expiry_delay_ms,
             max_connections: arguments.max_connections,
             max_request_bytes: arguments.max_request_bytes,
             client_idle_timeout_ms: arguments.client_idle_timeout_ms,
@@ -148,7 +160,9 @@ async fn main() -> anyhow::Result<ExitCode> {
         },
     )?;
     match arguments.command {
-        Some(Command::Repair { apply }) => return repair_command::run(&config.data_dir, apply),
+        Some(Command::Repair { apply }) => {
+            return repair_command::run(&config.data_dir, config.engine.retention, apply);
+        }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }

@@ -3,11 +3,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nova_protocol::{Command, parse, parse_result, write_result};
+use nova_protocol::{
+    Command, RetentionCommand, parse, parse_result, parse_retention_list, write_result,
+    write_retention_list,
+};
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
 /// every line would be rejected at its first word.
-const STARTS: [&str; 7] = [
+const STARTS: [&str; 9] = [
     "",
     "WRITE ",
     "BATCH ",
@@ -15,6 +18,8 @@ const STARTS: [&str; 7] = [
     "QUERY ",
     "QUERY cpu 0 9 ",
     "QUERY cpu 0 9 AVG ",
+    "RETENTION SET ",
+    "RETENTION REMOVE ",
 ];
 
 fuzz_target!(|line: &str| {
@@ -29,6 +34,13 @@ fuzz_target!(|line: &str| {
                     assert_eq!(write.series.to_string().parse(), Ok(write.series));
                 }
             }
+            Ok(Command::Retention(RetentionCommand::Set {
+                selector,
+                retention,
+            })) => {
+                assert_eq!(selector.to_string().parse(), Ok(selector));
+                assert_eq!(retention.to_string().parse(), Ok(retention));
+            }
             Ok(_) => {}
             Err(error) => assert!(!error.code().is_empty()),
         }
@@ -39,6 +51,12 @@ fuzz_target!(|line: &str| {
             let written = write_result(&result);
             let again = parse_result(&written).expect("a written result can be read");
             assert_eq!(write_result(&again), written);
+        }
+    }
+
+    for start in ["", "RETENTION 1d 1 "] {
+        if let Ok(list) = parse_retention_list(&format!("{start}{line}")) {
+            assert_eq!(parse_retention_list(&write_retention_list(&list)), Ok(list));
         }
     }
 });

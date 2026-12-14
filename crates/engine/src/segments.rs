@@ -6,8 +6,13 @@ use std::{
 };
 
 use nova_storage::{CheckedSegment, LiveSegment, RepairedSegment, WalError};
+use nova_types::Retention;
 
-use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, lock_data_directory, logs};
+use crate::{
+    EngineError, SEGMENTS_DIRECTORY_NAME, lock_data_directory, logs,
+    retention::{Cutoffs, SharedRules},
+    system_time,
+};
 
 /// Opens every live segment of a closed database, oldest first, without reading their points or changing
 /// anything.
@@ -32,14 +37,22 @@ pub struct SegmentInspection {
 
 /// Reads every live segment of a closed database and finds what is damaged, without changing anything.
 ///
+/// Points that have expired don't count as lost. This uses the stored rules, and `retention` for series
+/// that no rule matches.
+///
 /// # Errors
 ///
-/// Returns the same errors as [`list_segments`]. A segment that cannot be repaired is part of the result.
+/// Returns the same errors as [`list_segments`], or another error if the stored rules are damaged. A
+/// segment that cannot be repaired is part of the result.
 pub fn inspect_segments(
     data_directory: impl AsRef<Path>,
+    retention: Retention,
 ) -> Result<SegmentInspection, EngineError> {
-    let (directory, lock) = lock_existing(data_directory.as_ref())?;
-    let segments = nova_storage::check_segments(&directory, |_| i64::MIN)?;
+    let data_directory = data_directory.as_ref();
+    let (directory, lock) = lock_existing(data_directory)?;
+    let rules = SharedRules::load(data_directory, retention)?;
+    let cutoffs = Cutoffs::new(rules.get(), system_time());
+    let segments = nova_storage::check_segments(&directory, |key| cutoffs.of(key))?;
     Ok(SegmentInspection {
         directory,
         segments,
@@ -82,11 +95,13 @@ mod tests {
     use std::{fs, path::Path, sync::Arc};
 
     use nova_storage::SegmentStore;
-    use nova_types::{Point, SeriesKey};
+    use nova_types::{Point, Retention, SeriesKey};
     use tempfile::tempdir;
 
     use super::{inspect_segments, list_segments};
-    use crate::{Engine, EngineError, SEGMENTS_DIRECTORY_NAME};
+    use crate::{Engine, EngineError, SEGMENTS_DIRECTORY_NAME, system_time};
+
+    const FOREVER: Retention = Retention::FOREVER;
 
     fn cpu() -> SeriesKey {
         "cpu".parse().unwrap()
@@ -107,16 +122,18 @@ mod tests {
         let directory = tempdir().unwrap();
         let missing = directory.path().join("missing");
         assert!(list_segments(&missing).is_err());
-        assert!(inspect_segments(&missing).is_err());
+        assert!(inspect_segments(&missing, FOREVER).is_err());
         assert!(!missing.exists());
 
         let engine = Engine::open(directory.path()).unwrap();
         let locked = |error| matches!(error, EngineError::DataDirectoryLocked(_));
         assert!(locked(list_segments(directory.path()).unwrap_err()));
-        assert!(locked(inspect_segments(directory.path()).unwrap_err()));
+        assert!(locked(
+            inspect_segments(directory.path(), FOREVER).unwrap_err()
+        ));
         drop(engine);
         assert!(list_segments(directory.path()).unwrap().is_empty());
-        let inspection = inspect_segments(directory.path()).unwrap();
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         assert!(inspection.segments().is_empty());
         // It has to stay closed until the repair is done.
         assert!(locked(Engine::open(directory.path()).err().unwrap()));
@@ -141,7 +158,7 @@ mod tests {
         };
         assert_eq!(read().unwrap_err().code(), "CORRUPT");
 
-        let inspection = inspect_segments(directory.path()).unwrap();
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         let found = inspection.segments()[1].result.as_ref().unwrap();
         assert_eq!(found.lost[0].span(), Some((2, 3)));
         assert_eq!(found.lost[0].earlier.first, [Point::new(2, 2.0)]);
@@ -154,5 +171,45 @@ mod tests {
             assert_eq!(read().unwrap(), expected);
             assert_eq!(fs::read(&repaired[0].backup).unwrap(), damaged);
         }
+    }
+    #[test]
+    fn stored_rules_decide_what_is_lost_and_stay_as_they_are() {
+        let directory = tempdir().unwrap();
+        let recent = system_time();
+        add_segment(directory.path(), &[(1, 1.0), (recent, 2.0)]);
+        add_segment(directory.path(), &[(1, 3.0), (2, 4.0)]);
+        for segment in list_segments(directory.path()).unwrap() {
+            let mut contents = fs::read(&segment.path).unwrap();
+            contents[14] ^= 1;
+            fs::write(&segment.path, contents).unwrap();
+        }
+        let spans = |retention| -> Vec<_> {
+            let inspection = inspect_segments(directory.path(), retention).unwrap();
+            let checks = inspection.segments().iter();
+            checks
+                .map(|segment| segment.result.as_ref().unwrap().lost[0].span())
+                .collect()
+        };
+        assert_eq!(spans(FOREVER), [Some((1, recent)), Some((1, 2))]);
+        let hour = Retention::from_millis(60 * 60 * 1000);
+        let [Some((start, end)), None] = spans(hour)[..] else {
+            panic!("only the recent point counts as lost");
+        };
+        assert!(start > 2 && end == recent);
+
+        // A stored rule takes precedence over the setting.
+        let engine = Engine::open(directory.path()).unwrap();
+        engine.set_retention("cpu".parse().unwrap(), hour).unwrap();
+        drop(engine);
+        let rules = directory.path().join("RULES");
+        let stored = fs::read(&rules).unwrap();
+        assert!(matches!(spans(FOREVER)[..], [Some(_), None]));
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(inspection.repair().unwrap().len(), 2);
+        assert_eq!(fs::read(&rules).unwrap(), stored);
+
+        fs::write(&rules, &stored[1..]).unwrap();
+        let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
+        assert!(error.to_string().contains("RULES"), "{error}");
     }
 }

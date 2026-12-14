@@ -89,12 +89,13 @@ impl<'a, S: Source> Merge<'a, S> {
         budget: &mut Budget,
     ) -> Result<Self, QueryError> {
         budget.check()?;
-        let chunks = source.chunks(series, query.range())?;
+        let range = source.visible_range(series, query.range());
+        let chunks = source.chunks(series, range)?;
         let listed = chunks.len() as u64;
         let list_bytes = listed.saturating_mul(size_of::<PlannedChunk<S::Chunk>>() as u64);
         budget.hold_memory(list_bytes)?;
 
-        let mut pending = plan(query, chunks).map_err(|problem| QueryError::Corrupt {
+        let mut pending = plan(query, range, chunks).map_err(|problem| QueryError::Corrupt {
             series: key.clone(),
             problem,
         })?;
@@ -103,7 +104,7 @@ impl<'a, S: Source> Merge<'a, S> {
         Ok(Self {
             source,
             series: key,
-            range: query.range(),
+            range,
             direction,
             pending,
             active: BinaryHeap::new(),

@@ -193,7 +193,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Cardinality accounting and configurable limits
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
-- [~] Index compaction and garbage collection
+- [x] Index compaction and garbage collection
 - [~] APIs for cardinality discovery and top label values
 - [ ] Protections against adversarial label explosions
 
@@ -229,8 +229,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 8 — retention, compaction, and downsampling
 
-- [ ] Per-database and per-series retention policies
-- [ ] Expiration scheduling and tombstone semantics
+- [x] Per-database and per-series retention policies
+- [x] Expiration scheduling and tombstone semantics
 - [x] Leveled or size-tiered compaction chosen by workload measurements
 - [x] Crash-safe segment replacement
 - [x] Read correctness while compaction is active

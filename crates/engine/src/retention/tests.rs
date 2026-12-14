@@ -1,0 +1,921 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nova_query::{Aggregation, Cancellation, Function, Limits, Operation, Query, TimeRange};
+use nova_types::{Point, Retention, SeriesKey};
+use proptest::{prelude::*, sample::select};
+use tempfile::tempdir;
+
+use super::{MAX_RETENTION_RULES, MAX_RULE_PATTERNS, Moment, RetentionRule, Rules, Settling};
+use crate::{
+    Engine, EngineError, EngineOptions, Hook,
+    checkpoint::{
+        Stage,
+        tests::{hook, limits},
+    },
+    merge_policy::FAN_OUT,
+};
+
+fn rule(selector: &str, retention: &str) -> RetentionRule {
+    RetentionRule {
+        selector: selector.parse().unwrap(),
+        retention: retention.parse().unwrap(),
+    }
+}
+
+#[test]
+fn the_most_specific_rule_applies_and_then_the_longest() {
+    let rules = [
+        rule("cpu", "30d"),
+        rule(r#"cpu{env="dev"}"#, "1d"),
+        rule(r#"cpu{host="db"}"#, "2d"),
+        rule(r#"cpu{env="dev",host=~"web.*"}"#, "1h"),
+        rule("billing", "forever"),
+    ];
+    // The order in which they were added doesn't matter.
+    for rules in [rules.to_vec(), rules.iter().rev().cloned().collect()] {
+        let rules = Rules::new("7d".parse().unwrap(), rules).unwrap();
+        for (series, expected) in [
+            ("disk", "7d"),
+            ("cpu", "30d"),
+            (r#"cpu{env="prod"}"#, "30d"),
+            (r#"cpu{env="dev"}"#, "1d"),
+            (r#"cpu{env="dev",host="db"}"#, "2d"),
+            (r#"cpu{env="dev",host="web-1"}"#, "1h"),
+            (r#"billing{env="dev"}"#, "forever"),
+        ] {
+            let retention = rules.of(&series.parse().unwrap());
+            assert_eq!(retention, expected.parse().unwrap(), "{series}");
+        }
+        assert_eq!(rules.shortest, "1h".parse().unwrap());
+        assert_eq!(rules.list().len(), 5);
+    }
+}
+
+#[test]
+fn nothing_expires_without_a_limit() {
+    assert!(!Rules::default().can_expire());
+    let forever = Rules::new(Retention::FOREVER, vec![rule("cpu", "forever")]).unwrap();
+    assert!(!forever.can_expire());
+    let some = Rules::new(Retention::FOREVER, vec![rule("cpu", "1d")]).unwrap();
+    assert!(some.can_expire());
+    let others = Rules::new("1d".parse().unwrap(), vec![rule("cpu", "forever")]).unwrap();
+    assert!(others.can_expire());
+}
+
+#[test]
+fn rules_are_limited_and_checked() {
+    let many = |count: usize, selector: &dyn Fn(usize) -> String| {
+        let rules = (0..count).map(|index| rule(&selector(index), "1d"));
+        Rules::new(Retention::FOREVER, rules.collect())
+    };
+    let plain = |index: usize| format!("m{index}");
+    assert!(many(MAX_RETENTION_RULES, &plain).is_ok());
+    let error = many(MAX_RETENTION_RULES + 1, &plain).unwrap_err();
+    assert!(matches!(error, EngineError::RuleLimit));
+    let pattern = |index: usize| format!(r#"m{index}{{a=~"b"}}"#);
+    assert!(many(MAX_RULE_PATTERNS, &pattern).is_ok());
+    let error = many(MAX_RULE_PATTERNS + 1, &pattern).unwrap_err();
+    assert!(matches!(error, EngineError::RuleLimit));
+
+    let error = many(1, &|_| r#"cpu{1="a"}"#.into()).unwrap_err();
+    assert_eq!(error.code(), "INVALID_RULE");
+    let error = many(1, &|_| r#"cpu{a=~"("}"#.into()).unwrap_err();
+    assert!(matches!(error, EngineError::Index(_)));
+}
+
+#[test]
+fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
+    let moment = |wall: i64, seconds| Moment {
+        wall: wall * 1000,
+        steady: Duration::from_secs(seconds),
+    };
+    let rules = Arc::new(Rules::default());
+    let mut settling = Settling::start(Arc::clone(&rules), moment(5000, 10));
+    let mut check = |rules, wall, seconds| settling.check(rules, moment(wall, seconds)).as_secs();
+    assert_eq!(check(&rules, 5060, 70), 60);
+    // Small corrections are normal.
+    assert_eq!(check(&rules, 5150, 130), 120);
+    assert_eq!(check(&rules, 5180, 190), 180);
+    // Forward, and back again.
+    assert_eq!(check(&rules, 9000, 250), 0);
+    assert_eq!(check(&rules, 9060, 310), 60);
+    assert_eq!(check(&rules, 5300, 370), 0);
+    assert_eq!(check(&rules, 5400, 470), 100);
+    // Equal rules are still new ones.
+    let other = Arc::new(Rules::default());
+    assert_eq!(check(&other, 5500, 570), 0);
+    assert_eq!(check(&other, 5600, 670), 100);
+}
+
+// How an engine uses the rules.
+
+const HOUR: i64 = 60 * 60 * 1000;
+const DAY: i64 = 24 * HOUR;
+/// A time for tests to start at.
+const START: i64 = 1_000 * DAY;
+const DELAY: Duration = Duration::from_secs(600);
+
+/// A clock that only moves when a test says so.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<Moment>>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Moment {
+            wall: START,
+            steady: Duration::ZERO,
+        })))
+    }
+
+    fn now(&self) -> Moment {
+        *self.0.lock().unwrap()
+    }
+
+    /// Lets time pass.
+    fn advance(&self, millis: i64) {
+        let mut now = self.0.lock().unwrap();
+        now.wall += millis;
+        now.steady += Duration::from_millis(millis.unsigned_abs());
+    }
+
+    /// Sets the clock without any time passing.
+    fn jump(&self, millis: i64) {
+        self.0.lock().unwrap().wall += millis;
+    }
+}
+
+struct Setup {
+    clock: TestClock,
+    retention: &'static str,
+    delay: Duration,
+    segment_points: usize,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            clock: TestClock::new(),
+            retention: "1d",
+            delay: Duration::ZERO,
+            segment_points: 4,
+        }
+    }
+}
+
+impl Setup {
+    fn open(&self, directory: &Path) -> Engine {
+        self.open_with(directory, |_| Ok(()))
+    }
+
+    fn open_with(
+        &self,
+        directory: &Path,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
+        let options = EngineOptions {
+            limits: limits(self.segment_points),
+            retention: self.retention.parse().unwrap(),
+            expiry_delay: self.delay,
+            ..EngineOptions::default()
+        };
+        let clock = self.clock.clone();
+        let hook = Hook {
+            clock: Some(Box::new(move || clock.now())),
+            ..hook(call)
+        };
+        Engine::open_with_hook(directory, options, hook).unwrap()
+    }
+}
+
+fn key(text: &str) -> SeriesKey {
+    text.parse().unwrap()
+}
+
+/// Writes points in one batch. If they fill a segment, they get one of their own.
+fn write(engine: &Engine, series: &str, timestamps: impl IntoIterator<Item = i64>) {
+    let points = timestamps.into_iter();
+    let records = points.map(|timestamp| (key(series), Point::new(timestamp, 1.0)));
+    engine.write_batch(records.collect::<Vec<_>>()).unwrap();
+}
+
+fn read(engine: &Engine, series: &str) -> Vec<i64> {
+    let points = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
+    points.iter().map(|point| point.timestamp).collect()
+}
+
+fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for: {what}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits until the background thread has looked at everything as it is now, and done what it wants to.
+fn let_it_run(engine: &Engine) {
+    let signals = &engine.shared.signals;
+    let before = signals.sweeps();
+    wait_until("the background thread", || {
+        if engine.shared.rules.get().can_expire() {
+            // The first one after this started in time, and has ended once there is another.
+            signals.sweeps() >= before + 2
+        } else {
+            signals.is_idle()
+        }
+    });
+}
+
+fn files(directory: &Path) -> usize {
+    let entries = fs::read_dir(directory.join("segments")).unwrap();
+    let paths = entries.map(|entry| entry.unwrap().path());
+    paths
+        .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .count()
+}
+
+#[test]
+fn reads_leave_out_points_the_moment_they_expire() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        delay: Duration::MAX,
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    // On disk, and in memory.
+    write(&engine, "cpu", (0..4).map(|point| START - DAY + point));
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    write(&engine, "cpu", [START - DAY - 1, START - DAY + 4, START]);
+
+    let count = |range: (i64, i64)| {
+        let aggregation = Aggregation {
+            function: Function::Count,
+            bucket_width: None,
+            group_by: None,
+        };
+        let range = TimeRange::new(range.0, range.1).unwrap();
+        let operation = Operation::Aggregate(aggregation);
+        let query = Query::new("cpu".parse().unwrap(), range, operation).unwrap();
+        let result = engine.query(&query, &Limits::default(), &Cancellation::default());
+        let series = result.unwrap().series;
+        series.first().map(|series| series.points[0].value)
+    };
+    for left in (0_u8..6).rev() {
+        let oldest = [
+            START,
+            START - DAY + 4,
+            START - DAY + 3,
+            START - DAY + 2,
+            START - DAY + 1,
+            START - DAY,
+        ];
+        let mut expected = oldest[..=usize::from(left)].to_vec();
+        expected.reverse();
+        assert_eq!(read(&engine, "cpu"), expected);
+        assert_eq!(count((i64::MIN, i64::MAX)), Some(f64::from(left + 1)));
+        setup.clock.advance(if left == 1 { DAY - 4 } else { 1 });
+    }
+    assert!(read(&engine, "cpu").is_empty());
+    assert_eq!(count((i64::MIN, i64::MAX)), None);
+    // A range that ends before the points to keep start.
+    assert!(
+        engine
+            .range(&key("cpu"), 0, START - DAY)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(count((0, START - DAY)), None);
+    // Nothing was removed.
+    assert_eq!(engine.point_count(), 7);
+}
+
+#[test]
+fn expired_points_and_series_are_removed_from_disk() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    write(&engine, "old", (0..4).map(|point| START - DAY + point));
+    write(
+        &engine,
+        "cpu",
+        [
+            START - DAY,
+            START - DAY + 1,
+            START + 2 * HOUR,
+            START + 3 * HOUR,
+        ],
+    );
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    assert_eq!(engine.series_count(), 2);
+
+    setup.clock.advance(HOUR);
+    write(&engine, "cpu", [START + HOUR]);
+    wait_until("the old series to go", || engine.series_count() == 1);
+    assert_eq!(files(directory.path()), 1);
+    assert_eq!(engine.metrics().expired_series.get(), 1);
+    assert_eq!(
+        read(&engine, "cpu"),
+        [START + HOUR, START + 2 * HOUR, START + 3 * HOUR]
+    );
+
+    // So little of the other segment has expired that it can wait, but not forever.
+    let_it_run(&engine);
+    assert_eq!(engine.point_count(), 5);
+    let rule = |text: &str| engine.set_retention("cpu".parse().unwrap(), text.parse().unwrap());
+    rule("30d").unwrap();
+    assert_eq!(read(&engine, "cpu").len(), 5);
+    rule("1d").unwrap();
+    setup.clock.advance(DAY - 2 * HOUR);
+    write(&engine, "cpu", [START + DAY - HOUR]);
+    let_it_run(&engine);
+    assert_eq!(engine.point_count(), 6);
+    setup.clock.advance(2 * HOUR);
+    write(&engine, "cpu", [START + DAY + HOUR]);
+    wait_until("the segment to be rewritten", || engine.point_count() == 5);
+    assert_eq!(engine.metrics().expired_points.get(), 4 + 2);
+
+    drop(engine);
+    let engine = setup.open(directory.path());
+    assert_eq!(engine.series_count(), 1);
+    assert_eq!(read(&engine, "old"), []);
+}
+
+/// A segment can only be deleted without reading it if its last point has expired as well.
+#[test]
+fn the_last_point_of_a_segment_can_be_the_first_to_keep() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    write(&engine, "cpu", (0..4).map(|point| START - DAY - point));
+    write(&engine, "cpu", [START]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    let_it_run(&engine);
+    assert_eq!(read(&engine, "cpu"), [START - DAY, START]);
+    write(&engine, "cpu", [START + 1]);
+    setup.clock.advance(1);
+    wait_until("the segment to go", || engine.disk_segment_count() == 0);
+    assert_eq!(read(&engine, "cpu"), [START, START + 1]);
+}
+
+#[test]
+fn removed_series_make_room_for_new_ones() {
+    let directory = tempdir().unwrap();
+    let clock = TestClock::new();
+    let test_clock = clock.clone();
+    let mut limits = limits(4);
+    limits.series.series = 5;
+    let options = EngineOptions {
+        limits,
+        retention: "1d".parse().unwrap(),
+        expiry_delay: Duration::ZERO,
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        clock: Some(Box::new(move || test_clock.now())),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    for round in 0..5 {
+        let now = clock.now().wall;
+        let name = |round: i32, host: i32| key(&format!(r#"cpu{{host="{round}-{host}"}}"#));
+        let write_all = || {
+            let records = (0..4).map(|host| (name(round, host), Point::new(now, 1.0)));
+            engine.write_batch(records.collect::<Vec<_>>())
+        };
+        if round > 0 {
+            assert_eq!(write_all().unwrap_err().code(), "SERIES_LIMIT");
+            // Time only goes on with the newest point, which has to be in a known series.
+            let points = (0..4).map(|point| Point::new(now + point, 1.0));
+            let records = points.map(|point| (name(round - 1, 0), point));
+            engine.write_batch(records.collect::<Vec<_>>()).unwrap();
+            wait_until("room", || engine.series_count() == 1);
+        }
+        write_all().unwrap();
+        clock.advance(2 * DAY);
+    }
+}
+
+#[test]
+fn nothing_is_removed_until_the_clock_and_the_rules_have_settled() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        delay: DELAY,
+        ..Setup::default()
+    };
+    let delay = i64::try_from(DELAY.as_millis()).unwrap();
+    let engine = setup.open(directory.path());
+    let is_intact = || {
+        let_it_run(&engine);
+        files(directory.path()) == 1 && engine.point_count() == 5
+    };
+    write(&engine, "cpu", (0..4).map(|point| START - 2 * DAY + point));
+    write(&engine, "cpu", [START]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    assert!(read(&engine, "cpu").len() == 1 && is_intact());
+
+    // Changing a rule starts the wait again, and changing it back loses nothing.
+    setup.clock.advance(delay - 1);
+    let_it_run(&engine);
+    engine
+        .set_retention("cpu".parse().unwrap(), "30d".parse().unwrap())
+        .unwrap();
+    setup.clock.advance(delay - 1);
+    assert_eq!(read(&engine, "cpu").len(), 5);
+    assert!(is_intact());
+    assert!(engine.remove_retention("cpu".parse().unwrap()).unwrap());
+    let_it_run(&engine);
+    setup.clock.advance(delay - 1);
+    assert!(read(&engine, "cpu").len() == 1 && is_intact());
+
+    // So does setting the clock, in both directions.
+    setup.clock.jump(HOUR);
+    assert!(is_intact());
+    setup.clock.advance(delay - 1);
+    assert!(is_intact());
+    setup.clock.jump(-HOUR);
+    assert!(is_intact());
+    setup.clock.advance(delay - 1);
+    assert!(is_intact());
+
+    setup.clock.advance(1);
+    wait_until("the segment to go", || engine.point_count() == 1);
+    wait_until("its file to go", || files(directory.path()) == 0);
+}
+
+#[test]
+fn a_clock_that_stays_wrong_removes_nothing_newer_than_the_retention_of_the_newest_point() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    write(&engine, "cpu", (0..4).map(|point| START - 3 * DAY + point));
+    write(&engine, "cpu", (0..4).map(|point| START - DAY + point));
+    setup.clock.jump(1_000 * DAY);
+    setup.clock.advance(HOUR);
+    wait_until("the expired segment to go", || engine.point_count() == 4);
+    let_it_run(&engine);
+    assert!(read(&engine, "cpu").is_empty());
+    assert_eq!(engine.point_count(), 4);
+    setup.clock.jump(-1_000 * DAY - HOUR);
+    assert_eq!(read(&engine, "cpu").len(), 4);
+}
+
+#[test]
+fn a_replaced_value_never_comes_back() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let value = |value: f64, timestamps: [i64; 4]| {
+        let records = timestamps.map(|timestamp| (key("cpu"), Point::new(timestamp, value)));
+        engine.write_batch(records).unwrap();
+    };
+    // Most of the first segment stays, while all of the second one expires.
+    value(1.0, [START - 30 * HOUR, START, START + 1, START + 2]);
+    value(
+        2.0,
+        [
+            START - 30 * HOUR,
+            START - 29 * HOUR,
+            START - 28 * HOUR,
+            START - 27 * HOUR,
+        ],
+    );
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    let rule = |text: &str| engine.set_retention("cpu".parse().unwrap(), text.parse().unwrap());
+    rule("1d").unwrap();
+    let_it_run(&engine);
+    rule("forever").unwrap();
+    let points = engine.range(&key("cpu"), i64::MIN, START - 1).unwrap();
+    assert!(
+        points
+            .iter()
+            .all(|point| point.value.to_bits() == 2.0_f64.to_bits()),
+        "{points:?}"
+    );
+
+    // Once it is worth it, both are cleaned.
+    rule("1d").unwrap();
+    setup.clock.advance(DAY - HOUR);
+    value(3.0, [START + DAY - HOUR; 4]);
+    wait_until("both to be cleaned", || {
+        engine.metrics().expired_points.get() >= 5
+    });
+    rule("forever").unwrap();
+    let points = engine.range(&key("cpu"), i64::MIN, START - 1).unwrap();
+    assert!(points.is_empty(), "{points:?}");
+}
+
+/// A merge may only leave out an expired point once no older segment has a value that it replaced.
+#[test]
+fn merging_newer_segments_does_not_bring_back_a_replaced_value() {
+    const POINTS: i32 = 1_000;
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 1_000,
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let old = START - 30 * HOUR;
+    let fill = |first: Point, value: fn(i32) -> f64| {
+        let rest = (1..POINTS).map(|point| Point::new(START - i64::from(point), value(point)));
+        let records = std::iter::once(first).chain(rest);
+        let records: Vec<_> = records.map(|point| (key("cpu"), point)).collect();
+        for records in records.chunks(500) {
+            engine.write_batch(records.to_vec()).unwrap();
+        }
+    };
+    // Too large to be merged with the others, and with too little expired to be worth cleaning.
+    fill(Point::new(old, 1.0), |point| f64::from(point).sqrt());
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    fill(Point::new(old, 2.0), |_| 0.0);
+    for _ in 1..FAN_OUT {
+        fill(Point::new(START, 0.0), |_| 0.0);
+    }
+    wait_until("the merge", || {
+        engine.metrics().merge_seconds.count() == 1 && engine.disk_segment_count() == 2
+    });
+
+    let forever = Retention::FOREVER;
+    engine
+        .set_retention("cpu".parse().unwrap(), forever)
+        .unwrap();
+    let points = engine.range(&key("cpu"), old, old).unwrap();
+    assert_eq!(points, [Point::new(old, 2.0)]);
+}
+
+#[test]
+fn points_that_stay_in_memory_for_long_are_moved_to_disk() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 1_000,
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    write(&engine, "old", [START]);
+    let_it_run(&engine);
+    for _ in 0..6 {
+        setup.clock.advance(DAY / 2);
+        write(&engine, "cpu", [setup.clock.now().wall]);
+        let_it_run(&engine);
+    }
+    wait_until("the old series to go", || engine.series_count() == 1);
+    assert!(read(&engine, "old").is_empty());
+}
+
+#[test]
+fn without_limits_nothing_is_sealed_early() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    write(&engine, "cpu", [0]);
+    let_it_run(&engine);
+    setup.clock.advance(1_000 * DAY);
+    let_it_run(&engine);
+    assert_eq!(engine.disk_segment_count(), 0);
+    assert_eq!(read(&engine, "cpu"), [0]);
+}
+
+#[test]
+fn rules_survive_a_restart() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    let set = |text: &str, retention: &str| {
+        engine.set_retention(text.parse().unwrap(), retention.parse().unwrap())
+    };
+    set("mem", "forever").unwrap();
+    set(r#"cpu{b="1",a="2"}"#, "7d").unwrap();
+    // The same rule, written differently.
+    set(r#"cpu{a="2", b="1"}"#, "9d").unwrap();
+    set("disk", "1h").unwrap();
+    assert!(engine.remove_retention("disk".parse().unwrap()).unwrap());
+    assert!(!engine.remove_retention("disk".parse().unwrap()).unwrap());
+    let error = set(r#"cpu{a=~"("}"#, "1d").unwrap_err();
+    assert_eq!(error.code(), "INVALID_REGEX");
+    let expected = [rule(r#"cpu{a="2",b="1"}"#, "9d"), rule("mem", "forever")];
+    assert_eq!(engine.retention_rules(), expected);
+    assert_eq!(engine.default_retention(), "1d".parse().unwrap());
+
+    // If a rule can't be stored, it isn't used either.
+    let blocker = directory.path().join("RULES.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(set("disk", "1h").is_err());
+    assert_eq!(engine.retention_rules(), expected);
+    fs::remove_dir(&blocker).unwrap();
+
+    drop(engine);
+    let engine = setup.open(directory.path());
+    assert_eq!(engine.retention_rules(), expected);
+    drop(engine);
+
+    // Opening without the rules could delete what they protect.
+    let path = directory.path().join("RULES");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let error = Engine::open(directory.path()).err().unwrap();
+    assert_eq!(error.code(), "CORRUPT");
+}
+
+#[test]
+fn damage_only_delays_the_removal_of_its_own_segment() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "3d",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let old = START - 2 * DAY;
+    for series in ["a", "b"] {
+        write(&engine, series, [old, old + 1, old + 2, START]);
+    }
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    let damaged = engine.shared.read_memory().disk()[0].path().to_owned();
+    let mut bytes = fs::read(&damaged).unwrap();
+    bytes[14] ^= 1;
+    fs::write(&damaged, bytes).unwrap();
+
+    // Both are overdue and have a point to keep, but only one can be written again.
+    for series in ["a", "b"] {
+        let hour = "1h".parse().unwrap();
+        engine.set_retention(series.parse().unwrap(), hour).unwrap();
+    }
+    wait_until("the damage to be found", || {
+        engine.status().merge_failure.is_some()
+    });
+    wait_until("the other one to be cleaned", || engine.point_count() == 5);
+    assert!(damaged.exists());
+    assert_eq!(read(&engine, "b"), [START]);
+
+    // Once nothing in it is needed, the damage doesn't matter.
+    setup.clock.advance(2 * HOUR);
+    write(&engine, "c", [START + 2 * HOUR]);
+    wait_until("both to go", || engine.series_count() == 1);
+    assert!(!damaged.exists());
+}
+
+/// A crash at any step loses nothing that should be kept, and what had expired stays hidden.
+#[test]
+fn a_crash_at_any_step_is_harmless() {
+    let directory = tempdir().unwrap();
+    let copies = tempdir().unwrap();
+    let setup = Setup::default();
+    let (from, to) = (directory.path().to_owned(), copies.path().to_owned());
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let reached = Arc::clone(&seen);
+    let engine = setup.open_with(directory.path(), move |stage| {
+        reached.lock().unwrap().insert(stage);
+        let copy = to.join(counter.fetch_add(1, Ordering::Relaxed).to_string());
+        copy_directory(&from, &copy);
+        Ok(())
+    });
+    write(&engine, "old", (0..4).map(|point| START - DAY + point));
+    write(
+        &engine,
+        "cpu",
+        [
+            START - 2 * DAY,
+            START - 2 * DAY + 1,
+            START - 2 * DAY + 2,
+            START,
+        ],
+    );
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    setup.clock.advance(HOUR);
+    write(&engine, "cpu", [START + HOUR]);
+    wait_until("the removal", || engine.point_count() == 2);
+    wait_until("the last stage", || files(directory.path()) == 1);
+    drop(engine);
+    let seen = seen.lock().unwrap();
+    for stage in [
+        Stage::Merging,
+        Stage::MergeWritten,
+        Stage::MergePublished,
+        Stage::MergeCommitted,
+        Stage::MergedFilesRemoved,
+    ] {
+        assert!(seen.contains(&stage), "{stage:?}");
+    }
+
+    for copy in 0..count.load(Ordering::Relaxed) {
+        let copy = copies.path().join(copy.to_string());
+        let engine = setup.open(&copy);
+        assert!(read(&engine, "old").is_empty());
+        let points = read(&engine, "cpu");
+        let written = [START, START + HOUR];
+        assert!(written.starts_with(&points), "{points:?}");
+        // Cleaning goes on where it stopped.
+        write(&engine, "cpu", written);
+        wait_until("the removal", || {
+            engine.point_count() <= 3 && engine.series_count() == 1
+        });
+        assert_eq!(read(&engine, "cpu"), written);
+    }
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            match fs::copy(entry.path(), target) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => panic!("{error}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The last points of a series are removed while another one is on its way to the log.
+#[test]
+fn a_series_stays_while_a_write_to_it_is_stored() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let clock = setup.clock.clone();
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let is_removed = Arc::new(AtomicBool::new(false));
+    let (armed, removed) = (Arc::clone(&is_armed), Arc::clone(&is_removed));
+    let engine = setup.open_with(directory.path(), move |stage| {
+        match stage {
+            Stage::Append if armed.swap(false, Ordering::SeqCst) => {
+                clock.advance(2 * DAY);
+                wait_until("the removal", || removed.load(Ordering::SeqCst));
+            }
+            Stage::MergedFilesRemoved => removed.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        Ok(())
+    });
+    let new = START + 2 * DAY;
+    write(&engine, "cpu", (0..4).map(|point| START - point));
+    write(&engine, "mem", [new]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+
+    is_armed.store(true, Ordering::SeqCst);
+    write(&engine, "cpu", [new]);
+    assert!(is_removed.load(Ordering::SeqCst));
+    assert_eq!(read(&engine, "cpu"), [new]);
+    assert_eq!(engine.series_count(), 2);
+}
+
+/// Series come and go while others write to them.
+#[test]
+fn writes_race_with_the_removal_of_their_series() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 8,
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let names = ["a", "b", "c", "d"];
+    thread::scope(|scope| {
+        for name in names {
+            let (engine, clock) = (&engine, &setup.clock);
+            scope.spawn(move || {
+                for _ in 0..300 {
+                    let now = clock.now().wall;
+                    write(engine, name, [now]);
+                    let points = read(engine, name);
+                    // Others let time pass, but never as much as a day before this is read.
+                    assert!(
+                        points.contains(&now) || clock.now().wall >= now + DAY,
+                        "{name}"
+                    );
+                    clock.advance(DAY / 3);
+                }
+            });
+        }
+    });
+    let now = setup.clock.now().wall;
+    for name in names {
+        write(&engine, name, [now]);
+        assert_eq!(read(&engine, name).last(), Some(&now));
+    }
+    // More than 1,200 points were written, and at most the last few of each series are still needed.
+    wait_until("the removal to catch up", || engine.point_count() < 50);
+    for name in names {
+        assert_eq!(read(&engine, name).last(), Some(&now));
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Write(Vec<(usize, i64)>),
+    Advance(i64),
+    Set(usize, &'static str),
+    Remove(usize),
+    Restart,
+}
+
+const SERIES: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
+const RULES: [&str; 3] = ["cpu", r#"cpu{host=~"a|b"}"#, "mem"];
+
+fn step() -> impl Strategy<Value = Step> {
+    let hours = (0..SERIES.len(), 0_i64..60);
+    prop_oneof![
+        8 => prop::collection::vec(hours, 1..8).prop_map(Step::Write),
+        3 => (1_i64..20).prop_map(Step::Advance),
+        3 => (0..RULES.len(), select(vec!["6h", "1d", "2d", "forever"]))
+            .prop_map(|(rule, retention)| Step::Set(rule, retention)),
+        1 => (0..RULES.len()).prop_map(Step::Remove),
+        1 => Just(Step::Restart),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Whatever happens, and even if every few steps of the background thread fail:
+    ///
+    /// - No expired point is visible.
+    /// - Every point that never expired is.
+    /// - What is visible has the value that was written last.
+    #[test]
+    fn agrees_with_a_model(
+        steps in prop::collection::vec(step(), 1..40),
+        failures in 2_usize..12,
+        default in select(vec!["1d", "forever"]),
+    ) {
+        let directory = tempdir().unwrap();
+        let setup = Setup { retention: default, segment_points: 5, ..Setup::default() };
+        let open = || {
+            let calls = AtomicUsize::new(0);
+            setup.open_with(directory.path(), move |stage| {
+                // An engine can't be opened while its log can't be synchronized.
+                let is_failing = stage != Stage::LogSync && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
+            })
+        };
+        let mut engine = open();
+        let mut model: BTreeMap<(usize, i64), f64> = BTreeMap::new();
+        // What has been expired at some time can be gone.
+        let mut floor = [i64::MIN; SERIES.len()];
+        let mut value = 0.0;
+        for step in steps {
+            match step {
+                Step::Write(points) => {
+                    let now = setup.clock.now().wall;
+                    let records: Vec<_> = points.into_iter().map(|(series, hours)| {
+                        value += 1.0;
+                        let timestamp = now - hours * HOUR;
+                        model.insert((series, timestamp), value);
+                        (key(SERIES[series]), Point::new(timestamp, value))
+                    }).collect();
+                    engine.write_batch(records).unwrap();
+                }
+                Step::Advance(hours) => setup.clock.advance(hours * HOUR),
+                Step::Set(rule, retention) => {
+                    engine.set_retention(RULES[rule].parse().unwrap(), retention.parse().unwrap()).unwrap();
+                }
+                Step::Remove(rule) => {
+                    engine.remove_retention(RULES[rule].parse().unwrap()).unwrap();
+                }
+                Step::Restart => {
+                    drop(engine);
+                    engine = open();
+                }
+            }
+            // Sometimes there is time to remove something in between, and sometimes there isn't.
+            if value.rem_euclid(3.0) == 0.0 {
+                thread::sleep(Duration::from_millis(8));
+            }
+            let now = setup.clock.now().wall;
+            for (index, name) in SERIES.iter().enumerate() {
+                let cutoff = engine.shared.rules.get().of(&key(name)).cutoff(now);
+                floor[index] = floor[index].max(cutoff);
+                let found = engine.range(&key(name), i64::MIN, i64::MAX).unwrap();
+                for point in &found {
+                    prop_assert!(point.timestamp >= cutoff);
+                    let newest = model[&(index, point.timestamp)];
+                    prop_assert_eq!(point.value.to_bits(), newest.to_bits());
+                }
+                let found: HashSet<_> = found.iter().map(|point| point.timestamp).collect();
+                for (&(_, timestamp), _) in model.range((index, floor[index])..=(index, i64::MAX)) {
+                    prop_assert!(found.contains(&timestamp), "{} at {}", name, timestamp);
+                }
+            }
+        }
+    }
+}

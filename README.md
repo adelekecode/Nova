@@ -89,19 +89,19 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | --- | --- |
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
+| **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** data that expires, Redis clients, client libraries, authentication and encryption, backups, and
+**Not yet:** Redis clients, client libraries, authentication and encryption, backups, and
 more than one server. **Nova has no password, so keep it on a network that you trust.**
 
 ## What comes next
 
-1. **Data that expires,** for the whole database or some of its series.
-2. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
+1. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
    that existing clients and tools work.
-3. **A better `nova-cli`,** with completion, live views, and charts in the terminal.
+2. **A better `nova-cli`,** with completion, live views, and charts in the terminal.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
@@ -201,8 +201,8 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
 encoding for values. The server, its log, and local segments exist. Except for metrics that Prometheus can
-read, the integrations at the top don't yet, and neither do retention, downsampling, tiers, replication, and
-object storage. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design in detail.
+read, the integrations at the top don't yet, and neither do downsampling, tiers, replication, and object
+storage. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design in detail.
 
 ## Workspace
 

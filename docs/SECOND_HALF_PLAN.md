@@ -103,7 +103,7 @@ an RFC and several pull requests.
 
 | ID | Issue | Closes | Size | Needs |
 | --- | --- | ---: | --- | --- |
-| [N-14](#n-14-data-expires) | Data expires (**taken**) | 3 | Large | N-11 |
+| [N-14](#n-14-data-expires) | Data expires (**done**) | 3 | Large | N-11 |
 | [N-15](#n-15-redis-clients-can-connect) | Redis clients can connect (**taken**) | 1 | Large | N-14 |
 | [N-23](#n-23-upgrade-nova-cli) | Upgrade `nova-cli` (**taken**) | 1 | Large | N-15 |
 | [N-16](#n-16-install-nova-in-one-step) | Install Nova in one step | 1 | Medium | |
@@ -142,7 +142,8 @@ listed here, but it is part of the waves in section 3.
 
 ### N-14: Data expires
 
-**Taken by the session that works on `dev`.** This entry exists so that others can plan around it.
+**Done.** [RFC 0008](rfcs/0008-data-expiry.md) describes it. It closed all three items, so 84 of 161 are finished and
+77 are open. The tables in section 1 show the state before it.
 
 **Goal:** Old points disappear and their disk space is freed, without anyone deleting them by hand.
 
@@ -1009,7 +1010,7 @@ of which files are shared:
 
 | Wave | Engine lane | Server lane | Separate lane |
 | --- | --- | --- | --- |
-| **1, now** | N-14 expiry (taken) | used by N-14 | N-16 packages, N-32 testing gaps |
+| **1, now** | N-14 expiry (done) | used by N-14 | N-16 packages, N-32 testing gaps |
 | **2** | free | N-15 Redis clients (taken) | N-31 segment check, tests for N-17 |
 | **3** | free | N-18 passwords | N-23 `nova-cli` (taken), N-17 other languages |
 | | **First version to try** | | |

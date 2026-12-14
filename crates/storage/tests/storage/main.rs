@@ -5,5 +5,6 @@ mod layout;
 mod manifest;
 mod merge;
 mod repair;
+mod rules;
 mod segments;
 mod store;

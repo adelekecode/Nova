@@ -246,6 +246,66 @@ async fn labels_select_separate_series() {
 }
 
 #[tokio::test]
+async fn retention_is_set_for_each_series() {
+    let (address, shutdown, server) = start_server().await;
+
+    let responses = send_all(
+        address,
+        &[
+            "RETENTION",
+            // Both points are from 1970.
+            "BATCH cpu 100 1 mem 100 2",
+            r#"RETENTION SET cpu{ host!="web 1", az="b" } 24h"#,
+            "retention set cpu 30d",
+            r#"RETENTION SET mem{host=~"a|b"} 1h"#,
+            "RETENTION",
+            "RANGE cpu 0 300",
+            "QUERY cpu 0 300 COUNT",
+            "RANGE mem 0 300",
+            "RETENTION REMOVE cpu",
+            "RANGE cpu 0 300",
+            "RETENTION REMOVE cpu",
+            r#"RETENTION REMOVE cpu{az="b",host!="web 1"}"#,
+            "RETENTION SET cpu 30",
+            r#"RETENTION SET cpu{host=~"("} 1d"#,
+            "RETENTION SET cpu",
+            "RETENTION",
+        ],
+    )
+    .await;
+    assert_eq!(
+        responses,
+        [
+            "RETENTION forever 0",
+            "OK",
+            "OK",
+            "OK",
+            "OK",
+            r#"RETENTION forever 3 cpu 30d cpu{az="b",host!="web 1"} 1d mem{host=~"a|b"} 1h"#,
+            "POINTS 0 ",
+            "SERIES 0",
+            "POINTS 1 100 2",
+            "OK",
+            "POINTS 1 100 1",
+            "ERR UNKNOWN_RULE there is no retention rule with exactly these conditions",
+            "OK",
+            "ERR INVALID_RETENTION a retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y",
+            r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
+            "ERR WRONG_ARITY wrong number of arguments",
+            r#"RETENTION forever 1 mem{host=~"a|b"} 1h"#,
+        ]
+    );
+    let info = send(address, "INFO").await;
+    assert!(
+        info.contains(" retention=forever retention_rules=1 "),
+        "{info}"
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
 async fn invalid_batch_does_not_partially_apply() {
     let (address, shutdown, server) = start_server().await;
 

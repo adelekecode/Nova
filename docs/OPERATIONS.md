@@ -37,6 +37,33 @@ On an Apple M4 laptop, one client that waits for each answer stores about 220 po
 ([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
 mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 
+## Data expiry
+
+Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
+
+```bash
+cargo run -p nova-server -- --retention 30d
+```
+
+The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. Clients can set other limits for some series with
+[`RETENTION SET`](COMMANDS.md#retention), which are stored in the database and take precedence.
+
+Points that are too old disappear from results at once. **Their files are deleted later and can't be restored
+then.** To make a wrong limit or clock harmless, this only happens once neither was changed for 10 minutes, which
+`--expiry-delay-ms` sets. It also counts from when the server starts. To undo a mistake in time, raise the limit
+again.
+
+- Disk space is freed within minutes if a large part of a file has expired, and after about a day otherwise.
+- Rewriting a file needs free space for the new one. Files in which everything has expired don't need any.
+- Expired points are only deleted if newer ones exist. If nothing is written anymore, the last files stay.
+- Series without any points left no longer count towards the limits.
+- The setting isn't stored. If you leave it out at the next start, points that still exist are visible again.
+
+The file `RULES` in the data directory holds the limits that clients set. If it is damaged, the server doesn't
+start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the rules
+again. If you remove it, start the server with a limit that is long enough until then.
+[RFC 0008](rfcs/0008-data-expiry.md) has the details.
+
 ## Monitoring
 
 Nova can answer HTTP requests about itself on a separate address. This is off by default:
@@ -109,6 +136,10 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   becomes visible again if the second one is lost. The report counts these values and shows the first ten for each
   block. It can't tell which of them had really been replaced, and it doesn't look into the logs. A newer value in a
   log stays in use. After the repair, `RANGE` shows every value in that time.
+- **Expired points don't count as lost**, since reads don't return them anyway. This uses the stored limits and the
+  setting `retention`, so run the command with the same settings as the server. Check the system's clock too: if it is
+  ahead, points look expired. If a limit is raised after the repair, earlier values can come back for expired points
+  as well.
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.
@@ -119,12 +150,13 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
 - **An interrupted repair** can be repeated. Each segment is replaced in one step, after the new one was read back
   as a check.
 
-Logs and segments are repaired independently, and the exit codes are the same for both.
+Logs and segments are repaired independently, and the exit codes are the same for both. The file `RULES` is never
+changed. If it is damaged, the command names it and checks only the logs, see [Data expiry](#data-expiry).
 
 ## Listing segments
 
 With the server stopped, this lists every segment in use, oldest first, with its size, its number of series and
-points, and its first and last time. `--series` adds the points and times of each series:
+points, and its first and last time. `--series` adds the points, times, and bytes of each series:
 
 ```bash
 cargo run -p nova-server -- segments --series --data-dir ./nova-data
@@ -145,6 +177,8 @@ status_listen = "127.0.0.1:7423"
 no_banner = false
 durability = "group"
 max_unsynced_ms = 1000
+retention = "forever"
+expiry_delay_ms = 600000
 max_connections = 1024
 max_request_bytes = 8192
 client_idle_timeout_ms = 60000
@@ -165,7 +199,8 @@ query_timeout_ms = 30000
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`,
-`NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_MAX_CONNECTIONS`,
+`NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
+`NOVA_EXPIRY_DELAY_MS`, `NOVA_MAX_CONNECTIONS`,
 `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
 `NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
 `NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,

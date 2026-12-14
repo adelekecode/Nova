@@ -11,6 +11,9 @@ run one.
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
+| `RETENTION` | Show [how long points are kept](#retention) |
+| `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
+| `RETENTION REMOVE <selector>` | Remove such a rule |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -48,6 +51,33 @@ A query sees all data as it was at one moment, and writes continue while it runs
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
 [RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+
+## Retention
+
+Points are kept forever unless there is a limit. The server's [setting](OPERATIONS.md#data-expiry) is the default
+for all series, and rules set other limits for some of them:
+
+```text
+RETENTION SET cpu.usage 30d
+RETENTION SET cpu.usage{env="test"} 12h
+RETENTION SET billing.total forever
+RETENTION REMOVE cpu.usage
+```
+
+A limit is `forever`, or a whole number with a unit: `ms`, `s`, `m`, `h`, `d`, `w`, or `y` (365 days). Selectors are
+those of [queries](#queries). If several rules match a series, the one with the most conditions applies, and of
+those with as many, the one that keeps points for longer. Setting a rule with the same conditions again changes
+it, and `REMOVE` needs exactly its conditions.
+
+A rule is stored and in effect when `OK` arrives. It also applies to points that exist already: **those that are
+too old disappear from results at once, and are deleted a little later**. Until then, raising the limit brings
+them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's settings.
+
+`RETENTION` answers with the default, the number of rules, and the selector and limit of each:
+
+```text
+RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
+```
 
 ## Formats and limits
 
@@ -100,6 +130,8 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RANGE` | `start` was greater than `end` |
 | `INVALID_MATCHER`, `INVALID_REGEX` | A condition on a label is malformed |
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
+| `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
+| `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |

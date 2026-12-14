@@ -155,6 +155,8 @@ impl Monitor {
                     &format_args!("{} of {}", age.as_millis(), limit.as_millis()),
                 );
             }
+            line("retention", &engine.default_retention());
+            line("retention_rules", &engine.retention_rules().len());
             line("points", &status.points);
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
@@ -181,7 +183,10 @@ impl Monitor {
                 "points cannot be moved from memory to disk",
                 &status.checkpoint_failure,
             ),
-            ("segments cannot be merged", &status.merge_failure),
+            (
+                "segments cannot be merged, or expired points cannot be removed",
+                &status.merge_failure,
+            ),
         ] {
             if let Some(failure) = failure {
                 problems.push(format!("{what}: {}", failure.replace('\n', " ")));
@@ -235,6 +240,7 @@ pub enum RequestKind {
     Range,
     Query,
     Explain,
+    Retention,
     Info,
     /// The request could not be parsed.
     Invalid,
@@ -242,8 +248,16 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 8] = [
-        "ping", "write", "batch", "range", "query", "explain", "info", "invalid",
+    const NAMES: [&str; 9] = [
+        "ping",
+        "write",
+        "batch",
+        "range",
+        "query",
+        "explain",
+        "retention",
+        "info",
+        "invalid",
     ];
 
     const fn name(self) -> &'static str {
@@ -260,6 +274,7 @@ impl From<&Result<Command, ParseError>> for RequestKind {
             Ok(Command::Range { .. }) => Self::Range,
             Ok(Command::Query(_)) => Self::Query,
             Ok(Command::Explain(_)) => Self::Explain,
+            Ok(Command::Retention(_)) => Self::Retention,
             Ok(Command::Info) => Self::Info,
             Err(_) => Self::Invalid,
         }
@@ -438,6 +453,16 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.merge_failures.get(),
     );
     text.counter(
+        "nova_points_expired",
+        "Points that were removed because their retention had passed.",
+        metrics.expired_points.get(),
+    );
+    text.counter(
+        "nova_series_expired",
+        "Series that were removed because none of their points was left.",
+        metrics.expired_series.get(),
+    );
+    text.counter(
         "nova_blocks_read",
         "Blocks that reads needed from segments on disk.",
         metrics.blocks_read.get(),
@@ -450,7 +475,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     text.gauge("nova_series", "Stored series.", status.series);
     text.gauge(
         "nova_points",
-        "Stored points. Replaced ones count until segments are merged.",
+        "Stored points. Replaced and expired ones count until they are removed.",
         status.points,
     );
     text.gauge(
@@ -575,6 +600,7 @@ mod tests {
             ("RANGE cpu 1 1", "range"),
             ("QUERY cpu 1 1", "query"),
             ("EXPLAIN QUERY cpu 1 1", "explain"),
+            ("RETENTION", "retention"),
             ("INFO", "info"),
             ("NOPE", "invalid"),
         ] {

@@ -8,8 +8,9 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `protocol` | Parsing a request or a query result never panics, and what was read can be written and read again |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
-| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point, and damage is named and never hidden |
+| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
+| `rules` | Retention rules are read exactly as they were stored, or not at all |
 | `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
 
 ## Running
@@ -62,4 +63,5 @@ These files build formats by hand, and have to change when the format does:
 | --- | --- |
 | Log | `write_log` in `src/lib.rs` |
 | Segments and the manifest | `crates/storage/tests/storage/layout.rs`, shared with the tests there |
+| Retention rules | `fuzz_targets/rules.rs` |
 | Index snapshots | `fuzz_targets/index_snapshot.rs` |

@@ -49,6 +49,8 @@ pub struct TestSource {
     pub series: Vec<TestSeries>,
     /// Runs whenever a chunk is read.
     pub on_read: Box<dyn Fn()>,
+    /// The first timestamp to show, for each series. All are shown if there is none.
+    pub visible_from: Vec<i64>,
 }
 
 impl TestSource {
@@ -56,6 +58,7 @@ impl TestSource {
         Self {
             series,
             on_read: Box::new(|| ()),
+            visible_from: Vec::new(),
         }
     }
 
@@ -97,6 +100,12 @@ impl Source for TestSource {
             .map(|(index, (key, _))| (key.clone(), index))
             .take(limit)
             .collect())
+    }
+
+    fn visible_range(&self, &series: &usize, range: TimeRange) -> TimeRange {
+        let start = self.visible_from.get(series).copied();
+        let start = start.unwrap_or(i64::MIN).max(range.start());
+        TimeRange::new(start.min(range.end()), range.end()).unwrap()
     }
 
     fn chunks(

@@ -49,12 +49,7 @@ fn print_segment(live: &LiveSegment, series: bool) {
     println!("Size            {} bytes", segment.file_bytes());
     println!("Series          {}", segment.series().len());
     println!("Points          {}", segment.points());
-    // Blocks are in time order.
-    let spans = segment.series().filter_map(|series| {
-        let blocks = || series.blocks(i64::MIN, i64::MAX);
-        Some((blocks().next()?.stats().start, blocks().last()?.stats().end))
-    });
-    if let Some((start, end)) = spans.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+    if let Some((start, end)) = segment.span() {
         println!("Times           {start} to {end}");
     }
     if !series {
@@ -67,11 +62,12 @@ fn print_segment(live: &LiveSegment, series: bool) {
             continue;
         };
         println!(
-            "  {}: {} from {} to {}",
+            "  {}: {} from {} to {}, {} bytes",
             series.key(),
             counted(points, "point"),
             first.stats().start,
-            last.stats().end
+            last.stats().end,
+            blocks().map(|block| block.file_bytes()).sum::<u64>()
         );
     }
 }

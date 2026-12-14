@@ -68,7 +68,7 @@ fuzz_target!(|input: &[u8]| {
                     layout::assert_holds(&opened, &series);
                 }
             }
-            check_merge(&path, opened, &report);
+            check_merge(&path, opened, &report, start);
         }
         Err(error) => {
             assert!(is_changed || !is_valid, "{error}");
@@ -260,8 +260,8 @@ fn check_range(series: &SegmentSeries, start: i64, end: i64) {
     }
 }
 
-/// Merging a segment with itself must keep every point, and must not hide damage.
-fn check_merge(path: &Path, segment: Segment, report: &SegmentReport) {
+/// Merging a segment with itself must keep every point from a time on, and must not hide damage to them.
+fn check_merge(path: &Path, segment: Segment, report: &SegmentReport, start: i64) {
     let directory = path.parent().expect("a file has a directory");
     let mut store = SegmentStore::open(directory).expect("the store is new");
     let segment = Arc::new(segment);
@@ -269,7 +269,7 @@ fn check_merge(path: &Path, segment: Segment, report: &SegmentReport) {
         .start_merge(&[Arc::clone(&segment), Arc::clone(&segment)])
         .expect("start to merge");
     let merged = loop {
-        match merge.step() {
+        match merge.step(|_| start) {
             Ok(true) => {}
             Ok(false) => break merge.finish().expect("finish merging"),
             Err(error) => {
@@ -279,14 +279,15 @@ fn check_merge(path: &Path, segment: Segment, report: &SegmentReport) {
             }
         }
     };
-    assert!(report.damage.is_empty());
-    assert_eq!(merged.series().len(), segment.series().len());
-    for (found, expected) in merged.series().zip(segment.series()) {
-        assert_eq!(found.key(), expected.key());
-        let [found, expected] = [found, expected].map(|series| {
-            let points = series.read_range(i64::MIN, i64::MAX);
-            bits(&points.expect("no block is damaged"))
-        });
-        assert_eq!(found, expected);
-    }
+    // Blocks that are left out aren't read, so they can be damaged.
+    let read = |series: SegmentSeries, start| {
+        let points = series.read_range(start, i64::MAX);
+        let points = points.expect("no block that is kept is damaged");
+        (series.key().clone(), bits(&points))
+    };
+    let mut expected: Vec<_> = segment.series().map(|series| read(series, start)).collect();
+    expected.retain(|(_, points)| !points.is_empty());
+    let found = merged.iter().flat_map(Segment::series);
+    let found: Vec<_> = found.map(|series| read(series, i64::MIN)).collect();
+    assert_eq!(found, expected);
 }

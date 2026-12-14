@@ -6,6 +6,8 @@ mod logs;
 mod memory;
 mod merge_policy;
 mod metrics;
+mod removal_policy;
+mod retention;
 mod segments;
 mod view;
 
@@ -14,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use checkpoint::{Checkpointer, Signals, Stage};
@@ -34,7 +36,9 @@ pub use nova_storage::{
 use nova_storage::{
     LogEnd, Segment as DiskSegment, SegmentStore, StorageError, Wal, WalError, WalFrame, WalRecord,
 };
-use nova_types::{Point, SeriesId, SeriesKey};
+use nova_types::{Point, Retention, Selector, SeriesId, SeriesKey};
+use retention::{Cutoffs, Moment, SharedRules};
+pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 use thiserror::Error;
 use tracing::warn;
@@ -69,6 +73,9 @@ struct Shared {
     limits: EngineLimits,
     durability: Durability,
     max_unsynced: Duration,
+    rules: SharedRules,
+    expiry_delay: Duration,
+    opened: Instant,
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
     /// thread that moves points to disk, since writers can wait for that while they hold it.
     log: Mutex<ActiveLog>,
@@ -98,6 +105,9 @@ struct ActiveLog {
 struct Hook {
     #[cfg(test)]
     call: Option<Box<dyn Fn(Stage) -> std::io::Result<()> + Send + Sync>>,
+    /// Replaces both clocks.
+    #[cfg(test)]
+    clock: Option<Box<dyn Fn() -> Moment + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -119,6 +129,11 @@ pub struct EngineOptions {
     /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
     /// is [`Durability::Unsafe`]. Writes wait for the disk when it is too slow for this.
     pub max_unsynced: Duration,
+    /// How long to keep the points of series that no [`RetentionRule`] matches.
+    pub retention: Retention,
+    /// Reads never return expired points, but they are only deleted once the system's clock and the
+    /// limits haven't been changed for this long. Until then, a mistake can be undone.
+    pub expiry_delay: Duration,
 }
 
 impl Default for EngineOptions {
@@ -127,6 +142,8 @@ impl Default for EngineOptions {
             limits: EngineLimits::default(),
             durability: Durability::default(),
             max_unsynced: Duration::from_secs(1),
+            retention: Retention::FOREVER,
+            expiry_delay: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -195,6 +212,12 @@ pub enum EngineError {
     /// Memory is full. Nothing was written.
     #[error("the memory limit of {0} bytes is reached")]
     MemoryLimit(usize),
+    /// A rule is malformed. The message says how.
+    #[error("invalid retention rule: {0}")]
+    InvalidRule(String),
+    /// There would be too many rules.
+    #[error("the limit on retention rules, or on regular expressions in them, is reached")]
+    RuleLimit,
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -215,6 +238,8 @@ impl EngineError {
             Self::Storage(error) => error.code(),
             Self::MissingLog(_) => "MISSING_LOG",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
+            Self::InvalidRule(_) => "INVALID_RULE",
+            Self::RuleLimit => "RULE_LIMIT",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -276,9 +301,12 @@ impl Engine {
             limits,
             durability,
             max_unsynced,
+            retention,
+            expiry_delay,
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        let rules = SharedRules::load(directory, retention)?;
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME))?;
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
@@ -301,6 +329,9 @@ impl Engine {
             limits,
             durability,
             max_unsynced,
+            rules,
+            expiry_delay,
+            opened: Instant::now(),
             log: Mutex::new(ActiveLog {
                 number,
                 wal,
@@ -437,10 +468,14 @@ impl Engine {
                 }
             });
         }
+        memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
         drop(memory);
 
+        #[cfg(test)]
+        let _ = shared.reach(Stage::Append);
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
+        memory.finish_storing();
         if let Err(error) = appended {
             memory.forget(created);
             return Err(error.into());
@@ -499,8 +534,10 @@ impl Engine {
         if start > end {
             return Err(EngineError::InvalidRange);
         }
+        // If everything in the range has expired, it is as if the series did not exist.
+        let start = start.max(self.shared.visible().of(series));
         let memory = self.shared.read_memory();
-        let id = memory.index.id(series);
+        let id = memory.index.id(series).filter(|_| start <= end);
         let mut recent = Vec::new();
         let (disk, sealed) = if let Some(id) = id {
             memory.active().read(id, start, end, &mut recent);
@@ -543,8 +580,76 @@ impl Engine {
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
-        let view = View::open(query, &mut execution, || self.shared.read_memory())?;
+        let cutoffs = self.shared.visible();
+        let view = View::open(query, &mut execution, &cutoffs, || {
+            self.shared.read_memory()
+        })?;
         execution.run(query, &view.reader(&self.shared.metrics.blocks_read))
+    }
+
+    /// Returns how long points are kept in series that no rule matches.
+    #[must_use]
+    pub fn default_retention(&self) -> Retention {
+        self.shared.rules.get().default_retention()
+    }
+
+    /// Returns the rules for series with other limits, in a fixed order.
+    #[must_use]
+    pub fn retention_rules(&self) -> Vec<RetentionRule> {
+        self.shared.rules.get().list()
+    }
+
+    /// Adds a rule, or changes it if there is one with the same conditions already. It is durable and in
+    /// effect when this returns, also for points that were written before.
+    ///
+    /// If several rules match a series, the one with the most conditions applies. Of those with as many,
+    /// the one that keeps points for longer applies.
+    ///
+    /// Reads stop returning points that are expired under the new rules at once. They stay on disk for
+    /// at least [`EngineOptions::expiry_delay`], during which another change can bring them back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selector is invalid, there are too many rules, or they can't be stored.
+    pub fn set_retention(
+        &self,
+        selector: Selector,
+        retention: Retention,
+    ) -> Result<(), EngineError> {
+        let selector = selector.normalized();
+        self.change_rules(|rules| {
+            rules.retain(|rule| rule.selector != selector);
+            rules.push(RetentionRule {
+                selector,
+                retention,
+            });
+            true
+        })?;
+        Ok(())
+    }
+
+    /// Removes a rule. Returns whether there was one with exactly these conditions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the change can't be stored.
+    pub fn remove_retention(&self, selector: Selector) -> Result<bool, EngineError> {
+        let selector = selector.normalized();
+        self.change_rules(|rules| {
+            let before = rules.len();
+            rules.retain(|rule| rule.selector != selector);
+            rules.len() < before
+        })
+    }
+
+    fn change_rules(
+        &self,
+        change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
+    ) -> Result<bool, EngineError> {
+        let is_changed = self.shared.rules.change(&self.shared.directory, change)?;
+        // There can be something to remove for the first time.
+        self.shared.signals.request();
+        Ok(is_changed)
     }
 
     /// Returns what the engine counted and timed since it was opened.
@@ -775,6 +880,22 @@ impl Shared {
         }
     }
 
+    fn now(&self) -> Moment {
+        #[cfg(test)]
+        if let Some(clock) = &self.hook.clock {
+            return clock();
+        }
+        Moment {
+            wall: system_time(),
+            steady: self.opened.elapsed(),
+        }
+    }
+
+    /// Returns which points reads can see.
+    fn visible(&self) -> Cutoffs {
+        Cutoffs::new(self.rules.get(), self.now().wall)
+    }
+
     #[cfg_attr(
         not(test),
         allow(
@@ -857,6 +978,14 @@ impl RangeRead {
         memory::merge(&mut points);
         Ok(points)
     }
+}
+
+/// Returns the time of the system's clock in milliseconds since 1970.
+fn system_time() -> i64 {
+    let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    // With a clock before 1970, nothing expires.
+    let millis = since_1970.map_or(0, |time| time.as_millis());
+    i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that

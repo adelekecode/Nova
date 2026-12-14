@@ -34,8 +34,12 @@ pub struct EngineMetrics {
     pub merge_seconds: Durations,
     /// Bytes of the segments written by merges.
     pub merge_bytes: Counter,
-    /// Failed attempts to merge segments.
+    /// Failed attempts to merge segments, or to remove expired points from one.
     pub merge_failures: Counter,
+    /// Points that were removed because they had expired, counting each copy on disk.
+    pub expired_points: Counter,
+    /// Series that were removed because all of their points had expired.
+    pub expired_series: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
 }
@@ -47,7 +51,7 @@ pub struct EngineStatus {
     pub metrics: usize,
     /// Series in memory or on disk.
     pub series: usize,
-    /// See [`crate::Engine::point_count`].
+    /// See [`crate::Engine::point_count`]. Expired points count until they are removed from the disk.
     pub points: usize,
     /// Estimated memory for series, points, and the indexes of segments on disk.
     pub memory_bytes: usize,
@@ -69,7 +73,7 @@ pub struct EngineStatus {
     pub sync_failure: Option<String>,
     /// Why points could not be moved from memory to disk, until that succeeds.
     pub checkpoint_failure: Option<String>,
-    /// Why segments could not be merged, until that succeeds. Damage to a segment stays here until the
+    /// Why segments could not be merged or cleaned of expired points, until that succeeds. Damage to a segment stays here until the
     /// engine is opened again.
     pub merge_failure: Option<String>,
 }

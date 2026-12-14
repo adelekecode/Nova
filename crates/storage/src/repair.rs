@@ -281,22 +281,23 @@ pub fn repair_segments(
         // The original has to have its second name before it stops being live, or the next start would
         // delete it.
         let backup = files::keep_original(&path)?;
-        store.replace(&[segment], &replacement)?;
+        store.replace(&[segment], replacement.as_ref())?;
         repaired.push(RepairedSegment {
             path,
             backup,
-            replacement: Some(replacement.path().to_owned()),
+            replacement: replacement.map(|segment| segment.path().to_owned()),
         });
     }
     Ok(repaired)
 }
 
-/// Writes every block of a segment except the lost ones, which are in file order, to a new one.
+/// Writes every block of a segment except the lost ones, which are in file order, to a new one. Returns
+/// `None` if there are no others.
 fn write_without(
     store: &mut SegmentStore,
     segment: &Segment,
     lost: &[LostBlock],
-) -> Result<Arc<Segment>, StorageError> {
+) -> Result<Option<Arc<Segment>>, StorageError> {
     let mut writer = store.create_segment()?;
     let mut files = OpenFiles::default();
     let mut lost = lost.iter().map(|lost| &lost.damage).peekable();
@@ -321,9 +322,12 @@ fn write_without(
         }
         writer.end_series()?;
     }
+    if points == 0 {
+        return Ok(None);
+    }
     let written = writer.finish()?;
     expect_intact(written.path(), points)?;
-    Ok(Arc::new(written))
+    Ok(Some(Arc::new(written)))
 }
 
 /// Reads a new segment back, before anything relies on it.

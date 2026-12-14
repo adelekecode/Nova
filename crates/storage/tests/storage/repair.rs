@@ -292,8 +292,11 @@ fn a_segment_without_intact_blocks_is_removed() {
     let mut contents = layout::segment(&cpu(2.0), &SMALLEST);
     contents[HEADER_BYTES] ^= 1;
     let directory = store(&[layout::segment(&cpu(1.0), &SMALLEST), contents]);
-    repair_segments(directory.path(), check(directory.path())).unwrap();
+    let repaired = repair_segments(directory.path(), check(directory.path())).unwrap();
+    assert!(repaired[0].replacement.is_none() && repaired[0].backup.exists());
     let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(store.segments().len(), 1);
+    assert!(store.orphans().is_empty());
     assert_eq!(visible(&store), merged([&cpu(1.0)]));
 }
 
