@@ -60,6 +60,9 @@ Nova has not had a release yet.
   deleted. A restart only replays what was written since. An existing database is converted when it is
   opened or when memory fills up, and needs no steps. Earlier builds then refuse to open it, and **must
   not be used to repair it**.
+- Numbers with a few decimal places, such as 42.7, and counters take less space on disk. Points of sensors and
+  prices need about half to a quarter of what they did. Earlier builds still open the database, but **can't read
+  such points**. If you may want to go back, copy the data directory before you upgrade.
 - Small segment files are merged into larger ones in the background, which keeps their number, and the
   memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.

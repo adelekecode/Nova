@@ -147,8 +147,8 @@ benchmarks rather than fixed by intuition.
 ## Compression
 
 Candidate timestamp encodings include delta and delta-of-delta. Candidate value encodings include
-Gorilla-style XOR, run-length encoding for repeats, and plain values when compression would add
-cost without benefit. Labels and metadata may use dictionary encoding.
+Gorilla-style XOR, whole numbers with a power of ten for decimal values, run-length encoding for repeats, and
+plain values when compression would add cost without benefit. Labels and metadata may use dictionary encoding.
 
 Codecs are block-scoped, checksummed, versioned, and selected using representative datasets.
 Corrupt or unknown blocks fail safely.

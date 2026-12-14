@@ -8,7 +8,7 @@ use nova_compression::{
 use proptest::prelude::*;
 
 use crate::{
-    strategies::{blocks, strings, timestamps, value_words},
+    strategies::{blocks, decimal, strings, timestamps, value_words},
     values, words,
 };
 
@@ -42,6 +42,19 @@ proptest! {
         }
     }
 
+    /// Floats have at least 15 digits, so every decimal number with that many is found.
+    #[test]
+    fn decimals_are_stored_as_whole_numbers(
+        number in -999_999_999_999_999..=999_999_999_999_999_i64,
+        shift in 0..50_u32,
+        places in 0..=22_u32,
+    ) {
+        let value = decimal(number >> shift, places);
+        let encoded = ValueCodec::Decimal.encode(&[value]);
+        prop_assert_eq!(encoded[2], 0, "{} is an exception", value);
+        prop_assert!(encoded.len() <= 3 + 8);
+    }
+
     #[test]
     fn strings_round_trip(list in strings(60)) {
         let encoded = encode_strings(&list);
@@ -73,6 +86,62 @@ fn the_longest_columns_round_trip() {
         let decoded = decode_values(&encoded, MAX_COLUMN_POINTS).unwrap();
         assert!(words(&decoded) == words(&values), "{codec:?}");
     }
+}
+
+#[test]
+fn whole_numbers_at_every_limit_round_trip() {
+    let largest = 9_007_199_254_740_992.0_f64;
+    let half = largest / 2.0;
+    let column = [
+        largest,
+        -largest,
+        largest,
+        0.0,
+        half - 0.5,
+        half - 1.0,
+        half,
+        half + 1.0,
+        largest - 1.0,
+        1.0 - largest,
+        0.5,
+        -0.5,
+        0.499_999_999_999_999_94,
+        -0.0,
+        // These are whole numbers too, but not all of their neighbors are floats.
+        largest + 2.0,
+        -1e300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+    ];
+    // Also by themselves and in pairs, so that the others don't decide how they are stored.
+    let pairs = column
+        .iter()
+        .flat_map(|first| column.map(|second| vec![*first, second]));
+    let single = column.iter().map(|value| vec![*value]);
+    for column in pairs.chain(single).chain([column.to_vec()]) {
+        let encoded = ValueCodec::Decimal.encode(&column);
+        assert_eq!(encoded.len(), ValueCodec::Decimal.encoded_len(&column));
+        let decoded = decode_values(&encoded, column.len()).unwrap();
+        assert_eq!(words(&decoded), words(&column), "{column:?}");
+    }
+}
+
+#[test]
+fn a_few_other_values_do_not_spoil_a_decimal_column() {
+    let mut column: Vec<_> = (0..4_096)
+        .map(|number| f64::from(number % 100) / 10.0)
+        .collect();
+    let without = encode_values(&column).len();
+    for position in [0, 1, 500, 2_000, 4_095] {
+        // Readings that are missing, negative zero, and a number with more places.
+        column[position] = [f64::NAN, -0.0, 0.1 + 0.2, 1.0 / 3.0, 5.123_456_789][position % 5];
+    }
+    let encoded = encode_values(&column);
+    assert_eq!(encoded[0], ValueCodec::Decimal as u8);
+    assert!(encoded.len() <= without + 5 * 10, "{}", encoded.len());
+    let decoded = decode_values(&encoded, column.len()).unwrap();
+    assert_eq!(words(&decoded), words(&column));
 }
 
 #[test]
