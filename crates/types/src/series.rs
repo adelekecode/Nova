@@ -1,6 +1,6 @@
 //! Series identity: a metric name plus a canonical set of labels.
 
-use std::{fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use crate::{InvalidMetricName, MetricName};
 
@@ -246,6 +246,27 @@ impl fmt::Display for SeriesKey {
     }
 }
 
+/// Writes any text as one word: as it is if it only has characters that a metric name can have, and
+/// otherwise in quotes, like the value of a label.
+#[must_use]
+pub fn quote(text: &str) -> Cow<'_, str> {
+    if MetricName::new(text).is_ok() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("\"{}\"", escape(text)))
+    }
+}
+
+/// Reads a word that [`quote`] wrote. Returns `None` if it starts with a quote and isn't written correctly.
+#[must_use]
+pub fn unquote(word: &str) -> Option<String> {
+    let Some(quoted) = word.strip_prefix('"') else {
+        return Some(word.to_owned());
+    };
+    let (text, rest) = parse_value(quoted).ok()?;
+    rest.is_empty().then_some(text)
+}
+
 fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -305,6 +326,25 @@ impl LabelFilter {
     pub const fn requires_value(&self) -> bool {
         !self.is_negated && !self.values.is_empty()
     }
+}
+
+/// What to list. Labels and values include those that a series was described with when it was created, and
+/// conditions can be on them too.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Listed {
+    /// The names of metrics.
+    Metrics,
+    /// The names of labels, of all series or of those that match.
+    Labels(Option<Selector>),
+    /// The values of a label, of all series or of those that match.
+    Values {
+        /// The label's name.
+        label: String,
+        /// Which series to look at.
+        selector: Option<Selector>,
+    },
+    /// Series that match.
+    Series(Selector),
 }
 
 /// Selects the series of one metric that satisfy every matcher.

@@ -281,6 +281,7 @@ fn only_reads(command: &str) -> bool {
             | Command::Query(_)
             | Command::Explain(_)
             | Command::Retention(RetentionCommand::List)
+            | Command::List(_)
             | Command::Info)
     )
 }
@@ -686,6 +687,7 @@ pub mod tests {
             "QUERY cpu 0 9",
             "EXPLAIN QUERY cpu 0 9",
             "RETENTION",
+            "LIST METRICS",
         ] {
             assert!(only_reads(command), "{command}");
         }

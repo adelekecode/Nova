@@ -59,6 +59,10 @@ Server commands:
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
+  LIST METRICS
+  LIST LABELS [<selector>]
+  LIST VALUES <label> [<selector>]
+  LIST SERIES <selector>
   INFO
 
 Files:
@@ -85,6 +89,11 @@ A selector finds every series of a metric, optionally with conditions on labels:
   cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
 
 A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
+
+Lists are in ascending order, and can be read in parts:
+  LIST METRICS LIMIT 100
+  LIST METRICS AFTER cpu.usage LIMIT 100
+Names with spaces or other special characters are in quotes, such as \"room 1\".
 
 Operations, which are applied to each series:
   FIRST <count>

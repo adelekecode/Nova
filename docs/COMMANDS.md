@@ -15,6 +15,10 @@ run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series c
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
+| `LIST METRICS` | [List](#lists) the names of all metrics |
+| `LIST LABELS [<selector>]` | List the labels of all series, or of those that match |
+| `LIST VALUES <label> [<selector>]` | List the values of a label |
+| `LIST SERIES <selector>` | List the series that match |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -52,6 +56,40 @@ A query sees all data as it was at one moment, and writes continue while it runs
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
 [RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+
+## Lists
+
+`LIST` shows which metrics, labels, values, and series exist. Selectors are those of [queries](#queries):
+
+```text
+LIST METRICS
+LIST LABELS cpu.usage
+LIST VALUES host cpu.usage{region="lagos"}
+LIST SERIES cpu.usage
+```
+
+The answer is `LIST`, the number of names, `END` or `MORE`, and the names in ascending order. `MORE` says that the list
+goes on. To read the next part, repeat the command with the last name:
+
+```text
+LIST METRICS LIMIT 2
+LIST 2 MORE cpu.usage disk.free
+LIST METRICS AFTER disk.free LIMIT 2
+LIST 1 END mem.used
+```
+
+Without `LIMIT`, there are up to 1,000 names, and there are never more than `max_query_series`. The name after `AFTER`
+doesn't have to exist.
+
+A name is in quotes if it has spaces or other characters that the name of a metric can't have, such as `"room 1"`. Write
+it in the same way in commands. A series is written as everywhere else.
+
+Labels that were given with [`TS.CREATE`](REDIS.md) are listed, and can be in the selector. So are series that were
+created and have no points yet. `QUERY` only knows the labels in the name of a series. A series whose points have all
+expired can still be listed for some minutes.
+
+A list is read in parts while others write. It always has the names that existed the whole time, and can have or miss
+those that were created or removed meanwhile. [RFC 0011](rfcs/0011-listing-names.md) has the details.
 
 ## Retention
 
@@ -140,7 +178,8 @@ identifier that a client can match on without parsing the human-readable message
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
 | `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
-| `INVALID_NUMBER` | A timestamp or value argument couldn't be parsed |
+| `INVALID_NAME` | A name in quotes isn't written correctly |
+| `INVALID_NUMBER` | A timestamp, value, or count couldn't be parsed |
 | `INVALID_RANGE` | `start` was greater than `end` |
 | `INVALID_MATCHER`, `INVALID_REGEX` | A condition on a label is malformed |
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
@@ -278,6 +317,8 @@ timestamp,value
   `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
 - `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
   `limit` in CSV, where the first row has no selector and is for all other series.
+- `LIST` gives `{"more":false,"names":["cpu","memory"]}` in JSON, and the column `name` in CSV, which doesn't say whether there
+  are more.
 - A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
 - The exit status is 1 if the server refused a command, in every format.
 
@@ -397,7 +438,7 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, and `RETENTION` without a rule are sent once more, since they
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `INFO`, and `RETENTION` without a rule are sent once more, since they
   don't change anything.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with

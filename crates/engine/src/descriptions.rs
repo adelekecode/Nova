@@ -4,15 +4,21 @@
 //! name even while there are no points under it.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    borrow::Borrow,
+    collections::{
+        BTreeMap,
+        Bound::{Excluded, Unbounded},
+        HashMap, HashSet,
+        hash_map::Entry,
+    },
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, Retention,
-    SeriesKey,
+    InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind,
+    MetricName, Retention, Selector, SeriesKey,
 };
 use tracing::warn;
 
@@ -50,7 +56,7 @@ impl Description {
         Ok(())
     }
 
-    fn label(&self, name: &str) -> Option<&str> {
+    pub(crate) fn label(&self, name: &str) -> Option<&str> {
         let mut labels = self.labels.iter();
         labels.find_map(|(found, value)| (found == name).then_some(value.as_str()))
     }
@@ -82,7 +88,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Default)]
 struct State {
     by_series: HashMap<Arc<SeriesKey>, Arc<Description>>,
-    by_label: HashMap<String, HashMap<String, Vec<Arc<SeriesKey>>>>,
+    /// In order, like labels and their values, so that they can be listed in parts. Nothing is ever removed
+    /// from these lists, so a position in one keeps its meaning.
+    by_metric: BTreeMap<MetricName, Vec<Arc<SeriesKey>>>,
+    by_label: BTreeMap<String, BTreeMap<String, Vec<Arc<SeriesKey>>>>,
     /// The shortest limit of any.
     shortest: Retention,
     /// Roughly how much memory all of them use.
@@ -277,9 +286,64 @@ impl Descriptions {
         })
     }
 
+    /// Returns up to `limit` metrics of described series in ascending order, starting after a name.
+    pub fn metrics_after(&self, after: Option<&str>, limit: usize) -> Vec<String> {
+        names_after(&self.read().by_metric, after, limit)
+    }
+
+    /// Returns up to `limit` names of labels of described series, like
+    /// [`metrics_after`](Self::metrics_after).
+    pub fn labels_after(&self, after: Option<&str>, limit: usize) -> Vec<String> {
+        names_after(&self.read().by_label, after, limit)
+    }
+
+    /// Returns up to `limit` values of a label of described series, like
+    /// [`metrics_after`](Self::metrics_after).
+    pub fn values_after(&self, label: &str, after: Option<&str>, limit: usize) -> Vec<String> {
+        let state = self.read();
+        let values = state.by_label.get(label);
+        values.map_or_else(Vec::new, |values| names_after(values, after, limit))
+    }
+
+    /// Returns up to `limit` described series, starting at a position. All that satisfy the selector are at
+    /// some position, next to others.
+    pub fn candidates(
+        &self,
+        selector: &Selector,
+        position: usize,
+        limit: usize,
+    ) -> Vec<Arc<SeriesKey>> {
+        let state = self.read();
+        let mut conditions = selector.matchers.iter();
+        // Always the first of them, so that every position is in the same list.
+        let list = match conditions.find(|matcher| matcher.kind == MatchKind::Equal) {
+            Some(matcher) => {
+                let values = state.by_label.get(&matcher.name);
+                values.and_then(|values| values.get(&matcher.value))
+            }
+            None => state.by_metric.get(&selector.metric),
+        };
+        let following = list.and_then(|list| list.get(position..));
+        let following = following.unwrap_or_default();
+        following[..limit.min(following.len())].to_vec()
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, State> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Returns up to `limit` names in a map after one of them.
+fn names_after<K: Borrow<str> + Ord, V>(
+    names: &BTreeMap<K, V>,
+    after: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
+    let after = after.map_or(Unbounded, Excluded);
+    let following = names.range::<str, _>((after, Unbounded)).take(limit);
+    following
+        .map(|(name, _)| name.borrow().to_owned())
+        .collect()
 }
 
 impl State {
@@ -316,6 +380,8 @@ impl State {
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));
+        let same_metric = self.by_metric.entry(series.metric.clone());
+        same_metric.or_default().push(Arc::clone(&series));
         // The index only knows the labels of series that have points.
         let described = description.labels.iter();
         let described = described.map(|(name, value)| (name.as_str(), value.as_str()));

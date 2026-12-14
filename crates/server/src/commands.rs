@@ -7,7 +7,7 @@ use std::{
 
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
-    Command, ParseError, QueryCommand, RetentionCommand, RetentionList, resp::Reply,
+    Command, ListCommand, ParseError, QueryCommand, RetentionCommand, RetentionList, resp::Reply,
     timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, SeriesKey};
@@ -92,6 +92,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Query(query) => Prepared::Read(Read::Query(query, Answer::Result)),
         Command::Explain(query) => Prepared::Read(Read::Query(query, Answer::Explanation)),
         Command::Retention(command) => Prepared::Read(Read::Retention(command)),
+        Command::List(list) => Prepared::Read(Read::List(list)),
         Command::Ping => Prepared::Read(Read::Ping),
         Command::Info => Prepared::Read(Read::Info),
     })
@@ -122,6 +123,7 @@ pub enum Read {
     },
     Query(QueryCommand, Answer),
     Retention(RetentionCommand),
+    List(ListCommand),
     Info,
 }
 
@@ -143,6 +145,7 @@ pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusa
         }
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Retention(command) => return execute_retention(command, engine).await,
+        Read::List(list) => queries.list(list).await?,
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));

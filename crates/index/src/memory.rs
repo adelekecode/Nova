@@ -1,6 +1,6 @@
 //! Estimating how much memory an index uses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use nova_types::{SeriesId, SeriesKey};
 
@@ -10,6 +10,8 @@ use crate::{SeriesIndex, postings::Postings};
 const ALLOCATION_STEP: usize = 16;
 /// What one more series adds to a posting list, with the unused space of a growing list.
 const POSTING_BYTES: usize = 2 * size_of::<SeriesId>();
+/// Even a tree with one entry has space for about this many.
+const FIRST_TREE_ENTRIES: usize = 7;
 /// The smallest allocation of a posting list.
 const FIRST_POSTING_BYTES: usize = 4 * size_of::<SeriesId>();
 
@@ -32,7 +34,7 @@ impl SeriesIndex {
             .map(|(name, label)| {
                 let values = label.values.iter();
                 entry_bytes(name, &label.series)
-                    + table_bytes(&label.values)
+                    + tree_bytes(&label.values)
                     + values
                         .map(|(value, postings)| entry_bytes(value, postings))
                         .sum::<usize>()
@@ -62,8 +64,9 @@ impl SeriesIndex {
             let value_bytes = if label.is_some_and(|label| label.values.contains_key(value)) {
                 POSTING_BYTES
             } else {
-                let entry = 2 * (size_of::<(String, Postings)>() + 1);
-                entry + allocated(value.len()) + FIRST_POSTING_BYTES
+                tree_entry_bytes::<String, Postings>()
+                    + allocated(value.len())
+                    + FIRST_POSTING_BYTES
             };
             name_bytes + POSTING_BYTES + value_bytes
         });
@@ -78,8 +81,8 @@ impl SeriesIndex {
     fn own_table_bytes(&self) -> usize {
         table_bytes(&self.ids)
             + table_bytes(&self.keys)
-            + table_bytes(&self.metrics)
-            + table_bytes(&self.labels)
+            + tree_bytes(&self.metrics)
+            + tree_bytes(&self.labels)
     }
 }
 
@@ -102,6 +105,20 @@ fn entry_bytes(name: &str, postings: &Postings) -> usize {
 /// Hash tables leave an eighth of their slots empty and keep a byte of metadata for each.
 fn table_bytes<K, V>(table: &HashMap<K, V>) -> usize {
     allocated(table.capacity() * 8 / 7 * (size_of::<(K, V)>() + 1))
+}
+
+/// Nodes of a tree are partly empty, and the nodes above them take a little space too.
+fn tree_bytes<K, V>(tree: &BTreeMap<K, V>) -> usize {
+    let entries = if tree.is_empty() {
+        0
+    } else {
+        tree.len().max(FIRST_TREE_ENTRIES)
+    };
+    entries * tree_entry_bytes::<K, V>()
+}
+
+const fn tree_entry_bytes<K, V>() -> usize {
+    size_of::<(K, V)>() * 8 / 5
 }
 
 const fn allocated(bytes: usize) -> usize {

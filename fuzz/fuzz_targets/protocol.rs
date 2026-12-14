@@ -4,13 +4,13 @@
 
 use libfuzzer_sys::fuzz_target;
 use nova_protocol::{
-    Command, RetentionCommand, parse, parse_result, parse_retention_list, write_result,
-    write_retention_list,
+    Command, RetentionCommand, parse, parse_list, parse_result, parse_retention_list, write_list,
+    write_result, write_retention_list,
 };
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
 /// every line would be rejected at its first word.
-const STARTS: [&str; 9] = [
+const STARTS: [&str; 12] = [
     "",
     "WRITE ",
     "BATCH ",
@@ -20,6 +20,9 @@ const STARTS: [&str; 9] = [
     "QUERY cpu 0 9 AVG ",
     "RETENTION SET ",
     "RETENTION REMOVE ",
+    "LIST ",
+    "LIST VALUES ",
+    "LIST SERIES cpu ",
 ];
 
 fuzz_target!(|line: &str| {
@@ -51,6 +54,12 @@ fuzz_target!(|line: &str| {
             let written = write_result(&result);
             let again = parse_result(&written).expect("a written result can be read");
             assert_eq!(write_result(&again), written);
+        }
+    }
+
+    for start in ["", "LIST 1 END "] {
+        if let Ok(list) = parse_list(&format!("{start}{line}")) {
+            assert_eq!(parse_list(&write_list(&list)), Ok(list));
         }
     }
 

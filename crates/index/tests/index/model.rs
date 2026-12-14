@@ -1,8 +1,8 @@
 //! Compares the index with a model that checks every series one by one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use nova_index::{IndexLimits, Matcher, SeriesIndex};
+use nova_index::{IndexLimits, Matcher, Part, SeriesIndex};
 use nova_types::{LabelSet, MatchKind, MetricName, Selector, SeriesId, SeriesKey};
 use proptest::{
     collection::vec,
@@ -185,7 +185,9 @@ fn check(index: &SeriesIndex, model: &Model, selectors: &[Selector]) {
         let matcher = Matcher::compile(selector.clone()).unwrap();
         assert_eq!(matcher.selector(), selector);
         let found = model.series.iter().filter(|(_, key)| matcher.matches(key));
-        assert_eq!(found.map(|(id, _)| *id).collect::<Vec<_>>(), selected);
+        let (ids, keys): (Vec<SeriesId>, Vec<_>) = found.unzip();
+        assert_eq!(ids, selected);
+        check_candidates(index, &matcher, &keys);
     }
     assert_eq!(index.len(), model.series.len());
     for (id, key) in &model.series {
@@ -194,21 +196,16 @@ fn check(index: &SeriesIndex, model: &Model, selectors: &[Selector]) {
     }
 
     let mut metrics = BTreeMap::<_, usize>::new();
-    let mut names = BTreeMap::<_, BTreeSet<_>>::new();
     let mut values = BTreeMap::<_, BTreeMap<_, usize>>::new();
     for key in model.series.values() {
         *metrics.entry(&key.metric).or_default() += 1;
         for (name, value) in key.labels.iter() {
-            names.entry(&key.metric).or_default().insert(name);
             *values.entry(name).or_default().entry(value).or_default() += 1;
         }
     }
-    assert_eq!(index.series_per_metric(), most_first(metrics));
-    for metric in METRICS {
-        let metric = MetricName::new(*metric).unwrap();
-        let expected = names.remove(&metric).unwrap_or_default();
-        assert_eq!(index.label_names(&metric), expected);
-    }
+    assert_eq!(index.series_per_metric(), most_first(metrics.clone()));
+    assert_eq!(index.metric_count(), metrics.len());
+    check_parts(index, &metrics, &values);
     for name in MATCHED_NAMES {
         let mut expected = most_first(values.get(name).cloned().unwrap_or_default());
         assert_eq!(index.top_label_values(name, usize::MAX), expected);
@@ -217,6 +214,67 @@ fn check(index: &SeriesIndex, model: &Model, selectors: &[Selector]) {
     }
     let counts = values.iter().map(|(name, values)| (*name, values.len()));
     assert_eq!(index.values_per_label(), most_first(counts.collect()));
+}
+
+/// Compares everything that can be listed in parts, for parts of different sizes.
+fn check_parts(
+    index: &SeriesIndex,
+    metrics: &BTreeMap<&MetricName, usize>,
+    values: &BTreeMap<&str, BTreeMap<&str, usize>>,
+) {
+    for limit in [1, 2, 3, 100] {
+        let found = collect(limit, |after| index.metrics_after(after, limit));
+        let expected: Vec<_> = metrics.keys().map(|metric| metric.as_str()).collect();
+        assert_eq!(found, expected);
+
+        let found = collect(limit, |after| index.labels_after(after, limit));
+        assert_eq!(found, values.keys().copied().collect::<Vec<_>>());
+
+        for name in MATCHED_NAMES {
+            let found = collect(limit, |after| index.values_after(name, after, limit));
+            let expected = values.get(name).into_iter().flat_map(BTreeMap::keys);
+            assert_eq!(found, expected.copied().collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Puts the parts of a list together.
+fn collect(limit: usize, part: impl Fn(Option<&str>) -> Part<String, String>) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+        let Part { items, next } = part(after.as_deref());
+        assert!(items.len() <= limit);
+        found.extend(items);
+        if next.is_none() {
+            return found;
+        }
+        assert!(next > after);
+        after = next;
+    }
+}
+
+/// Compares the series that are found in parts with those that satisfy a selector.
+fn check_candidates(index: &SeriesIndex, matcher: &Matcher, selected: &[&SeriesKey]) {
+    for limit in [1, 7, 1000] {
+        let mut found = Vec::new();
+        let mut after = None;
+        loop {
+            let part = index.candidates(matcher.selector(), after, limit);
+            assert!(part.items.len() <= limit);
+            found.extend(part.items);
+            if part.next.is_none() {
+                break;
+            }
+            assert!(part.next > after);
+            after = part.next;
+        }
+        let found = found
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|key| matcher.matches(key));
+        assert_eq!(found.collect::<Vec<_>>(), selected);
+    }
 }
 
 fn most_first<T: Ord>(counts: BTreeMap<T, usize>) -> Vec<(T, usize)> {

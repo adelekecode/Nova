@@ -6,7 +6,7 @@ use std::{
     iter,
 };
 
-use nova_protocol::{parse_result, parse_retention_list};
+use nova_protocol::{parse_list, parse_result, parse_retention_list, write_name};
 
 use crate::data::Answer;
 
@@ -117,6 +117,15 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
                 .map(|(selector, limit)| (selector.to_string(), *limit)),
         );
         return format_rows(&rows.collect::<Vec<_>>());
+    }
+    if let Ok(list) = parse_list(response) {
+        let names = list.names.iter().map(|name| write_name(name) + "\n");
+        let more = match list.names.last() {
+            Some(last) if list.has_more => format!(", more with AFTER {}", write_name(last)),
+            _ => String::new(),
+        };
+        let total = format!("({} names{more})", list.names.len());
+        return names.collect::<String>() + &colorize(output.color, "90", &total);
     }
     if let Some(rest) = response
         .strip_prefix("INFO ")
@@ -247,6 +256,7 @@ mod tests {
                 format!("SERIES {hostile}"),
                 format!("SERIES 1 cpu{{a=\"{hostile}\"}} 1 1 2"),
                 format!("RETENTION 1d 1 cpu{{a=\"{hostile}\"}} 1d"),
+                format!("LIST 1 MORE {hostile}"),
                 format!("INFO version={hostile} {hostile}=1"),
                 format!("EXPLAIN metric={hostile}"),
             ] {
@@ -270,6 +280,24 @@ mod tests {
             format_response(response, plain_output()),
             "(all others)     30d\ncpu{host=\"a b\"}  1d\nmem              forever"
         );
+    }
+
+    #[test]
+    fn lists_names_in_lines() {
+        for (response, expected) in [
+            ("LIST 0 END", "(0 names)"),
+            (
+                r#"LIST 2 END cpu cpu{a="b c"}"#,
+                "cpu\ncpu{a=\"b c\"}\n(2 names)",
+            ),
+            (
+                r#"LIST 2 MORE a "b c""#,
+                "a\n\"b c\"\n(2 names, more with AFTER \"b c\")",
+            ),
+            ("LIST 3 END a", "LIST 3 END a"),
+        ] {
+            assert_eq!(format_response(response, plain_output()), expected);
+        }
     }
 
     #[test]

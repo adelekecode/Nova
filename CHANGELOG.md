@@ -17,6 +17,8 @@ Nova has not had a release yet.
   these and every difference from Redis.
 - Clients can send requests without waiting for the answers to earlier ones. Writes that arrive together wait for
   the disk together, so one connection can write many thousand points per second.
+- `LIST METRICS`, `LIST LABELS`, `LIST VALUES <label>`, and `LIST SERIES <selector>` show what is in a database, including
+  the labels that were given with `TS.CREATE`. Long lists can be read in parts with `AFTER` and `LIMIT`.
 - `QUERY ... FIRST <count>` returns the oldest points of each series.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points

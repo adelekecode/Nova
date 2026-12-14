@@ -5,7 +5,7 @@
 
 use std::fmt::{self, Write as _};
 
-use nova_protocol::{RetentionList, parse_result, parse_retention_list};
+use nova_protocol::{NameList, RetentionList, parse_list, parse_result, parse_retention_list};
 use nova_query::SeriesResult;
 use nova_types::{Point, SeriesKey};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
@@ -24,6 +24,8 @@ pub enum Answer<'a> {
     Fields(Vec<(&'a str, &'a str)>),
     /// How long points are kept.
     Retention(RetentionList),
+    /// What `LIST` found.
+    Names(NameList),
     /// Anything else, such as `OK`.
     Text(&'a str),
 }
@@ -44,6 +46,7 @@ impl<'a> Answer<'a> {
                 .collect::<Option<_>>()
                 .map(Self::Fields),
             "RETENTION" => parse_retention_list(answer).ok().map(Self::Retention),
+            "LIST" => parse_list(answer).ok().map(Self::Names),
             _ => None,
         };
         parsed.unwrap_or(Self::Text(answer))
@@ -78,6 +81,9 @@ impl<'a> Answer<'a> {
                     .collect();
                 let default = list.default.to_string();
                 Ok(json!({"default": default, "rules": rules}).to_string())
+            }
+            Self::Names(list) => {
+                Ok(json!({"more": list.has_more, "names": list.names}).to_string())
             }
             Self::Text(text) => serde_json::to_string(text),
         };
@@ -127,6 +133,12 @@ impl<'a> Answer<'a> {
                 for (selector, limit) in &list.rules {
                     let selector = csv_field(&selector.to_string());
                     write_to(&mut csv, format_args!("\n{selector},{limit}"));
+                }
+            }
+            Self::Names(list) => {
+                csv.push_str("name");
+                for name in &list.names {
+                    write_to(&mut csv, format_args!("\n{}", csv_field(name)));
                 }
             }
             Self::Text(text) => csv = csv_field(text),
@@ -345,6 +357,12 @@ mod tests {
                 r#"{"default":"30d","rules":[{"limit":"1d","selector":"cpu{a=\"1\"}"},{"limit":"forever","selector":"mem"}]}"#,
                 Some("selector,limit\n,30d\n\"cpu{a=\"\"1\"\"}\",1d\nmem,forever"),
             ),
+            (
+                r#"LIST 2 MORE cpu "room 1, left""#,
+                r#"{"more":true,"names":["cpu","room 1, left"]}"#,
+                Some("name\ncpu\n\"room 1, left\""),
+            ),
+            ("LIST 0 END", r#"{"more":false,"names":[]}"#, Some("name")),
             // What this version doesn't know is still passed on.
             ("POINTS 2 1 2", r#""POINTS 2 1 2""#, Some("POINTS 2 1 2")),
             ("INFO hello", r#""INFO hello""#, Some("INFO hello")),

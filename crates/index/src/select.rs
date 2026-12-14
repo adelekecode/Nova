@@ -59,8 +59,12 @@ impl Patterns {
     /// Returns whether a series satisfies all of them.
     #[must_use]
     pub fn matches(&self, key: &SeriesKey) -> bool {
+        self.matches_labels(|name| key.labels.get(name))
+    }
+
+    fn matches_labels<'a>(&self, label: impl Fn(&str) -> Option<&'a str>) -> bool {
         self.0.iter().all(|pattern| {
-            let value = key.labels.get(&pattern.label);
+            let value = label(&pattern.label);
             value.is_some_and(|value| pattern.regex.is_match(value)) == pattern.wanted
         })
     }
@@ -93,8 +97,14 @@ impl Matcher {
     /// Returns whether a series satisfies the selector, as [`SeriesIndex::select`] would.
     #[must_use]
     pub fn matches(&self, key: &SeriesKey) -> bool {
+        self.selector.metric == key.metric && self.matches_labels(|name| key.labels.get(name))
+    }
+
+    /// Returns whether labels satisfy the conditions of the selector, given the value of each by name.
+    #[must_use]
+    pub fn matches_labels<'a>(&self, label: impl Fn(&str) -> Option<&'a str>) -> bool {
         let satisfies = |LabelMatcher { name, kind, value }: &LabelMatcher| {
-            let found = key.labels.get(name);
+            let found = label(name);
             match kind {
                 MatchKind::Equal => found == Some(value),
                 MatchKind::NotEqual => found != Some(value),
@@ -103,9 +113,7 @@ impl Matcher {
                 MatchKind::Regex | MatchKind::NotRegex => true,
             }
         };
-        self.selector.metric == key.metric
-            && self.selector.matchers.iter().all(satisfies)
-            && self.patterns.matches(key)
+        self.selector.matchers.iter().all(satisfies) && self.patterns.matches_labels(label)
     }
 }
 
@@ -135,21 +143,7 @@ impl SeriesIndex {
     /// a lock on the index.
     #[must_use]
     pub fn select_without_patterns(&self, selector: &Selector) -> Vec<SeriesId> {
-        let mut required = vec![ids(self.metrics.get(&selector.metric))];
-        let mut excluded = Vec::new();
-        for LabelMatcher { name, kind, value } in &selector.matchers {
-            let label = self.labels.get(name);
-            let with_label = ids(label.map(|label| &label.series));
-            let with_value = ids(label.and_then(|label| label.values.get(value)));
-            match kind {
-                MatchKind::Equal => required.push(with_value),
-                MatchKind::NotEqual => excluded.push(with_value),
-                MatchKind::Exists => required.push(with_label),
-                MatchKind::Missing => excluded.push(with_label),
-                MatchKind::Regex | MatchKind::NotRegex => {}
-            }
-        }
-
+        let (mut required, excluded) = self.lists(selector);
         required.sort_unstable_by_key(|ids| ids.len());
         let mut required = required.into_iter();
         let mut found = Cow::Borrowed(required.next().unwrap_or_default());
@@ -165,6 +159,26 @@ impl SeriesIndex {
             found.retain(|id| self.keys.contains_key(id));
         }
         found
+    }
+
+    /// Returns the posting lists that every match is in, the first of which is that of the metric, and those
+    /// that no match is in.
+    pub(crate) fn lists(&self, selector: &Selector) -> (Vec<&[SeriesId]>, Vec<&[SeriesId]>) {
+        let mut required = vec![ids(self.metrics.get(&selector.metric))];
+        let mut excluded = Vec::new();
+        for LabelMatcher { name, kind, value } in &selector.matchers {
+            let label = self.labels.get(name);
+            let with_label = ids(label.map(|label| &label.series));
+            let with_value = ids(label.and_then(|label| label.values.get(value)));
+            match kind {
+                MatchKind::Equal => required.push(with_value),
+                MatchKind::NotEqual => excluded.push(with_value),
+                MatchKind::Exists => required.push(with_label),
+                MatchKind::Missing => excluded.push(with_label),
+                MatchKind::Regex | MatchKind::NotRegex => {}
+            }
+        }
+        (required, excluded)
     }
 }
 

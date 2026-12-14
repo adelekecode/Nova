@@ -1,5 +1,6 @@
 //! Nova's intentionally small v0.1 text protocol.
 
+mod list;
 mod login;
 #[cfg(test)]
 mod properties;
@@ -10,6 +11,7 @@ pub mod timeseries;
 
 use std::str::FromStr;
 
+pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, SeriesKey};
 pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
@@ -64,6 +66,8 @@ pub enum Command {
     Explain(QueryCommand),
     /// Show or change how long points are kept.
     Retention(RetentionCommand),
+    /// List metrics, labels, their values, or series.
+    List(ListCommand),
     /// Engine statistics.
     Info,
 }
@@ -92,6 +96,9 @@ pub enum ParseError {
          BY <label>,... or COMBINED"
     )]
     InvalidOperation,
+    /// A name in quotes is malformed.
+    #[error(r#"a name that starts with a quote must end with one, and have \ before every other " and \"#)]
+    InvalidName,
     /// A number could not be parsed.
     #[error("invalid number")]
     InvalidNumber,
@@ -113,6 +120,7 @@ impl ParseError {
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::InvalidMatcher(_) => "INVALID_MATCHER",
             Self::InvalidOperation => "INVALID_OPERATION",
+            Self::InvalidName => "INVALID_NAME",
             Self::InvalidNumber => "INVALID_NUMBER",
             Self::InvalidRetention(_) => "INVALID_RETENTION",
         }
@@ -188,6 +196,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::UnknownCommand),
         },
         "RETENTION" => retention::parse(arguments).map(Command::Retention),
+        "LIST" => list::parse(arguments).map(Command::List),
         _ => Err(ParseError::UnknownCommand),
     }
 }
@@ -220,7 +229,8 @@ fn split_words(mut input: &str) -> Result<Vec<&str>, ParseError> {
 }
 
 /// Splits off the first word. Words are separated by ASCII whitespace, but whitespace between
-/// braces belongs to the word, since label values can contain it.
+/// braces belongs to the word, since label values can contain it. So does whitespace between quotes if
+/// the word starts with one.
 fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
     let input = input.trim_ascii_start();
     let (mut in_labels, mut in_value, mut escaped) = (false, false, false);
@@ -233,6 +243,8 @@ fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
         } else if in_labels {
             in_value = byte == b'"';
             in_labels = byte != b'}';
+        } else if position == 0 && byte == b'"' {
+            in_value = true;
         } else if byte == b'{' {
             in_labels = true;
         } else if byte.is_ascii_whitespace() {

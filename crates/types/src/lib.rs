@@ -3,13 +3,13 @@
 mod retention;
 mod series;
 
-use std::fmt;
+use std::{borrow::Borrow, fmt};
 
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
-    InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet,
+    InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet, Listed,
     MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId,
-    SeriesKey, is_valid_label_name,
+    SeriesKey, is_valid_label_name, quote, unquote,
 };
 
 /// Maximum accepted metric-name length, in bytes.
@@ -59,6 +59,12 @@ impl MetricName {
     /// Returns the metric name as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for MetricName {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }

@@ -9,6 +9,7 @@ pub const COMMANDS: &[&str] = &[
     "QUERY",
     "EXPLAIN",
     "RETENTION",
+    "LIST",
     "INFO",
     "IMPORT",
     "EXPORT",
@@ -46,6 +47,16 @@ const LIVE: &[&str] = &["<selector>", "[<period>]", "[<operation>]"];
 const EXPLAIN: &[&str] = &["QUERY", "<selector>", "<start>", "<end>", "[<operation>]"];
 const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
+
+const LIST: &[&str] = &[
+    "METRICS | LABELS [<selector>] | VALUES <label> [<selector>] | SERIES <selector>",
+    AFTER,
+    LIMIT,
+];
+const LIST_VALUES: &[&str] = &["<label>", "[<selector>]", AFTER, LIMIT];
+const LIST_SERIES: &[&str] = &["<selector>", AFTER, LIMIT];
+const AFTER: &str = "[AFTER <name>]";
+const LIMIT: &str = "[LIMIT <count>]";
 
 /// What can follow the beginning of a command.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -133,6 +144,7 @@ pub fn following(words: &[&str]) -> Following {
             [_, _, _, _, ..] => Following::default(),
             _ => Following::arguments(&EXPORT[arguments.len()..]),
         },
+        "LIST" => list(arguments),
         _ => Following::default(),
     }
 }
@@ -158,6 +170,48 @@ fn retention(arguments: &[&str]) -> Following {
             ..positional(&["<selector>", "<limit>"], arguments)
         },
         "REMOVE" => positional(&["<selector>"], arguments),
+        _ => Following::default(),
+    }
+}
+
+fn list(arguments: &[&str]) -> Following {
+    let Some((what, arguments)) = arguments.split_first() else {
+        return Following {
+            keywords: &["METRICS", "LABELS", "VALUES", "SERIES"],
+            arguments: LIST,
+        };
+    };
+    let (expected, needed) = match what.to_ascii_uppercase().as_str() {
+        "METRICS" => (&LIST_VALUES[2..], 0),
+        "LABELS" => (&LIST_VALUES[1..], 0),
+        "VALUES" => (LIST_VALUES, 1),
+        "SERIES" => (LIST_SERIES, 1),
+        _ => return Following::default(),
+    };
+    let is = |word: &str, keyword| word.eq_ignore_ascii_case(keyword);
+    let mut rest = arguments.iter().skip(needed);
+    let options = rest.position(|word| is(word, "AFTER") || is(word, "LIMIT"));
+    let Some(options) = options else {
+        return if arguments.len() > expected.len() - 2 {
+            Following::default()
+        } else {
+            Following {
+                keywords: if arguments.len() < needed {
+                    &[]
+                } else {
+                    &["AFTER", "LIMIT"]
+                },
+                ..positional(expected, arguments)
+            }
+        };
+    };
+    match arguments[needed + options..] {
+        [after] if is(after, "AFTER") => Following::arguments(&["<name>", LIMIT]),
+        [after, _] if is(after, "AFTER") => Following {
+            keywords: &["LIMIT"],
+            arguments: &[LIMIT],
+        },
+        [limit] | [_, _, limit] if is(limit, "LIMIT") => Following::arguments(&["<count>"]),
         _ => Following::default(),
     }
 }
@@ -232,7 +286,7 @@ pub struct Beginning<'a> {
 }
 
 /// Splits into words like the server does: whitespace between braces doesn't separate them, since
-/// values of labels can contain it.
+/// values of labels can contain it, nor between quotes at the start of a word.
 pub fn split(input: &str) -> Beginning<'_> {
     let mut words = Vec::new();
     let mut start = 0;
@@ -246,6 +300,8 @@ pub fn split(input: &str) -> Beginning<'_> {
         } else if in_labels {
             in_value = byte == b'"';
             in_labels = byte != b'}';
+        } else if position == start && byte == b'"' {
+            in_value = true;
         } else if byte == b'{' {
             in_labels = true;
         } else if byte.is_ascii_whitespace() {
@@ -328,6 +384,31 @@ mod tests {
             ("TOP", ""),
             ("LATENCY", "[<period>]"),
             ("LATENCY 5m", ""),
+            (
+                "LIST",
+                "METRICS | LABELS [<selector>] | VALUES <label> [<selector>] | SERIES <selector> \
+                 [AFTER <name>] [LIMIT <count>]",
+            ),
+            ("LIST metrics", "[AFTER <name>] [LIMIT <count>]"),
+            ("LIST METRICS cpu", ""),
+            ("LIST LABELS", "[<selector>] [AFTER <name>] [LIMIT <count>]"),
+            ("LIST LABELS cpu", "[AFTER <name>] [LIMIT <count>]"),
+            (
+                "LIST VALUES",
+                "<label> [<selector>] [AFTER <name>] [LIMIT <count>]",
+            ),
+            (
+                "LIST VALUES limit",
+                "[<selector>] [AFTER <name>] [LIMIT <count>]",
+            ),
+            ("LIST VALUES host cpu after", "<name> [LIMIT <count>]"),
+            ("LIST VALUES host AFTER a", "[LIMIT <count>]"),
+            ("LIST VALUES host AFTER a LIMIT", "<count>"),
+            ("LIST VALUES host AFTER a LIMIT 1", ""),
+            ("LIST SERIES", "<selector> [AFTER <name>] [LIMIT <count>]"),
+            ("LIST SERIES cpu LIMIT", "<count>"),
+            ("LIST SERIES cpu LIMIT 1", ""),
+            ("LIST THINGS", ""),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
@@ -387,6 +468,10 @@ mod tests {
             "RETENTION",
             "RETENTION SET cpu FOREVER",
             "RETENTION REMOVE cpu",
+            "LIST METRICS",
+            "LIST LABELS LIMIT 5",
+            "LIST VALUES host cpu AFTER a LIMIT 5",
+            "LIST SERIES cpu AFTER cpu",
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }
@@ -417,6 +502,10 @@ mod tests {
         );
         assert_eq!(beginning.current, "1");
         assert!(!beginning.in_labels);
+
+        let beginning = split(r#"LIST VALUES "a { \" b" cpu"#);
+        assert_eq!(beginning.words, ["LIST", "VALUES", r#""a { \" b""#]);
+        assert_eq!(beginning.current, "cpu");
 
         assert_eq!(split("PING ").current, "");
         for open in ["RANGE cpu{", r#"RANGE cpu{host="a b"#] {

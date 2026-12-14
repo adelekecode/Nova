@@ -3,13 +3,17 @@
 //! A query can take long and use much memory. Limiting how many run at once bounds their total use
 //! of both, and leaves processor time for writes. Others wait their turn.
 
-use std::{sync::Arc, time::Instant};
+use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
-use nova_protocol::{QueryCommand, write_result};
+use nova_engine::Names;
+use nova_protocol::{ListCommand, NameList, QueryCommand, write_list, write_result};
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
 use tokio::{sync::Semaphore, task, time::timeout};
 
 use crate::{Monitor, SharedEngine, commands::Refusal};
+
+/// How many names to list if the client didn't say.
+const DEFAULT_LIST_LIMIT: usize = 1_000;
 
 /// What to answer to a query.
 #[derive(Clone, Copy)]
@@ -54,6 +58,28 @@ impl Queries {
                 Answer::Result => write_result(&result.series),
                 Answer::Explanation => explain(&result, started),
             })
+        })
+        .await
+    }
+
+    /// Returns the response to a request for a list. Dropping the future stops the work.
+    pub async fn list(&self, command: ListCommand) -> Result<String, Refusal> {
+        self.run(move |runner| {
+            let ListCommand {
+                listed,
+                after,
+                limit,
+            } = command;
+            let limit = limit.map_or(DEFAULT_LIST_LIMIT, NonZeroUsize::get);
+            let limit = limit.min(runner.limits.max_series.max(1));
+            let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+            let after = after.as_deref();
+            let found = runner
+                .engine
+                .list(&listed, after, limit, limits, cancellation);
+            let Names { names, has_more } =
+                found.map_err(|error| Refusal::new(error.code(), error))?;
+            Ok(write_list(&NameList { names, has_more }))
         })
         .await
     }
