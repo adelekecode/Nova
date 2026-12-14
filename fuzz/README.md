@@ -18,7 +18,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 
 ```bash
 rustup toolchain install nightly
-cargo install cargo-fuzz --locked
+cargo +nightly install cargo-fuzz --locked
 
 # From the repository root. Stops after a minute, or at the first failure.
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
