@@ -328,9 +328,9 @@ listen in line 3 of nova.toml must be a host and a port, such as 127.0.0.1:7422
 \"max_conections\" in line 5 of nova.toml is not a setting. Did you mean max_connections?
 NOVA_DATA_DIR must be a path
 NOVA_DURABILITY must be always, group, or unsafe
-NOVA_MAX_SERIES must be a whole number
+NOVA_MAX_SERIES must be a whole number of at least 1
 --retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y
---max-memory-bytes must be a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB
+--max-memory-bytes must be a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB
 --max-unsynced-ms must be a whole number of at least 1
 max_connections in line 1 of nova.toml must be a whole number of at least 1
 NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB";
@@ -340,6 +340,30 @@ NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: K
         .split(' ')
         .map(|word| word.rsplit('/').next().unwrap());
     assert_eq!(words.collect::<Vec<_>>().join(" "), expected);
+}
+
+/// Many programs take 0 for "no limit", but Nova would refuse everything. Those that are left out have a use
+/// for it: expired points are deleted without a delay, the disk isn't watched, and idle clients make room for
+/// others at once.
+#[test]
+fn zero_is_only_accepted_where_it_has_a_meaning() {
+    let settings = settings();
+    let numbers = settings
+        .iter()
+        .filter(|setting| matches!(setting.field.kind(), Kind::Number));
+    let accepted = numbers.filter(|setting| {
+        let file = format!("{} = 0", setting.name);
+        load(Some(&file), &[], &[]).is_ok()
+    });
+    assert_eq!(
+        accepted.map(|setting| setting.name).collect::<Vec<_>>(),
+        [
+            "expiry_delay_ms",
+            "warn_free_disk_bytes",
+            "min_free_disk_bytes",
+            "client_idle_timeout_ms"
+        ]
+    );
 }
 
 /// What an option replaces can be out of range, but must still be a number.
@@ -405,12 +429,15 @@ fn probable_mistakes_are_reported() {
     assert_eq!(warnings(&others, &[]), [""; 0]);
     assert_eq!(
         warnings(
-            &[("NOVA_PASWORD", "hunter2"), ("NOVA_MAX_SERIES", "0")],
-            &["--query-timeout-ms", "0"]
+            &[
+                ("NOVA_PASWORD", "hunter2"),
+                ("NOVA_MAX_MEMORY_BYTES", "1MiB")
+            ],
+            &["--client-idle-timeout-ms", "0"]
         ),
         [
-            "NOVA_MAX_SERIES is very low: writes to new series are refused",
-            "--query-timeout-ms is very low: every query that finds something is refused",
+            "--client-idle-timeout-ms is very low: clients with a slow connection can lose it",
+            "NOVA_MAX_MEMORY_BYTES is very low: writes can be refused because there is no room for them",
             "the environment variable NOVA_PASWORD has no effect, because there is no such setting",
         ]
     );

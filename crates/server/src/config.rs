@@ -157,19 +157,19 @@ fn settings() -> Vec<Setting> {
             "Maximum number of series. Writes that would create more are refused",
             |config| &mut config.engine.limits.series.series,
         )
-        .unwise_below(1, "writes to new series are refused"),
+        .at_least(1),
         setting(
             "max_series_per_metric",
             "Maximum number of series with the same metric name",
             |config| &mut config.engine.limits.series.series_per_metric,
         )
-        .unwise_below(1, "writes to new series are refused"),
+        .at_least(1),
         setting(
             "max_values_per_label",
             "Maximum number of distinct values of one label name",
             |config| &mut config.engine.limits.series.values_per_label,
         )
-        .unwise_below(1, "writes to new series with labels are refused"),
+        .at_least(1),
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
@@ -177,12 +177,14 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.limits.memory.total_bytes,
         )
         .in_bytes()
+        .at_least(1)
         .unwise_below(16 << 20, "writes can be refused because there is no room for them"),
         setting(
             "max_segment_points",
             "Points after which a memory segment moves to disk",
             |config| &mut config.engine.limits.memory.segment_points,
         )
+        .at_least(1)
         .unwise_below(1_000, "this makes many small files"),
         setting(
             "max_segment_bytes",
@@ -190,49 +192,48 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.limits.memory.segment_bytes,
         )
         .in_bytes()
+        .at_least(1)
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait",
             |config| &mut config.limits.max_concurrent_queries,
         )
-        .unwise_below(1, "one query runs at once anyway"),
+        .at_least(1),
         setting(
             "max_query_series",
             "Maximum number of series one query can select",
             |config| &mut config.limits.query.max_series,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_scanned_points",
             "Maximum number of points one query can read",
             |config| &mut config.limits.query.max_points_scanned,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_result_points",
             "Maximum number of points one query can return",
             |config| &mut config.limits.query.max_result_points,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "max_query_memory_bytes",
             "Approximate bytes of memory one query can use",
             |config| &mut config.limits.query.max_memory_bytes,
         )
         .in_bytes()
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting(
             "query_timeout_ms",
             "Maximum time one query can run, and the maximum time it can wait to start, in milliseconds",
             |config| &mut config.limits.query.timeout,
         )
-        .unwise_below(1, NO_QUERIES),
+        .at_least(1),
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
 }
-
-const NO_QUERIES: &str = "every query that finds something is refused";
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.

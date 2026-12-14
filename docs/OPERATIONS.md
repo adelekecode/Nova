@@ -289,18 +289,18 @@ the directory, or write `./~/` to use it.
 | `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
 | `max_request_bytes` | `256KiB` | a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
-| `max_series` | `1000000` | a whole number | Maximum number of series. Writes that would create more are refused |
-| `max_series_per_metric` | `100000` | a whole number | Maximum number of series with the same metric name |
-| `max_values_per_label` | `100000` | a whole number | Maximum number of distinct values of one label name |
-| `max_memory_bytes` | `1GiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached |
-| `max_segment_points` | `1000000` | a whole number | Points after which a memory segment moves to disk |
-| `max_segment_bytes` | `64MiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
-| `max_concurrent_queries` | `4` | a whole number | Maximum number of queries that run at once. Others wait |
-| `max_query_series` | `10000` | a whole number | Maximum number of series one query can select |
-| `max_query_scanned_points` | `50000000` | a whole number | Maximum number of points one query can read |
-| `max_query_result_points` | `1000000` | a whole number | Maximum number of points one query can return |
-| `max_query_memory_bytes` | `256MiB` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use |
-| `query_timeout_ms` | `30000` | a whole number | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
+| `max_series` | `1000000` | a whole number of at least 1 | Maximum number of series. Writes that would create more are refused |
+| `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
+| `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
+| `max_memory_bytes` | `1GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached |
+| `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
+| `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
+| `max_concurrent_queries` | `4` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait |
+| `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
+| `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
+| `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
+| `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use |
+| `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.
@@ -309,8 +309,12 @@ the directory, or write `./~/` to use it.
 
 - A value that can't work stops the server before it opens the database. The error names every such setting, where it
   is set, and what it can be. Names that don't exist stop it too, if they are in the file or in an option.
-- The log has a warning for numbers that are so low that they probably aren't meant, such as 0 for `max_series`, and
-  for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
+- 0 doesn't mean that there is no limit, as it does in some programs. It is only accepted where it has a use: with 0 for
+  `expiry_delay_ms`, expired points are deleted without a delay. `warn_free_disk_bytes` and
+  `min_free_disk_bytes` turn off the warning and the limit with 0. With 0 for `client_idle_timeout_ms`, a client that waits
+  can lose its connection to another at once.
+- The log has a warning for numbers that are so low that they probably aren't meant, such as `1MiB` for
+  `max_memory_bytes`, and for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
 - Neither shows the value of an environment variable, because it could be a password.
 
 Check the settings without starting the server, for example before you restart it with a new file:

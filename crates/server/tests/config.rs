@@ -45,7 +45,7 @@ fn settings_that_cannot_work_stop_the_server() {
         "{text}"
     );
     assert!(
-        text.contains("NOVA_MAX_SERIES must be a whole number"),
+        text.contains("NOVA_MAX_SERIES must be a whole number of at least 1"),
         "{text}"
     );
     assert!(!text.contains("hunter2"), "{text}");
@@ -85,9 +85,12 @@ fn settings_can_be_checked_without_starting() {
     let good = "The settings are valid.\n";
     assert_eq!(check("max_series = 5", &[]), (Some(0), good.to_owned()));
 
-    let (code, text) = check("max_series = 0", &[("NOVA_MAX_SERIE", "hunter2")]);
+    let (code, text) = check("max_segment_points = 1", &[("NOVA_MAX_SERIE", "hunter2")]);
     assert_eq!(code, Some(0));
-    assert!(text.contains("warning: max_series in line 1 of "), "{text}");
+    assert!(
+        text.contains("warning: max_segment_points in line 1 of "),
+        "{text}"
+    );
     assert!(
         text.contains("warning: the environment variable NOVA_MAX_SERIE has no effect"),
         "{text}"
