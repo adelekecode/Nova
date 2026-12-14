@@ -28,6 +28,7 @@ Copy [the template](template.md) to the next number.
 - [0011: Seeing what a database contains](0011-listing-names.md)
 - [0012: Full and slow disks](0012-full-and-slow-disks.md)
 - [0015: Write and query over HTTP](0015-http.md)
+- [0016: Longer names and labels](0016-longer-names-and-labels.md)
 - [0017: Receive data from Prometheus](0017-receive-data-from-prometheus.md)
 - [0018: Answer PromQL queries](0018-promql.md)
 - [0019: Rollups](0019-rollups.md)
