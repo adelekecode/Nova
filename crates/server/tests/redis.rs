@@ -330,3 +330,74 @@ async fn many_points_can_be_written_at_once() {
     expect(&mut stream, &command(&words), &expected).await;
     assert_eq!(server.engine.status().points, POINTS);
 }
+
+/// Most clients send a whole pipeline before they read the first answer.
+#[tokio::test]
+async fn answers_can_be_read_after_everything_was_sent() {
+    const REQUESTS: usize = 200_000;
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let message = "x".repeat(40);
+    let request = command(&["PING", &message]).repeat(REQUESTS);
+    timeout(
+        Duration::from_secs(60),
+        stream.write_all(request.as_bytes()),
+    )
+    .await
+    .expect("the server takes everything")
+    .unwrap();
+    let expected = format!("$40\r\n{message}\r\n").repeat(REQUESTS);
+    expect(&mut stream, "", &expected).await;
+    // Also by a client that says that it won't send more.
+    let mut stream = server.connect().await;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut answers = String::new();
+    stream.read_to_string(&mut answers).await.unwrap();
+    assert!(answers == expected);
+}
+
+#[tokio::test]
+async fn series_of_a_pipeline_are_created_together() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let mut requests = String::new();
+    let mut expected = String::new();
+    let mut add = |words: &str, answer: &str| {
+        requests.push_str(&command(&words.split(' ').collect::<Vec<_>>()));
+        expected.push_str(answer);
+    };
+    for index in 0..2000 {
+        add(
+            &format!("TS.ADD s{index} 1 {index} LABELS room hall"),
+            ":1\r\n",
+        );
+    }
+    let exists = "-ERR TSDB: key already exists\r\n";
+    for (words, answer) in [
+        // Whatever comes before a command has happened when it is carried out.
+        ("TS.ADD s0 2 5", ":2\r\n"),
+        ("TS.CREATE s0", exists),
+        ("TS.CREATE a LABELS room hall", "+OK\r\n"),
+        ("TS.CREATE a", exists),
+        ("TS.ADD b 1 1", ":1\r\n"),
+        ("TS.CREATE b LABELS room hall", exists),
+        (
+            "TS.CREATE c LABELS room hall room roof",
+            "-INVALID_LABELS duplicate label name\r\n",
+        ),
+        ("TS.ADD s0 2 6 LABELS room roof", ":2\r\n"),
+        ("TS.CREATE d", "+OK\r\n"),
+        ("TS.ADD d 3 7", ":3\r\n"),
+        ("TS.CREATE e", "+OK\r\n"),
+        ("WRITE e 4 8", "+OK\r\n"),
+        ("TS.GET s0", "*2\r\n:2\r\n+6\r\n"),
+        ("TS.GET d", "*2\r\n:3\r\n+7\r\n"),
+        ("TS.GET e", "*2\r\n:4\r\n+8\r\n"),
+        ("TS.MGET FILTER room=roof", "*0\r\n"),
+    ] {
+        add(words, answer);
+    }
+    expect(&mut stream, &requests, &expected).await;
+    assert_eq!(server.engine.status().points, 2004);
+}

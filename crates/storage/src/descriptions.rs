@@ -1,10 +1,10 @@
 //! The file of what clients said about series, such as their labels.
 //!
-//! After the header, every description is a record of its own: the length of its body as a `u32`, the
-//! checksum of the body, and the body. Records are only ever added, and each is durable before the next
-//! one is written. So if the last one is incomplete, it was never acknowledged.
+//! After the header, there are records: the length of the body as a `u32`, the checksum of the body, and the
+//! body. Records are only ever added, and each is durable before the next one is written. So if the last
+//! one is incomplete, it was never acknowledged.
 //!
-//! A body holds one byte that tells whether there is a retention, the retention in milliseconds as a
+//! A body holds one or more descriptions, which are stored together. Each has one byte that tells whether there is a retention, the retention in milliseconds as a
 //! `u64`, the series, and the number of labels as a `u32` followed by their names and values. Text is
 //! stored as its length as a `u32` and its bytes.
 
@@ -26,7 +26,7 @@ const VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 8;
 /// Shortest body, with an empty name and no labels.
 const MIN_BODY_BYTES: usize = 17;
-const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// What a client said about one series. Whether it makes sense is up to the caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,15 +94,22 @@ impl DescriptionFile {
         Ok((file, descriptions, cut))
     }
 
-    /// Adds a description, which is durable when this returns.
+    /// Adds as many of the descriptions as can be stored together, starting with the first, and returns how
+    /// many. They are durable when this returns.
     ///
     /// # Errors
     ///
-    /// Returns an error if it is too long or can't be written. It is then removed again. If that fails
-    /// too, it may be found after a restart, and nothing else is added before it is removed.
-    pub fn add(&mut self, description: &StoredDescription) -> Result<(), StorageError> {
-        let record =
-            encode(description).ok_or(StorageError::InvalidInput("the description is too long"))?;
+    /// Returns an error if the first is too long or they can't be written. None of them is stored then. If
+    /// removing what was written fails too, all of them may be found after a restart, and nothing else is
+    /// added before they are removed.
+    pub fn add(&mut self, descriptions: &[StoredDescription]) -> Result<usize, StorageError> {
+        let (record, count) = encode(descriptions);
+        if count == 0 {
+            if descriptions.is_empty() {
+                return Ok(0);
+            }
+            return Err(StorageError::InvalidInput("the description is too long"));
+        }
         if self.output.is_none() {
             let mut file = UnpublishedFile::create(self.path.clone())?;
             file.write(&format::header(MAGIC, VERSION))?;
@@ -133,7 +140,7 @@ impl DescriptionFile {
         }
         self.is_uncertain = false;
         output.length += record.len() as u64;
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -145,28 +152,42 @@ impl Output {
     }
 }
 
-fn encode(description: &StoredDescription) -> Option<Vec<u8>> {
-    let mut body = vec![u8::from(description.retention_ms.is_some())];
-    body.extend_from_slice(&description.retention_ms.unwrap_or_default().to_le_bytes());
-    let add_text = |text: &str, body: &mut Vec<u8>| {
-        body.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
-        body.extend_from_slice(text.as_bytes());
+/// Returns a record with as many of the descriptions as fit, and how many these are.
+fn encode(descriptions: &[StoredDescription]) -> (Vec<u8>, usize) {
+    let mut record = vec![0; RECORD_HEADER_BYTES];
+    let mut count = 0;
+    for description in descriptions {
+        let length = record.len();
+        let is_complete = encode_one(description, &mut record).is_some();
+        if !is_complete || record.len() > RECORD_HEADER_BYTES + MAX_BODY_BYTES {
+            record.truncate(length);
+            break;
+        }
+        count += 1;
+    }
+    let (header, body) = record.split_at_mut(RECORD_HEADER_BYTES);
+    let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    header[..4].copy_from_slice(&length.to_le_bytes());
+    header[4..].copy_from_slice(&crc32fast::hash(body).to_le_bytes());
+    (record, count)
+}
+
+fn encode_one(description: &StoredDescription, output: &mut Vec<u8>) -> Option<()> {
+    output.push(u8::from(description.retention_ms.is_some()));
+    output.extend_from_slice(&description.retention_ms.unwrap_or_default().to_le_bytes());
+    let add_text = |text: &str, output: &mut Vec<u8>| {
+        output.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
+        output.extend_from_slice(text.as_bytes());
         Some(())
     };
-    add_text(&description.series, &mut body)?;
+    add_text(&description.series, output)?;
     let labels = u32::try_from(description.labels.len()).ok()?;
-    body.extend_from_slice(&labels.to_le_bytes());
+    output.extend_from_slice(&labels.to_le_bytes());
     for (name, value) in &description.labels {
-        add_text(name, &mut body)?;
-        add_text(value, &mut body)?;
+        add_text(name, output)?;
+        add_text(value, output)?;
     }
-    if body.len() > MAX_BODY_BYTES {
-        return None;
-    }
-    let mut record = u32::try_from(body.len()).ok()?.to_le_bytes().to_vec();
-    record.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
-    record.extend_from_slice(&body);
-    Some(record)
+    Some(())
 }
 
 /// Returns the descriptions, and how many bytes of the file are valid.
@@ -188,7 +209,10 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<(Vec<StoredDescription>, usize), 
             }
             break;
         };
-        descriptions.push(decode_body(body).map_err(damaged)?);
+        let mut reader = ByteReader::new(body);
+        while !reader.is_empty() {
+            descriptions.push(decode_one(&mut reader).map_err(damaged)?);
+        }
         position += RECORD_HEADER_BYTES + body.len();
     }
     Ok((descriptions, position))
@@ -206,8 +230,7 @@ fn read_record(bytes: &[u8]) -> Option<&[u8]> {
     (crc32fast::hash(body) == checksum).then_some(body)
 }
 
-fn decode_body(body: &[u8]) -> Result<StoredDescription, &'static str> {
-    let mut reader = ByteReader::new(body);
+fn decode_one(reader: &mut ByteReader) -> Result<StoredDescription, &'static str> {
     let [has_retention] = reader.array()?;
     let retention_ms = reader.u64()?;
     let retention_ms = match has_retention {
@@ -215,13 +238,10 @@ fn decode_body(body: &[u8]) -> Result<StoredDescription, &'static str> {
         1 => Some(retention_ms),
         _ => return Err("a description has an unknown kind of retention"),
     };
-    let series = text(&mut reader)?;
+    let series = text(reader)?;
     let mut labels = Vec::new();
     for _ in 0..reader.u32()? {
-        labels.push((text(&mut reader)?, text(&mut reader)?));
-    }
-    if !reader.is_empty() {
-        return Err("a description has more than it should");
+        labels.push((text(reader)?, text(reader)?));
     }
     Ok(StoredDescription {
         series,
@@ -242,7 +262,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{DescriptionFile, FILE_NAME, MAX_BODY_BYTES, StoredDescription};
+    use super::{DescriptionFile, FILE_NAME, HEADER_BYTES, MAX_BODY_BYTES, StoredDescription};
     use crate::StorageError;
 
     fn describe(
@@ -277,17 +297,42 @@ mod tests {
         let directory = tempdir().unwrap();
         for description in some() {
             let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
-            file.add(&description).unwrap();
+            assert_eq!(file.add(&[description]).unwrap(), 1);
         }
         assert_eq!(load(directory.path()).unwrap(), (some().to_vec(), 0));
         let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
         let long = describe(&"x".repeat(MAX_BODY_BYTES), None, &[]);
         assert!(matches!(
-            file.add(&long),
+            file.add(&[long]),
             Err(StorageError::InvalidInput(_))
         ));
-        file.add(&describe("c", None, &[])).unwrap();
+        file.add(&[describe("c", None, &[])]).unwrap();
         assert_eq!(load(directory.path()).unwrap().0.len(), 4);
+    }
+
+    #[test]
+    fn descriptions_are_stored_together() {
+        let directory = tempdir().unwrap();
+        let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
+        assert_eq!(file.add(&[]).unwrap(), 0);
+        assert_eq!(file.add(&some()).unwrap(), 3);
+        let path = directory.path().join(FILE_NAME);
+        let intact = fs::read(&path).unwrap();
+        assert_eq!(load(directory.path()).unwrap(), (some().to_vec(), 0));
+
+        // All of them are stored or none.
+        let end = intact.len() - 1;
+        fs::write(&path, &intact[..end]).unwrap();
+        let cut = (end - HEADER_BYTES) as u64;
+        assert_eq!(load(directory.path()).unwrap(), (Vec::new(), cut));
+
+        // Those that don't fit are left for the next time.
+        let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
+        let many = vec![describe(&"x".repeat(MAX_BODY_BYTES / 3), None, &[]); 5];
+        assert_eq!(file.add(&many).unwrap(), 2);
+        assert_eq!(file.add(&many[2..]).unwrap(), 2);
+        assert_eq!(file.add(&many[4..]).unwrap(), 1);
+        assert_eq!(load(directory.path()).unwrap(), (many, 0));
     }
 
     /// The format is part of the database, so it can't change without a new version.
@@ -297,7 +342,7 @@ mod tests {
         assert_eq!(load(directory.path()).unwrap(), (Vec::new(), 0));
         assert!(!directory.path().join(FILE_NAME).exists());
         let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
-        file.add(&some()[2]).unwrap();
+        file.add(&some()[2..=2]).unwrap();
         let bytes = fs::read(directory.path().join(FILE_NAME)).unwrap();
         assert_eq!(&bytes[..8], b"NVDS\x01\0\0\0");
         assert_eq!(&bytes[12..16], b"\x1c\0\0\0");
@@ -314,7 +359,7 @@ mod tests {
         let mut ends = Vec::new();
         let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
         for description in some() {
-            file.add(&description).unwrap();
+            assert_eq!(file.add(&[description]).unwrap(), 1);
             ends.push(usize::try_from(fs::metadata(&path).unwrap().len()).unwrap());
         }
         let intact = fs::read(&path).unwrap();
@@ -358,9 +403,9 @@ mod tests {
         // The file can't be created.
         let blocker = directory.path().join(format!("{FILE_NAME}.tmp"));
         fs::create_dir(&blocker).unwrap();
-        assert!(file.add(&some()[0]).is_err());
+        assert!(file.add(&some()[0..=0]).is_err());
         fs::remove_dir(&blocker).unwrap();
-        file.add(&some()[0]).unwrap();
+        file.add(&some()[0..=0]).unwrap();
 
         // As if writing had failed halfway, and removing that too.
         let path = directory.path().join(FILE_NAME);
@@ -368,7 +413,7 @@ mod tests {
         bytes.extend_from_slice(b"\x1c\0\0");
         fs::write(&path, &bytes).unwrap();
         file.is_uncertain = true;
-        file.add(&some()[1]).unwrap();
+        file.add(&some()[1..=1]).unwrap();
         assert_eq!(load(directory.path()).unwrap(), (some()[..2].to_vec(), 0));
     }
 }

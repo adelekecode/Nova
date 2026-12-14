@@ -498,7 +498,7 @@ async fn queries_select_and_aggregate_series() {
             "SERIES 0",
             "SERIES 0",
             "ERR INVALID_RANGE range start must be less than or equal to range end",
-            "ERR INVALID_LAST the number of last points must be at least 1",
+            "ERR INVALID_LAST the number of points must be at least 1",
             "ERR INVALID_BUCKET bucket width must be at least 1 millisecond",
             r#"ERR INVALID_GROUPING invalid or repeated label name in grouping: "az""#,
             "ERR INVALID_OPERATION expected FIRST <count>, LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",

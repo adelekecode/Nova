@@ -74,6 +74,7 @@ A selector finds every series of a metric, optionally with conditions on labels:
 A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
 
 Operations, which are applied to each series:
+  FIRST <count>
   LAST <count>
   MIN | MAX | SUM | COUNT | AVG | RATE
       [EVERY <ms>]                     One result per period

@@ -48,8 +48,20 @@ pub struct Writes {
     pub answer: WriteAnswer,
 }
 
+impl Writes {
+    /// Returns an answer that takes its turn after those of earlier writes.
+    pub const fn known(answer: Result<Reply, Refusal>) -> Self {
+        Self {
+            parts: Vec::new(),
+            answer: WriteAnswer::Known(answer),
+        }
+    }
+}
+
 /// What to answer once all parts are stored.
 pub enum WriteAnswer {
+    /// Nothing was left to store.
+    Known(Result<Reply, Refusal>),
     Ok,
     Timestamp(i64),
     /// One answer for each point. Every part covers the given number of those that aren't errors yet.
@@ -163,6 +175,7 @@ impl WriteAnswer {
     /// Returns the answer, given what became of each part.
     pub fn finish(self, parts: Vec<Result<(), Refusal>>) -> Result<Reply, Refusal> {
         let (answers, sizes) = match self {
+            Self::Known(answer) => return answer,
             Self::Ok => {
                 return parts
                     .into_iter()
@@ -188,30 +201,24 @@ impl WriteAnswer {
     }
 }
 
-/// Creates a series. It isn't an error if it exists, unless `must_be_new`.
+/// Creates series, and returns what became of each.
 pub async fn create(
     engine: &SharedEngine,
-    series: SeriesKey,
-    options: CreateOptions,
-    must_be_new: bool,
-) -> Result<(), Refusal> {
-    if !must_be_new && engine.has_series(&series) {
-        return Ok(());
-    }
+    series: Vec<(SeriesKey, CreateOptions)>,
+) -> Vec<Result<(), EngineError>> {
     let engine = Arc::clone(engine);
-    let description = Description {
-        retention: options.retention,
-        labels: options.labels,
-    };
+    let series = series.into_iter().map(|(series, options)| {
+        let description = Description {
+            retention: options.retention,
+            labels: options.labels,
+        };
+        (series, description)
+    });
+    let series = series.collect();
     // This blocks on the disk.
-    let created = task::spawn_blocking(move || engine.create_series(series, description))
+    task::spawn_blocking(move || engine.create_many_series(series))
         .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-    match created {
-        Err(EngineError::SeriesExists) if !must_be_new => Ok(()),
-        Err(EngineError::SeriesExists) => Err(Refusal::new("ERR", "TSDB: key already exists")),
-        other => Ok(other?),
-    }
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
 /// Carries out a command that only reads.

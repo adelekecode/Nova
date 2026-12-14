@@ -12,12 +12,14 @@ use std::{
 };
 
 use anyhow::anyhow;
+use nova_engine::EngineError;
 use nova_metrics::Entered;
 use nova_protocol::{
     Command, parse,
     resp::{self, MalformedRequest, Reply, Version},
-    timeseries::TimeSeriesCommand,
+    timeseries::{CreateOptions, TimeSeriesCommand},
 };
+use nova_types::SeriesKey;
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{
@@ -46,6 +48,9 @@ const MIN_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
 /// Answers are sent once there are this many bytes, or no more requests.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Requests wait once this many bytes of answers were not taken by the client. Many clients send all
+/// requests of a pipeline before they read the first answer, so this decides how long one can be.
+const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
@@ -76,23 +81,33 @@ pub async fn serve(
         input: Input::new(reader),
         protocol: None,
         pending: VecDeque::new(),
+        creations: Vec::new(),
         output: Vec::new(),
+        sent: 0,
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
     };
     loop {
         let end = session.answer_all().await?;
         session.finish_writes().await;
-        session.send().await?;
         if end || *shutdown.borrow() {
+            session.send().await?;
             break;
         }
-        slot.wait();
+        session.send_some()?;
+        let has_unsent = session.unsent() > 0;
+        if !has_unsent {
+            slot.wait();
+        }
         tokio::select! {
             read = session.input.fill() => {
                 // A request that was cut off isn't carried out, since a part of it may be missing.
                 if read? == 0 {
-                    return Ok(());
+                    return session.send().await;
                 }
+            }
+            // Some clients only read answers after they have sent everything.
+            ready = timeout(limits.client_idle_timeout, session.writer.writable()), if has_unsent => {
+                ready.map_err(|_| stalled(limits.client_idle_timeout))??;
             }
             () = slot.evicted() => {
                 session.say_goodbye();
@@ -127,8 +142,12 @@ struct Session<'a> {
     /// Not set until something arrives.
     protocol: Option<Protocol>,
     pending: VecDeque<PendingWrite<'a>>,
-    /// Answers that were not sent yet.
+    /// Commands after the pending writes that create series, and writes among them. They wait for more of
+    /// them, so that all are stored together.
+    creations: Vec<Creation<'a>>,
+    /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
+    sent: usize,
     /// Tells this connection apart from all others since the server started.
     id: i64,
 }
@@ -140,6 +159,15 @@ struct PendingWrite<'a> {
     kind: RequestKind,
     started: Instant,
     _running: Entered<'a>,
+}
+
+/// A series to create, points to write, or both.
+struct Creation<'a> {
+    series: Option<(SeriesKey, CreateOptions)>,
+    writes: Option<Writes>,
+    kind: RequestKind,
+    started: Instant,
+    running: Entered<'a>,
 }
 
 /// A complete request.
@@ -180,10 +208,13 @@ impl<'a> Session<'a> {
                 Ok(redis::Request::TimeSeries(command)) => self.execute_redis(command).await,
                 Err(refusal) => self.refuse(RequestKind::Invalid, refusal).await,
             }
-            if self.pending.len() >= MAX_PENDING_WRITES {
+            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES {
                 self.finish_writes().await;
             }
             if self.output.len() >= MAX_OUTPUT_BYTES {
+                self.send_some()?;
+            }
+            if self.unsent() >= MAX_UNSENT_BYTES {
                 self.send().await?;
             }
         }
@@ -248,6 +279,7 @@ impl<'a> Session<'a> {
         let running = metrics.running.enter();
         let result = match commands::prepare(command) {
             Ok(Prepared::Write(writes)) => {
+                self.create_series().await;
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(Prepared::Read(command)) => {
@@ -262,32 +294,42 @@ impl<'a> Session<'a> {
         self.finish(kind, started, result);
     }
 
-    /// Carries out one of the time-series commands of Redis.
+    /// Carries out one of the time-series commands of Redis, or starts to.
     async fn execute_redis(&mut self, command: TimeSeriesCommand) {
         let started = Instant::now();
         let kind = timeseries::Prepared::kind(&command);
         let running = self.services.monitor.metrics.request(kind).running.enter();
         let engine = &self.services.engine;
+        let existing = match &command {
+            TimeSeriesCommand::Add { series, .. } => engine.has_series(series),
+            _ => false,
+        };
         let result = match timeseries::Prepared::new(command) {
             Ok(timeseries::Prepared::Create(series, options)) => {
-                // One of the writes before this can be what creates the series.
-                self.finish_writes().await;
-                let created = timeseries::create(engine, series, options, true).await;
-                created.map(|()| Reply::ok())
+                self.creations.push(Creation {
+                    series: Some((series, options)),
+                    writes: None,
+                    kind,
+                    started,
+                    running,
+                });
+                return;
             }
             Ok(timeseries::Prepared::Write { create, writes }) => {
-                let create = create.filter(|(series, _)| !engine.has_series(series));
-                let created = match create {
-                    Some((series, options)) => {
-                        self.finish_writes().await;
-                        timeseries::create(engine, series, options, false).await
-                    }
-                    None => Ok(()),
-                };
-                match created {
-                    Ok(()) => return self.submit(writes, kind, started, running).await,
-                    Err(refusal) => Err(refusal),
+                let series = create.filter(|_| !existing);
+                // A series that exists already makes no difference to those that are created before this.
+                if series.is_some() || (existing && !self.creations.is_empty()) {
+                    self.creations.push(Creation {
+                        series,
+                        writes: Some(writes),
+                        kind,
+                        started,
+                        running,
+                    });
+                    return;
                 }
+                self.create_series().await;
+                return self.submit(writes, kind, started, running).await;
             }
             Ok(timeseries::Prepared::Read(command)) => {
                 self.finish_writes().await;
@@ -303,6 +345,43 @@ impl<'a> Session<'a> {
             }
         };
         self.finish(kind, started, result);
+    }
+
+    /// Creates all series that wait for it, and starts to store the points that came with them.
+    async fn create_series(&mut self) {
+        if self.creations.is_empty() {
+            return;
+        }
+        // Earlier writes can be what creates one of them.
+        self.finish_pending().await;
+        let mut creations = std::mem::take(&mut self.creations);
+        let mut is_new = Vec::with_capacity(creations.len());
+        let mut series = Vec::with_capacity(creations.len());
+        for creation in &mut creations {
+            let wanted = creation.series.take();
+            is_new.push(wanted.is_some());
+            series.extend(wanted);
+        }
+        let results = timeseries::create(&self.services.engine, series).await;
+        let mut results = results.into_iter();
+        for (creation, is_new) in creations.into_iter().zip(is_new) {
+            let result = if is_new { results.next() } else { None };
+            let writes = match (result.unwrap_or(Ok(())), creation.writes) {
+                (Ok(()) | Err(EngineError::SeriesExists), Some(writes)) => writes,
+                (Ok(()), None) => Writes::known(Ok(Reply::ok())),
+                (Err(EngineError::SeriesExists), None) => {
+                    Writes::known(Err(Refusal::new("ERR", "TSDB: key already exists")))
+                }
+                (Err(error), _) => Writes::known(Err(error.into())),
+            };
+            let Creation {
+                kind,
+                started,
+                running,
+                ..
+            } = creation;
+            self.submit(writes, kind, started, running).await;
+        }
     }
 
     /// Starts to store points. The answer follows later.
@@ -366,8 +445,13 @@ impl<'a> Session<'a> {
         self.finish(kind, Instant::now(), Err(refusal));
     }
 
-    /// Waits until all writes are stored, and answers them.
+    /// Waits until everything is stored that clients sent so far, and answers it.
     async fn finish_writes(&mut self) {
+        self.create_series().await;
+        self.finish_pending().await;
+    }
+
+    async fn finish_pending(&mut self) {
         while let Some(write) = self.pending.pop_front() {
             let mut stored = Vec::with_capacity(write.commits.len());
             for commit in write.commits {
@@ -419,18 +503,43 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Sends the answers.
+    /// Sends all answers, however long the client takes.
     async fn send(&mut self) -> anyhow::Result<()> {
-        write_response(
-            &mut self.writer,
-            &self.output,
-            self.limits.client_idle_timeout,
-        )
-        .await?;
-        self.output.clear();
-        // After a large answer, the memory isn't needed while waiting for the next request.
-        self.output.shrink_to(MAX_READ_BYTES);
+        let unsent = &self.output[self.sent..];
+        write_response(&mut self.writer, unsent, self.limits.client_idle_timeout).await?;
+        self.sent = self.output.len();
+        self.forget_sent();
         Ok(())
+    }
+
+    /// Sends as much as the client takes right now.
+    fn send_some(&mut self) -> anyhow::Result<()> {
+        while self.unsent() > 0 {
+            match self.writer.try_write(&self.output[self.sent..]) {
+                Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero).into()),
+                Ok(written) => self.sent += written,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.forget_sent();
+        Ok(())
+    }
+
+    const fn unsent(&self) -> usize {
+        self.output.len() - self.sent
+    }
+
+    /// Frees the memory of answers that were sent, once there are more of them than of the others.
+    fn forget_sent(&mut self) {
+        if self.sent * 2 < self.output.len() {
+            return;
+        }
+        self.output.drain(..self.sent);
+        self.sent = 0;
+        // After a large answer, the memory isn't needed while waiting for the next request.
+        self.output
+            .shrink_to(MAX_READ_BYTES.max(self.output.len() * 2));
     }
 }
 
@@ -507,6 +616,13 @@ impl Input {
     }
 }
 
+fn stalled(timeout: Duration) -> anyhow::Error {
+    anyhow!(
+        "client accepted no response data for {} ms",
+        timeout.as_millis()
+    )
+}
+
 /// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
 ///
 /// The timeout restarts whenever the client makes progress, so a slow reader of a large response
@@ -519,12 +635,7 @@ async fn write_response(
     while !response.is_empty() {
         let written = timeout(stall_timeout, writer.write(response))
             .await
-            .map_err(|_| {
-                anyhow!(
-                    "client accepted no response data for {} ms",
-                    stall_timeout.as_millis()
-                )
-            })??;
+            .map_err(|_| stalled(stall_timeout))??;
         if written == 0 {
             return Err(io::Error::from(ErrorKind::WriteZero).into());
         }

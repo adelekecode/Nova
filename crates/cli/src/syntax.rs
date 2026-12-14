@@ -17,7 +17,7 @@ pub const COMMANDS: &[&str] = &[
     "EXIT",
 ];
 
-const FUNCTIONS: &[&str] = &["LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
+const FUNCTIONS: &[&str] = &["FIRST", "LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
 const WRITE: &[&str] = &["<series>", "<timestamp-ms>", "<value>"];
 const NEXT_WRITE: &[&str] = &["[<series> <timestamp-ms> <value> ...]"];
 const RANGE: &[&str] = &["<series>", "<start-ms>", "<end-ms>"];
@@ -116,7 +116,7 @@ fn query(arguments: &[&str]) -> Following {
         };
     };
     let function = function.to_ascii_uppercase();
-    if function == "LAST" {
+    if matches!(function.as_str(), "FIRST" | "LAST") {
         return positional(&["<count>"], options);
     }
     if !FUNCTIONS.contains(&function.as_str()) {
@@ -229,9 +229,10 @@ mod tests {
     #[test]
     fn knows_the_operations_of_queries() {
         for (operation, expected, keywords) in [
-            ("", "[<operation>]", "LAST MIN MAX SUM COUNT AVG RATE"),
+            ("", "[<operation>]", "FIRST LAST MIN MAX SUM COUNT AVG RATE"),
             (" LAST", "<count>", ""),
             (" LAST 5", "", ""),
+            (" FIRST", "<count>", ""),
             (
                 " avg",
                 "[EVERY <ms>] [BY <label>,... | COMBINED]",
@@ -281,7 +282,11 @@ mod tests {
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }
-        for function in &FUNCTIONS[1..] {
+        for function in &FUNCTIONS[..2] {
+            let command = format!("QUERY cpu 1 2 {function} 1");
+            assert!(nova_protocol::parse(&command).is_ok(), "{command}");
+        }
+        for function in &FUNCTIONS[2..] {
             let command = format!("QUERY cpu 1 2 {function}");
             assert!(nova_protocol::parse(&command).is_ok(), "{command}");
         }

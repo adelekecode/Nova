@@ -201,3 +201,69 @@ fn queries_read_exactly_the_series_they_name() {
     let expected = ["a", "b"].map(|name| (name.to_owned(), vec![1, 2]));
     assert_eq!(found.collect::<Vec<_>>(), expected);
 }
+
+#[test]
+fn series_are_created_together() {
+    let directory = tempdir().unwrap();
+    let engine = open(directory.path());
+    engine.create_series(key("a"), labels(&[])).unwrap();
+    let series = ["b", "a", "c", "b", "d"].map(|name| {
+        // One of them is invalid.
+        let value = if name == "c" { "" } else { name };
+        (key(name), labels(&[("x", value), ("y", "1")]))
+    });
+    let results = engine.create_many_series(series.to_vec());
+    let codes = results
+        .iter()
+        .map(|result| result.as_ref().map_err(EngineError::code));
+    assert_eq!(
+        codes.collect::<Vec<_>>(),
+        [
+            Ok(&()),
+            Err("SERIES_EXISTS"),
+            Err("INVALID_LABELS"),
+            Err("SERIES_EXISTS"),
+            Ok(&())
+        ]
+    );
+    assert_eq!(find(&engine, &["y=1"]), ["b", "d"]);
+
+    // Every one of them gets an error if the disk doesn't work.
+    drop(engine);
+    let other = tempdir().unwrap();
+    let engine = open(other.path());
+    fs::create_dir(other.path().join("DESCRIPTIONS.tmp")).unwrap();
+    let results = engine.create_many_series(series.to_vec());
+    let codes = results.iter().map(|result| result.as_ref().unwrap_err());
+    let codes: Vec<_> = codes.map(EngineError::code).collect();
+    assert_eq!(codes[0], "IO");
+    assert_eq!(codes[4], "IO");
+    assert!(!engine.has_series(&key("b")));
+}
+
+#[test]
+fn threads_that_create_series_wait_for_each_other_only_once() {
+    let directory = tempdir().unwrap();
+    let engine = open(directory.path());
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let engine = &engine;
+            scope.spawn(move || {
+                for index in 0..20 {
+                    let mine = format!("a{thread}.{index}");
+                    engine
+                        .create_series(key(&mine), labels(&[("x", "1")]))
+                        .unwrap();
+                    assert!(engine.description(&key(&mine)).is_some());
+                    // Exactly one of them creates this one.
+                    let _ = engine.create_series(key(&format!("b{index}")), labels(&[]));
+                }
+            });
+        }
+    });
+    assert_eq!(find(&engine, &["x=1"]).len(), 160);
+    drop(engine);
+    let engine = open(directory.path());
+    assert_eq!(find(&engine, &["x=1"]).len(), 160);
+    assert!((0..20).all(|index| engine.has_series(&key(&format!("b{index}")))));
+}

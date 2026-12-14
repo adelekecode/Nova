@@ -688,16 +688,24 @@ impl Engine {
         series: SeriesKey,
         description: Description,
     ) -> Result<(), EngineError> {
+        let results = self.create_many_series(vec![(series, description)]);
+        results.into_iter().collect()
+    }
+
+    /// Creates several series, as [`create_series`](Self::create_series) does for one, and returns what
+    /// became of each. This takes hardly longer than for one.
+    #[must_use]
+    pub fn create_many_series(
+        &self,
+        series: Vec<(SeriesKey, Description)>,
+    ) -> Vec<Result<(), EngineError>> {
         let could_expire = self.shared.rules.get().can_expire();
-        self.shared
-            .descriptions
-            .add(series, description, |series| {
-                self.shared.read_memory().index.id(series).is_some()
-            })?;
+        let has_points = |series: &SeriesKey| self.shared.read_memory().index.id(series).is_some();
+        let results = self.shared.descriptions.add(series, &has_points);
         if could_expire != self.shared.rules.get().can_expire() {
             self.shared.signals.request();
         }
-        Ok(())
+        results
     }
 
     /// Returns whether a series was created or has points.

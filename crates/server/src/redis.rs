@@ -99,9 +99,9 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
         // The sections that clients ask for don't exist, and all of Nova's answer is short.
         ("INFO", _) => return Ok(Request::Info),
         ("MULTI", []) => return Err(Refusal::new("ERR", NO_TRANSACTIONS)),
-        ("EXEC" | "DISCARD", []) => {
-            return Err(Refusal::new("ERR", format!("{upper} without MULTI")));
-        }
+        // Clients that see this code show the answer to `MULTI`, which says what to do.
+        ("EXEC", []) => return Err(Refusal::new("EXECABORT", NO_TRANSACTIONS)),
+        ("DISCARD", []) => return Err(Refusal::new("ERR", "DISCARD without MULTI")),
         ("PING" | "ECHO" | "QUIT" | "RESET" | "SELECT" | "AUTH" | "CLIENT", _) => {
             let name = upper.to_ascii_lowercase();
             let message = format!("wrong number of arguments for '{name}' command");
@@ -274,7 +274,7 @@ mod tests {
                 &["PING", "a", "b"],
                 "ERR wrong number of arguments for 'ping' command",
             ),
-            (&["EXEC"], "ERR EXEC without MULTI"),
+            (&["DISCARD"], "ERR DISCARD without MULTI"),
             (
                 &["HELLO", "x"],
                 "ERR Protocol version is not an integer or out of range",

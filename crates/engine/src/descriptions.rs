@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::Path,
-    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription};
@@ -60,10 +60,23 @@ impl Description {
 #[derive(Debug)]
 pub struct Descriptions {
     state: RwLock<State>,
-    /// Locked before the state, and while a description is added.
+    /// Locked before the state, and while descriptions are added.
     file: Mutex<DescriptionFile>,
+    /// Those that wait for the file.
+    waiting: Mutex<Vec<Arc<Request>>>,
     max_series: usize,
     max_bytes: usize,
+}
+
+/// Series that one caller wants to describe, until somebody has the file and does it for all.
+#[derive(Debug)]
+struct Request {
+    series: Mutex<Vec<(SeriesKey, Description)>>,
+    results: Mutex<Option<Vec<Result<(), EngineError>>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Default)]
@@ -107,44 +120,114 @@ impl Descriptions {
         Ok(Self {
             state: RwLock::new(state),
             file: Mutex::new(file),
+            waiting: Mutex::default(),
             max_series,
             max_bytes,
         })
     }
 
-    /// Describes a series for the first time, on disk first.
+    /// Describes series for the first time, on disk first. Returns what became of each, in order.
+    ///
+    /// Calls that wait for each other are stored together, because each time takes as long as the disk needs
+    /// to synchronize.
     pub fn add(
         &self,
-        series: SeriesKey,
-        description: Description,
-        has_points: impl FnOnce(&SeriesKey) -> bool,
-    ) -> Result<(), EngineError> {
-        let invalid = EngineError::InvalidDescription;
-        description.validate(&series).map_err(invalid)?;
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.get(&series).is_some() || has_points(&series) {
-            return Err(EngineError::SeriesExists);
+        series: Vec<(SeriesKey, Description)>,
+        has_points: &dyn Fn(&SeriesKey) -> bool,
+    ) -> Vec<Result<(), EngineError>> {
+        let request = Arc::new(Request {
+            series: Mutex::new(series),
+            results: Mutex::default(),
+        });
+        lock(&self.waiting).push(Arc::clone(&request));
+        let mut file = lock(&self.file);
+        let results = lock(&request.results).take();
+        if let Some(results) = results {
+            return results;
         }
+        // Nobody has taken this request yet, so it is among these.
+        let requests = std::mem::take(&mut *lock(&self.waiting));
+        self.store(&mut file, &requests, has_points);
+        let results = lock(&request.results).take();
+        results.unwrap_or_default()
+    }
+
+    /// Carries out requests, and leaves the results in them.
+    fn store(
+        &self,
+        file: &mut DescriptionFile,
+        requests: &[Arc<Request>],
+        has_points: &dyn Fn(&SeriesKey) -> bool,
+    ) {
         let (count, bytes) = {
             let state = self.read();
             (state.by_series.len(), state.bytes)
         };
-        if count >= self.max_series || bytes >= self.max_bytes {
-            return Err(EngineError::DescriptionLimit);
+        let mut results = Vec::new();
+        let mut accepted = Vec::new();
+        let mut names = HashSet::new();
+        let mut sizes = Vec::with_capacity(requests.len());
+        for request in requests {
+            let series = std::mem::take(&mut *lock(&request.series));
+            sizes.push(series.len());
+            for (series, description) in series {
+                let result = if let Err(error) = description.validate(&series) {
+                    Err(EngineError::InvalidDescription(error))
+                } else if names.contains(&series)
+                    || self.get(&series).is_some()
+                    || has_points(&series)
+                {
+                    Err(EngineError::SeriesExists)
+                } else if count + accepted.len() >= self.max_series || bytes >= self.max_bytes {
+                    Err(EngineError::DescriptionLimit)
+                } else {
+                    names.insert(series.clone());
+                    accepted.push((results.len(), series, description));
+                    Ok(())
+                };
+                results.push(result);
+            }
         }
-        let limit = description.retention;
-        file.add(&StoredDescription {
-            series: series.to_string(),
-            retention_ms: limit.map(|limit| limit.millis().map_or(0, std::num::NonZero::get)),
-            labels: description.labels.clone(),
-        })
-        .map_err(|error| match error {
-            StorageError::InvalidInput(_) => EngineError::DescriptionLimit,
-            error => error.into(),
-        })?;
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.insert(series, description);
-        Ok(())
+
+        let stored = accepted.iter().map(|(_, series, description)| {
+            let limit = description.retention;
+            StoredDescription {
+                series: series.to_string(),
+                retention_ms: limit.map(|limit| limit.millis().map_or(0, std::num::NonZero::get)),
+                labels: description.labels.clone(),
+            }
+        });
+        let stored: Vec<_> = stored.collect();
+        let mut accepted = accepted.into_iter();
+        let mut next = 0;
+        // After a failure, each is tried alone, so that each gets an error of its own.
+        let mut together = stored.len();
+        while next < stored.len() {
+            let end = (next + together).min(stored.len());
+            match file.add(&stored[next..end]) {
+                Ok(count) => {
+                    let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                    for (_, series, description) in accepted.by_ref().take(count) {
+                        state.insert(series, description);
+                    }
+                    next += count;
+                }
+                Err(_) if together > 1 => together = 1,
+                Err(error) => {
+                    if let Some((position, ..)) = accepted.next() {
+                        results[position] = Err(match error {
+                            StorageError::InvalidInput(_) => EngineError::DescriptionLimit,
+                            error => error.into(),
+                        });
+                    }
+                    next += 1;
+                }
+            }
+        }
+        let mut results = results.into_iter();
+        for (request, size) in requests.iter().zip(sizes) {
+            *lock(&request.results) = Some(results.by_ref().take(size).collect());
+        }
     }
 
     pub fn get(&self, series: &SeriesKey) -> Option<Arc<Description>> {
