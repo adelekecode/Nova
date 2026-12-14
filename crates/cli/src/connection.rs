@@ -5,6 +5,7 @@ use std::{
     io::{self, ErrorKind},
     pin::Pin,
     task::Poll,
+    time::Duration,
 };
 
 use nova_protocol::{Command, RetentionCommand, parse};
@@ -15,11 +16,19 @@ use tokio::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
+    time::timeout,
 };
+
+/// How long opening a connection can take. An answer can take as long as it needs, because a query can
+/// be long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why there is no answer to a command.
 #[derive(Debug, Error)]
 pub enum SendError {
+    /// Nothing was sent. The server would take each line for a command of its own.
+    #[error("a command can't contain a line break. Nothing was sent")]
+    LineBreak,
     /// Nothing was sent.
     #[error("could not connect to Nova at {address}")]
     Connect {
@@ -61,12 +70,18 @@ impl Client {
         self.connection.is_some()
     }
 
-    /// Sends a command, which must be a single line, and returns the answer.
+    /// Sends a command and returns the answer.
     ///
     /// If the connection was closed in the meantime, for example because the server was restarted, the
     /// command is sent over a new one. If it is lost after sending, only commands that can't change
     /// anything are sent again.
+    ///
+    /// Dropping the future stops waiting. That closes the connection, so that an answer that arrives
+    /// later isn't taken for that of the next command.
     pub async fn send(&mut self, command: &str) -> Result<String, SendError> {
+        if command.contains('\n') {
+            return Err(SendError::LineBreak);
+        }
         if let Some(connection) = &mut self.connection
             && connection.was_closed().await
         {
@@ -75,14 +90,20 @@ impl Client {
 
         let mut is_repeated = false;
         loop {
-            let result = self.connection().await?.exchange(command).await;
-            match result {
+            // It is only put back after its answer has arrived.
+            let mut connection = match self.connection.take() {
+                Some(connection) => connection,
+                None => self.open().await?,
+            };
+            match connection.exchange(command).await {
                 // The server closed the connection because nothing arrived for a while, and the command
                 // was too late to be read.
                 Ok(answer) if !is_repeated && answer.starts_with("ERR IDLE_TIMEOUT ") => {}
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    self.connection = Some(connection);
+                    return Ok(answer);
+                }
                 Err(error) => {
-                    self.connection = None;
                     if !only_reads(command) {
                         return Err(SendError::UnknownOutcome(error));
                     }
@@ -91,22 +112,17 @@ impl Client {
                     }
                 }
             }
-            self.connection = None;
             is_repeated = true;
         }
     }
 
-    async fn connection(&mut self) -> Result<&mut Connection, SendError> {
-        let connection = match self.connection.take() {
-            Some(connection) => connection,
-            None => Connection::open(&self.address)
-                .await
-                .map_err(|source| SendError::Connect {
-                    address: self.address.clone(),
-                    source,
-                })?,
-        };
-        Ok(self.connection.insert(connection))
+    async fn open(&self) -> Result<Connection, SendError> {
+        Connection::open(&self.address)
+            .await
+            .map_err(|source| SendError::Connect {
+                address: self.address.clone(),
+                source,
+            })
     }
 }
 
@@ -130,7 +146,16 @@ struct Connection {
 
 impl Connection {
     async fn open(address: &str) -> io::Result<Self> {
-        let (reader, writer) = TcpStream::connect(address).await?.into_split();
+        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+            .await
+            .map_err(|_| {
+                let seconds = CONNECT_TIMEOUT.as_secs();
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("no connection within {seconds} seconds"),
+                )
+            })??;
+        let (reader, writer) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
@@ -179,22 +204,24 @@ pub fn connection_hint(address: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{error::Error as _, time::Duration};
+pub mod tests {
+    use std::error::Error as _;
 
     use tokio::{net::TcpListener, sync::mpsc, time::sleep};
 
-    use super::{AsyncBufReadExt, AsyncWriteExt, BufReader, Client, SendError, only_reads};
+    use super::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, only_reads, timeout,
+    };
 
     const WRITE: &str = "WRITE cpu 1 2";
 
     /// What the server does with each command on one connection. It closes the connection after the
     /// last one, and the client sees only these bytes.
-    type Answers = &'static [&'static str];
+    pub type Answers = &'static [&'static str];
 
     /// Starts a server that treats each new connection as told, and then doesn't accept any more.
     /// Returns a client, and the commands that arrive.
-    async fn client_of(
+    pub async fn client_of(
         connections: &'static [Answers],
     ) -> (Client, mpsc::UnboundedReceiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -207,9 +234,11 @@ mod tests {
                 let mut lines = BufReader::new(reader).lines();
                 for answer in *answers {
                     if !answer.starts_with("ERR IDLE_TIMEOUT early") {
-                        sender
-                            .send(lines.next_line().await.unwrap().unwrap())
-                            .unwrap();
+                        // The client can also close the connection.
+                        let Some(command) = lines.next_line().await.unwrap() else {
+                            break;
+                        };
+                        sender.send(command).unwrap();
                     }
                     writer.write_all(answer.as_bytes()).await.unwrap();
                 }
@@ -225,7 +254,7 @@ mod tests {
         }
     }
 
-    fn received(mut commands: mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    pub fn received(mut commands: mpsc::UnboundedReceiver<String>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok()).collect()
     }
 
@@ -277,6 +306,33 @@ mod tests {
         let error = client.send("PING").await.unwrap_err();
         assert!(matches!(error, SendError::Unanswered(_)), "{error}");
         assert_eq!(received(commands), ["PING"; 2]);
+    }
+
+    /// The server would read several commands, and only the first answer would be seen. Labels can
+    /// contain line breaks, so one command can look like a single query here.
+    #[tokio::test]
+    async fn refuses_several_lines() {
+        let (mut client, commands) = client_of(&[&["PONG\n"]]).await;
+        for command in [
+            "WRITE cpu 1 2\nBAD",
+            "QUERY cpu{a=\"x\nWRITE cpu 1 2\n\"} 0 9",
+            "PING\n",
+        ] {
+            let error = client.send(command).await.unwrap_err();
+            assert!(matches!(error, SendError::LineBreak), "{error}");
+        }
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        assert_eq!(received(commands), ["PING"]);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_is_not_taken_for_the_next() {
+        let (mut client, commands) = client_of(&[&["", "PONG\n"], &["OK\n"]]).await;
+        let wait = timeout(Duration::from_millis(50), client.send("PING")).await;
+        assert!(wait.is_err(), "there is no answer yet");
+        assert!(!client.is_connected());
+        assert_eq!(client.send(WRITE).await.unwrap(), "OK");
+        assert_eq!(received(commands), ["PING", WRITE]);
     }
 
     #[tokio::test]

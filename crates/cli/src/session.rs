@@ -2,8 +2,9 @@
 
 use std::{env, io, ops::ControlFlow, path::PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
+use tokio::signal::ctrl_c;
 
 use crate::{
     commands::{LocalCommand, parse_local_command, run_local_command},
@@ -39,29 +40,34 @@ pub async fn run_repl(
         };
         match editor.readline(prompt) {
             Ok(input) => {
-                // Several lines can be pasted at once.
                 for command in commands(&input) {
                     if !command.starts_with('.') {
                         let _ = editor.add_history_entry(command);
                     }
-                    match run_command(client, command, output).await {
-                        Ok(ControlFlow::Continue(())) => {}
-                        Ok(ControlFlow::Break(())) => {
-                            save_history(&mut editor, history_path.as_ref());
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            println!("{}", colorize(output.color, "31", &format!("{error:#}")));
-                        }
+                }
+                // The process can be ended while a command runs, so there may be no later moment.
+                save_history(&mut editor, history_path.as_ref());
+                let result = tokio::select! {
+                    result = run_lines(client, &input, output) => result,
+                    _ = ctrl_c() => Err(anyhow!(
+                        "stopped. A command that was running may have been carried out or not"
+                    )),
+                };
+                match result {
+                    Ok(ControlFlow::Continue(())) => {}
+                    Ok(ControlFlow::Break(())) => return Ok(()),
+                    Err(error) => {
+                        println!("{}", colorize(output.color, "31", &format!("{error:#}")));
                     }
                 }
             }
             Err(ReadlineError::Interrupted) => {
                 println!("Use QUIT to exit.");
             }
+            // Ctrl-C while a command was running also arrives here, after the command was stopped.
+            Err(ReadlineError::Signal(_)) => {}
             Err(ReadlineError::Eof) => {
                 println!();
-                save_history(&mut editor, history_path.as_ref());
                 return Ok(());
             }
             Err(error) => return Err(error).context("failed to read interactive input"),
@@ -84,8 +90,31 @@ pub async fn run_stdin_commands(client: &mut Client, output: OutputMode) -> anyh
     Ok(())
 }
 
+/// Runs what was typed, or several lines that were pasted at once. Stops at the first command without
+/// an answer, because the others may depend on it.
+async fn run_lines(
+    client: &mut Client,
+    input: &str,
+    output: OutputMode,
+) -> anyhow::Result<ControlFlow<()>> {
+    let mut commands = commands(input);
+    while let Some(command) = commands.next() {
+        let result = run_command(client, command, output).await;
+        let left = commands.clone().count();
+        let flow = if result.is_err() && left > 0 {
+            result.with_context(|| format!("stopped at {command}, with {left} more not run"))?
+        } else {
+            result?
+        };
+        if flow.is_break() {
+            return Ok(flow);
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
 /// Returns the lines that aren't empty.
-fn commands(input: &str) -> impl Iterator<Item = &str> {
+fn commands(input: &str) -> impl Iterator<Item = &str> + Clone {
     input.lines().map(str::trim).filter(|line| !line.is_empty())
 }
 
@@ -138,6 +167,7 @@ fn load_history(editor: &mut LineEditor, path: Option<&PathBuf>) {
     }
 }
 
+/// Adds the new commands to the file, and keeps what other sessions added in the meantime.
 fn save_history(editor: &mut LineEditor, path: Option<&PathBuf>) {
     let Some(path) = path else {
         return;
@@ -145,5 +175,46 @@ fn save_history(editor: &mut LineEditor, path: Option<&PathBuf>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = editor.save_history(path);
+    let _ = editor.append_history(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlFlow, OutputMode, run_lines};
+    use crate::connection::tests::{Answers, client_of, received};
+
+    const OUTPUT: OutputMode = OutputMode {
+        color: false,
+        raw: true,
+        terminal: false,
+    };
+
+    #[tokio::test]
+    async fn pasted_lines_stop_at_the_first_without_an_answer() {
+        // The connection is lost during the second command. There would be a new one for the third.
+        const CONNECTIONS: &[Answers] = &[&["ERR A refused\n", ""], &["OK\n"]];
+        let (mut client, commands) = client_of(CONNECTIONS).await;
+        let error = run_lines(
+            &mut client,
+            "WRITE a 1 1\n\nWRITE a 2 2\nWRITE a 3 3\n",
+            OUTPUT,
+        )
+        .await
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("stopped at WRITE a 2 2, with 1 more not run"),
+            "{error}"
+        );
+        assert!(error.contains("may have been carried out"), "{error}");
+        assert_eq!(received(commands), ["WRITE a 1 1", "WRITE a 2 2"]);
+    }
+
+    #[tokio::test]
+    async fn pasted_lines_stop_at_quit() {
+        let (mut client, commands) = client_of(&[&["PONG\n"]]).await;
+        let flow = run_lines(&mut client, "PING\nQUIT\nPING", OUTPUT).await;
+        assert_eq!(flow.unwrap(), ControlFlow::Break(()));
+        assert_eq!(received(commands), ["PING"]);
+    }
 }

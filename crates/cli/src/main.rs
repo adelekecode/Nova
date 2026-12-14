@@ -28,9 +28,11 @@ async fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
     let _ = arguments.help;
     let address = arguments.server_address();
+    let terminal = io::stdout().is_terminal();
     let output = OutputMode {
-        color: io::stdout().is_terminal() && !arguments.no_color,
+        color: terminal && !arguments.no_color,
         raw: arguments.raw,
+        terminal,
     };
 
     if let Some(local) = parse_one_shot_local_command(&arguments.command) {

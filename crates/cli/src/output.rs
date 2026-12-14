@@ -1,6 +1,7 @@
 //! Shows answers of the server.
 
 use std::{
+    borrow::Cow,
     fmt::{Display, Write as _},
     iter,
 };
@@ -11,10 +12,30 @@ use nova_protocol::{parse_result, parse_retention_list};
 pub struct OutputMode {
     pub color: bool,
     pub raw: bool,
+    /// Whether the output goes to a terminal, and not to a file or another program.
+    pub terminal: bool,
 }
 
 pub fn print_response(response: &str, output: OutputMode) {
     println!("{}", format_response(response, output));
+}
+
+/// Replaces control characters in text from the server, which could otherwise change the terminal,
+/// with symbols such as ␛. Programs that read the output get the text as it is.
+///
+/// Symbols and not escape sequences, because the text can still be parsed then.
+pub fn printable(text: &str, output: OutputMode) -> Cow<'_, str> {
+    if !output.terminal || !text.contains(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let symbol = |character: char| match character {
+        // Unicode has a symbol for each, in the same order.
+        '\0'..='\x1f' => char::from_u32(0x2400 + u32::from(character)).unwrap_or('\u{fffd}'),
+        '\x7f' => '\u{2421}',
+        _ if character.is_control() => '\u{fffd}',
+        _ => character,
+    };
+    Cow::Owned(text.chars().map(symbol).collect())
 }
 
 pub fn colorize(color: bool, code: &str, text: &str) -> String {
@@ -27,7 +48,8 @@ pub fn colorize(color: bool, code: &str, text: &str) -> String {
 
 /// Formats a raw protocol response for terminal display.
 pub fn format_response(response: &str, output: OutputMode) -> String {
-    let response = response.trim_end();
+    let response = printable(response.trim_end(), output);
+    let response = response.as_ref();
     if output.raw {
         return response.to_owned();
     }
@@ -161,13 +183,46 @@ fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputMode, format_response};
+    use super::{OutputMode, format_response, printable};
 
     fn plain_output() -> OutputMode {
         OutputMode {
             color: false,
             raw: false,
+            terminal: false,
         }
+    }
+
+    #[test]
+    fn control_characters_do_not_reach_a_terminal() {
+        let hostile = "\x1b]0a\x07\r\x7f\u{9b}31m";
+        for raw in [false, true] {
+            let terminal = OutputMode {
+                color: false,
+                raw,
+                terminal: true,
+            };
+            for answer in [
+                hostile.to_owned(),
+                format!("ERR {hostile}"),
+                format!("POINTS 2 1 {hostile};{hostile} 2"),
+                format!("SERIES {hostile}"),
+                format!("SERIES 1 cpu{{a=\"{hostile}\"}} 1 1 2"),
+                format!("RETENTION 1d 1 cpu{{a=\"{hostile}\"}} 1d"),
+                format!("INFO version={hostile} {hostile}=1"),
+                format!("EXPLAIN metric={hostile}"),
+            ] {
+                let shown = format_response(&answer, terminal);
+                let is_unsafe = |character: char| character.is_control() && character != '\n';
+                assert!(!shown.contains(is_unsafe), "{shown:?}");
+                assert!(shown.contains("\u{241b}]0a\u{2407}"), "{shown:?}");
+            }
+            assert_eq!(
+                printable(hostile, terminal),
+                "\u{241b}]0a\u{2407}\u{240d}\u{2421}\u{fffd}31m"
+            );
+        }
+        assert_eq!(printable(hostile, plain_output()), hostile);
     }
 
     #[test]
@@ -229,6 +284,7 @@ mod tests {
                 OutputMode {
                     color: false,
                     raw: true,
+                    terminal: false,
                 },
             ),
             "POINTS 1 100 42"

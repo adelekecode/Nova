@@ -2,7 +2,7 @@
 
 use crate::{
     connection::{Client, connection_hint},
-    output::{OutputMode, colorize, format_response},
+    output::{OutputMode, colorize, format_response, printable},
 };
 
 pub async fn run_doctor(address: &str, output: OutputMode) -> bool {
@@ -41,7 +41,7 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
                 output,
                 false,
                 "PING",
-                &format!("unexpected response: {response}"),
+                &format!("unexpected response: {}", printable(&response, output)),
             );
         }
         Err(error) => {
@@ -59,7 +59,7 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
         Ok(response) if response.starts_with("INFO ") => {
             print_doctor_line(output, true, "INFO", "server metadata available");
             if output.raw {
-                println!("{response}");
+                println!("{}", format_response(&response, output));
             } else {
                 println!();
                 println!("Server info:");
@@ -74,7 +74,7 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
                 output,
                 false,
                 "INFO",
-                &format!("unexpected response: {response}"),
+                &format!("unexpected response: {}", printable(&response, output)),
             );
         }
         Err(error) => {

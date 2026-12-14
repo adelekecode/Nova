@@ -58,6 +58,8 @@ Nova has not had a release yet.
   you type.
 - `nova-cli` connects again by itself after the server was restarted or closed an idle connection. A write
   whose answer was lost is reported, and not sent again.
+- `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,
+  and stores each command in the history before it runs.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
@@ -79,4 +81,8 @@ Nova has not had a release yet.
 - Only one server can open a data directory. Two could corrupt each other's log.
 - Shutdown no longer waits forever for clients that stopped reading, and `SIGTERM` now shuts down
   cleanly.
+- `nova-cli` refuses a command that contains a line break. The server read it as several commands, and only the
+  first answer was shown.
+- Ctrl-C stops a command of `nova-cli` that gets no answer. Before, it had no effect in the interactive mode, and
+  then ended the session with an error.
 - A batch that is too large returns `BATCH_TOO_LARGE` instead of `CORRUPT`.

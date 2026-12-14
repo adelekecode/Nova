@@ -164,7 +164,11 @@ a word, the right arrow key accepts that. With `--no-color` there are no hints, 
 something you typed.
 
 History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
-different file or `--no-history` to disable it.
+different file or `--no-history` to disable it. A command is stored there before it runs.
+
+In a terminal, control characters in an answer are shown as symbols, such as `␛`, so that they can't change the
+terminal. Output that goes elsewhere has them unchanged. A command can't contain a line break, because the server
+reads each line as a command of its own.
 
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
@@ -198,7 +202,12 @@ The connection can also be lost after a command was sent, but before its answer 
   themselves, unless another client wrote to the same timestamps since.
 
 Commands from a pipe stop at the first one without an answer. The CLI then reports the number of its line, and
-exits with status 1.
+exits with status 1. Several lines that were pasted into the interactive session stop there as well, but the
+session goes on.
+
+Connecting fails after 10 seconds. There is no time limit for answers, since a query can take long. Ctrl-C stops
+waiting: the interactive session goes on with a new connection, and any other use of the CLI ends. A write may
+then have been carried out or not.
 
 For connection diagnostics, run:
 
