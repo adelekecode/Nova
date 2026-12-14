@@ -1,86 +1,55 @@
-//! A connection to a Nova server.
+//! How the benchmark uses the client library.
 
-use std::{net::SocketAddr, sync::OnceLock};
+use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
+use nova_client::Options;
 use nova_server::Password;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
-};
 
-/// What a server that this program didn't start needs, if anything.
-pub static PASSWORD: OnceLock<Password> = OnceLock::new();
-
-pub struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-    response: String,
-}
-
-impl Connection {
-    pub async fn open(address: SocketAddr) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(address)
-            .await
-            .with_context(|| format!("failed to connect to {address}"))?;
-        stream.set_nodelay(true)?;
-        let (reader, writer) = stream.into_split();
-        let mut connection = Self {
-            reader: BufReader::new(reader),
-            writer,
-            response: String::new(),
-        };
-        if let Some(password) = PASSWORD.get() {
-            let login = format!("AUTH {}\n", password.reveal());
-            let response = connection.request(&login).await?;
-            ensure!(response == "OK", "the login failed: {response}");
-        }
-        Ok(connection)
-    }
-
-    /// Sends a newline-terminated command and waits for the response line.
-    pub async fn request(&mut self, command: &str) -> anyhow::Result<&str> {
-        self.writer.write_all(command.as_bytes()).await?;
-        self.response.clear();
-        let read = self.reader.read_line(&mut self.response).await?;
-        ensure!(read > 0, "server closed the connection");
-        Ok(self.response.trim_end())
+/// Describes how to connect to a server. Every client has a connection of its own.
+///
+/// Nothing is repeated, and no connection is opened again. Both would hide a failure, and would look like a
+/// slow answer. The client also waits for as long as the server needs, and limits requests no more than the
+/// server does.
+pub fn options(address: SocketAddr, password: Option<&Password>) -> Options {
+    let options = Options::new(address.to_string())
+        .max_connections(1)
+        .reconnect(false)
+        .answer_timeout(Duration::MAX)
+        .max_request_bytes(usize::MAX);
+    match password {
+        Some(password) => options.password(password.reveal()),
+        None => options,
     }
 }
 
 pub struct ServerInfo {
-    /// Version, commit, compiler, and profile, as the server reports them.
+    /// Version, commit, compiler, profile, and settings, as the server reports them.
     pub build: String,
     pub points: usize,
 }
 
-/// Describes the server at the first address, with the points of all shards.
-pub async fn server_info(addresses: &[SocketAddr]) -> anyhow::Result<ServerInfo> {
-    let (&first, others) = addresses.split_first().context("there is no server")?;
+/// Describes the first server, with the points of all shards.
+pub async fn server_info(servers: &[Options]) -> anyhow::Result<ServerInfo> {
+    let (first, others) = servers.split_first().context("there is no server")?;
     let mut info = shard_info(first).await?;
-    for &address in others {
-        info.points += shard_info(address).await?.points;
+    for server in others {
+        info.points += shard_info(server).await?.points;
     }
     Ok(info)
 }
 
-async fn shard_info(address: SocketAddr) -> anyhow::Result<ServerInfo> {
-    let mut connection = Connection::open(address).await?;
-    let response = connection.request("INFO\n").await?;
-    let (build, counts) = response
-        .strip_prefix("INFO ")
-        .and_then(|info| info.split_once(" metrics="))
-        .with_context(|| format!("unexpected INFO response: {response}"))?;
-    let points = counts
-        .split_once("points=")
-        .context("INFO response has no point count")?
-        .1
-        .parse()?;
+async fn shard_info(server: &Options) -> anyhow::Result<ServerInfo> {
+    let info = server.clone().connect().await?.info().await?;
+    // What comes after these depends on the data.
+    let build = info.iter().take_while(|(name, _)| name != "metrics");
+    let build: Vec<_> = build
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let points = info.iter().find(|(name, _)| name == "points");
+    let (_, points) = points.context("the server did not report how many points it has")?;
     Ok(ServerInfo {
-        build: build.to_owned(),
-        points,
+        build: build.join(" "),
+        points: points.parse()?,
     })
 }

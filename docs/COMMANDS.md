@@ -15,6 +15,12 @@ run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series c
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
+| `LIST METRICS` | [List](#lists) the names of all metrics |
+| `LIST LABELS [<selector>]` | List the labels of all series, or of those that match |
+| `LIST VALUES <label> [<selector>]` | List the values of a label |
+| `LIST SERIES <selector>` | List the series that match |
+| `TOP METRICS`, `TOP LABELS`, `TOP VALUES <label>` | Show [what most series have](#what-uses-memory) |
+| `MEMORY [<selector>]` | Show how much memory the database uses, or the series that match |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -52,6 +58,75 @@ A query sees all data as it was at one moment, and writes continue while it runs
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
 [RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+
+## Lists
+
+`LIST` shows which metrics, labels, values, and series exist. Selectors are those of [queries](#queries):
+
+```text
+LIST METRICS
+LIST LABELS cpu.usage
+LIST VALUES host cpu.usage{region="lagos"}
+LIST SERIES cpu.usage
+```
+
+The answer is `LIST`, the number of names, `END` or `MORE`, and the names in ascending order. `MORE` says that the list
+goes on. To read the next part, repeat the command with the last name:
+
+```text
+LIST METRICS LIMIT 2
+LIST 2 MORE cpu.usage disk.free
+LIST METRICS AFTER disk.free LIMIT 2
+LIST 1 END mem.used
+```
+
+Without `LIMIT`, there are up to 1,000 names, and there are never more than `max_query_series`. The name after `AFTER`
+doesn't have to exist.
+
+A name is in quotes if it has spaces or other characters that the name of a metric can't have, such as `"room 1"`. Write
+it in the same way in commands. A series is written as everywhere else.
+
+Labels that were given with [`TS.CREATE`](REDIS.md) are listed, and can be in the selector. So are series that were
+created and have no points yet. `QUERY` only knows the labels in the name of a series. A series whose points have all
+expired can still be listed for some minutes.
+
+A list is read in parts while others write. It always has the names that existed the whole time, and can have or miss
+those that were created or removed meanwhile. Writes hardly wait for it: with 1,000,000 series, 999 of 1,000 writes
+waited for less than 0.5 ms. [RFC 0011](rfcs/0011-listing-names.md) has the details.
+
+## What uses memory
+
+Every series needs memory, even while nothing is written to it. `TOP` shows where most of them come from:
+
+```text
+TOP METRICS LIMIT 2
+TOP 2 http.requests 98210 cpu.usage 1200
+TOP LABELS
+TOP 3 host 99410 1200 request 98210 98210 region 1200 4
+TOP VALUES region
+TOP 2 lagos 700 accra 500
+```
+
+Each name is followed by the number of series that have it. Labels also have their number of values. A label with
+almost as many values as series, such as `request` above, is usually a mistake: it holds something that is different each
+time. Without `LIMIT`, there are up to 10 names. Only series with points count, and labels that were given with `TS.CREATE`.
+
+`MEMORY` answers with estimates in bytes, for the whole database or for the series that a [selector](#queries) finds:
+
+```text
+MEMORY cpu.usage{region="lagos"}
+MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segment_index_bytes=63000 description_bytes=0
+```
+
+| Number | What it counts |
+| --- | --- |
+| `index_bytes` | The names and labels, and the tables to find series by. Text that several series share is divided among them |
+| `point_bytes` | Points that aren't on disk yet |
+| `segment_index_bytes` | Where the points on disk are |
+| `description_bytes` | What was given with `TS.CREATE` |
+
+`series` is the number of these series that have points. What follows the command is always a selector. So `MEMORY STATS`,
+which Redis has, shows the metric `STATS`.
 
 ## Retention
 
@@ -129,7 +204,7 @@ timestamp order regardless of the order they were written or replayed from the W
 and makes the points visible only after that frame is stored. Duplicate `(series, timestamp)` pairs
 inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
 each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
-The default limit on request lines is usually reached first.
+That is usually reached long before the limit on requests.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
 identifier that a client can match on without parsing the human-readable message:
@@ -138,9 +213,11 @@ identifier that a client can match on without parsing the human-readable message
 | --- | --- |
 | `UNKNOWN_COMMAND` | The command name isn't recognized |
 | `WRONG_ARITY` | The command was sent with the wrong number of arguments |
+| `INVALID_ARGUMENT` | A Redis client sent several words as one argument; nothing was carried out. [What an argument can be](REDIS.md#commands) |
 | `INVALID_METRIC` | The metric name is empty, too long, or contains unsupported characters |
 | `INVALID_LABELS` | The labels are malformed, repeated, too long, or too many |
-| `INVALID_NUMBER` | A timestamp or value argument couldn't be parsed |
+| `INVALID_NAME` | A name in quotes isn't written correctly |
+| `INVALID_NUMBER` | A timestamp, value, or count couldn't be parsed |
 | `INVALID_RANGE` | `start` was greater than `end` |
 | `INVALID_MATCHER`, `INVALID_REGEX` | A condition on a label is malformed |
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
@@ -167,13 +244,17 @@ identifier that a client can match on without parsing the human-readable message
 
 `nova-cli` sends one command given as arguments, or starts an interactive session, similar to `redis-cli`:
 
-```bash
-cargo run -p nova-cli
+```text
+$ cargo run --release -p nova-cli
 nova> PING
 PONG
 nova> WRITE cpu.usage 1700000000000 42.5
 OK
 ```
+
+The examples below that start with `nova-cli` need the program itself. After the command above, it is at
+`target/release/nova-cli`. In a shell, put single quotes around a series or selector with labels, as in
+`nova-cli WRITE 'cpu{host="web-01"}' now 42.5`, because the shell would otherwise remove its double quotes.
 
 The interactive CLI keeps one server connection open, supports line editing and command history,
 and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`.
@@ -182,6 +263,11 @@ The Tab key completes commands and the words of a query, such as `AVG`, `EVERY`,
 if there are several. Gray text behind the cursor shows what is still missing. If it starts with the rest of
 a word, the right arrow key accepts that. With `--no-color` there are no hints, because they would look like
 something you typed.
+
+The Tab key also knows the names in the database: metrics, and within braces the labels and their values, such as
+`cpu{region="` and then Tab. It shows up to 50 at once, and `...` if there are more. The CLI asks the server for them with
+`LIST` over a second connection, only when you press Tab. If there is no answer within 0.3 seconds, nothing happens, and
+you can press Tab again. Labels that were given with `TS.CREATE` are among them, but `QUERY` doesn't know those.
 
 History is stored at `~/.nova-cli-history` by default; use `--history-file path/to/history` to choose a
 different file or `--no-history` to disable it. A command is stored there before it runs.
@@ -193,20 +279,20 @@ reads each line as a command of its own.
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
 ```bash
-cargo run -p nova-cli -- --address 127.0.0.1:7422 INFO
+cargo run --release -p nova-cli -- --address 127.0.0.1:7422 INFO
 ```
 
 or split host and port, matching common database-client conventions:
 
 ```bash
-cargo run -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
+cargo run --release -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
 ```
 
 The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
 input is accepted and reuses one connection:
 
 ```bash
-printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
+printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 ```
 
 ### Passwords
@@ -218,7 +304,7 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 3. A question, if a person is at the terminal. What you type isn't shown.
 
 ```bash
-NOVA_PASSWORD_FILE=nova-password cargo run -p nova-cli -- INFO
+NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 ```
 
 - There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
@@ -263,21 +349,25 @@ Answers are shown as tables by default. One of these options changes that:
 | `--csv` | CSV with a header |
 | `--raw` | What the server sent, as described above |
 
-```bash
-nova-cli --json QUERY 'cpu{region="lagos"}' -1h now LAST 1
+With the points of the [quick start](../README.md#quick-start):
+
+```text
+$ nova-cli --json QUERY 'cpu{host="web-01"}' 0 now LAST 1
 [{"metric":"cpu","labels":{"host":"web-01","region":"lagos"},"points":[{"timestamp":1700000000000,"value":42.5}]}]
 
-nova-cli --csv RANGE cpu.usage -1h now
+$ nova-cli --csv RANGE 'cpu{host="web-01",region="lagos"}' 0 now
 timestamp,value
 1700000000000,42.5
 ```
 
 - Numbers can be read back exactly. JSON has no numbers for infinity and for values that aren't a number, so these are
   the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`.
-- `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO` and
-  `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
+- `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO`, `MEMORY`,
+  and `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
 - `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
   `limit` in CSV, where the first row has no selector and is for all other series.
+- `LIST` gives `{"more":false,"names":["cpu","memory"]}` in JSON, and the column `name` in CSV, which doesn't say whether there
+  are more. `TOP` gives `[{"name":"host","series":12,"values":3}]` and the columns `name`, `series`, and for labels `values`.
 - A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
 - The exit status is 1 if the server refused a command, in every format.
 
@@ -348,7 +438,46 @@ How both behave:
   already: no query or export returns them, and they are deleted later.
 - An export reads one part after the other. Writes that happen at the same time may be missing. It
   never replaces an existing file, and a file only gets its name when it is complete.
-- An export covers one metric, because the server can't list its metrics yet.
+- An export covers one metric. [`LIST METRICS`](#lists) shows which ones there are.
+
+### Charts and live views
+
+```text
+CHART <selector> <start> <end> [<operation>]
+LIVE <selector> [<period>] [<operation>]
+TOP
+LATENCY [<period>]
+```
+
+```text
+nova> CHART cpu.usage{host="web-01"} -1h now
+cpu.usage{host="web-01"}  last 45, lowest 12, highest 87.86
+        88 ┤              ⢰                                       ⡇
+           │              ⣸⠴⠒⠋⠉⠉⠓⠲⢤⡀                             ⣀⡧⠖⠋⠉⠉⠙⠲⢤⣀
+           │           ⢀⡴⠚⠁        ⠉⠳⣄ ⢠                       ⣠⠞⠁        ⠈⠳⣄  ⢀
+           │         ⢀⡴⠋             ⠈⠳⣼                     ⣠⠞⠁            ⠈⠳⣄⢸
+           │        ⣰⠋                 ⠈⠳⡄                 ⣠⠞⠁                ⠈⠻
+           │      ⣠⠞⠁                    ⠙⢦⡀             ⣠⠞⠁
+           │ ⢸ ⢀⡤⠞⠁                        ⠙⠲⣄       ⡇⢀⣠⠞⠁
+        12 ┤⣠⠼⠖⠋                             ⠈⠓⠦⢤⣀⣀⣀⡤⠗⠋
+           └────────────────────────────────────────────────────────────────────
+            2026-12-14 01:33:21 UTC                      2026-12-14 02:33:21 UTC
+```
+
+- `CHART` draws a range of time, with a chart for each series. Without an operation, every column shows the lowest and the
+  highest value of its time, so that no peak is missing.
+- `LIVE` draws the last 5 minutes, or the last `<period>`, again and again. For example, `LIVE cpu.usage 1h AVG BY region`.
+- `TOP`, without anything after it, shows what `INFO` reports, how many points are new in each second, and how much memory the server uses. Replaced and
+  expired points can make the number of new ones lower than it is.
+- `LATENCY` sends `PING` about 100 times per second for 10 seconds, or for `<period>`, and shows how long the answers took.
+  The time on the network and in the CLI is part of that. It also works with `--json` and `--csv`, in microseconds.
+
+Operations are those of [queries](#queries). Without `EVERY`, the period fits the width of the terminal. A line connects
+two points even if there is a long time between them. Up to eight series are drawn, and fewer if the terminal has no
+room for them. All times are in UTC.
+
+Press Q or Ctrl-C to end a view. The terminal is then as it was before. If the server stops in the meantime, the view
+says so and goes on when it is back. A view ends if the server then has another password. `CHART` and `LATENCY` also work without a terminal, while `LIVE` and `TOP` need one.
 
 ### Lost connections
 
@@ -358,7 +487,7 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, and `RETENTION` without a rule are sent once more, since they
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, and `RETENTION` without a rule are sent once more, since they
   don't change anything.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with
@@ -377,7 +506,7 @@ then have been carried out or not.
 To check the connection, run:
 
 ```bash
-cargo run -p nova-cli -- DOCTOR
+cargo run --release -p nova-cli -- DOCTOR
 ```
 
 It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That

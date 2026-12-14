@@ -356,8 +356,26 @@ orphans.
 - Every step is made to fail, and must succeed when repeated.
 - A real server is killed again and again while it writes segments.
 
-These cover crashes of the process. Losing power can also undo what was never synchronized. The steps
-synchronize before they rely on anything, but no test cuts the power yet.
+- Losing power is simulated before everything that the engine synchronizes while it writes, moves points to
+  disk, and merges. Each change to a file or a name that is not synchronized yet can be there or not, in
+  combinations. Every state must open without a repair and hold all confirmed writes, labels, and limits.
+  Power is also lost during that recovery, and during the one after the process was killed.
+
+A write that was never confirmed can leave a gap in the log, which needs a repair. The simulation leaves that
+out. It also doesn't cover:
+
+- writes that arrive during a checkpoint or merge,
+- expiry, which rewrites and deletes segments,
+- repairs,
+- a synchronization that fails,
+- other durability modes than `group`. RFC 0007 covers `unsafe` with a simpler simulation.
+
+No test cuts the power of a real machine.
+
+This test found three ways to lose confirmed writes, all when a database is opened. Opening now synchronizes the
+names in the directories that it relies on, and the descriptions. On a laptop whose disk takes about 4 ms for
+each, creating a database takes 28 ms instead of 23, and opening one with 100 logs takes 109 ms instead of 104.
+One with 200 segments doesn't open more slowly. Writes, checkpoints, and merges synchronize as often as before.
 
 ## Rollout
 

@@ -45,12 +45,12 @@ competitor versions, and methodology. Nova stores millions of points per second 
 - [x] Maintainer and reviewer policy
 - [x] Release checklist and changelog process
 - [x] Dependency auditing, license checks, and supply-chain policy
-- [ ] Code coverage reporting with meaningful thresholds for storage and recovery code
+- [x] Code coverage reporting with meaningful thresholds for storage and recovery code
 
 ### Quality baseline
 
 - [x] Formatting, strict linting, unit tests, and documentation tests in CI
-- [ ] Property-based tests for parsers and persistent formats
+- [x] Property-based tests for parsers and persistent formats
 - [ ] Fuzz targets for protocol, WAL, segment, and snapshot decoders
 - [ ] Sanitizer and Miri jobs for critical unsafe-free code paths
 - [x] Cross-platform CI for Linux and macOS
@@ -129,7 +129,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Sequential timestamp and value buffers for cache locality
 - [x] Explicit handling for late and out-of-order points
 - [x] Segment sealing and immutable handoff
-- [~] Per-series and global memory accounting
+- [x] Per-series and global memory accounting
 - [x] Backpressure rather than unbounded queues
 - [x] Configurable durability modes: always-sync, group commit, and an explicitly unsafe mode
 - [x] Group commit that shares each sync without adding a delay
@@ -195,7 +195,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Index persistence and recovery
 - [ ] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
-- [~] APIs for cardinality discovery and top label values
+- [x] APIs for cardinality discovery and top label values
 - [ ] Protections against adversarial label explosions
 
 **Exit criteria**
@@ -258,9 +258,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] OpenMetrics exposition for Nova internals
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
-- [ ] Go, Python, Java, and TypeScript clients based on demonstrated demand
+- [x] Go, Python, Java, and TypeScript clients based on demonstrated demand
 - [ ] Grafana data-source integration
-- [ ] Docker image, Compose example, and package artifacts
+- [x] Docker image, Compose example, and package artifacts
 
 **Exit criteria**
 
@@ -270,7 +270,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 10 — production operations
 
-- [ ] Stable configuration schema and validation
+- [x] Stable configuration schema and validation
 - [ ] Online backup and verified restore
 - [ ] Point-in-time recovery boundaries
 - [ ] Authentication, authorization, and TLS

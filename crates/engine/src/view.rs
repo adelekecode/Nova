@@ -269,7 +269,7 @@ const fn describe(chunk: Chunk, first: i64, last: i64, count: usize) -> ChunkInf
     }
 }
 
-fn index_error(error: IndexError) -> SourceError {
+pub fn index_error(error: IndexError) -> SourceError {
     SourceError::new(error.code(), error)
 }
 

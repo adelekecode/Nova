@@ -32,6 +32,9 @@ It does these things by itself:
 - It has time limits for connecting, for waiting until a connection is free, and for answers.
 - It connects again when the server was restarted, and repeats what is safe to repeat.
 
+If the server has a password, use `Options::new(address).password(password).connect()`. Connections aren't
+encrypted, so do this only in a network that you trust.
+
 **Know this before you write:** if the connection is lost before the server has answered, nobody knows whether a
 write was stored. The client then reports an error, and doesn't write again. If every point has only one source,
 as with most measurements, writing twice is harmless, and `Options::repeat_writes(true)` makes the client do it.
@@ -42,4 +45,5 @@ The documentation has [all rules about failures](src/lib.rs), every setting, and
 cargo doc -p nova-client --no-deps --open
 ```
 
-[`examples/temperatures.rs`](examples/temperatures.rs) is a complete program.
+[`examples/temperatures.rs`](examples/temperatures.rs) is a complete program, and
+[`examples/requests.rs`](examples/requests.rs) has many writers and the rates of counters.

@@ -71,12 +71,12 @@ impl Login {
         variable: Result<String, VarError>,
     ) -> anyhow::Result<Option<Self>> {
         if let Some(path) = file {
-            let name = path.display();
             return read_file(path)
                 .and_then(|password| {
-                    Self::new(None, &password, format!("in {name}")).map_err(|error| anyhow!(error))
+                    Self::new(None, &password, format!("in {}", path.display()))
+                        .map_err(|error| anyhow!(error))
                 })
-                .with_context(|| format!("could not read the password file {name}"))
+                .with_context(|| format!("could not read {}", name_of(path)))
                 .map(Some);
         }
         match variable {
@@ -101,6 +101,27 @@ impl Login {
     pub fn origin(&self) -> &str {
         &self.origin
     }
+}
+
+/// Names a password file without showing a password that was given in place of its path.
+///
+/// The server does the same. This only shows what exists on the disk. It is enough to find a mistake in a path,
+/// and a password isn't there.
+fn name_of(path: &Path) -> String {
+    let exists = |path: &&Path| path.symlink_metadata().is_ok();
+    if exists(&path) {
+        return format!("the password file {}", path.display());
+    }
+    // The last one of a relative path is empty.
+    let parents = path.ancestors().filter(|part| !part.as_os_str().is_empty());
+    let found = match parents.into_iter().find(exists) {
+        Some(part) => format!("of its path, only {} can be found", part.display()),
+        None => "its path can't be found in the current directory".to_owned(),
+    };
+    format!(
+        "the password file: {found}. The rest isn't shown, because it could be the password itself, which belongs \
+         in {PASSWORD_VARIABLE}"
+    )
 }
 
 fn read_file(path: &Path) -> anyhow::Result<String> {
@@ -239,7 +260,10 @@ mod tests {
         // It isn't replaced by the variable if it can't be used.
         fs::remove_file(&file).unwrap();
         let error = find(Some(&file), Some(GOOD)).unwrap_err();
-        assert!(error.contains(&file.display().to_string()), "{error}");
+        assert!(
+            error.contains(&directory.path().display().to_string()),
+            "{error}"
+        );
     }
 
     /// Otherwise, a password that the server accepts could be unusable here.
@@ -278,6 +302,37 @@ mod tests {
             let server = nova_server::read_password(None, Ok(contents.to_owned()));
             let client = find(None, Some(contents));
             assert_eq!(client.is_ok(), server.is_ok(), "{contents:?}");
+        }
+    }
+
+    /// A password in place of the path must not show up, and a wrong path has to be found.
+    #[test]
+    fn paths_are_named_as_by_the_server() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("password");
+        fs::write(&file, "short").unwrap();
+        for path in [
+            Path::new(GOOD),
+            Path::new("/correct/horse+battery=="),
+            Path::new("correct/horse+battery=="),
+            &directory.path().join("correct/horse"),
+            &file,
+            directory.path(),
+        ] {
+            let client = find(Some(path), None).unwrap_err();
+            let server = nova_server::read_password(Some(path), Err(VarError::NotPresent));
+            let server = format!("{:#}", server.unwrap_err());
+            let name = |error: &str| {
+                error
+                    .split_once("the password file")
+                    .unwrap()
+                    .1
+                    .split(": ")
+                    .next()
+                    .map(str::to_owned)
+            };
+            assert_eq!(name(&client), name(&server));
+            assert!(!client.contains("horse"), "{client}");
         }
     }
 

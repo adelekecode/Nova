@@ -1,15 +1,17 @@
 //! Estimating how much memory an index uses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use nova_types::{SeriesId, SeriesKey};
+use nova_types::{MetricName, SeriesId, SeriesKey};
 
-use crate::{SeriesIndex, postings::Postings};
+use crate::{SeriesIndex, index::Label, postings::Postings};
 
 /// Allocators hand out memory in steps of about this many bytes.
 const ALLOCATION_STEP: usize = 16;
 /// What one more series adds to a posting list, with the unused space of a growing list.
 const POSTING_BYTES: usize = 2 * size_of::<SeriesId>();
+/// Even a tree with one entry has space for about this many.
+const FIRST_TREE_ENTRIES: usize = 7;
 /// The smallest allocation of a posting list.
 const FIRST_POSTING_BYTES: usize = 4 * size_of::<SeriesId>();
 
@@ -32,7 +34,7 @@ impl SeriesIndex {
             .map(|(name, label)| {
                 let values = label.values.iter();
                 entry_bytes(name, &label.series)
-                    + table_bytes(&label.values)
+                    + tree_bytes(&label.values)
                     + values
                         .map(|(value, postings)| entry_bytes(value, postings))
                         .sum::<usize>()
@@ -49,6 +51,33 @@ impl SeriesIndex {
         self.content_bytes + self.own_table_bytes()
     }
 
+    /// Estimates the memory that one series uses, in bytes, or returns `None` if it isn't in the index.
+    ///
+    /// What several series have in common, such as the name of their metric, is divided among them, so that all
+    /// series together use about as much as the index does.
+    #[must_use]
+    pub fn series_bytes(&self, key: &SeriesKey) -> Option<usize> {
+        self.ids.get(key)?;
+        let share = |entry: usize, name: &str, postings: &Postings| {
+            (entry + entry_bytes(name, postings)) / postings.live().max(1)
+        };
+        let metric = self.metrics.get(&key.metric).map_or(0, |postings| {
+            let entry = tree_entry_bytes::<MetricName, Postings>();
+            share(entry, key.metric.as_str(), postings)
+        });
+        let labels = key.labels.iter().filter_map(|(name, value)| {
+            let label = self.labels.get(name)?;
+            let postings = label.values.get(value)?;
+            let entry = tree_entry_bytes::<String, Label>();
+            Some(
+                share(entry, name, &label.series)
+                    + share(tree_entry_bytes::<String, Postings>(), value, postings),
+            )
+        });
+        let tables = (table_bytes(&self.ids) + table_bytes(&self.keys)) / self.len();
+        Some(key_bytes(key) + tables + metric + labels.sum::<usize>())
+    }
+
     /// Estimates what adding a series does to `content_bytes`.
     pub(crate) fn growth_bytes(&self, key: &SeriesKey) -> usize {
         let metric = if self.metrics.contains_key(&key.metric) {
@@ -58,14 +87,19 @@ impl SeriesIndex {
         };
         let labels = key.labels.iter().map(|(name, value)| {
             let label = self.labels.get(name);
-            let name_bytes = label.map_or(allocated(name.len()), |_| 0);
+            let name_bytes = label.map_or(allocated(name.len()) + FIRST_POSTING_BYTES, |_| {
+                POSTING_BYTES
+            });
             let value_bytes = if label.is_some_and(|label| label.values.contains_key(value)) {
                 POSTING_BYTES
             } else {
-                let entry = 2 * (size_of::<(String, Postings)>() + 1);
-                entry + allocated(value.len()) + FIRST_POSTING_BYTES
+                let values = label.map_or(0, |label| label.values.len());
+                let new_entries = tree_entries(values + 1) - tree_entries(values);
+                new_entries * tree_entry_bytes::<String, Postings>()
+                    + allocated(value.len())
+                    + FIRST_POSTING_BYTES
             };
-            name_bytes + POSTING_BYTES + value_bytes
+            name_bytes + value_bytes
         });
         key_bytes(key) + metric + labels.sum::<usize>()
     }
@@ -78,8 +112,8 @@ impl SeriesIndex {
     fn own_table_bytes(&self) -> usize {
         table_bytes(&self.ids)
             + table_bytes(&self.keys)
-            + table_bytes(&self.metrics)
-            + table_bytes(&self.labels)
+            + tree_bytes(&self.metrics)
+            + tree_bytes(&self.labels)
     }
 }
 
@@ -102,6 +136,24 @@ fn entry_bytes(name: &str, postings: &Postings) -> usize {
 /// Hash tables leave an eighth of their slots empty and keep a byte of metadata for each.
 fn table_bytes<K, V>(table: &HashMap<K, V>) -> usize {
     allocated(table.capacity() * 8 / 7 * (size_of::<(K, V)>() + 1))
+}
+
+/// Nodes of a tree are partly empty, and the nodes above them take a little space too.
+fn tree_bytes<K, V>(tree: &BTreeMap<K, V>) -> usize {
+    tree_entries(tree.len()) * tree_entry_bytes::<K, V>()
+}
+
+/// Returns how many entries a tree has space for, apart from what is empty in every tree.
+fn tree_entries(used: usize) -> usize {
+    if used == 0 {
+        0
+    } else {
+        used.max(FIRST_TREE_ENTRIES)
+    }
+}
+
+const fn tree_entry_bytes<K, V>() -> usize {
+    size_of::<(K, V)>() * 8 / 5
 }
 
 const fn allocated(bytes: usize) -> usize {
@@ -141,17 +193,64 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_of_all_series_adds_up_to_that_of_the_index() {
+        let metric = |name: &str| MetricName::new(name).unwrap();
+        let mut index = SeriesIndex::default();
+        let mut keys = Vec::new();
+        for series in 0..5_000 {
+            let labels = LabelSet::new([
+                ("host", format!("web-{}", series / 10)),
+                ("pod", series.to_string()),
+            ]);
+            keys.push(SeriesKey::new(metric("cpu"), labels.unwrap()));
+            index.get_or_create(&keys[series]).unwrap();
+        }
+        let bytes = |index: &SeriesIndex, key| index.series_bytes(key).unwrap();
+        let sum: usize = keys.iter().map(|key| bytes(&index, key)).sum();
+        let exact = index.memory_bytes();
+        assert!(
+            (exact * 9 / 10..=exact * 11 / 10).contains(&sum),
+            "{sum} of {exact}"
+        );
+
+        // A value that no other series has costs more than one that is shared.
+        let labels = |host| LabelSet::new([("host", host), ("pod", "x")]).unwrap();
+        let (shared, alone) = (labels("web-1"), labels("alone"));
+        let [shared, alone] = [shared, alone].map(|labels| SeriesKey::new(metric("cpu"), labels));
+        assert_eq!(index.series_bytes(&shared), None);
+        index.get_or_create(&shared).unwrap();
+        index.get_or_create(&alone).unwrap();
+        assert!(bytes(&index, &alone) > bytes(&index, &shared) + 50);
+    }
+
+    fn check(index: &SeriesIndex) {
+        let (exact, estimate) = (index.memory_bytes(), index.approximate_bytes());
+        assert!(
+            (exact * 3 / 4..=exact * 3 / 2).contains(&estimate),
+            "{estimate} of {exact} for {} series",
+            index.len()
+        );
+    }
+
+    #[test]
+    fn running_estimate_includes_new_names_of_labels() {
+        for values in [1, 3, 20] {
+            let mut index = SeriesIndex::default();
+            for series in 0..2_000 {
+                let name = |label: usize| format!("label_{}_{label}", series / values);
+                let labels = (0..16).map(|label| (name(label), series.to_string()));
+                let labels = LabelSet::new(labels).unwrap();
+                let key = SeriesKey::new(MetricName::new("cpu").unwrap(), labels);
+                index.get_or_create(&key).unwrap();
+            }
+            check(&index);
+        }
+    }
+
+    #[test]
     fn running_estimate_stays_close_to_the_exact_sum() {
         let mut index = SeriesIndex::default();
         let mut ids = Vec::new();
-        let check = |index: &SeriesIndex| {
-            let (exact, estimate) = (index.memory_bytes(), index.approximate_bytes());
-            assert!(
-                (exact * 3 / 4..=exact * 3 / 2).contains(&estimate),
-                "{estimate} of {exact} for {} series",
-                index.len()
-            );
-        };
         for series in 0..20_000 {
             let metric = MetricName::new(format!("metric-{}", series % 7)).unwrap();
             let labels = LabelSet::new([

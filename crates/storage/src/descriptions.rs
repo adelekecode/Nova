@@ -14,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nova_wal::sync;
+
 use crate::{
     StorageError,
     files::UnpublishedFile,
@@ -96,10 +98,10 @@ impl DescriptionFile {
         let cut = (bytes.len() - length) as u64;
         let length = length as u64;
         if cut > 0 {
-            file.set_len(length)
-                .and_then(|()| file.sync_all())
-                .map_err(error)?;
+            file.set_len(length).map_err(error)?;
         }
+        // The last process can have ended before it synchronized what it wrote. That is visible from now on.
+        sync::file(&file).map_err(error)?;
         let file = Self {
             path,
             output: Some(Output { file, length }),
@@ -147,7 +149,7 @@ impl DescriptionFile {
         let written = output
             .file
             .write_all(&record)
-            .and_then(|()| output.file.sync_data());
+            .and_then(|()| sync::file(&output.file));
         if let Err(failure) = written {
             self.is_uncertain = output.restore().is_err();
             return Err(error(failure));
@@ -162,7 +164,7 @@ impl Output {
     /// Removes everything that was not acknowledged.
     fn restore(&mut self) -> std::io::Result<()> {
         self.file.set_len(self.length)?;
-        self.file.sync_all()
+        sync::file(&self.file)
     }
 }
 

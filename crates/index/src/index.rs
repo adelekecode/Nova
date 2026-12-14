@@ -1,6 +1,10 @@
 //! The in-memory index: which series exist, and which of them have each label.
 
-use std::{collections::HashMap, hash::Hash, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::Hash,
+    sync::Arc,
+};
 
 use nova_types::{MetricName, SeriesId, SeriesKey};
 
@@ -62,8 +66,11 @@ pub struct SeriesIndex {
     pub(crate) next_id: u64,
     pub(crate) ids: HashMap<Arc<SeriesKey>, SeriesId>,
     pub(crate) keys: HashMap<SeriesId, Arc<SeriesKey>>,
-    pub(crate) metrics: HashMap<MetricName, Postings>,
-    pub(crate) labels: HashMap<String, Label>,
+    /// In order, like all names below, so that they can be listed in parts.
+    pub(crate) metrics: BTreeMap<MetricName, Postings>,
+    /// Number of metrics that some live series has.
+    pub(crate) live_metrics: usize,
+    pub(crate) labels: BTreeMap<String, Label>,
     /// Removed series that may still be in posting lists.
     pub(crate) tombstones: usize,
     /// Estimated size of everything the tables above refer to, without the tables themselves.
@@ -76,7 +83,7 @@ pub struct Label {
     /// Series that have the label, whatever its value.
     pub series: Postings,
     /// Series by the label's value.
-    pub values: HashMap<String, Postings>,
+    pub values: BTreeMap<String, Postings>,
     /// Number of values that some live series has.
     pub live_values: usize,
 }
@@ -144,6 +151,9 @@ impl SeriesIndex {
         self.content_bytes = self.content_bytes.saturating_sub(memory::key_bytes(&key));
         if let Some(postings) = self.metrics.get_mut(&key.metric) {
             postings.remove_one();
+            if postings.live() == 0 {
+                self.live_metrics -= 1;
+            }
         }
         for (name, value) in key.labels.iter() {
             if let Some(label) = self.labels.get_mut(name) {
@@ -162,8 +172,6 @@ impl SeriesIndex {
         let is_live = |id: &SeriesId| self.keys.contains_key(id);
         self.metrics.retain(|_, postings| postings.compact(is_live));
         self.labels.retain(|_, label| label.compact(is_live));
-        shrink(&mut self.metrics);
-        shrink(&mut self.labels);
         shrink(&mut self.ids);
         shrink(&mut self.keys);
         self.tombstones = 0;
@@ -191,7 +199,11 @@ impl SeriesIndex {
     /// Adds a series that does not exist yet, under an identifier no lower than `next_id`.
     pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) {
         self.content_bytes += self.growth_bytes(&key);
-        self.metrics.entry(key.metric.clone()).or_default().push(id);
+        let postings = self.metrics.entry(key.metric.clone()).or_default();
+        postings.push(id);
+        if postings.live() == 1 {
+            self.live_metrics += 1;
+        }
         for (name, value) in key.labels.iter() {
             let label = self.labels.entry(name.to_owned()).or_default();
             label.push(value, id);
@@ -268,7 +280,6 @@ impl Label {
 
     fn compact(&mut self, is_live: impl Fn(&SeriesId) -> bool + Copy) -> bool {
         self.values.retain(|_, postings| postings.compact(is_live));
-        shrink(&mut self.values);
         self.series.compact(is_live)
     }
 }
@@ -316,11 +327,7 @@ mod tests {
             index.remove(*id);
         }
         index.compact();
-        for capacity in [
-            index.ids.capacity(),
-            index.keys.capacity(),
-            index.labels["host"].values.capacity(),
-        ] {
+        for capacity in [index.ids.capacity(), index.keys.capacity()] {
             assert!((100..1000).contains(&capacity), "{capacity}");
         }
     }

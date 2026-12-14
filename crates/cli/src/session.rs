@@ -12,10 +12,12 @@ use crate::{
     doctor::run_doctor_on_connection,
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
+    names::Names,
     output::{OutputMode, colorize, is_refused, print_response},
     syntax::{Beginning, split},
     times::{now, resolve},
     transfer::Transfer,
+    view::View,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,6 +54,10 @@ pub async fn run_repl(
         } else {
             "not connected> "
         };
+        if let Some(helper) = editor.helper_mut() {
+            let access = client.is_connected().then(|| client.access().clone());
+            helper.names.start_command(access);
+        }
         match editor.readline(prompt) {
             Ok(input) => {
                 for command in commands(&input) {
@@ -160,6 +166,10 @@ pub async fn run_command(
                 transfer?.run(client, output).await?;
                 return Ok(Outcome::Done);
             }
+            if let Some(view) = View::parse(&words_of(command), now()) {
+                view?.run(client, output).await?;
+                return Ok(Outcome::Done);
+            }
             let response = client.send(&resolve(command, now())).await?;
             print_response(&response, output);
             if is_refused(&response) {
@@ -204,12 +214,17 @@ async fn authenticate(
     })
 }
 
-fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+/// Splits a command like the server does.
+fn words_of(command: &str) -> Vec<&str> {
     let Beginning {
         mut words, current, ..
     } = split(command);
     words.push(current);
-    let transfer = Transfer::parse(&words, now())?;
+    words
+}
+
+fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {
+    let transfer = Transfer::parse(&words_of(command), now())?;
     Some(transfer.and_then(|transfer| {
         ensure!(
             !transfer.reads_standard_input(),
@@ -227,6 +242,7 @@ fn line_editor(output: OutputMode) -> anyhow::Result<LineEditor> {
     let mut editor = Editor::with_config(config).context("failed to initialize line editor")?;
     editor.set_helper(Some(CommandHelper {
         hints: output.color,
+        names: Names::new(),
     }));
     Ok(editor)
 }

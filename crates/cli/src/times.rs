@@ -73,7 +73,7 @@ pub fn parse_timestamp(word: &str, now: i64) -> Option<i64> {
 }
 
 /// Parses a duration such as `90s` or `1h30m`, where every number has a unit.
-fn parse_duration(text: &str) -> Option<i64> {
+pub fn parse_duration(text: &str) -> Option<i64> {
     let mut rest = text;
     let mut total = 0_i64;
     while !rest.is_empty() {
@@ -88,11 +88,56 @@ fn parse_duration(text: &str) -> Option<i64> {
     (!text.is_empty()).then_some(total)
 }
 
+/// Writes milliseconds since 1970 as a date and a time, which are those of UTC.
+pub fn format_time(millis: i64) -> String {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    const DAYS_PER_ERA: i64 = 146_097;
+    // Years start in March here, so that the day that only leap years have is the last. The calendar
+    // repeats every 400 years, which is an era.
+    let days = millis.div_euclid(DAY) + 719_468;
+    let (era, day) = (days.div_euclid(DAYS_PER_ERA), days.rem_euclid(DAYS_PER_ERA));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+
+    let millis = millis.rem_euclid(DAY);
+    let (seconds, millis) = (millis / 1000, millis % 1000);
+    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let fraction = if millis == 0 {
+        String::new()
+    } else {
+        format!(".{millis:03}")
+    };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}{fraction} UTC")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_time, resolve};
+    use super::{format_time, parse_time, resolve};
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn writes_dates() {
+        for (millis, expected) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (-1, "1969-12-31 23:59:59.999 UTC"),
+            (951_782_400_000, "2000-02-29 00:00:00 UTC"),
+            (951_868_800_000, "2000-03-01 00:00:00 UTC"),
+            (1_700_000_000_000, "2023-11-14 22:13:20 UTC"),
+            (1_735_689_599_000, "2024-12-31 23:59:59 UTC"),
+            (4_107_542_400_000, "2100-03-01 00:00:00 UTC"),
+            (-62_135_596_800_000, "0001-01-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(format_time(millis), expected);
+        }
+        // The first and the last time there is.
+        assert!(format_time(i64::MIN).starts_with("-292275055-05-16"));
+        assert!(format_time(i64::MAX).starts_with("292278994-08-17"));
+    }
 
     #[test]
     fn times_are_relative_to_now() {

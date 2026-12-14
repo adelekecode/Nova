@@ -334,6 +334,69 @@ async fn retention_is_set_for_each_series() {
 }
 
 #[tokio::test]
+async fn names_are_listed() {
+    let limits = ServerLimits {
+        query: Limits {
+            max_series: 3,
+            ..Limits::default()
+        },
+        ..ServerLimits::default()
+    };
+    let (address, shutdown, server) = start_server_with_limits(limits).await;
+    for (command, expected) in [
+        ("LIST METRICS", "LIST 0 END"),
+        (
+            r#"BATCH cpu{host="web 1"} 1 1 cpu{az="b",host="a"} 1 1 mem 1 1 disk 1 1 net 1 1"#,
+            "OK",
+        ),
+        ("LIST METRICS", "LIST 3 MORE cpu disk mem"),
+        ("list metrics after mem", "LIST 1 END net"),
+        // The server's own limit is lower.
+        ("LIST METRICS LIMIT 100", "LIST 3 MORE cpu disk mem"),
+        ("LIST LABELS LIMIT 1", "LIST 1 MORE az"),
+        ("LIST LABELS mem", "LIST 0 END"),
+        ("LIST VALUES host", r#"LIST 2 END a "web 1""#),
+        (
+            r#"LIST VALUES host cpu{!az} AFTER "v 1""#,
+            r#"LIST 1 END "web 1""#,
+        ),
+        (
+            "LIST SERIES cpu",
+            r#"LIST 2 END cpu{az="b",host="a"} cpu{host="web 1"}"#,
+        ),
+        (
+            r#"LIST SERIES cpu AFTER cpu{host="a",az="b"}"#,
+            r#"LIST 1 END cpu{host="web 1"}"#,
+        ),
+        ("LIST", "ERR WRONG_ARITY wrong number of arguments"),
+        ("TOP METRICS LIMIT 2", "TOP 2 cpu 2 disk 1"),
+        ("TOP METRICS", "TOP 3 cpu 2 disk 1 mem 1"),
+        ("TOP LABELS", "TOP 2 host 2 2 az 1 1"),
+        ("TOP VALUES host", r#"TOP 2 a 1 "web 1" 1"#),
+        (
+            "MEMORY none",
+            "MEMORY series=0 total_bytes=0 index_bytes=0 point_bytes=0 segment_index_bytes=0 description_bytes=0",
+        ),
+        (
+            r#"LIST SERIES cpu{host=~"("}"#,
+            r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
+        ),
+    ] {
+        assert_eq!(send(address, command).await, expected, "{command}");
+    }
+    for (command, series) in [("MEMORY", 5), ("MEMORY cpu", 2), ("MEMORY cpu{az}", 1)] {
+        let answer = send(address, command).await;
+        assert!(
+            answer.starts_with(&format!("MEMORY series={series} total_bytes=")),
+            "{answer}"
+        );
+    }
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
 async fn invalid_batch_does_not_partially_apply() {
     let (address, shutdown, server) = start_server().await;
 

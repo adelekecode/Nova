@@ -4,15 +4,21 @@
 //! name even while there are no points under it.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    borrow::Borrow,
+    collections::{
+        BTreeMap,
+        Bound::{Excluded, Unbounded},
+        HashMap, HashSet,
+        hash_map::Entry,
+    },
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, Retention,
-    SeriesKey,
+    Counted, InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
+    MatchKind, MetricName, NameKind, Retention, Selector, SeriesKey,
 };
 use tracing::warn;
 
@@ -50,7 +56,7 @@ impl Description {
         Ok(())
     }
 
-    fn label(&self, name: &str) -> Option<&str> {
+    pub(crate) fn label(&self, name: &str) -> Option<&str> {
         let mut labels = self.labels.iter();
         labels.find_map(|(found, value)| (found == name).then_some(value.as_str()))
     }
@@ -79,14 +85,72 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What has an entry that all series with the same name share.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Named {
+    Metric,
+    Label,
+}
+
+impl Named {
+    /// Estimates how much memory the entry takes, in bytes. It is in a tree whose nodes are partly empty.
+    const fn entry_bytes(self, name: &str) -> usize {
+        /// Even a tree with one entry has space for this many.
+        const NODE_ENTRIES: usize = 11;
+        name.len()
+            + match self {
+                Self::Metric => size_of::<(MetricName, Vec<Arc<SeriesKey>>)>() * 8 / 5 + 32,
+                // Its values are in a tree of their own.
+                Self::Label => {
+                    size_of::<(String, DescribedLabel)>() * 8 / 5
+                        + NODE_ENTRIES * size_of::<(String, DescribedValue)>()
+                }
+            }
+    }
+}
+
+/// Returns the metric and the names of all labels of a described series.
+fn names_in<'a>(
+    series: &'a SeriesKey,
+    description: &'a Description,
+) -> impl Iterator<Item = (Named, &'a str)> {
+    let in_key = series.labels.iter().map(|(name, _)| name);
+    let described = description.labels.iter().map(|(name, _)| name.as_str());
+    let labels = in_key.chain(described).map(|name| (Named::Label, name));
+    std::iter::once((Named::Metric, series.metric.as_str())).chain(labels)
+}
+
 #[derive(Debug, Default)]
 struct State {
     by_series: HashMap<Arc<SeriesKey>, Arc<Description>>,
-    by_label: HashMap<String, HashMap<String, Vec<Arc<SeriesKey>>>>,
+    /// In order, like labels and their values, so that they can be listed in parts. Nothing is ever removed
+    /// from these lists, so a position in one keeps its meaning.
+    by_metric: BTreeMap<MetricName, Vec<Arc<SeriesKey>>>,
+    by_label: BTreeMap<String, DescribedLabel>,
     /// The shortest limit of any.
     shortest: Retention,
     /// Roughly how much memory all of them use.
     bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct DescribedLabel {
+    values: BTreeMap<String, DescribedValue>,
+    /// How many series have the label, whether it is in their key or their description.
+    all: usize,
+    /// How many series have the label from their description. Others in the list have it in their key, so
+    /// that the index counts them when they have points.
+    series: usize,
+    /// How many values are in some description.
+    described_values: usize,
+}
+
+#[derive(Debug, Default)]
+struct DescribedValue {
+    /// All described series with the value, whether it is in their key or their description.
+    list: Vec<Arc<SeriesKey>>,
+    /// How many of them have it from their description.
+    series: usize,
 }
 
 impl Descriptions {
@@ -164,6 +228,7 @@ impl Descriptions {
         let mut results = Vec::new();
         let mut accepted = Vec::new();
         let mut names = HashSet::new();
+        let mut new = HashSet::new();
         let mut sizes = Vec::with_capacity(requests.len());
         for request in requests {
             let series = std::mem::take(&mut *lock(&request.series));
@@ -179,7 +244,7 @@ impl Descriptions {
                 } else if count + accepted.len() >= self.max_series || bytes >= self.max_bytes {
                     Err(EngineError::DescriptionLimit)
                 } else {
-                    bytes += memory_bytes(&series, &description);
+                    bytes += self.read().growth_bytes(&series, &description, &mut new);
                     names.insert(series.clone());
                     accepted.push((results.len(), series, description));
                     Ok(())
@@ -249,6 +314,14 @@ impl Descriptions {
         self.read().bytes
     }
 
+    /// Estimates the memory that one description uses, in bytes. What several have in common is divided among them.
+    pub fn bytes_of(&self, series: &SeriesKey, description: &Description) -> usize {
+        let state = self.read();
+        let shared = names_in(series, description)
+            .map(|(named, name)| named.entry_bytes(name) / state.users(named, name).max(1));
+        description_bytes(series, description) + shared.sum::<usize>()
+    }
+
     /// Returns how many described series have a label with a value.
     pub fn count_with_label(&self, name: &str, value: &str) -> usize {
         self.read().with_label(name, value).len()
@@ -277,8 +350,72 @@ impl Descriptions {
         })
     }
 
+    /// Returns up to `limit` names of described series in ascending order, starting after one of them.
+    ///
+    /// The numbers only count what is in descriptions. They are 0 for names that are only in the keys.
+    pub fn names_after(&self, kind: &NameKind, after: Option<&str>, limit: usize) -> Vec<Counted> {
+        let state = self.read();
+        match kind {
+            NameKind::Metric => names_after(&state.by_metric, after, limit, |_| (0, 0)),
+            NameKind::Label => names_after(&state.by_label, after, limit, DescribedLabel::count),
+            NameKind::ValueOf(label) => state.by_label.get(label).map_or_else(Vec::new, |label| {
+                names_after(&label.values, after, limit, |value| (value.series, 0))
+            }),
+        }
+    }
+
+    /// Returns up to `limit` described series, starting at a position. All that satisfy the selector are at
+    /// some position, next to others.
+    pub fn candidates(
+        &self,
+        selector: &Selector,
+        position: usize,
+        limit: usize,
+    ) -> Vec<Arc<SeriesKey>> {
+        let state = self.read();
+        let mut conditions = selector.matchers.iter();
+        // Always the first of them, so that every position is in the same list.
+        let list = match conditions.find(|matcher| matcher.kind == MatchKind::Equal) {
+            Some(matcher) => {
+                let values = state.by_label.get(&matcher.name);
+                let value = values.and_then(|label| label.values.get(&matcher.value));
+                value.map(|value| &value.list)
+            }
+            None => state.by_metric.get(&selector.metric),
+        };
+        let following = list.and_then(|list| list.get(position..));
+        let following = following.unwrap_or_default();
+        following[..limit.min(following.len())].to_vec()
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, State> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Returns up to `limit` names in a map after one of them.
+fn names_after<K: Borrow<str> + Ord, V>(
+    names: &BTreeMap<K, V>,
+    after: Option<&str>,
+    limit: usize,
+    count: impl Fn(&V) -> (usize, usize),
+) -> Vec<Counted> {
+    let after = after.map_or(Unbounded, Excluded);
+    let following = names.range::<str, _>((after, Unbounded)).take(limit);
+    let counted = following.map(|(name, entry)| {
+        let (series, values) = count(entry);
+        Counted {
+            name: name.borrow().to_owned(),
+            series,
+            values,
+        }
+    });
+    counted.collect()
+}
+
+impl DescribedLabel {
+    const fn count(&self) -> (usize, usize) {
+        (self.series, self.described_values)
     }
 }
 
@@ -302,34 +439,69 @@ impl State {
     fn with_label(&self, name: &str, value: &str) -> &[Arc<SeriesKey>] {
         let values = self.by_label.get(name);
         values
-            .and_then(|values| values.get(value))
-            .map_or(&[], Vec::as_slice)
+            .and_then(|label| label.values.get(value))
+            .map_or(&[], |value| value.list.as_slice())
+    }
+
+    /// Estimates what adding a description does to the memory that all of them use. `new` has the names that others
+    /// need an entry for, which are added at the same time, and gets those of this one.
+    fn growth_bytes(
+        &self,
+        series: &SeriesKey,
+        description: &Description,
+        new: &mut HashSet<(Named, String)>,
+    ) -> usize {
+        let names = names_in(series, description);
+        let added = names.filter(|&(named, name)| {
+            self.users(named, name) == 0 && new.insert((named, name.to_owned()))
+        });
+        let added = added.map(|(named, name)| named.entry_bytes(name));
+        description_bytes(series, description) + added.sum::<usize>()
+    }
+
+    /// Returns how many descriptions need the entry of a name.
+    fn users(&self, named: Named, name: &str) -> usize {
+        match named {
+            Named::Metric => self.by_metric.get(name).map_or(0, Vec::len),
+            Named::Label => self.by_label.get(name).map_or(0, |label| label.all),
+        }
     }
 
     /// Adds a description. If there is one for the series already, that stays.
     fn insert(&mut self, series: SeriesKey, description: Description) {
         let series = Arc::new(series);
+        let growth = self.growth_bytes(&series, &description, &mut HashSet::new());
         let Entry::Vacant(entry) = self.by_series.entry(Arc::clone(&series)) else {
             return;
         };
-        self.bytes += memory_bytes(&series, &description);
+        self.bytes += growth;
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));
+        let same_metric = self.by_metric.entry(series.metric.clone());
+        same_metric.or_default().push(Arc::clone(&series));
         // The index only knows the labels of series that have points.
+        let in_key = series.labels.iter().map(|label| (label, false));
         let described = description.labels.iter();
-        let described = described.map(|(name, value)| (name.as_str(), value.as_str()));
-        for (name, value) in series.labels.iter().chain(described) {
-            let values = self.by_label.entry(name.to_owned()).or_default();
-            let series = Arc::clone(&series);
-            values.entry(value.to_owned()).or_default().push(series);
+        let described = described.map(|(name, value)| ((name.as_str(), value.as_str()), true));
+        for ((name, value), is_described) in in_key.chain(described) {
+            let label = self.by_label.entry(name.to_owned()).or_default();
+            let value = label.values.entry(value.to_owned()).or_default();
+            value.list.push(Arc::clone(&series));
+            label.all += 1;
+            if is_described {
+                label.series += 1;
+                label.described_values += usize::from(value.series == 0);
+                value.series += 1;
+            }
         }
         entry.insert(Arc::new(description));
     }
 }
 
-/// Estimates the memory that the description of a series takes, in bytes.
-fn memory_bytes(series: &SeriesKey, description: &Description) -> usize {
+/// Estimates the memory that the description of a series takes, in bytes, without the entries for its metric and
+/// the names of its labels, which others can have too.
+fn description_bytes(series: &SeriesKey, description: &Description) -> usize {
     // The text of all labels exists twice: with the series or its description, and where series are found by
     // their labels. Every label also has an entry in a list there, and perhaps in a map.
     let length = |(name, value): (&str, &str)| name.len() + value.len();

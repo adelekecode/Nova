@@ -6,9 +6,9 @@ use std::{
     iter,
 };
 
-use nova_protocol::{parse_result, parse_retention_list};
+use nova_protocol::{parse_list, parse_result, parse_retention_list, parse_top_answer, write_name};
 
-use crate::data::Answer;
+use crate::data::{Answer, TOP_NUMBERS};
 
 /// How answers are shown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -118,9 +118,21 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
         );
         return format_rows(&rows.collect::<Vec<_>>());
     }
-    if let Some(rest) = response
-        .strip_prefix("INFO ")
-        .or_else(|| response.strip_prefix("EXPLAIN "))
+    if let Ok(list) = parse_list(response) {
+        let names = list.names.iter().map(|name| write_name(name) + "\n");
+        let more = match list.names.last() {
+            Some(last) if list.has_more => format!(", more with AFTER {}", write_name(last)),
+            _ => String::new(),
+        };
+        let total = format!("({} names{more})", list.names.len());
+        return names.collect::<String>() + &colorize(output.color, "90", &total);
+    }
+    if let Ok(names) = parse_top_answer(response) {
+        return format_top(&names, output.color);
+    }
+    if let Some(rest) = ["INFO ", "EXPLAIN ", "MEMORY "]
+        .iter()
+        .find_map(|name| response.strip_prefix(name))
     {
         return format_info(rest, output.color);
     }
@@ -204,6 +216,31 @@ fn format_info(rest: &str, color: bool) -> String {
     format_rows(&fields)
 }
 
+/// Formats names with how many series have them, and for labels also how many values there are.
+fn format_top(names: &[(String, Vec<usize>)], color: bool) -> String {
+    let name_width = names
+        .iter()
+        .map(|(name, _)| write_name(name).chars().count());
+    let name_width = name_width.max().unwrap_or(0).max("name".len());
+    let columns = names.first().map_or(0, |(_, numbers)| numbers.len());
+    let mut output = String::new();
+    if columns > 0 {
+        let _ = write!(output, "{:<name_width$}", "name");
+        for title in &TOP_NUMBERS[..columns] {
+            let _ = write!(output, "{title:>12}");
+        }
+        output.push('\n');
+    }
+    for (name, numbers) in names {
+        let _ = write!(output, "{:<name_width$}", write_name(name));
+        for number in numbers {
+            let _ = write!(output, "{number:>12}");
+        }
+        output.push('\n');
+    }
+    output + &colorize(color, "90", &format!("({} names)", names.len()))
+}
+
 /// Formats names and values in two columns.
 fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
     let key_width = rows
@@ -247,6 +284,9 @@ mod tests {
                 format!("SERIES {hostile}"),
                 format!("SERIES 1 cpu{{a=\"{hostile}\"}} 1 1 2"),
                 format!("RETENTION 1d 1 cpu{{a=\"{hostile}\"}} 1d"),
+                format!("LIST 1 MORE {hostile}"),
+                format!("TOP 1 {hostile} 1"),
+                format!("MEMORY series={hostile}"),
                 format!("INFO version={hostile} {hostile}=1"),
                 format!("EXPLAIN metric={hostile}"),
             ] {
@@ -270,6 +310,42 @@ mod tests {
             format_response(response, plain_output()),
             "(all others)     30d\ncpu{host=\"a b\"}  1d\nmem              forever"
         );
+    }
+
+    #[test]
+    fn lists_names_in_lines() {
+        for (response, expected) in [
+            ("LIST 0 END", "(0 names)"),
+            (
+                r#"LIST 2 END cpu cpu{a="b c"}"#,
+                "cpu\ncpu{a=\"b c\"}\n(2 names)",
+            ),
+            (
+                r#"LIST 2 MORE a "b c""#,
+                "a\n\"b c\"\n(2 names, more with AFTER \"b c\")",
+            ),
+            ("LIST 3 END a", "LIST 3 END a"),
+        ] {
+            assert_eq!(format_response(response, plain_output()), expected);
+        }
+    }
+
+    #[test]
+    fn shows_the_largest_names_in_columns() {
+        for (response, expected) in [
+            ("TOP 0", "(0 names)"),
+            (
+                r#"TOP 2 cpu.usage 1200000 "a b" 3"#,
+                "name           series\ncpu.usage     1200000\n\"a b\"               3\n(2 names)",
+            ),
+            (
+                "TOP 1 host 12 3",
+                "name      series      values\nhost          12           3\n(1 names)",
+            ),
+            ("TOP 1 host", "TOP 1 host"),
+        ] {
+            assert_eq!(format_response(response, plain_output()), expected);
+        }
     }
 
     #[test]

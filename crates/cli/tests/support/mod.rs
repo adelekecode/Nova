@@ -1,6 +1,7 @@
 //! A server in the process of the test, and the real `nova-cli` binary.
 
 use std::{
+    fmt::Debug,
     io::ErrorKind,
     net::SocketAddr,
     path::Path,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::Engine;
+use nova_engine::{Engine, EngineError};
 use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
 
@@ -36,21 +37,19 @@ impl Server {
     ) -> Self {
         let password = password.map(|password| Password::new(password.to_owned()).unwrap());
         let runtime = Runtime::new().unwrap();
-        let started = Instant::now();
-        let listener = loop {
-            match runtime.block_on(TcpListener::bind(address)) {
-                // Another test can have got the port of a server that was stopped.
-                Err(error)
-                    if error.kind() == ErrorKind::AddrInUse
-                        && started.elapsed() < Duration::from_secs(20) =>
-                {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                result => break result.unwrap(),
-            }
-        };
+        // Another test can have got the port of a server that was stopped.
+        let listener = retry(
+            || runtime.block_on(TcpListener::bind(address)),
+            |error| error.kind() == ErrorKind::AddrInUse,
+        );
         let address = listener.local_addr().unwrap();
-        let engine = Arc::new(Engine::open(data_directory).unwrap());
+        // A process that another test is just starting has copies of all open files for a moment. One of them can
+        // be the lock of a server that was stopped.
+        let engine = retry(
+            || Engine::open(data_directory),
+            |error| matches!(error, EngineError::DataDirectoryLocked(_)),
+        );
+        let engine = Arc::new(engine);
         let (shutdown, receiver) = oneshot::channel();
         let task = runtime.spawn(async move {
             let monitor = Arc::new(Monitor::default());
@@ -81,6 +80,22 @@ impl Server {
     pub fn stop(self) {
         self.shutdown.send(()).unwrap();
         self.runtime.block_on(self.task).unwrap();
+    }
+}
+
+/// Tries something again for a while, as long as it fails for a reason that goes away.
+fn retry<T, E: Debug>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    is_temporary: impl Fn(&E) -> bool,
+) -> T {
+    let started = Instant::now();
+    loop {
+        match attempt() {
+            Err(error) if is_temporary(&error) && started.elapsed() < Duration::from_secs(20) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
     }
 }
 

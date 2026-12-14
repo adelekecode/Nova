@@ -112,7 +112,7 @@ warning.
 - A merge is paused while points move to disk, and a read is held open across a merge.
 - A real server is killed again and again while it merges, and must catch up afterwards.
 
-As in RFC 0001, these cover crashes of the process and not a loss of power.
+The simulated loss of power in RFC 0001 covers merges too.
 
 ## Measurements
 

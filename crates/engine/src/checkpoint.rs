@@ -92,7 +92,7 @@ pub struct Signals {
 #[derive(Default)]
 #[cfg_attr(
     test,
-    expect(clippy::struct_excessive_bools, reason = "one is only for tests")
+    expect(clippy::struct_excessive_bools, reason = "two are only for tests")
 )]
 struct State {
     /// There are sealed segments that the thread may not have seen.
@@ -105,6 +105,9 @@ struct State {
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
+    /// Whether there is nothing to do right now.
+    #[cfg(test)]
+    waiting: bool,
     /// How often the thread started to look for expired points.
     #[cfg(test)]
     sweeps: u64,
@@ -164,6 +167,7 @@ impl Signals {
         #[cfg(test)]
         {
             state.idle = matches!(wait, Wait::Request) && !state.requested;
+            state.waiting = !matches!(wait, Wait::Pause(_)) && !state.requested;
         }
         let is_quiet = |state: &mut State| !state.stopping && !state.requested;
         state = match wait {
@@ -188,6 +192,7 @@ impl Signals {
         #[cfg(test)]
         {
             state.idle = false;
+            state.waiting = false;
         }
         state.requested = false;
         !state.stopping
@@ -203,6 +208,13 @@ impl Signals {
     pub fn is_idle(&self) -> bool {
         let state = self.lock();
         state.idle && !state.requested
+    }
+
+    /// Returns whether there is nothing to do right now, although something may be planned for later.
+    #[cfg(test)]
+    pub fn is_waiting(&self) -> bool {
+        let state = self.lock();
+        state.waiting && !state.requested
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

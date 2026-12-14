@@ -11,6 +11,8 @@ use tokio::{
     time::timeout,
 };
 
+use crate::{Error, options::Password};
+
 /// How much is read at once.
 const READ_BYTES: usize = 16 * 1024;
 
@@ -25,6 +27,20 @@ pub enum Interrupted {
     Timeout,
 }
 
+/// Why there is no connection.
+pub enum NotOpened {
+    /// It may work later.
+    Failed(io::Error),
+    /// The server needs a password, or another one. Trying the same again only uses up attempts.
+    Refused(Error),
+}
+
+impl From<io::Error> for NotOpened {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 pub struct Connection {
     stream: TcpStream,
     /// What has arrived, but doesn't belong to a complete answer yet.
@@ -32,11 +48,11 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects, and makes sure that the server has a place for the connection.
+    /// Connects, logs in if there is a password, and makes sure that the server has a place for the connection.
     ///
     /// A server without one accepts the connection, says so, and closes it. Without this check, the first
     /// request could get lost that way, and nobody would know whether it was carried out.
-    pub async fn open(address: &str) -> io::Result<Self> {
+    pub async fn open(address: &str, password: Option<&Password>) -> Result<Self, NotOpened> {
         let stream = TcpStream::connect(address).await?;
         // Requests are written in one piece, so waiting for more would only delay them.
         stream.set_nodelay(true)?;
@@ -44,20 +60,35 @@ impl Connection {
             stream,
             input: Vec::new(),
         };
+        let (requests, expected): (_, &[_]) = match password {
+            Some(password) => (
+                format!("AUTH {}\nPING\n", password.reveal()),
+                &["OK", "PONG"],
+            ),
+            None => ("PING\n".to_owned(), &["PONG"]),
+        };
         let mut answers = Vec::new();
         let result = connection
-            .exchange("PING\n", 1, Duration::MAX, &mut answers)
+            .exchange(&requests, expected.len(), Duration::MAX, &mut answers)
             .await;
-        match (result, answers.first()) {
-            (Ok(()), Some(answer)) if answer == "PONG" => Ok(connection),
-            (_, Some(answer)) if answer.starts_with("ERR ") => {
-                Err(io::Error::new(ErrorKind::ConnectionRefused, answer.clone()))
-            }
-            (Err(Interrupted::Lost(error)), _) => Err(error),
+        // Something else than Nova could send back what it was sent, and that must not end up in an error.
+        answers
+            .retain(|answer| password.is_none_or(|password| !answer.contains(password.reveal())));
+        let refusal = answers.iter().find(|answer| answer.starts_with("ERR "));
+        match (result, refusal) {
+            (Ok(()), None) if answers == expected => Ok(connection),
+            (_, Some(answer)) => Err(match Error::from_answer(answer) {
+                Some(error @ Error::Refused { .. }) if is_about_login(&error) => {
+                    NotOpened::Refused(error)
+                }
+                _ => io::Error::new(ErrorKind::ConnectionRefused, answer.clone()).into(),
+            }),
+            (Err(Interrupted::Lost(error)), None) => Err(error.into()),
             _ => Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "the server does not speak Nova's protocol",
-            )),
+            )
+            .into()),
         }
     }
 
@@ -128,6 +159,16 @@ impl Connection {
         self.input.shrink_to(READ_BYTES);
         Ok(())
     }
+}
+
+fn is_about_login(error: &Error) -> bool {
+    const CODES: [&str; 4] = [
+        "NOAUTH",
+        "WRONGPASS",
+        "TOO_MANY_ATTEMPTS",
+        "NO_PASSWORD_SET",
+    ];
+    matches!(error, Error::Refused { code, .. } if CODES.contains(&code.as_str()))
 }
 
 enum Step {

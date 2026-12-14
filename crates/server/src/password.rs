@@ -93,9 +93,30 @@ pub fn read_password(
             .context(format!("{PASSWORD_VARIABLE} is invalid"))
             .map(Some),
         (Some(path), None) => read_file(path)
-            .with_context(|| format!("failed to read the password file {}", path.display()))
+            .with_context(|| format!("failed to read {}", name_of(path)))
             .map(Some),
     }
+}
+
+/// Names a password file without showing a password that was given in place of its path.
+///
+/// This only shows what exists on the disk. It is enough to find a mistake in a path, and a password isn't
+/// there.
+fn name_of(path: &Path) -> String {
+    let exists = |path: &&Path| path.symlink_metadata().is_ok();
+    if exists(&path) {
+        return format!("the password file {}", path.display());
+    }
+    // The last one of a relative path is empty.
+    let parents = path.ancestors().filter(|part| !part.as_os_str().is_empty());
+    let found = match parents.into_iter().find(exists) {
+        Some(part) => format!("of its path, only {} can be found", part.display()),
+        None => "its path can't be found in the current directory".to_owned(),
+    };
+    format!(
+        "the password file: {found}. The rest isn't shown, because it could be the password itself, which belongs \
+         in {PASSWORD_VARIABLE}"
+    )
 }
 
 fn read_file(path: &Path) -> anyhow::Result<Password> {
@@ -217,6 +238,40 @@ mod tests {
         fs::write(&file, b"hunter2-hunter2-\xff").unwrap();
         let error = read(Some(&file), None).unwrap_err();
         assert!(error.contains("UTF-8") && !error.contains("hunter2"));
+    }
+
+    /// The password can be where its file belongs. The message still has to help with a wrong path.
+    #[test]
+    fn a_wrong_path_is_only_shown_as_far_as_it_exists() {
+        let directory = tempdir().unwrap();
+        let known = directory.path().display().to_string();
+        for secret in [
+            GOOD,
+            "/horse/battery+staple==",
+            "horse/battery+staple==",
+            "horse/",
+        ] {
+            let error = read(Some(Path::new(secret)), None).unwrap_err();
+            assert!(!error.contains("horse"), "{error}");
+            assert!(error.contains("belongs in NOVA_PASSWORD"), "{error}");
+        }
+        let error = read(Some(&directory.path().join("horse/battery")), None).unwrap_err();
+        assert!(
+            error.contains(&format!("of its path, only {known} can be found")),
+            "{error}"
+        );
+        assert!(!error.contains("horse"), "{error}");
+
+        // These exist, but can't be used.
+        let file = directory.path().join("password");
+        fs::write(&file, "short").unwrap();
+        for existing in [&*file, directory.path()] {
+            let error = read(Some(existing), None).unwrap_err();
+            assert!(
+                error.contains(&format!("the password file {}:", existing.display())),
+                "{error}"
+            );
+        }
     }
 
     #[test]

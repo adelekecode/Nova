@@ -3,13 +3,22 @@
 //! A query can take long and use much memory. Limiting how many run at once bounds their total use
 //! of both, and leaves processor time for writes. Others wait their turn.
 
-use std::{sync::Arc, time::Instant};
+use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
-use nova_protocol::{QueryCommand, write_result};
+use nova_engine::{MemoryUse, Names};
+use nova_protocol::{
+    ListCommand, NameList, QueryCommand, TopCommand, write_list, write_result, write_top,
+};
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
+use nova_types::Selector;
 use tokio::{sync::Semaphore, task, time::timeout};
 
 use crate::{Monitor, SharedEngine, commands::Refusal};
+
+/// How many names to list if the client didn't say.
+const DEFAULT_LIST_LIMIT: usize = 1_000;
+/// How many of the largest names to show if the client didn't say.
+const DEFAULT_TOP_LIMIT: usize = 10;
 
 /// What to answer to a query.
 #[derive(Clone, Copy)]
@@ -54,6 +63,63 @@ impl Queries {
                 Answer::Result => write_result(&result.series),
                 Answer::Explanation => explain(&result, started),
             })
+        })
+        .await
+    }
+
+    /// Returns the response to a request for a list. Dropping the future stops the work.
+    pub async fn list(&self, command: ListCommand) -> Result<String, Refusal> {
+        self.run(move |runner| {
+            let ListCommand {
+                listed,
+                after,
+                limit,
+            } = command;
+            let limit = runner.names(limit, DEFAULT_LIST_LIMIT);
+            let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+            let after = after.as_deref();
+            let found = runner
+                .engine
+                .list(&listed, after, limit, limits, cancellation);
+            let Names { names, has_more } =
+                found.map_err(|error| Refusal::new(error.code(), error))?;
+            Ok(write_list(&NameList { names, has_more }))
+        })
+        .await
+    }
+
+    /// Returns the response to a request for the largest names. Dropping the future stops the work.
+    pub async fn top(&self, TopCommand { kind, limit }: TopCommand) -> Result<String, Refusal> {
+        self.run(move |runner| {
+            let limit = runner.names(limit, DEFAULT_TOP_LIMIT);
+            let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+            let found = runner.engine.largest(&kind, limit, limits, cancellation);
+            let names = found.map_err(|error| Refusal::new(error.code(), error))?;
+            Ok(write_top(&kind, &names))
+        })
+        .await
+    }
+
+    /// Returns how much memory the database or some series use. Dropping the future stops the work.
+    pub async fn memory(&self, selector: Option<Selector>) -> Result<String, Refusal> {
+        self.run(move |runner| {
+            let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+            let used = runner
+                .engine
+                .memory_use(selector.as_ref(), limits, cancellation);
+            let MemoryUse {
+                series,
+                index_bytes,
+                point_bytes,
+                segment_index_bytes,
+                description_bytes,
+            } = used.map_err(|error| Refusal::new(error.code(), error))?;
+            let total = index_bytes + point_bytes + segment_index_bytes + description_bytes;
+            Ok(format!(
+                "MEMORY series={series} total_bytes={total} index_bytes={index_bytes} \
+                 point_bytes={point_bytes} segment_index_bytes={segment_index_bytes} \
+                 description_bytes={description_bytes}"
+            ))
         })
         .await
     }
@@ -103,6 +169,12 @@ pub struct QueryRunner {
 }
 
 impl QueryRunner {
+    /// Returns how many names to answer with at most.
+    fn names(&self, asked: Option<NonZeroUsize>, default: usize) -> usize {
+        let limit = asked.map_or(default, NonZeroUsize::get);
+        limit.min(self.limits.max_series.max(1))
+    }
+
     pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
         let result = self.engine.query(query, &self.limits, &self.cancellation);
         let result = result.map_err(|error| Refusal::new(error.code(), error))?;

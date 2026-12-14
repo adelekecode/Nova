@@ -54,6 +54,9 @@ all conditions of Redis: `label=value`, `label!=value`, `label=(a,b)`, `label!=(
 `client.execute_command("QUERY", "cpu", start, end, "AVG", "BY", "host")` in Python. They answer with `OK`
 or with a text. With them you can combine series, set a retention for many series, and much more.
 
+Each argument of these commands is one word, or a part of one if you split what is between braces or quotes, and an
+argument with more words is refused with `INVALID_ARGUMENT`, so text from your users can't add words to a command.
+
 ## What is different
 
 Nova refuses what it doesn't support with an error. **It never ignores an option that would change the answer.**
@@ -71,7 +74,8 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **`TS.MADD` with an error in some points** | | The answer has an error in their place. The others are stored |
 | **Negative timestamps** | Refused | Allowed, for times before 1970 |
 | **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
-| **Labels in Nova's own commands** | | `QUERY` and `RETENTION SET` only know the labels in the key, not those from `LABELS` |
+| **Labels in Nova's own commands** | | `LIST`, `TOP`, and `MEMORY` know those from `LABELS` too. `QUERY` and `RETENTION SET` only know the labels in the key |
+| **`MEMORY`** | `MEMORY STATS`, `DOCTOR`, `USAGE`, ... | Nova's own [command](COMMANDS.md#what-uses-memory). What follows it is the name of a metric, so `MEMORY STATS` isn't an error |
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
 | **`COUNT` with `AGGREGATION`** | Returns the first buckets | The same, but all buckets in the range count towards the [limits on queries](COMMANDS.md#formats-and-limits) |
 | **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |

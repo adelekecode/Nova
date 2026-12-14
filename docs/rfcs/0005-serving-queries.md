@@ -182,6 +182,5 @@ clients that kept sending it didn't measurably slow writes either.
 
 ## Unresolved questions
 
-- Finding out which metrics and labels exist. The index can tell, but there is no command yet.
 - Storing sums in blocks, so that `SUM` and `AVG` don't have to read all of them.
 - The default limits are starting values.

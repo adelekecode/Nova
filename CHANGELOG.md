@@ -8,8 +8,11 @@ Nova has not had a release yet.
 
 ### Added
 
+- `nova-server check-config` checks the settings without starting the server.
+  [How to use it](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
-  in with `AUTH`. Guessing is slowed down for the address that tries. [How to use it](docs/OPERATIONS.md#passwords)
+  in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
+  given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
   asks for it. [How it works](docs/COMMANDS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
@@ -17,11 +20,19 @@ Nova has not had a release yet.
   these and every difference from Redis.
 - Clients can send requests without waiting for the answers to earlier ones. Writes that arrive together wait for
   the disk together, so one connection can write many thousand points per second.
+- `LIST METRICS`, `LIST LABELS`, `LIST VALUES <label>`, and `LIST SERIES <selector>` show what is in a database, including
+  the labels that were given with `TS.CREATE`. Long lists can be read in parts with `AFTER` and `LIMIT`.
+- `TOP METRICS`, `TOP LABELS`, and `TOP VALUES <label>` show what has the most series. `MEMORY` shows how much memory the
+  database uses, or a metric or series.
 - `QUERY ... FIRST <count>` returns the oldest points of each series.
 - Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
+- [A small package for Python](clients/python/package/README.md) on top of redis-py. It writes points in batches, keeps them
+  while the server is away, and reads the answers to `QUERY`, `RANGE`, `LIST`, and `RETENTION`. It isn't published yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
-  into batches, has time limits, and connects again after a restart. A write that may have been stored already
-  is only repeated if you allow it.
+  into batches, has time limits, logs in with a password, and connects again after a restart. A write that may
+  have been stored already is only repeated if you allow it.
+- [Examples](examples/README.md): sensors in Python, with averages per hour and readings that expire, and request rates
+  in Rust.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
@@ -74,8 +85,8 @@ Nova has not had a release yet.
 - `INFO` and the startup banner show the version and commit that the server was built from. Builds
   without a `.git` directory can pass the commit in `NOVA_COMMIT`.
 - `nova-cli` has an interactive mode with command history, colors, and tables.
-- `nova-cli` completes commands and the words of a query with the Tab key, and shows what is missing while
-  you type.
+- `nova-cli` completes commands, the words of a query, and the names of metrics, labels, and values with the Tab key,
+  and shows what is missing while you type.
 - `nova-cli` connects again by itself after the server was restarted or closed an idle connection. A write
   whose answer was lost is reported, and not sent again.
 - `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,
@@ -85,6 +96,8 @@ Nova has not had a release yet.
 - `nova-cli IMPORT` reads points from CSV, JSON Lines, and the line protocol of InfluxDB, and `nova-cli EXPORT` writes
   CSV and JSON Lines. Numbers stay exact, and memory doesn't grow with the file.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
+- `CHART` in `nova-cli` draws a range of time in the terminal, and `LIVE` the last minutes of a metric again and
+  again. `TOP` shows the server, and `LATENCY` how long answers take.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
@@ -92,6 +105,9 @@ Nova has not had a release yet.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.
+- Settings are checked before the server opens the database. It names every one that can't work, such as
+  `max_connections = 0`, where it is set, and what it can be. Numbers that are probably a mistake, and environment
+  variables that start with `NOVA_` but have no effect, lead to a warning in the log. Names and defaults stay the same.
 - Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
 - A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.
@@ -103,6 +119,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Losing power could lose confirmed writes in rare cases.** A new database could disappear as a whole, because
+  the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
+  power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
+  the server was killed could be lost in the same way.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log

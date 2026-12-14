@@ -42,13 +42,14 @@ mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
 
 ```bash
-cargo run -p nova-server -- --retention 30d
+cargo run --release -p nova-server -- --retention 30d
 ```
 
 The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. Clients can set other limits for some series with
 [`RETENTION SET`](COMMANDS.md#retention), which are stored in the database and take precedence.
 
-Points that are too old disappear from results at once. **Their files are deleted later and can't be restored
+Points that are too old disappear from results at once, such as those of the
+[quick start](../README.md#quick-start), which are from 2023. **Their files are deleted later and can't be restored
 then.** To make a wrong limit or clock harmless, this only happens once neither was changed for 10 minutes, which
 `--expiry-delay-ms` sets. It also counts from when the server starts. To undo a mistake in time, raise the limit
 again.
@@ -72,9 +73,9 @@ Nova only listens on an address that other machines can reach if it has a passwo
 with it:
 
 ```bash
-cargo run -p nova-server -- password > nova-password
+cargo run --release -p nova-server -- password > nova-password
 chmod 600 nova-password
-cargo run -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
 A password has 16 to 128 bytes without spaces. The server reads it once, so changing it needs a restart. The data
@@ -101,14 +102,15 @@ an encrypted tunnel, such as SSH or WireGuard.
 
 In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
-the file. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
+password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
 
 ## Monitoring
 
 Nova can answer HTTP requests about itself on a separate address. This is off by default:
 
 ```bash
-cargo run -p nova-server -- --status-listen 127.0.0.1:7423
+cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 ```
 
 | Path | Answer |
@@ -131,7 +133,7 @@ server stopped, see what is damaged and what can be recovered. This checks every
 segments yet:
 
 ```bash
-cargo run -p nova-server -- repair --data-dir ./nova-data
+cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
 This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
@@ -148,7 +150,7 @@ starts, but reads that need that part fail with `CORRUPT` and name the file. The
 Stop the server first:
 
 ```bash
-cargo run -p nova-server -- repair --data-dir ./nova-data
+cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
 A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
@@ -204,7 +206,7 @@ With the server stopped, this lists every segment in use, oldest first, with its
 points, and its first and last time. `--series` adds the points, times, and bytes of each series:
 
 ```bash
-cargo run -p nova-server -- segments --series --data-dir ./nova-data
+cargo run --release -p nova-server -- segments --series --data-dir ./nova-data
 ```
 
 Where two segments have a point for the same series and time, the one that is listed later is used. The command only
@@ -213,44 +215,70 @@ can't be opened, and with 1 on errors.
 
 ## Configuration file
 
-`nova-server` can also read a TOML config file:
+Every setting can be in a TOML file, in an environment variable, or in an option:
 
 ```toml
+# nova.toml
 listen = "127.0.0.1:7422"
-data_dir = "./nova-data"
-status_listen = "127.0.0.1:7423"
-password_file = "/etc/nova/password"
-allow_without_password = false
-no_banner = false
-durability = "group"
-max_unsynced_ms = 1000
-retention = "forever"
-expiry_delay_ms = 600000
-max_connections = 1024
-max_request_bytes = 262144
-client_idle_timeout_ms = 60000
-max_series = 1000000
-max_series_per_metric = 100000
-max_values_per_label = 100000
-max_memory_bytes = 1073741824
-max_segment_points = 1000000
-max_segment_bytes = 67108864
-max_concurrent_queries = 4
-max_query_series = 10000
-max_query_scanned_points = 50000000
-max_query_result_points = 1000000
-max_query_memory_bytes = 268435456
-query_timeout_ms = 30000
+data_dir = "/var/lib/nova"
+retention = "30d"
+max_series = 2_000_000
 ```
 
-Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
-defaults, then config file, then environment variables, then command-line flags. Supported
-environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`,
-`NOVA_PASSWORD_FILE`, `NOVA_ALLOW_WITHOUT_PASSWORD`, `NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
-`NOVA_EXPIRY_DELAY_MS`, `NOVA_MAX_CONNECTIONS`,
-`NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
-`NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
-`NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
-`NOVA_MAX_QUERY_SERIES`, `NOVA_MAX_QUERY_SCANNED_POINTS`, `NOVA_MAX_QUERY_RESULT_POINTS`,
-`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`. `NOVA_PASSWORD` has no
-setting in the file.
+Start the server with `--config nova.toml`, or set `NOVA_CONFIG` to the path. The server creates the directory in
+`data_dir` if it is missing, so its user needs to be allowed to do that or to write there.
+
+The names of environment variables and options follow from those in the file: `max_series` is `NOVA_MAX_SERIES` and
+`--max-series`. **Options win over environment variables, which win over the file.** In environment variables, `true`
+and `false` can also be `1` and `0`, `yes` and `no`, or `on` and `off`. As options, they have no value: `--no-banner`
+turns the setting on.
+
+| Setting | Default | Values | Meaning |
+| --- | --- | --- | --- |
+| `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
+| `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
+| `status_listen` | `none` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
+| `password_file` | `none` | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
+| `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
+| `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
+| `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
+| `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |
+| `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
+| `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
+| `max_request_bytes` | `262144` | a whole number of at least 5 | Maximum accepted request line length, in bytes |
+| `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
+| `max_series` | `1000000` | a whole number | Maximum number of series. Writes that would create more are refused |
+| `max_series_per_metric` | `100000` | a whole number | Maximum number of series with the same metric name |
+| `max_values_per_label` | `100000` | a whole number | Maximum number of distinct values of one label name |
+| `max_memory_bytes` | `1073741824` | a whole number | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached |
+| `max_segment_points` | `1000000` | a whole number | Points after which a memory segment moves to disk |
+| `max_segment_bytes` | `67108864` | a whole number | Bytes after which a memory segment moves to disk |
+| `max_concurrent_queries` | `4` | a whole number | Maximum number of queries that run at once. Others wait |
+| `max_query_series` | `10000` | a whole number | Maximum number of series one query can select |
+| `max_query_scanned_points` | `50000000` | a whole number | Maximum number of points one query can read |
+| `max_query_result_points` | `1000000` | a whole number | Maximum number of points one query can return |
+| `max_query_memory_bytes` | `268435456` | a whole number | Approximate bytes of memory one query can use |
+| `query_timeout_ms` | `30000` | a whole number | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
+| `no_banner` | `false` | true or false | Suppress the startup banner |
+
+`NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.
+
+**Mistakes are found at the start:**
+
+- A value that can't work stops the server before it opens the database. The error names every such setting, where it
+  is set, and what it can be. Names that don't exist stop it too, if they are in the file or in an option.
+- The log has a warning for numbers that are so low that they probably aren't meant, such as 0 for `max_series`, and
+  for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
+- Neither shows the value of an environment variable, because it could be a password.
+
+Check the settings without starting the server, for example before you restart it with a new file:
+
+```bash
+cargo run --release -p nova-server -- check-config --config nova.toml
+```
+
+This does everything that the server does before it opens the database, such as reading the password and looking up the
+addresses. So run it on the same machine, as the same user, and with the same environment variables. It changes nothing,
+also works while the server runs, and doesn't look at the database or at whether an address is in use. It exits with 0 if
+the settings are valid, even if there are warnings, and with 1 if not. Most options have to come before the word
+`check-config`, as in `nova-server --listen 127.0.0.1:7500 check-config`.

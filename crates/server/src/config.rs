@@ -1,0 +1,622 @@
+//! The settings of `nova-server`.
+//!
+//! Each is declared once, in [`settings`]. Its name in a file, its environment variable, its option, its checks,
+//! and the table in `docs/OPERATIONS.md` follow from that. The names must stay the same, because files and
+//! commands that work today depend on them.
+
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, ensure};
+use clap::{Arg, ArgAction, ArgMatches, Command, parser::ValueSource, value_parser};
+use nova_engine::{Durability, EngineOptions};
+use nova_types::Retention;
+use toml::de::{DeTable, DeValue};
+
+use crate::{PASSWORD_VARIABLE, ServerLimits};
+
+/// Complete runtime configuration for `nova-server`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerConfig {
+    /// Address on which Nova accepts TCP connections.
+    pub listen: String,
+    /// Directory containing durable Nova data.
+    pub data_dir: PathBuf,
+    /// Address on which Nova answers HTTP requests for its health and metrics, if any.
+    pub status_listen: Option<String>,
+    /// A file that contains the password which clients need. See [`read_password`](crate::read_password).
+    pub password_file: Option<PathBuf>,
+    /// Whether other machines can connect although there is no password. See [`check_exposure`](crate::check_exposure).
+    pub allow_without_password: bool,
+    /// Whether to suppress the startup banner.
+    pub no_banner: bool,
+    /// TCP runtime limits.
+    pub limits: ServerLimits,
+    /// Limits on the series that clients can create and on memory, when writes are acknowledged, and how
+    /// long points are kept.
+    pub engine: EngineOptions,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:7422".to_owned(),
+            data_dir: PathBuf::from("./nova-data"),
+            status_listen: None,
+            password_file: None,
+            allow_without_password: false,
+            no_banner: false,
+            limits: ServerLimits::default(),
+            engine: EngineOptions::default(),
+        }
+    }
+}
+
+/// Returns every setting, in the order in which they are documented.
+#[expect(clippy::too_many_lines, reason = "it only lists them")]
+fn settings() -> Vec<Setting> {
+    vec![
+        setting(
+            "listen",
+            "Address on which Nova accepts TCP connections",
+            |config| &mut config.listen,
+        ),
+        setting(
+            "data_dir",
+            "Directory containing durable Nova data",
+            |config| &mut config.data_dir,
+        )
+        .also_after_subcommands(),
+        setting(
+            "status_listen",
+            "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
+             default. Anyone who can reach it can read them",
+            |config| &mut config.status_listen,
+        ),
+        setting(
+            "password_file",
+            "File that contains the password which clients need. Without one, Nova only accepts connections from \
+             this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, \
+             since other users of the machine can see those",
+            |config| &mut config.password_file,
+        ),
+        setting(
+            "allow_without_password",
+            "Let everyone who can connect read and change all data",
+            |config| &mut config.allow_without_password,
+        ),
+        setting(
+            "durability",
+            "When writes are acknowledged: after a disk synchronization each (always), after one that they share \
+             (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes",
+            |config| &mut config.engine.durability,
+        ),
+        setting(
+            "max_unsynced_ms",
+            "How far back the writes can go that are lost with the power if the durability is unsafe, in \
+             milliseconds",
+            |config| &mut config.engine.max_unsynced,
+        )
+        .at_least(1),
+        setting(
+            "retention",
+            "How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, \
+             s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series",
+            |config| &mut config.engine.retention,
+        )
+        .also_after_subcommands(),
+        setting(
+            "expiry_delay_ms",
+            "Expired points are never returned, but only deleted once the clock and the limits haven't been \
+             changed for this long, in milliseconds. Until then, a mistake can be undone",
+            |config| &mut config.engine.expiry_delay,
+        ),
+        setting(
+            "max_connections",
+            "Maximum number of concurrently active TCP connections",
+            |config| &mut config.limits.max_connections,
+        )
+        .at_least(1),
+        setting(
+            "max_request_bytes",
+            "Maximum accepted request line length, in bytes",
+            |config| &mut config.limits.max_request_bytes,
+        )
+        // The shortest request is PING with the end of its line.
+        .at_least(5)
+        .unwise_below(8_192, "clients such as nova-cli send requests with up to 8192 bytes"),
+        setting(
+            "client_idle_timeout_ms",
+            "How long a client can be idle before its connection can be closed to make room for another, and how \
+             long it can take no response data, in milliseconds",
+            |config| &mut config.limits.client_idle_timeout,
+        )
+        .unwise_below(1_000, "clients with a slow connection can lose it"),
+        setting(
+            "max_series",
+            "Maximum number of series. Writes that would create more are refused",
+            |config| &mut config.engine.limits.series.series,
+        )
+        .unwise_below(1, "writes to new series are refused"),
+        setting(
+            "max_series_per_metric",
+            "Maximum number of series with the same metric name",
+            |config| &mut config.engine.limits.series.series_per_metric,
+        )
+        .unwise_below(1, "writes to new series are refused"),
+        setting(
+            "max_values_per_label",
+            "Maximum number of distinct values of one label name",
+            |config| &mut config.engine.limits.series.values_per_label,
+        )
+        .unwise_below(1, "writes to new series with labels are refused"),
+        setting(
+            "max_memory_bytes",
+            "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
+             is reached",
+            |config| &mut config.engine.limits.memory.total_bytes,
+        )
+        .unwise_below(16 << 20, "writes can be refused because there is no room for them"),
+        setting(
+            "max_segment_points",
+            "Points after which a memory segment moves to disk",
+            |config| &mut config.engine.limits.memory.segment_points,
+        )
+        .unwise_below(1_000, "this makes many small files"),
+        setting(
+            "max_segment_bytes",
+            "Bytes after which a memory segment moves to disk",
+            |config| &mut config.engine.limits.memory.segment_bytes,
+        )
+        .unwise_below(1 << 20, "this makes many small files"),
+        setting(
+            "max_concurrent_queries",
+            "Maximum number of queries that run at once. Others wait",
+            |config| &mut config.limits.max_concurrent_queries,
+        )
+        .unwise_below(1, "one query runs at once anyway"),
+        setting(
+            "max_query_series",
+            "Maximum number of series one query can select",
+            |config| &mut config.limits.query.max_series,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_scanned_points",
+            "Maximum number of points one query can read",
+            |config| &mut config.limits.query.max_points_scanned,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_result_points",
+            "Maximum number of points one query can return",
+            |config| &mut config.limits.query.max_result_points,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "max_query_memory_bytes",
+            "Approximate bytes of memory one query can use",
+            |config| &mut config.limits.query.max_memory_bytes,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting(
+            "query_timeout_ms",
+            "Maximum time one query can run, and the maximum time it can wait to start, in milliseconds",
+            |config| &mut config.limits.query.timeout,
+        )
+        .unwise_below(1, NO_QUERIES),
+        setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
+    ]
+}
+
+const NO_QUERIES: &str = "every query that finds something is refused";
+
+/// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
+/// the same environment.
+const OTHER_VARIABLES: [&str; 6] = [
+    "NOVA_CONFIG",
+    PASSWORD_VARIABLE,
+    "NOVA_ADDRESS",
+    "NOVA_HOST",
+    "NOVA_CLI_HISTORY",
+    "NOVA_COMMIT",
+];
+/// How other such variables begin. Kubernetes sets the first two for a service with the name `nova`, and
+/// `nova-cli` uses `NOVA_PORT` itself.
+const OTHER_PREFIXES: [&str; 4] = ["NOVA_PORT", "NOVA_SERVICE_", "NOVA_BUILD_", "NOVA_TEST_"];
+
+/// One thing that can be set.
+struct Setting {
+    name: &'static str,
+    help: &'static str,
+    field: Box<dyn Field>,
+    /// The smallest number that can work. Smaller ones stop the server.
+    least: u64,
+    /// Numbers below this can work, but probably not as intended. Says what happens.
+    unwise: Option<(u64, &'static str)>,
+    /// Whether the option can also follow a subcommand.
+    is_global: bool,
+}
+
+/// Declares a setting that sets this field.
+fn setting<T: Value>(
+    name: &'static str,
+    help: &'static str,
+    field: fn(&mut ServerConfig) -> &mut T,
+) -> Setting {
+    Setting {
+        name,
+        help,
+        field: Box::new(field),
+        least: 0,
+        unwise: None,
+        is_global: false,
+    }
+}
+
+impl Setting {
+    const fn at_least(mut self, least: u64) -> Self {
+        self.least = least;
+        self
+    }
+
+    const fn unwise_below(mut self, number: u64, effect: &'static str) -> Self {
+        self.unwise = Some((number, effect));
+        self
+    }
+
+    const fn also_after_subcommands(mut self) -> Self {
+        self.is_global = true;
+        self
+    }
+
+    fn variable(&self) -> String {
+        format!("NOVA_{}", self.name.to_ascii_uppercase())
+    }
+
+    fn option(&self) -> String {
+        format!("--{}", self.name.replace('_', "-"))
+    }
+
+    /// Says what the setting can be.
+    fn values(&self) -> String {
+        match (self.field.kind(), self.least) {
+            (Kind::Switch, _) => "true or false".to_owned(),
+            (Kind::Text(values), _) => values.to_owned(),
+            (Kind::Number, 0) => "a whole number".to_owned(),
+            (Kind::Number, least) => format!("a whole number of at least {least}"),
+        }
+    }
+
+    fn argument(&self) -> Arg {
+        let argument = Arg::new(self.name)
+            .long(self.option().split_off(2))
+            .help(self.help)
+            .global(self.is_global);
+        if matches!(self.field.kind(), Kind::Switch) {
+            argument.action(ArgAction::SetTrue)
+        } else {
+            argument
+                .value_name(self.name.to_ascii_uppercase())
+                .value_parser(value_parser!(OsString))
+        }
+    }
+}
+
+/// A place for the value of a setting.
+trait Field {
+    fn kind(&self) -> Kind;
+    /// Sets the value, or returns `None` if the text has none that is possible.
+    fn set(&self, config: &mut ServerConfig, text: &OsStr) -> Option<()>;
+    fn show(&self, config: &mut ServerConfig) -> String;
+}
+
+impl<T: Value> Field for fn(&mut ServerConfig) -> &mut T {
+    fn kind(&self) -> Kind {
+        T::KIND
+    }
+
+    fn set(&self, config: &mut ServerConfig, text: &OsStr) -> Option<()> {
+        *self(config) = T::read(text)?;
+        Some(())
+    }
+
+    fn show(&self, config: &mut ServerConfig) -> String {
+        self(config).show()
+    }
+}
+
+/// How a value is written in a file.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Between quotes. Says what it can be.
+    Text(&'static str),
+    Number,
+    Switch,
+}
+
+/// What a setting can hold.
+trait Value: Sized + 'static {
+    const KIND: Kind;
+
+    fn read(text: &OsStr) -> Option<Self>;
+    fn show(&self) -> String;
+}
+
+impl Value for String {
+    const KIND: Kind = Kind::Text("a host and a port, such as 127.0.0.1:7422");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str().map(Self::from)
+    }
+
+    fn show(&self) -> String {
+        self.clone()
+    }
+}
+
+impl Value for PathBuf {
+    const KIND: Kind = Kind::Text("a path");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        (!text.is_empty()).then(|| text.into())
+    }
+
+    fn show(&self) -> String {
+        self.display().to_string()
+    }
+}
+
+impl Value for bool {
+    const KIND: Kind = Kind::Switch;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        match text.to_str()?.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for u64 {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for usize {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// In milliseconds.
+impl Value for Duration {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        u64::read(text).map(Self::from_millis)
+    }
+
+    fn show(&self) -> String {
+        self.as_millis().to_string()
+    }
+}
+
+impl Value for Durability {
+    const KIND: Kind = Kind::Text("always, group, or unsafe");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for Retention {
+    const KIND: Kind =
+        Kind::Text("forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// Something that can be left out.
+impl<T: Value> Value for Option<T> {
+    const KIND: Kind = T::KIND;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        T::read(text).map(Some)
+    }
+
+    fn show(&self) -> String {
+        self.as_ref().map_or_else(|| "none".to_owned(), T::show)
+    }
+}
+
+/// Adds an option for each setting to a program. [`load_config`] reads them.
+#[must_use]
+pub fn add_options(program: Command) -> Command {
+    program.args(settings().iter().map(Setting::argument))
+}
+
+/// Loads the configuration. Options win over environment variables, which win over the file, which wins over
+/// the defaults. Also returns what probably isn't meant that way.
+///
+/// # Errors
+///
+/// Returns an error that names every setting with a value that can't work, and says what it can be. It never
+/// shows the value, which could be a password in the wrong place.
+pub fn load_config(
+    file: Option<&Path>,
+    variables: &BTreeMap<OsString, OsString>,
+    options: &ArgMatches,
+) -> anyhow::Result<(ServerConfig, Vec<String>)> {
+    let mut loader = Loader::default();
+    if let Some(path) = file {
+        loader
+            .read_file(path)
+            .with_context(|| format!("can't use the config file {}", path.display()))?;
+    }
+    let settings = settings();
+    for setting in &settings {
+        let variable = setting.variable();
+        if let Some(text) = variables.get(OsStr::new(&variable)) {
+            loader.set(setting, Some(text), variable);
+        }
+    }
+    for setting in &settings {
+        if options.value_source(setting.name) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        let text = match setting.field.kind() {
+            Kind::Switch => Some(OsStr::new("true")),
+            Kind::Number | Kind::Text(_) => options
+                .get_one::<OsString>(setting.name)
+                .map(OsString::as_os_str),
+        };
+        loader.set(setting, text, setting.option());
+    }
+    loader.check_numbers(&settings);
+    loader.find_unknown(&settings, variables);
+    ensure!(loader.problems.is_empty(), loader.problems.join("\n"));
+    Ok((loader.config, loader.warnings))
+}
+
+#[derive(Default)]
+struct Loader {
+    config: ServerConfig,
+    /// Where each setting was set that counts, for messages.
+    origins: BTreeMap<&'static str, String>,
+    problems: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl Loader {
+    /// Reads a file, which must not have anything else than settings.
+    fn read_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let contents = std::fs::read_to_string(path)?;
+        // An error about this line would repeat it.
+        ensure!(
+            !contents.lines().any(is_password),
+            "it contains a password. Such files are often shared, so put it in a file of its own, and name that \
+             with password_file"
+        );
+        let table = DeTable::parse(&contents)?;
+        let mut entries: Vec<_> = table.get_ref().iter().collect();
+        entries.sort_by_key(|(name, _)| name.span().start);
+        let (path, settings) = (path.display(), settings());
+        for (name, value) in entries {
+            let before = &contents[..name.span().start];
+            let line = before.matches('\n').count() + 1;
+            let name = name.get_ref();
+            let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                self.problems.push(format!(
+                    "{name:?} in line {line} of {path} is not a setting"
+                ));
+                continue;
+            };
+            let text = match (setting.field.kind(), value.get_ref()) {
+                (Kind::Text(_), DeValue::String(text)) => Some(text.to_string()),
+                (Kind::Switch, DeValue::Boolean(value)) => Some(value.to_string()),
+                (Kind::Number, DeValue::Integer(number)) => {
+                    let number = u64::from_str_radix(number.as_str(), number.radix());
+                    number.ok().map(|number| number.to_string())
+                }
+                _ => None,
+            };
+            let origin = format!("{name} in line {line} of {path}");
+            self.set(setting, text.as_ref().map(OsStr::new), origin);
+        }
+        Ok(())
+    }
+
+    /// Sets a setting, or remembers that the place has no possible value for it.
+    fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
+        if text
+            .and_then(|text| setting.field.set(&mut self.config, text))
+            .is_none()
+        {
+            let values = setting.values();
+            self.problems.push(format!("{origin} must be {values}"));
+        }
+        self.origins.insert(setting.name, origin);
+    }
+
+    /// Checks the numbers that are used in the end. Others don't matter.
+    fn check_numbers(&mut self, settings: &[Setting]) {
+        for setting in settings {
+            let Some(origin) = self.origins.get(setting.name) else {
+                continue;
+            };
+            let Ok(number) = setting.field.show(&mut self.config).parse::<u64>() else {
+                continue;
+            };
+            if number < setting.least {
+                let values = setting.values();
+                self.problems.push(format!("{origin} must be {values}"));
+            } else if let Some((limit, effect)) = setting.unwise
+                && number < limit
+            {
+                self.warnings
+                    .push(format!("{origin} is very low: {effect}"));
+            }
+        }
+    }
+
+    /// Finds variables that look like settings but aren't, such as those with a spelling mistake.
+    fn find_unknown(&mut self, settings: &[Setting], variables: &BTreeMap<OsString, OsString>) {
+        for name in variables.keys() {
+            let name = name.to_string_lossy();
+            let is_known = settings.iter().any(|setting| setting.variable() == name)
+                || OTHER_VARIABLES.contains(&&*name)
+                || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+            if name.starts_with("NOVA_") && !is_known {
+                let name = name.escape_debug();
+                self.warnings.push(format!(
+                    "the environment variable {name} has no effect, because there is no such setting"
+                ));
+            }
+        }
+    }
+}
+
+/// Returns whether a line of a configuration file sets a password.
+fn is_password(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(key, _)| {
+        let key = key.trim().trim_matches(['"', '\'']);
+        key.to_ascii_lowercase().contains("password")
+            && !matches!(key, "password_file" | "allow_without_password")
+    })
+}
+
+#[cfg(test)]
+mod tests;

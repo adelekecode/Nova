@@ -73,6 +73,9 @@ warmest 25
 error TSDB: the key does not exist
 ```
 
+To write many points that arrive one by one, or to read the answers to `QUERY` as lists, there is also a
+[small package of our own](package/README.md). It uses the same connections.
+
 ## Good to know
 
 - **Always use `pipeline(transaction=False)`**, both for `nova` and for `series`. Nova has no transactions, and
@@ -80,6 +83,8 @@ error TSDB: the key does not exist
 - **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
   one. redis-py relies on this: when the connection is lost, it connects again and repeats the command, up to
   10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
+- **Give long queries more time** with `redis.Redis(..., socket_timeout=70)`. redis-py 8.2 otherwise gives up on an answer
+  after 5 seconds and sends the query again, up to 10 times.
 - **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing
   again can add a second point.
 - `series.add` and `series.create` take `labels` and `retention_msecs`, as with Redis.

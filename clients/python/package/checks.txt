@@ -1,0 +1,13 @@
+stores nothing before a batch is written
+stores points when flush returns
+writes 10,000 points of two series
+accepts every name that it makes, and the server does too
+refuses the names that the server refuses
+replaces a value that is written again
+reads a range
+runs queries of Nova
+lists metrics, labels, values, and series
+shows the retention
+reports points that the server refuses
+hands back points when the server is away
+stores points that were written while the server restarted
