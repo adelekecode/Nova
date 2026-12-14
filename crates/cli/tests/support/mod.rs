@@ -56,5 +56,9 @@ pub fn nova_cli(address: SocketAddr) -> Command {
     command
         .env_clear()
         .args(["--address", &address.to_string()]);
+    // Says where the results of a coverage report go. They end up in the current directory without it.
+    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", file);
+    }
     command
 }
