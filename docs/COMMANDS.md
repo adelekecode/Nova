@@ -290,10 +290,11 @@ How both behave:
 - Numbers stay the same bit for bit, except that all kinds of "not a number" become one.
 - The memory they need doesn't depend on the size of the file.
 - An import stops at the first wrong line and reports its number. Everything before that line is stored. When you have corrected
-  the file, import it again: points that are stored already are replaced with themselves.
+  the file, import it again.
 - An import that is interrupted, for example with Ctrl-C, has stored some of the points, and not always those of the first
-  lines. Import the file again to complete it. Only lines in InfluxDB's format that have no timestamp don't replace what
-  they stored before, because they get a new one each time.
+  lines. Import the file again to complete it.
+- Importing a file again is safe, because points that are stored already are replaced with themselves. Lines in InfluxDB's
+  format without a timestamp are the exception: they get a new one each time, and are stored again.
 - An import sends several batches at once, over up to 16 connections. A batch has at most 8,192 bytes and takes at most
   16 KiB in the server's log, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
   series, the last one counts, as if they had been written one after the other.

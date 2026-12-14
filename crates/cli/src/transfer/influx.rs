@@ -11,16 +11,25 @@ use nova_types::{LabelSet, MetricName, SeriesKey};
 
 use super::{Precision, Row};
 
-/// Parses a line, and returns how many of its fields contain text, which Nova can't store.
+/// What else there is to say about a line.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Read {
+    /// How many fields contain text, which Nova can't store.
+    pub skipped_fields: u64,
+    /// Whether there are points that had no timestamp.
+    pub added_time: bool,
+}
+
+/// Parses a line, and adds its points.
 pub fn read(
     line: &str,
     precision: Precision,
     now: i64,
     rows: &mut Vec<Row>,
-) -> Result<u64, String> {
+) -> Result<Read, String> {
     // Exports made by InfluxDB's own tools also contain such a command.
     if line.is_empty() || line.starts_with('#') || line.starts_with("CREATE DATABASE ") {
-        return Ok(0);
+        return Ok(Read::default());
     }
 
     let (measurement, mut rest) = take_name(line, &[',', ' ']);
@@ -37,7 +46,7 @@ pub fn read(
     let labels = LabelSet::new(tags).map_err(|error| format!("{error} in the tags"))?;
 
     let first_row = rows.len();
-    let mut skipped = 0;
+    let mut skipped_fields = 0;
     rest = rest.trim_start_matches(' ');
     if rest.is_empty() {
         return Err("there are no fields".to_owned());
@@ -63,7 +72,7 @@ pub fn read(
                     value,
                 });
             }
-            None => skipped += 1,
+            None => skipped_fields += 1,
         }
         let Some(next) = after.strip_prefix(',') else {
             rest = after.trim_matches(' ');
@@ -72,14 +81,18 @@ pub fn read(
         rest = next;
     }
 
-    if !rest.is_empty() {
+    let has_time = !rest.is_empty();
+    if has_time {
         let timestamp = read_timestamp(rest, precision)
             .ok_or_else(|| format!("{rest:?} is not a timestamp"))?;
         for row in &mut rows[first_row..] {
             row.timestamp = timestamp;
         }
     }
-    Ok(skipped)
+    Ok(Read {
+        skipped_fields,
+        added_time: !has_time && rows.len() > first_row,
+    })
 }
 
 /// Converts to milliseconds, and rounds down what is more exact.
@@ -144,7 +157,7 @@ mod tests {
 
     fn read_all(line: &str) -> Result<(Vec<String>, u64), String> {
         let mut rows = Vec::new();
-        let skipped = read(line, Precision::Nanoseconds, 42, &mut rows)?;
+        let skipped = read(line, Precision::Nanoseconds, 42, &mut rows)?.skipped_fields;
         let rows = rows
             .iter()
             .map(|row| format!("{} {} {}", row.series, row.timestamp, row.value));

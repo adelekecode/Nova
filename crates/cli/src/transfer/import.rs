@@ -6,13 +6,14 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, BufRead, BufReader, Read as _},
+    io::{self, BufRead as _, ErrorKind, Read},
     ops::RangeInclusive,
+    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 
 use super::{
     Content, Row, STANDARD,
@@ -29,7 +30,10 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 16;
 /// No valid line is longer, so this only keeps other files from filling the memory.
-const MAX_LINE_BYTES: u64 = 1024 * 1024;
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// How much is read from a file at once, and how many such pieces can wait until they are needed.
+const PIECE_BYTES: usize = 64 * 1024;
+const WAITING_PIECES: usize = 2;
 
 /// What an import did.
 #[derive(Debug)]
@@ -61,14 +65,17 @@ impl fmt::Display for Imported {
 
 /// Imports a file, up to the first line that is wrong or that the server refuses.
 pub async fn import(address: &str, file: &str, content: Content) -> anyhow::Result<Imported> {
-    let input: Box<dyn BufRead> = if file == STANDARD {
-        Box::new(io::stdin().lock())
-    } else {
-        let opened = File::open(file).with_context(|| format!("could not open {file}"))?;
-        Box::new(BufReader::with_capacity(64 * 1024, opened))
-    };
+    let name = file.to_owned();
+    let mut lines = Lines::open(move || {
+        Ok(if name == STANDARD {
+            Box::new(io::stdin())
+        } else {
+            Box::new(File::open(name)?)
+        })
+    })
+    .await
+    .with_context(|| format!("could not open {file}"))?;
     let started = Instant::now();
-    let mut lines = Lines::new(input);
     let mut parser = Parser::new(content);
     let mut sender = Sender::new(address);
 
@@ -86,9 +93,14 @@ pub async fn import(address: &str, file: &str, content: Content) -> anyhow::Resu
         (first, second) => first.or(second),
     };
     if let Some(problem) = problem {
+        let again = if parser.added_times {
+            "Importing it again stores those without a timestamp a second time, with the time of \
+             that import"
+        } else {
+            "Importing it again is safe: points that are stored already are replaced with themselves"
+        };
         return Err(anyhow::Error::new(problem).context(format!(
-            "the import of {file} stopped, and {points} of its points are stored. Importing it again \
-             is safe: points that are stored already are replaced with themselves"
+            "the import of {file} stopped, and {points} of its points are stored. {again}"
         )));
     }
     Ok(Imported {
@@ -107,7 +119,7 @@ async fn send_all(
     let mut rows = Vec::new();
     let mut progress = Progress::new();
     let result = loop {
-        let (number, line) = match lines.next() {
+        let (number, line) = match lines.next().await {
             Ok(Some(next)) => next,
             Ok(None) => break parser.finish().map_err(|error| Problem::Line(1, error)),
             Err(problem) => break Err(problem),
@@ -160,44 +172,102 @@ impl Problem {
     }
 }
 
-/// Reads lines with a limited length, and counts them.
+/// Reads pieces of a file on a thread of its own.
+///
+/// Opening and reading can block for as long as another program wants, for example with a named pipe.
+/// The task that imports must go on then, or Ctrl-C would have no effect. The thread ends when the pieces
+/// aren't wanted any more, and the program doesn't wait for it.
+fn read_pieces(
+    open: impl FnOnce() -> io::Result<Box<dyn Read>> + Send + 'static,
+) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (sender, pieces) = mpsc::channel(WAITING_PIECES);
+    thread::spawn(move || {
+        let mut input = match open() {
+            Ok(input) => input,
+            Err(error) => {
+                let _ = sender.blocking_send(Err(error));
+                return;
+            }
+        };
+        // An empty piece says that the file is open.
+        let mut piece = Ok(Vec::new());
+        loop {
+            let is_error = piece.is_err();
+            if sender.blocking_send(piece).is_err() || is_error {
+                return;
+            }
+            let mut buffer = vec![0; PIECE_BYTES];
+            piece = loop {
+                match input.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(length) => {
+                        buffer.truncate(length);
+                        break Ok(buffer);
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => break Err(error),
+                }
+            };
+        }
+    });
+    pieces
+}
+
+/// Puts lines with a limited length together, and counts them.
 struct Lines {
-    input: Box<dyn BufRead>,
-    buffer: Vec<u8>,
+    pieces: mpsc::Receiver<io::Result<Vec<u8>>>,
+    piece: Vec<u8>,
+    /// How much of the piece was read.
+    position: usize,
+    line: Vec<u8>,
     number: u64,
 }
 
 impl Lines {
-    fn new(input: Box<dyn BufRead>) -> Self {
-        Self {
-            input,
-            buffer: Vec::new(),
+    /// Waits until the file is open.
+    async fn open(
+        open: impl FnOnce() -> io::Result<Box<dyn Read>> + Send + 'static,
+    ) -> io::Result<Self> {
+        let mut pieces = read_pieces(open);
+        let piece = pieces.recv().await.unwrap_or_else(|| Ok(Vec::new()))?;
+        Ok(Self {
+            pieces,
+            piece,
+            position: 0,
+            line: Vec::new(),
             number: 0,
-        }
+        })
     }
 
     /// Returns the next line and its number, without its line break.
-    fn next(&mut self) -> Result<Option<(u64, &str)>, Problem> {
-        self.buffer.clear();
+    async fn next(&mut self) -> Result<Option<(u64, &str)>, Problem> {
+        self.line.clear();
         self.number += 1;
         let number = self.number;
-        let mut limited = self.input.by_ref().take(MAX_LINE_BYTES);
-        limited
-            .read_until(b'\n', &mut self.buffer)
-            .map_err(|error| Problem::Read(number, error))?;
-        if self.buffer.is_empty() {
-            return Ok(None);
-        }
-        if self.buffer.ends_with(b"\n") {
-            self.buffer.pop();
-            if self.buffer.ends_with(b"\r") {
-                self.buffer.pop();
+        loop {
+            let mut rest = &self.piece[self.position..];
+            self.position += rest
+                .read_until(b'\n', &mut self.line)
+                .map_err(|error| Problem::Read(number, error))?;
+            if self.line.len() > MAX_LINE_BYTES {
+                let error = format!("it is longer than {MAX_LINE_BYTES} bytes");
+                return Err(Problem::Line(number, error));
             }
-        } else if self.buffer.len() as u64 == MAX_LINE_BYTES {
-            let error = format!("it is longer than {MAX_LINE_BYTES} bytes");
-            return Err(Problem::Line(number, error));
+            if self.line.ends_with(b"\n") {
+                self.line.pop();
+                if self.line.ends_with(b"\r") {
+                    self.line.pop();
+                }
+                break;
+            }
+            match self.pieces.recv().await {
+                Some(Ok(piece)) => (self.piece, self.position) = (piece, 0),
+                Some(Err(error)) => return Err(Problem::Read(number, error)),
+                None if self.line.is_empty() => return Ok(None),
+                None => break,
+            }
         }
-        match str::from_utf8(&self.buffer) {
+        match str::from_utf8(&self.line) {
             Ok(line) => Ok(Some((number, line))),
             Err(_) => Err(Problem::Line(number, "it is not valid UTF-8".to_owned())),
         }
@@ -211,6 +281,8 @@ struct Parser {
     skipped_fields: u64,
     /// The time for points without one.
     now: i64,
+    /// Whether there were such points.
+    added_times: bool,
 }
 
 impl Parser {
@@ -220,6 +292,7 @@ impl Parser {
             columns: None,
             skipped_fields: 0,
             now: now(),
+            added_times: false,
         }
     }
 
@@ -233,7 +306,9 @@ impl Parser {
             Content::JsonLines if line.trim().is_empty() => {}
             Content::JsonLines => rows.push(jsonl::read(line)?),
             Content::Influx(precision) => {
-                self.skipped_fields += influx::read(line, *precision, self.now, rows)?;
+                let read = influx::read(line, *precision, self.now, rows)?;
+                self.skipped_fields += read.skipped_fields;
+                self.added_times |= read.added_time;
             }
         }
         Ok(())
@@ -381,35 +456,65 @@ impl<'a> Sender<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, repeat};
+    use std::{
+        io::{Cursor, Read, pipe, repeat},
+        time::Duration,
+    };
 
-    use super::{Content, Lines, MAX_LINE_BYTES, Parser};
+    use tokio::time::timeout;
 
-    fn all_lines(text: &[u8]) -> Result<Vec<String>, String> {
-        let mut lines = Lines::new(Box::new(Cursor::new(text.to_vec())));
+    use super::{Content, Lines, MAX_LINE_BYTES, PIECE_BYTES, Parser};
+
+    async fn lines_of(input: impl Read + Send + 'static) -> Lines {
+        Lines::open(|| Ok(Box::new(input))).await.unwrap()
+    }
+
+    async fn all_lines(text: &[u8]) -> Result<Vec<String>, String> {
+        let mut lines = lines_of(Cursor::new(text.to_vec())).await;
         let mut all = Vec::new();
-        while let Some((number, line)) = lines.next().map_err(|problem| problem.to_string())? {
+        while let Some((number, line)) =
+            lines.next().await.map_err(|problem| problem.to_string())?
+        {
             all.push(format!("{number} {line}"));
         }
         Ok(all)
     }
 
-    #[test]
-    fn lines_are_counted() {
-        assert_eq!(all_lines(b"").unwrap(), Vec::<String>::new());
-        assert_eq!(all_lines(b"a\r\n\nb").unwrap(), ["1 a", "2 ", "3 b"]);
+    #[tokio::test]
+    async fn lines_are_counted() {
+        assert_eq!(all_lines(b"").await.unwrap(), Vec::<String>::new());
+        assert_eq!(all_lines(b"a\r\n\nb").await.unwrap(), ["1 a", "2 ", "3 b"]);
         assert_eq!(
-            all_lines(b"a\n\xff\n").unwrap_err(),
+            all_lines(b"a\n\xff\n").await.unwrap_err(),
             "line 2: it is not valid UTF-8"
         );
     }
 
-    #[test]
-    fn a_file_without_line_breaks_does_not_fill_the_memory() {
-        let mut lines = Lines::new(Box::new(std::io::BufReader::new(repeat(b'x'))));
-        let error = lines.next().unwrap_err().to_string();
+    #[tokio::test]
+    async fn lines_can_be_in_several_pieces() {
+        for length in [PIECE_BYTES - 1, PIECE_BYTES, 3 * PIECE_BYTES + 5] {
+            let long = "x".repeat(length);
+            let lines = all_lines(format!("{long}\r\n{long}\na").as_bytes()).await;
+            let expected = [format!("1 {long}"), format!("2 {long}"), "3 a".to_owned()];
+            assert!(lines.unwrap() == expected, "{length}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_without_line_breaks_does_not_fill_the_memory() {
+        let mut lines = lines_of(repeat(b'x')).await;
+        let error = lines.next().await.unwrap_err().to_string();
         assert!(error.contains("longer than"), "{error}");
-        assert!(lines.buffer.len() as u64 <= MAX_LINE_BYTES);
+        assert!(lines.line.len() <= MAX_LINE_BYTES + PIECE_BYTES);
+    }
+
+    /// Otherwise Ctrl-C has no effect while a program that writes into a named pipe takes its time.
+    #[tokio::test]
+    async fn waiting_for_input_can_be_stopped() {
+        let (input, _output) = pipe().unwrap();
+        let mut lines = lines_of(input).await;
+        let wait = timeout(Duration::from_millis(20), lines.next()).await;
+        assert!(wait.is_err(), "there is no line yet");
     }
 
     #[test]

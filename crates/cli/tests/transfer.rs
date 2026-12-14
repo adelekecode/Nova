@@ -291,11 +291,35 @@ fn exports_only_create_complete_files() {
     let invalid = "cpu{a=~\"(\"}";
     let error = fail(server.address, files, &["EXPORT", "b.csv", invalid]);
     assert!(error.contains("INVALID_REGEX"), "{error}");
-    assert_eq!(fs::read_dir(files).unwrap().count(), 1);
+    for name in ["b.csv", "b.csv.partial"] {
+        assert!(!files.join(name).exists(), "{name}");
+    }
 
     // Nothing that matches still gives a file that can be imported.
     succeed(server.address, files, &["EXPORT", "c.csv", "mem"]);
     let imported = succeed(server.address, files, &["IMPORT", "c.csv"]);
     assert!(imported.starts_with("0 points"), "{imported}");
+    server.stop();
+}
+
+/// Such points are stored again by the next import, because they get another time.
+#[test]
+fn says_when_importing_again_adds_points() {
+    let directory = tempdir().unwrap();
+    let files = directory.path();
+    let data = tempdir().unwrap();
+    let server = start(data.path());
+    for (line, expected) in [
+        ("cpu value=1 5", "Importing it again is safe"),
+        (
+            "cpu value=1",
+            "stores those without a timestamp a second time",
+        ),
+    ] {
+        fs::write(files.join("a.lp"), format!("{line}\nwrong\n")).unwrap();
+        let error = fail(server.address, files, &["IMPORT", "a.lp"]);
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
     server.stop();
 }
