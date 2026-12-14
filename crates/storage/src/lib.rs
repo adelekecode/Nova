@@ -27,8 +27,8 @@ pub use nova_wal::{
     inspect, repair, sync,
 };
 pub use repair::{
-    CheckedSegment, EarlierValues, LiveSegment, LostBlock, RepairedSegment, SegmentCheck,
-    check_segments, live_segments, repair_segments,
+    CheckedSegment, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock, RepairedSegment,
+    SegmentCheck, check_segments, live_segments, repair_segments,
 };
 pub use rules::{StoredRule, load_rules, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};

@@ -173,6 +173,10 @@ Damaged         1 block. This is lost:
 This changes no data. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
 are lost**, so restore a backup instead if you have a recent one. What else to know before using it:
 
+- **Some blocks only have a wrong description.** If the points of a block are intact, but the index is wrong about
+  them, such as about their number or the largest value, the report calls the block `Misdescribed`. Reads can refuse it
+  like a damaged one. `--apply` keeps its points and describes them again, so nothing is lost. Only a mistake in Nova
+  can cause this, so please report it.
 - **Earlier values can come back.** If a point was written twice, an older segment may still hold the first value. It
   becomes visible again if the second one is lost. The report counts these values and shows the first ten for each
   block. It can't tell which of them had really been replaced, and it doesn't look into the logs. A newer value in a

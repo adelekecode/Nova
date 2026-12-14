@@ -72,7 +72,8 @@ Nova has not had a release yet.
 - `nova-server repair` reports damage to a stopped server's logs. With `--apply` it keeps every intact
   write and a copy of each original log.
 - `nova-server repair` also checks segments. It names the series and times in damaged blocks, and earlier values that
-  can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals.
+  can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals. Points
+  that are intact are kept, even if their description in the file is wrong.
 - `nova-server segments` lists a stopped server's segments with their sizes, series, points, and times.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.
