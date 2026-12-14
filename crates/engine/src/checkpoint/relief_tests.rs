@@ -382,6 +382,46 @@ fn writes_are_refused_while_early_merges_fail_and_accepted_afterwards() {
     assert_complete(&engine, SERIES, rounds + 100);
 }
 
+/// Otherwise, writes would be refused for up to an hour after the reason for the failures is gone.
+#[test]
+fn refused_writes_bring_the_next_merge_forward() {
+    let directory = tempdir().unwrap();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let fail = {
+        let is_failing = Arc::clone(&is_failing);
+        hook(move |stage| {
+            if stage == Stage::MergeWritten && is_failing.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected failure"));
+            }
+            Ok(())
+        })
+    };
+    let engine = Engine::open_with_hook(directory.path(), tight(), fail).unwrap();
+    let (rounds, _) = write_until_refused(&engine, SERIES);
+    let failures = || engine.metrics().merge_failures.get();
+
+    // After so many failures, the next attempt on its own comes after more than a minute.
+    let (started, before) = (Instant::now(), failures());
+    let mut writes = 0;
+    while failures() < before + 14 {
+        assert!(write_round(&engine, SERIES, rounds).is_err());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        writes += 1;
+    }
+    assert!(
+        writes > 2 * (failures() - before),
+        "{writes} writes must not all start an attempt"
+    );
+
+    is_failing.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    while write_round(&engine, SERIES, rounds).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_complete(&engine, SERIES, rounds + 1);
+}
+
 #[test]
 fn a_damaged_segment_stays_where_it_is() {
     let directory = tempdir().unwrap();
