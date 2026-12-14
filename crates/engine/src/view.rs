@@ -17,6 +17,8 @@ use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError
 use nova_types::{Selector, SeriesId, SeriesKey};
 
 use crate::{
+    deletions::{Deletion, Deletions, Hidden},
+    is_hidden,
     memory::{Memory, Segment},
     retention::Cutoffs,
 };
@@ -42,43 +44,68 @@ pub struct VisibleSeries {
     key: Arc<SeriesKey>,
     id: SeriesId,
     start: i64,
+    /// What was deleted from it.
+    deletions: Vec<Arc<Deletion>>,
+}
+
+/// Which points of a series a query can see.
+#[derive(Clone)]
+struct Visible {
+    start: i64,
+    deletions: Vec<Arc<Deletion>>,
 }
 
 impl View {
     /// Captures what a query needs. Writes can't become visible while `read_memory` is locked, so
     /// anything that can take long happens without it.
+    ///
+    /// Comparing many series with the selectors of deletions can take long. So this uses `earlier` ones, from
+    /// shortly before, and adds those that are newer. If one was removed since, none of the segments has its
+    /// points anymore.
     pub fn open<'a>(
         query: &Query,
         execution: &mut Execution,
         cutoffs: &Cutoffs,
+        earlier: &Deletions,
         read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
     ) -> Result<Self, QueryError> {
         execution.check()?;
+        let visible = |key: &SeriesKey| Visible {
+            start: cutoffs.of(key),
+            deletions: earlier.of(key),
+        };
         let (memory, ids) = match query.selection() {
             Selection::Matching(selector) => {
                 let patterns = Patterns::compile(selector).map_err(index_error)?;
-                let prepared = prepare(selector, &patterns, cutoffs, execution, &read_memory)?;
+                let is_costly = cutoffs.is_costly_for(&selector.metric)
+                    || earlier.has_selectors(&selector.metric);
+                let prepared = if patterns.is_empty() && !is_costly {
+                    HashMap::new()
+                } else {
+                    prepare(selector, &patterns, visible, execution, &read_memory)?
+                };
                 // Only series that were created since then are missing.
-                let start_of = |id, key: &SeriesKey| match prepared.get(&id) {
-                    Some(start) => *start,
-                    None => patterns.matches(key).then(|| cutoffs.of(key)),
+                let mut prepared = prepared;
+                let mut visible = |id, key: &SeriesKey| match prepared.remove(&id) {
+                    Some(visible) => visible,
+                    None => patterns.matches(key).then(|| visible(key)),
                 };
                 let memory = read_memory();
                 let ids = memory.index.select_without_patterns(selector);
                 let found = ids.into_iter().filter_map(|id| {
                     let key = memory.index.shared_key(id)?;
-                    let first_visible = start_of(id, &key)?;
-                    Some((id, key, first_visible))
+                    let visible = visible(id, &key)?;
+                    Some((id, key, visible))
                 });
                 let found: Vec<_> = found.collect();
                 (memory, found)
             }
             Selection::Series(keys) => {
-                let starts: Vec<_> = keys.iter().map(|key| cutoffs.of(key)).collect();
+                let visible: Vec<_> = keys.iter().map(visible).collect();
                 let memory = read_memory();
-                let found = keys.iter().zip(starts).filter_map(|(key, first_visible)| {
+                let found = keys.iter().zip(visible).filter_map(|(key, visible)| {
                     let id = memory.index.id(key)?;
-                    Some((id, memory.index.shared_key(id)?, first_visible))
+                    Some((id, memory.index.shared_key(id)?, visible))
                 });
                 let found: Vec<_> = found.collect();
                 (memory, found)
@@ -96,15 +123,24 @@ impl View {
         let (start, end) = (query.range().start(), query.range().end());
         let mut recent = Segment::default();
         let mut series = Vec::with_capacity(ids.len());
-        for (id, key, first_visible) in ids {
-            let start = start.max(first_visible);
+        let deletions = memory.deletions();
+        for (id, key, mut visible) in ids {
+            let start = start.max(visible.start);
             if start > end {
                 continue;
             }
+            deletions.add_since(earlier, &key, &mut visible.deletions);
+            // Nothing is ever deleted from the active segment.
             let bytes = recent.copy_last(memory.active(), id, start, end, last);
             execution.hold_memory(bytes as u64)?;
-            series.push(VisibleSeries { key, id, start });
+            series.push(VisibleSeries {
+                key,
+                id,
+                start,
+                deletions: visible.deletions,
+            });
         }
+        recent.set_log(memory.active().log());
         let mut segments = memory.sealed();
         segments.push(Arc::new(recent));
         Ok(Self {
@@ -132,18 +168,15 @@ pub struct Reader<'a> {
 }
 
 /// Does what can take long for every series that satisfies a selector's simple conditions: matches its
-/// regular expressions, and finds the first visible timestamp of those that match. The rules for that may
-/// have regular expressions too. Returns nothing if neither takes long.
+/// regular expressions, and finds what is visible of those that match. Rules and deletions may have regular
+/// expressions too.
 fn prepare<'a>(
     selector: &Selector,
     patterns: &Patterns,
-    cutoffs: &Cutoffs,
+    visible: impl Fn(&SeriesKey) -> Visible,
     execution: &Execution,
     read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
-) -> Result<HashMap<SeriesId, Option<i64>>, QueryError> {
-    if patterns.is_empty() && !cutoffs.is_costly_for(&selector.metric) {
-        return Ok(HashMap::new());
-    }
+) -> Result<HashMap<SeriesId, Option<Visible>>, QueryError> {
     let memory = read_memory();
     let ids = memory.index.select_without_patterns(selector);
     let max_series = execution.limits().max_series;
@@ -156,18 +189,19 @@ fn prepare<'a>(
         .collect();
     drop(memory);
 
-    let start_of = |key: &SeriesKey| patterns.matches(key).then(|| cutoffs.of(key));
+    let visible = |key: &SeriesKey| patterns.matches(key).then(|| visible(key));
     let mut prepared = HashMap::with_capacity(candidates.len());
     for some in candidates.chunks(SERIES_PER_CHECK) {
         execution.check()?;
-        prepared.extend(some.iter().map(|(id, key)| (*id, start_of(key))));
+        prepared.extend(some.iter().map(|(id, key)| (*id, visible(key))));
     }
     Ok(prepared)
 }
 
 /// Part of a series that can be read on its own.
 pub enum Chunk<'a> {
-    Disk(SegmentBlock<'a>),
+    /// A block, and the deleted ranges in it.
+    Disk(SegmentBlock<'a>, Vec<TimeRange>),
     InOrder(&'a [i64], &'a [f64]),
     Late(btree_map::Range<'a, i64, f64>),
 }
@@ -196,16 +230,24 @@ impl<'a> Source for Reader<'a> {
 
     fn chunks(
         &self,
-        VisibleSeries { key, id, .. }: &Self::Series,
+        VisibleSeries {
+            key, id, deletions, ..
+        }: &Self::Series,
         range: TimeRange,
     ) -> Result<Vec<ChunkInfo<Chunk<'a>>>, SourceError> {
         let (start, end) = (range.start(), range.end());
         let mut chunks = Vec::new();
-        for series in self.view.disk.iter().filter_map(|segment| segment.get(key)) {
-            chunks.extend(series.blocks(start, end).map(|block| {
+        for segment in self.view.disk.iter() {
+            let Some(series) = segment.get(key) else {
+                continue;
+            };
+            let hidden = Hidden::on_disk(deletions, segment);
+            let blocks = series.blocks(start, end);
+            let visible = blocks.filter(|block| !is_hidden(&hidden, block));
+            chunks.extend(visible.map(|block| {
                 let stats = block.stats();
                 ChunkInfo {
-                    chunk: Chunk::Disk(block),
+                    chunk: Chunk::Disk(block, hidden.within(stats.start, stats.end)),
                     first_timestamp: stats.start,
                     last_timestamp: stats.end,
                     count: u64::from(stats.count),
@@ -220,27 +262,37 @@ impl<'a> Source for Reader<'a> {
             }));
         }
         for segment in &self.view.memory {
-            let (timestamps, values) = segment.in_order(*id, start, end);
-            if let (Some(&first), Some(&last)) = (timestamps.first(), timestamps.last()) {
-                let chunk = Chunk::InOrder(timestamps, values);
-                chunks.push(describe(chunk, first, last, timestamps.len()));
-            }
-            // Late points are at other timestamps than those in order, so neither replaces any of
-            // the other.
-            let late = segment.late(*id, start, end);
-            if let (Some((&first, _)), Some((&last, _))) =
-                (late.clone().next(), late.clone().next_back())
-            {
-                let count = late.clone().count();
-                chunks.push(describe(Chunk::Late(late), first, last, count));
+            let hidden = Hidden::in_memory(deletions, segment.log());
+            for (start, end) in hidden.around(start, end) {
+                let (timestamps, values) = segment.in_order(*id, start, end);
+                if let (Some(&first), Some(&last)) = (timestamps.first(), timestamps.last()) {
+                    let chunk = Chunk::InOrder(timestamps, values);
+                    chunks.push(describe(chunk, first, last, timestamps.len()));
+                }
+                // Late points are at other timestamps than those in order, so neither replaces any of
+                // the other.
+                let late = segment.late(*id, start, end);
+                if let (Some((&first, _)), Some((&last, _))) =
+                    (late.clone().next(), late.clone().next_back())
+                {
+                    let count = late.clone().count();
+                    chunks.push(describe(Chunk::Late(late), first, last, count));
+                }
             }
         }
         Ok(chunks)
     }
 
+    fn hidden<'b>(&'b self, chunk: &'b Chunk<'a>) -> &'b [TimeRange] {
+        match chunk {
+            Chunk::Disk(_, hidden) => hidden,
+            Chunk::InOrder(..) | Chunk::Late(_) => &[],
+        }
+    }
+
     fn read(&self, chunk: &Chunk<'a>) -> Result<Columns<'_>, SourceError> {
         let (timestamps, values) = match chunk {
-            Chunk::Disk(block) => {
+            Chunk::Disk(block, _) => {
                 self.blocks_read.increment();
                 let (timestamps, values) = block
                     .read_columns(&mut self.files.borrow_mut())

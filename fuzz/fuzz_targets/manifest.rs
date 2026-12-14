@@ -11,13 +11,13 @@ use nova_storage::{SegmentStore, StorageError};
 /// Most segment files to create for one input.
 const MAX_FILES: usize = 16;
 
-/// What an intact manifest says: the generation, the first log, and the live segments.
-type State = (u64, u64, Vec<u64>);
+/// What an intact manifest says: its version, the generation, the first log, and the live segments.
+type State = (u32, u64, u64, Vec<u64>);
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
     let kind = input.byte();
-    let version = u32::from(input.byte() % 8 == 7) + 1;
+    let version = u32::from(input.byte() % 4);
     let absent = usize::from(input.byte());
 
     // Three in four manifests have correct checksums.
@@ -34,9 +34,9 @@ fuzz_target!(|input: &[u8]| {
     let first_log = SegmentStore::read_first_log(directory);
     assert_eq!(
         first_log.ok(),
-        expected.as_ref().map(|(_, first_log, _)| *first_log)
+        expected.as_ref().map(|(_, _, first_log, _)| *first_log)
     );
-    let Some((generation, first_log, segments)) = expected else {
+    let Some((version, generation, first_log, segments)) = expected else {
         let error = SegmentStore::open(directory).expect_err("the manifest is not intact");
         assert!(
             matches!(error.code(), "CORRUPT" | "UNSUPPORTED_VERSION"),
@@ -74,6 +74,7 @@ fuzz_target!(|input: &[u8]| {
         (store.generation(), store.first_log()),
         (generation, first_log)
     );
+    assert_eq!(store.requires_deletions(), version == 2);
     let found: Vec<_> = store
         .segments()
         .iter()
@@ -87,7 +88,12 @@ fuzz_target!(|input: &[u8]| {
 
 /// Reads a manifest as RFC 0001 describes it, or returns `None` if any part of it is wrong.
 fn read(manifest: &[u8]) -> Option<State> {
-    let body = manifest.strip_prefix(&layout::header(*b"NVMF", 1)[..])?;
+    // The second version says that the database needs its deletions.
+    let body_of = |version| {
+        let body = manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
+        body.map(|body| (version, body))
+    };
+    let (version, body) = body_of(1).or_else(|| body_of(2))?;
     let (body, checksum) = body.split_last_chunk()?;
     let (numbers, rest) = body.as_chunks();
     let numbers: Vec<_> = numbers
@@ -102,12 +108,13 @@ fn read(manifest: &[u8]) -> Option<State> {
     let is_intact = u32::from_le_bytes(*checksum) == crc32fast::hash(body)
         && rest.is_empty()
         && sorted.is_sorted_by(|earlier, later| earlier < later);
-    is_intact.then(|| (*generation, *first_log, segments.to_vec()))
+    is_intact.then(|| (version, *generation, *first_log, segments.to_vec()))
 }
 
 /// The next manifest must follow from this one, or leave it alone.
 fn commit(store: &mut SegmentStore, path: &Path, manifest: &[u8], segments: &[u64]) {
     let (generation, first_log) = (store.generation(), store.first_log());
+    let version = u32::from(store.requires_deletions()) + 1;
     if let Some(earlier) = first_log.checked_sub(1) {
         assert!(store.commit(&[], earlier).is_err());
         assert_eq!(contents(path), manifest);
@@ -116,7 +123,7 @@ fn commit(store: &mut SegmentStore, path: &Path, manifest: &[u8], segments: &[u6
     if store.commit(&[], next_log).is_ok() {
         assert_eq!(
             contents(path),
-            layout::manifest(generation + 1, next_log, segments)
+            layout::manifest_of_version(version, generation + 1, next_log, segments)
         );
     } else {
         assert_eq!(generation, u64::MAX);

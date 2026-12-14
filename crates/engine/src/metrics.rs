@@ -39,12 +39,18 @@ pub struct EngineMetrics {
     pub merge_seconds: Durations,
     /// Bytes of the segments written by merges.
     pub merge_bytes: Counter,
-    /// Failed attempts to merge segments, or to remove expired points from one.
+    /// Failed attempts to merge segments, or to remove expired or deleted points from one.
     pub merge_failures: Counter,
     /// Points that were removed because they had expired, counting each copy on disk.
     pub expired_points: Counter,
     /// Series that were removed because all of their points had expired.
     pub expired_series: Counter,
+    /// Deletions that were accepted.
+    pub deletions: Counter,
+    /// Points that were removed because they had been deleted, counting each copy in memory and on disk.
+    pub deleted_points: Counter,
+    /// Series that were removed because all of their points were deleted, or some were and the others had expired.
+    pub deleted_series: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
 }
@@ -56,7 +62,8 @@ pub struct EngineStatus {
     pub metrics: usize,
     /// Series in memory or on disk.
     pub series: usize,
-    /// See [`crate::Engine::point_count`]. Expired points count until they are removed from the disk.
+    /// See [`crate::Engine::point_count`]. Expired and deleted points count until they are removed from the
+    /// disk.
     pub points: usize,
     /// Estimated memory for series, points, and the indexes of segments on disk.
     pub memory_bytes: usize,
@@ -71,6 +78,10 @@ pub struct EngineStatus {
     pub disk_segments: usize,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
+    /// Deletions whose points may still be in some file. Reads don't show those points.
+    pub waiting_deletions: usize,
+    /// When the oldest of these was accepted, in Unix milliseconds.
+    pub oldest_deletion: Option<i64>,
     /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Unsafe`]
     /// has such writes.
     pub unsynced_for: Duration,
@@ -83,14 +94,15 @@ pub struct EngineStatus {
     pub sync_failure: Option<String>,
     /// Why points could not be moved from memory to disk, until that succeeds.
     pub checkpoint_failure: Option<String>,
-    /// Why segments could not be merged or cleaned of expired points, until that succeeds. Damage to a segment stays here until the
-    /// engine is opened again.
+    /// Why segments could not be merged, or cleaned of expired or deleted points, until that succeeds. Damage to a
+    /// segment stays here until the engine is opened again.
     pub merge_failure: Option<String>,
     /// The space on the disk, unless the system doesn't tell.
     pub disk: Option<DiskStatus>,
     /// Why the disk could not be looked at again since then.
     pub disk_failure: Option<String>,
-    /// Whether merging segments, or removing expired points from them, waits until the disk has more space.
+    /// Whether merging segments, or removing expired or deleted points from them,
+    /// waits until the disk has more space.
     pub is_waiting_for_room: bool,
 }
 

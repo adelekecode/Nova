@@ -16,6 +16,9 @@ use crate::{
 const FILE_NAME: &str = "MANIFEST";
 const MAGIC: [u8; 4] = *b"NVMF";
 const VERSION: u32 = 1;
+/// Has the same layout, but the database also needs its file of deletions. Earlier builds would show deleted
+/// points, so they must not open it.
+const VERSION_WITH_DELETIONS: u32 = 2;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
 /// Length of a manifest that lists no segments.
@@ -29,6 +32,8 @@ pub struct Manifest {
     pub first_log: u64,
     /// Numbers of the live segments. Where segments overlap, later ones win.
     pub segments: Vec<u64>,
+    /// Whether the database can't be used without its file of deletions.
+    pub requires_deletions: bool,
 }
 
 impl Manifest {
@@ -58,7 +63,12 @@ impl Manifest {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = format::header(MAGIC, VERSION).to_vec();
+        let version = if self.requires_deletions {
+            VERSION_WITH_DELETIONS
+        } else {
+            VERSION
+        };
+        let mut bytes = format::header(MAGIC, version).to_vec();
         bytes.extend_from_slice(&self.generation.to_le_bytes());
         bytes.extend_from_slice(&self.first_log.to_le_bytes());
         for segment in &self.segments {
@@ -79,14 +89,24 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
-    format::check_header(path, *header, MAGIC, VERSION)?;
+    let requires_deletions = header[4..8] == VERSION_WITH_DELETIONS.to_le_bytes();
+    let version = if requires_deletions {
+        VERSION_WITH_DELETIONS
+    } else {
+        VERSION
+    };
+    format::check_header(path, *header, MAGIC, version)?;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
     if crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(damaged("checksum mismatch"));
     }
-    decode_body(body).map_err(damaged)
+    let manifest = decode_body(body).map_err(damaged)?;
+    Ok(Manifest {
+        requires_deletions,
+        ..manifest
+    })
 }
 
 fn decode_body(body: &[u8]) -> Result<Manifest, &'static str> {
@@ -95,6 +115,7 @@ fn decode_body(body: &[u8]) -> Result<Manifest, &'static str> {
         generation: reader.u64()?,
         first_log: reader.u64()?,
         segments: Vec::new(),
+        requires_deletions: false,
     };
     let mut seen = HashSet::new();
     while !reader.is_empty() {

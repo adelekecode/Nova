@@ -12,6 +12,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
+| `deletions` | Deletions are read exactly as they were stored, or not at all |
 | `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 
@@ -67,4 +68,5 @@ These files build formats by hand, and have to change when the format does:
 | Segments and the manifest | `crates/storage/tests/storage/layout.rs`, shared with the tests there |
 | Retention rules | `fuzz_targets/rules.rs` |
 | Descriptions of series | `fuzz_targets/descriptions.rs` |
+| Deletions | `fuzz_targets/deletions.rs` |
 | Index snapshots | `fuzz_targets/index_snapshot.rs` |

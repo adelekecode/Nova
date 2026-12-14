@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "deletions"
+path = "fuzz_targets/deletions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "index_snapshot"
 path = "fuzz_targets/index_snapshot.rs"
 test = false

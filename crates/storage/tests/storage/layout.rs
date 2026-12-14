@@ -141,12 +141,27 @@ pub fn assemble(blocks: &[u8], index: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// Builds a manifest file.
+/// Builds the manifest file of a database that never had a deletion.
 pub fn manifest(generation: u64, first_log: u64, segments: &[u64]) -> Vec<u8> {
+    manifest_of_version(1, generation, first_log, segments)
+}
+
+/// Builds a manifest file. Version 2 says that the database needs its deletions.
+pub fn manifest_of_version(
+    version: u32,
+    generation: u64,
+    first_log: u64,
+    segments: &[u64],
+) -> Vec<u8> {
     let mut body = [generation.to_le_bytes(), first_log.to_le_bytes()].concat();
     body.extend(segments.iter().flat_map(|segment| segment.to_le_bytes()));
     let checksum = crc32fast::hash(&body);
-    [&header(*b"NVMF", 1)[..], &body, &checksum.to_le_bytes()].concat()
+    [
+        &header(*b"NVMF", version)[..],
+        &body,
+        &checksum.to_le_bytes(),
+    ]
+    .concat()
 }
 
 pub fn header(magic: [u8; 4], version: u32) -> Vec<u8> {

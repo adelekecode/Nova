@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
-use nova_storage::{Segment, SegmentStore, StorageError};
+use nova_storage::{Segment, SegmentStore, StorageError, segment_number};
 use proptest::{
     collection::{btree_set, vec},
     prelude::*,
@@ -20,6 +20,8 @@ enum Step {
     /// Replaces the live segments between two positions with one, or removes them.
     Merge(Index, Index, bool),
     Reopen,
+    /// Records that the database needs its deletions.
+    RequireDeletions,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -28,6 +30,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => any::<(Index, Index, bool)>()
             .prop_map(|(from, to, is_empty)| Step::Merge(from, to, is_empty)),
         1 => Just(Step::Reopen),
+        1 => Just(Step::RequireDeletions),
     ]
 }
 
@@ -66,6 +69,7 @@ proptest! {
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let (mut generation, mut first_log, mut live) = (0, 0, Vec::new());
+        let mut version = 1;
         for step in steps {
             let new_segment = |store: &mut SegmentStore| {
                 let series = [(key("cpu", &[]), vec![points(&[(1, 1.0)])])];
@@ -93,12 +97,19 @@ proptest! {
                 }
                 Step::Merge(..) => {}
                 Step::Reopen => store = SegmentStore::open(directory.path()).unwrap(),
+                Step::RequireDeletions => {
+                    store.require_deletions().unwrap();
+                    generation += u64::from(version == 1);
+                    version = 2;
+                }
             }
 
             prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
             prop_assert_eq!(numbers(&store), &live[..]);
             let manifest = fs::read(directory.path().join("MANIFEST")).unwrap();
-            prop_assert_eq!(manifest, layout::manifest(generation, first_log, &live));
+            let expected = layout::manifest_of_version(version, generation, first_log, &live);
+            prop_assert_eq!(manifest, expected);
+            prop_assert_eq!(store.requires_deletions(), version == 2);
         }
 
         drop(store);
@@ -118,19 +129,31 @@ proptest! {
         first_log in any::<u64>(),
         segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
         missing in any::<Index>(),
+        version in 1_u32..=2,
+        skipped in any::<u64>(),
     ) {
         let directory = tempdir().unwrap();
         let path = directory.path();
-        write_store(path, &layout::manifest(generation, first_log, &segments), &segments);
+        let manifest = layout::manifest_of_version(version, generation, first_log, &segments);
+        write_store(path, &manifest, &segments);
 
         prop_assert_eq!(SegmentStore::read_first_log(path).unwrap(), first_log);
         let mut store = SegmentStore::open(path).unwrap();
         prop_assert_eq!((store.generation(), store.first_log()), (generation, first_log));
         prop_assert_eq!(numbers(&store), &segments[..]);
+        prop_assert_eq!(store.requires_deletions(), version == 2);
         // New segments never take the name of one that exists, however high its number is.
+        if skipped % 2 == 0 {
+            store.skip_segments_before(skipped);
+            prop_assert!(store.next_segment() >= skipped);
+        }
+        let next = store.next_segment();
         match store.create_segment() {
             Ok(writer) => {
-                let new = number(&writer.finish().unwrap());
+                let writer = writer.finish().unwrap();
+                let new = number(&writer);
+                prop_assert_eq!((new, segment_number(&writer)), (next, Some(next)));
+                prop_assert_eq!(store.next_segment(), next + 1);
                 prop_assert!(segments.iter().all(|&segment| segment < new));
             }
             Err(error) => prop_assert_eq!(error.code(), "INVALID_INPUT"),
