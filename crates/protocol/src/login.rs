@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{ParseError, next_word};
+use crate::{ParseError, mistakes::forms, next_word};
 
 /// Who a client is if it only gives a password.
 pub const DEFAULT_USER: &str = "default";
@@ -35,7 +35,7 @@ impl Login {
         let (user, password) = match (words.next(), words.next(), words.next()) {
             (Some(password), None, _) => (DEFAULT_USER, password),
             (Some(user), Some(password), None) => (user, password),
-            _ => return Err(ParseError::WrongArity),
+            _ => return Err(ParseError::WrongArity(forms::AUTH)),
         };
         Ok(Self {
             user: user.to_owned(),
@@ -68,7 +68,11 @@ mod tests {
         assert_eq!(parse("AUTH secret"), login("default", "secret"));
         assert_eq!(parse(" auth ann  s{e\"cr=et "), login("ann", "s{e\"cr=et"));
         for line in ["AUTH", "AUTH ", "AUTH a b c"] {
-            assert_eq!(parse(line), Some(Err(ParseError::WrongArity)), "{line}");
+            assert_eq!(
+                parse(line),
+                Some(Err(ParseError::WrongArity(forms::AUTH))),
+                "{line}"
+            );
         }
         for line in ["", "PING", "AUTHOR x", "AUTH{ x", "\"AUTH\" x"] {
             assert_eq!(parse(line), None, "{line}");

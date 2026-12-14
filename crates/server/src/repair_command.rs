@@ -4,8 +4,8 @@ use std::{path::Path, process::ExitCode};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    CheckedSegment, LogReport, LostBlock, RepairedSegment, StorageError, inspect_logs,
-    inspect_segments, repair_logs,
+    CheckedSegment, LogReport, LostBlock, MisdescribedBlock, RepairedSegment, StorageError,
+    inspect_logs, inspect_segments, repair_logs,
 };
 use nova_types::Retention;
 
@@ -146,10 +146,7 @@ fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> any
     let intact = segments
         .iter()
         .filter_map(|found| found.result.as_ref().ok());
-    let repairable = intact
-        .clone()
-        .filter(|check| !check.lost.is_empty())
-        .count();
+    let repairable = intact.clone().filter(|check| check.is_damaged()).count();
     let problems: Vec<_> = segments
         .iter()
         .filter_map(|found| found.result.as_ref().err().map(Problem::of))
@@ -218,7 +215,7 @@ fn print_repaired(segment: RepairedSegment) {
 /// Prints what is wrong with a segment, if anything is.
 fn print_segment(segment: &CheckedSegment) {
     let check = match &segment.result {
-        Ok(check) if check.lost.is_empty() => return,
+        Ok(check) if !check.is_damaged() => return,
         check => check,
     };
     println!();
@@ -238,10 +235,41 @@ fn print_segment(segment: &CheckedSegment) {
         check.blocks - lost,
         counted(check.blocks, "block")
     );
-    println!("Damaged         {}. This is lost:", counted(lost, "block"));
-    for lost in &check.lost {
-        print_lost(lost);
+    if !check.misdescribed.is_empty() {
+        let blocks = check.misdescribed.len() as u64;
+        println!(
+            "Misdescribed    {}. The points are intact, but the",
+            counted(blocks, "block")
+        );
+        println!(
+            "                index is wrong about them. --apply keeps the points and describes"
+        );
+        println!("                them again:");
+        for block in &check.misdescribed {
+            print_misdescribed(block);
+        }
     }
+    if lost > 0 {
+        println!("Damaged         {}. This is lost:", counted(lost, "block"));
+        for lost in &check.lost {
+            print_lost(lost);
+        }
+    }
+}
+
+fn print_misdescribed(block: &MisdescribedBlock) {
+    let MisdescribedBlock {
+        damage,
+        points,
+        span: (start, end),
+    } = block;
+    println!("  {}", damage.series);
+    println!(
+        "    {} from {start} to {end} (bytes {} to {})",
+        counted(*points, "point"),
+        damage.bytes.start,
+        damage.bytes.end - 1
+    );
 }
 
 /// Writes a number with its unit.

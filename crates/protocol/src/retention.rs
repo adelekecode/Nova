@@ -5,7 +5,7 @@ use std::fmt::Write;
 use nova_types::{Retention, Selector};
 use thiserror::Error;
 
-use crate::{ParseError, next_word, split_words, words};
+use crate::{ParseError, mistakes::forms, next_word, split_words, words};
 
 /// A parsed `RETENTION` command.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,18 +31,18 @@ pub(crate) fn parse(arguments: &str) -> Result<RetentionCommand, ParseError> {
         return Ok(RetentionCommand::List);
     };
     if name.eq_ignore_ascii_case("SET") {
-        let [selector, retention] = words(arguments)?;
+        let [selector, retention] = words(arguments, forms::RETENTION_SET)?;
         Ok(RetentionCommand::Set {
             selector: selector.parse()?,
             retention: retention.parse().map_err(ParseError::InvalidRetention)?,
         })
     } else if name.eq_ignore_ascii_case("REMOVE") {
-        let [selector] = words(arguments)?;
+        let [selector] = words(arguments, forms::RETENTION_REMOVE)?;
         Ok(RetentionCommand::Remove {
             selector: selector.parse()?,
         })
     } else {
-        Err(ParseError::UnknownCommand)
+        Err(ParseError::UnknownCommand(Some(forms::RETENTION)))
     }
 }
 

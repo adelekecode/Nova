@@ -342,7 +342,10 @@ async fn a_server_without_a_password_says_so() {
         client.ask_line("AUTH x", refusal).await;
     }
     client
-        .ask_line("AUTH", "ERR WRONG_ARITY wrong number of arguments")
+        .ask_line(
+            "AUTH",
+            "ERR WRONG_ARITY wrong number of arguments, expected AUTH [<user>] <password>",
+        )
         .await;
     client.ask_line("PING", "PONG").await;
     let mut redis = server.connect().await;

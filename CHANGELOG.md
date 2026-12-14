@@ -8,6 +8,9 @@ Nova has not had a release yet.
 
 ### Added
 
+- Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
+  Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
+  times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
@@ -60,6 +63,9 @@ Nova has not had a release yet.
   deleted. A restart only replays what was written since. An existing database is converted when it is
   opened or when memory fills up, and needs no steps. Earlier builds then refuse to open it, and **must
   not be used to repair it**.
+- Numbers with a few decimal places, such as 42.7, and counters take less space on disk. Points of sensors and
+  prices need about half to a quarter of what they did. Earlier builds still open the database, but **can't read
+  such points**. If you may want to go back, copy the data directory before you upgrade.
 - Small segment files are merged into larger ones in the background, which keeps their number, and the
   memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.
@@ -72,7 +78,8 @@ Nova has not had a release yet.
 - `nova-server repair` reports damage to a stopped server's logs. With `--apply` it keeps every intact
   write and a copy of each original log.
 - `nova-server repair` also checks segments. It names the series and times in damaged blocks, and earlier values that
-  can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals.
+  can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals. Points
+  that are intact are kept, even if their description in the file is wrong.
 - `nova-server segments` lists a stopped server's segments with their sizes, series, points, and times.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.

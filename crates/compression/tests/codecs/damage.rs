@@ -73,7 +73,7 @@ proptest! {
 
     #[test]
     fn arbitrary_bytes_never_decode_to_another_length(
-        codec in 0..9_u8,
+        codec in 0..10_u8,
         body in vec(any::<u8>(), 0..100),
         count in 0..100_usize,
     ) {
@@ -95,7 +95,7 @@ proptest! {
 
 #[test]
 fn missing_unknown_and_misplaced_codecs_are_named() {
-    for encoded in [&[][..], &[8], &[0xFF, 0, 0]] {
+    for encoded in [&[][..], &[9], &[0xFF, 0, 0]] {
         let unknown = CodecError::UnknownCodec;
         assert_eq!(decode_timestamps(encoded, 0), Err(unknown));
         assert_eq!(decode_values(encoded, 0), Err(unknown));
@@ -157,6 +157,54 @@ fn impossible_xor_windows_are_rejected() {
     // 31 leading zeros and 64 changed bits do not fit in a value.
     let too_wide = column(&[0xFF; 12]);
     assert_eq!(decode_values(&too_wide, 2), Err(CodecError::Corrupt));
+}
+
+#[test]
+fn impossible_decimals_are_rejected() {
+    let exception = |gap: &[u8]| [gap, &[0; 8]].concat();
+    let past_every_value = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    let cases: [(&str, Vec<u8>); 7] = [
+        ("no such power of ten", vec![46, 0, 2, 0, 0]),
+        ("too many bits", [&[0, 0, 2, 57, 0][..], &[0; 15]].concat()),
+        ("nonzero unused bits", vec![0, 0, 2, 1, 0, 0b0010_0000]),
+        (
+            "exception after the end",
+            [&[0, 1], &exception(&[3])[..], &[2, 0, 0]].concat(),
+        ),
+        (
+            "distance that overflows",
+            [
+                &[0, 2],
+                &exception(&[0])[..],
+                &exception(&past_every_value),
+                &[2, 0, 0],
+            ]
+            .concat(),
+        ),
+        (
+            "more exceptions than values",
+            [&[0, 4], &exception(&[0]).repeat(4)[..], &[2, 0, 0]].concat(),
+        ),
+        ("one more byte", vec![0, 0, 2, 0, 0, 0]),
+    ];
+    // Without any of these problems, it is a column.
+    assert_eq!(decode_values(&[8, 0, 0, 2, 0, 0], 3), Ok(vec![1.0; 3]));
+    for (problem, body) in cases {
+        let encoded = [&[8], &body[..]].concat();
+        let decoded = decode_values(&encoded, 3);
+        assert_eq!(decoded, Err(CodecError::Corrupt), "{problem}");
+    }
+}
+
+#[test]
+fn whole_numbers_that_no_writer_uses_wrap_around() {
+    // Starts with the largest whole number, then goes one further.
+    let start = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    for base in [0, 1] {
+        let encoded = [&[8, base, 0][..], &start, &[0, 2]].concat();
+        let limit = 9_223_372_036_854_775_808.0;
+        assert_eq!(decode_values(&encoded, 2), Ok(vec![limit, -limit]));
+    }
 }
 
 #[test]

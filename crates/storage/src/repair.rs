@@ -1,7 +1,7 @@
 //! Offline inspection and repair of the live segments.
 //!
 //! A repair only leaves out whole blocks, and only finds them through the index, which has a checksum of
-//! its own. It never searches damaged bytes for something that looks intact, because clients choose many
+//! its own. If the index is wrong about the points of an intact block, it keeps them and describes them again. It never searches damaged bytes for something that looks intact, because clients choose many
 //! of the bytes in a segment. If the index can't be read, the segment can't be repaired.
 
 use std::{
@@ -15,7 +15,7 @@ use nova_types::{Point, SeriesKey};
 
 use crate::{
     BlockFault, BlockStats, DamagedBlock, OpenFiles, Segment, SegmentBlock, SegmentStore,
-    StorageError, files, store, verify_segment,
+    StorageError, files, segment::Columns, store, verify_segment,
 };
 
 /// Most points in [`EarlierValues::first`].
@@ -44,10 +44,32 @@ pub struct CheckedSegment {
 pub struct SegmentCheck {
     /// Number of blocks, intact or not.
     pub blocks: u64,
-    /// Points in the intact blocks.
+    /// Points in the intact blocks, including the misdescribed ones.
     pub points: u64,
+    /// The blocks whose points are intact although the index is wrong about them, in file order.
+    pub misdescribed: Vec<MisdescribedBlock>,
     /// The damaged blocks, in file order.
     pub lost: Vec<LostBlock>,
+}
+
+impl SegmentCheck {
+    /// Returns whether there is anything to repair.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        !(self.misdescribed.is_empty() && self.lost.is_empty())
+    }
+}
+
+/// An intact block whose number of points, smallest value, or largest value is wrong in the index. Reads
+/// treat it as damaged. A repair keeps its points and calculates these again.
+#[derive(Debug)]
+pub struct MisdescribedBlock {
+    /// Where the block is, and what a read says is wrong with it.
+    pub damage: DamagedBlock,
+    /// The number of points it really has.
+    pub points: u64,
+    /// The first and the last timestamp.
+    pub span: (i64, i64),
 }
 
 /// A damaged block, and what a repair that leaves it out changes.
@@ -161,9 +183,17 @@ fn check_segment<'a>(
         for block in series.blocks(i64::MIN, i64::MAX) {
             check.blocks += 1;
             let stats = *block.stats();
-            let damage = match block.read_columns(files) {
-                Ok(_) => {
-                    check.points += u64::from(stats.count);
+            let damage = match read_intact(&block, files) {
+                Ok(((timestamps, _), damage)) => {
+                    let points = timestamps.len() as u64;
+                    check.points += points;
+                    check
+                        .misdescribed
+                        .extend(damage.map(|damage| MisdescribedBlock {
+                            damage,
+                            points,
+                            span: (stats.start, stats.end),
+                        }));
                     continue;
                 }
                 Err(error) => lost_with(&block, error)?,
@@ -181,6 +211,22 @@ fn check_segment<'a>(
         }
     }
     Ok(check)
+}
+
+/// Reads a block that a repair keeps, and returns what is wrong with its description, if anything is.
+fn read_intact<'a>(
+    block: &SegmentBlock<'a>,
+    files: &mut OpenFiles<'a>,
+) -> Result<(Columns, Option<DamagedBlock>), StorageError> {
+    match block.read_columns(files) {
+        Ok(columns) => Ok((columns, None)),
+        Err(error) if error.needs_newer_version() => Err(error),
+        Err(StorageError::DamagedBlock(damage)) => match block.recover_columns(files)? {
+            Some(columns) => Ok((columns, Some(damage))),
+            None => Err(damage.into()),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 /// Returns what is wrong with a block that can't be read, or the error if its points may not be lost.
@@ -253,7 +299,7 @@ fn read_if_intact<'a>(
     block: &SegmentBlock<'a>,
     files: &mut OpenFiles<'a>,
 ) -> Result<impl Iterator<Item = (i64, f64)> + use<>, StorageError> {
-    let (timestamps, values) = match block.read_columns(files) {
+    let ((timestamps, values), _) = match read_intact(block, files) {
         Err(StorageError::DamagedBlock(_)) => Default::default(),
         Err(StorageError::Io { source, .. }) if is_unreadable(&source) => Default::default(),
         columns => columns?,
@@ -261,8 +307,8 @@ fn read_if_intact<'a>(
     Ok(timestamps.into_iter().zip(values))
 }
 
-/// Puts a new segment without the damaged blocks in the place of each segment that has any. Originals are
-/// kept under another name, so each repaired segment needs as much free space again.
+/// Puts a new segment without the damaged blocks in the place of each segment that has any, or that has
+/// blocks which the index describes wrongly. Originals are kept under another name, so each repaired segment needs as much free space again.
 ///
 /// `checked` is the result of [`check_segments`] for the same directory, which nothing may have used since
 /// then. The order of the segments doesn't change, as it decides which value of a timestamp is used.
@@ -282,9 +328,9 @@ pub fn repair_segments(
 ) -> Result<(), StorageError> {
     let mut damaged = Vec::new();
     for CheckedSegment { path, result } in checked {
-        let lost = result?.lost;
-        if !lost.is_empty() {
-            damaged.push((path, lost));
+        let check = result?;
+        if check.is_damaged() {
+            damaged.push((path, check.lost));
         }
     }
     // Opening a store creates it if there is none.
@@ -338,8 +384,8 @@ fn write_without(
         }
         writer.start_series(series.key())?;
         for (_, block) in blocks {
-            points += u64::from(block.stats().count);
-            let (timestamps, values) = block.read_columns(&mut files)?;
+            let ((timestamps, values), _) = read_intact(&block, &mut files)?;
+            points += timestamps.len() as u64;
             let columns = timestamps.into_iter().zip(values);
             writer.add_points(columns.map(|(timestamp, value)| Point::new(timestamp, value)))?;
         }

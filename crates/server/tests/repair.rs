@@ -197,6 +197,67 @@ fn segments_can_be_listed_checked_and_repaired() {
     assert_eq!(read("mem"), [Point::new(200, 2.5)]);
 }
 
+/// Adds a series with one block of one point to a segment of version 1. `smallest` is what the index says about
+/// its value.
+fn add_series(blocks: &mut Vec<u8>, index: &mut Vec<u8>, name: &str, point: &Point, smallest: f64) {
+    let timestamp = point.timestamp.to_le_bytes();
+    let value = point.value.to_le_bytes();
+    // A column that starts with a zero holds every number in full.
+    let block = [&[0][..], &timestamp, &[0], &value].concat();
+    index.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
+    index.extend(name.as_bytes());
+    // No labels, one block.
+    index.extend([0, 0, 1, 0, 0, 0]);
+    index.extend([timestamp, timestamp].concat());
+    index.extend([1, 0, 0, 0]);
+    index.extend([smallest.to_le_bytes(), value].concat());
+    index.extend([9, 0, 0, 0, 9, 0, 0, 0]);
+    index.extend(crc32fast::hash(&block).to_le_bytes());
+    blocks.extend(block);
+}
+
+/// Only a mistake in Nova can cause this, so the points are worth more than what the index says about them.
+#[test]
+fn a_block_that_is_only_described_wrongly_is_kept() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let (mut blocks, mut index) = (Vec::new(), Vec::new());
+    add_series(&mut blocks, &mut index, "cpu", &Point::new(100, 2.5), 1.0);
+    add_series(&mut blocks, &mut index, "mem", &Point::new(200, 2.5), 2.5);
+    let with_checksum = |bytes: &[u8]| [bytes, &crc32fast::hash(bytes).to_le_bytes()].concat();
+    let len = u32::try_from(index.len()).unwrap().to_le_bytes();
+    let checksum = crc32fast::hash(&index).to_le_bytes();
+    let contents = [
+        with_checksum(b"NVSG\x01\0\0\0"),
+        blocks,
+        index,
+        with_checksum(&[len, checksum].concat()),
+        b"NVSF".to_vec(),
+    ];
+    fs::write(&path, contents.concat()).unwrap();
+
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    for expected in [
+        "2, of which 1 damaged",
+        "2 points in 2 of 2 blocks",
+        "Misdescribed    1 block. The points are intact",
+        "1 point from 100 to 100 (bytes 12 to 29)",
+        "Nothing was changed",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert!(!output.contains("This is lost"), "{output}");
+
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repair.status.code(), Some(0), "{}", text(&repair));
+    assert_eq!(run(directory.path(), &["repair"]).status.code(), Some(0));
+    let engine = Engine::open(directory.path()).unwrap();
+    let cpu = "cpu".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&cpu, 0, 400).unwrap(), [Point::new(100, 2.5)]);
+}
+
 #[test]
 fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
     let _alone = run_alone();

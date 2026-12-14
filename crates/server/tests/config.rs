@@ -1,6 +1,7 @@
 //! How the real program reports settings that can't work or have no effect.
 
 use std::{
+    net::TcpListener,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -100,7 +101,11 @@ fn settings_can_be_checked_without_starting() {
             "must be a whole number of at least 1",
         ),
         ("max_conections = 5", &[], "is not a setting"),
-        ("listen = \"nowhere\"", &[], "listen can't be used"),
+        (
+            "listen = \"nowhere\"",
+            &[],
+            "listen can't be used: nowhere is not a host and a port, such as 127.0.0.1:7422",
+        ),
         (
             "status_listen = \"127.0.0.1\"",
             &[],
@@ -129,6 +134,34 @@ fn settings_can_be_checked_without_starting() {
         assert!(
             !text.contains("are valid") && !text.contains("hunter2"),
             "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_address_that_is_taken_is_explained_and_changes_nothing() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = other.local_addr().unwrap().to_string();
+    for option in ["--listen", "--status-listen"] {
+        // This also checks that there is no new directory.
+        let output = run(
+            &data,
+            &[("NO_COLOR", ""), ("NOVA_MAX_SERIE", "1")],
+            &[option, &address],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let text = text(&output);
+        let expected = format!(
+            "another program uses {address} already, maybe another Nova server. Stop it, or choose another address \
+         with {option}"
+        );
+        assert!(text.contains(&expected), "{text}");
+        // Without a terminal, the log has no colors, even if nobody asked for that.
+        assert!(
+            text.contains("WARN") && !text.contains('\u{1b}'),
+            "{text:?}"
         );
     }
 }

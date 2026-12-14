@@ -13,6 +13,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
+| `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 
 ## Running
 
@@ -24,7 +25,7 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol` write small files for every input. Set `TMPDIR` to a memory-backed
+All targets except `protocol` and `values` write small files for every input. Set `TMPDIR` to a memory-backed
 directory, such as `/dev/shm` on Linux, to make them much faster. On macOS, this creates one of 64 MB, and
 `hdiutil detach /Volumes/nova-fuzz` removes it again:
 

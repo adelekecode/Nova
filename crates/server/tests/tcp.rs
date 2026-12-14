@@ -193,7 +193,7 @@ async fn reports_structured_errors_over_tcp() {
     );
     assert_eq!(
         send(address, "NOPE").await,
-        "ERR UNKNOWN_COMMAND unknown command"
+        "ERR UNKNOWN_COMMAND unknown command. Nova only stores time series, and docs/COMMANDS.md lists its commands"
     );
     let oversized_batch = format!("BATCH{}", " a 1 1".repeat(900));
     assert_eq!(
@@ -319,7 +319,7 @@ async fn retention_is_set_for_each_series() {
             "OK",
             "ERR INVALID_RETENTION a retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y",
             r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
-            "ERR WRONG_ARITY wrong number of arguments",
+            "ERR WRONG_ARITY wrong number of arguments, expected RETENTION SET <selector> <limit>",
             r#"RETENTION forever 1 mem{host=~"a|b"} 1h"#,
         ]
     );
@@ -368,7 +368,11 @@ async fn names_are_listed() {
             r#"LIST SERIES cpu AFTER cpu{host="a",az="b"}"#,
             r#"LIST 1 END cpu{host="web 1"}"#,
         ),
-        ("LIST", "ERR WRONG_ARITY wrong number of arguments"),
+        (
+            "LIST",
+            "ERR WRONG_ARITY wrong number of arguments, expected LIST METRICS, LIST LABELS [<selector>], LIST VALUES \
+             <label> [<selector>], or LIST SERIES <selector>, with optional AFTER <name> and then LIMIT <count>",
+        ),
         ("TOP METRICS LIMIT 2", "TOP 2 cpu 2 disk 1"),
         ("TOP METRICS", "TOP 3 cpu 2 disk 1 mem 1"),
         ("TOP LABELS", "TOP 2 host 2 2 az 1 1"),

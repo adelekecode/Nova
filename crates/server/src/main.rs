@@ -1,16 +1,23 @@
 mod repair_command;
 mod segments_command;
 
-use std::{future::Future, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    future::Future,
+    io::{self, ErrorKind, IsTerminal},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine};
 use nova_server::{
     Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure, is_reachable,
     load_config, print_banner, read_password, serve_monitored, serve_status,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -57,7 +64,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
+    // Other programs and files get no colors, nor does anyone who doesn't want them.
+    let has_colors = io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     tracing_subscriber::fmt()
+        .with_ansi(has_colors)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova=info".into()))
         .init();
 
@@ -162,10 +173,12 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let monitor = Arc::new(Monitor::default());
     // Before opening the engine, since replaying logs can take a while.
     if let Some(address) = &config.status_listen {
-        let listener = bind(address, &status_addresses).await?;
+        let listener = bind("status_listen", address, &status_addresses).await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
+    // If another program has the address, the database stays untouched, and nobody waits for its logs.
+    try_address(&addresses).map_err(|error| explain_bind_error(error, "listen", &config.listen))?;
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
@@ -184,7 +197,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     })?;
     let engine = Arc::new(engine);
     info!(data_dir = %config.data_dir.display(), "opened the database");
-    let listener = bind(&config.listen, &addresses).await?;
+    let listener = bind("listen", &config.listen, &addresses).await?;
 
     if !config.no_banner {
         print_banner(&config.listen, &config.data_dir);
@@ -206,7 +219,18 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let addresses: Vec<_> = tokio::net::lookup_host(address)
         .await
-        .with_context(|| format!("{setting} can't be used: failed to look up {address}"))?
+        .map_err(|error| {
+            let reason = match error.kind() {
+                // It wasn't looked up at all.
+                ErrorKind::InvalidInput => {
+                    return anyhow!(
+                        "{setting} can't be used: {address} is not a host and a port, such as 127.0.0.1:7422"
+                    );
+                }
+                _ => format!("{setting} can't be used: failed to look up {address}"),
+            };
+            anyhow::Error::new(error).context(reason)
+        })?
         .collect();
     ensure!(
         !addresses.is_empty(),
@@ -215,12 +239,58 @@ async fn resolve(setting: &str, address: &str) -> anyhow::Result<Vec<SocketAddr>
     Ok(addresses)
 }
 
+/// Checks whether one of the addresses is free, and leaves it free.
+///
+/// The server only takes the address once the database is open, so that clients are refused until then. If the
+/// address was taken earlier, without listening, macOS would let them wait instead.
+fn try_address(addresses: &[SocketAddr]) -> io::Result<()> {
+    let mut result = Err(ErrorKind::AddrNotAvailable.into());
+    for address in addresses {
+        result = try_one_address(*address);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn try_one_address(address: SocketAddr) -> io::Result<()> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // As `TcpListener::bind` does. Otherwise, a server can't start again while the system still remembers
+    // connections of the last one.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)
+}
+
 /// Listens on the first address that is free. They were looked up before, so that the name can't stand for
 /// others by now.
-async fn bind(address: &str, addresses: &[SocketAddr]) -> anyhow::Result<TcpListener> {
+async fn bind(
+    setting: &str,
+    address: &str,
+    addresses: &[SocketAddr],
+) -> anyhow::Result<TcpListener> {
     TcpListener::bind(addresses)
         .await
-        .with_context(|| format!("failed to bind {address}"))
+        .map_err(|error| explain_bind_error(error, setting, address))
+}
+
+/// Says what to do if another program has the address, which is usually a server that runs already.
+fn explain_bind_error(error: io::Error, setting: &str, address: &str) -> anyhow::Error {
+    let text = if error.kind() == ErrorKind::AddrInUse {
+        format!(
+            "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
+             address with --{}",
+            setting.replace('_', "-")
+        )
+    } else {
+        format!("failed to listen on {address}")
+    };
+    anyhow::Error::new(error).context(text)
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container
@@ -251,4 +321,31 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>>
             .await
             .context("failed to listen for shutdown signal")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{ErrorKind, try_address};
+
+    #[tokio::test]
+    async fn trying_an_address_leaves_it_free() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let error = try_address(&[address]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        // One that is free is enough.
+        try_address(&[address, "127.0.0.1:0".parse().unwrap()]).unwrap();
+
+        // It is also free while the system remembers a connection that the server closed.
+        let client = TcpStream::connect(address).await.unwrap();
+        drop(listener.accept().await.unwrap());
+        drop((client, listener));
+        try_address(&[address]).unwrap();
+        // Clients are refused until the server listens, and don't wait.
+        let error = TcpStream::connect(address).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+        TcpListener::bind(address).await.unwrap();
+    }
 }

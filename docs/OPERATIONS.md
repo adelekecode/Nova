@@ -73,13 +73,12 @@ Nova only listens on an address that other machines can reach if it has a passwo
 with it:
 
 ```bash
-cargo run --release -p nova-server -- password > nova-password
-chmod 600 nova-password
+(umask 077; cargo run --release -p nova-server -- password > nova-password)
 cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
-A password has 16 to 128 bytes without spaces. The server reads it once, so changing it needs a restart. The data
-doesn't depend on it, so a lost password can simply be replaced.
+With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The server reads it once,
+so changing it needs a restart. The data doesn't depend on it, so a lost password can simply be replaced.
 
 | Setting | Environment | |
 | --- | --- | --- |
@@ -173,6 +172,10 @@ Damaged         1 block. This is lost:
 This changes no data. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
 are lost**, so restore a backup instead if you have a recent one. What else to know before using it:
 
+- **Some blocks only have a wrong description.** If the points of a block are intact, but the index is wrong about
+  them, such as about their number or the largest value, the report calls the block `Misdescribed`. Reads can refuse it
+  like a damaged one. `--apply` keeps its points and describes them again, so nothing is lost. Only a mistake in Nova
+  can cause this, so please report it.
 - **Earlier values can come back.** If a point was written twice, an older segment may still hold the first value. It
   becomes visible again if the second one is lost. The report counts these values and shows the first ten for each
   block. It can't tell which of them had really been replaced, and it doesn't look into the logs. A newer value in a
@@ -237,8 +240,8 @@ turns the setting on.
 | --- | --- | --- | --- |
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
-| `status_listen` | `none` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
-| `password_file` | `none` | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
+| `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
+| `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
 | `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |

@@ -6,7 +6,7 @@ use nova_query::{Aggregation, Function, Operation, SeriesResult};
 use nova_types::{InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
 use thiserror::Error;
 
-use crate::{ParseError, number, split_words};
+use crate::{ParseError, mistakes::Number, number, split_words};
 
 /// A parsed query, which [`nova_query::Query::new`] still has to validate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,19 +26,21 @@ pub struct QueryCommand {
 /// ```text
 /// <selector> <start> <end> [LAST <count> | <function> [EVERY <ms>] [BY <label>,... | COMBINED]]
 /// ```
-pub fn parse(arguments: &str) -> Result<QueryCommand, ParseError> {
+///
+/// Errors show `form`, since the command can also start with `EXPLAIN`.
+pub fn parse(arguments: &str, form: &'static str) -> Result<QueryCommand, ParseError> {
     let words = split_words(arguments).map_err(|error| match error {
         // Braces that don't close hold conditions here, not labels.
         ParseError::InvalidLabels(InvalidSeries::Syntax) => InvalidSelector::Syntax.into(),
         error => error,
     })?;
     let [selector, start, end, operation @ ..] = words.as_slice() else {
-        return Err(ParseError::WrongArity);
+        return Err(ParseError::WrongArity(form));
     };
     Ok(QueryCommand {
         selector: selector.parse()?,
-        start: number(start)?,
-        end: number(end)?,
+        start: number(start, Number::Timestamp)?,
+        end: number(end, Number::Timestamp)?,
         operation: parse_operation(operation)?,
     })
 }
@@ -52,7 +54,7 @@ fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
             let [count] = rest else {
                 return Err(ParseError::InvalidOperation);
             };
-            let count = number(count)?;
+            let count = number(count, Number::Count)?;
             return Ok(if name == "FIRST" {
                 Operation::First(count)
             } else {
@@ -72,7 +74,7 @@ fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
     if let [keyword, width, after @ ..] = rest
         && keyword.eq_ignore_ascii_case("EVERY")
     {
-        bucket_width = Some(number(width)?);
+        bucket_width = Some(number(width, Number::Period)?);
         rest = after;
     }
     let group_by = match rest {

@@ -6,7 +6,8 @@ use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, add_options, load_config, settings,
+    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, add_options, did_you_mean,
+    load_config, settings,
 };
 
 type Change = fn(&mut ServerConfig);
@@ -217,7 +218,7 @@ fn values_that_cannot_work_are_refused() {
     let expected = "\
 no_banner in line 2 of nova.toml must be true or false
 listen in line 3 of nova.toml must be a host and a port, such as 127.0.0.1:7422
-\"max_conections\" in line 5 of nova.toml is not a setting
+\"max_conections\" in line 5 of nova.toml is not a setting. Did you mean max_connections?
 NOVA_DATA_DIR must be a path
 NOVA_DURABILITY must be always, group, or unsafe
 NOVA_MAX_SERIES must be a whole number
@@ -288,6 +289,28 @@ fn probable_mistakes_are_reported() {
     );
 }
 
+#[test]
+fn names_with_a_mistake_are_corrected() {
+    let error = load(Some("[server]\nlisten = \"a:1\""), &[], &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("don't belong to a section"));
+    let (_, warnings) = load_all(None, &[("NOVA_MAX_SERIE", "1")], &[]).unwrap();
+    assert!(warnings[0].ends_with("no such setting. Did you mean NOVA_MAX_SERIES?"));
+    let hint = |wrong| did_you_mean(wrong, &settings(), |setting| setting.name.to_owned());
+    for (wrong, expected) in [
+        ("lisen", "listen"),
+        ("max-series", "max_series"),
+        ("MAX_SERIE", "max_series"),
+        ("retention_", "retention"),
+        ("statuslisten", "status_listen"),
+        ("port", "listen"),
+    ] {
+        assert_eq!(hint(wrong), format!(". Did you mean {expected}?"));
+    }
+    for wrong in ["", "x", "lift", "threads", "hunter2", &"listen".repeat(100)] {
+        assert_eq!(hint(wrong), "", "{wrong}");
+    }
+}
+
 /// What `nova-cli` and `nova-bench` read must not look like a mistake in the environment of the server.
 #[test]
 fn variables_of_other_programs_are_known() {
@@ -320,7 +343,12 @@ fn the_documentation_has_every_setting() {
     for setting in settings() {
         let (name, values, help) = (setting.name, setting.values(), setting.help);
         let default = setting.field.show(&mut defaults);
-        let _ = writeln!(table, "| `{name}` | `{default}` | {values} | {help} |");
+        // Between these marks, it would look like something that one can write.
+        let mark = if default == "not set" { "" } else { "`" };
+        let _ = writeln!(
+            table,
+            "| `{name}` | {mark}{default}{mark} | {values} | {help} |"
+        );
     }
     // Nothing more than that, such as a setting that is gone.
     table.push('\n');

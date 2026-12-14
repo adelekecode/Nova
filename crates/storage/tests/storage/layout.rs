@@ -81,6 +81,12 @@ pub fn sample() -> Vec<Series> {
 
 /// Builds a segment file.
 pub fn segment(series: &[Series], columns: &Columns) -> Vec<u8> {
+    segment_with(series, series, columns)
+}
+
+/// Builds a segment file whose index describes `series`, while its blocks hold the points of `stored`.
+pub fn segment_with(series: &[Series], stored: &[Series], columns: &Columns) -> Vec<u8> {
+    let mut stored = stored.iter().flat_map(|(_, blocks)| blocks);
     let mut blocks = Vec::new();
     let mut index = Vec::new();
     for (key, series_blocks) in series {
@@ -101,8 +107,11 @@ pub fn segment(series: &[Series], columns: &Columns) -> Vec<u8> {
                 number.map_or(0x7FF8_0000_0000_0000, |value| value.to_bits())
             };
 
-            let timestamps_column = (columns.timestamps)(&timestamps);
-            let values_column = (columns.values)(&values);
+            let stored = stored.next().unwrap().iter();
+            let (stored_times, stored_values): (Vec<_>, Vec<_>) =
+                stored.map(|point| (point.timestamp, point.value)).unzip();
+            let timestamps_column = (columns.timestamps)(&stored_times);
+            let values_column = (columns.values)(&stored_values);
             let block = [&timestamps_column[..], &values_column].concat();
             index.extend(timestamps[0].to_le_bytes());
             index.extend(timestamps[timestamps.len() - 1].to_le_bytes());

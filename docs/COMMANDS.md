@@ -259,6 +259,11 @@ The examples below that start with `nova-cli` need the program itself. After the
 The interactive CLI keeps one server connection open, supports line editing and command history,
 and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`.
 
+At a terminal, an answer can be followed by a note about what probably isn't meant that way: a time long ago, such as
+seconds in the place of milliseconds, a new point that has expired already, or a metric that doesn't exist. Notes never
+appear with `--raw`, `--json`, or `--csv`, or in output that goes elsewhere. To find them, the CLI can send one more
+command that reads, but not after an answer with points.
+
 The Tab key completes commands and the words of a query, such as `AVG`, `EVERY`, and `BY`, or lists them
 if there are several. Gray text behind the cursor shows what is still missing. If it starts with the rest of
 a word, the right arrow key accepts that. With `--no-color` there are no hints, because they would look like

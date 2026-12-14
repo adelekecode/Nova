@@ -71,7 +71,7 @@ impl SegmentInspection {
         &self.segments
     }
 
-    /// Replaces every damaged segment with a new one that holds its intact blocks, and keeps the
+    /// Replaces every damaged segment with a new one that holds its intact blocks and describes them correctly, and keeps the
     /// originals. `on_repaired` is called after each of them. See [`nova_storage::repair_segments`].
     ///
     /// # Errors

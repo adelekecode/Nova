@@ -1,12 +1,12 @@
 //! Measures how fast each codec decodes typical columns into a buffer that is already allocated,
-//! as a scan does.
+//! as a scan does, and how long encoding values takes.
 
 use std::{hint::black_box, time::Duration};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nova_compression::{
     TimestampCodec, ValueCodec, compress_block, decode_strings, decode_timestamps_into,
-    decode_values_into, decompress_block, encode_strings,
+    decode_values_into, decompress_block, encode_strings, encode_values,
 };
 
 #[path = "../tests/codecs/datasets.rs"]
@@ -54,6 +54,24 @@ fn values(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Choosing a codec takes most of the time, since the size of each encoding is calculated.
+fn encoding_values(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("encode/values");
+    for dataset in datasets::datasets() {
+        group.throughput(Throughput::Elements(dataset.values.len() as u64));
+        for codec in ValueCodec::ALL {
+            group.bench_function(
+                BenchmarkId::new(format!("{codec:?} length"), dataset.name),
+                |bencher| bencher.iter(|| codec.encoded_len(black_box(&dataset.values))),
+            );
+        }
+        group.bench_function(BenchmarkId::new("smallest", dataset.name), |bencher| {
+            bencher.iter(|| encode_values(black_box(&dataset.values)));
+        });
+    }
+    group.finish();
+}
+
 fn strings_and_blocks(criterion: &mut Criterion) {
     let hosts: Vec<String> = (0..4_096)
         .map(|index| format!("web-{:02}", index % 50))
@@ -82,6 +100,6 @@ criterion_group! {
         .sample_size(20)
         .warm_up_time(Duration::from_millis(200))
         .measurement_time(Duration::from_secs(1));
-    targets = timestamps, values, strings_and_blocks
+    targets = timestamps, values, encoding_values, strings_and_blocks
 }
 criterion_main!(decode);

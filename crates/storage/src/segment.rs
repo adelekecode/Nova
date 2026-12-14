@@ -2,23 +2,27 @@
 
 use std::{
     fs::{self, File},
+    iter,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use nova_compression::{decode_timestamps, decode_values};
+use nova_compression::{CodecError, decode_timestamps, decode_values};
 use nova_types::{Point, SeriesKey};
 
 use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, files,
     format::{self, HEADER_BYTES},
-    index::{self, BlockEntry, SeriesEntry},
+    index::{self, BlockEntry, MAX_BLOCK_POINTS, SeriesEntry},
 };
 
 pub const MAGIC: [u8; 4] = *b"NVSG";
 pub const VERSION: u32 = 1;
 const END_MAGIC: [u8; 4] = *b"NVSF";
 const FOOTER_BYTES: usize = 16;
+/// The timestamps and the values of a block.
+pub type Columns = (Vec<i64>, Vec<f64>);
+
 /// Most files that one [`OpenFiles`] keeps open.
 const MAX_OPEN_FILES: usize = 16;
 
@@ -303,6 +307,44 @@ impl<'a> SegmentBlock<'a> {
         decode_block(&bytes, entry).map_err(|fault| self.damaged(fault).into())
     }
 
+    /// Reads the points of a block whose index entry describes them wrongly, or returns `None` if they can't be
+    /// told reliably.
+    ///
+    /// The bytes have to match their checksum, and the first and the last time have to be right. These two
+    /// leave only one possible number of points, because times ascend: fewer points would end earlier, and more
+    /// would end later.
+    pub(crate) fn recover_columns(
+        &self,
+        files: &mut OpenFiles<'a>,
+    ) -> Result<Option<Columns>, StorageError> {
+        let path = &self.series.segment.path;
+        let entry = self.entry();
+        let file = files.get(self.series.segment)?;
+        let bytes = read_bytes(path, file, entry.bytes.start, entry.bytes.end)?;
+        if crc32fast::hash(&bytes) != entry.checksum {
+            return Ok(None);
+        }
+        // The stored number is right more often than not.
+        let counts = iter::once(entry.stats.count as usize).chain(1..=MAX_BLOCK_POINTS);
+        for count in counts {
+            let (timestamps, values) = match decode_columns(&bytes, entry, count) {
+                Ok(columns) => columns,
+                Err(BlockFault::Column(CodecError::UnknownCodec)) => {
+                    let fault = BlockFault::Column(CodecError::UnknownCodec);
+                    return Err(self.damaged(fault).into());
+                }
+                Err(_) => continue,
+            };
+            let has_same_times = |found: BlockStats| {
+                (found.start, found.end) == (entry.stats.start, entry.stats.end)
+            };
+            if BlockStats::of(&timestamps, &values).is_some_and(has_same_times) {
+                return Ok(Some((timestamps, values)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Describes this block as damaged.
     pub(crate) fn damaged(&self, fault: BlockFault) -> DamagedBlock {
         DamagedBlock {
@@ -451,15 +493,23 @@ fn decode_block(bytes: &[u8], entry: &BlockEntry) -> Result<(Vec<i64>, Vec<f64>)
     if crc32fast::hash(bytes) != entry.checksum {
         return Err(BlockFault::Checksum);
     }
-    let (timestamps, values) = bytes
-        .split_at_checked(entry.timestamps_len as usize)
-        .ok_or(BlockFault::Points)?;
-    let count = entry.stats.count as usize;
-    let timestamps = decode_timestamps(timestamps, count).map_err(BlockFault::Column)?;
-    let values = decode_values(values, count).map_err(BlockFault::Column)?;
+    let (timestamps, values) = decode_columns(bytes, entry, entry.stats.count as usize)?;
     // Range reads and aggregates rely on the statistics, so they have to describe these points.
     if !BlockStats::of(&timestamps, &values).is_some_and(|stats| stats.same_as(&entry.stats)) {
         return Err(BlockFault::Points);
     }
+    Ok((timestamps, values))
+}
+
+fn decode_columns(
+    bytes: &[u8],
+    entry: &BlockEntry,
+    count: usize,
+) -> Result<(Vec<i64>, Vec<f64>), BlockFault> {
+    let (timestamps, values) = bytes
+        .split_at_checked(entry.timestamps_len as usize)
+        .ok_or(BlockFault::Points)?;
+    let timestamps = decode_timestamps(timestamps, count).map_err(BlockFault::Column)?;
+    let values = decode_values(values, count).map_err(BlockFault::Column)?;
     Ok((timestamps, values))
 }

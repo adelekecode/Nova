@@ -17,7 +17,7 @@ use nova_storage::{
 };
 use nova_types::{Point, SeriesKey};
 
-const COLUMNS: [Columns; 4] = [
+const COLUMNS: [Columns; 5] = [
     PLAIN,
     Columns {
         timestamps: |timestamps| TimestampCodec::Delta.encode(timestamps),
@@ -30,6 +30,10 @@ const COLUMNS: [Columns; 4] = [
     Columns {
         timestamps: |timestamps| TimestampCodec::DeltaRuns.encode(timestamps),
         values: |values| ValueCodec::Xor.encode(values),
+    },
+    Columns {
+        timestamps: |timestamps| TimestampCodec::DeltaRuns.encode(timestamps),
+        values: |values| ValueCodec::Decimal.encode(values),
     },
 ];
 /// Length of the entry of one block in the index. It ends with the block's checksum.

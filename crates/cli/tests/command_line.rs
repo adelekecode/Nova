@@ -154,3 +154,34 @@ fn charts_and_measurements_work_without_a_terminal() {
     );
     server.stop();
 }
+
+/// Programs that read the output depend on its form, and a person who redirects it doesn't see it.
+#[test]
+fn notes_are_only_for_a_person_at_a_terminal() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path(), "127.0.0.1:0".parse().unwrap());
+    for (command, expected) in [
+        ("WRITE cpu 1700000000 1", "OK\n"),
+        ("QUERY cpuu 0 9", "(0 series, 0 points)\n"),
+    ] {
+        let words = command.split(' ');
+        let result = nova_cli(server.address).args(words).output().unwrap();
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
+        assert_eq!(String::from_utf8(result.stderr).unwrap(), "");
+    }
+    server.stop();
+}
+
+#[test]
+fn says_what_is_wrong_with_the_command_line() {
+    let run = |arguments: &[&str]| {
+        let address = "127.0.0.1:1".parse().unwrap();
+        let result = nova_cli(address).args(arguments).output().unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), error)
+    };
+    let (status, error) = run(&["-a", "hunter2", "PING"]);
+    assert_eq!(status, Some(2));
+    assert!(error.contains("--password-file"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}

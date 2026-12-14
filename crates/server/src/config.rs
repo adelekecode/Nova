@@ -458,7 +458,7 @@ impl<T: Value> Value for Option<T> {
     }
 
     fn show(&self) -> String {
-        self.as_ref().map_or_else(|| "none".to_owned(), T::show)
+        self.as_ref().map_or_else(|| "not set".to_owned(), T::show)
     }
 }
 
@@ -539,8 +539,13 @@ impl Loader {
             let line = before.matches('\n').count() + 1;
             let name = name.get_ref();
             let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                let hint = if matches!(value.get_ref(), DeValue::Table(_)) {
+                    ". Settings don't belong to a section, so write them without one".to_owned()
+                } else {
+                    did_you_mean(name, &settings, |setting| setting.name.to_owned())
+                };
                 self.problems.push(format!(
-                    "{name:?} in line {line} of {path} is not a setting"
+                    "{name:?} in line {line} of {path} is not a setting{hint}"
                 ));
                 continue;
             };
@@ -600,13 +605,68 @@ impl Loader {
                 || OTHER_VARIABLES.contains(&&*name)
                 || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
             if name.starts_with("NOVA_") && !is_known {
+                let hint = did_you_mean(&name["NOVA_".len()..], settings, Setting::variable);
                 let name = name.escape_debug();
                 self.warnings.push(format!(
-                    "the environment variable {name} has no effect, because there is no such setting"
+                    "the environment variable {name} has no effect, because there is no such setting{hint}"
                 ));
             }
         }
     }
+}
+
+/// Names that other programs use for settings that Nova has too.
+const OTHER_NAMES: [(&str, &str); 5] = [
+    ("port", "listen"),
+    ("host", "listen"),
+    ("bind", "listen"),
+    ("address", "listen"),
+    ("dir", "data_dir"),
+];
+
+/// Returns the end of an error about a name that isn't one of a setting, if it resembles one of them.
+fn did_you_mean(wrong: &str, settings: &[Setting], show: impl Fn(&Setting) -> String) -> String {
+    let wrong = wrong.to_ascii_lowercase().replace('-', "_");
+    // Anything longer isn't a spelling mistake, and comparing it takes longer.
+    if wrong.len() > 64 {
+        return String::new();
+    }
+    let other = OTHER_NAMES.iter().find(|(name, _)| *name == wrong);
+    let closest = settings
+        .iter()
+        .map(|setting| {
+            let is_other = other.is_some_and(|(_, name)| *name == setting.name);
+            let distance = if is_other {
+                0
+            } else {
+                distance(&wrong, setting.name)
+            };
+            (distance, setting)
+        })
+        .min_by_key(|(distance, _)| *distance);
+    match closest {
+        // Short names resemble each other by chance.
+        Some((distance, setting)) if distance <= 2 && distance * 4 <= setting.name.len() => {
+            format!(". Did you mean {}?", show(setting))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Returns how many characters have to be added, removed, or replaced to turn one text into another.
+fn distance(left: &str, right: &str) -> usize {
+    let right: Vec<_> = right.chars().collect();
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (index, left) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, right) in right.iter().enumerate() {
+            let replaced = diagonal + usize::from(left != *right);
+            diagonal = row[column + 1];
+            row[column + 1] = replaced.min(diagonal + 1).min(row[column] + 1);
+        }
+    }
+    row[right.len()]
 }
 
 /// Returns whether a line of a configuration file sets a password.

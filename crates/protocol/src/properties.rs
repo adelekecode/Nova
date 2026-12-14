@@ -446,6 +446,20 @@ proptest! {
         let _ = parse(&words.join(" "));
     }
 
+    /// Errors repeat parts of a request, which end up in terminals and logs.
+    #[test]
+    fn errors_are_short_and_harmless(
+        name in select(vec!["", "WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY"]),
+        arguments in vec(prop_oneof![argument(), text()], 0..5),
+    ) {
+        let mut all = vec![name];
+        all.extend(arguments.iter().map(String::as_str));
+        for error in [parse(&all.join(" ")).err(), parse_arguments(&all).err()].into_iter().flatten() {
+            let text = error.to_string();
+            prop_assert!(text.len() < 1_000 && !text.contains(char::is_control), "{:?}", text);
+        }
+    }
+
     /// What a program passes on as one argument can't add words to a command, whatever it is.
     #[test]
     fn no_argument_gives_more_than_one_word(
@@ -474,7 +488,7 @@ proptest! {
         match parse_arguments(&all) {
             Err(ParseError::SeveralWords(_)) => prop_assert!(!is_one_each),
             command => {
-                prop_assert!(is_one_each || command == Err(ParseError::UnknownCommand));
+                prop_assert!(is_one_each || matches!(command, Err(ParseError::UnknownCommand(_))));
                 prop_assert_eq!(command, expected);
             }
         }

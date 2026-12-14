@@ -28,6 +28,8 @@ pub struct OutputMode {
     pub color: bool,
     /// Whether the output goes to a terminal, and not to a file or another program.
     pub terminal: bool,
+    /// Whether a person types the commands and sees the answers, who can also get notes about them.
+    pub notes: bool,
 }
 
 /// Prints an answer. An error in CSV goes to the error output, so that it can't be taken for data.
@@ -47,6 +49,11 @@ pub fn print_response(response: &str, output: OutputMode) {
             }
         }
     }
+}
+
+/// Prints a note for a person, after an answer.
+pub fn print_note(note: &str, output: OutputMode) {
+    println!("{}", colorize(output.color, "33", &format!("Note: {note}")));
 }
 
 /// Whether the server refused a command.

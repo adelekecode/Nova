@@ -13,7 +13,8 @@ use crate::{
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
     names::Names,
-    output::{OutputMode, colorize, is_refused, print_response},
+    notes::{find_note, note_about_quotes},
+    output::{OutputMode, colorize, is_refused, print_note, print_response},
     syntax::{Beginning, split},
     times::{now, resolve},
     transfer::Transfer,
@@ -170,14 +171,45 @@ pub async fn run_command(
                 view?.run(client, output).await?;
                 return Ok(Outcome::Done);
             }
-            let response = client.send(&resolve(command, now())).await?;
-            print_response(&response, output);
-            if is_refused(&response) {
-                return Ok(Outcome::Refused);
-            }
+            return Ok(send_command(client, command, output).await?.0);
         }
     }
     Ok(Outcome::Done)
+}
+
+/// Runs the command that was given as arguments of the program.
+pub async fn run_arguments(
+    client: &mut Client,
+    words: &[String],
+    output: OutputMode,
+) -> anyhow::Result<Outcome> {
+    let (outcome, answer) = send_command(client, &words.join(" "), output).await?;
+    if output.notes
+        && let Some(note) = note_about_quotes(words, &answer)
+    {
+        print_note(note, output);
+    }
+    Ok(outcome)
+}
+
+/// Sends a command and prints the answer, which is also returned.
+async fn send_command(
+    client: &mut Client,
+    command: &str,
+    output: OutputMode,
+) -> anyhow::Result<(Outcome, String)> {
+    let command = resolve(command, now());
+    let answer = client.send(&command).await?;
+    print_response(&answer, output);
+    if is_refused(&answer) {
+        return Ok((Outcome::Refused, answer));
+    }
+    if output.notes
+        && let Some(note) = find_note(client, &command, &answer).await
+    {
+        print_note(&note, output);
+    }
+    Ok((Outcome::Done, answer))
 }
 
 /// Logs in with the password that was given, or asks for it. The client has to know it for its next

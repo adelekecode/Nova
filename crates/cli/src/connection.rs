@@ -3,12 +3,13 @@
 use std::{
     future::poll_fn,
     io::{self, ErrorKind},
+    net::{Ipv6Addr, SocketAddr},
     pin::Pin,
     task::Poll,
     time::Duration,
 };
 
-use nova_protocol::{Command, RetentionCommand, parse};
+use nova_protocol::{Command, RetentionCommand, parse, shown};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -367,15 +368,69 @@ impl Connection {
 /// Adds what to do when there is no server.
 pub fn explain(error: SendError) -> anyhow::Error {
     match error {
-        SendError::Connect { address, source } => {
-            anyhow::Error::new(source).context(connection_hint(&address))
-        }
+        SendError::Connect { address, source } => match address_mistake(&address) {
+            Some(mistake) => anyhow::Error::msg(mistake),
+            None => anyhow::Error::new(source).context(connection_hint(&address)),
+        },
         error => error.into(),
     }
 }
 
+/// Says what is wrong with an address that can't work, whether there is a server or not.
+fn address_mistake(address: &str) -> Option<String> {
+    if address.parse::<SocketAddr>().is_ok() {
+        return None;
+    }
+    // There can be a password in it, so it isn't repeated.
+    if address.contains("://") {
+        return Some(
+            "the address must be a host and a port, such as 127.0.0.1:7422, and not a URL"
+                .to_owned(),
+        );
+    }
+    let shown = shown(address);
+    let without_port = |example: String| {
+        Some(format!(
+            "the address {shown} has no port. Write both, such as {example}"
+        ))
+    };
+    // Such an address with a port, but without brackets, is one itself. It works, though.
+    let is_whole = |(host, _): (&str, &str)| host.parse::<Ipv6Addr>().is_ok();
+    if address.parse::<Ipv6Addr>().is_ok() && !address.rsplit_once(':').is_some_and(is_whole) {
+        return without_port(format!("[{address}]:7422"));
+    }
+    let Some((host, port)) = address.rsplit_once(':') else {
+        let is_port = address.parse::<u16>().is_ok();
+        return if is_port {
+            Some(format!(
+                "the address {shown} has no host. Write both, such as 127.0.0.1:{shown}"
+            ))
+        } else {
+            without_port(format!("{shown}:7422"))
+        };
+    };
+    if port.parse::<u16>().is_err() {
+        return Some(format!(
+            "the address {shown} must end with a port, such as 127.0.0.1:7422"
+        ));
+    }
+    // This is what `--host localhost:7422` leads to.
+    let has_port_twice = host
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        && host.parse::<Ipv6Addr>().is_err();
+    has_port_twice.then(|| {
+        format!(
+            "the address {shown} has two ports. Give --host only the host, or the whole address with --address"
+        )
+    })
+}
+
 /// What to do when there is no server.
 pub fn connection_hint(address: &str) -> String {
+    if let Some(mistake) = address_mistake(address) {
+        return mistake;
+    }
     format!(
         "could not connect to Nova at {address}\n\n\
          Start the server in another terminal:\n  \
@@ -393,7 +448,7 @@ pub mod tests {
 
     use super::{
         Access, AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, Unattended,
-        io, only_reads, timeout,
+        address_mistake, io, only_reads, timeout,
     };
     use crate::login::Login;
 
@@ -448,6 +503,35 @@ pub mod tests {
 
     pub fn received(mut commands: mpsc::UnboundedReceiver<String>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn addresses_that_cannot_work_are_explained() {
+        for (address, expected) in [
+            (
+                "localhost",
+                "has no port. Write both, such as localhost:7422",
+            ),
+            ("::1", "has no port. Write both, such as [::1]:7422"),
+            ("7422", "has no host. Write both, such as 127.0.0.1:7422"),
+            ("localhost:redis", "must end with a port"),
+            ("localhost:", "must end with a port"),
+            ("127.0.0.1:7422:7422", "has two ports"),
+            ("redis://:hunter2@localhost:7422", "and not a URL"),
+        ] {
+            let mistake = address_mistake(address).expect(address);
+            assert!(mistake.contains(expected), "{mistake}");
+            assert!(!mistake.contains("hunter2"), "{mistake}");
+        }
+        for address in [
+            "127.0.0.1:7422",
+            "localhost:1",
+            "[::1]:7422",
+            "::1:7422",
+            "[fe80::1%en0]:7422",
+        ] {
+            assert_eq!(address_mistake(address), None);
+        }
     }
 
     #[tokio::test]

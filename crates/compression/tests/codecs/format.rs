@@ -144,6 +144,37 @@ fn value_bytes() {
 }
 
 #[test]
+fn decimal_bytes() {
+    let column = [
+        12.5_f64.to_bits(),
+        12.7_f64.to_bits(),
+        (-0.0_f64).to_bits(),
+        12.6_f64.to_bits(),
+        0x7FF8_0000_0000_1234,
+        13.0_f64.to_bits(),
+    ];
+    let expected = [
+        // One decimal place, compared with the first whole number. Two exceptions.
+        &[8, 0b0000_0010, 2][..],
+        // Two values after the start, then one value after that.
+        &[2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+        &[1, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F],
+        // 125 in zigzag. Differences of 2, 2, 1, 1, and 5 are stored as 1, 1, 0, 0, and 4 above 1.
+        &[0xFA, 0x01, 3, 2, 0b0010_0100, 0b0000_1000],
+    ]
+    .concat();
+    check_values(ValueCodec::Decimal, &column, &expected);
+
+    // No decimal places, compared with the previous one: 10, 11, and 9 are 1, 2, and 0 above 9.
+    let counter = [1_000.0, 1_010.0, 1_021.0, 1_030.0_f64].map(f64::to_bits);
+    let expected = [8, 0b0000_0001, 0, 0xD0, 0x0F, 2, 18, 0b0110_0000];
+    check_values(ValueCodec::Decimal, &counter, &expected);
+
+    check_values(ValueCodec::Decimal, &[0.25_f64.to_bits()], &[8, 4, 0, 50]);
+    check_values(ValueCodec::Decimal, &[], &[8]);
+}
+
+#[test]
 fn dictionary_bytes() {
     let strings = ["host", "region", "host", "zone", "r\u{e9}gion"];
     let expected = [

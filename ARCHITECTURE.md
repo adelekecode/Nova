@@ -147,8 +147,8 @@ benchmarks rather than fixed by intuition.
 ## Compression
 
 Candidate timestamp encodings include delta and delta-of-delta. Candidate value encodings include
-Gorilla-style XOR, run-length encoding for repeats, and plain values when compression would add
-cost without benefit. Labels and metadata may use dictionary encoding.
+Gorilla-style XOR, whole numbers with a power of ten for decimal values, run-length encoding for repeats, and
+plain values when compression would add cost without benefit. Labels and metadata may use dictionary encoding.
 
 Codecs are block-scoped, checksummed, versioned, and selected using representative datasets.
 Corrupt or unknown blocks fail safely.
@@ -198,7 +198,8 @@ even though no acknowledged write was lost. With the durability `unsafe`, this c
 were acknowledged but not synchronized.
 
 Damaged segments are repaired by the same command. Their index has its own checksum and says where each block is,
-so a repair copies the intact blocks to a new segment and never searches damaged bytes. The new segment takes the
+so a repair copies the intact blocks to a new segment and never searches damaged bytes. If the index is wrong about
+the points of a block whose checksum matches, the repair keeps them and describes them again. The new segment takes the
 place of the old one in the manifest, since the order of segments decides which value of a timestamp wins. Without
 a readable index, the repair is refused.
 

@@ -1,6 +1,7 @@
 //! Codecs for value columns. They work on the bits of each value, so NaN payloads and negative zero
 //! are preserved.
 
+mod decimal;
 mod value_runs;
 mod xor;
 
@@ -16,12 +17,15 @@ pub enum ValueCodec {
     Xor = 4,
     /// Each value once, with the number of times it repeats. Suits values that rarely change.
     Runs = 5,
+    /// Whole numbers and a power of ten. Suits values with a few decimal places, and counters.
+    Decimal = 8,
 }
 
 impl ValueCodec {
     /// Every codec. When several encode a column equally well, the first of them is used, so the
-    /// ones with the simplest decoders are first.
-    pub const ALL: [Self; 3] = [Self::Plain, Self::Runs, Self::Xor];
+    /// ones with the simplest decoders are first. `Decimal` is last, because it was added later, and
+    /// builds from before can't read it.
+    pub const ALL: [Self; 4] = [Self::Plain, Self::Runs, Self::Xor, Self::Decimal];
 
     /// Returns the codec with the smallest encoding of these values. The sizes are computed
     /// exactly, without producing the encodings.
@@ -40,6 +44,7 @@ impl ValueCodec {
             Self::Plain => size_of_val(values),
             Self::Xor => xor::encoded_len(values),
             Self::Runs => value_runs::encoded_len(values),
+            Self::Decimal => decimal::encoded_len(values),
         }
     }
 
@@ -56,6 +61,7 @@ impl ValueCodec {
             Self::Plain => plain::encode(values.iter().map(|value| value.to_bits()), &mut encoded),
             Self::Xor => xor::encode(values, &mut encoded),
             Self::Runs => value_runs::encode(values, &mut encoded),
+            Self::Decimal => decimal::encode(values, &mut encoded),
         }
         encoded
     }
@@ -82,5 +88,6 @@ pub fn decode_values_into(encoded: &[u8], values: &mut [f64]) -> Result<(), Code
         ValueCodec::Plain => plain::decode(body, values, f64::from_bits),
         ValueCodec::Xor => xor::decode(body, values),
         ValueCodec::Runs => value_runs::decode(body, values),
+        ValueCodec::Decimal => decimal::decode(body, values),
     }
 }

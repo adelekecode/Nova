@@ -39,7 +39,7 @@ pub use nova_index::IndexLimits;
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
     CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    RepairedSegment, SegmentCheck, StorageError,
+    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
     LogEnd, Segment as DiskSegment, SegmentStore, Wal, WalError, WalFrame, WalRecord, sync,

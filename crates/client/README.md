@@ -35,6 +35,10 @@ It does these things by itself:
 If the server has a password, use `Options::new(address).password(password).connect()`. Connections aren't
 encrypted, so do this only in a network that you trust.
 
+If `main` returns an error, as above, Rust prints it in a form for developers, such as
+`Connect { address: "127.0.0.1:7422", .. }`. For a text that is easier to read, use
+[anyhow](https://docs.rs/anyhow), as the examples do.
+
 **Know this before you write:** if the connection is lost before the server has answered, nobody knows whether a
 write was stored. The client then reports an error, and doesn't write again. If every point has only one source,
 as with most measurements, writing twice is harmless, and `Options::repeat_writes(true)` makes the client do it.

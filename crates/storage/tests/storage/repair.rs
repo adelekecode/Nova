@@ -329,6 +329,151 @@ fn a_segment_without_intact_blocks_is_removed() {
     assert_eq!(visible(&store), merged([&cpu(1.0)]));
 }
 
+/// Checksums that match show that the points are what was written, also if the index is wrong about them.
+#[test]
+fn points_that_the_index_describes_wrongly_are_kept() {
+    // All columns of these take different codecs, and one block is full.
+    let regular: Vec<_> = (0..4096).map(|n| (i64::from(n) * 10, 0.5)).collect();
+    let irregular: Vec<_> = (0..300_i32)
+        .map(|n| (i64::from(n * n + n % 7), (f64::from(n) * 0.7).sin()))
+        .collect();
+    let stored = [
+        &regular[..],
+        &regular[..9],
+        &irregular,
+        &[(7, f64::NAN), (8, 2.0)],
+    ];
+    for stored in stored.map(points) {
+        let last = stored.len() - 1;
+        let [mut lower, mut higher] = [stored.clone(), stored.clone()];
+        lower[0].value = -9.0;
+        higher[last].value = 9.0;
+        let one_less = [&stored[..last - 1], &stored[last..]].concat();
+        let only_ends = [stored[0].clone(), stored[last].clone()].to_vec();
+        // A point before the last time that was never there.
+        let mut one_more = stored.clone();
+        one_more.insert(last, Point::new(stored[last].timestamp - 1, 0.5));
+        let has_room = last == 0 || stored[last - 1].timestamp < stored[last].timestamp - 1;
+
+        let mut described = vec![lower, higher];
+        if stored.len() > 2 {
+            described.extend([one_less, only_ends]);
+        }
+        if has_room && stored.len() < 4096 {
+            described.push(one_more);
+        }
+        for described in described {
+            for columns in [&PLAIN, &SMALLEST] {
+                let [described, stored] = [&described, &stored].map(|block| {
+                    let other = points(&[(1, 1.0)]);
+                    vec![
+                        (key("cpu", &[]), vec![block.clone()]),
+                        (key("mem", &[]), vec![other]),
+                    ]
+                });
+                let contents = layout::segment_with(&described, &stored, columns);
+                let directory = store(&[contents]);
+                let checked = check(directory.path());
+                let found = checked[0].result.as_ref().unwrap();
+                assert!(found.is_damaged() && found.lost.is_empty());
+                let block = &found.misdescribed[0];
+                let held = &stored[0].1[0];
+                assert_eq!((found.misdescribed.len(), block.damage.block), (1, 0));
+                assert_eq!(block.points, held.len() as u64);
+                assert_eq!(block.span, (held[0].timestamp, held[last].timestamp));
+                assert_eq!(found.points, held.len() as u64 + 1);
+
+                repair(directory.path(), checked).unwrap();
+                assert!(
+                    !check(directory.path())[0]
+                        .result
+                        .as_ref()
+                        .unwrap()
+                        .is_damaged()
+                );
+                let store = SegmentStore::open(directory.path()).unwrap();
+                assert_eq!(visible(&store), merged([&stored]));
+            }
+        }
+    }
+}
+
+/// Nothing shows how many points there are if their times are wrong as well, or if the bytes are.
+#[test]
+fn points_are_lost_if_their_times_or_bytes_do_not_match() {
+    let series = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
+    let stored = series(&[(1, 1.0), (2, 2.0), (4, 3.0)]);
+    for described in [
+        series(&[(1, 1.0), (2, 2.0), (5, 3.0)]),
+        series(&[(0, 1.0), (2, 2.0), (4, 3.0)]),
+        series(&[(1, 1.0), (2, 2.0)]),
+    ] {
+        let directory = store(&[layout::segment_with(&described, &stored, &SMALLEST)]);
+        let checked = check(directory.path());
+        let found = checked[0].result.as_ref().unwrap();
+        assert_eq!((found.lost.len(), found.misdescribed.len()), (1, 0));
+    }
+    let other_value = series(&[(1, 1.0), (2, 2.0), (4, 9.0)]);
+    let mut contents = layout::segment_with(&other_value, &stored, &SMALLEST);
+    contents[HEADER_BYTES] ^= 1;
+    let directory = store(&[contents]);
+    let checked = check(directory.path());
+    assert_eq!(checked[0].result.as_ref().unwrap().lost.len(), 1);
+}
+
+/// A newer version wrote them, whatever the index says about their number.
+#[test]
+fn a_wrong_number_of_points_does_not_hide_a_newer_codec() {
+    let stored = [(1, 1.0), (2, 2.0), (4, 3.0)];
+    let series = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
+    let newer = Columns {
+        values: |_| vec![0xEE],
+        ..SMALLEST
+    };
+    for described in [&stored[..], &[stored[0], stored[2]]] {
+        let contents = layout::segment_with(&series(described), &series(&stored), &newer);
+        let directory = store(&[contents]);
+        let checked = check(directory.path());
+        assert!(
+            checked[0]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .needs_newer_version()
+        );
+    }
+}
+
+/// They are still there after the repair, so they keep replacing earlier ones, and come back if what
+/// replaced them is lost.
+#[test]
+fn points_of_a_misdescribed_block_count_as_earlier_and_newer_values() {
+    let cpu = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
+    let oldest = layout::segment(&cpu(&[(1, 1.0), (2, 1.0), (3, 1.0)]), &SMALLEST);
+    let wrong = |values: &[(i64, f64)]| {
+        let mut described = values.to_vec();
+        described[0].1 = 99.0;
+        layout::segment_with(&cpu(&described), &cpu(values), &SMALLEST)
+    };
+    let mut lost = layout::segment(&cpu(&[(1, 3.0), (3, 3.0)]), &SMALLEST);
+    lost[HEADER_BYTES] ^= 1;
+    let directory = store(&[
+        oldest,
+        wrong(&[(1, 2.0), (2, 2.0)]),
+        lost,
+        wrong(&[(2, 4.0)]),
+    ]);
+    let checked = check(directory.path());
+    let earlier = &checked[2].result.as_ref().unwrap().lost[0].earlier;
+    assert_eq!(bits(&earlier.first), bits(&points(&[(1, 2.0), (3, 1.0)])));
+    assert_eq!(repair(directory.path(), checked).unwrap().len(), 3);
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(
+        visible(&store),
+        merged([&cpu(&[(1, 2.0), (2, 4.0), (3, 1.0)])])
+    );
+}
+
 #[test]
 fn only_points_that_have_not_expired_are_lost() {
     let cpu = key("cpu", &[]);
