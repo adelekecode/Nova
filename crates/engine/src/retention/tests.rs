@@ -879,6 +879,43 @@ fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
     assert!(engine.status().merge_failure.is_some());
 }
 
+/// The manifest can't be written, so it isn't certain which segments it lists. The result is kept for the
+/// next attempt, but must not be used if the limit was raised in the meantime.
+#[test]
+fn a_removal_that_could_not_be_recorded_is_finished_or_given_up_later() {
+    for is_raised in [false, true] {
+        let directory = tempdir().unwrap();
+        let setup = Setup::default();
+        let blocker = directory.path().join("segments/MANIFEST.tmp");
+        let (path, is_armed) = (blocker.clone(), AtomicBool::new(true));
+        let engine = setup.open_with(directory.path(), move |stage| {
+            if stage == Stage::MergePublished && is_armed.swap(false, Ordering::SeqCst) {
+                fs::create_dir(&path)?;
+            }
+            Ok(())
+        });
+        let old = START - 3 * DAY;
+        write(&engine, "cpu", [old, old + 1, START, START + 1]);
+        wait_until("the failure", || engine.status().merge_failure.is_some());
+        assert_eq!(read(&engine, "cpu"), [START, START + 1]);
+        if is_raised {
+            let limit = "30d".parse().unwrap();
+            engine.set_retention(key_selector("cpu"), limit).unwrap();
+        }
+        fs::remove_dir(&blocker).unwrap();
+        wait_until("it to work again", || {
+            engine.status().merge_failure.is_none()
+        });
+        let_it_run(&engine);
+        assert_eq!(files(directory.path()), 1);
+        let (removed, left) = if is_raised { (0, 4) } else { (2, 2) };
+        assert_eq!(engine.metrics().expired_points.get(), removed);
+        assert_eq!(read(&engine, "cpu").len(), left);
+        drop(engine);
+        assert_eq!(read(&setup.open(directory.path()), "cpu").len(), left);
+    }
+}
+
 /// A limit is raised, or the clock corrected, while the removal that relied on it is running.
 #[test]
 fn points_stay_if_the_limit_or_the_clock_changes_during_their_removal() {
