@@ -3,11 +3,16 @@
 #[cfg(test)]
 mod properties;
 mod query;
+mod retention;
 
 use std::str::FromStr;
 
-use nova_types::{InvalidSelector, InvalidSeries, SeriesKey};
+use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, SeriesKey};
 pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
+pub use retention::{
+    MalformedRetentionList, RetentionCommand, RetentionList, parse_retention_list,
+    write_retention_list,
+};
 use thiserror::Error;
 
 /// One parsed write operation.
@@ -53,6 +58,8 @@ pub enum Command {
     Query(QueryCommand),
     /// Run a query and report what it cost instead of its result.
     Explain(QueryCommand),
+    /// Show or change how long points are kept.
+    Retention(RetentionCommand),
     /// Engine statistics.
     Info,
 }
@@ -84,6 +91,9 @@ pub enum ParseError {
     /// A number could not be parsed.
     #[error("invalid number")]
     InvalidNumber,
+    /// The time to keep points for is malformed.
+    #[error("{0}")]
+    InvalidRetention(InvalidRetention),
 }
 
 impl ParseError {
@@ -100,6 +110,7 @@ impl ParseError {
             Self::InvalidMatcher(_) => "INVALID_MATCHER",
             Self::InvalidOperation => "INVALID_OPERATION",
             Self::InvalidNumber => "INVALID_NUMBER",
+            Self::InvalidRetention(_) => "INVALID_RETENTION",
         }
     }
 }
@@ -172,6 +183,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             }
             _ => Err(ParseError::UnknownCommand),
         },
+        "RETENTION" => retention::parse(arguments).map(Command::Retention),
         _ => Err(ParseError::UnknownCommand),
     }
 }

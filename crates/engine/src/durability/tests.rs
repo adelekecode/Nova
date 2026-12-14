@@ -32,6 +32,7 @@ fn options(durability: Durability, segment_points: usize, max_unsynced: Duration
         limits: limits(segment_points),
         durability,
         max_unsynced,
+        ..EngineOptions::default()
     }
 }
 

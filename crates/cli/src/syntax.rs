@@ -2,8 +2,19 @@
 
 /// Commands of the server and of the client, in the order in which they are offered.
 pub const COMMANDS: &[&str] = &[
-    "PING", "WRITE", "BATCH", "RANGE", "QUERY", "EXPLAIN", "INFO", "HELP", "CLEAR", "DOCTOR",
-    "QUIT", "EXIT",
+    "PING",
+    "WRITE",
+    "BATCH",
+    "RANGE",
+    "QUERY",
+    "EXPLAIN",
+    "RETENTION",
+    "INFO",
+    "HELP",
+    "CLEAR",
+    "DOCTOR",
+    "QUIT",
+    "EXIT",
 ];
 
 const FUNCTIONS: &[&str] = &["LAST", "MIN", "MAX", "SUM", "COUNT", "AVG", "RATE"];
@@ -67,12 +78,34 @@ pub fn following(words: &[&str]) -> Following {
             Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => query(arguments),
             Some(_) => Following::default(),
         },
+        "RETENTION" => retention(arguments),
         _ => Following::default(),
     }
 }
 
 fn positional(expected: &'static [&'static str], given: &[&str]) -> Following {
     Following::arguments(expected.get(given.len()..).unwrap_or_default())
+}
+
+fn retention(arguments: &[&str]) -> Following {
+    let Some((action, arguments)) = arguments.split_first() else {
+        return Following {
+            keywords: &["SET", "REMOVE"],
+            arguments: &["[SET <selector> <limit> | REMOVE <selector>]"],
+        };
+    };
+    match action.to_ascii_uppercase().as_str() {
+        "SET" => Following {
+            keywords: if arguments.len() == 1 {
+                &["FOREVER"]
+            } else {
+                &[]
+            },
+            ..positional(&["<selector>", "<limit>"], arguments)
+        },
+        "REMOVE" => positional(&["<selector>"], arguments),
+        _ => Following::default(),
+    }
 }
 
 fn query(arguments: &[&str]) -> Following {
@@ -181,6 +214,12 @@ mod tests {
             ),
             ("EXPLAIN query cpu", "<start-ms> <end-ms> [<operation>]"),
             ("EXPLAIN WRITE", ""),
+            ("RETENTION", "[SET <selector> <limit> | REMOVE <selector>]"),
+            ("RETENTION set", "<selector> <limit>"),
+            ("RETENTION SET cpu", "<limit>"),
+            ("RETENTION SET cpu 1d", ""),
+            ("RETENTION REMOVE", "<selector>"),
+            ("RETENTION REMOVE cpu", ""),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
@@ -236,6 +275,9 @@ mod tests {
             "QUERY cpu 1 2 AVG EVERY 5 BY host",
             "QUERY cpu 1 2 AVG EVERY 5 COMBINED",
             "QUERY cpu 1 2 AVG BY host",
+            "RETENTION",
+            "RETENTION SET cpu FOREVER",
+            "RETENTION REMOVE cpu",
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }

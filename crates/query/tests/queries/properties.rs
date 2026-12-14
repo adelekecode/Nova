@@ -159,6 +159,45 @@ proptest! {
         prop_assert_eq!(explain.points_returned, points as u64);
     }
 
+    /// Hiding the start of a series gives the result that deleting it would, with and without statistics.
+    #[test]
+    fn hidden_points_do_not_count(
+        (mut series, range, operation) in scenario(),
+        hidden in vec(0.0..1.0, 6),
+    ) {
+        // The end of the range stays visible, as it does for sources that leave out other series.
+        let width = range.1.abs_diff(range.0).min(200);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+        let visible_from: Vec<_> = hidden
+            .iter()
+            .map(|share| range.1.saturating_sub_unsigned((share * width as f64) as u64))
+            .collect();
+        let query = query(range, operation.clone());
+        let mut source = TestSource::new(series.clone());
+        source.visible_from.clone_from(&visible_from);
+        let result = run(&query, &source);
+
+        for ((_, chunks), start) in series.iter_mut().zip(visible_from) {
+            chunks.retain_mut(|chunk| {
+                let points = chunk.timestamps.iter().copied().zip(chunk.values.iter().copied());
+                let left: Vec<_> = points.filter(|(timestamp, _)| *timestamp >= start).collect();
+                if !left.is_empty() {
+                    *chunk = TestChunk::new(&left);
+                }
+                !left.is_empty()
+            });
+        }
+        let expected = reference::run(&query, &series);
+        if is_rate(&operation) {
+            prop_assert!(
+                equivalent(&result.series, &expected),
+                "{:?} is not close to {:?}", result.series, expected
+            );
+        } else {
+            prop_assert_eq!(format!("{:?}", result.series), format!("{expected:?}"));
+        }
+    }
+
     /// What a query reports to have used is exactly what it needs, and with any less it fails
     /// rather than returning less.
     #[test]

@@ -35,6 +35,12 @@ pub trait Source {
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError>;
 
+    /// Returns the part of a range in which a series has points to show. Those outside it are left out,
+    /// even if a chunk holds them. By default that is the whole range.
+    fn visible_range(&self, _series: &Self::Series, range: TimeRange) -> TimeRange {
+        range
+    }
+
     /// Describes every chunk of a series that may hold points in a range, without reading them.
     ///
     /// Chunks are listed from oldest to newest by when they were written. They may overlap in time,

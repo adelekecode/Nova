@@ -195,6 +195,11 @@ mod tests {
     #[test]
     fn completes_arguments() {
         assert_eq!(press_tab("EXPLAIN |"), ["EXPLAIN QUERY |"]);
+        assert_eq!(press_tab("RETENTION s|"), ["RETENTION SET |"]);
+        assert_eq!(
+            press_tab("retention set cpu |"),
+            ["retention set cpu forever|"]
+        );
         assert_eq!(press_tab("QUERY cpu 0 9 a|"), ["QUERY cpu 0 9 AVG |"]);
         assert_eq!(press_tab("query cpu 0 9 A|"), ["query cpu 0 9 avg |"]);
         assert_eq!(

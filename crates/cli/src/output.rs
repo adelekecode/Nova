@@ -1,8 +1,11 @@
 //! Shows answers of the server.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::{Display, Write as _},
+    iter,
+};
 
-use nova_protocol::parse_result;
+use nova_protocol::{parse_result, parse_retention_list};
 
 #[derive(Clone, Copy)]
 pub struct OutputMode {
@@ -42,6 +45,14 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
         && let Some(formatted) = format_series(response, output.color)
     {
         return formatted;
+    }
+    if let Ok(list) = parse_retention_list(response) {
+        let rows = iter::once(("(all others)".to_owned(), list.default)).chain(
+            list.rules
+                .iter()
+                .map(|(selector, limit)| (selector.to_string(), *limit)),
+        );
+        return format_rows(&rows.collect::<Vec<_>>());
     }
     if let Some(rest) = response
         .strip_prefix("INFO ")
@@ -126,9 +137,20 @@ fn format_info(rest: &str, color: bool) -> String {
         return colorize(color, "90", "(empty)");
     }
 
-    let key_width = fields.iter().map(|(key, _)| key.len()).max().unwrap_or(0) + 2;
+    format_rows(&fields)
+}
+
+/// Formats names and values in two columns.
+fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
+    let key_width = rows
+        .iter()
+        .map(|(key, _)| key.as_ref().chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
     let mut output = String::new();
-    for (index, (key, value)) in fields.iter().enumerate() {
+    for (index, (key, value)) in rows.iter().enumerate() {
+        let key = key.as_ref();
         if index > 0 {
             output.push('\n');
         }
@@ -146,6 +168,15 @@ mod tests {
             color: false,
             raw: false,
         }
+    }
+
+    #[test]
+    fn lists_retention_rules_in_columns() {
+        let response = r#"RETENTION 30d 2 cpu{host="a b"} 1d mem forever"#;
+        assert_eq!(
+            format_response(response, plain_output()),
+            "(all others)     30d\ncpu{host=\"a b\"}  1d\nmem              forever"
+        );
     }
 
     #[test]

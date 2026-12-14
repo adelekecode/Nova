@@ -56,6 +56,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "index_snapshot"
 path = "fuzz_targets/index_snapshot.rs"
 test = false

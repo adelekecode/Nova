@@ -1,9 +1,11 @@
 //! Shared domain types used across Nova.
 
+mod retention;
 mod series;
 
 use std::fmt;
 
+pub use retention::{InvalidRetention, Retention};
 pub use series::{
     InvalidLabels, InvalidSelector, InvalidSeries, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES,
     MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId, SeriesKey,

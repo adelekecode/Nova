@@ -8,6 +8,11 @@ Nova has not had a release yet.
 
 ### Added
 
+- Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
+  `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
+  deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
+  expires unless you set a limit. Earlier builds ignore the limits. Metrics, `/status`, and `INFO` show them.
+- Series whose points have all expired no longer count towards the limits on series.
 - A `Dockerfile` and a Compose example build and start Nova without Rust. The process doesn't run as
   root, data is kept in a volume, and the port is only open on the local machine.
 - Labels: a series is now a metric name with optional labels, such as `cpu{host="web-01"}`. Commands

@@ -7,7 +7,7 @@ use std::{
     task::Poll,
 };
 
-use nova_protocol::{Command, parse};
+use nova_protocol::{Command, RetentionCommand, parse};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -118,6 +118,7 @@ fn only_reads(command: &str) -> bool {
             | Command::Range { .. }
             | Command::Query(_)
             | Command::Explain(_)
+            | Command::Retention(RetentionCommand::List)
             | Command::Info)
     )
 }
@@ -300,10 +301,18 @@ mod tests {
             "RANGE cpu 0 9",
             "QUERY cpu 0 9",
             "EXPLAIN QUERY cpu 0 9",
+            "RETENTION",
         ] {
             assert!(only_reads(command), "{command}");
         }
-        for command in [WRITE, "BATCH cpu 1 2", "DELETE cpu", "RANGE cpu", ""] {
+        for command in [
+            WRITE,
+            "BATCH cpu 1 2",
+            "RETENTION SET cpu 1d",
+            "RETENTION REMOVE cpu",
+            "RANGE cpu",
+            "",
+        ] {
             assert!(!only_reads(command), "{command}");
         }
     }

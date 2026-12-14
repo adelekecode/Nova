@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nova_index::{IndexLimits, SeriesIndex};
+use nova_index::{IndexLimits, Matcher, SeriesIndex};
 use nova_types::{LabelSet, MatchKind, MetricName, Selector, SeriesId, SeriesKey};
 use proptest::{
     collection::vec,
@@ -180,7 +180,12 @@ fn reload(index: &SeriesIndex) -> SeriesIndex {
 /// Compares everything an index can tell with the model.
 fn check(index: &SeriesIndex, model: &Model, selectors: &[Selector]) {
     for selector in selectors {
-        assert_eq!(index.select(selector).unwrap(), model.select(selector));
+        let selected = model.select(selector);
+        assert_eq!(index.select(selector).unwrap(), selected);
+        let matcher = Matcher::compile(selector.clone()).unwrap();
+        assert_eq!(matcher.selector(), selector);
+        let found = model.series.iter().filter(|(_, key)| matcher.matches(key));
+        assert_eq!(found.map(|(id, _)| *id).collect::<Vec<_>>(), selected);
     }
     assert_eq!(index.len(), model.series.len());
     for (id, key) in &model.series {

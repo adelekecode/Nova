@@ -57,6 +57,9 @@ Server commands:
   RANGE <series> <start-ms> <end-ms>
   QUERY <selector> <start-ms> <end-ms> [<operation>]
   EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]
+  RETENTION
+  RETENTION SET <selector> <limit>
+  RETENTION REMOVE <selector>
   INFO
 
 A series is a metric name with optional labels:
@@ -67,6 +70,8 @@ A selector finds every series of a metric, optionally with conditions on labels:
   cpu.usage
   cpu.usage{region=\"lagos\",host!=\"web-01\"}
   cpu.usage{host=~\"web-.*\",host!~\".*-test\",region,!rack}
+
+A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
 
 Operations, which are applied to each series:
   LAST <count>
