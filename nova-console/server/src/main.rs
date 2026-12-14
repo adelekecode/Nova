@@ -1,0 +1,213 @@
+//! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
+
+mod auth;
+mod command;
+mod config;
+mod databases;
+mod db;
+mod demo;
+mod error;
+mod gateway;
+mod instances;
+mod limits;
+mod overview;
+mod sample;
+mod secret;
+mod time;
+mod usage;
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context;
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{delete, get, post},
+};
+use tokio::signal::unix::{SignalKind, signal};
+use tower_http::{compression::CompressionLayer, set_header::SetResponseHeaderLayer};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+use config::Config;
+use error::ApiError;
+use instances::{Instances, SYSTEM};
+use limits::LIMITS;
+
+/// What every request can use.
+pub struct App {
+    config: Config,
+    postgres: deadpool_postgres::Pool,
+    instances: Arc<Instances>,
+    samples: sample::Samples,
+    demo: demo::Demo,
+    http: reqwest::Client,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova_console=info".into()),
+        )
+        .init();
+    let config = Config::load()?;
+    let postgres = db::connect(&config.database_url).await?;
+    let instances = Instances::new(&config.nova_server, &config.data_dir).await?;
+    instances
+        .start(SYSTEM)
+        .await
+        .context("the console's own database didn't start")?;
+    let http = reqwest::Client::builder()
+        .user_agent("nova-console")
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let app = Arc::new(App {
+        config,
+        postgres,
+        instances: Arc::clone(&instances),
+        samples: sample::Samples::default(),
+        demo: demo::Demo::default(),
+        http,
+    });
+    if app.config.github.is_none() {
+        warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
+    }
+    tokio::spawn(start_databases(Arc::clone(&app)));
+    tokio::spawn(usage::record(Arc::clone(&instances)));
+
+    let listener = tokio::net::TcpListener::bind(app.config.listen)
+        .await
+        .with_context(|| format!("can't listen on {}", app.config.listen))?;
+    info!(
+        "ready at {}, for the website at {}",
+        app.config.listen,
+        app.config.web_origin()
+    );
+    let (mut interrupt, mut terminate) = (
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::terminate())?,
+    );
+    let stopped = async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+    };
+    axum::serve(listener, router(app))
+        .with_graceful_shutdown(stopped)
+        .await?;
+    info!("stopping all databases");
+    let _ = usage::store(&instances).await;
+    instances.stop_all().await;
+    Ok(())
+}
+
+/// Starts all databases that were running when the console stopped.
+async fn start_databases(app: Arc<App>) {
+    let ids = async {
+        let client = app.postgres.get().await?;
+        let rows = client
+            .query("SELECT id FROM databases WHERE is_running", &[])
+            .await?;
+        anyhow::Ok(rows.iter().map(|row| row.get(0)).collect::<Vec<Uuid>>())
+    };
+    match ids.await {
+        // A failure is logged, and the console shows it to the owner.
+        Ok(ids) => {
+            for id in ids {
+                let _ = app.instances.start(id).await;
+            }
+        }
+        Err(error) => warn!(
+            error = format!("{error:#}"),
+            "can't read which databases to start"
+        ),
+    }
+}
+
+fn router(app: Arc<App>) -> Router {
+    let console = Router::new()
+        .route("/session", get(auth::session).delete(auth::sign_out))
+        .route("/databases", get(databases::list).post(databases::create))
+        .route(
+            "/databases/{id}",
+            get(databases::get)
+                .patch(databases::rename)
+                .delete(databases::delete),
+        )
+        .route("/databases/{id}/start", post(databases::start))
+        .route("/databases/{id}/stop", post(databases::stop))
+        .route("/databases/{id}/sample", post(databases::add_sample))
+        .route("/databases/{id}/metrics", get(databases::metrics))
+        .route(
+            "/databases/{id}/metrics/{metric}/labels",
+            get(databases::labels),
+        )
+        .route("/databases/{id}/query", post(databases::query))
+        .route("/databases/{id}/command", post(databases::run))
+        .route("/databases/{id}/overview", get(overview::show))
+        .route(
+            "/databases/{id}/keys",
+            get(databases::keys).post(databases::create_key),
+        )
+        .route("/databases/{id}/keys/{key}", delete(databases::delete_key))
+        .fallback(async || ApiError::not_found())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            only_from_the_website,
+        ));
+    let public = Router::new()
+        .route("/write", post(gateway::write))
+        .route("/query", post(gateway::query))
+        .fallback(async || ApiError::not_found());
+    // Any website can show the demo. It has no cookies, so there is nothing to protect.
+    let demo = Router::new()
+        .route("/", get(demo::show))
+        .route("/ask", get(demo::ask))
+        .layer(set(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"));
+    let website = app.config.web_origin();
+    Router::new()
+        .nest("/api", console)
+        .nest("/v1", public)
+        .nest("/demo", demo)
+        .route("/auth/github", get(auth::start))
+        .route("/auth/github/callback", get(auth::callback))
+        .route("/health", get(async || "ok"))
+        .route("/", get(async move || Redirect::to(&website)))
+        .fallback(async || ApiError::not_found())
+        .layer(DefaultBodyLimit::max(LIMITS.request_bytes))
+        .layer(set(header::CACHE_CONTROL, "no-store"))
+        // Nothing here is a page.
+        .layer(set(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'",
+        ))
+        .layer(set(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(CompressionLayer::new())
+        .with_state(app)
+}
+
+fn set(name: HeaderName, value: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
+}
+
+/// Refuses changes that another website asks for with somebody's cookie.
+async fn only_from_the_website(
+    State(app): State<Arc<App>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_change = !matches!(*request.method(), Method::GET | Method::HEAD);
+    // Browsers always say where a change comes from.
+    let origin = request.headers().get(header::ORIGIN);
+    let is_ours =
+        origin.is_some_and(|origin| origin.as_bytes() == app.config.web_origin().as_bytes());
+    if is_change && !is_ours {
+        let message = "This can only be done on the website. Programs use /v1 with an API key.";
+        return ApiError::new(StatusCode::FORBIDDEN, "WRONG_ORIGIN", message).into_response();
+    }
+    next.run(request).await
+}

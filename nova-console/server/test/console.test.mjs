@@ -1,0 +1,311 @@
+// Starts the whole server with empty data and uses it as people and programs would.
+//
+//   node --test nova-console/server/test/console.test.mjs
+//
+// local.mjs says which programs it uses.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fakeGithub } from "./fake-github.mjs";
+import { startPostgres, startServer } from "./local.mjs";
+
+const data = mkdtempSync(join(tmpdir(), "nova-console-"));
+const origin = "http://127.0.0.1:4477";
+/** The website has another address and passes requests on. Here, the test does that. */
+const website = "http://localhost:4476";
+let github, postgres, server, log = "";
+
+async function startConsole() {
+  server = await startServer({
+    port: 4477, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4478, log: (text) => (log += text),
+  }).catch((error) => assert.fail(`${error.message}\n${log}`));
+}
+
+async function stopConsole() {
+  if (!server || server.exitCode !== null || server.signalCode) return;
+  server.kill("SIGTERM");
+  await once(server, "exit");
+}
+
+before(async () => {
+  github = await fakeGithub(4478);
+  postgres = startPostgres(data, 5477);
+  await startConsole();
+});
+
+after(async () => {
+  await stopConsole();
+  github?.close();
+  github?.closeAllConnections();
+  postgres?.stop();
+  rmSync(data, { recursive: true, force: true });
+});
+
+const cookieOf = (answer, name) =>
+  answer.headers.getSetCookie().find((cookie) => cookie.startsWith(`${name}=`))?.split(";")[0];
+
+/** Signs in and returns a function that asks the console's own API as this person. */
+async function signIn(account) {
+  github.next = account;
+  const started = await fetch(`${origin}/auth/github`, { redirect: "manual" });
+  const signingIn = cookieOf(started, "nova_signing_in");
+  const atGithub = await fetch(started.headers.get("location"), { redirect: "manual" });
+  assert.ok(atGithub.headers.get("location").startsWith(`${website}/auth/github/callback?`));
+  const back = atGithub.headers.get("location").replace(website, origin);
+  const finished = await fetch(back, { redirect: "manual", headers: { cookie: signingIn } });
+  assert.equal(finished.headers.get("location"), `${website}/app`);
+  const cookie = cookieOf(finished, "nova_session");
+  const ask = async (method, path, body, headers = {}) => {
+    const answer = await fetch(`${origin}/api${path}`, {
+      method, headers: { cookie, origin: website, "content-type": "application/json", ...headers },
+      body: body && JSON.stringify(body),
+    });
+    const text = await answer.text();
+    return { status: answer.status, body: text && JSON.parse(text) };
+  };
+  return Object.assign(ask, { back, signingIn });
+}
+
+async function api(path, key, body) {
+  const answer = await fetch(`${origin}/v1/${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: answer.status, body: await answer.json() };
+}
+
+const codeOf = ({ status, body }) => [status, body.error?.code];
+let ada, bola, shop, key;
+
+test("people sign in with GitHub, and only with an answer that belongs to them", async () => {
+  ada = await signIn(1);
+  bola = await signIn(2);
+  assert.deepEqual((await ada("GET", "/session")).body.user.name, "Ada Obi");
+  assert.equal((await bola("GET", "/session")).body.user.login, "bola");
+  // The same address again, then without the cookie, and with another state.
+  for (const [address, cookie] of [[ada.back, ada.signingIn], [ada.back, ""], [ada.back + "x", ada.signingIn]]) {
+    const answer = await fetch(address, { redirect: "manual", headers: { cookie } });
+    assert.match(answer.headers.get("location"), /\/signin\?error=/);
+    assert.equal(cookieOf(answer, "nova_session"), undefined);
+  }
+  assert.equal((await fetch(`${origin}/api/databases`)).status, 401);
+});
+
+test("a new database stores and answers", async () => {
+  const created = await ada("POST", "/databases", { name: " Café " });
+  assert.equal(created.status, 201, JSON.stringify(created));
+  ({ database: shop, key } = created.body);
+  assert.deepEqual([shop.name, shop.state], ["Café", "running"]);
+  const points = [20, 22, 24].map((value, index) => (
+    { metric: "temperature", labels: { room: 'the "big" room' }, time: Date.now() - index * 60_000, value }));
+  assert.deepEqual((await api("write", key, { points })).body, { written: 3 });
+  assert.deepEqual((await api("write", key, { metric: "visitors", value: 7 })).body, { written: 1 });
+
+  const average = await api("query", key, { metric: "temperature", from: "-1h", show: "avg", by: ["room"] });
+  assert.deepEqual(average.body.series[0].points[0][1], 22);
+  assert.deepEqual(average.body.series[0].labels, [["room", 'the "big" room']]);
+  const typed = await api("query", key, { command: "QUERY visitors -1h now LAST 1" });
+  assert.equal(typed.body.series[0].points[0][1], 7);
+
+  const metrics = (await ada("GET", `/databases/${shop.id}/metrics`)).body.metrics;
+  assert.deepEqual(metrics.map((metric) => metric.name), ["temperature", "visitors"]);
+  const labels = await ada("GET", `/databases/${shop.id}/metrics/temperature/labels`);
+  assert.deepEqual(labels.body, [{ name: "room", values: ['the "big" room'], has_more: false }]);
+  assert.equal((await ada("GET", "/databases")).body[0].stats.points, 4);
+});
+
+test("mistakes are explained", async () => {
+  const write = async (point) => codeOf(await api("write", key, point));
+  assert.deepEqual(await write({ metric: "bad name", value: 1 }), [400, "INVALID_METRIC"]);
+  assert.deepEqual(await write({ metric: "a", labels: { "b c": "d" }, value: 1 }), [400, "INVALID_LABELS"]);
+  assert.deepEqual(await write({ metric: "a", labels: { b: "c\nWRITE x 1 1" }, value: 1 }), [400, "INVALID_LABELS"]);
+  assert.deepEqual(await write({ metric: "a", value: "1" }), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await write({ metric: "a", time: 1_700_000_000, value: 1 }), [400, "TIME_TOO_OLD"]);
+  assert.deepEqual(await write({ metric: "a", time: Date.now() * 2, value: 1 }), [400, "TIME_IN_FUTURE"]);
+  const many = Array.from({ length: 5001 }, () => ({ metric: "a", value: 1 }));
+  assert.deepEqual(await write({ points: many }), [413, "TOO_MANY_POINTS"]);
+  // Also if the request can't be read at all.
+  const post = async (type, body) => {
+    const answer = await fetch(`${origin}/v1/write`, { method: "POST", headers: { authorization: `Bearer ${key}`, ...type }, body });
+    return [answer.status, (await answer.json()).error.code];
+  };
+  const json = { "content-type": "application/json" };
+  assert.deepEqual(await post(json, "{"), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await post({}, "{}"), [415, "INVALID_REQUEST"]);
+  assert.deepEqual(await post(json, " ".repeat(1024 * 1024 + 1)), [413, "INVALID_REQUEST"]);
+  const unclear = await api("write", key, { metric: "a", time: 1.5, value: 1 });
+  assert.equal(unclear.status, 400);
+  assert.match(unclear.body.error.message, /whole number of milliseconds/);
+  assert.deepEqual(codeOf(await api("query", key, { metric: "a", show: "last", every: "1m" })), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(codeOf(await api("query", key, { metric: "a", by: [] })), [400, "INVALID_REQUEST"]);
+  const ask = async (command) => codeOf(await api("query", key, { command }));
+  assert.deepEqual(await ask("WRITE a now 1"), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await ask("RETENTION SET a 1d"), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await ask("PING\nWRITE a 1 1"), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await ask("AUTH x"), [400, "UNKNOWN_COMMAND"]);
+});
+
+test("nobody reaches the databases of others", async () => {
+  const path = `/databases/${shop.id}`;
+  for (const [method, rest, body] of [
+    ["GET", ""], ["PATCH", "", { name: "x" }], ["DELETE", ""], ["POST", "/start"], ["POST", "/stop"],
+    ["POST", "/sample"], ["GET", "/metrics"], ["GET", "/metrics/temperature/labels"], ["GET", "/overview?range=1h"],
+    ["POST", "/query", { metric: "temperature" }], ["POST", "/command", { command: "INFO" }],
+    ["GET", "/keys"], ["POST", "/keys", { name: "x", can_read: true, can_write: true }],
+  ]) {
+    assert.equal((await bola(method, path + rest, body)).status, 404, `${method} ${rest}`);
+  }
+  const [adasKey] = (await ada("GET", `${path}/keys`)).body;
+  assert.equal((await bola("DELETE", `${path}/keys/${adasKey.id}`)).status, 404);
+  // The console's own database isn't anybody's.
+  assert.equal((await ada("GET", "/databases/00000000-0000-0000-0000-000000000000")).status, 404);
+});
+
+test("another website can't use somebody's cookie", async () => {
+  const answer = await ada("DELETE", `/databases/${shop.id}`, undefined, { origin: "https://evil.example" });
+  assert.deepEqual(codeOf(answer), [403, "WRONG_ORIGIN"]);
+  // Only the demo can be read by other websites.
+  const allows = async (path) => (await fetch(origin + path)).headers.get("access-control-allow-origin");
+  assert.deepEqual([await allows("/demo"), await allows("/api/session"), await allows("/v1/query")], ["*", null, null]);
+});
+
+test("keys can be limited and deleted", async () => {
+  const path = `/databases/${shop.id}/keys`;
+  const create = async (can_read, can_write) =>
+    (await ada("POST", path, { name: "limited", can_read, can_write })).body.key;
+  const [reader, writer] = [await create(true, false), await create(false, true)];
+  assert.deepEqual(codeOf(await api("write", reader, { metric: "a", value: 1 })), [403, "NOT_ALLOWED"]);
+  assert.equal((await api("query", reader, { metric: "visitors" })).status, 200);
+  assert.deepEqual(codeOf(await api("query", writer, { metric: "visitors" })), [403, "NOT_ALLOWED"]);
+  const keys = (await ada("GET", path)).body;
+  assert.equal(JSON.stringify(keys).includes(reader), false);
+  assert.equal((await ada("DELETE", `${path}/${keys[1].id}`)).status, 204);
+  assert.deepEqual(codeOf(await api("query", reader, { metric: "visitors" })), [401, "INVALID_KEY"]);
+  assert.deepEqual(codeOf(await api("query", "nova_wrong", {})), [401, "INVALID_KEY"]);
+});
+
+test("a database can be filled with sample data", async () => {
+  assert.equal((await ada("POST", `/databases/${shop.id}/sample`)).status, 202);
+  let stats;
+  for (let tries = 0; tries < 50 && !(stats?.points > 15_000); tries++) {
+    await sleep(200);
+    ({ stats } = (await ada("GET", `/databases/${shop.id}`)).body);
+  }
+  assert.ok(stats.points > 15_000, JSON.stringify(stats));
+  const recent = await ada("POST", `/databases/${shop.id}/query`, { metric: "visitors", from: "-5m", show: "count" });
+  assert.ok(recent.body.series[0].points[0][1] > 140, JSON.stringify(recent.body));
+  const overview = async () => (await ada("GET", `/databases/${shop.id}/overview?range=1h`)).body;
+  for (let tries = 0; tries < 40 && !(await overview()).written.length; tries++) await sleep(250);
+  const { written, recent: minutes, asked, answer_us, slowest_us, metrics, from, to, width } = await overview();
+  assert.ok(written.reduce((sum, [, value]) => sum + value, 0) > 15_000);
+  assert.ok(minutes.length <= 5 && minutes.every(([time]) => time % 60_000 === 0 && time + 60_000 <= to), JSON.stringify(minutes));
+  assert.ok(asked.length && answer_us.length && slowest_us.length);
+  const rooms = metrics.find(({ name }) => name === "temperature");
+  const sampled = rooms.lines.filter(({ labels }) => ["cellar", "dining", "kitchen"].includes(labels[0][1]));
+  assert.equal(sampled.length, 3, JSON.stringify(rooms.lines.map(({ labels }) => labels)));
+  assert.ok(sampled.every(({ points, latest }) => points.length > 55 && latest[0] > to - 60_000));
+  assert.ok(rooms.counts.every(([time, count]) => time >= from && time % width === 0 && count >= 3), JSON.stringify(rooms.counts));
+  assert.ok(metrics.find(({ name }) => name === "web.requests_total").is_rate);
+  assert.deepEqual(metrics.find(({ name }) => name === "power_watts").health.reporting, 3);
+  assert.equal((await ada("GET", `/databases/${shop.id}/overview?range=2h`)).status, 400);
+});
+
+test("the demo is open to everybody", async () => {
+  const demo = await (await fetch(`${origin}/demo`)).json();
+  assert.ok(demo.points.length > 850, String(demo.points.length));
+  await sleep(1000);
+  const later = await (await fetch(`${origin}/demo`)).json();
+  assert.ok(later.points.at(-1)[0] > demo.points.at(-1)[0]);
+  const ask = async (query) => {
+    const answer = await fetch(`${origin}/demo/ask?${query}`);
+    return { status: answer.status, body: await answer.json() };
+  };
+  const rooms = await ask("metric=temperature&show=max&by=room&range=6h");
+  assert.deepEqual(rooms.body.series.map((series) => series.labels[0][1]), ["cellar", "dining", "kitchen"]);
+  assert.ok(rooms.body.series[0].points.length > 60);
+  // The console's own numbers are in the same database, so nothing else can be asked.
+  for (const query of ["metric=console.points&show=sum&range=6h", "metric=temperature&show=avg&by=database&range=6h"]) {
+    assert.equal((await ask(query)).status, 400);
+  }
+});
+
+test("a database that crashes comes back with its data", async () => {
+  const pid = Number(readFileSync(join(data, "databases", shop.id, "pid"), "utf8"));
+  const before = (await api("query", key, { command: "QUERY temperature{room=~\".*big.*\"} -1h now COUNT" })).body;
+  process.kill(pid, "SIGKILL");
+  let answer;
+  for (let tries = 0; tries < 50; tries++) {
+    await sleep(100);
+    answer = await api("query", key, { command: "QUERY temperature{room=~\".*big.*\"} -1h now COUNT" });
+    if (answer.status === 200) break;
+  }
+  assert.deepEqual(answer.body.series?.[0].points[0][1], before.series[0].points[0][1]);
+});
+
+test("a stopped database refuses requests until it is started", async () => {
+  assert.equal((await ada("POST", `/databases/${shop.id}/stop`)).status, 204);
+  assert.equal((await ada("GET", `/databases/${shop.id}`)).body.state, "stopped");
+  assert.deepEqual(codeOf(await api("query", key, { metric: "visitors" })), [503, "DATABASE_UNAVAILABLE"]);
+  assert.equal((await ada("POST", `/databases/${shop.id}/start`)).status, 204);
+  assert.equal((await api("query", key, { metric: "visitors" })).status, 200);
+});
+
+test("everything is still there after the console stops, also if it was killed", async () => {
+  await stopConsole();
+  assert.equal(processes(), "");
+  await startConsole();
+  await running();
+  server.kill("SIGKILL");
+  await once(server, "exit");
+  await startConsole();
+  await running();
+  assert.equal((await api("query", key, { metric: "visitors", show: "last" })).body.series.length, 1);
+  assert.equal(processes().trim().split("\n").length, 2);
+});
+
+const processes = () => {
+  try {
+    return execFileSync("pgrep", ["-f", `nova-server.*${data.split("/").pop()}`], { encoding: "utf8" });
+  } catch {
+    return "";
+  }
+};
+
+async function running() {
+  for (let tries = 0; tries < 100; tries++) {
+    if ((await ada("GET", `/databases/${shop.id}`)).body.state === "running") return;
+    await sleep(100);
+  }
+  assert.fail(log);
+}
+
+test("there is a limit on databases, also for requests at the same time", async () => {
+  const answers = await Promise.all([1, 2, 3, 4, 5].map((name) => bola("POST", "/databases", { name: `${name}` })));
+  assert.deepEqual(answers.map((answer) => answer.status).sort(), [201, 201, 201, 409, 409]);
+});
+
+test("requests that come too fast are slowed down", async () => {
+  const [{ id }] = (await bola("GET", "/databases")).body;
+  const made = await bola("POST", `/databases/${id}/keys`, { name: "fast", can_read: true, can_write: true });
+  const answers = await Promise.all(Array.from({ length: 150 }, () => api("query", made.body.key, { metric: "a" })));
+  assert.ok(answers.some((answer) => answer.status === 429));
+  assert.ok(answers.every((answer) => [200, 429].includes(answer.status)));
+});
+
+test("a deleted database is gone with its files and keys", async () => {
+  assert.equal((await ada("DELETE", `/databases/${shop.id}`)).status, 204);
+  assert.deepEqual(codeOf(await api("query", key, { metric: "visitors" })), [401, "INVALID_KEY"]);
+  assert.equal(existsSync(join(data, "databases", shop.id)), false);
+  assert.equal(readdirSync(join(data, "databases")).length, 4);
+});
+
+test("signing out ends the session", async () => {
+  assert.equal((await ada("DELETE", "/session")).status, 204);
+  assert.equal((await ada("GET", "/databases")).status, 401);
+  assert.equal((await ada("GET", "/session")).body.user, null);
+});

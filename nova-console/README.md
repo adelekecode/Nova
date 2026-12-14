@@ -1,0 +1,126 @@
+# Nova Console
+
+A place to create Nova databases, send data to them, and look at it. People sign in with GitHub, get a database in a second, and use it over HTTP or by clicking.
+
+| Folder | What it is | Where it runs |
+|---|---|---|
+| [`brand`](brand) | The logo, with a transparent background. `light` and `dark` say which background it is for. | |
+| [`server`](server) | Accounts, databases, and the API. Rust with Axum, and Postgres for accounts. It starts one Nova for each database. | A container, on Railway |
+| [`web`](web) | The website, the docs, and the console. React, Vite, and Tailwind CSS. | Cloudflare Pages |
+
+Each has its own settings and is deployed on its own. Neither reads the other's `.env`.
+
+```
+Browser ──► web (Cloudflare) ── /api, /auth ──► server (Railway) ──► Nova, one for each database
+Programs ─────────────────────── /v1 ─────────► server                └► Postgres: accounts and keys
+```
+
+The website passes `/api` and `/auth` on to the server, so a browser only knows one address. Otherwise Safari and Firefox would not send the cookie that keeps people signed in. Programs and the live demo use the server's own address.
+
+## Run it on this machine
+
+You need Docker and Node.js 22.
+
+1. **Create a GitHub app** at [github.com/settings/developers](https://github.com/settings/developers), under "OAuth Apps":
+
+   | Field | Value |
+   |---|---|
+   | Homepage URL | `http://localhost:4400` |
+   | Authorization callback URL | `http://localhost:4400/auth/github/callback` |
+
+2. **Fill in the settings.** Copy `server/.env.example` to `server/.env`, and put the client ID, the client secret, and a password for Postgres into it. Copy `web/.env.example` to `web/.env`, which needs no change.
+
+3. **Start the server.** The first time takes several minutes, because it builds Nova and the server.
+
+   ```bash
+   cd nova-console/server && docker compose up --build
+   ```
+
+4. **Start the website** in another terminal, and open <http://localhost:4400>.
+
+   ```bash
+   cd nova-console/web && npm ci && npm run dev
+   ```
+
+`docker compose down` stops the server and keeps all data. Adding `--volumes` deletes it.
+
+### Without Docker or a GitHub app
+
+For work on the website, `node nova-console/server/test/local.mjs` starts the server with a Postgres of its own and a stand-in for GitHub that signs in without a password. It needs a local Postgres, and both programs: `cargo build` in `nova-console/server`, and `cargo build --release -p nova-server` in the first folder.
+
+## Settings
+
+### Server
+
+| Name | Meaning |
+|---|---|
+| `DATABASE_URL` | Address of Postgres. `compose.yaml` sets it. |
+| `WEB_URL` | Address of the website. Needs HTTPS unless it is this machine. Only this website can use the console's own API. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From the GitHub app. Without them everything works but signing in. |
+| `PORT` | Listens on this port of all addresses. Railway sets it. |
+| `LISTEN` | Address and port if there is no `PORT`. Default: `127.0.0.1:4401`. |
+| `NOVA_SERVER` | The program `nova-server`. Set in the image. |
+| `DATA_DIR` | Folder for all databases. `/data` in the image. |
+
+`POSTGRES_PASSWORD` is only for the Postgres in `compose.yaml`.
+
+### Website
+
+| Name | Meaning |
+|---|---|
+| `SERVER_URL` | Address of the server. Used when the website is built, and by the functions that pass requests on. Everybody can read it. |
+
+## Deploy
+
+Use **another GitHub app** than the one for your machine, because an app has one callback address. Deploy the server first, as the website needs its address.
+
+### Server: Railway
+
+Everything happens in Railway's dashboard. [`server/.env.railway.example`](server/.env.railway.example) holds the variables.
+
+1. **New Project > Deploy PostgreSQL.** It creates its own password, and the service is called `Postgres`.
+2. **Create > GitHub Repo**, and choose this repository. Leave the root directory empty, because the image contains Nova itself. The first deployment fails until the next steps are done.
+3. **Variables > Raw Editor:** paste `server/.env.railway.example`, and fill in the client ID, the client secret, and `WEB_URL`. Seal the secret.
+4. **Add a volume** to the service (right-click the canvas, or press `⌘K`), with the mount path `/data`. Without it, every deployment deletes all databases.
+5. **Settings > Deploy:** set the healthcheck path to `/health`, and keep one replica.
+6. **Settings > Networking > Generate Domain**, with port `4401`. This is the `SERVER_URL` of the website, and the address that programs use.
+7. **Deploy**, and open `/health` at that address. It answers when the server and Postgres work.
+
+[`server/.railway/railway.ts`](server/.railway/railway.ts) describes the same as code, for Railway's command line: `railway config plan` shows what would change, and `railway config apply` changes it. Use one of the two ways, not both.
+
+It deploys again when something changes in `server` or in Nova itself. A deployment takes the databases away for a moment, because only one server can use the volume at a time. Run exactly one replica.
+
+### Website: Cloudflare Pages
+
+Connect the repository under **Workers & Pages > Create > Pages**:
+
+| Field | Value |
+|---|---|
+| Root directory | `nova-console/web` |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+| Environment variable | `SERVER_URL`, the address from Railway |
+| Build watch paths | `nova-console/web/*`, `docs/*` |
+
+Use the address of the website as `WEB_URL` at Railway, and for the GitHub app. Cloudflare also builds previews of other branches. They show everything, but nobody can sign in there, because the server only trusts `WEB_URL`.
+
+The free plan includes 100,000 function requests a day. An open console makes about 1,000 an hour while it is visible.
+
+## Limits and safety
+
+- What each database can use is in [`server/src/limits.rs`](server/src/limits.rs). The website shows these numbers, so they only have to change there.
+- Each database is a process with a password of its own that only listens inside the container. Requests of users are parsed and checked before they reach it.
+- Of API keys and sessions, only a hash is stored. GitHub's token is used once, to ask who somebody is.
+- **There are no backups.** The volume holds the only copy of all databases.
+
+## Test
+
+```bash
+node --test nova-console/server/test/console.test.mjs
+```
+
+This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.
+
+```bash
+cd nova-console/web && npm run check
+```

@@ -1,0 +1,51 @@
+# The server on this machine, as it runs on Railway: a container, with a Postgres of its own.
+#
+#   cd nova-console/server && docker compose up --build
+#
+# Settings come from `.env` in this folder. The website is separate: `npm run dev` in ../web.
+name: nova-console
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: nova-console/server/Dockerfile
+    environment:
+      DATABASE_URL: postgres://nova:${POSTGRES_PASSWORD:?Set it in nova-console/server/.env}@postgres:5432/nova
+      WEB_URL: ${WEB_URL:-http://localhost:4400}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    ports:
+      # Only for this machine. Without the address, everybody in the same network could reach it.
+      - "127.0.0.1:4401:4401"
+    volumes:
+      - databases:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Time for all databases to write everything to disk.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: nova
+      POSTGRES_DB: nova
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set it in nova-console/server/.env}
+    # No ports: only the server can reach it.
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U nova -d nova]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  databases:
+  postgres:

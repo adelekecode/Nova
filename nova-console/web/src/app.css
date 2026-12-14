@@ -1,0 +1,142 @@
+@import "tailwindcss";
+@import "@fontsource-variable/mona-sans/standard.css";
+@import "@fontsource-variable/inter/wght.css";
+@import "@fontsource/commit-mono/400.css";
+@import "@fontsource/commit-mono/600.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* Day. The night is below. Both are complete, so a part of a page can have the other one. */
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --ground: #f3f4f9;
+  --surface: #ffffff;
+  --sunken: #eaecf4;
+  --line: #dde0eb;
+  --line-strong: #c3c8da;
+  --ink: #11142b;
+  --muted: #535a75;
+  --faint: #6d7491;
+  --accent: #3d4bd1;
+  --accent-soft: #e6e9fd;
+  --button: #11142b;
+  --button-hover: #2a2f52;
+  --on-button: #ffffff;
+  --good: #0a7d1c;
+  --warning: #8f5a00;
+  --danger: #c22a2c;
+  --danger-soft: #fdeaea;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-6: #008a17;
+  --series-7: #6a4ce2;
+  --series-8: #ec4647;
+  --code-name: #11142b;
+  --code-label: #3d4bd1;
+  --code-text: #a1356a;
+  --code-number: #8f5a00;
+  --shadow: 0 1px 2px rgb(17 20 43 / 6%), 0 12px 32px -8px rgb(17 20 43 / 18%);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0b0d1a;
+  --surface: #12152a;
+  --sunken: #080a15;
+  --line: #242946;
+  --line-strong: #3a4168;
+  --ink: #eef0fb;
+  --muted: #a6acc8;
+  --faint: #858caa;
+  --accent: #98a2ff;
+  --accent-soft: #1e2349;
+  --button: #eef0fb;
+  --button-hover: #ffffff;
+  --on-button: #0b0d1a;
+  --good: #41c956;
+  --warning: #f0b245;
+  --danger: #ff7f80;
+  --danger-soft: #35182a;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-6: #0aac23;
+  --series-7: #9887ef;
+  --series-8: #eb6263;
+  --code-name: #eef0fb;
+  --code-label: #98a2ff;
+  --code-text: #f08ab6;
+  --code-number: #f0b245;
+  --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 16px 40px -8px rgb(0 0 0 / 60%);
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-button: var(--button);
+  --color-button-hover: var(--button-hover);
+  --color-on-button: var(--on-button);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --font-sans: "Mona Sans Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Commit Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --shadow-float: var(--shadow);
+}
+
+@layer base {
+  html { background: var(--ground); color: var(--ink); -webkit-font-smoothing: antialiased; scrollbar-color: var(--line-strong) transparent; }
+  body { font-size: 15px; line-height: 1.55; text-rendering: optimizeLegibility; }
+  [data-theme] { color: var(--ink); scrollbar-color: var(--line-strong) transparent; }
+  h1, h2, h3 { text-wrap: balance; }
+  p { text-wrap: pretty; }
+  button, select, label[for], summary { cursor: pointer; }
+  button:disabled { cursor: default; }
+  ::selection { background: var(--accent); color: var(--ground); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  dialog { color: inherit; }
+  code, kbd, pre { font-feature-settings: "ss03"; }
+}
+
+/* For the few large words: Inter, set tight. */
+@utility display { font-family: "Inter Variable", var(--font-sans); font-weight: 500; letter-spacing: -0.06em; line-height: 1; text-wrap: balance; }
+/* The same below 2.6rem, where letters need a little more room. */
+@utility display-small { font-family: "Inter Variable", var(--font-sans); font-weight: 500; letter-spacing: -0.048em; line-height: 1.1; text-wrap: balance; }
+@utility title { font-stretch: 108%; font-weight: 650; letter-spacing: -0.015em; line-height: 1.2; }
+@utility figures { font-variant-numeric: tabular-nums; }
+@utility scroll-x { overflow-x: auto; scrollbar-width: thin; }
+
+/* A choice inside a sentence: an underlined word that opens a list. */
+.choice { position: relative; display: inline-flex; align-items: center; max-width: 100%; border-bottom: 2px solid var(--accent); color: var(--accent); transition: background-color 120ms; }
+.choice:hover { background: var(--accent-soft); }
+.choice:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.choice select { position: absolute; inset: 0; width: 100%; opacity: 0; font-size: 16px; }
+.choice select option { color: CanvasText; background: Canvas; }
+
+@keyframes arrive { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pulse { 50% { opacity: 0.35; } }
+.arrive { animation: arrive 220ms ease-out backwards; }
+.breathing { animation: pulse 1.6s ease-in-out infinite; }
+dialog::backdrop { background: rgb(8 10 21 / 55%); }
+dialog[open] { animation: arrive 160ms ease-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+}
