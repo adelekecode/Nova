@@ -164,6 +164,8 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
+  happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log

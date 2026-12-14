@@ -147,6 +147,9 @@ struct Hook {
     /// Replaces both clocks.
     #[cfg(test)]
     clock: Option<Box<dyn Fn() -> Moment + Send + Sync>>,
+    /// Runs when a write has made room for its points, and has not checked yet whether there is still enough.
+    #[cfg(test)]
+    made_room: Option<Box<dyn Fn() + Send + Sync>>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
@@ -652,7 +655,6 @@ impl Engine {
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
         }
-        shared.make_room(&mut log, points)?;
         let mut created = Vec::new();
         let mut frames = Vec::with_capacity(writes.len());
         let mut accepted = Vec::with_capacity(writes.len());
@@ -662,7 +664,19 @@ impl Engine {
 
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
-        let mut memory = shared.write_memory();
+        let mut memory = loop {
+            let had_room = shared.make_room(&mut log, points)?;
+            #[cfg(test)]
+            if let Some(call) = &shared.hook.made_room {
+                call();
+            }
+            let memory = shared.write_memory();
+            // If the index of a segment has just taken up the room, merging can make some again. This ends, because no
+            // other write can add points meanwhile.
+            if !had_room || memory.has_room_for(points) {
+                break memory;
+            }
+        };
         for write in writes {
             let created_before = created.len();
             let expected_points = accepted_points + write.records.len();
@@ -1335,44 +1349,52 @@ impl Shared {
     /// Tries to make room for a number of points by waiting for others to move to disk. If that can't help,
     /// because the indexes of segments take up the memory, waits for segments to be merged.
     ///
-    /// Fails if the log can't be synchronized before that.
-    fn make_room(&self, log: &mut ActiveLog, points: usize) -> Result<(), WalError> {
+    /// Returns whether that worked. The room can be gone again right afterwards, because the index of a segment can
+    /// take up more than its points did. Fails if the log can't be synchronized before waiting.
+    fn make_room(&self, log: &mut ActiveLog, points: usize) -> Result<bool, WalError> {
         if self.read_memory().has_room_for(points) {
-            return Ok(());
+            return Ok(true);
         }
         // This can take long and keeps the log locked, so nothing else could synchronize it.
         self.sync_log(log)?;
-        self.wait_for_room(points, false);
+        if self.wait_for_room(points, false) {
+            return Ok(true);
+        }
         let memory = self.read_memory();
         let is_worth_sealing = !memory.has_room_for(points) && memory.is_worth_sealing();
         drop(memory);
         if is_worth_sealing {
             self.replace_log(log);
-            self.wait_for_room(points, false);
+            if self.wait_for_room(points, false) {
+                return Ok(true);
+            }
         }
         let memory = self.read_memory();
-        let needs_relief = !memory.has_room_for(points) && memory.is_short();
-        drop(memory);
-        if needs_relief {
-            self.signals.request_relief();
-            self.wait_for_room(points, true);
+        if memory.has_room_for(points) || !memory.is_short() {
+            return Ok(memory.has_room_for(points));
         }
-        Ok(())
+        drop(memory);
+        self.signals.request_relief();
+        Ok(self.wait_for_room(points, true))
     }
 
     /// Waits until there is room for a number of points, or no sealed segment is left to release. With
-    /// `includes_merges`, also waits for everything else that the background thread has to do.
-    fn wait_for_room(&self, points: usize, includes_merges: bool) {
-        let is_done = |is_busy: bool| {
+    /// `includes_merges`, also waits for everything else that the background thread has to do. Returns whether there
+    /// was room in the end.
+    fn wait_for_room(&self, points: usize, includes_merges: bool) -> bool {
+        let mut has_room = false;
+        let mut is_done = |is_busy: bool| {
             let memory = self.read_memory();
+            has_room = memory.has_room_for(points);
             let can_wait = memory.oldest_sealed().is_some() || (includes_merges && is_busy);
-            memory.has_room_for(points) || !can_wait
+            has_room || !can_wait
         };
         if !is_done(true) {
             let started = Instant::now();
             self.signals.wait_for_progress(is_done);
             self.metrics.memory_wait.add(started.elapsed());
         }
+        has_room
     }
 
     /// Returns the newest timestamp that a client wrote, or tried to while the disk was full.

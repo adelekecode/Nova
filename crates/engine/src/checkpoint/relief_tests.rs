@@ -5,7 +5,7 @@ use std::{
     fs, io,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
-    MemoryLimits,
+    MemoryLimits, Shared,
     retention::{Moment, tests::wait_until},
 };
 
@@ -472,6 +472,46 @@ fn refused_writes_bring_the_next_merge_forward() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_complete(&engine, SERIES, rounds + 1);
+}
+
+/// When a segment moves to disk, its index can take up the room that a write has just found.
+#[test]
+fn a_write_makes_room_again_if_it_is_gone() {
+    let directory = tempdir().unwrap();
+    let opened: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let made_room = {
+        let (opened, calls) = (Arc::clone(&opened), Arc::clone(&calls));
+        move || {
+            // Only set for the last write.
+            let Some(shared) = opened.get().and_then(Weak::upgrade) else {
+                return;
+            };
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let mut memory = shared.write_memory();
+                assert!(memory.has_room_for(1));
+                let free = tight().memory.total_bytes - memory.bytes();
+                memory.description_bytes += free;
+            }
+        }
+    };
+    let hook = Hook {
+        made_room: Some(Box::new(made_room)),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), tight(), hook).unwrap();
+    for round in 0..2 * ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until_idle(&engine);
+    assert_eq!(engine.disk_segment_count(), 2);
+
+    opened.set(Arc::downgrade(&engine.shared)).unwrap();
+    let last = Point::new(timestamp(2 * ROUNDS), value(2 * ROUNDS, 0));
+    engine.write(key(0), &last).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(engine.disk_segment_count(), 1);
+    assert_complete(&engine, 1, 2 * ROUNDS + 1);
 }
 
 #[test]
