@@ -150,6 +150,7 @@ test("mistakes are explained", async () => {
   const ask = async (command) => codeOf(await api("query", key, { command }));
   assert.deepEqual(await ask("WRITE a now 1"), [400, "INVALID_REQUEST"]);
   assert.deepEqual(await ask("RETENTION SET a 1d"), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(await ask("DELETE a ALL"), [400, "INVALID_REQUEST"]);
   assert.deepEqual(await ask("PING\nWRITE a 1 1"), [400, "INVALID_REQUEST"]);
   assert.deepEqual(await ask("AUTH x"), [400, "UNKNOWN_COMMAND"]);
 });

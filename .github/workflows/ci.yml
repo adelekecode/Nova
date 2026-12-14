@@ -45,6 +45,21 @@ jobs:
       - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
       - run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 
+  # A workspace of its own that uses Nova's crates, so a change in those can break it.
+  console:
+    name: Server of the console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nova-console/server
+      - run: cargo fmt --manifest-path nova-console/server/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path nova-console/server/Cargo.toml --all-targets --locked -- -D warnings
+
   macos:
     name: Test on macOS
     runs-on: macos-latest

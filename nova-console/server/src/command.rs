@@ -193,6 +193,9 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
                 LIMITS.retention_ms / DAY
             )));
         }
+        Command::Delete(_) => {
+            return Err(ApiError::invalid("Points can't be deleted here yet."));
+        }
     };
     let took_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     instance.count_query(took_us);
