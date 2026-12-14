@@ -33,6 +33,10 @@ pub struct Arguments {
     /// Nova server port.
     #[arg(short = 'p', long, default_value_t = DEFAULT_PORT, env = "NOVA_PORT")]
     pub port: u16,
+    /// File that contains the password, if the server has one. It can also be in the environment variable
+    /// `NOVA_PASSWORD`, but not in an option, since other users could see it there.
+    #[arg(long, value_name = "FILE", env = "NOVA_PASSWORD_FILE")]
+    pub password_file: Option<PathBuf>,
     /// Print raw server responses without terminal formatting.
     #[arg(long, group = "format")]
     pub raw: bool,
@@ -87,6 +91,7 @@ mod tests {
             address: None,
             host: "localhost".to_owned(),
             port: 9999,
+            password_file: None,
             raw: false,
             json: false,
             csv: false,
@@ -106,6 +111,7 @@ mod tests {
             address: Some("10.0.0.1:7000".to_owned()),
             host: "localhost".to_owned(),
             port: 9999,
+            password_file: None,
             raw: false,
             json: false,
             csv: false,

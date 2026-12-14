@@ -2,7 +2,7 @@
 
 use std::{env, io, path::PathBuf};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::signal::ctrl_c;
 
@@ -11,6 +11,7 @@ use crate::{
     connection::Client,
     doctor::run_doctor_on_connection,
     editor::CommandHelper,
+    login::{Login, auth_arguments, is_secret},
     output::{OutputMode, colorize, is_refused, print_response},
     syntax::{Beginning, split},
     times::{now, resolve},
@@ -54,7 +55,7 @@ pub async fn run_repl(
         match editor.readline(prompt) {
             Ok(input) => {
                 for command in commands(&input) {
-                    if !command.starts_with('.') {
+                    if !command.starts_with('.') && !is_secret(command) {
                         let _ = editor.add_history_entry(command);
                     }
                 }
@@ -122,7 +123,8 @@ async fn run_lines(
         let result = run_command(client, command, output).await;
         let left = commands.clone().count();
         let outcome = if result.is_err() && left > 0 {
-            result.with_context(|| format!("stopped at {command}, with {left} more not run"))?
+            let shown = if is_secret(command) { "AUTH" } else { command };
+            result.with_context(|| format!("stopped at {shown}, with {left} more not run"))?
         } else {
             result?
         };
@@ -144,6 +146,9 @@ pub async fn run_command(
     command: &str,
     output: OutputMode,
 ) -> anyhow::Result<Outcome> {
+    if let Some(arguments) = auth_arguments(command) {
+        return authenticate(client, &arguments, output).await;
+    }
     match parse_local_command(command) {
         Some(LocalCommand::Quit) => return Ok(Outcome::Quit),
         Some(LocalCommand::Doctor) => {
@@ -163,6 +168,40 @@ pub async fn run_command(
         }
     }
     Ok(Outcome::Done)
+}
+
+/// Logs in with the password that was given, or asks for it. The client has to know it for its next
+/// connections, so the command isn't just passed on.
+async fn authenticate(
+    client: &mut Client,
+    arguments: &[&str],
+    output: OutputMode,
+) -> anyhow::Result<Outcome> {
+    let login = match arguments {
+        [] => None,
+        [password] => Some(Login::typed(None, password)),
+        [user, password] => Some(Login::typed(Some(user), password)),
+        _ => bail!("usage: AUTH [[<user>] <password>]. Without a password, it asks for one"),
+    };
+    let needs_password = match login {
+        None => client.ask().await?,
+        Some(login) => {
+            client
+                .log_in_with(login.map_err(anyhow::Error::msg)?)
+                .await?
+        }
+    };
+    let response = if needs_password {
+        "OK"
+    } else {
+        "ERR NO_PASSWORD_SET the server has no password"
+    };
+    print_response(response, output);
+    Ok(if needs_password {
+        Outcome::Done
+    } else {
+        Outcome::Refused
+    })
 }
 
 fn parse_transfer(command: &str) -> Option<anyhow::Result<Transfer>> {

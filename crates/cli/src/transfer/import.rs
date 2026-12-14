@@ -23,7 +23,7 @@ use super::{
     progress::Progress,
 };
 use crate::{
-    connection::{Client, SendError, connection_hint},
+    connection::{Access, Client, SendError, explain},
     output::{is_refused, without_controls},
     times::now,
 };
@@ -64,7 +64,7 @@ impl fmt::Display for Imported {
 }
 
 /// Imports a file, up to the first line that is wrong or that the server refuses.
-pub async fn import(address: &str, file: &str, content: Content) -> anyhow::Result<Imported> {
+pub async fn import(access: &Access, file: &str, content: Content) -> anyhow::Result<Imported> {
     let name = file.to_owned();
     let mut lines = Lines::open(move || {
         Ok(if name == STANDARD {
@@ -77,7 +77,7 @@ pub async fn import(address: &str, file: &str, content: Content) -> anyhow::Resu
     .with_context(|| format!("could not open {file}"))?;
     let started = Instant::now();
     let mut parser = Parser::new(content);
-    let mut sender = Sender::new(address);
+    let mut sender = Sender::new(access);
 
     let result = send_all(&mut lines, &mut parser, &mut sender).await;
     // Whatever happened, what was sent already counts.
@@ -324,7 +324,7 @@ impl Parser {
 
 /// Sends batches over several connections.
 struct Sender<'a> {
-    address: &'a str,
+    access: &'a Access,
     idle: Vec<Client>,
     tasks: JoinSet<Sent>,
     in_flight: InFlight,
@@ -345,9 +345,9 @@ struct Sent {
 }
 
 impl<'a> Sender<'a> {
-    fn new(address: &'a str) -> Self {
+    fn new(access: &'a Access) -> Self {
         Self {
-            address,
+            access,
             idle: Vec::new(),
             tasks: JoinSet::new(),
             in_flight: InFlight::default(),
@@ -423,9 +423,9 @@ impl<'a> Sender<'a> {
     }
 
     async fn connect(&self) -> anyhow::Result<Client> {
-        let mut client = Client::connect(self.address)
+        let mut client = Client::connect(self.access.clone(), None)
             .await
-            .with_context(|| connection_hint(self.address))?;
+            .map_err(explain)?;
         // A server with too many connections only says so after accepting one.
         let answer = client.send("PING").await?;
         if is_refused(&answer) {

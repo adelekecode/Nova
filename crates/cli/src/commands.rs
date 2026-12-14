@@ -89,7 +89,8 @@ Operations, which are applied to each series:
 Local commands:
   HELP, ?, .help       Show this help
   CLEAR, .clear        Clear the terminal
-  DOCTOR, .doctor      Check TCP connectivity and server metadata
+  DOCTOR, .doctor      Check the connection, the password, and the server
+  AUTH                 Log in again. The password isn't shown while you type it
   QUIT, EXIT, Q        Exit interactive mode
 
 Typing:
@@ -103,7 +104,11 @@ Output:
 Connection:
   nova-cli --address 127.0.0.1:7422
   nova-cli -h 127.0.0.1 -p 7422
-  NOVA_ADDRESS, NOVA_HOST, and NOVA_PORT are supported"
+  NOVA_ADDRESS, NOVA_HOST, and NOVA_PORT are supported
+
+Password:
+  nova-cli --password-file <file>
+  NOVA_PASSWORD_FILE and NOVA_PASSWORD are supported. Without them, nova-cli asks"
 }
 
 #[cfg(test)]

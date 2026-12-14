@@ -19,9 +19,13 @@ use tokio::{
     time::timeout,
 };
 
+use crate::{login::Login, output::without_controls};
+
 /// How long opening a connection can take. An answer can take as long as it needs, because a query can
 /// be long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a person can type the password before a command is given up.
+const MAX_QUESTIONS: usize = 3;
 
 /// Why there is no answer to a command.
 #[derive(Debug, Error)]
@@ -45,24 +49,100 @@ pub enum SendError {
          or not, so it was not sent again"
     )]
     UnknownOutcome(#[source] io::Error),
+    /// The server carried out nothing.
+    #[error(
+        "the server needs a password. Put it into a file and give its name with --password-file or \
+         NOVA_PASSWORD_FILE, or set NOVA_PASSWORD"
+    )]
+    PasswordNeeded,
+    /// No command was sent.
+    #[error("the password {origin} is wrong. The server answered {answer}")]
+    WrongPassword { origin: String, answer: String },
+    /// No command was sent.
+    #[error("{0}")]
+    InvalidPassword(String),
+    /// No command was sent.
+    #[error("the login failed. The server answered {0}")]
+    LoginFailed(String),
+    /// No command was sent.
+    #[error("could not ask for the password")]
+    Question(#[source] io::Error),
 }
+
+/// How to reach a server, and the password if it has one.
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub address: String,
+    pub login: Option<Login>,
+}
+
+impl Access {
+    /// Opens a connection and logs in.
+    async fn open(&self) -> Result<Connection, SendError> {
+        let connect_error = |source| SendError::Connect {
+            address: self.address.clone(),
+            source,
+        };
+        let mut connection = Connection::open(&self.address)
+            .await
+            .map_err(connect_error)?;
+        let Some(login) = &self.login else {
+            return Ok(connection);
+        };
+        let answer = connection
+            .exchange(&login.command())
+            .await
+            .map_err(connect_error)?;
+        match answer.split(' ').nth(1) {
+            None if answer == "OK" => Ok(connection),
+            Some("NO_PASSWORD_SET") => {
+                connection.needs_no_password = true;
+                Ok(connection)
+            }
+            Some("WRONGPASS") => Err(SendError::WrongPassword {
+                origin: login.origin().to_owned(),
+                answer: without_controls(&answer).into_owned(),
+            }),
+            _ => Err(SendError::LoginFailed(
+                without_controls(&answer).into_owned(),
+            )),
+        }
+    }
+}
+
+/// Asks a person a question, and returns `None` if they don't want to answer.
+pub type Ask = fn(&str) -> io::Result<Option<String>>;
 
 /// Sends commands to a server, and connects whenever that is necessary.
 pub struct Client {
-    address: String,
+    access: Access,
+    /// Where to get the password from if it is missing.
+    ask: Option<Ask>,
     connection: Option<Connection>,
 }
 
 impl Client {
-    pub async fn connect(address: &str) -> io::Result<Self> {
+    pub async fn connect(access: Access, ask: Option<Ask>) -> Result<Self, SendError> {
         Ok(Self {
-            address: address.to_owned(),
-            connection: Some(Connection::open(address).await?),
+            connection: Some(access.open().await?),
+            access,
+            ask,
         })
     }
 
     pub fn address(&self) -> &str {
-        &self.address
+        &self.access.address
+    }
+
+    /// What other clients need to do the same as this one.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// Whether the server said that it has no password, when it was given one.
+    pub fn needs_no_password(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.needs_no_password)
     }
 
     /// Whether there was a connection after the last command. The server may have closed it since.
@@ -75,6 +155,8 @@ impl Client {
     /// If the connection was closed in the meantime, for example because the server was restarted, the
     /// command is sent over a new one. If it is lost after sending, only commands that can't change
     /// anything are sent again.
+    ///
+    /// If the server wants a password that isn't known, this asks for it, if there is someone to ask.
     ///
     /// Dropping the future stops waiting. That closes the connection, so that an answer that arrives
     /// later isn't taken for that of the next command.
@@ -99,6 +181,14 @@ impl Client {
                 // The server closed the connection because nothing arrived for a while, and the command
                 // was too late to be read.
                 Ok(answer) if !is_repeated && answer.starts_with("ERR IDLE_TIMEOUT ") => {}
+                // Nothing was carried out. The connection isn't kept, since the server only waits for a few
+                // seconds, and the answer can also be a notice that this time is over.
+                Ok(answer) if !is_repeated && answer.starts_with("ERR NOAUTH ") => {
+                    drop(connection);
+                    if self.access.login.is_none() {
+                        self.ask().await?;
+                    }
+                }
                 Ok(answer) => {
                     self.connection = Some(connection);
                     return Ok(answer);
@@ -116,13 +206,59 @@ impl Client {
         }
     }
 
-    async fn open(&self) -> Result<Connection, SendError> {
-        Connection::open(&self.address)
-            .await
-            .map_err(|source| SendError::Connect {
-                address: self.address.clone(),
-                source,
-            })
+    async fn open(&mut self) -> Result<Connection, SendError> {
+        let opened = self.access.open().await;
+        if let Err(SendError::WrongPassword { .. }) = opened {
+            // It isn't tried again without being told to.
+            self.access.login = None;
+        }
+        opened
+    }
+
+    /// Makes sure that commands are accepted, and asks for the password if that is necessary.
+    pub async fn log_in(&mut self) -> Result<(), SendError> {
+        self.send("PING").await.map(drop)
+    }
+
+    /// Logs in with another password, which is used from now on if it is right. Returns `false` if the
+    /// server has none.
+    pub async fn log_in_with(&mut self, login: Login) -> Result<bool, SendError> {
+        let access = Access {
+            address: self.access.address.clone(),
+            login: Some(login),
+        };
+        let connection = access.open().await?;
+        let needs_password = !connection.needs_no_password;
+        if needs_password {
+            self.access = access;
+        }
+        self.connection = Some(connection);
+        Ok(needs_password)
+    }
+
+    /// Asks for the password until it is right, but not forever. Returns `false` if the server has none.
+    pub async fn ask(&mut self) -> Result<bool, SendError> {
+        let ask = self.ask.ok_or(SendError::PasswordNeeded)?;
+        let question = format!("Password for {}: ", self.address());
+        let mut questions = 0;
+        loop {
+            questions += 1;
+            let Some(password) = ask(&question).map_err(SendError::Question)? else {
+                return Err(SendError::PasswordNeeded);
+            };
+            let result = match Login::typed(None, &password) {
+                Ok(login) => self.log_in_with(login).await,
+                Err(error) => Err(SendError::InvalidPassword(error)),
+            };
+            match result {
+                Err(error @ (SendError::WrongPassword { .. } | SendError::InvalidPassword(_)))
+                    if questions < MAX_QUESTIONS =>
+                {
+                    eprintln!("{error}");
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -142,6 +278,8 @@ fn only_reads(command: &str) -> bool {
 struct Connection {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+    /// The server said so when it was given one.
+    needs_no_password: bool,
 }
 
 impl Connection {
@@ -159,6 +297,7 @@ impl Connection {
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
+            needs_no_password: false,
         })
     }
 
@@ -192,6 +331,16 @@ impl Connection {
     }
 }
 
+/// Adds what to do when there is no server.
+pub fn explain(error: SendError) -> anyhow::Error {
+    match error {
+        SendError::Connect { address, source } => {
+            anyhow::Error::new(source).context(connection_hint(&address))
+        }
+        error => error.into(),
+    }
+}
+
 /// What to do when there is no server.
 pub fn connection_hint(address: &str) -> String {
     format!(
@@ -205,13 +354,15 @@ pub fn connection_hint(address: &str) -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use std::error::Error as _;
+    use std::{cell::RefCell, error::Error as _};
 
     use tokio::{net::TcpListener, sync::mpsc, time::sleep};
 
     use super::{
-        AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, only_reads, timeout,
+        Access, AsyncBufReadExt, AsyncWriteExt, BufReader, Client, Duration, SendError, io,
+        only_reads, timeout,
     };
+    use crate::login::Login;
 
     const WRITE: &str = "WRITE cpu 1 2";
 
@@ -244,7 +395,11 @@ pub mod tests {
                 }
             }
         });
-        (Client::connect(&address).await.unwrap(), commands)
+        let access = Access {
+            address,
+            login: None,
+        };
+        (Client::connect(access, None).await.unwrap(), commands)
     }
 
     /// Waits until the client has noticed that the server closed the connection.
@@ -347,6 +502,124 @@ pub mod tests {
             assert!(error.source().is_some());
             assert!(!client.is_connected());
         }
+    }
+
+    const NOAUTH: &str = "ERR NOAUTH Authentication required\n";
+    const WRONGPASS: &str = "ERR WRONGPASS the user or the password is wrong\n";
+    const RIGHT: &str = "correct-horse-battery";
+    const WRONG: &str = "wrong-horse-battery";
+
+    thread_local! {
+        static TYPED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Types one password after the other, and nothing in the end.
+    #[expect(clippy::unnecessary_wraps, reason = "asking a person can fail")]
+    fn type_password(_: &str) -> io::Result<Option<String>> {
+        Ok(TYPED.with_borrow_mut(|typed| typed.pop().map(str::to_owned)))
+    }
+
+    fn will_type(client: &mut Client, passwords: &[&'static str]) {
+        client.ask = Some(type_password);
+        TYPED.set(passwords.iter().rev().copied().collect());
+    }
+
+    fn auth(password: &str) -> String {
+        format!("AUTH {password}")
+    }
+
+    fn knows(client: &mut Client, password: &str) {
+        client.access.login = Some(Login::typed(None, password).unwrap());
+    }
+
+    /// Also a write, because the server carries out nothing before the login.
+    #[tokio::test]
+    async fn asks_for_the_password_and_sends_the_command_again() {
+        let (mut client, commands) = client_of(&[
+            &[NOAUTH],
+            &[WRONGPASS],
+            &["OK\n", "OK\n", ""],
+            &["OK\n", "PONG\n"],
+        ])
+        .await;
+        will_type(&mut client, &["too short", WRONG, RIGHT]);
+        assert_eq!(client.send(WRITE).await.unwrap(), "OK");
+        // The password is known from now on.
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        let (wrong, right) = (auth(WRONG), auth(RIGHT));
+        assert_eq!(
+            received(commands),
+            [WRITE, &wrong, &right, WRITE, "PING", &right, "PING"]
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_up_without_a_password() {
+        let (mut client, commands) = client_of(&[&[NOAUTH], &[NOAUTH], &[WRONGPASS]]).await;
+        let error = client.send(WRITE).await.unwrap_err();
+        assert!(matches!(error, SendError::PasswordNeeded), "{error}");
+        assert!(error.to_string().contains("NOVA_PASSWORD_FILE"), "{error}");
+
+        will_type(&mut client, &["too short", WRONG, "too short", RIGHT]);
+        let error = client.send(WRITE).await.unwrap_err();
+        assert!(matches!(error, SendError::InvalidPassword(_)), "{error}");
+        assert_eq!(received(commands), [WRITE, WRITE, &auth(WRONG)]);
+    }
+
+    /// For example, the server was restarted with another password.
+    #[tokio::test]
+    async fn a_refused_password_is_not_sent_again() {
+        let (mut client, commands) =
+            client_of(&[&["PONG\n"], &[WRONGPASS], &[NOAUTH], &["OK\n", "OK\n"]]).await;
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        knows(&mut client, WRONG);
+        wait_until_closed(&mut client).await;
+        let error = client.send(WRITE).await.unwrap_err();
+        assert!(matches!(error, SendError::WrongPassword { .. }), "{error}");
+        assert!(error.to_string().contains("WRONGPASS"), "{error}");
+        assert!(!error.to_string().contains(WRONG), "{error}");
+        let error = client.send(WRITE).await.unwrap_err();
+        assert!(matches!(error, SendError::PasswordNeeded), "{error}");
+        assert!(
+            client
+                .log_in_with(Login::typed(None, RIGHT).unwrap())
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.send(WRITE).await.unwrap(), "OK");
+        assert_eq!(
+            received(commands),
+            ["PING", &auth(WRONG), WRITE, &auth(RIGHT), WRITE]
+        );
+    }
+
+    /// Mistyping it must not end what works.
+    #[tokio::test]
+    async fn a_failed_login_changes_nothing() {
+        let (mut client, commands) =
+            client_of(&[&["PONG\n"], &[WRONGPASS], &["ERR TOO_MANY_ATTEMPTS x\n"]]).await;
+        knows(&mut client, RIGHT);
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        for _ in 0..2 {
+            let login = Login::typed(Some("me"), WRONG).unwrap();
+            client.log_in_with(login).await.unwrap_err();
+        }
+        assert!(client.is_connected());
+        assert_eq!(client.access.login.unwrap().command(), auth(RIGHT));
+        let wrong = format!("AUTH me {WRONG}");
+        assert_eq!(received(commands), ["PING", &wrong, &wrong]);
+    }
+
+    #[tokio::test]
+    async fn works_if_the_server_has_no_password() {
+        const ANSWER: &str = "ERR NO_PASSWORD_SET AUTH was sent\n";
+        let (mut client, _commands) = client_of(&[&["PONG\n"], &[ANSWER, "OK\n"]]).await;
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        knows(&mut client, RIGHT);
+        wait_until_closed(&mut client).await;
+        assert!(!client.needs_no_password());
+        assert_eq!(client.send(WRITE).await.unwrap(), "OK");
+        assert!(client.needs_no_password());
     }
 
     #[test]

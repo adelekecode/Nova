@@ -129,7 +129,9 @@ impl Transfer {
     pub async fn run(self, client: &mut Client, output: OutputMode) -> anyhow::Result<()> {
         match self {
             Self::Import { file, content } => {
-                let imported = import::import(client.address(), &file, content).await?;
+                // The connections of the import can't ask for the password.
+                client.log_in().await?;
+                let imported = import::import(client.access(), &file, content).await?;
                 if output.format == Format::Json {
                     let skipped = imported.skipped_fields;
                     println!(

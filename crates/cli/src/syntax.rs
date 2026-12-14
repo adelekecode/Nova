@@ -12,6 +12,7 @@ pub const COMMANDS: &[&str] = &[
     "INFO",
     "IMPORT",
     "EXPORT",
+    "AUTH",
     "HELP",
     "CLEAR",
     "DOCTOR",

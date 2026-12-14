@@ -533,6 +533,7 @@ dependencies = [
  "nova-query",
  "nova-server",
  "nova-types",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",

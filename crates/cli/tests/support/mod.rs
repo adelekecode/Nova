@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::Path, process::Command, sync::Arc};
 
 use nova_engine::Engine;
-use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
+use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
 
 pub struct Server {
@@ -14,27 +14,40 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts a server. Port 0 stands for any that is unused.
+    /// Starts a server without a password. Port 0 stands for any that is unused.
+    #[allow(dead_code, reason = "not every test uses it")]
     pub fn start(data_directory: &Path, address: SocketAddr) -> Self {
-        Self::start_with_limits(data_directory, address, ServerLimits::default())
+        Self::start_with(data_directory, address, ServerLimits::default(), None)
     }
 
-    pub fn start_with_limits(
+    pub fn start_with(
         data_directory: &Path,
         address: SocketAddr,
         limits: ServerLimits,
+        password: Option<&str>,
     ) -> Self {
+        let password = password.map(|password| Password::new(password.to_owned()).unwrap());
         let runtime = Runtime::new().unwrap();
         let listener = runtime.block_on(TcpListener::bind(address)).unwrap();
         let address = listener.local_addr().unwrap();
         let engine = Arc::new(Engine::open(data_directory).unwrap());
         let (shutdown, receiver) = oneshot::channel();
         let task = runtime.spawn(async move {
-            let stopped = serve_with_limits_until_shutdown(listener, engine, limits, async {
+            let monitor = Arc::new(Monitor::default());
+            let stopped = async {
                 let _ = receiver.await;
                 Ok(())
-            });
-            stopped.await.unwrap();
+            };
+            serve_monitored(
+                listener,
+                engine,
+                limits,
+                password.as_ref(),
+                monitor,
+                stopped,
+            )
+            .await
+            .unwrap();
         });
         Self {
             runtime,

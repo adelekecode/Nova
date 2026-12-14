@@ -262,7 +262,7 @@ fn a_server_with_few_connections_is_enough() {
         max_connections: 3,
         ..ServerLimits::default()
     };
-    let server = Server::start_with_limits(directory.path(), ANY_PORT.parse().unwrap(), limits);
+    let server = Server::start_with(directory.path(), ANY_PORT.parse().unwrap(), limits, None);
     let csv = (0..20_000).fold(
         "series,timestamp,value\n".to_owned(),
         |mut csv, timestamp| {

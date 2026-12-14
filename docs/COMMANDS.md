@@ -209,6 +209,31 @@ input is accepted and reuses one connection:
 printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
 ```
 
+### Passwords
+
+If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it from the first of these that is set:
+
+1. The file that `--password-file` or `NOVA_PASSWORD_FILE` names.
+2. The environment variable `NOVA_PASSWORD`.
+3. A question, if a person is at the terminal. What you type isn't shown.
+
+```bash
+NOVA_PASSWORD_FILE=nova-password cargo run -p nova-cli -- INFO
+```
+
+- There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
+  line and the shell saves it.
+- In an interactive session, `AUTH` asks for the password again, for example after it was changed. Commands that start
+  with `AUTH` or `HELLO` are never saved in the history.
+- `nova-cli` logs in again whenever it opens a connection. If the server refuses the password, it doesn't try the same one
+  again by itself.
+- If the server wants a password before a command, nothing was carried out. After you typed it, the command is sent again,
+  also if it writes.
+- Commands from a pipe can't wait for a person, so they need the file, the variable, or `AUTH <password>` as the first
+  line.
+
+**The password isn't encrypted on its way to the server.**
+
 ### Relative times
 
 Wherever a command takes a time, the CLI also accepts one that is relative to now:
@@ -354,3 +379,7 @@ To check the connection, run:
 ```bash
 cargo run -p nova-cli -- DOCTOR
 ```
+
+It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That
+includes a server that needs a password when none was given, so that a health check works without one. It is 1 if
+the password is wrong.
