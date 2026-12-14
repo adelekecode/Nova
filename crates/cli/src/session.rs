@@ -12,6 +12,7 @@ use crate::{
     doctor::run_doctor_on_connection,
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
+    names::Names,
     output::{OutputMode, colorize, is_refused, print_response},
     syntax::{Beginning, split},
     times::{now, resolve},
@@ -53,6 +54,10 @@ pub async fn run_repl(
         } else {
             "not connected> "
         };
+        if let Some(helper) = editor.helper_mut() {
+            let access = client.is_connected().then(|| client.access().clone());
+            helper.names.start_command(access);
+        }
         match editor.readline(prompt) {
             Ok(input) => {
                 for command in commands(&input) {
@@ -237,6 +242,7 @@ fn line_editor(output: OutputMode) -> anyhow::Result<LineEditor> {
     let mut editor = Editor::with_config(config).context("failed to initialize line editor")?;
     editor.set_helper(Some(CommandHelper {
         hints: output.color,
+        names: Names::new(),
     }));
     Ok(editor)
 }

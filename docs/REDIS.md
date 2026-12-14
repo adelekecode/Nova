@@ -54,6 +54,9 @@ all conditions of Redis: `label=value`, `label!=value`, `label=(a,b)`, `label!=(
 `client.execute_command("QUERY", "cpu", start, end, "AVG", "BY", "host")` in Python. They answer with `OK`
 or with a text. With them you can combine series, set a retention for many series, and much more.
 
+Each argument of these commands is one word, or a part of one if you split what is between braces or quotes, and an
+argument with more words is refused with `INVALID_ARGUMENT`, so text from your users can't add words to a command.
+
 ## What is different
 
 Nova refuses what it doesn't support with an error. **It never ignores an option that would change the answer.**
