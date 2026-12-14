@@ -26,7 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
+      # Without +nightly, this would use the version in rust-toolchain.toml, which is too old for it.
+      - run: cargo +nightly install cargo-fuzz --locked
       - run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=300
         env:
           # Most targets write files for every input, which is much faster in memory.
