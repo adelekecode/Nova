@@ -767,8 +767,12 @@ if it is measured and written down.
 - A damaged or missing index file is rebuilt from the segments, with a warning.
 - The start with 1,000,000 series is measured before and after.
 
-**Size:** Large. **Main risk:** Two records of which series exist that can contradict each other. First measure
-how long a restart takes today. If it is short, the only strong reason is a smaller replication stream.
+**Size:** Large. **Main risk:** Two records of which series exist that can contradict each other. A restart
+is short today, so the only strong reason is a smaller replication stream.
+
+**Measured on 14 December 2026** on an Apple M4 laptop, with three points for each series: a start takes about 0.2 to 0.3
+seconds with 100,000 series, 0.8 to 0.9 with 300,000, and 3 to 8 with 1,000,000. The time grows with the number of series.
+Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-36: Preview and record administrative commands
 
@@ -1049,7 +1053,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | --- | --- | --- | --- |
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
 | Try the Redis data source in Grafana | N-30 | Separate | One |
-| Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
 
 The server lane is free. RFCs for HTTP (N-27) and PromQL (N-29) are drafted, with questions for the owner.
 

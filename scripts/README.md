@@ -31,6 +31,20 @@ during it.
 On Linux, recording processor time needs `kernel.perf_event_paranoid` to be 1 or less. The script checks
 this and explains how to change it, but doesn't change it.
 
+## Starting again
+
+`restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and
+what the parts of a start take. The points are in logs or in segments.
+
+```bash
+cargo build --release -p nova-server
+cargo build --release -p nova-engine --example restart
+python3 scripts/restart.py --series 10000 100000 1000000
+```
+
+The databases are in `target/restart`, and are deleted again. One with 1,000,000 series takes up to 3 GB of memory, and
+its copies no extra disk space where the file system can share it, as with APFS and Btrfs.
+
 ## Slow disks
 
 `slow_disk.sh` shows what moving points to disk and merging segments cost writes. It puts the same load on three
