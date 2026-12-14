@@ -900,8 +900,15 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. The guides about what
-no longer changes can be written now, and those about backups and upgrades once they are built.
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Six
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, and Redis clients, and CI follows
+all but the first. **Missing:**
+
+- Guides about backups and upgrades, once these are built
+- The guide to capacity. Keeping each name once in memory and segment format 2 change how much memory and disk a series
+  needs, so numbers from before would soon be wrong
+- Running Nova as a service with systemd, which has to be tried on Linux
+- A page for each problem that `/status` and the metrics can show. Only a full disk has one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
@@ -1087,7 +1094,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | A complete weekly run on GitHub, and repairs of what it finds | N-32 | Separate |
 | The benchmark for new series | N-20 | Separate |
 | Measuring a slow disk | N-25 | Separate |
-| Guides for what no longer changes | N-40 | Separate |
+| Running Nova with systemd, and a page for each problem that `/status` shows. The guide to capacity comes after N-33 | N-40 | Separate |
 | Try the Redis data source in Grafana | N-30 | Separate |
 
 **Wait for the owner:**

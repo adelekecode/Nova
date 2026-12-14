@@ -1,7 +1,7 @@
 # Running Nova
 
 How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients
-can send.
+can send, and the [guides](guides/README.md) go through common tasks step by step.
 
 ## Starting and stopping
 
