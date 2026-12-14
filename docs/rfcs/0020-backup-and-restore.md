@@ -186,6 +186,15 @@ The answer, the log, `/status`, and `BACKUP` say how many blocks are damaged. `n
 | Was already there when the backup was made, and is listed in `BACKUP` | Goes ahead, with the same warning. The database is as good as the original was, and `nova-server repair` works on it |
 | Happened since. The checksum of a file differs, or a file is missing or has another length | Refused. Nothing is written. The message names the files, and says to try another backup |
 
+**`--allow-damage` restores the rest.** If it is the only backup, its owner wants what is left. This option comes
+after the first version. It
+
+- copies damaged segments as they are for `nova-server repair`, leaves out those that can't be opened, and says which
+  series and times are affected,
+- doesn't leave out expired points if `RULES` or `DESCRIPTIONS` is missing or damaged, and says so, since their limits
+  aren't known. The missing file has to be named on purpose,
+- still refuses if `DELETIONS` is missing or damaged, because deleted points would be visible again.
+
 Checksums find accidents. They don't protect from someone who changes a backup on purpose.
 
 ### Files that are missing
@@ -519,13 +528,10 @@ The owner decided these on 14 December 2026:
    people who must delete data by law.
 6. **Restoring to a chosen moment (part 3) is built after part 1 is in use.** It is the largest part, and
    replication has to solve some of it.
+7. **The rest of a backup that was damaged later can be restored,** with an option that has to be given on purpose.
+   Without it, the backup is refused. It isn't part of the first version.
 
 ## Open questions
 
-- **Whether a backup that was damaged later can be restored in part.** For now, it is refused as a whole, even if
-  one block of thousands is damaged. If it is the only backup, its owner wants the rest. An option such as
-  `--allow-damage` could copy damaged segments for `nova-server repair`. A missing `RULES` or `DESCRIPTIONS` would
-  have to be named on purpose, and nothing be left out as expired then. A missing `DELETIONS` is harder, because
-  deleted points would be visible again. This needs a decision by the owner, and can be added later.
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.
