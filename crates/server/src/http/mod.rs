@@ -365,7 +365,12 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
     (StatusCode::TOO_MANY_REQUESTS, &["TOO_MANY_ATTEMPTS"]),
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        &["DEADLINE_EXCEEDED", "TOO_MANY_CONNECTIONS", "DISK_FULL"],
+        &[
+            "DEADLINE_EXCEEDED",
+            "TOO_MANY_CONNECTIONS",
+            "DISK_FULL",
+            "DELETION_LIMIT",
+        ],
     ),
 ];
 
