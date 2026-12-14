@@ -1161,7 +1161,7 @@ pub mod tests {
     use super::{DiskSegment, Stage};
     use crate::{
         Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, inspect_logs, logs,
-        repair_logs,
+        repair_logs, retention::tests::wait_until,
     };
 
     const STAGES: [Stage; 10] = [
@@ -1254,12 +1254,7 @@ pub mod tests {
     /// to the marker for log 0.
     pub fn wait_until_idle(engine: &Engine) {
         let directory = &engine.shared.directory;
-        let mut waited = 0;
-        while !engine.shared.signals.is_idle() {
-            assert!(waited < 10_000, "the background thread did not finish");
-            waited += 1;
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the background thread", || engine.shared.signals.is_idle());
         let active = engine.shared.lock_log().number;
         assert!(engine.shared.read_memory().oldest_sealed().is_none());
         assert!((1..active).all(|number| !logs::path(directory, number).exists()));
@@ -1610,11 +1605,9 @@ pub mod tests {
         let engine = Engine::open_with_hook(directory.path(), limits(10), hook).unwrap();
         assert!(engine.status().is_background_running);
         engine.commit_one(batch(0, 10)).unwrap();
-        let started = Instant::now();
-        while engine.status().is_background_running {
-            assert!(started.elapsed() < Duration::from_secs(10));
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the end of the background thread", || {
+            !engine.status().is_background_running
+        });
         assert_complete(&engine, 10);
     }
 
@@ -1656,9 +1649,9 @@ pub mod tests {
         for start in 1..12 {
             engine.commit_one(batch(start * 4, 4)).unwrap();
         }
-        while engine.disk_segment_count() > 4 || !engine.shared.signals.is_idle() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the last merge", || {
+            engine.disk_segment_count() <= 4 && engine.shared.signals.is_idle()
+        });
         let live = engine.shared.read_memory().disk();
         assert!(live.iter().all(|segment| segment.path() != used));
 
@@ -1752,9 +1745,9 @@ pub mod tests {
         }
         assert!(resume.is_none());
         assert_complete(&engine, 100_000);
-        while engine.shared.read_memory().oldest_sealed().is_some() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("all sealed points on disk", || {
+            engine.shared.read_memory().oldest_sealed().is_none()
+        });
         assert!(engine.disk_segment_count() > 10);
         let failure = engine.status().merge_failure.unwrap();
         assert!(failure.contains("injected failure"), "{failure}");
