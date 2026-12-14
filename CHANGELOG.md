@@ -30,6 +30,8 @@ Nova has not had a release yet.
 - [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
   into batches, has time limits, logs in with a password, and connects again after a restart. A write that may
   have been stored already is only repeated if you allow it.
+- [Examples](examples/README.md): sensors in Python, with averages per hour and readings that expire, and request rates
+  in Rust.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing

@@ -25,6 +25,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # The tests have built the server and the examples in Rust already.
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: 3.14.11
+      - name: Run the examples
+        run: |
+          pip install -r clients/python/requirements.txt ./clients/python/package
+          python examples/run_all.py
       # The fuzz targets are a workspace of their own. They only run each week, but have to fit the
       # code they test at all times. Checking them doesn't need a nightly compiler.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check

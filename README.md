@@ -59,7 +59,8 @@ timestamp  value
 
 That is the average of both hosts over the whole time. `QUERY` can also filter by regular expression, give one value for each minute, and
 compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
-[OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server.
+[OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server. The
+[examples](examples/README.md) are complete programs in Python and Rust.
 
 ### With Docker
 

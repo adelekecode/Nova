@@ -872,6 +872,9 @@ workflow.
 
 ### N-40: Guides for operators and users
 
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Everything below is
+still missing.
+
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
 **Closes:**
@@ -1047,7 +1050,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | Start the workflow "Scheduled checks" on GitHub, and repair what it finds | N-32 | Separate | None until it finds something |
 | Try the Redis data source in Grafana | N-30 | Separate | One |
 | Measure how long a restart with 1,000,000 series takes, which decides how urgent N-35 is | N-35 | None | One, on a quiet machine |
-| Write the first programs for [examples](../examples/README.md) | N-40 | Separate | Few |
 
 The server lane is free. RFCs for HTTP (N-27) and PromQL (N-29) are drafted, with questions for the owner.
 
@@ -1302,7 +1304,6 @@ described for N-11, and the result about four logs, come from the session that i
 
 **Other files:**
 
-1. `examples/README.md` lists planned examples and has none. The guides in `clients/` and `crates/client/examples`
-   have the first programs, and could be linked there.
+1. Done: [`examples/README.md`](../examples/README.md) has the first programs, and links the guides for each language.
 2. `ARCHITECTURE.md` names Zstandard nowhere but the roadmap does. Only LZ4 is built. Decide in N-33 whether a
    second method is worth it.
