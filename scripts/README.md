@@ -3,6 +3,11 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+## Versions
+
+`python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
+because they are released together. It runs in CI and only needs Python 3.11 or newer.
+
 ## Charts in the README
 
 `python3 scripts/readme_charts.py` draws `docs/images/writes-*.svg` and `storage-*.svg` again from the published

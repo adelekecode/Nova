@@ -14,7 +14,7 @@ have to know any command of Nova.
 
 You need Node.js 22.18 or newer, and a Nova server on your computer ([how to start one](../../../README.md#quick-start)).
 
-The package isn't published yet, so build it from the repository. This makes the file `nova-timeseries-0.0.0.tgz`:
+The package isn't published yet, so build it from the repository. This makes the file `nova-timeseries-0.1.0.tgz`:
 
 ```bash
 npm ci --prefix clients/typescript/package
@@ -24,7 +24,7 @@ npm pack ./clients/typescript/package
 In the directory of your program, install that file:
 
 ```bash
-npm install path/to/nova-timeseries-0.0.0.tgz
+npm install path/to/nova-timeseries-0.1.0.tgz
 ```
 
 This program writes how long some pages took to load, and asks what that means:
