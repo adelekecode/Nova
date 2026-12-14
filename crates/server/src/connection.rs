@@ -3,11 +3,16 @@
 //! A client can send requests without waiting for the answers to earlier ones. Writes that arrive
 //! together are stored together, and every other command waits until the writes before it are visible.
 //! Answers are always in the order of the requests.
+//!
+//! What carries the bytes can be anything that reads and writes, not only TCP. A writer may keep what it was
+//! given until it is flushed, as encryption does.
 
 use std::{
     collections::{HashSet, VecDeque},
     io::{self, ErrorKind},
+    pin::Pin,
     sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -21,11 +26,8 @@ use nova_protocol::{
 };
 use nova_types::SeriesKey;
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
     sync::{Notify, Semaphore, SemaphorePermit, watch},
     time::{self, sleep_until, timeout},
 };
@@ -150,7 +152,8 @@ pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
 
 /// Answers requests until the client leaves, the server shuts down, or another client needs the place.
 pub async fn serve(
-    stream: TcpStream,
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
     services: &Services,
     shutdown: watch::Receiver<bool>,
     limits: ServerLimits,
@@ -159,7 +162,6 @@ pub async fn serve(
     let metrics = &services.monitor.metrics;
     let _connected = metrics.connections.enter();
     metrics.connections_accepted.increment();
-    let (reader, writer) = stream.into_split();
     let mut session = Session {
         services,
         slot,
@@ -171,6 +173,7 @@ pub async fn serve(
         creations: Vec::new(),
         output: Vec::new(),
         sent: 0,
+        needs_flush: false,
         reservation: Reservation {
             total: &services.unsent,
             bytes: 0,
@@ -190,9 +193,9 @@ pub async fn serve(
             break;
         }
         session.send_some()?;
-        let has_unsent = session.unsent() > 0;
+        let is_sending = session.is_sending();
         let login_until = session.guest.as_ref().map(|guest| guest.until);
-        if !has_unsent {
+        if !is_sending {
             slot.wait();
         }
         tokio::select! {
@@ -203,8 +206,12 @@ pub async fn serve(
                 }
             }
             // Some clients only read answers after they have sent everything.
-            ready = timeout(limits.client_idle_timeout, session.writer.writable()), if has_unsent => {
-                ready.map_err(|_| stalled(limits.client_idle_timeout))??;
+            written = timeout(
+                limits.client_idle_timeout,
+                write_more(&mut session.writer, &session.output[session.sent..]),
+            ), if is_sending => {
+                let written = written.map_err(|_| stalled(limits.client_idle_timeout))??;
+                session.note_written(written);
             }
             () = slot.evicted() => {
                 session.say_goodbye();
@@ -223,7 +230,10 @@ pub async fn serve(
             }
         }
     }
-    session.writer.shutdown().await?;
+    // This can also have something to send.
+    timeout(limits.client_idle_timeout, session.writer.shutdown())
+        .await
+        .map_err(|_| stalled(limits.client_idle_timeout))??;
     Ok(())
 }
 
@@ -235,12 +245,12 @@ enum Protocol {
     Resp(Version),
 }
 
-struct Session<'a> {
+struct Session<'a, R, W> {
     services: &'a Services,
     slot: &'a Slot,
     limits: ServerLimits,
-    input: Input,
-    writer: OwnedWriteHalf,
+    input: Input<R>,
+    writer: W,
     /// Not set until something arrives.
     protocol: Option<Protocol>,
     pending: VecDeque<PendingWrite<'a>>,
@@ -250,6 +260,8 @@ struct Session<'a> {
     /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
     sent: usize,
+    /// Whether the writer may still have a part of those.
+    needs_flush: bool,
     /// What the answers that were not sent take of the memory for those of all clients.
     reservation: Reservation<'a>,
     /// Tells this connection apart from all others since the server started.
@@ -292,7 +304,7 @@ struct Request {
     length: usize,
 }
 
-impl<'a> Session<'a> {
+impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Answers every request that has arrived completely. Returns whether the connection has to end.
     async fn answer_all(&mut self) -> anyhow::Result<bool> {
         loop {
@@ -383,7 +395,10 @@ impl<'a> Session<'a> {
                     return Ok(());
                 }
                 () = freed => {}
-                ready = self.writer.writable() => ready?,
+                written = write_more(&mut self.writer, &self.output[self.sent..]) => {
+                    self.note_written(written?);
+                    until = time::Instant::now() + stall_timeout;
+                }
                 () = sleep_until(until) => return Err(stalled(stall_timeout)),
             }
         }
@@ -867,6 +882,7 @@ impl<'a> Session<'a> {
         };
         write_response(&mut self.writer, unsent, stall_timeout).await?;
         self.sent = self.output.len();
+        self.needs_flush = false;
         self.forget_sent();
         self.reservation.resize(0);
         Ok(())
@@ -874,12 +890,22 @@ impl<'a> Session<'a> {
 
     /// Sends as much as the client takes right now.
     fn send_some(&mut self) -> anyhow::Result<()> {
-        while self.unsent() > 0 {
-            match self.writer.try_write(&self.output[self.sent..]) {
-                Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero).into()),
-                Ok(written) => self.sent += written,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
+        // Nothing wakes this connection because of these attempts. Whoever waits for the client tries again.
+        let mut context = Context::from_waker(Waker::noop());
+        while self.is_sending() {
+            let writer = Pin::new(&mut self.writer);
+            let unsent = &self.output[self.sent..];
+            let result = if unsent.is_empty() {
+                writer.poll_flush(&mut context).map_ok(|()| 0)
+            } else {
+                match writer.poll_write(&mut context, unsent) {
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                    result => result,
+                }
+            };
+            match result {
+                Poll::Ready(written) => self.note_written(written?),
+                Poll::Pending => break,
             }
         }
         self.forget_sent();
@@ -888,8 +914,19 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    /// Remembers how many bytes [`write_more`] wrote, or that it flushed the writer if there are none.
+    const fn note_written(&mut self, written: usize) {
+        self.sent += written;
+        self.needs_flush = written > 0;
+    }
+
     const fn unsent(&self) -> usize {
         self.output.len() - self.sent
+    }
+
+    /// Returns whether the client hasn't taken all answers yet, as far as is known.
+    const fn is_sending(&self) -> bool {
+        self.unsent() > 0 || self.needs_flush
     }
 
     /// Frees the memory of answers that were sent, once there are more of them than of the others.
@@ -946,8 +983,8 @@ fn too_large(max_bytes: usize) -> Refusal {
 struct TooLong;
 
 /// What has arrived but was not used yet.
-struct Input {
-    reader: OwnedReadHalf,
+struct Input<R> {
+    reader: R,
     bytes: Vec<u8>,
     /// Where the part starts that was not used yet.
     start: usize,
@@ -958,8 +995,8 @@ struct Input {
     read_bytes: usize,
 }
 
-impl Input {
-    const fn new(reader: OwnedReadHalf) -> Self {
+impl<R: AsyncRead + Unpin> Input<R> {
+    const fn new(reader: R) -> Self {
         Self {
             reader,
             bytes: Vec::new(),
@@ -1022,6 +1059,19 @@ fn stalled(timeout: Duration) -> anyhow::Error {
     )
 }
 
+/// Waits until the writer takes a part of some answers, and returns how much. If there are none, waits until it has
+/// passed on those that it took before. Nothing is lost if this is cancelled.
+async fn write_more(writer: &mut (impl AsyncWrite + Unpin), unsent: &[u8]) -> io::Result<usize> {
+    if unsent.is_empty() {
+        writer.flush().await?;
+        return Ok(0);
+    }
+    match writer.write(unsent).await? {
+        0 => Err(ErrorKind::WriteZero.into()),
+        written => Ok(written),
+    }
+}
+
 /// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
 ///
 /// The timeout restarts whenever the client makes progress, so a slow reader of a large response
@@ -1031,16 +1081,15 @@ async fn write_response(
     mut response: &[u8],
     stall_timeout: Duration,
 ) -> anyhow::Result<()> {
-    while !response.is_empty() {
-        let written = timeout(stall_timeout, writer.write(response))
+    loop {
+        let written = timeout(stall_timeout, write_more(writer, response))
             .await
             .map_err(|_| stalled(stall_timeout))??;
-        if written == 0 {
-            return Err(io::Error::from(ErrorKind::WriteZero).into());
+        if response.is_empty() {
+            return Ok(());
         }
         response = &response[written..];
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1054,15 +1103,20 @@ mod tests {
     use nova_engine::Engine;
     use tempfile::tempdir;
     use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{
+            AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter, DuplexStream,
+            duplex, split,
+        },
         net::{TcpListener, TcpSocket, TcpStream},
-        sync::oneshot,
+        sync::{oneshot, watch},
         task::JoinSet,
         time::timeout,
     };
 
-    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent};
-    use crate::{ServerLimits, serve_with_limits_until_shutdown};
+    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent, serve};
+    use crate::{
+        ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
+    };
 
     #[test]
     fn answers_for_all_clients_share_one_limit() {
@@ -1087,6 +1141,66 @@ mod tests {
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES));
         drop(first);
         assert!(reservation().resize(MAX_TOTAL_UNSENT_BYTES));
+    }
+
+    /// Serves one client through a pipe, with a writer that keeps up to 64 KiB until it is flushed. Encryption
+    /// does the same.
+    async fn serve_through_a_pipe(
+        idle_timeout: Duration,
+        client: impl AsyncFnOnce(DuplexStream),
+    ) -> anyhow::Result<()> {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let limits = ServerLimits {
+            client_idle_timeout: idle_timeout,
+            ..ServerLimits::default()
+        };
+        let (services, _) = Services::start(&engine, limits, None, &Arc::default());
+        let slots = Slots::new(1, idle_timeout, false);
+        let slot = slots.enter(Origin::new([127, 0, 0, 1].into())).unwrap();
+        let (_shutdown, receiver) = watch::channel(false);
+        let (end, stream) = duplex(1_000);
+        let (reader, writer) = split(stream);
+        let writer = BufWriter::with_capacity(64 * 1024, writer);
+        let serve = serve(reader, writer, &services, receiver, limits, &slot);
+        let (result, ()) = timeout(Duration::from_secs(60), async {
+            tokio::join!(serve, client(end))
+        })
+        .await
+        .expect("nobody waits forever");
+        result
+    }
+
+    #[tokio::test]
+    async fn answers_arrive_through_a_writer_that_keeps_them() {
+        let result = serve_through_a_pipe(Duration::from_secs(10), async |mut client| {
+            // A short answer alone, and then far more than the pipe and the writer can hold.
+            for (length, requests) in [(1, 1), (4096, 1_000), (1, 1)] {
+                let message = "x".repeat(length);
+                let request = format!("*2\r\n$4\r\nPING\r\n${length}\r\n{message}\r\n");
+                let expected = format!("${length}\r\n{message}\r\n").repeat(requests);
+                let request = request.repeat(requests);
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut answers = vec![0; expected.len()];
+                client.read_exact(&mut answers).await.unwrap();
+                assert!(answers == expected.as_bytes());
+            }
+        });
+        result.await.unwrap();
+    }
+
+    /// All of the answer is in the writer, so the server has nothing left to write itself.
+    #[tokio::test]
+    async fn a_client_that_takes_nothing_from_the_writer_is_noticed() {
+        let result = serve_through_a_pipe(Duration::from_millis(100), async |mut client| {
+            let message = "x".repeat(5_000);
+            let request = format!("*2\r\n$4\r\nPING\r\n$5000\r\n{message}\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            // Until the server gives up.
+            client.write_all(&[b' '; 10_000]).await.unwrap_err();
+        });
+        let error = result.await.unwrap_err().to_string();
+        assert!(error.contains("accepted no response data"), "{error}");
     }
 
     /// All of them send everything before they read, and their answers need far more than the limit.
