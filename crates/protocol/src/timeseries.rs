@@ -319,7 +319,7 @@ fn create_options(words: &[String]) -> Parsed<CreateOptions> {
                 Some("LAST") => {}
                 Some(policy) => {
                     return unsupported(format!(
-                        "{option} {} (only LAST, which replaces the value)",
+                        "{option} {}, or any other than LAST,",
                         shorten(policy)
                     ));
                 }
@@ -743,7 +743,7 @@ mod tests {
             ("TS.CREATE a LABELS x", "TSDB: Couldn't parse LABELS"),
             (
                 "TS.CREATE a DUPLICATE_POLICY BLOCK",
-                "TSDB: DUPLICATE_POLICY BLOCK (only LAST, which replaces the value) is not supported",
+                "TSDB: DUPLICATE_POLICY BLOCK, or any other than LAST, is not supported",
             ),
             ("TS.CREATE a IGNORE 1 1", "TSDB: IGNORE is not supported"),
             (

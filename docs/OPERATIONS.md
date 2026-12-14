@@ -42,13 +42,14 @@ mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
 
 ```bash
-cargo run -p nova-server -- --retention 30d
+cargo run --release -p nova-server -- --retention 30d
 ```
 
 The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. Clients can set other limits for some series with
 [`RETENTION SET`](COMMANDS.md#retention), which are stored in the database and take precedence.
 
-Points that are too old disappear from results at once. **Their files are deleted later and can't be restored
+Points that are too old disappear from results at once, such as those of the
+[quick start](../README.md#quick-start), which are from 2023. **Their files are deleted later and can't be restored
 then.** To make a wrong limit or clock harmless, this only happens once neither was changed for 10 minutes, which
 `--expiry-delay-ms` sets. It also counts from when the server starts. To undo a mistake in time, raise the limit
 again.
@@ -72,9 +73,9 @@ Nova only listens on an address that other machines can reach if it has a passwo
 with it:
 
 ```bash
-cargo run -p nova-server -- password > nova-password
+cargo run --release -p nova-server -- password > nova-password
 chmod 600 nova-password
-cargo run -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
 A password has 16 to 128 bytes without spaces. The server reads it once, so changing it needs a restart. The data
@@ -109,7 +110,7 @@ password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) h
 Nova can answer HTTP requests about itself on a separate address. This is off by default:
 
 ```bash
-cargo run -p nova-server -- --status-listen 127.0.0.1:7423
+cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 ```
 
 | Path | Answer |
@@ -132,7 +133,7 @@ server stopped, see what is damaged and what can be recovered. This checks every
 segments yet:
 
 ```bash
-cargo run -p nova-server -- repair --data-dir ./nova-data
+cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
 This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
@@ -149,7 +150,7 @@ starts, but reads that need that part fail with `CORRUPT` and name the file. The
 Stop the server first:
 
 ```bash
-cargo run -p nova-server -- repair --data-dir ./nova-data
+cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
 A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
@@ -205,7 +206,7 @@ With the server stopped, this lists every segment in use, oldest first, with its
 points, and its first and last time. `--series` adds the points, times, and bytes of each series:
 
 ```bash
-cargo run -p nova-server -- segments --series --data-dir ./nova-data
+cargo run --release -p nova-server -- segments --series --data-dir ./nova-data
 ```
 
 Where two segments have a point for the same series and time, the one that is listed later is used. The command only
@@ -224,10 +225,13 @@ retention = "30d"
 max_series = 2_000_000
 ```
 
-Start the server with `--config nova.toml`, or set `NOVA_CONFIG` to the path. The names of environment variables and
-options follow from those in the file: `max_series` is `NOVA_MAX_SERIES` and `--max-series`. **Options win over
-environment variables, which win over the file.** In environment variables, `true` and `false` can also be `1` and `0`,
-`yes` and `no`, or `on` and `off`. As options, they have no value: `--no-banner` turns the setting on.
+Start the server with `--config nova.toml`, or set `NOVA_CONFIG` to the path. The server creates the directory in
+`data_dir` if it is missing, so its user needs to be allowed to do that or to write there.
+
+The names of environment variables and options follow from those in the file: `max_series` is `NOVA_MAX_SERIES` and
+`--max-series`. **Options win over environment variables, which win over the file.** In environment variables, `true`
+and `false` can also be `1` and `0`, `yes` and `no`, or `on` and `off`. As options, they have no value: `--no-banner`
+turns the setting on.
 
 | Setting | Default | Values | Meaning |
 | --- | --- | --- | --- |
@@ -270,10 +274,11 @@ environment variables, which win over the file.** In environment variables, `tru
 Check the settings without starting the server, for example before you restart it with a new file:
 
 ```bash
-cargo run -p nova-server -- check-config --config nova.toml
+cargo run --release -p nova-server -- check-config --config nova.toml
 ```
 
 This does everything that the server does before it opens the database, such as reading the password and looking up the
 addresses. So run it on the same machine, as the same user, and with the same environment variables. It changes nothing,
 also works while the server runs, and doesn't look at the database or at whether an address is in use. It exits with 0 if
-the settings are valid, even if there are warnings, and with 1 if not.
+the settings are valid, even if there are warnings, and with 1 if not. Most options have to come before the word
+`check-config`, as in `nova-server --listen 127.0.0.1:7500 check-config`.

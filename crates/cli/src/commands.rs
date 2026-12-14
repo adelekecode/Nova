@@ -102,7 +102,7 @@ Operations, which are applied to each series:
   LAST <count>
   MIN | MAX | SUM | COUNT | AVG | RATE
       [EVERY <period>]                     One result per period
-      [BY <label>,... | COMBINED]      Combine series by labels, or all of them
+      [BY <label>,... | COMBINED]          Combine series by labels, or all of them
 
 Local commands:
   HELP, ?, .help       Show this help

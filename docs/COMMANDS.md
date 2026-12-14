@@ -204,7 +204,7 @@ timestamp order regardless of the order they were written or replayed from the W
 and makes the points visible only after that frame is stored. Duplicate `(series, timestamp)` pairs
 inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
 each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
-The default limit on request lines is usually reached first.
+That is usually reached long before the limit on requests.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
 identifier that a client can match on without parsing the human-readable message:
@@ -244,13 +244,17 @@ identifier that a client can match on without parsing the human-readable message
 
 `nova-cli` sends one command given as arguments, or starts an interactive session, similar to `redis-cli`:
 
-```bash
-cargo run -p nova-cli
+```text
+$ cargo run --release -p nova-cli
 nova> PING
 PONG
 nova> WRITE cpu.usage 1700000000000 42.5
 OK
 ```
+
+The examples below that start with `nova-cli` need the program itself. After the command above, it is at
+`target/release/nova-cli`. In a shell, put single quotes around a series or selector with labels, as in
+`nova-cli WRITE 'cpu{host="web-01"}' now 42.5`, because the shell would otherwise remove its double quotes.
 
 The interactive CLI keeps one server connection open, supports line editing and command history,
 and understands local commands such as `HELP`, `?`, `CLEAR`, `QUIT`, `EXIT`, and `Q`.
@@ -275,20 +279,20 @@ reads each line as a command of its own.
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
 ```bash
-cargo run -p nova-cli -- --address 127.0.0.1:7422 INFO
+cargo run --release -p nova-cli -- --address 127.0.0.1:7422 INFO
 ```
 
 or split host and port, matching common database-client conventions:
 
 ```bash
-cargo run -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
+cargo run --release -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
 ```
 
 The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
 input is accepted and reuses one connection:
 
 ```bash
-printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
+printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 ```
 
 ### Passwords
@@ -300,7 +304,7 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 3. A question, if a person is at the terminal. What you type isn't shown.
 
 ```bash
-NOVA_PASSWORD_FILE=nova-password cargo run -p nova-cli -- INFO
+NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 ```
 
 - There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
@@ -345,11 +349,13 @@ Answers are shown as tables by default. One of these options changes that:
 | `--csv` | CSV with a header |
 | `--raw` | What the server sent, as described above |
 
-```bash
-nova-cli --json QUERY 'cpu{region="lagos"}' -1h now LAST 1
+With the points of the [quick start](../README.md#quick-start):
+
+```text
+$ nova-cli --json QUERY 'cpu{host="web-01"}' 0 now LAST 1
 [{"metric":"cpu","labels":{"host":"web-01","region":"lagos"},"points":[{"timestamp":1700000000000,"value":42.5}]}]
 
-nova-cli --csv RANGE cpu.usage -1h now
+$ nova-cli --csv RANGE 'cpu{host="web-01",region="lagos"}' 0 now
 timestamp,value
 1700000000000,42.5
 ```
@@ -500,7 +506,7 @@ then have been carried out or not.
 To check the connection, run:
 
 ```bash
-cargo run -p nova-cli -- DOCTOR
+cargo run --release -p nova-cli -- DOCTOR
 ```
 
 It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That

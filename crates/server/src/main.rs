@@ -29,7 +29,8 @@ enum Command {
     /// Check the settings without starting the server.
     ///
     /// This does everything that the server does before it opens the database, so run it with the same file,
-    /// environment, options, and user. It doesn't look at the database or at whether the addresses are in use.
+    /// environment, options, and user. Put options that aren't listed here before `check-config`. It doesn't look at
+    /// the database or at whether the addresses are in use.
     /// Exits with 0 if the settings are valid, even if there are warnings, and with 1 if not.
     CheckConfig,
     /// Print a new password that is hard to guess.
@@ -167,7 +168,10 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
-        let error = anyhow::Error::new(error).context("failed to open Nova engine");
+        let error = anyhow::Error::new(error).context(format!(
+            "failed to open the database in {}",
+            config.data_dir.display()
+        ));
         if damaged {
             error.context(format!(
                 "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
