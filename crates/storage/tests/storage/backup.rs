@@ -3,8 +3,9 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use nova_storage::{
-    Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, StoredDeletion,
-    StoredDescription, StoredRule, StoredTarget, check_backup, store_deletions, store_rules,
+    Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, StorageError,
+    StoredDeletion, StoredDescription, StoredRule, StoredTarget, check_backup, store_deletions,
+    store_rules,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::{TempDir, tempdir};
@@ -193,6 +194,36 @@ fn a_fault_says_which_file_and_why() {
     fs::write(&path, rules).unwrap();
     list(directory.path(), &files());
     assert_eq!(message(), " uses unsupported format version 9");
+}
+
+#[test]
+fn a_fault_of_the_disk_or_of_a_block_says_what_it_is() {
+    let error = std::io::Error::other("the disk is broken");
+    let reason = FaultReason::Unreadable(error).to_string();
+    assert_eq!(reason, "can't be read: the disk is broken");
+    let error = StorageError::InvalidInput("it is too new");
+    let reason = FaultReason::Unusable(error).to_string();
+    assert_eq!(reason, "can't be used: it is too new");
+}
+
+#[test]
+fn a_list_that_is_too_long_is_not_read() {
+    let (directory, _) = backup();
+    let path = directory.path().join("BACKUP");
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // This takes no space on the disk.
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let error = check_backup(directory.path()).unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_not_the_directory_of_a_backup() {
+    let (directory, _) = backup();
+    let error = check_backup(&directory.path().join("RULES")).unwrap_err();
+    // Something is there, so this doesn't say that there is no backup.
+    assert_eq!(error.code(), "IO");
 }
 
 #[test]
