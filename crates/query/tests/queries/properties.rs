@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Data is placed around one of these, so that buckets and ranges near the limits are covered.
-const CENTERS: [i64; 3] = [0, i64::MIN + 100, i64::MAX - 100];
+pub const CENTERS: [i64; 3] = [0, i64::MIN + 100, i64::MAX - 100];
 
 /// Values whose sums are exact in any order, so that results can be compared exactly.
 fn value() -> impl Strategy<Value = f64> {
@@ -46,7 +46,7 @@ fn chunk(center: i64) -> impl Strategy<Value = TestChunk> {
 }
 
 /// Up to five series, each with its own host and some with a region.
-fn series(center: i64) -> impl Strategy<Value = Vec<TestSeries>> {
+pub fn series(center: i64) -> impl Strategy<Value = Vec<TestSeries>> {
     let region = select(vec![None, Some("af"), Some("eu")]);
     vec((region, vec(chunk(center), 0..7)), 0..6).prop_map(|series| {
         (0..)
@@ -96,7 +96,7 @@ fn operation() -> impl Strategy<Value = Operation> {
     ]
 }
 
-fn range(center: i64) -> impl Strategy<Value = (i64, i64)> {
+pub fn range(center: i64) -> impl Strategy<Value = (i64, i64)> {
     prop_oneof![
         4 => (-70_i64..70, -70_i64..70)
             .prop_map(move |(a, b)| (center + a.min(b), center + a.max(b))),
@@ -133,7 +133,7 @@ fn is_rate(operation: &Operation) -> bool {
 }
 
 /// Ranges to hide, relative to the start of a chunk. They are in order and don't overlap.
-fn hidden_parts() -> impl Strategy<Value = Vec<(i64, i64)>> {
+pub fn hidden_parts() -> impl Strategy<Value = Vec<(i64, i64)>> {
     let ranges = select(vec![
         vec![(-5, 1)],
         vec![(1, 1), (3, 5)],

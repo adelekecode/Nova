@@ -237,7 +237,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Read correctness while compaction is active
 - [ ] Automatic rollups such as 1 second → 1 minute → 1 hour
 - [ ] User-defined rollup functions and retention windows
-- [ ] Disk-space watermarks and emergency backpressure
+- [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
 - [ ] Administrative dry-run and explain commands
 

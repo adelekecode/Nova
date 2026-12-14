@@ -52,7 +52,7 @@ fn a_segment_appears_only_once_it_is_finished() {
     let mut writer = store.create_segment().unwrap();
     let series = sample();
     writer
-        .add_series(&series[0].0, series[0].1.concat())
+        .add_series(&Arc::new(series[0].0.clone()), series[0].1.concat())
         .unwrap();
     let temporary = format!("{FIRST}.tmp");
     assert_eq!(names(directory.path()), [&temporary[..], "MANIFEST"]);
@@ -153,7 +153,7 @@ fn an_existing_segment_is_never_replaced() {
     let mut store = SegmentStore::open(directory.path()).unwrap();
     let mut writer = store.create_segment().unwrap();
     writer
-        .add_series(&key("a", &[]), points(&[(1, 1.0)]))
+        .add_series(&Arc::new(key("a", &[])), points(&[(1, 1.0)]))
         .unwrap();
     fs::write(directory.path().join(FIRST), b"existing").unwrap();
 

@@ -165,7 +165,7 @@ pub fn live_segments(directory: &Path) -> Result<Vec<LiveSegment>, StorageError>
     let paths = store::live_paths(directory)?.into_iter();
     Ok(paths
         .map(|path| LiveSegment {
-            segment: store::open_live(path.clone()),
+            segment: store::open_live(path.clone(), Arc::new),
             path,
         })
         .collect())
@@ -287,7 +287,7 @@ fn lost_with(block: &SegmentBlock<'_>, error: StorageError) -> Result<DamagedBlo
 
 /// Returns whether the disk can't read what is asked for. That is how many of them, and filesystems with
 /// checksums, report damage. Other errors, such as too many open files, say nothing about the data.
-fn is_unreadable(error: &io::Error) -> bool {
+pub fn is_unreadable(error: &io::Error) -> bool {
     // `EIO`, and `ERROR_CRC` on Windows. The standard library has no name for them.
     error.raw_os_error() == Some(if cfg!(windows) { 23 } else { 5 })
 }
@@ -458,7 +458,7 @@ fn write_without(
                 continue;
             }
             if !has_points {
-                writer.start_series(series.key())?;
+                writer.start_series(series.shared_key())?;
                 has_points = true;
             }
             points += kept.len() as u64;
@@ -490,7 +490,7 @@ fn expect_intact(path: &Path, points: u64) -> Result<(), StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, path::Path};
+    use std::{io, path::Path, sync::Arc};
 
     use nova_compression::CodecError;
     use nova_types::{MetricName, Point};
@@ -504,7 +504,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let mut writer = store.create_segment().unwrap();
-        let key = MetricName::new("cpu").unwrap().into();
+        let key = Arc::new(MetricName::new("cpu").unwrap().into());
         writer.add_series(&key, [Point::new(1, 1.0)]).unwrap();
         let segment = writer.finish().unwrap();
         expect_intact(segment.path(), 1).unwrap();
@@ -516,7 +516,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let mut store = SegmentStore::open(directory.path()).unwrap();
         let mut writer = store.create_segment().unwrap();
-        let key = MetricName::new("cpu").unwrap().into();
+        let key = Arc::new(MetricName::new("cpu").unwrap().into());
         writer.add_series(&key, [Point::new(1, 1.0)]).unwrap();
         let segment = writer.finish().unwrap();
         let block = segment.get(&key).unwrap().blocks(0, 1).next().unwrap();

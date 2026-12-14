@@ -182,7 +182,7 @@ mod tests {
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME)).unwrap();
         let mut writer = store.create_segment().unwrap();
         let points = points.iter().map(|&(time, value)| Point::new(time, value));
-        writer.add_series(&cpu(), points).unwrap();
+        writer.add_series(&Arc::new(cpu()), points).unwrap();
         let segment = Arc::new(writer.finish().unwrap());
         store.commit(&[segment], 0).unwrap();
     }

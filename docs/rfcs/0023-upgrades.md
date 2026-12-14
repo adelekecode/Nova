@@ -1,0 +1,178 @@
+# RFC 0023: Upgrades and older files
+
+- Status: proposed. The [questions for the owner](#questions-for-the-owner) are at the end
+- Roadmap: Milestones 10 and 13 (issue N-38). Once the questions are answered, a policy has the promises, and a guide
+  has the steps for operators
+
+## Problem
+
+New versions of Nova change files. They read old ones, but nobody has promised for how long. If somebody goes back to
+the version before, it finds files that it doesn't know. Then it says "unsupported format version 2", which doesn't tell
+which Nova is needed.
+
+## Goals
+
+- Every later version opens the databases of every release that the policy covers. CI proves it with real files.
+- A version that is too old says which one is needed, and changes nothing.
+- All files can be brought to the newest format at once, so that old code can be removed some day.
+- Going back by one version is possible, or the release says before the upgrade that it isn't.
+
+## Non-goals
+
+- Changing files while the server is running. This happens by itself already, as segments are merged.
+- Going back by several versions, or after new features were used.
+
+## What happens today
+
+| File | Versions | An old one becomes new |
+| --- | --- | --- |
+| Segment | 1 | When it is merged or written again |
+| Manifest | 1, and 2 if files must exist | With the next change |
+| `RULES`, `DELETIONS`, `DESCRIPTIONS` | 1 each | With the next change |
+| Log | Kinds of records | It is replaced every million points |
+
+Every file has its version in the first 12 bytes with a checksum of its own, so "too new" and "damaged" are different
+from each other. The server doesn't start in both cases, and names the file.
+
+## Which version is needed
+
+A build can't know which later version can read a file. So the one that writes it leaves a note, the file `NEEDS` in the
+data directory:
+
+```text
+nova 0.3.0
+```
+
+1. Before a build writes the first file that earlier ones can't read, it writes the lowest version that can read it into
+   `NEEDS`, and synchronizes it.
+2. Each build looks at it before it opens the database. If the version is higher than its own, it stops:
+
+```text
+NEEDS_NEWER_VERSION This database needs Nova 0.3.0 or later, and this is 0.2.1. Nothing was changed.
+Install 0.3.0, or restore a backup from before the upgrade.
+```
+
+- **It is only a note.** If it is missing or unreadable, the build goes on and looks at the files, which protect
+  themselves as they do today.
+- It is text, so that people and scripts can read it without knowing a format.
+- It is in the first line, and everything after it is ignored. Later versions can add lines.
+- A backup has it as well, so `check-backup` can say the same.
+
+**Reading it has to be in the first release.** Otherwise that release, the one that most people would go back to, is the
+one that can't explain itself. This is about 60 lines.
+
+## `nova-server migrate`
+
+```bash
+nova-server migrate --data-dir ./nova-data
+```
+
+```text
+File          Version   Files   Size       To do
+segments      1         42      18.2 GiB   write again as version 2
+segments      2         7       3.1 GiB    nothing
+MANIFEST      2         1       4 KiB      nothing
+RULES         1         1       310 B      write again as version 2
+logs          -         2       80 MiB     move to segments
+
+Needs 4.1 GiB of free space at most, and 12 GiB are free. Nothing was changed. Add --apply to start.
+Afterwards, Nova 0.3.0 or later is needed.
+```
+
+It works on a database that no server has open, like `repair`, and only shows what it would do unless `--apply` is
+given.
+
+| Step with `--apply` | If it is interrupted |
+| --- | --- |
+| 1. Check all files. If one is damaged, stop and name `repair` | Nothing was changed |
+| 2. Write `NEEDS` | Earlier versions refuse the database from here on |
+| 3. Move the points in the logs to segments | The same as at any start |
+| 4. Write each old segment again, one after the other. One change of the manifest replaces it | Each is either old or new. The next run goes on with the rest |
+| 5. Write the small files again | The same |
+
+- **It uses the code that merges use** to write segments, and the code of `repair` to replace them. Nothing about it is
+  new except the choice of files.
+- **Points don't change.** Expired and deleted ones are left out, as always when a segment is written again. After each
+  segment, the number of points is compared, with those left out subtracted.
+- **Space:** one segment at a time, so as much as the largest, at most about 4 GiB. Below `min_free_disk_bytes`, it
+  stops.
+- **Nobody has to use it for an upgrade.** It is for the last version before support for an old format ends, and for
+  those who want the advantages of a new format at once.
+
+## Formats are read first and written later
+
+From version 1.0 on, a new format takes two releases:
+
+| Release | Reads | Writes |
+| --- | --- | --- |
+| 1.4 | Old and new | Old. New if the setting `file_formats = "newest"` is given |
+| 1.5 | Old and new | New |
+
+So from 1.5, everybody can go back to 1.4 with all data. Without this, going back means restoring a backup, and what was
+written since the upgrade is lost.
+
+The price is that improvements arrive one release later, and that each format needs a setting for a while. Before 1.0,
+this isn't worth it, because formats still change often.
+
+A feature that needs a new format anyway, such as the first rollup, is different: nobody is surprised if they can't go
+back after using it. The documentation of the feature says so, as that of `DELETE` does today.
+
+## Testing
+
+- **A database for each release.** When a release is made, its own program creates a small database in
+  `tests/databases/<version>`: two segments, logs, limits, a deletion, described series, and names with all kinds of
+  characters. Next to it is `expected.json` with everything that queries return. These files never change again.
+- **CI opens a copy of each** with the new build, compares all answers, writes to it, restarts, and compares again. Then
+  it does the same after `migrate --apply`.
+- **Going back:** CI lets the new build write to the database of the last release, and opens it with the program of that
+  release. It either works and has all points, or ends with `NEEDS_NEWER_VERSION`. The changelog must say which.
+- `migrate` is stopped at every step and started again. Losing power is simulated as for merges.
+- `NEEDS` with a higher, the same, and a lower version, empty, damaged, and with more lines.
+
+Today, `crates/storage/tests/golden` has one store with one segment. It stays, because it also proves the layout byte by
+byte.
+
+## Failure modes
+
+| What happens | Result |
+| --- | --- |
+| The new version doesn't start after an upgrade | Install the old one again. Opening a database doesn't change its formats until the first write that needs it, so this usually works. Otherwise, the message names the version |
+| The disk is full during `migrate` | It stops after the current file. The database can be opened |
+| `NEEDS` can't be written | The change that needs it fails, like any other change of a file |
+| Someone edits `NEEDS` to get around it | The files themselves refuse |
+
+## Alternatives
+
+- **The version in every file header.** It would have to be in files that exist already, and only helps once the right
+  one is read.
+- **`migrate` as part of the start.** With 100 GB, the server would be away for an hour without anyone having asked for
+  it.
+- **Converting back.** Each format would need a writer for the old one forever. Reading first and writing later gives
+  the same for one version, without extra code.
+
+## Questions for the owner
+
+**1. After an update, should people be able to go back without losing anything?**
+
+Someone updates on Monday. On Wednesday they find a problem and want the old version back. Meanwhile, sensors have
+written for two days.
+
+- **A:** They can go back, and everything is still there. For this, each improvement of the files arrives one version
+  later.
+- **B:** They restore the backup from Monday, and the two days are lost.
+
+I recommend B until version 1.0, because the files still change often, with a clear note in each release. From 1.0 on, I
+recommend A.
+
+**2. How old may a database be?**
+
+Someone finds a disk with Nova data from three years ago. Should today's Nova open it?
+
+I recommend: yes, every version opens the files of every release before it, without an end date. Reading old files is
+little code. If that ever changes, the last version that can do it has a command that converts everything, and the
+release says so a year ahead.
+
+**3. Should the note with the needed version be in the first release?**
+
+I recommend yes. Only the versions that know the note can explain themselves later, and the first one will be the one
+most people go back to.

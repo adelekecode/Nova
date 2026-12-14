@@ -11,7 +11,7 @@ use std::{
 use crate::{Explain, QueryError};
 
 /// How many points to process between looking at the clock and the cancellation.
-const POINTS_PER_CHECK: u32 = 4096;
+const POINTS_PER_CHECK: u64 = 4096;
 
 /// The most a single query may use. Exceeding any limit fails the query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,7 +89,7 @@ pub struct Budget<'a> {
     clock: &'a dyn Clock,
     cancellation: &'a Cancellation,
     started: Instant,
-    points_until_check: u32,
+    points_until_check: u64,
     memory_bytes: u64,
     pub explain: Explain,
 }
@@ -121,12 +121,17 @@ impl<'a> Budget<'a> {
 
     /// Counts a processed point, running [`Budget::check`] every so often.
     pub fn tick(&mut self) -> Result<(), QueryError> {
-        self.points_until_check -= 1;
-        if self.points_until_check == 0 {
-            self.points_until_check = POINTS_PER_CHECK;
-            self.check()?;
+        self.work(1)
+    }
+
+    /// Like [`Budget::tick`], for many points or values at once.
+    pub fn work(&mut self, values: u64) -> Result<(), QueryError> {
+        if values < self.points_until_check {
+            self.points_until_check -= values;
+            return Ok(());
         }
-        Ok(())
+        self.points_until_check = POINTS_PER_CHECK;
+        self.check()
     }
 
     /// Accounts for a chunk that is about to be read.
@@ -143,11 +148,17 @@ impl<'a> Budget<'a> {
 
     /// Accounts for a point that is about to be added to the result.
     pub fn return_point(&mut self) -> Result<(), QueryError> {
+        self.return_points(1)
+    }
+
+    /// Accounts for points that are about to be added to the result.
+    pub fn return_points(&mut self, count: u64) -> Result<(), QueryError> {
         let limit = self.limits.max_result_points;
-        if self.explain.points_returned >= limit {
+        let total = self.explain.points_returned.saturating_add(count);
+        if total > limit {
             return Err(QueryError::ResultLimit(limit));
         }
-        self.explain.points_returned += 1;
+        self.explain.points_returned = total;
         Ok(())
     }
 

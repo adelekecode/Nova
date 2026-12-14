@@ -16,6 +16,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
+| `backup` | The list of files in a backup is read exactly as it was stored, or not at all, and names no file outside of the backup |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
 | `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
@@ -84,6 +85,7 @@ These files build formats by hand, and have to change when the format does:
 | Log | `write_log` in `src/lib.rs` |
 | Segments and the manifest | `crates/storage/tests/storage/layout.rs`, shared with the tests there |
 | Retention rules | `fuzz_targets/rules.rs` |
+| The list of files in a backup | `fuzz_targets/backup.rs` |
 | Descriptions of series | `fuzz_targets/descriptions.rs` |
 | Deletions | `fuzz_targets/deletions.rs` |
 | Index snapshots | `fuzz_targets/index_snapshot.rs` |

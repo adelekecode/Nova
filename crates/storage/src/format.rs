@@ -57,6 +57,11 @@ impl<'a> ByteReader<'a> {
         self.0.is_empty()
     }
 
+    /// Returns how many bytes are left.
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
         let (taken, rest) = self.0.split_at_checked(len).ok_or(ENDS_EARLY)?;
         self.0 = rest;

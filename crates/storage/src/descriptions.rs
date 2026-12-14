@@ -22,7 +22,7 @@ use crate::{
     format::{self, ByteReader, HEADER_BYTES},
 };
 
-const FILE_NAME: &str = "DESCRIPTIONS";
+pub const FILE_NAME: &str = "DESCRIPTIONS";
 const MAGIC: [u8; 4] = *b"NVDS";
 const VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 8;

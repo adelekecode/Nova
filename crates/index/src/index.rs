@@ -120,6 +120,17 @@ impl SeriesIndex {
         Ok(id)
     }
 
+    /// Returns a series in the form that the index keeps, creating it if it does not exist. Whoever keeps it as well
+    /// only needs the memory of a pointer for it.
+    ///
+    /// This ignores the limits, since it is meant for series that were accepted before.
+    pub fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
+        if let Some((known, _)) = self.ids.get_key_value(&key) {
+            return Arc::clone(known);
+        }
+        self.insert(SeriesId(self.next_id), key)
+    }
+
     /// Returns the identifier of a series.
     #[must_use]
     pub fn id(&self, key: &SeriesKey) -> Option<SeriesId> {
@@ -197,7 +208,7 @@ impl SeriesIndex {
     }
 
     /// Adds a series that does not exist yet, under an identifier no lower than `next_id`.
-    pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) {
+    pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) -> Arc<SeriesKey> {
         self.content_bytes += self.growth_bytes(&key);
         let postings = self.metrics.entry(key.metric.clone()).or_default();
         postings.push(id);
@@ -210,9 +221,10 @@ impl SeriesIndex {
         }
         let key = Arc::new(key);
         self.ids.insert(Arc::clone(&key), id);
-        self.keys.insert(id, key);
+        self.keys.insert(id, Arc::clone(&key));
         // Cannot overflow in practice: snapshots with extreme identifiers are rejected.
         self.next_id = id.0 + 1;
+        key
     }
 
     fn check_limits(&self, key: &SeriesKey) -> Result<(), IndexError> {
@@ -286,6 +298,8 @@ impl Label {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nova_types::{LabelSet, MetricName, SeriesKey};
 
     use super::{IndexLimits, MIN_TOMBSTONES, SeriesIndex};
@@ -330,6 +344,33 @@ mod tests {
         for capacity in [index.ids.capacity(), index.keys.capacity()] {
             assert!((100..1000).contains(&capacity), "{capacity}");
         }
+    }
+
+    #[test]
+    fn a_shared_series_is_the_one_in_the_index() {
+        // As for everything that was accepted before, the limits don't matter.
+        let mut index = SeriesIndex::new(IndexLimits {
+            series: 1,
+            ..IndexLimits::default()
+        });
+        let known = index.get_or_create(&key(0)).unwrap();
+        let shared = [
+            index.share(key(0)),
+            index.share(key(1)),
+            index.share(key(1)),
+        ];
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.id(&key(0)), Some(known));
+        for (shared, number) in shared.iter().zip([0, 1, 1]) {
+            let id = index.id(&key(number)).unwrap();
+            assert!(Arc::ptr_eq(shared, &index.shared_key(id).unwrap()));
+            assert_eq!(**shared, key(number));
+        }
+        let mut other = SeriesIndex::new(IndexLimits::default());
+        for number in 0..2 {
+            other.get_or_create(&key(number)).unwrap();
+        }
+        assert_eq!(index.approximate_bytes(), other.approximate_bytes());
     }
 
     #[test]

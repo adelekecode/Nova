@@ -1,6 +1,6 @@
 //! Writing immutable segment files.
 
-use std::{mem, path::PathBuf};
+use std::{mem, path::PathBuf, sync::Arc};
 
 use nova_compression::{encode_timestamps, encode_values};
 use nova_types::{Point, SeriesKey};
@@ -22,8 +22,8 @@ pub struct SegmentWriter {
     file: UnpublishedFile,
     offset: u64,
     index: Vec<u8>,
-    /// The series being written, or the last one that was.
-    last_key: Option<SeriesKey>,
+    /// The series in the index, and the one being written.
+    keys: Vec<Arc<SeriesKey>>,
     /// The blocks of the series being written, and the points that are not in a block yet.
     blocks: Vec<BlockEntry>,
     timestamps: Vec<i64>,
@@ -41,7 +41,7 @@ impl SegmentWriter {
             file,
             offset: HEADER_BYTES as u64,
             index: Vec::new(),
-            last_key: None,
+            keys: Vec::new(),
             blocks: Vec::new(),
             timestamps: Vec::new(),
             values: Vec::new(),
@@ -53,7 +53,7 @@ impl SegmentWriter {
     /// Adds a series and all of its points.
     ///
     /// Series must be added in ascending key order, each with at least one point and with strictly
-    /// ascending timestamps.
+    /// ascending timestamps. The finished segment shares the key instead of having a copy.
     ///
     /// # Errors
     ///
@@ -61,7 +61,7 @@ impl SegmentWriter {
     /// another error if writing fails. The segment is then incomplete and can only be dropped.
     pub fn add_series(
         &mut self,
-        key: &SeriesKey,
+        key: &Arc<SeriesKey>,
         points: impl IntoIterator<Item = Point>,
     ) -> Result<(), StorageError> {
         self.start_series(key)?;
@@ -71,16 +71,16 @@ impl SegmentWriter {
 
     /// Starts a series. Its points follow in any number of [`SegmentWriter::add_points`] calls, and
     /// [`SegmentWriter::end_series`] completes it.
-    pub(crate) fn start_series(&mut self, key: &SeriesKey) -> Result<(), StorageError> {
+    pub(crate) fn start_series(&mut self, key: &Arc<SeriesKey>) -> Result<(), StorageError> {
         self.check_complete()?;
         self.incomplete = true;
 
-        if self.last_key.as_ref().is_some_and(|last| last >= key) {
+        if self.keys.last().is_some_and(|last| last >= key) {
             return Err(StorageError::InvalidInput(
                 "series must be in ascending key order",
             ));
         }
-        self.last_key = Some(key.clone());
+        self.keys.push(Arc::clone(key));
         self.last_timestamp = None;
         Ok(())
     }
@@ -110,12 +110,13 @@ impl SegmentWriter {
             self.write_block()?;
         }
         let blocks = mem::take(&mut self.blocks);
-        let key = self.last_key.take().filter(|_| !blocks.is_empty());
-        let key = key.ok_or(StorageError::InvalidInput("a series must have points"))?;
+        let key = self.keys.last().filter(|_| !blocks.is_empty());
+        let key = key
+            .map(Arc::clone)
+            .ok_or(StorageError::InvalidInput("a series must have points"))?;
         let series = SeriesEntry { key, blocks };
         index::encode_series(&mut self.index, &series)
             .ok_or(StorageError::InvalidInput("a series is too large to index"))?;
-        self.last_key = Some(series.key);
         self.incomplete = false;
         Ok(())
     }
@@ -146,7 +147,12 @@ impl SegmentWriter {
             return Err(StorageError::InvalidInput("the segment already exists"));
         }
         self.file.publish()?;
-        Segment::open(path)
+        // What was written is read back, so these are the same keys in the same order.
+        let mut keys = self.keys.into_iter();
+        Segment::open_sharing(path, |found| {
+            let key = keys.next().filter(|key| **key == found);
+            key.unwrap_or_else(|| Arc::new(found))
+        })
     }
 
     fn check_complete(&self) -> Result<(), StorageError> {

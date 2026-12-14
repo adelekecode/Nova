@@ -1,0 +1,713 @@
+# RFC 0021: Replication
+
+- Status: proposed. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
+  which the owner hasn't confirmed yet. The [questions](#questions-for-the-owner) are at the end
+- Roadmap: Milestone 11 (issues N-41 to N-44)
+
+## Problem
+
+A database lives on one machine. If that machine is lost, so is everything since the last backup, and nobody can write
+or read until a new one is set up. Queries can't be spread over several machines either.
+
+## Goals
+
+- A second server, the **replica**, gets a full copy of the first, the **primary**, and then follows it.
+- Writes on the primary never wait for a replica, however slow it is.
+- After any interruption, both hold the same points again. A short one only transfers what was missed.
+- Replicas answer queries, and everyone can see how current they are.
+- An operator can make a replica the new primary. A primary that learns that it was replaced refuses writes for good.
+- What the old primary had confirmed and the new one lacks is kept in a file and reported, never dropped silently.
+- Databases without replication don't change in any way.
+
+## Non-goals
+
+- Switching over without a person. N-45 designs that, and can build on the numbers here.
+- Several servers that accept writes for the same data, and dividing data among servers.
+- Replicas of replicas. A replica refuses to be followed, and names its primary.
+- Waiting for replicas before a write is confirmed. The protocol reports what each replica has, so a command for it can
+  come later, like `WAIT` in Redis.
+
+## In short
+
+```text
+ clients ──writes──▶ primary ──changes, in order──▶ replica ◀──queries── clients
+                      own log                        own log
+                      own segments                   own segments
+```
+
+1. Every confirmed change has a number: each write or batch, each deletion, each change of a rule, each series that is
+   created.
+2. The primary sends what its log has, in the same order, once it is on its own disk.
+3. The replica puts it in a log of its own and carries it out as if a client had sent it. From there, it is an ordinary
+   Nova: it fills its own segments, merges them, and can be backed up.
+4. A new replica, or one that was away for too long, first gets a copy made like a [backup](0020-backup-and-restore.md).
+
+**Files are never compared between servers.** Two servers have the same points and different files, because each merges
+when it suits it. Only numbers of changes mean the same on both.
+
+## Part 1: The stream (N-41)
+
+### Positions
+
+A **position** is the number of changes since the stream began. It is a `u64` that goes up by one for each:
+
+| Change | Comes from |
+| --- | --- |
+| One write, or one batch as a whole | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, HTTP, Prometheus, rollups |
+| A deletion | `DELETE` |
+| A limit was set or removed | `RETENTION SET`, `RETENTION REMOVE` |
+| A series was created, with its labels and limit | `TS.CREATE`, and `TS.ADD` for a new key |
+| A rollup was set or removed, or its frozen time rose | `ROLLUP`, once [RFC 0019](0019-rollups.md) is built |
+
+A batch is one change, so a replica has all of it or nothing.
+
+The number of a log and the place in it wouldn't do as a position. Both differ between servers, so they would mean
+nothing after a replica was promoted.
+
+### Streams and terms
+
+Two things make sure that nobody mixes up positions:
+
+- **The stream** has a random ID of 16 bytes. It is made when replication is first turned on. Servers with different IDs
+  never exchange changes.
+- **A term** is the time during which one server was the primary. It has a number that rises by one with each promotion,
+  a random ID of 16 bytes, and the position at which it began.
+
+Every server keeps the list of all terms. It answers the most important question, whether one server has everything that
+another has, without comparing any data:
+
+| Term | Began at position | |
+| ---: | ---: | --- |
+| 1 | 0 | Server A |
+| 2 | 48,210 | Server B was promoted |
+
+If A comes back at position 48,200 of term 1, it simply lacks 10 changes. If it comes back at 48,215 of term 1, then it
+has 5 changes that B never saw. Its position is past the beginning of the next term, so the two histories have split.
+
+The random ID of a term matters if two replicas are promoted at about the same time. Both then have a term 2, but not
+the same one.
+
+### In the log
+
+The log already has every write in the right order. With replication turned on, it gets two new kinds of records. They
+use the markers of [RFC 0003](0003-labels.md), which are assigned when this is built, because other work adds kinds as
+well.
+
+**Start of a log.** This is the first record of each log, and doesn't count as a change:
+
+| Size | Field |
+| ---: | --- |
+| 2 | Marker |
+| 16 | ID of the stream |
+| 8 | Number of the term, `u64` |
+| 16 | ID of the term |
+| 8 | Position before the first change of this log, `u64` |
+
+So the position of every change follows from its place in the log, and ordinary writes don't get any longer. A log
+belongs to exactly one term. When a term begins, so does a log.
+
+**A change that isn't a write:**
+
+| Size | Field |
+| ---: | --- |
+| 2 | Marker |
+| 1 | Kind: 1 deletion, 2 limit set, 3 limit removed, 4 series created |
+| 1 | 1 if it goes on in the next record, otherwise 0 |
+| | The fields of the kind, or a part of them |
+
+| Kind | Fields |
+| ---: | --- |
+| 1 | When it was accepted, first and last timestamp (`i64` each), 0 for a series or 1 for a selector, and its text |
+| 2 | The limit in milliseconds as a `u64`, where 0 means forever, and the selector |
+| 3 | The selector |
+| 4 | The series, whether it has a limit and which, the number of labels, and the name and value of each |
+
+Every text has its length before it, as a `u32`. Integers are little-endian, as everywhere.
+
+A command can have 256 KiB and a record of the log only 16 KiB. So one change can take several records, which are
+written together. It counts once, with the last of them. If a crash leaves only some, all of them are cut off as one
+unfinished write.
+
+### Two places for one change
+
+Deletions and limits are already stored in `DELETIONS` and `RULES`, and described series in `DESCRIPTIONS`. Now the log
+has them too. A crash can come between the two, and then a replica could have a deletion that the primary lacks, or the
+other way around. So there is a fixed order, in which **the log decides**:
+
+| Step | Crash or failure after it |
+| --- | --- |
+| 1. The record is durable in the log | The next start finds it as the last record, and carries out the command |
+| 2. The file is replaced | Both have it |
+| 3. The client gets its answer | Done |
+
+- **Deletions and limits** keep the log locked during steps 1 and 2, as deletions do today. So only the last record of
+  the last log can ever lack its counterpart. Writes wait for that long, about 20 ms for each of these rare commands.
+- **If step 2 fails,** the file is first put back as it was, then the record is removed from the log. Until both worked,
+  writes are refused with `IO`. Otherwise a later write could come after a change of which nobody knows whether it
+  counts.
+- **Series that are created** don't lock the log, because thousands can arrive at once. This is safe, because
+  descriptions are only ever added. At the start, all that the logs have and the file lacks are added.
+
+A deletion also starts a new log ([RFC 0013](0013-deleting-points.md#accepting-a-deletion)). Its record comes right
+after the start of that log, so on both servers it applies to exactly the writes before it.
+
+### What may be sent
+
+**Only changes that are confirmed and on the primary's disk.** After each group of writes, the engine publishes how far
+the log is durable. Whoever reads the log for a replica never looks past that mark.
+
+- A write that failed and was rolled back was never before the mark.
+- With the durability `unsafe`, the mark moves with each synchronization, so at least every `max_unsynced_ms`. Without
+  this rule, a primary that loses power could forget changes that a replica has, and then give their numbers to other
+  ones.
+- If a synchronization fails with `unsafe`, the log may lack writes that were confirmed ([RFC
+  0007](0007-durability-modes.md#when-a-synchronization-fails)). Nova then saves them from memory to a segment, where
+  they have no positions anymore. Replicas need a new copy after that. It only happens when a disk is failing.
+
+Reading happens in a task of its own for each replica, from the file. It never locks the log, and the writer never waits
+for it.
+
+### Keeping logs
+
+Today, a log is deleted as soon as its points are in segments. A replica that was away needs it for longer. So a log
+that isn't needed anymore moves to the directory `replication` and stays there until the logs in it are larger than
+`replication_log_bytes`.
+
+- **The default is 4 GiB, but at most 10% of the disk.** With 10,000 points per second in batches and about 50 bytes for
+  each, that is more than two hours.
+- **They are the first to go when space is short.** Below `warn_free_disk_bytes`, the oldest are deleted until there is
+  enough again. Writes are never refused because of them.
+- Replicas keep them too. After a promotion, the other replicas can go on with the new primary without a new copy.
+- Moving is a rename, so it costs nothing. In the data directory itself, everything looks as if the log had been
+  deleted.
+
+While a [copy](#the-copy) is being made, the logs since its beginning are kept beyond this limit, down to
+`warn_free_disk_bytes`. Otherwise, a primary that writes faster than it copies would begin again and again.
+
+### The file `REPLICATION`
+
+| Part | Contents |
+| --- | --- |
+| Header, 12 bytes | `NVRP`, the version 1, and the checksum of both, as in [RFC 0001](0001-segment-storage.md#conventions) |
+| 1 | Role: 0 off, 1 primary, 2 replica, 3 handing over, 4 replaced, 5 installing a copy |
+| 1 | 1 if a replica was connected since the last start, otherwise 0 |
+| 16 | ID of this server, random |
+| 16 | ID of the stream |
+| 4 and variable | Address of the primary, or of the successor, as text. Empty if there is none |
+| 4 | Number of terms, `u32` |
+| 8, 16, 8 | For each: number, ID, and the position at which it began |
+| 4 | CRC-32 of everything after the header |
+
+It is replaced like the manifest. **The manifest says that it must exist,** as for `RULES`. Without it, a replica would
+take itself for an ordinary server and accept writes.
+
+### The protocol
+
+A replica connects to the usual address of the primary, encrypted if that is set up, and logs in like any client. Then
+it sends one line:
+
+```text
+REPLICATE <lowest version> <highest version>
+```
+
+| Answer | Meaning |
+| --- | --- |
+| `OK <version> <version of Nova>` | From now on, both sides send messages as below, in the highest version that both know |
+| `ERR REPLICATION_VERSION …` | They have none in common. The text names the versions of both, and which server to upgrade |
+| `ERR REPLICATION_OFF …` | The setting `replication` isn't on |
+| `ERR NOT_PRIMARY …` | It is a replica itself or was replaced. The text names the address to use |
+| `ERR TOO_MANY_REPLICAS …` | There are 8 already |
+
+Each message has a length (`u32`, at most 1 MiB), a kind (1 byte), its contents, and the CRC-32 of all that.
+
+| Kind | From | Contents |
+| --- | --- | --- |
+| 1 `HELLO` | Replica | Its ID and name, the ID of the stream or zeros, the term and position of its last change, the CRC-32 of that change, and the highest kind of record that it understands |
+| 2 `CONFIRM` | Replica | The position up to which everything is on its disk. After each synchronization, at least every second |
+| 3 `HAVE` | Replica | Which segments of an interrupted copy it has already |
+| 4 `TAKE_OVER` | Replica | [It is about to be promoted](#part-4-promoting-a-replica-n-44) |
+| 5 `REPLACED` | Replica | It was promoted, with its list of terms |
+| 10 `CONTINUE` | Primary | The list of terms, and the position after which changes follow |
+| 11 `COPY` | Primary | A copy follows instead: its position, and path, length, and checksum of every file |
+| 12 `DATA` | Primary | Number of the file, position in it, and at most 64 KiB |
+| 13 `COPIED` | Primary | All files were sent, and the position from which on [queries are allowed](#the-copy) |
+| 14 `CHANGES` | Primary | The position before the first one, their number, and the records as in the log |
+| 15 `STATE` | Primary | Every second: its clock, its position, the position of the last change of a limit, and its default limit |
+| 16 `LAST` | Primary | It accepts no more writes, and its last position |
+| 17 `REFUSED` | Primary | A code and a text for people |
+
+After `HELLO`, the primary decides:
+
+| The replica's last change | Answer |
+| --- | --- |
+| Is in the primary's history, and the logs after it are still there | `CONTINUE` |
+| Is in the history, but the logs after it are gone | `COPY` |
+| There is none, because the replica is new | `COPY` |
+| Lies past the end of its term | `REFUSED` with `DIVERGED`. [What happens then](#an-old-primary-comes-back) |
+| Has the right position, but another checksum | `REFUSED` with `DIVERGED`. This can only happen if someone copied a data directory or changed one by hand |
+| Belongs to another stream | `REFUSED` with `OTHER_STREAM` |
+
+The primary sends nothing for 10 seconds, or the replica confirms nothing for 30: the connection is closed. The replica
+tries again after one second, and after at most 10.
+
+### Servers with different versions
+
+**Upgrade the replicas first, then the primary.** A replica of version 0.5 can follow a primary of 0.4. The other way
+around, the primary could send a kind of record that the replica doesn't know. So the replica says which ones it knows,
+and the primary refuses it at once if it may use others, and not days later when the first one comes.
+
+The promise, from the first release with replication on: a replica can follow a primary of the same or the previous
+minor version. With that, an upgrade needs no more than the seconds of a [planned
+promotion](#planned-the-primary-is-reachable).
+
+## Part 2: Copying and following (N-42)
+
+### Setting it up
+
+On the primary:
+
+```toml
+replication = true
+```
+
+On the replica, with an empty data directory:
+
+```toml
+replica_of = "10.0.0.5:7422"
+primary_password_file = "/etc/nova/primary-password"
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `replication` | Give changes positions, keep logs, and let replicas connect. Off by default |
+| `replication_log_bytes` | [How much to keep](#keeping-logs) for replicas that were away |
+| `replica_of` | Address of the primary. **It only counts for an empty data directory** |
+| `replica_name` | How the primary shows this replica. The name of the machine by default |
+| `primary_password_file`, `primary_user`, `primary_tls`, `primary_tls_ca` | How to log in to the primary, as for `nova-cli` |
+| `max_replica_lag_ms` | How far behind a replica can be and still count as [ready](#how-far-behind). No limit by default |
+| `min_replicas` | With how few replicas the primary still [accepts writes](#what-cant-be-prevented). 0 by default |
+| `primary_allow_unencrypted` | [Connect without encryption](#security) to another machine. Off by default |
+
+**After the first start, the stored role counts, and not the setting.** Think of a replica that was promoted at night.
+If its configuration still says `replica_of`, the next restart must not turn it back and throw away everything since.
+The server logs a warning if the two differ.
+
+| Command | What it does |
+| --- | --- |
+| `REPLICA` | Shows the role, the positions, and each replica with its distance |
+| `REPLICA OF <address>` | Follow another primary of the same stream |
+| `REPLICA COPY DISCARD` | Delete the own data and get a [new copy](#the-copy). Only for a replica that has no room for both |
+| `REPLICA PROMOTE` | [Become the primary](#part-4-promoting-a-replica-n-44) |
+
+`REPLICA OF` never replaces data of another stream. If the directory has any, the answer is `NOT_EMPTY`. In Redis, the
+same command empties the server, which has cost people their data.
+
+All of them need the right `admin`. `REPLICATE` needs a right of its own, `replicate`, because a replica reads
+everything. With only one password, everyone who is logged in has both.
+
+### The copy
+
+It uses the first four steps of a [backup](0020-backup-and-restore.md#what-is-copied): start a new log, wait until
+everything before it is in segments, note all files at one moment, and copy them while writes go on. Only the last step
+differs, as the files go to the replica and not to a disk. The rules for a full disk, for damaged blocks, and for memory
+are the same.
+
+- **The position of the copy** is the one at the start of the log that the copy ends before. The stream goes on from
+  there.
+- **`RULES`, `DELETIONS`, and `DESCRIPTIONS` can be a little newer than that.** The stream then brings the same changes
+  again, which does no harm: setting a limit or deleting a range twice has the same result as once. Until it has all of
+  them, the replica answers no queries, because it would show a mixture of two moments.
+- **Numbers are adapted as in a restore.** A deletion holds for logs and segments before certain numbers, so the
+  replica's first log and segments get [higher ones](0020-backup-and-restore.md#restoring).
+- **A copy that was interrupted** goes on with the segments that are still missing. The replica says which it has. The
+  primary compares their lengths and the checksums of their indexes.
+
+The files first go to the directory `incoming`. Once all are there and durable, `REPLICATION` gets the role
+"installing", the old files are replaced, and the role changes to "replica". After a crash, the next start does these
+steps again.
+
+**A replica keeps its old data until the new copy is complete.** So for a while it needs room for both. If there isn't
+enough, it stops, says how much is missing, and keeps answering queries with what it has. `REPLICA COPY DISCARD` deletes
+the old data first, if someone decides that. If the primary broke during the copy, nothing would be left otherwise.
+
+### Following
+
+The replica takes the changes that have arrived, writes them to its own log, synchronizes once, carries them out, and
+confirms. This is the same code as for writes of clients, so a crash at any step leaves complete changes, and the start
+of its log says which was the last.
+
+**It never skips a change.** If it can't carry one out, it stops there, goes on answering queries, and tries again:
+
+| Reason | What to do |
+| --- | --- |
+| Its disk is full | Make room. It catches up by itself |
+| Its memory is full | It waits, as writes do |
+| `max_series` or another limit is lower than on the primary | Raise it. The message names the setting |
+
+The limits for how fast clients may create series don't apply to it.
+
+### Expired points
+
+Each server removes expired points by itself. One thing must not happen: **a replica deletes points that the primary
+still has.** That would be possible if limits change while it is cut off:
+
+> At 12:00, someone sets a limit of one day for `cpu` by mistake, and then the connection breaks. At 12:05, they set it
+> back to forever. The primary has deleted nothing, because it waits 10 minutes after every change. The replica doesn't
+> know that, and would delete everything at 12:10.
+
+So a replica uses two clocks:
+
+- **For hiding** expired points in answers, its own clock, as today. This can always be undone.
+- **For deleting** them, the time that the primary sent last with `STATE`, and only if it has the last change of a limit
+  by then. If the connection breaks, this time stands still, and nothing is deleted.
+
+The wait of `expiry_delay_ms` after a change counts by that time too, and begins again after each connection. This also
+works if the disk of the replica is full: `STATE` still arrives, so expiry can make room.
+
+**What can differ:** after a limit was raised, points that had already expired may be visible on one server and gone
+from the other. It is the same on a single server today, where it depends on what has been removed already. Points that
+haven't expired are always the same.
+
+The **default limit** is a setting, and isn't stored in the database. The primary sends it, and the replica uses it as
+long as it is a replica.
+
+**After a promotion,** planned or with `FORCE`, the new primary deletes by its own clock and its own default limit. Both
+can be wrong without anyone having noticed, because neither counted until then. So:
+
+- **The wait of `expiry_delay_ms` begins again at the promotion,** as after a change of a limit or of the clock. Nothing
+  is deleted for 10 minutes by default. With 0, there is no such wait, as today.
+- **After the wait, the clock still can't do everything.** For deleting, "now" is never later than the newest point
+  ([RFC 0008](0008-data-expiry.md#when-points-are-deleted)). A clock that is a year ahead hides nearly everything, which
+  is noticed at once. But it deletes only what is too old compared with the newest point. This protection ends once a
+  point with a wrong time is written, for example by `TS.ADD` with `*`. So the clock has to be corrected within the
+  wait.
+- **The replica says it before.** It compares its clock with the one that the primary sent last, plus the time since
+  then by a clock that can't be set. If they differ by more than a minute, or the default limits differ, then `/status`
+  and `REPLICA` show it all the time, and so does the answer to `REPLICA PROMOTE`.
+- If the replica was restarted and hasn't reached the primary since, it has nothing to compare with. The answer says
+  that too.
+
+### Rollups
+
+Only the primary calculates them. Their values arrive as ordinary writes.
+
+A replica may not delete points of which a later primary would still need values. The primary sends the [frozen
+time](0019-rollups.md#which-points-can-expire) of each rollup before it deletes anything, and the replica only deletes
+points before it. When it is promoted, it calculates all periods after the frozen time again. This costs one pass over
+these points. It can't go wrong, because a value is always calculated from the whole period and written over the old
+one.
+
+## Part 3: Reading from replicas (N-43)
+
+### What a client sees
+
+| Statement | |
+| --- | --- |
+| A replica shows the primary as it was at one position: every change before it, and none after | Always |
+| A batch is there completely or not at all | Always |
+| Points that were confirmed are on the replica too | Not at once. Usually in less than a second |
+| Someone who just wrote a point finds it on a replica | **Not guaranteed.** Ask the primary for that |
+| Two queries one after the other, on different replicas | The second can show an earlier state |
+| A deleted point is gone | Once the deletion has arrived there |
+| Expired points are hidden | By the clock of the replica, also while it is cut off |
+
+Writes, `DELETE`, `RETENTION SET`, and `TS.CREATE` are refused:
+
+```text
+ERR READ_ONLY this server is a replica; write to 10.0.0.5:7422
+```
+
+Redis clients get `READONLY` as the first word, which some of them know.
+
+### How far behind
+
+The distance in changes is simple. The distance in seconds isn't, because it has to be right while nothing is written.
+So the primary sends its clock and its position every second, and the replica remembers when it reached which position:
+
+> Seconds behind = the last clock of the primary, minus the newest one whose position the replica has reached, plus the
+> time since the last message.
+
+It is 0 or 1 if nothing is written, grows while the replica is slow, and also grows while the connection is broken. Only
+the clock of the primary is compared with itself, so a wrong clock on the replica changes nothing.
+
+| Metric | On | Meaning |
+| --- | --- | --- |
+| `nova_replication_role` | Both | 1 for the label `role` that applies: `primary`, `replica`, `replaced` |
+| `nova_replication_position` | Both | The last change that is on the disk |
+| `nova_replicas` | Primary | Replicas that are connected |
+| `nova_replica_lag_changes`, `nova_replica_lag_seconds` | Both | The distance. On the primary, with the label `replica`, of which there are at most 8 |
+| `nova_replication_log_bytes` | Both | Logs that are only kept for replicas |
+| `nova_replication_copies_total` | Replica | Full copies. If it rises often, `replication_log_bytes` is too small |
+| `nova_failing{task="replication"}` | Replica | Not connected, or can't go on. `/status` says why |
+
+`/ready` is 503 until the first copy is complete. With the setting `max_replica_lag_ms`, it is also 503 while the
+replica is further behind than that, so a load balancer takes it out. Queries are still answered then, because a person
+who asks directly may prefer old data to none.
+
+## Part 4: Promoting a replica (N-44)
+
+### Planned: the primary is reachable
+
+For example before an upgrade. **Nothing is lost.** On the replica:
+
+```text
+REPLICA PROMOTE
+```
+
+| Step | Server | What happens |
+| ---: | --- | --- |
+| 1 | Replica | Sends `TAKE_OVER` |
+| 2 | Primary | Refuses new writes, finishes those that wait, and stores the role "handing over" |
+| 3 | Primary | Sends its last position |
+| 4 | Replica | Carries out everything up to there |
+| 5 | Replica | Stores the next term with itself as primary. **From here on, it has been promoted** |
+| 6 | Replica | Starts a new log, accepts writes, and answers `OK` |
+| 7 | Primary | Gets `REPLACED`, and stores the role "replaced" |
+
+If step 4 takes longer than 30 seconds, the replica gives up and tells the primary, which accepts writes again.
+
+**If the connection breaks after step 3,** the old primary can't know whether step 5 happened. It then stays closed for
+writes, also after a restart, until it hears from the other or an operator decides. A server that refuses writes is
+noticed at once. Two that accept them may not be noticed for days.
+
+### Unplanned: the primary is gone
+
+`REPLICA PROMOTE` is refused then, and says what is known:
+
+```text
+ERR PRIMARY_UNREACHABLE 10.0.0.5:7422 doesn't answer. This replica has everything up to 14:03:07, 4 seconds
+before the last contact. Make sure that the old server is off, then use REPLICA PROMOTE FORCE
+```
+
+`REPLICA PROMOTE FORCE` does only steps 5 and 6. With several replicas, take the one with the highest position, which
+`REPLICA` shows. A replica whose copy isn't complete can never be promoted.
+
+### What can be lost
+
+| Durability of the primary | A planned promotion | An unplanned one |
+| --- | --- | --- |
+| `always`, `group` | Nothing | What was confirmed and hadn't arrived: usually below one second, or as much as `nova_replica_lag_seconds` showed |
+| `unsafe` | Nothing | The same, and up to `max_unsynced_ms` more |
+
+If the disk of the old server still works, nothing of it is lost for good, see below.
+
+### How the old primary finds out
+
+The new primary remembers the address of the old one and calls it every second until it has answered. So an old server
+that is turned on again learns of its successor within about a second. It stores that, and from then on, it refuses
+writes with `REPLACED` and the new address, also after a restart.
+
+**It doesn't accept writes in that second either.** A primary that had a replica before it stopped waits at its start
+until a replica or a successor has called, for at most 5 seconds. Queries are answered meanwhile. If nobody calls, it
+goes on, and doesn't wait the next time.
+
+**A server that hears of any term with the same or a higher number that isn't its own refuses writes.** If two replicas
+were promoted at the same time, both stop as soon as one hears of the other, until an operator promotes one of them
+again.
+
+**Only another server of the same stream can tell it that.** Otherwise anyone who can log in could stop a primary with a
+made-up term. A server takes terms only from these connections:
+
+| Connection | What has to be true first |
+| --- | --- |
+| Another server called, and sent `REPLICATE` | It logged in with the right `replicate`, and its `HELLO` or `REPLACED` has the ID of this stream |
+| This server called another one | The address is the one in `replica_of`, in `REPLICA OF`, or of the primary that it followed. The answer has the ID of this stream |
+
+- Everything else is refused and changes nothing: with `NOPERM` without the right, and with `OTHER_STREAM` for another
+  stream. No other command has a term in it, and neither has an answer to a client that this server would read.
+- The ID of the stream is random, and only those with the right `admin` or `replicate` can see it.
+- The list of terms has to agree with its own up to the point where the two split. A number that is more than 1,000
+  higher than its own is refused as damaged, so that there is always a higher one for the next promotion.
+- The log names the address and the user that the term came from. `REPLICA PROMOTE FORCE` on the server that was stopped
+  makes it the primary again.
+
+**With only one password,** everyone who is logged in has the right `replicate`, as every other right. They could also
+delete everything. To keep programs from that, give them [users of their own](0010-passwords-and-encryption.md#rights).
+
+### What can't be prevented
+
+> Server A can't reach B anymore, but clients can still reach A. An operator promotes B. Both accept writes now, and A
+> can't know it.
+
+With two servers, no program can tell "the other one is off" from "the cable is broken". Nothing goes missing, because A
+keeps its changes for the operator, but for a while there are two truths. So the documentation says to turn A off first,
+or to cut it off from clients.
+
+The setting `min_replicas` helps those who prefer refused writes to that. With 1, a primary refuses writes if no replica
+has confirmed anything for 10 seconds. So A stops by itself after 10 seconds. The price is that A also stops when only B
+fails. It is off by default.
+
+### An old primary comes back
+
+`REPLICA OF <new address>` makes it a replica.
+
+- **If it has nothing that the new one lacks,** it goes on where it was.
+- **Otherwise,** the changes after the beginning of the new term are kept in the file `replaced-<term>-<time>.changes`
+  in the data directory, and it gets a new copy. The answer, the log, and `/status` say how many there are, and over
+  which time.
+
+`nova-server changes <file>` prints them as commands, such as `WRITE` and `DELETE`, so a person can decide which to send
+again. Nova never does this by itself, because somebody may have written a newer value meanwhile.
+
+If some of these changes aren't in its logs anymore, they can't be listed. Then `REPLICA OF` is refused with
+`CHANGES_LOST`, and nothing is replaced. The operator keeps the directory, and starts the replica with an empty one.
+
+The same holds for a replica that had more than the one that was promoted.
+
+## Failure modes
+
+| What happens | Result |
+| --- | --- |
+| The connection breaks | Both go on. The replica answers with what it has, and continues where it was |
+| The replica is away for too long | It gets a new copy by itself, and keeps the old data until then |
+| The primary crashes and starts again | It keeps its term. What was never confirmed may be in the log, as today, and is then sent too |
+| A replica loses power | It goes back to its last synchronized change and gets the rest again |
+| The disk of the primary is almost full | Kept logs are deleted first. Replicas that needed them get a new copy |
+| A log of the primary is damaged | The replica gets a new copy, as the points are in memory or segments. The server starts again only after a repair, as today. **Promote a replica instead,** since it has the changes undamaged |
+| `nova-server repair --apply` changed a log or `RULES` | Positions can't be trusted anymore, so a new stream begins. Replicas refuse to follow it with `OTHER_STREAM`, and keep their data. The repair says this first |
+| A database was restored from a backup | The same. A backup has no `REPLICATION` |
+| Segments of the primary are damaged | The replica isn't affected, unless it needs a new copy |
+| `REPLICATION` is missing or damaged | The server doesn't start, and says how to go on |
+| A data directory was copied, and both run | The checksum of the last change shows it as soon as one follows the other |
+| A server sends wrong messages on purpose | They are checked like a log. Messages have a limit, and no memory is reserved by a number in them. But whoever has the right `replicate` can read everything and make a primary stop accepting writes |
+| A client without the right `replicate` sends a made-up term | `NOPERM`. [Nothing changes](#how-the-old-primary-finds-out) |
+| The clock of a replica is wrong when it is promoted | The answer says so if it can be known. Nothing is deleted [for 10 minutes](#expired-points) |
+| A replica with a shorter default limit is promoted | The same |
+
+## Compatibility
+
+- **Without `replication`, nothing changes,** and earlier builds can open the database.
+- **With it,** earlier builds refuse the log with `UNSUPPORTED_RECORD` and the manifest with its version, and change
+  nothing.
+- **Turning it off** starts a log without these records. `REPLICATION` stays with the role "off", so the manifest still
+  needs it. Going back to an earlier build means restoring a backup.
+- A replica can't be started with `replication = false`. It has to be promoted first, or it would accept writes without
+  a term.
+- `nova-server backup` and all queries work on replicas. A backup there takes work off the primary.
+
+## Security
+
+- Between machines, use encryption (part 2 of [RFC 0010](0010-passwords-and-encryption.md)). A replica refuses an
+  unencrypted connection to another machine unless `primary_allow_unencrypted` is set, since the password and all points
+  would be readable.
+- Passwords are only in files and variables, never in `REPLICATION` or in an answer.
+- Connections of replicas have places of their own, so clients can't take them.
+
+## Testing
+
+Most of it runs without a network: `crates/replication` only gets messages and a clock, and returns messages.
+
+- **Both sides in one test,** with a connection that loses, cuts, and delays messages at random, and with crashes of
+  either side at every step. After random writes, deletions, limits, and series, both must agree with a map in memory.
+- **Losing power** at every synchronization of either side, with the simulated disk of `power_loss.rs`.
+- **Every confirmed change has exactly one position,** across logs and restarts. A write that was rolled back never
+  appears.
+- **A limit that is set back while the replica is cut off.** It must not have deleted anything.
+- **A promotion with a clock that is a year ahead,** and one with a shorter default limit. Nothing may be deleted before
+  the wait is over, nor if the clock or the limit is corrected in time.
+- **Made-up terms** from a client without the right `replicate`, with the right but for another stream, and with a
+  number that is far too high. The primary must go on accepting writes.
+- **Promotion** with connections between three servers that break at every step. At no time do two servers accept writes
+  if they can reach each other, and every confirmed change is on the new primary or in a file.
+- **Two versions:** CI runs the last release as primary and the new build as replica.
+- **A slow replica,** one that reads nothing for a minute: writes on the primary take as long as without one.
+- A fuzz target for the messages, and one for `REPLICATION`.
+- Planted mistakes: sending before the synchronization, counting a batch twice, using the own clock for deleting,
+  forgetting to store the new term.
+
+**To measure before it is accepted as done:** how much a replica slows down writes, with the goal of less than 5%, the
+time of a planned promotion, and how fast a replica catches up compared with the fastest writes.
+
+## Rollout
+
+| Step | Issue | What it contains |
+| ---: | --- | --- |
+| 1 | N-41 | Both records, `REPLICATION`, the mark for durable changes, and keeping logs. Nothing is sent yet |
+| 2 | N-41 | The messages and both sides as code without a network, with the fuzz target |
+| 3 | N-42 | Following, without a copy: only for a replica that begins together with an empty primary |
+| 4 | N-42 | The copy. It needs part 1 of the backups (N-26) |
+| 5 | N-43 | Refusing writes, metrics, `/ready`, and the documentation |
+| 6 | N-44 | Planned promotion, then `FORCE` and the old primary |
+
+Steps 1 to 3 can be built before the backups are done. Encryption (N-18) is needed before step 3 is released.
+
+## Alternatives
+
+- **Sending files** instead of changes. The replica would have the same segments and no work with merging. But it would
+  be behind by a whole segment, or it would need the log anyway. Both servers would also have to merge in step.
+- **The position as number of the log and place in it,** as PostgreSQL does. It needs no new record, but means nothing
+  on another server, see [above](#positions).
+- **A second log only for replicas.** The normal one wouldn't change, but every write would be synchronized twice.
+- **Only writes in the stream,** with the small files sent whole after each change. Simpler, but nobody would know which
+  writes a deletion came after.
+- **A number in every record.** It would cost 8 bytes for each write, and a count gives the same.
+- **Waiting for a replica before confirming.** See question 1. It can be added without changing anything here, since
+  replicas report what they have.
+- **Raft,** in which a majority decides. It needs three servers and waits for two of them with every write. N-45
+  compares it for switching over automatically.
+- **Emptying a server with `REPLICA OF`,** as Redis does. One wrong address would delete a database.
+
+## Open questions
+
+These don't block acceptance:
+
+- Are 8 replicas, 10 seconds, and 5 seconds the right numbers?
+- Should an old primary that is replaced in a planned promotion follow the new one by itself? It would need to know at
+  which address others reach it.
+- Can kept logs also serve for [restoring to a chosen
+  moment](0020-backup-and-restore.md#part-3-restoring-to-a-chosen-moment)? That needs the time in the log, which this
+  doesn't.
+
+## Questions for the owner
+
+**1. Should a write wait until the second server has it too?**
+
+Think of a sensor that writes "21.5 degrees". Nova saves it on its disk and answers "OK". Half a second later, that
+machine burns down.
+
+- **A: Don't wait** (recommended, and how Redis does it). The answer comes as fast as today. In the example, the last
+  second can be missing on the second server.
+- **B: Always wait.** Nothing is missing. But every write takes longer, above all if the second server is far away. And
+  if the second server breaks, writing stops on the first as well.
+
+I recommend A. Waiting can be added later as a choice for single writes that matter.
+
+**2. How long may the second server be away before everything is copied again?**
+
+Say it is off for an hour because of an update. If Nova has kept the last hour, it only sends that. If not, it copies
+the whole database, which can take hours for a large one. Keeping more needs more disk space.
+
+I recommend keeping up to 4 GB, but never more than a tenth of the disk. That's about two hours with 10,000 values per
+second, and days for most users. It can be changed.
+
+**3. What should the second server do if it loses the first one?**
+
+Someone has a dashboard that reads from the second server. The connection between the two breaks, so the numbers get
+older and older.
+
+- **A: Keep answering** (recommended), and show clearly how old the data is. Who wants to can set that it counts as "not
+  ready" after, say, 30 seconds.
+- **B: Refuse to answer.** Nobody sees old numbers, but the dashboard is empty, just when something is wrong.
+
+**4. Who decides that the second server takes over?**
+
+- **A: A person, with one command** (recommended for now). If the first server can't be reached, the command asks to say
+  so on purpose with an extra word, because otherwise two servers could both accept writes.
+- **B: Nova itself.** That's faster at night, but it needs at least three servers to be safe. With two, Nova can't tell
+  whether the other one is off or only the cable is broken. There is a separate plan for it (N-45).
+
+**5. May the second server delete its old copy to make room for a new one?**
+
+It was away for a week and needs a new copy, but its disk has no room for the old and the new one at once. If it deletes
+the old one first and the first server breaks an hour later, both are gone.
+
+I recommend no. It stops, says how much room is missing, and keeps the old copy. A person can then decide otherwise with
+a command.
+
+**6. Should the first server stop accepting writes when it is alone?**
+
+Only a choice for later, and off at first: "no second server for 10 seconds, so accept nothing more". It prevents two
+servers from both accepting writes when the connection between them is cut. But if only the second server breaks, the
+first stops too.
+
+I recommend off, as a setting for those who need it.

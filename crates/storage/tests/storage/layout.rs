@@ -1,7 +1,7 @@
 //! Builds files by hand from the layout in `docs/rfcs/0001-segment-storage.md`, so that tests do
 //! not depend on the writer being right. It can also build files the writer refuses to.
 
-use std::{fs, ops::Range, path::Path};
+use std::{fs, ops::Range, path::Path, sync::Arc};
 
 use nova_compression::{encode_timestamps, encode_values};
 use nova_storage::{Segment, SegmentStore};
@@ -208,7 +208,8 @@ pub fn assert_holds(segment: &Segment, expected: &[Series]) {
 pub fn write_segment(store: &mut SegmentStore, series: &[Series]) -> Segment {
     let mut writer = store.create_segment().unwrap();
     for (key, blocks) in series {
-        writer.add_series(key, blocks.concat()).unwrap();
+        let key = Arc::new(key.clone());
+        writer.add_series(&key, blocks.concat()).unwrap();
     }
     writer.finish().unwrap()
 }

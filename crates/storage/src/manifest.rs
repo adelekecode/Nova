@@ -8,13 +8,13 @@ use std::{
 };
 
 use crate::{
-    StorageError, deletions_path, descriptions_path,
+    StorageError, deletions, descriptions,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
-    rules_path,
+    rules,
 };
 
-const FILE_NAME: &str = "MANIFEST";
+pub const FILE_NAME: &str = "MANIFEST";
 const MAGIC: [u8; 4] = *b"NVMF";
 const VERSION: u32 = 1;
 /// Starts with the files that the database needs. Builds that only know the first version would show deleted points, or
@@ -39,6 +39,17 @@ impl RequiredFiles {
     pub const DESCRIPTIONS: Self = Self(4);
 
     const KNOWN: Self = Self::DELETIONS.with(Self::RULES).with(Self::DESCRIPTIONS);
+    const NAMES: [(Self, &str); Self::KNOWN.0.count_ones() as usize] = [
+        (Self::DELETIONS, deletions::FILE_NAME),
+        (Self::RULES, rules::FILE_NAME),
+        (Self::DESCRIPTIONS, descriptions::FILE_NAME),
+    ];
+
+    /// Returns the names of these files.
+    pub(crate) fn names(self) -> impl Iterator<Item = &'static str> {
+        let names = Self::NAMES.into_iter();
+        names.filter_map(move |(file, name)| self.contains(file).then_some(name))
+    }
 
     /// Returns whether all of some files are among these.
     #[must_use]
@@ -59,11 +70,8 @@ impl RequiredFiles {
     /// Returns an error if the system can't tell.
     pub fn existing(directory: &Path) -> Result<Self, StorageError> {
         let mut existing = Self::default();
-        for (file, path) in [
-            (Self::DELETIONS, deletions_path(directory)),
-            (Self::RULES, rules_path(directory)),
-            (Self::DESCRIPTIONS, descriptions_path(directory)),
-        ] {
+        for (file, name) in Self::NAMES {
+            let path = directory.join(name);
             let exists = path.try_exists();
             if exists.map_err(|error| StorageError::io(&path, error))? {
                 existing = existing.with(file);

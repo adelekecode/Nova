@@ -225,15 +225,18 @@ is the increase divided by the seconds between the two.
   refused.
 - Patterns have to match the whole value.
 - Functions, arithmetic, `bool`, and aggregations drop the name of the metric. Comparisons without `bool` keep it.
-- If two series in an answer would then have the same labels, the query fails. This happens with
-  `rate({__name__=~"a|b"}[5m])`.
+  The labels `__type__` and `__unit__` belong to the name and are dropped with it.
+- Series that then have the same labels become one series. If two of them have a value at the same step, the query
+  fails. So `rate({__name__=~"a|b"}[5m])` works if `b` is the new name of `a`, and fails if both exist at once.
 
 ### Arithmetic and aggregation
 
-- Series on both sides belong together if all labels are equal, without the name. With `on(…)`, only these labels
+- Series on both sides belong together if all labels are equal, without the name, `__type__`, and `__unit__`. With `on(…)`, only these labels
   count, and with `ignoring(…)`, all others. Series without a partner have no result. The result has the labels that
   were compared, and with neither of the two, all of them.
-- If two series on one side have the same labels for this purpose, the query fails.
+- If two series on one side have the same labels for this purpose at the same step, the query fails. On the right, this
+  is so even if neither has a partner, unless there is nothing on the left at all. On the left, it is only so if they
+  have a partner.
 - A comparison without `bool` leaves out what isn't true, and otherwise returns the value on the left. If a number is
   on the left, it returns the value of the series. Between two numbers, `bool` is required.
 - `^` binds most tightly and from the right, so `2 ^ 3 ^ 2` is 2⁹, and `-1 ^ 2` is −1.
@@ -241,6 +244,8 @@ is the increase divided by the seconds between the two.
   points has more weight.
 - `min` and `max` ignore NaN unless all values are NaN. `sum` and `avg` don't ignore it, and `count` counts it.
 - No series means no result. `sum(nothing)` is empty and not zero.
+- The result of a whole query can't be a window, as in `requests[5m]`. Prometheus allows it at a single time, where it
+  shows the stored points.
 
 ### Patterns are a trap
 

@@ -36,7 +36,12 @@ const FIRST_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(1)
 };
-const MAX_CHECKPOINT_RETRY: Duration = Duration::from_secs(60);
+// Tests wait for the next attempt, so it must not be far away after many failures.
+const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(60)
+};
 /// Merging can wait. On a full disk, every attempt briefly takes up space that writes need.
 const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// After a failed merge, how long writes that find no room have to wait before one of them brings the next attempt
@@ -462,8 +467,9 @@ impl Checkpointer {
             if is_merge_due {
                 self.try_merge();
             }
-            if self.is_failing() && self.has_made_room {
-                self.try_checkpoint();
+            if self.is_failing() && self.has_made_room && self.try_checkpoint() {
+                // Nothing could be merged before that, and writes may need it.
+                shared.signals.request();
             }
             let is_exhausted = self.was_short;
             shared
@@ -714,7 +720,12 @@ impl Checkpointer {
         }
         self.expiry_at = Instant::now() + EXPIRY_PERIOD;
         #[cfg(test)]
-        self.shared.signals.report(|state| state.sweeps += 1);
+        {
+            if let Some(period) = self.shared.hook.removal_period {
+                self.expiry_at = Instant::now() + period;
+            }
+            self.shared.signals.report(|state| state.sweeps += 1);
+        }
         if self.shared.rules.get().can_expire() {
             self.seal_old_points();
         }
@@ -909,7 +920,7 @@ impl Checkpointer {
             .map(|(pair, sizes)| {
                 let can_merge = sizes.iter().all(|&size| size < FINISHED_BYTES);
                 if can_merge && !self.shared.signals.is_stopping() {
-                    common_key_bytes(&pair[0], &pair[1])
+                    bytes_saved_by_merging(&pair[0], &pair[1])
                 } else {
                     0
                 }
@@ -1107,17 +1118,14 @@ impl Checkpointer {
     }
 }
 
-/// Returns the size of the keys that are in the indexes of both segments.
-fn common_key_bytes(one: &DiskSegment, other: &DiskSegment) -> usize {
+/// Estimates how much less memory the indexes of two segments take once they are merged.
+fn bytes_saved_by_merging(one: &DiskSegment, other: &DiskSegment) -> usize {
     let mut others = other.series().peekable();
     let mut bytes = 0;
     for series in one.series() {
         while others.next_if(|other| other.key() < series.key()).is_some() {}
-        if others
-            .next_if(|other| other.key() == series.key())
-            .is_some()
-        {
-            bytes += series.key_bytes();
+        if let Some(other) = others.next_if(|other| other.key() == series.key()) {
+            bytes += series.bytes_saved_by_merging(&other);
         }
     }
     bytes
@@ -1218,6 +1226,18 @@ pub mod tests {
         }
     }
 
+    /// The memory for keys is only counted in the index of all series, so no segment may have a copy.
+    pub fn assert_keys_are_shared(engine: &Engine) {
+        let memory = engine.shared.read_memory();
+        for segment in memory.disk().iter() {
+            for series in segment.series() {
+                let id = memory.index.id(series.key());
+                let key = id.and_then(|id| memory.index.shared_key(id)).unwrap();
+                assert!(Arc::ptr_eq(&key, series.shared_key()), "{key}");
+            }
+        }
+    }
+
     /// Waits until the background thread has nothing left to do. Only the active log is left then, next
     /// to the marker for log 0.
     pub fn wait_until_idle(engine: &Engine) {
@@ -1235,6 +1255,7 @@ pub mod tests {
         let segments = engine.shared.read_memory().disk();
         let files = list_files(&directory.join("segments")).unwrap();
         assert_eq!(files.len(), segments.len() + 1, "{files:?}");
+        assert_keys_are_shared(engine);
     }
 
     /// Every file below a directory, with what changes when it is written.
@@ -1677,6 +1698,8 @@ pub mod tests {
         let (paused, is_paused) = mpsc::channel();
         let (resume, is_resumed) = mpsc::channel::<()>();
         let is_resumed = Mutex::new(is_resumed);
+        let delay = Arc::new(Mutex::new(Duration::from_millis(50)));
+        let segment_delay = Arc::clone(&delay);
         let fail = hook(move |stage| match stage {
             Stage::MergeWritten => {
                 // Returns at once after the first time, when the other end is gone.
@@ -1686,7 +1709,8 @@ pub mod tests {
             }
             Stage::SegmentWritten => {
                 // Memory fills up in the meantime, so writes have to wait.
-                thread::sleep(Duration::from_millis(50));
+                let delay = *segment_delay.lock().unwrap();
+                thread::sleep(delay);
                 Ok(())
             }
             _ => Ok(()),
@@ -1703,8 +1727,15 @@ pub mod tests {
                 resume = None;
             }
             let writes = (0..8).map(|index| batch(start + index * 500, 500));
+            let started = Instant::now();
             for result in engine.commit(writes.collect()).unwrap() {
                 result.unwrap();
+            }
+            if start < 12_000 {
+                // Nothing waits for memory yet. Moving points to disk has to take longer than writing them, also
+                // where everything is slow.
+                let mut delay = delay.lock().unwrap();
+                *delay = (*delay).max(started.elapsed() * 3);
             }
         }
         assert!(resume.is_none());

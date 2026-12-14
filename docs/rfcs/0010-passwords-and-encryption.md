@@ -1,6 +1,7 @@
 # RFC 0010: Passwords and encryption
 
-- Status: part 1 is implemented, and part 2 is proposed
+- Status: part 1 is implemented. Part 2 was accepted on 14 December 2026, and isn't implemented yet. The
+  [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 10 (issue N-18)
 
 ## Problem
@@ -437,24 +438,22 @@ password in clear. With two addresses, a firewall can tell them apart.
 **Leaving encryption to a proxy.** This works today and stays possible. But it is one more program to run, and all clients
 seem to have the same address then.
 
+## Decisions
+
+The owner decided these on 14 December 2026. Numbers 2 and 3 were accepted as they were built already:
+
+1. **Nova doesn't start on a reachable address without a password,** also for those who used it like that before. The
+   message says how to go on.
+2. **Trying it with Docker takes one more step,** the `.env` file above. Removing `127.0.0.1` from `compose.yaml` is the
+   first thing people do to connect from elsewhere, and everything would be open otherwise.
+3. **`NOVA_PASSWORD` is accepted next to the file,** because many hosting platforms offer nothing else.
+4. **Passwords for users are always made by Nova,** and the one of part 1 has at least 16 characters. That is why no
+   slow hash is needed. The price is that nobody can pick something that is easy to remember.
+5. **`DELETE` needs the right `admin`.**
+6. **Encryption uses `rustls` with `aws-lc-rs`,** as a feature that can be left out. So the licenses ISC and
+   BSD-3-Clause, and code in C, are accepted for it.
+
 ## Open questions
-
-These need a decision by the owner. Part 1 follows the recommendations until then:
-
-1. **May Nova refuse to start on a reachable address without a password, also for those who use it like that today?**
-   Recommendation: yes. The message says how to go on, and there is no stable release yet.
-2. **Does trying it with Docker take one more step?** With the `.env` file above, it does. Otherwise, `compose.yaml` could allow
-   working without a password, since it opens the port on 127.0.0.1 only. Recommendation: one more step. Removing
-   `127.0.0.1` from that file is the first thing people do to connect from elsewhere, and then everything would be open.
-3. **Is `NOVA_PASSWORD` acceptable next to the file?** Recommendation: yes. Many hosting platforms offer nothing else, and
-   people would otherwise choose to have no password.
-4. **Are passwords for users always made by Nova, with at least 16 characters for the one of part 1?** Recommendation: yes.
-   That is why no slow hash is needed. The price is that nobody can pick something that is easy to remember.
-5. **Does `DELETE` need `admin`, or is `write` enough?** Recommendation: `admin`.
-6. **Are the licenses ISC and BSD-3-Clause, and code in C, acceptable for encryption?** Recommendation: yes, with `aws-lc-rs`, as a
-   feature that can be left out. This only concerns part 2, and is decision 8 of the plan.
-
-These don't block acceptance:
 
 - Whether the numbers are right: a budget of 10, one second, 10 seconds for the login, and 128 places.
 - Whether clients should also be able to log in with certificates later.

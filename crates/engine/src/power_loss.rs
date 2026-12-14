@@ -22,6 +22,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_vendor = "apple"))]
+use std::os::fd::AsRawFd;
+#[cfg(target_vendor = "apple")]
+use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
 use nova_index::Matcher;
 use nova_storage::sync::watch::{Synced, Watch, watch};
 use nova_types::{Point, Retention, SeriesKey};
@@ -283,6 +288,8 @@ struct Image {
 /// Takes the place of a disk for one directory.
 struct Disk {
     directory: TempDir,
+    /// The path of the directory without symbolic links.
+    root: PathBuf,
     inner: Mutex<Inner>,
 }
 
@@ -324,6 +331,7 @@ impl Disk {
         let directory = tempdir().unwrap();
         let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
+            root: directory.path().canonicalize().unwrap(),
             directory,
             inner: Mutex::new(Inner {
                 state,
@@ -352,13 +360,8 @@ impl Disk {
         let root = self.directory.path();
         let is_mine = match synced {
             Synced::Directory(path) => path.starts_with(root),
-            Synced::File(file) => {
-                // Other tests run at the same time, and some need a synchronization to fail.
-                let number = file.metadata().unwrap().ino();
-                at_one_moment(|| list(root))
-                    .values()
-                    .any(|found| found.number == Some(number))
-            }
+            // Other tests run at the same time, and some need a synchronization to fail.
+            Synced::File(file) => self.has(file),
         };
         let mut inner = self.lock();
         // Without images, nobody asks what is durable.
@@ -411,6 +414,16 @@ impl Disk {
             }
         }
         Some(Ok(()))
+    }
+
+    /// Returns whether a file is in the directory. Every synchronization of every test asks this, so it doesn't look at
+    /// the whole directory.
+    fn has(&self, file: &File) -> bool {
+        path_of(file).is_ok_and(|path| {
+            let is_reserve = path.file_name() == Some(RESERVE.as_ref());
+            // That of a deleted file isn't there anymore.
+            path.starts_with(&self.root) && !is_reserve && path.exists()
+        })
     }
 
     /// Returns whether there was none.
@@ -530,6 +543,18 @@ fn list(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
         }
     }
     Ok(entries)
+}
+
+/// Returns where an open file is now.
+#[cfg(target_vendor = "apple")]
+fn path_of(file: &File) -> io::Result<PathBuf> {
+    let path = rustix::fs::getpath(file)?;
+    Ok(OsString::from_vec(path.into_bytes()).into())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn path_of(file: &File) -> io::Result<PathBuf> {
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// Repeats something that fails while another thread changes the directory.
@@ -895,6 +920,22 @@ fn nothing_confirmed_is_lost_with_the_power() {
     let (while_recovering, _) = test.recover_all(&again, false);
     problems.extend(while_recovering);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_disk_only_answers_for_its_own_files() {
+    let new = || Disk::new(State::default(), Progress::default(), false, Space::Plenty);
+    let ((mine, _mine), (other, _other)) = (new(), new());
+    let path = mine.directory.path().join("file");
+    let file = File::create(&path).unwrap();
+    assert!(mine.has(&file) && !other.has(&file));
+    let renamed = path.with_file_name("renamed");
+    fs::rename(&path, &renamed).unwrap();
+    assert!(mine.has(&file) && !other.has(&file));
+    fs::remove_file(&renamed).unwrap();
+    assert!(!mine.has(&file) && !other.has(&file));
+    let reserve = File::create(mine.directory.path().join(RESERVE)).unwrap();
+    assert!(!mine.has(&reserve) && !other.has(&reserve));
 }
 
 /// Runs all steps on a disk that is full from some moment on, until a client notices it. Returns the images from

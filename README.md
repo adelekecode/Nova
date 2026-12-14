@@ -93,7 +93,9 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
+| **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), packages for [Node.js](clients/typescript/package/README.md) and [Python](clients/python/package/README.md), and a [library for Rust](crates/client/README.md) |
+| **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
@@ -105,7 +107,7 @@ network that you trust.**
 ## What comes next
 
 1. **Installing Nova in one step,** without building it.
-2. **Deleting** points and series.
+2. **Dashboards in Grafana,** and receiving data from Prometheus.
 3. **Encrypted connections,** and users with different rights.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
@@ -219,7 +221,7 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
-├── promql          Reading and checking queries in the language of Prometheus
+├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs

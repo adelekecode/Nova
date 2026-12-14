@@ -19,11 +19,12 @@ use tempfile::{TempDir, tempdir};
 
 use super::{
     Stage,
-    tests::{copy_at_one_moment, hook, wait_until_idle},
+    tests::{assert_keys_are_shared, copy_at_one_moment, hook, wait_until_idle},
 };
 use crate::{
     Description, Durability, Engine, EngineError, EngineLimits, EngineOptions, Hook, MemoryFull,
-    MemoryLimits, Shared,
+    MemoryLimits, PreparedWrite, Shared,
+    memory::POINT_BYTES,
     retention::{Moment, tests::wait_until},
 };
 
@@ -31,12 +32,12 @@ const SERIES: usize = 200;
 /// Rounds of one point for each series until a segment is full.
 const ROUNDS: usize = 5;
 
-/// Enough for [`SERIES`] series and the indexes of four segments. Ordinary merging leaves up to two segments of
+/// Enough for [`SERIES`] series and the indexes of about five segments. Ordinary merging leaves up to two segments of
 /// each size, and more sizes the more points there are.
 fn tight() -> EngineLimits {
     EngineLimits {
         memory: MemoryLimits {
-            total_bytes: 512 * 1024,
+            total_bytes: 288 * 1024,
             segment_points: SERIES * ROUNDS,
             ..MemoryLimits::default()
         },
@@ -300,17 +301,63 @@ fn new_series_leave_room_for_the_points_of_all() {
     }
 }
 
-/// Waits until a number no longer changes, and returns it.
-fn wait_until_stuck<T: PartialEq>(count: impl Fn() -> T) -> T {
-    let mut before = count();
-    loop {
-        thread::sleep(Duration::from_millis(100));
-        let now = count();
-        if now == before {
-            return now;
+/// Series that are created together can't take more memory than those that are created one by one.
+#[test]
+fn each_created_series_needs_room_of_its_own() {
+    let directory = tempdir().unwrap();
+    let mut limits = tight();
+    limits.memory.total_bytes = 2 * 1024 * 1024;
+    let options = EngineOptions {
+        limits,
+        durability: Durability::Unsafe,
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let key = |number: usize| -> SeriesKey {
+        let label = "x".repeat(200);
+        let labels = ('a'..='e').map(|name| format!(r#"{name}="{number}{label}""#));
+        let labels: Vec<_> = labels.collect();
+        format!("long{{{}}}", labels.join(",")).parse().unwrap()
+    };
+    let has_room = |more| {
+        let memory = engine.shared.read_memory();
+        let described = engine.shared.descriptions.bytes();
+        memory.check_room_with(described + more).is_ok()
+    };
+    // Until about 20 more fit. Descriptions alone could take up far more.
+    let written = (0..).take_while(|&number| {
+        let has_room = has_room(40_000);
+        if has_room {
+            engine.write(key(number), &Point::new(0, 1.0)).unwrap();
         }
-        before = now;
-    }
+        has_room
+    });
+    let written = written.count();
+    assert!(has_room(0));
+
+    let new = |numbers: std::ops::Range<usize>| {
+        let new = numbers.map(|number| (key(number), Description::default()));
+        engine.create_many_series(new.collect())
+    };
+    let results = new(written - 1..written + 100);
+    let code = |result: &Result<(), EngineError>| result.as_ref().err().map(EngineError::code);
+    let codes: Vec<_> = results.iter().map(code).collect();
+    assert_eq!(codes[0], Some("SERIES_EXISTS"));
+    let created = codes.iter().filter(|code| code.is_none()).count();
+    assert!((5..50).contains(&created), "{created}");
+    let mut refused = codes[1 + created..].iter().flatten();
+    assert!(refused.all(|&code| code == "SERIES_MEMORY_LIMIT"));
+
+    // Only the last of them went over the limit, as with one by one.
+    assert!(!has_room(0));
+    let one = engine.shared.descriptions.bytes() / created;
+    let memory = engine.shared.read_memory();
+    assert!(memory.check_room_with(one * (created - 1)).is_ok());
+    drop(memory);
+    // Those that exist are still reported as such, and those with points take more.
+    let again = new(written..written + 1);
+    assert_eq!(code(&again[0]), Some("SERIES_EXISTS"));
+    engine.write(key(0), &Point::new(1, 1.0)).unwrap();
 }
 
 #[test]
@@ -331,6 +378,8 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
     let written = AtomicUsize::new(0);
     let rounds = 60 * ROUNDS;
     thread::scope(|scope| {
+        // If this panics, the merge must not wait forever.
+        let resume = resume;
         scope.spawn(|| {
             for round in 0..rounds {
                 write_round(&engine, SERIES, round).unwrap();
@@ -338,8 +387,14 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
             }
         });
         has_started.recv().unwrap();
-        // Until a write waits.
-        let before = wait_until_stuck(|| written.load(Ordering::SeqCst));
+        // Nothing frees memory during the merge, so no write can follow the one that takes up the last room.
+        wait_until("a write that has to wait", || {
+            !engine.shared.read_memory().has_room_for(SERIES)
+        });
+        let before = engine.range(&key(0), i64::MIN, i64::MAX).unwrap().len();
+        wait_until("the end of the last write with room", || {
+            written.load(Ordering::SeqCst) == before
+        });
         assert!(before < rounds);
         assert_complete(&engine, SERIES, before);
         assert_eq!(written.load(Ordering::SeqCst), before);
@@ -514,6 +569,58 @@ fn a_write_makes_room_again_if_it_is_gone() {
     assert_complete(&engine, 1, 2 * ROUNDS + 1);
 }
 
+/// The points of a write can have room although its new series don't.
+#[test]
+fn a_write_makes_room_for_its_new_series() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_limits(directory.path(), tight()).unwrap();
+    for round in 0..2 * ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until_idle(&engine);
+    assert_eq!(engine.disk_segment_count(), 2);
+
+    let fill = || {
+        let mut memory = engine.shared.write_memory();
+        // Otherwise, what fills the memory here would count as series.
+        memory.limits_series = false;
+        let free = tight().memory.total_bytes - memory.bytes();
+        memory.description_bytes += free - 3 * POINT_BYTES;
+        assert!(memory.has_room_for(3) && !memory.has_room_for(4));
+    };
+    let write = |number| {
+        let point = Point::new(timestamp(2 * ROUNDS), value(2 * ROUNDS, number));
+        PreparedWrite::point(key(number), point).unwrap()
+    };
+    let commit = || {
+        engine
+            .commit([SERIES, 0, SERIES + 1].map(write).into())
+            .unwrap()
+    };
+    fill();
+    let results: Vec<_> = commit().into_iter().map(Result::unwrap).collect();
+    assert_eq!(results, [1, 0, 1]);
+    assert_eq!(engine.disk_segment_count(), 1);
+    assert_complete(&engine, 1, 2 * ROUNDS + 1);
+
+    // Nothing is left to merge now. What has room is still stored.
+    fill();
+    let refused = engine.commit([1, SERIES + 2, 2].map(write).into()).unwrap();
+    assert!(
+        matches!(refused[..], [Ok(0), Err(EngineError::MemoryLimit(_)), _]),
+        "{refused:?}"
+    );
+    assert!(!engine.has_series(&key(SERIES + 2)));
+    for number in [SERIES, SERIES + 1] {
+        let points = engine.range(&key(number), i64::MIN, i64::MAX).unwrap();
+        assert_eq!(points.len(), 1);
+    }
+    drop(engine);
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_complete(&engine, 2, 2 * ROUNDS + 1);
+    assert_eq!(engine.series_count(), SERIES + 2);
+}
+
 #[test]
 fn a_damaged_segment_stays_where_it_is() {
     let directory = tempdir().unwrap();
@@ -542,6 +649,64 @@ fn a_damaged_segment_stays_where_it_is() {
     assert!(engine.range(&key(0), i64::MIN, i64::MAX).is_err());
     let found = engine.range(&key(1), i64::MIN, i64::MAX).unwrap();
     assert_eq!(found.len(), 60 * ROUNDS);
+}
+
+/// While points can't move to disk, nothing is merged. That has to be made up for as soon as they can again.
+#[test]
+fn merging_goes_on_once_a_deletion_has_made_room_on_the_disk() {
+    let directory = tempdir().unwrap();
+    let opened: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let is_full = Arc::new(AtomicBool::new(false));
+    let call = {
+        let (opened, is_full) = (Arc::clone(&opened), Arc::clone(&is_full));
+        move |stage| {
+            if stage == Stage::SegmentWritten && is_full.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            if stage == Stage::MergedFilesRemoved && is_full.swap(false, Ordering::SeqCst) {
+                // Once the next segment is on disk, this and the indexes of two segments take up all of the memory.
+                let shared = opened.get().and_then(Weak::upgrade).unwrap();
+                let mut memory = shared.write_memory();
+                let used = memory.usage().series + 2 * memory.disk_index_bytes();
+                memory.description_bytes += tight().memory.total_bytes - used;
+            }
+            Ok(())
+        }
+    };
+    let hook = Hook {
+        // Looking for points to remove would also merge segments.
+        removal_period: Some(Duration::from_secs(1_000)),
+        ..hook(call)
+    };
+    let engine = Engine::open_with_hook(directory.path(), tight(), hook).unwrap();
+    opened.set(Arc::downgrade(&engine.shared)).unwrap();
+    let deleted: SeriesKey = "deleted".parse().unwrap();
+    for round in 0..ROUNDS {
+        let points = (0..SERIES).map(|number| Point::new(timestamp(round * SERIES + number), 1.0));
+        let records = points.map(|point| (deleted.clone(), point));
+        engine.write_batch(records).unwrap();
+    }
+    for round in 0..ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until_idle(&engine);
+    assert_eq!(engine.disk_segment_count(), 2);
+
+    is_full.store(true, Ordering::SeqCst);
+    for round in ROUNDS..2 * ROUNDS {
+        write_round(&engine, SERIES, round).unwrap();
+    }
+    wait_until("the failure", || {
+        engine.metrics().checkpoint_failures.get() > 0
+    });
+    engine.delete_series(deleted, i64::MIN, i64::MAX).unwrap();
+    wait_until("the deletion", || {
+        !is_full.load(Ordering::SeqCst) && engine.shared.signals.is_waiting()
+    });
+    let last = Point::new(timestamp(2 * ROUNDS), value(2 * ROUNDS, 0));
+    engine.write(key(0), &last).unwrap();
+    assert_eq!(engine.disk_segment_count(), 1);
+    assert_complete(&engine, 1, 2 * ROUNDS + 1);
 }
 
 #[test]
@@ -636,7 +801,7 @@ proptest! {
             ..EngineLimits::default()
         };
         let little = EngineLimits {
-            memory: MemoryLimits { total_bytes: 448 * 1024, segment_points: 400, ..MemoryLimits::default() },
+            memory: MemoryLimits { total_bytes: 288 * 1024, segment_points: 400, ..MemoryLimits::default() },
             ..EngineLimits::default()
         };
         let mut engine = open_with_retention(small.path(), little, retention, &now);
@@ -664,6 +829,7 @@ proptest! {
                 while !engine.shared.signals.is_waiting() {
                     thread::sleep(Duration::from_millis(1));
                 }
+                assert_keys_are_shared(&engine);
             }
             let oldest = if expires { now.load(Ordering::SeqCst) - 1_000 } else { i64::MIN };
             for number in (0..SERIES).step_by(9) {
