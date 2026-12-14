@@ -142,6 +142,7 @@ dependencies = [
  "libfuzzer-sys",
  "nova-compression",
  "nova-index",
+ "nova-promql",
  "nova-protocol",
  "nova-storage",
  "nova-types",
@@ -157,6 +158,13 @@ dependencies = [
  "nova-types",
  "regex",
  "thiserror",
+]
+
+[[package]]
+name = "nova-promql"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

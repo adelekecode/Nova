@@ -603,6 +603,14 @@ name = "nova-metrics"
 version = "0.1.0"
 
 [[package]]
+name = "nova-promql"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "regex",
+]
+
+[[package]]
 name = "nova-protocol"
 version = "0.1.0"
 dependencies = [

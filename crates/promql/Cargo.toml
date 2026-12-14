@@ -1,0 +1,17 @@
+[package]
+name = "nova-promql"
+description = "The part of the language of Prometheus that Nova understands"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+regex.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

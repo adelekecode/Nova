@@ -7,6 +7,7 @@ members = [
     "crates/engine",
     "crates/index",
     "crates/metrics",
+    "crates/promql",
     "crates/protocol",
     "crates/query",
     "crates/replication",
@@ -36,6 +37,7 @@ nova-compression = { path = "crates/compression" }
 nova-engine = { path = "crates/engine" }
 nova-index = { path = "crates/index" }
 nova-metrics = { path = "crates/metrics" }
+nova-promql = { path = "crates/promql" }
 nova-protocol = { path = "crates/protocol" }
 nova-query = { path = "crates/query" }
 nova-server = { path = "crates/server" }

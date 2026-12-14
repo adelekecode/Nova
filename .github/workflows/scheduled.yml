@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol, resp, wal_replay, wal_repair, segment, manifest, rules, descriptions, index_snapshot, values]
+        target: [protocol, resp, promql, wal_replay, wal_repair, segment, manifest, rules, descriptions, index_snapshot, values]
     env:
       TARGET: ${{ matrix.target }}
     steps:
