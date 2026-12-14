@@ -1,6 +1,6 @@
 //! What a query asks for, independent of how it was written or where the data is.
 
-use nova_types::{Selector, is_valid_label_name};
+use nova_types::{Selector, SeriesKey, is_valid_label_name};
 
 use crate::QueryError;
 
@@ -43,10 +43,25 @@ impl TimeRange {
     }
 }
 
+/// Which series a query reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Selection {
+    /// The series that satisfy some conditions.
+    Matching(Selector),
+    /// Exactly these series. Those that don't exist are left out.
+    Series(Vec<SeriesKey>),
+}
+
+impl From<Selector> for Selection {
+    fn from(selector: Selector) -> Self {
+        Self::Matching(selector)
+    }
+}
+
 /// A validated query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
-    selector: Selector,
+    selection: Selection,
     range: TimeRange,
     operation: Operation,
 }
@@ -56,6 +71,8 @@ pub struct Query {
 pub enum Operation {
     /// Every point of each series.
     Points,
+    /// The given number of oldest points of each series, or all of them if there are fewer.
+    First(usize),
     /// The given number of most recent points of each series, or all of them if there are fewer.
     Last(usize),
     /// A value computed from many points.
@@ -101,24 +118,32 @@ impl Query {
     /// Returns an error if a label name is invalid or repeated in the grouping, the bucket width is
     /// not positive, or the last zero points are requested.
     pub fn new(
-        selector: Selector,
+        selection: impl Into<Selection>,
         range: TimeRange,
         operation: Operation,
     ) -> Result<Self, QueryError> {
-        if let Some(matcher) = selector
-            .matchers
-            .iter()
-            .find(|matcher| !is_valid_label_name(&matcher.name))
-        {
-            return Err(QueryError::InvalidMatcher(matcher.name.clone()));
+        let mut selection = selection.into();
+        match &mut selection {
+            Selection::Matching(selector) => {
+                let mut matchers = selector.matchers.iter();
+                let invalid = matchers.find(|matcher| !is_valid_label_name(&matcher.name));
+                if let Some(matcher) = invalid {
+                    return Err(QueryError::InvalidMatcher(matcher.name.clone()));
+                }
+            }
+            // A series must not be read twice.
+            Selection::Series(series) => {
+                series.sort_unstable();
+                series.dedup();
+            }
         }
         match &operation {
-            Operation::Last(0) => return Err(QueryError::InvalidLast),
-            Operation::Points | Operation::Last(_) => {}
+            Operation::First(0) | Operation::Last(0) => return Err(QueryError::InvalidLast),
+            Operation::Points | Operation::First(_) | Operation::Last(_) => {}
             Operation::Aggregate(aggregation) => aggregation.validate()?,
         }
         Ok(Self {
-            selector,
+            selection,
             range,
             operation,
         })
@@ -126,8 +151,8 @@ impl Query {
 
     /// The series to read.
     #[must_use]
-    pub const fn selector(&self) -> &Selector {
-        &self.selector
+    pub const fn selection(&self) -> &Selection {
+        &self.selection
     }
 
     /// The timestamps to read.

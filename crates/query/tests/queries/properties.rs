@@ -90,6 +90,7 @@ fn operation() -> impl Strategy<Value = Operation> {
     );
     prop_oneof![
         1 => Just(Operation::Points),
+        1 => (1_usize..12).prop_map(Operation::First),
         1 => (1_usize..12).prop_map(Operation::Last),
         4 => aggregate,
     ]

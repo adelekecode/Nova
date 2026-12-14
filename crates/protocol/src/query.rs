@@ -48,11 +48,16 @@ fn parse_operation(words: &[&str]) -> Result<Operation, ParseError> {
         return Ok(Operation::Points);
     };
     let function = match name.to_ascii_uppercase().as_str() {
-        "LAST" => {
+        name @ ("FIRST" | "LAST") => {
             let [count] = rest else {
                 return Err(ParseError::InvalidOperation);
             };
-            return Ok(Operation::Last(number(count)?));
+            let count = number(count)?;
+            return Ok(if name == "FIRST" {
+                Operation::First(count)
+            } else {
+                Operation::Last(count)
+            });
         }
         "MIN" => Function::Min,
         "MAX" => Function::Max,
@@ -203,6 +208,7 @@ mod tests {
     #[test]
     fn parses_operations() {
         for (text, expected) in [
+            ("first 2", Operation::First(2)),
             ("LAST 5", Operation::Last(5)),
             ("min", aggregation(Function::Min, None, None)),
             ("MAX EVERY 60", aggregation(Function::Max, Some(60), None)),

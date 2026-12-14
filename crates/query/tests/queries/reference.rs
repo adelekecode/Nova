@@ -26,6 +26,10 @@ pub fn run(query: &Query, series: &[TestSeries]) -> Vec<SeriesResult> {
 
     let results = match query.operation() {
         Operation::Points => selected,
+        Operation::First(count) => selected
+            .into_iter()
+            .map(|(key, points)| (key, points.into_iter().take(*count).collect()))
+            .collect(),
         Operation::Last(count) => selected
             .into_iter()
             .map(|(key, points)| {

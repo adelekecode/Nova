@@ -197,6 +197,11 @@ can look the same as a damaged frame, so Nova stops rather than guess, and the l
 even though no acknowledged write was lost. With the durability `unsafe`, this can also affect writes that
 were acknowledged but not synchronized.
 
+Damaged segments are repaired by the same command. Their index has its own checksum and says where each block is,
+so a repair copies the intact blocks to a new segment and never searches damaged bytes. The new segment takes the
+place of the old one in the manifest, since the order of segments decides which value of a timestamp wins. Without
+a readable index, the repair is refused.
+
 The target recovery chain is:
 
 ```text
@@ -247,6 +252,7 @@ crates/
 ├── replication   Log streaming, replica state, snapshots, and failover primitives
 ├── types         Shared domain types and validation
 ├── cli           User and operator command-line client
+├── client        Client library for Rust programs: connections, batches, and repeated requests
 └── bench         Load generator, result comparison, and microbenchmarks
 ```
 
@@ -255,7 +261,7 @@ and snapshots in [RFC 0001](docs/rfcs/0001-segment-storage.md),
 [`compression/FORMAT.md`](crates/compression/FORMAT.md), and [`index/FORMAT.md`](crates/index/FORMAT.md).
 Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
 
-Future client crates should be introduced when real implementations
+More client crates should be introduced when real implementations
 need independent ownership—not merely to make the workspace appear larger.
 
 ## Non-goals before 1.0

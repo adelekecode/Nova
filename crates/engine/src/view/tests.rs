@@ -15,7 +15,7 @@ use std::{
 use nova_metrics::Counter;
 use nova_query::{
     Aggregation, Cancellation, ChunkInfo, Columns, Execution, Function, Limits, Operation, Query,
-    QueryError, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
+    QueryError, Selection, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
 };
 use nova_types::{LabelMatcher, MatchKind, Point, Selector, SeriesKey};
 use proptest::{collection::vec, option, prelude::*, sample::select};
@@ -54,7 +54,7 @@ fn limits(segment_points: usize) -> EngineLimits {
 
 fn query(selector: &str, (start, end): (i64, i64), operation: Operation) -> Query {
     let range = TimeRange::new(start, end).unwrap();
-    Query::new(selector.parse().unwrap(), range, operation).unwrap()
+    Query::new(selector.parse::<Selector>().unwrap(), range, operation).unwrap()
 }
 
 fn aggregation(function: Function, bucket_width: Option<i64>, group_by: &[&str]) -> Operation {
@@ -110,15 +110,15 @@ impl Source for Reference<'_> {
 
     fn find_series(
         &self,
-        selector: &Selector,
+        selection: &Selection,
         _limit: usize,
     ) -> Result<Vec<(SeriesKey, SeriesKey)>, SourceError> {
-        let is_selected = |key: &&SeriesKey| {
-            key.metric == selector.metric
-                && selector
-                    .matchers
-                    .iter()
-                    .all(|matcher| satisfies(key, matcher))
+        let is_selected = |key: &&SeriesKey| match selection {
+            Selection::Matching(selector) => {
+                let mut matchers = selector.matchers.iter();
+                key.metric == selector.metric && matchers.all(|matcher| satisfies(key, matcher))
+            }
+            Selection::Series(series) => series.contains(key),
         };
         let found = self.0.keys().filter(is_selected);
         Ok(found.map(|key| (key.clone(), key.clone())).collect())
@@ -206,6 +206,7 @@ fn any_query() -> impl Strategy<Value = Query> {
     );
     let operation = prop_oneof![
         Just(Operation::Points),
+        (1_usize..20).prop_map(Operation::First),
         (1_usize..20).prop_map(Operation::Last),
         aggregation.prop_map(|(function, bucket_width, group_by)| {
             Operation::Aggregate(Aggregation {

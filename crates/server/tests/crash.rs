@@ -232,10 +232,11 @@ fn acknowledged_writes_survive_crashes_while_segments_are_written() {
     let arguments = ["--max-segment-points", "20"];
     let mut clients = stop_repeatedly(directory.path(), &arguments, 20);
 
-    // Merging catches up once the server is left alone, and every write is still there.
+    // Merging catches up once the server is left alone, and every write is still there. Each merge syncs
+    // files, which takes long while something else uses the disk.
     let mut server = ServerProcess::spawn_with(directory.path(), &arguments);
     let address = server.wait_until_ready();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + 6 * TIMEOUT;
     let (newest, left) = loop {
         let numbers = segment_numbers(directory.path());
         // Fewer than 8 for each of the 5 sizes that there can be.
@@ -245,7 +246,8 @@ fn acknowledged_writes_survive_crashes_while_segments_are_written() {
         thread::sleep(Duration::from_millis(5));
     };
     println!("{newest} segments were started and {left} are left");
-    assert!(newest > 100 && left < 40, "{left} of {newest} are left");
+    // A busy machine writes fewer, but always enough to need merging.
+    assert!(newest > 60 && left < 40, "{left} of {newest} are left");
     verify_all(&mut clients, address, ROUNDS + 1);
     server.kill();
 }

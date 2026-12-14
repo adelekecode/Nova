@@ -1,0 +1,74 @@
+# Checks that the usual Redis clients of four languages work with Nova, and that the programs in their guides do.
+# See clients/README.md.
+name: Clients
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - clients/**
+      - crates/protocol/**
+      - crates/server/**
+      - .github/workflows/clients.yml
+  pull_request:
+    paths:
+      - clients/**
+      - crates/protocol/**
+      - crates/server/**
+      - .github/workflows/clients.yml
+
+permissions:
+  contents: read
+
+jobs:
+  clients:
+    name: Python, TypeScript, Go, and Java
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo build --locked -p nova-server
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: 3.14.11
+      - name: Python
+        run: |
+          pip install -r clients/python/requirements.txt
+          python clients/check.py python
+
+      # A language is checked even if another one failed.
+      - uses: actions/setup-node@v7.2.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 24.24.0
+      - name: TypeScript
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --ignore-scripts --prefix clients/typescript
+          python clients/check.py typescript
+
+      - uses: actions/setup-go@v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          go-version: 1.27.5
+          cache-dependency-path: clients/go/go.sum
+      - name: Go
+        if: ${{ !cancelled() }}
+        run: python clients/check.py go
+
+      - uses: actions/setup-java@v6.3.0
+        if: ${{ !cancelled() }}
+        with:
+          distribution: temurin
+          java-version: 17.0.21+9
+          cache: maven
+      - name: Java
+        if: ${{ !cancelled() }}
+        run: |
+          # With its full name, Maven doesn't have to look for the plugin, which takes many more downloads.
+          mvn --batch-mode --no-transfer-progress -f clients/java \
+            org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
+          python clients/check.py java

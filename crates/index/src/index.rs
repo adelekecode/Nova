@@ -1,6 +1,6 @@
 //! The in-memory index: which series exist, and which of them have each label.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, hash::Hash, sync::Arc};
 
 use nova_types::{MetricName, SeriesId, SeriesKey};
 
@@ -157,15 +157,15 @@ impl SeriesIndex {
         true
     }
 
-    /// Drops all tombstones and releases unused memory. Identifiers do not change.
+    /// Drops all tombstones and releases most unused memory. Identifiers do not change.
     pub fn compact(&mut self) {
         let is_live = |id: &SeriesId| self.keys.contains_key(id);
         self.metrics.retain(|_, postings| postings.compact(is_live));
         self.labels.retain(|_, label| label.compact(is_live));
-        self.metrics.shrink_to_fit();
-        self.labels.shrink_to_fit();
-        self.ids.shrink_to_fit();
-        self.keys.shrink_to_fit();
+        shrink(&mut self.metrics);
+        shrink(&mut self.labels);
+        shrink(&mut self.ids);
+        shrink(&mut self.keys);
         self.tombstones = 0;
         self.recount_bytes();
     }
@@ -232,6 +232,14 @@ impl SeriesIndex {
     }
 }
 
+/// Releases memory of a table if most of it is unused.
+///
+/// Every entry has to be hashed again for this, which would take up to half of the time of a compaction. If
+/// new series replace those that were removed, the table would only have to grow again.
+fn shrink<K: Eq + Hash, V>(table: &mut HashMap<K, V>) {
+    table.shrink_to(4 * table.len());
+}
+
 impl Label {
     fn push(&mut self, value: &str, id: SeriesId) {
         self.series.push(id);
@@ -260,7 +268,7 @@ impl Label {
 
     fn compact(&mut self, is_live: impl Fn(&SeriesId) -> bool + Copy) -> bool {
         self.values.retain(|_, postings| postings.compact(is_live));
-        self.values.shrink_to_fit();
+        shrink(&mut self.values);
         self.series.compact(is_live)
     }
 }
@@ -290,6 +298,31 @@ mod tests {
         }
         assert_eq!(compactions, 2);
         assert_eq!(index.key(kept), Some(&key(0)));
+    }
+
+    #[test]
+    fn tables_shrink_once_most_of_them_is_unused() {
+        let mut index = SeriesIndex::new(IndexLimits::default());
+        let ids: Vec<_> = (0..10_000)
+            .map(|host| index.get_or_create(&key(host)).unwrap())
+            .collect();
+        for id in &ids[6000..] {
+            index.remove(*id);
+        }
+        index.compact();
+        // One that just fits would have 7,168.
+        assert!(index.ids.capacity() > 8000);
+        for id in &ids[100..6000] {
+            index.remove(*id);
+        }
+        index.compact();
+        for capacity in [
+            index.ids.capacity(),
+            index.keys.capacity(),
+            index.labels["host"].values.capacity(),
+        ] {
+            assert!((100..1000).contains(&capacity), "{capacity}");
+        }
     }
 
     #[test]

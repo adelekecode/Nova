@@ -1,10 +1,11 @@
 # Commands
 
 What clients can send to a Nova server, and what it answers. [OPERATIONS.md](OPERATIONS.md) describes how to
-run one.
+run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis.
 
 | Command | Meaning |
 | --- | --- |
+| `AUTH [<user>] <password>` | [Log in](#logging-in), if the server has a password |
 | `PING` | Check server health |
 | `WRITE <series> <timestamp-ms> <value>` | Write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Write multiple points as one atomic WAL frame |
@@ -35,7 +36,7 @@ Conditions compare a label with a value (`=`, `!=`), compare its whole value wit
 (`=~`, `!~`), or ask whether the label exists (`host`, `!host`). The operation is one of:
 
 - nothing, for all points
-- `LAST <count>`, for the most recent points of each series
+- `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
 - `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
   second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
@@ -79,17 +80,30 @@ them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's set
 RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
 ```
 
+## Logging in
+
+If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
+
+```text
+AUTH 3f1c...
+OK
+```
+
+Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The only user is
+`default`, who doesn't have to be named. The answer to a wrong password takes a second, and the third ends the connection.
+A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
+
 ## Formats and limits
 
-Commands and responses are newline-delimited. This intentionally small protocol gives the engine
-a testable interface while its semantics mature. RESP3 and ecosystem-compatible ingestion
-interfaces will be evaluated in later milestones.
+Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
+Redis](REDIS.md), in which commands are sent as lists of arguments.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 16 KiB, request lines are capped at 8,192 bytes, the server
-allows up to 1,024 active TCP connections, and clients are closed after 60 seconds without a
-complete request line or without accepting any of a pending response.
+frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
+allows up to 1,024 active TCP connections, and clients are closed if they don't accept any of a pending
+response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
+all connections are in use and another client needs one.
 
 By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
 values for one label name. A write that would create a series beyond that is refused, while existing
@@ -133,14 +147,20 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
+| `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
+| `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`status_listen`](OPERATIONS.md#monitoring) has an address for HTTP |
 | `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
+| `NOAUTH` | The command needs a login, or the client took too long to log in |
+| `WRONGPASS` | The user or the password is wrong |
+| `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
+| `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
-| `IDLE_TIMEOUT` | A client stayed connected without completing a request line before the idle timeout |
-| `CORRUPT` | A log is damaged, see [Repairing a damaged log](OPERATIONS.md#repairing-a-damaged-log), or a segment is |
+| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
+| `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client
@@ -182,12 +202,155 @@ or split host and port, matching common database-client conventions:
 cargo run -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
 ```
 
-The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, `--raw`, and
-`--no-color`. Piped input is accepted and reuses one connection:
+The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
+input is accepted and reuses one connection:
 
 ```bash
 printf 'PING\nINFO\n' | cargo run -p nova-cli -- --raw
 ```
+
+### Passwords
+
+If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it from the first of these that is set:
+
+1. The file that `--password-file` or `NOVA_PASSWORD_FILE` names.
+2. The environment variable `NOVA_PASSWORD`.
+3. A question, if a person is at the terminal. What you type isn't shown.
+
+```bash
+NOVA_PASSWORD_FILE=nova-password cargo run -p nova-cli -- INFO
+```
+
+- There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
+  line and the shell saves it.
+- In an interactive session, `AUTH` asks for the password again, for example after it was changed. Commands that start
+  with `AUTH` or `HELLO` are never saved in the history.
+- `nova-cli` logs in again whenever it opens a connection. If the server refuses the password, it doesn't try the same one
+  again by itself.
+- If the server wants a password before a command, nothing was carried out. After you typed it, the command is sent again,
+  also if it writes.
+- Commands from a pipe can't wait for a person, so they need the file, the variable, or `AUTH <password>` as the first
+  line.
+
+**The password isn't encrypted on its way to the server.**
+
+### Relative times
+
+Wherever a command takes a time, the CLI also accepts one that is relative to now:
+
+```text
+nova> WRITE cpu.usage now 42.5
+nova> RANGE cpu.usage -1h now
+nova> QUERY cpu.usage -7d now AVG EVERY 1h
+```
+
+- `now` is the current time, `-1h` is an hour ago, and `+5m` is in five minutes. `now-1h` means the same as `-1h`.
+- The units are `ms`, `s`, `m` for minutes, `h`, `d`, `w`, and `y` for 365 days. They can be combined, as in
+  `-1h30m`.
+- The period after `EVERY` can have these units too.
+- A number without a unit is a timestamp in milliseconds, even if it is negative: `-1000` is one second before 1970.
+
+The CLI turns these into milliseconds before it sends the command, with the clock of the computer it runs on.
+The server itself only accepts milliseconds.
+
+### Output for other programs
+
+Answers are shown as tables by default. One of these options changes that:
+
+| Option | Output |
+| --- | --- |
+| `--json` | One line of JSON for each command |
+| `--csv` | CSV with a header |
+| `--raw` | What the server sent, as described above |
+
+```bash
+nova-cli --json QUERY 'cpu{region="lagos"}' -1h now LAST 1
+[{"metric":"cpu","labels":{"host":"web-01","region":"lagos"},"points":[{"timestamp":1700000000000,"value":42.5}]}]
+
+nova-cli --csv RANGE cpu.usage -1h now
+timestamp,value
+1700000000000,42.5
+```
+
+- Numbers can be read back exactly. JSON has no numbers for infinity and for values that aren't a number, so these are
+  the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`.
+- `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO` and
+  `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
+- `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
+  `limit` in CSV, where the first row has no selector and is for all other series.
+- A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
+- The exit status is 1 if the server refused a command, in every format.
+
+Output that doesn't go to a terminal has no colors, and the CLI adds no control characters to it.
+
+### Import and export
+
+`IMPORT` and `EXPORT` move points between files and the server. They are commands of the CLI, and the server only sees
+`BATCH` and `QUERY`.
+
+```text
+IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
+EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+```
+
+```bash
+nova-cli EXPORT cpu.csv 'cpu{region="lagos"}' -30d now
+nova-cli IMPORT cpu.csv
+gunzip --stdout cpu.jsonl.gz | nova-cli IMPORT - AS jsonl
+```
+
+The end of the file's name gives its format: `.csv`, `.jsonl` or `.ndjson`, and `.lp` or `.line`. Any other name
+needs `AS`. The name `-` stands for the standard input or output, which only works outside of the interactive session. Inside
+it, names of files can't contain spaces.
+
+| Format | Content |
+| --- | --- |
+| `csv` | A first line that names the columns, and a line for each point |
+| `jsonl` | JSON Lines, such as `{"metric":"cpu","labels":{"host":"web-01"},"timestamp":1700000000000,"value":42.5}` |
+| `influx` | The line protocol of InfluxDB, for imports only |
+
+**CSV** needs the columns `timestamp`, in milliseconds, and `value`, in any order. The series is given in one of three
+ways:
+
+- A column `series`, such as `cpu{host="web-01"}`. Exports have this form. Its quotes are doubled, as always in CSV.
+- A column `metric`. Every other column is then a label, and empty fields mean that the series doesn't have it.
+- `INTO <series>`, if all points belong to one. This reads what `--csv RANGE` prints.
+
+**InfluxDB's format** has several fields in a line. Each becomes a series of its own:
+
+```text
+cpu,host=web-01 usage=42.5,idle=57.5 1700000000000000000
+```
+
+This gives `cpu.usage{host="web-01"}` and `cpu.idle{host="web-01"}`. A field called `value` gets the name of the
+measurement alone. `true` and `false` become 1 and 0. Fields with text are left out and counted, because Nova stores only
+numbers. Integers above 2<sup>53</sup> are rounded.
+
+Timestamps are nanoseconds unless `PRECISION` says otherwise, and are rounded down to
+milliseconds. If two points of a series fall into the same millisecond, the later line replaces the earlier one. Lines
+without a timestamp get the time at which the import started.
+
+How both behave:
+
+- Numbers stay the same bit for bit, except that all kinds of "not a number" become one.
+- The memory they need doesn't depend on the size of the file.
+- An import stops at the first wrong line and reports its number. Everything before that line is stored. When you have corrected
+  the file, import it again.
+- An import that is interrupted, for example with Ctrl-C, has stored some of the points, and not always those of the first
+  lines. Import the file again to complete it.
+- Importing a file again is safe, because points that are stored already are replaced with themselves. Lines in InfluxDB's
+  format without a timestamp are the exception: they get a new one each time, and are stored again.
+- An import sends several batches at once, over up to 16 connections. A batch has at most 8,192 bytes and takes at most
+  16 KiB in the server's log, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
+  series, the last one counts, as if they had been written one after the other.
+- If the connection is lost during an import, the CLI reports the lines whose points may or may not be stored.
+- Points that are older than their [limit](#retention) are imported and counted like all others, but they have expired
+  already: no query or export returns them, and they are deleted later.
+- An export reads one part after the other. Writes that happen at the same time may be missing. It
+  never replaces an existing file, and a file only gets its name when it is complete.
+- An export covers one metric, because the server can't list its metrics yet.
+
+### Lost connections
 
 If the server was restarted, or closed the connection because nothing was sent for a while, the next command
 connects again by itself. When there is no server, the prompt changes to `not connected>`, and each command
@@ -209,8 +372,14 @@ Connecting fails after 10 seconds. There is no time limit for answers, since a q
 waiting: the interactive session goes on with a new connection, and any other use of the CLI ends. A write may
 then have been carried out or not.
 
-For connection diagnostics, run:
+### Diagnostics
+
+To check the connection, run:
 
 ```bash
 cargo run -p nova-cli -- DOCTOR
 ```
+
+It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That
+includes a server that needs a password when none was given, so that a health check works without one. It is 1 if
+the password is wrong.

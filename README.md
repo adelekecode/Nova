@@ -9,8 +9,8 @@
 
 ### A small, fast database for numbers that never stop arriving.
 
-[Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Running Nova](docs/OPERATIONS.md) ·
-[Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
+[Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -69,19 +69,21 @@ few minutes the first time, and starts it:
 ```bash
 git clone https://github.com/adelekecode/Nova.git
 cd Nova
+echo "NOVA_PASSWORD=$(openssl rand -hex 32)" > .env
 docker compose up --detach --wait
 docker compose exec nova nova-cli
 ```
+
+The file `.env` now holds the password that programs need to connect. `nova-cli` in the container knows it already.
 
 The data is in a volume, so it is still there after `docker compose down` and the next start. Adding `--volumes`
 **deletes it**. After updating the code, start Nova with `--build`. To make `INFO` show the commit, build with
 `NOVA_COMMIT="$(git rev-parse HEAD)" docker compose build`.
 
 > [!CAUTION]
-> In a container, Nova has to listen on all addresses, or nothing outside could reach it. It has no password
-> yet, so everyone who can connect can read and change all data. That is why [`compose.yaml`](compose.yaml)
-> opens the port on `127.0.0.1` only, where just this computer can connect. Don't remove that address: Docker
-> opens ports past firewalls such as `ufw`.
+> Connections aren't encrypted yet, so others on the network could read the password and the data on their way. That
+> is why [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
+> Don't remove that address: Docker opens ports past firewalls such as `ufw`.
 
 ## What works today
 
@@ -90,19 +92,18 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
-| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair a damaged log |
+| **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), and a [library for Rust](crates/client/README.md) |
+| **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
-| **Safety** | Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
+| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** Redis clients, client libraries, authentication and encryption, backups, and
-more than one server. **Nova has no password, so keep it on a network that you trust.**
+**Not yet:** encrypted connections, users with different rights, backups, and more than one server. **Keep Nova on a
+network that you trust.**
 
 ## What comes next
 
-1. **Redis clients.** Nova will speak the Redis protocol and understand the most common `TS.*` commands, so
-   that existing clients and tools work.
-2. **A better `nova-cli`.** It completes commands already. Relative times, import and export, live views, and
-   charts in the terminal follow.
+1. **A better `nova-cli`.** It already completes commands, understands times such as `-1h`, and imports and exports
+   files. Live views and charts in the terminal follow.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
@@ -221,6 +222,7 @@ crates/
 ├── replication     Replication and failover primitives
 ├── types           Shared domain types and validation
 ├── cli             User and operator command-line client
+├── client          Client library for Rust programs
 └── bench           Write-load generator and microbenchmarks
 ```
 

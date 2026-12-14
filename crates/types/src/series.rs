@@ -278,6 +278,35 @@ pub struct LabelMatcher {
     pub value: String,
 }
 
+/// A condition on one label, for finding series of any metric.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LabelFilter {
+    /// The label's name, which can be any text.
+    pub name: String,
+    /// The label must have one of these values. If there are none, it must not exist.
+    pub values: Vec<String>,
+    /// Whether the opposite must be true.
+    pub is_negated: bool,
+}
+
+impl LabelFilter {
+    /// Returns whether a series satisfies this, given its value for the label.
+    #[must_use]
+    pub fn matches(&self, value: Option<&str>) -> bool {
+        let is_met = match value {
+            Some(value) => self.values.iter().any(|expected| expected == value),
+            None => self.values.is_empty(),
+        };
+        is_met != self.is_negated
+    }
+
+    /// Returns whether only series that have the label can satisfy this, with one of the values.
+    #[must_use]
+    pub const fn requires_value(&self) -> bool {
+        !self.is_negated && !self.values.is_empty()
+    }
+}
+
 /// Selects the series of one metric that satisfy every matcher.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Selector {

@@ -1,8 +1,9 @@
 //! A connection to a Nova server.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::OnceLock};
 
 use anyhow::{Context, ensure};
+use nova_server::Password;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -10,6 +11,9 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
 };
+
+/// What a server that this program didn't start needs, if anything.
+pub static PASSWORD: OnceLock<Password> = OnceLock::new();
 
 pub struct Connection {
     reader: BufReader<OwnedReadHalf>,
@@ -24,11 +28,17 @@ impl Connection {
             .with_context(|| format!("failed to connect to {address}"))?;
         stream.set_nodelay(true)?;
         let (reader, writer) = stream.into_split();
-        Ok(Self {
+        let mut connection = Self {
             reader: BufReader::new(reader),
             writer,
             response: String::new(),
-        })
+        };
+        if let Some(password) = PASSWORD.get() {
+            let login = format!("AUTH {}\n", password.reveal());
+            let response = connection.request(&login).await?;
+            ensure!(response == "OK", "the login failed: {response}");
+        }
+        Ok(connection)
     }
 
     /// Sends a newline-terminated command and waits for the response line.

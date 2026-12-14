@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 
-use nova_types::{Selector, SeriesKey};
+use nova_types::SeriesKey;
 
-use crate::{SourceError, TimeRange, aggregate::Summary};
+use crate::{Selection, SourceError, TimeRange, aggregate::Summary};
 
 /// A fixed view of stored data.
 ///
@@ -21,17 +21,17 @@ pub trait Source {
     /// Identifies a chunk in this source.
     type Chunk;
 
-    /// Finds every series the selector matches, each exactly once and in any order.
+    /// Finds every series that is selected, each exactly once and in any order.
     ///
     /// The search should stop once it has found `limit` series. The query is refused in that case,
     /// so it does not matter which ones are returned.
     ///
     /// # Errors
     ///
-    /// Returns an error if the selector is invalid or the series cannot be read.
+    /// Returns an error if the selection is invalid or the series cannot be read.
     fn find_series(
         &self,
-        selector: &Selector,
+        selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError>;
 

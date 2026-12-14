@@ -1,0 +1,417 @@
+//! Offline inspection and repair of the live segments.
+//!
+//! A repair only leaves out whole blocks, and only finds them through the index, which has a checksum of
+//! its own. It never searches damaged bytes for something that looks intact, because clients choose many
+//! of the bytes in a segment. If the index can't be read, the segment can't be repaired.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use nova_types::{Point, SeriesKey};
+
+use crate::{
+    BlockFault, BlockStats, DamagedBlock, OpenFiles, Segment, SegmentBlock, SegmentStore,
+    StorageError, files, store, verify_segment,
+};
+
+/// Most points in [`EarlierValues::first`].
+const MAX_LISTED_VALUES: usize = 10;
+
+/// One entry of the list of live segments.
+#[derive(Debug)]
+pub struct LiveSegment {
+    /// The segment file.
+    pub path: PathBuf,
+    /// The open segment, or why it can't be opened.
+    pub segment: Result<Arc<Segment>, StorageError>,
+}
+
+/// A live segment whose blocks were all read.
+#[derive(Debug)]
+pub struct CheckedSegment {
+    /// The segment file.
+    pub path: PathBuf,
+    /// What was found, or why the segment can't be repaired.
+    pub result: Result<SegmentCheck, StorageError>,
+}
+
+/// What a check found in a segment.
+#[derive(Debug, Default)]
+pub struct SegmentCheck {
+    /// Number of blocks, intact or not.
+    pub blocks: u64,
+    /// Points in the intact blocks.
+    pub points: u64,
+    /// The damaged blocks, in file order.
+    pub lost: Vec<LostBlock>,
+}
+
+/// A damaged block, and what a repair that leaves it out changes.
+#[derive(Debug)]
+pub struct LostBlock {
+    /// Where the block is, and what is wrong with it.
+    pub damage: DamagedBlock,
+    /// What the block held, from the intact index.
+    pub stats: BlockStats,
+    /// The first timestamp of the series that has not expired.
+    pub keep_from: i64,
+    /// Values that the block may have replaced.
+    pub earlier: EarlierValues,
+}
+
+impl LostBlock {
+    /// Returns the first and the last timestamp that are lost, or `None` if all points had expired.
+    #[must_use]
+    pub fn span(&self) -> Option<(i64, i64)> {
+        let start = self.stats.start.max(self.keep_from);
+        (start <= self.stats.end).then_some((start, self.stats.end))
+    }
+}
+
+/// Points in older segments, in the time of a damaged block and of the same series, that nothing newer
+/// replaces.
+///
+/// Reads return all of them once the block is left out. Which of them the block had replaced is unknown,
+/// since its timestamps can't be read.
+#[derive(Debug, Default)]
+pub struct EarlierValues {
+    /// Number of points.
+    pub points: u64,
+    /// The first few of them.
+    pub first: Vec<Point>,
+    /// The timestamp of the last one.
+    pub last: Option<i64>,
+}
+
+/// A segment that another one has replaced.
+#[derive(Debug)]
+pub struct RepairedSegment {
+    /// Where the segment was.
+    pub path: PathBuf,
+    /// Where its file was kept.
+    pub backup: PathBuf,
+    /// The segment in its place, or `None` if no block was intact.
+    pub replacement: Option<PathBuf>,
+}
+
+/// Opens every live segment of the store in a directory, oldest first. Nothing is created or changed.
+///
+/// # Errors
+///
+/// Returns an error if the manifest is damaged, or is missing although there are segments. A segment
+/// that can't be opened is part of the result.
+pub fn live_segments(directory: &Path) -> Result<Vec<LiveSegment>, StorageError> {
+    let paths = store::live_paths(directory)?.into_iter();
+    Ok(paths
+        .map(|path| LiveSegment {
+            segment: store::open_live(path.clone()),
+            path,
+        })
+        .collect())
+}
+
+/// Reads every live segment of the store in a directory, oldest first, and finds out what a repair would
+/// leave out. Nothing is created or changed.
+///
+/// `keep_from` returns the first timestamp of a series that has not expired.
+///
+/// # Errors
+///
+/// Returns the same errors as [`live_segments`]. A segment that can't be repaired is part of the result.
+pub fn check_segments(
+    directory: &Path,
+    keep_from: impl Fn(&SeriesKey) -> i64,
+) -> Result<Vec<CheckedSegment>, StorageError> {
+    let live = live_segments(directory)?;
+    let opened: Vec<_> = live
+        .iter()
+        .map(|live| live.segment.as_ref().ok().cloned())
+        .collect();
+    let mut files = OpenFiles::default();
+    let check = |(position, live): (usize, LiveSegment)| {
+        let result = match &opened[position] {
+            Some(segment) => {
+                let older: Vec<_> = opened[..position].iter().flatten().collect();
+                let newer: Vec<_> = opened[position + 1..].iter().flatten().collect();
+                check_segment(segment, &older, &newer, &keep_from, &mut files)
+            }
+            None => live.segment.map(|_| SegmentCheck::default()),
+        };
+        CheckedSegment {
+            path: live.path,
+            result,
+        }
+    };
+    Ok(live.into_iter().enumerate().map(check).collect())
+}
+
+fn check_segment<'a>(
+    segment: &'a Segment,
+    older: &[&'a Arc<Segment>],
+    newer: &[&'a Arc<Segment>],
+    keep_from: impl Fn(&SeriesKey) -> i64,
+    files: &mut OpenFiles<'a>,
+) -> Result<SegmentCheck, StorageError> {
+    let mut check = SegmentCheck::default();
+    for series in segment.series() {
+        for block in series.blocks(i64::MIN, i64::MAX) {
+            check.blocks += 1;
+            let stats = *block.stats();
+            let damage = match block.read_columns(files) {
+                Ok(_) => {
+                    check.points += u64::from(stats.count);
+                    continue;
+                }
+                Err(error) => lost_with(&block, error)?,
+            };
+            let mut lost = LostBlock {
+                damage,
+                stats,
+                keep_from: keep_from(series.key()),
+                earlier: EarlierValues::default(),
+            };
+            if let Some(span) = lost.span() {
+                lost.earlier = earlier_values(older, newer, series.key(), span, files)?;
+            }
+            check.lost.push(lost);
+        }
+    }
+    Ok(check)
+}
+
+/// Returns what is wrong with a block that can't be read, or the error if its points may not be lost.
+fn lost_with(block: &SegmentBlock<'_>, error: StorageError) -> Result<DamagedBlock, StorageError> {
+    match error {
+        // The checksum matches, so a newer version wrote it. It is not for this one to drop.
+        error if error.needs_newer_version() => Err(error),
+        StorageError::DamagedBlock(damage) => Ok(damage),
+        StorageError::Io { source, .. } if is_unreadable(&source) => {
+            Ok(block.damaged(BlockFault::Unreadable))
+        }
+        error => Err(error),
+    }
+}
+
+/// Returns whether the disk can't read what is asked for. That is how many of them, and filesystems with
+/// checksums, report damage. Other errors, such as too many open files, say nothing about the data.
+fn is_unreadable(error: &io::Error) -> bool {
+    // `EIO`, and `ERROR_CRC` on Windows. The standard library has no name for them.
+    error.raw_os_error() == Some(if cfg!(windows) { 23 } else { 5 })
+}
+
+/// Finds the points in older segments that nothing newer replaces, from `start` to `end` inclusive.
+fn earlier_values<'a>(
+    older: &[&'a Arc<Segment>],
+    newer: &[&'a Arc<Segment>],
+    key: &SeriesKey,
+    (start, end): (i64, i64),
+    files: &mut OpenFiles<'a>,
+) -> Result<EarlierValues, StorageError> {
+    let mut earlier = EarlierValues::default();
+    let mut next = Some(start);
+    while let Some(start) = next {
+        let blocks: Vec<_> = older
+            .iter()
+            .filter_map(|segment| segment.get(key)?.blocks(start, end).next())
+            .collect();
+        // Going on only to where the first of these blocks ends keeps at most one of each segment in
+        // memory.
+        let Some(end_of_first) = blocks.iter().map(|block| block.stats().end).min() else {
+            break;
+        };
+        let window_end = end_of_first.min(end);
+        let mut values = BTreeMap::new();
+        for block in blocks {
+            let points = read_if_intact(&block, files)?;
+            values.extend(points.filter(|(time, _)| (start..=window_end).contains(time)));
+        }
+        for series in newer.iter().filter_map(|segment| segment.get(key)) {
+            for block in series.blocks(start, window_end) {
+                for (timestamp, _) in read_if_intact(&block, files)? {
+                    values.remove(&timestamp);
+                }
+            }
+        }
+
+        earlier.points += values.len() as u64;
+        earlier.last = values.keys().next_back().copied().or(earlier.last);
+        let room = MAX_LISTED_VALUES - earlier.first.len();
+        let points = values.into_iter().take(room);
+        let points = points.map(|(timestamp, value)| Point::new(timestamp, value));
+        earlier.first.extend(points);
+        next = window_end.checked_add(1).filter(|&next| next <= end);
+    }
+    Ok(earlier)
+}
+
+/// Returns no points if the block is damaged, since it is going to be left out as well.
+fn read_if_intact<'a>(
+    block: &SegmentBlock<'a>,
+    files: &mut OpenFiles<'a>,
+) -> Result<impl Iterator<Item = (i64, f64)> + use<>, StorageError> {
+    let (timestamps, values) = match block.read_columns(files) {
+        Err(StorageError::DamagedBlock(_)) => Default::default(),
+        Err(StorageError::Io { source, .. }) if is_unreadable(&source) => Default::default(),
+        columns => columns?,
+    };
+    Ok(timestamps.into_iter().zip(values))
+}
+
+/// Puts a new segment without the damaged blocks in the place of each segment that has any. Originals are
+/// kept under another name, so each repaired segment needs as much free space again.
+///
+/// `checked` is the result of [`check_segments`] for the same directory, which nothing may have used since
+/// then. The order of the segments doesn't change, as it decides which value of a timestamp is used.
+///
+/// Each segment is replaced in one step, after the new one was read as a check. `on_repaired` is called after
+/// each of them. If this is interrupted or fails, every segment is either as it was or repaired, and the
+/// repair can be repeated.
+///
+/// # Errors
+///
+/// Returns an error without changing anything if a segment can't be repaired, or another error if a file
+/// can't be read or written.
+pub fn repair_segments(
+    directory: &Path,
+    checked: Vec<CheckedSegment>,
+    mut on_repaired: impl FnMut(RepairedSegment),
+) -> Result<(), StorageError> {
+    let mut damaged = Vec::new();
+    for CheckedSegment { path, result } in checked {
+        let lost = result?.lost;
+        if !lost.is_empty() {
+            damaged.push((path, lost));
+        }
+    }
+    // Opening a store creates it if there is none.
+    if damaged.is_empty() {
+        return Ok(());
+    }
+
+    let mut store = SegmentStore::open(directory)?;
+    for (path, lost) in damaged {
+        let mut live = store.segments().iter();
+        let segment = live.find(|segment| segment.path() == path).cloned();
+        let segment = segment.ok_or(StorageError::InvalidInput("the segment is not live"))?;
+        let replacement = write_without(&mut store, &segment, &lost)?;
+        // The original has to have its second name before it stops being live, or the next start would
+        // delete it.
+        let backup = files::keep_original(&path)?;
+        match &replacement {
+            Some(replacement) => store.replace(&[segment], replacement)?,
+            None => store.remove(&[segment])?,
+        }
+        on_repaired(RepairedSegment {
+            path,
+            backup,
+            replacement: replacement.map(|segment| segment.path().to_owned()),
+        });
+    }
+    Ok(())
+}
+
+/// Writes every block of a segment except the lost ones, which are in file order, to a new one. Returns
+/// `None` if there are no others.
+fn write_without(
+    store: &mut SegmentStore,
+    segment: &Segment,
+    lost: &[LostBlock],
+) -> Result<Option<Arc<Segment>>, StorageError> {
+    let mut writer = store.create_segment()?;
+    let mut files = OpenFiles::default();
+    let mut lost = lost.iter().map(|lost| &lost.damage).peekable();
+    let mut points = 0;
+    for series in segment.series() {
+        let mut blocks: Vec<_> = series.blocks(i64::MIN, i64::MAX).enumerate().collect();
+        blocks.retain(|(position, _)| {
+            let is_lost = |damage: &&DamagedBlock| {
+                damage.block == *position && damage.series == *series.key()
+            };
+            lost.next_if(is_lost).is_none()
+        });
+        if blocks.is_empty() {
+            continue;
+        }
+        writer.start_series(series.key())?;
+        for (_, block) in blocks {
+            points += u64::from(block.stats().count);
+            let (timestamps, values) = block.read_columns(&mut files)?;
+            let columns = timestamps.into_iter().zip(values);
+            writer.add_points(columns.map(|(timestamp, value)| Point::new(timestamp, value)))?;
+        }
+        writer.end_series()?;
+    }
+    if points == 0 {
+        return Ok(None);
+    }
+    let written = writer.finish()?;
+    expect_intact(written.path(), points)?;
+    Ok(Some(Arc::new(written)))
+}
+
+/// Reads a new segment back, before anything relies on it.
+fn expect_intact(path: &Path, points: u64) -> Result<(), StorageError> {
+    let report = verify_segment(path)?;
+    if !report.damage.is_empty() || report.points != points {
+        return Err(StorageError::damaged(
+            path,
+            "the new segment does not hold what was written",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, path::Path};
+
+    use nova_compression::CodecError;
+    use nova_types::{MetricName, Point};
+    use tempfile::tempdir;
+
+    use super::{expect_intact, lost_with};
+    use crate::{BlockFault, SegmentStore, StorageError};
+
+    #[test]
+    fn a_new_segment_is_read_back() {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let mut writer = store.create_segment().unwrap();
+        let key = MetricName::new("cpu").unwrap().into();
+        writer.add_series(&key, [Point::new(1, 1.0)]).unwrap();
+        let segment = writer.finish().unwrap();
+        expect_intact(segment.path(), 1).unwrap();
+        assert!(expect_intact(segment.path(), 2).is_err());
+    }
+
+    #[test]
+    fn only_errors_that_the_data_causes_mean_that_a_block_is_lost() {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let mut writer = store.create_segment().unwrap();
+        let key = MetricName::new("cpu").unwrap().into();
+        writer.add_series(&key, [Point::new(1, 1.0)]).unwrap();
+        let segment = writer.finish().unwrap();
+        let block = segment.get(&key).unwrap().blocks(0, 1).next().unwrap();
+        let fault = |error| lost_with(&block, error).map(|damage| damage.fault);
+
+        let io = |source| StorageError::io(Path::new("1.seg"), source);
+        let unreadable = io::Error::from_raw_os_error(if cfg!(windows) { 23 } else { 5 });
+        assert_eq!(fault(io(unreadable)).unwrap(), BlockFault::Unreadable);
+        // No permission, and too many open files.
+        for code in [1, 24] {
+            let error = fault(io(io::Error::from_raw_os_error(code))).unwrap_err();
+            assert_eq!(error.code(), "IO");
+        }
+
+        let damaged = |fault| StorageError::from(block.damaged(fault));
+        let checksum = BlockFault::Checksum;
+        assert_eq!(fault(damaged(checksum)).unwrap(), checksum);
+        let newer = damaged(BlockFault::Column(CodecError::UnknownCodec));
+        assert!(fault(newer).unwrap_err().needs_newer_version());
+    }
+}

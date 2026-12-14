@@ -7,9 +7,9 @@ use std::fmt;
 
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
-    InvalidLabels, InvalidSelector, InvalidSeries, LabelMatcher, LabelSet, MAX_LABEL_NAME_BYTES,
-    MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId, SeriesKey,
-    is_valid_label_name,
+    InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet,
+    MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, Selector, SeriesId,
+    SeriesKey, is_valid_label_name,
 };
 
 /// Maximum accepted metric-name length, in bytes.

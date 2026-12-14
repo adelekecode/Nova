@@ -100,6 +100,7 @@ fn operation() -> impl Strategy<Value = Operation> {
     );
     prop_oneof![
         Just(Operation::Points),
+        any::<usize>().prop_map(Operation::First),
         any::<usize>().prop_map(Operation::Last),
         aggregation.prop_map(|(function, bucket_width, group_by)| {
             Operation::Aggregate(Aggregation {
@@ -239,6 +240,7 @@ fn query_words(query: &QueryCommand) -> Vec<String> {
     ];
     match &query.operation {
         Operation::Points => {}
+        Operation::First(count) => words.extend(["FIRST".to_owned(), count.to_string()]),
         Operation::Last(count) => words.extend(["LAST".to_owned(), count.to_string()]),
         Operation::Aggregate(aggregation) => {
             words.push(format!("{:?}", aggregation.function));

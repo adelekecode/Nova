@@ -12,7 +12,7 @@ use std::{
 
 use nova_engine::{Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
-use nova_protocol::{Command, ParseError};
+use nova_protocol::Command;
 
 use crate::{GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION};
 
@@ -42,6 +42,7 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
+    has_password: bool,
 }
 
 impl Default for Monitor {
@@ -58,10 +59,14 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits) {
+    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
-        let _ = self.serving.set(Serving { engine, limits });
+        let _ = self.serving.set(Serving {
+            engine,
+            limits,
+            has_password,
+        });
         *self.lock_phase() = Phase::Running;
     }
 
@@ -130,6 +135,16 @@ impl Monitor {
                 "connections",
                 &format_args!("{connections} of {}", limits.max_connections),
             );
+            line(
+                "connections_before_login",
+                &metrics.connections_before_login.get(),
+            );
+            let password = if serving.has_password {
+                "needed"
+            } else {
+                "none"
+            };
+            line("password", &password);
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -242,13 +257,19 @@ pub enum RequestKind {
     Explain,
     Retention,
     Info,
+    /// A series was created without points.
+    Create,
+    /// What clients of Redis ask about the connection itself.
+    Connection,
+    /// A login, also as a part of `HELLO`.
+    Auth,
     /// The request could not be parsed.
     Invalid,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 12] = [
         "ping",
         "write",
         "batch",
@@ -257,6 +278,9 @@ impl RequestKind {
         "explain",
         "retention",
         "info",
+        "create",
+        "connection",
+        "auth",
         "invalid",
     ];
 
@@ -265,18 +289,17 @@ impl RequestKind {
     }
 }
 
-impl From<&Result<Command, ParseError>> for RequestKind {
-    fn from(command: &Result<Command, ParseError>) -> Self {
+impl From<&Command> for RequestKind {
+    fn from(command: &Command) -> Self {
         match command {
-            Ok(Command::Ping) => Self::Ping,
-            Ok(Command::Write { .. }) => Self::Write,
-            Ok(Command::Batch { .. }) => Self::Batch,
-            Ok(Command::Range { .. }) => Self::Range,
-            Ok(Command::Query(_)) => Self::Query,
-            Ok(Command::Explain(_)) => Self::Explain,
-            Ok(Command::Retention(_)) => Self::Retention,
-            Ok(Command::Info) => Self::Info,
-            Err(_) => Self::Invalid,
+            Command::Ping => Self::Ping,
+            Command::Write { .. } => Self::Write,
+            Command::Batch { .. } => Self::Batch,
+            Command::Range { .. } => Self::Range,
+            Command::Query(_) => Self::Query,
+            Command::Explain(_) => Self::Explain,
+            Command::Retention(_) => Self::Retention,
+            Command::Info => Self::Info,
         }
     }
 }
@@ -285,6 +308,8 @@ impl From<&Result<Command, ParseError>> for RequestKind {
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
     pub connections: Gauge,
+    /// Those that still have to log in.
+    pub connections_before_login: Gauge,
     pub connections_accepted: Counter,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
@@ -331,6 +356,11 @@ impl ServerMetrics {
             "nova_connections",
             "Open client connections.",
             self.connections.get(),
+        );
+        text.gauge(
+            "nova_connections_before_login",
+            "Open client connections that still have to log in.",
+            self.connections_before_login.get(),
         );
         text.counter(
             "nova_connections_accepted",
@@ -423,6 +453,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.memory_wait.total().as_secs_f64(),
     );
     text.histogram(
+        "nova_checkpoint_wait_seconds",
+        "Time that each segment in memory waited until writing it to disk started.",
+        &metrics.checkpoint_wait_seconds,
+    );
+    text.histogram(
         "nova_checkpoint_duration_seconds",
         "Time to write each segment from memory to disk.",
         &metrics.checkpoint_seconds,
@@ -480,7 +515,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
     text.gauge(
         "nova_memory_bytes",
-        "Estimated memory for series, points, and the indexes of segments.",
+        "Estimated memory for series, their descriptions, points, and the indexes of segments.",
         status.memory_bytes,
     );
     text.gauge(
@@ -540,7 +575,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -567,10 +602,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        queue.commit(write.unwrap()).await.unwrap();
+        let commit = queue.submit(write.unwrap()).await.unwrap();
+        commit.wait().await.unwrap();
         assert!(monitor.health().is_ok());
         drop(queue);
         task.await.unwrap();
@@ -582,7 +618,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default());
+        monitor.start(&engine, ServerLimits::default(), false);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());
@@ -592,7 +628,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_request_has_its_own_name() {
-        let parse = |text| RequestKind::from(&nova_protocol::parse(text)).name();
+        let kind = |text| RequestKind::from(&nova_protocol::parse(text).unwrap()).name();
         for (text, name) in [
             ("PING", "ping"),
             ("WRITE cpu 1 1", "write"),
@@ -602,9 +638,10 @@ mod tests {
             ("EXPLAIN QUERY cpu 1 1", "explain"),
             ("RETENTION", "retention"),
             ("INFO", "info"),
-            ("NOPE", "invalid"),
         ] {
-            assert_eq!(parse(text), name);
+            assert_eq!(kind(text), name);
         }
+        assert_eq!(RequestKind::Connection.name(), "connection");
+        assert_eq!(RequestKind::Invalid.name(), "invalid");
     }
 }

@@ -155,7 +155,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Startup recovery without replaying the entire lifetime WAL
 - [x] Snapshot/checkpoint format
 - [x] WAL truncation only after checkpoint durability is proven
-- [ ] Segment inspection and repair CLI
+- [x] Segment inspection and repair CLI
 
 **Exit criteria**
 
@@ -250,13 +250,13 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 9 — stable protocols and ecosystem integrations
 
 - [ ] Versioned native protocol with capability negotiation
-- [ ] RESP3 compatibility where semantics fit Nova cleanly
+- [x] RESP3 compatibility where semantics fit Nova cleanly
 - [ ] HTTP ingestion and query API
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset
 - [x] OpenMetrics exposition for Nova internals
-- [ ] Import/export tools for CSV and line-oriented formats
-- [ ] Rust client with connection pooling, batching, retries, and timeouts
+- [x] Import/export tools for CSV and line-oriented formats
+- [x] Rust client with connection pooling, batching, retries, and timeouts
 - [ ] Go, Python, Java, and TypeScript clients based on demonstrated demand
 - [ ] Grafana data-source integration
 - [ ] Docker image, Compose example, and package artifacts

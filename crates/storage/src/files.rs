@@ -26,9 +26,7 @@ pub struct UnpublishedFile {
 
 impl UnpublishedFile {
     pub fn create(path: PathBuf) -> Result<Self, StorageError> {
-        let mut temporary = OsString::from(&path);
-        temporary.push(TEMPORARY_SUFFIX);
-        let temporary = PathBuf::from(temporary);
+        let temporary = with_suffix(&path, TEMPORARY_SUFFIX);
         let file = File::create(&temporary).map_err(|error| StorageError::io(&temporary, error))?;
         Ok(Self {
             path,
@@ -72,6 +70,42 @@ impl Drop for UnpublishedFile {
     }
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
+/// Durably gives a file a second name that is not in use yet and that nothing reads or deletes, and
+/// returns it. The file is copied only where the filesystem doesn't support that.
+pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
+    let mut number = 1;
+    loop {
+        let backup = with_suffix(path, &format!(".damaged-{number}"));
+        let is_used = backup
+            .try_exists()
+            .map_err(|error| StorageError::io(&backup, error))?;
+        if !is_used {
+            if fs::hard_link(path, &backup).is_ok() {
+                sync_parent(&backup)?;
+            } else {
+                copy(path, &backup)?;
+            }
+            return Ok(backup);
+        }
+        number += 1;
+    }
+}
+
+/// Durably copies a file. The copy has its name only once it is complete.
+fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
+    // Opened first, so that nothing is created if this fails.
+    let mut input = File::open(from).map_err(|error| StorageError::io(from, error))?;
+    let mut output = UnpublishedFile::create(to.to_owned())?;
+    io::copy(&mut input, &mut output.output).map_err(|error| StorageError::io(from, error))?;
+    output.publish()
+}
+
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
@@ -110,4 +144,43 @@ pub fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::{copy, keep_original};
+
+    #[test]
+    fn originals_are_kept_under_names_that_are_free() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("1.seg");
+        assert!(keep_original(&path).is_err());
+        for number in 1..3 {
+            fs::write(&path, [number]).unwrap();
+            let backup = keep_original(&path).unwrap();
+            assert!(backup.ends_with(format!("1.seg.damaged-{number}")));
+            assert_eq!(fs::read(&backup).unwrap(), [number]);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_is_complete_or_missing() {
+        let directory = tempdir().unwrap();
+        let [from, to, other] = ["a", "b", "c"].map(|name| directory.path().join(name));
+        fs::write(&from, b"a").unwrap();
+        // What a crash during an earlier attempt left.
+        fs::write(directory.path().join("b.tmp"), b"longer").unwrap();
+        copy(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"a");
+
+        // A directory can be opened on some systems, but never copied.
+        assert!(copy(directory.path(), &other).is_err());
+        assert!(copy(&other, &other).is_err());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 }

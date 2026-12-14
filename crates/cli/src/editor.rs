@@ -4,7 +4,7 @@ use std::{borrow::Cow, iter};
 
 use rustyline::{
     Context, Helper,
-    completion::{Completer, Pair},
+    completion::{Completer, FilenameCompleter, Pair},
     highlight::Highlighter,
     hint::{Hint, Hinter},
     validate::Validator,
@@ -39,6 +39,9 @@ impl Completer for CommandHelper {
         position: usize,
         _context: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        if following(&split(&line[..position]).words).arguments.first() == Some(&"<file>") {
+            return FilenameCompleter::new().complete_path(line, position);
+        }
         Ok(complete(line, position))
     }
 }
@@ -235,21 +238,18 @@ mod tests {
     #[test]
     fn hints_at_what_is_missing() {
         for (line, expected) in [
-            ("WRITE", " <series> <timestamp-ms> <value>"),
-            ("WRITE ", "<series> <timestamp-ms> <value>"),
-            ("WRITE cpu", " <timestamp-ms> <value>"),
-            ("WRITE cpu ", "<timestamp-ms> <value>"),
-            ("w", "rite <series> <timestamp-ms> <value>"),
+            ("WRITE", " <series> <time> <value>"),
+            ("WRITE ", "<series> <time> <value>"),
+            ("WRITE cpu", " <time> <value>"),
+            ("WRITE cpu ", "<time> <value>"),
+            ("w", "rite <series> <time> <value>"),
             ("PIN", "G"),
-            (
-                "EXPLAIN ",
-                "QUERY <selector> <start-ms> <end-ms> [<operation>]",
-            ),
+            ("EXPLAIN ", "QUERY <selector> <start> <end> [<operation>]"),
             ("QUERY cpu 0 9 ", "[<operation>]"),
             ("QUERY cpu 0 9", " [<operation>]"),
             (
                 "QUERY cpu 0 9 A",
-                "VG [EVERY <ms>] [BY <label>,... | COMBINED]",
+                "VG [EVERY <period>] [BY <label>,... | COMBINED]",
             ),
         ] {
             assert_eq!(hint(line).expect(line).display(), expected, "{line}");

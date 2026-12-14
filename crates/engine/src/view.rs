@@ -10,8 +10,8 @@ use std::{
 use nova_index::{IndexError, Patterns};
 use nova_metrics::Counter;
 use nova_query::{
-    ChunkInfo, Columns, Execution, Operation, Query, QueryError, Source, SourceError, Statistics,
-    TimeRange,
+    ChunkInfo, Columns, Execution, Operation, Query, QueryError, Selection, Source, SourceError,
+    Statistics, TimeRange,
 };
 use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
 use nova_types::{Selector, SeriesId, SeriesKey};
@@ -54,23 +54,36 @@ impl View {
         read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
     ) -> Result<Self, QueryError> {
         execution.check()?;
-        let selector = query.selector();
-        let patterns = Patterns::compile(selector).map_err(index_error)?;
-        let prepared = prepare(selector, &patterns, cutoffs, execution, &read_memory)?;
-        // Only series that were created since then are missing.
-        let start_of = |id, key: &SeriesKey| match prepared.get(&id) {
-            Some(start) => *start,
-            None => patterns.matches(key).then(|| cutoffs.of(key)),
+        let (memory, ids) = match query.selection() {
+            Selection::Matching(selector) => {
+                let patterns = Patterns::compile(selector).map_err(index_error)?;
+                let prepared = prepare(selector, &patterns, cutoffs, execution, &read_memory)?;
+                // Only series that were created since then are missing.
+                let start_of = |id, key: &SeriesKey| match prepared.get(&id) {
+                    Some(start) => *start,
+                    None => patterns.matches(key).then(|| cutoffs.of(key)),
+                };
+                let memory = read_memory();
+                let ids = memory.index.select_without_patterns(selector);
+                let found = ids.into_iter().filter_map(|id| {
+                    let key = memory.index.shared_key(id)?;
+                    let first_visible = start_of(id, &key)?;
+                    Some((id, key, first_visible))
+                });
+                let found: Vec<_> = found.collect();
+                (memory, found)
+            }
+            Selection::Series(keys) => {
+                let starts: Vec<_> = keys.iter().map(|key| cutoffs.of(key)).collect();
+                let memory = read_memory();
+                let found = keys.iter().zip(starts).filter_map(|(key, first_visible)| {
+                    let id = memory.index.id(key)?;
+                    Some((id, memory.index.shared_key(id)?, first_visible))
+                });
+                let found: Vec<_> = found.collect();
+                (memory, found)
+            }
         };
-
-        let memory = read_memory();
-        let ids = memory.index.select_without_patterns(selector);
-        let found = ids.into_iter().filter_map(|id| {
-            let key = memory.index.shared_key(id)?;
-            let first_visible = start_of(id, &key)?;
-            Some((id, key, first_visible))
-        });
-        let ids: Vec<_> = found.collect();
         let max_series = execution.limits().max_series;
         if ids.len() > max_series {
             return Err(QueryError::SeriesLimit(max_series));
@@ -78,7 +91,7 @@ impl View {
 
         let last = match query.operation() {
             Operation::Last(count) => *count,
-            Operation::Points | Operation::Aggregate(_) => usize::MAX,
+            Operation::Points | Operation::First(_) | Operation::Aggregate(_) => usize::MAX,
         };
         let (start, end) = (query.range().start(), query.range().end());
         let mut recent = Segment::default();
@@ -163,10 +176,10 @@ impl<'a> Source for Reader<'a> {
     type Series = &'a VisibleSeries;
     type Chunk = Chunk<'a>;
 
-    /// Lists the series that the view was opened for, whatever the selector.
+    /// Lists the series that the view was opened for, whatever the selection.
     fn find_series(
         &self,
-        _selector: &Selector,
+        _selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError> {
         let series = self.view.series.iter().take(limit);

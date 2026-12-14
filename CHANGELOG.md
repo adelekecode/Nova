@@ -8,6 +8,20 @@ Nova has not had a release yet.
 
 ### Added
 
+- **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
+  in with `AUTH`. Guessing is slowed down for the address that tries. [How to use it](docs/OPERATIONS.md#passwords)
+- `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
+  asks for it. [How it works](docs/COMMANDS.md#passwords)
+- Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
+  the most common time-series commands of Redis, such as `TS.ADD` and `TS.MRANGE`. [REDIS.md](docs/REDIS.md) lists
+  these and every difference from Redis.
+- Clients can send requests without waiting for the answers to earlier ones. Writes that arrive together wait for
+  the disk together, so one connection can write many thousand points per second.
+- `QUERY ... FIRST <count>` returns the oldest points of each series.
+- Guides for [Python, TypeScript, Go, and Java](clients/README.md), which use the Redis client of each language.
+- [`nova-client`](crates/client/README.md), a library for Rust programs. It shares connections, divides points
+  into batches, has time limits, and connects again after a restart. A write that may have been stored already
+  is only repeated if you allow it.
 - Points can expire. `retention` sets how long all points are kept, such as `30d`, and the command
   `RETENTION SET cpu{env="test"} 12h` sets other limits for some series. **Expired points are hidden at once and
   deleted from disk later**, by default not before 10 minutes after the last change (`expiry_delay_ms`). Nothing
@@ -46,6 +60,9 @@ Nova has not had a release yet.
   replayed on startup. A write that was interrupted by a crash is removed.
 - `nova-server repair` reports damage to a stopped server's logs. With `--apply` it keeps every intact
   write and a copy of each original log.
+- `nova-server repair` also checks segments. It names the series and times in damaged blocks, and earlier values that
+  can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals.
+- `nova-server segments` lists a stopped server's segments with their sizes, series, points, and times.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.
 - Limits on connections, request size, metric names, and idle time.
@@ -60,10 +77,21 @@ Nova has not had a release yet.
   whose answer was lost is reported, and not sent again.
 - `nova-cli` shows control characters in answers as symbols in a terminal, gives up connecting after 10 seconds,
   and stores each command in the history before it runs.
+- `nova-cli` accepts times relative to now, such as `RANGE cpu -1h now`, and periods such as `EVERY 5m`.
+- `nova-cli --json` and `nova-cli --csv` print answers for other programs, and keep numbers exact.
+- `nova-cli IMPORT` reads points from CSV, JSON Lines, and the line protocol of InfluxDB, and `nova-cli EXPORT` writes
+  CSV and JSON Lines. Numbers stay exact, and memory doesn't grow with the file.
+- `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed
 
+- **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
+  container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
+  environment, and are then open to everyone.
+- Idle clients stay connected. `client_idle_timeout_ms` now says when one can be closed to make room for another.
+- A request can have 256 KiB instead of 8 KiB, unless `max_request_bytes` says otherwise.
+- A command is ignored if the connection ends before its line does, because a part of it may be missing.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
 - A batch can take 16 KiB in the log instead of 1 KiB.

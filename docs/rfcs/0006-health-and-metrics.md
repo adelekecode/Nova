@@ -69,6 +69,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_log_sync_failures_total` | counter | Failed attempts |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
+| `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
 | `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |
 | `nova_checkpoint_written_bytes_total` | counter | Bytes of those segments |
 | `nova_checkpoint_failures_total` | counter | Failed attempts |

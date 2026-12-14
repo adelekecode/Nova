@@ -5,23 +5,30 @@
 //! of the log they replace. `docs/rfcs/0001-segment-storage.md` specifies the file formats and the
 //! order of steps that keeps data safe between the two.
 
+mod descriptions;
 mod error;
 mod files;
 mod format;
 mod index;
 mod manifest;
 mod merge;
+mod repair;
 mod rules;
 mod segment;
 mod segment_writer;
 mod store;
 
+pub use descriptions::{DescriptionFile, StoredDescription, read_descriptions};
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use merge::SegmentMerge;
 pub use nova_wal::{
     DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
     inspect, repair,
+};
+pub use repair::{
+    CheckedSegment, EarlierValues, LiveSegment, LostBlock, RepairedSegment, SegmentCheck,
+    check_segments, live_segments, repair_segments,
 };
 pub use rules::{StoredRule, load_rules, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};

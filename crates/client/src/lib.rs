@@ -1,0 +1,520 @@
+//! A client for [Nova](https://github.com/adelekecode/Nova), a time-series database.
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use nova_client::{Client, Operation, Point};
+//!
+//! let client = Client::connect("127.0.0.1:7422").await?;
+//! let series = r#"cpu{host="web-01"}"#.parse()?;
+//! client.write(&series, Point::new(1_000, 0.5)).await?;
+//!
+//! let points = client.range(&series, 0..=2_000).await?;
+//! let newest = client.query(&"cpu".parse()?, 0..=2_000, Operation::Last(1)).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Timestamps are in milliseconds since 1970.
+//!
+//! # Connections
+//!
+//! A [`Client`] keeps its connections open and uses them again. Clones share them, so a program needs only
+//! one client for each server. Every request has a connection for itself until it is answered.
+//! [`Options`] sets how many there can be, and how long to wait.
+//!
+//! Any request can be given up by dropping its future, for example with `tokio::time::timeout`. This closes
+//! its connection. A write that was sent may still be stored.
+//!
+//! # Many points
+//!
+//! | | Use it for | The result says |
+//! | --- | --- | --- |
+//! | [`Client::write`] | Single points | Whether this point is stored |
+//! | [`Client::write_many`] | Points that are there already | Whether all of them are stored |
+//! | [`Writer`] | Points that arrive one by one | With each [`flush`](Writer::flush), whether all are stored |
+//!
+//! The last two divide points into batches that the server accepts. The server stores each batch completely
+//! or not at all, but this doesn't hold for several batches.
+//!
+//! # Failures
+//!
+//! A client connects again by itself when the server was restarted. What happens to a request depends on
+//! what the server may have done with it:
+//!
+//! | What failed | Reads | Writes |
+//! | --- | --- | --- |
+//! | No connection could be opened | Repeated | Repeated |
+//! | The server closed the connection because it needed the place, and says that it did not read the request | Repeated | Repeated |
+//! | The connection was lost before the answer arrived | Repeated | [`Error::Lost`], or repeated with [`Options::repeat_writes`] |
+//! | No answer arrived in time | [`Error::Timeout`] | [`Error::Timeout`] |
+//! | The server refused the request | [`Error::Refused`] | [`Error::Refused`] |
+//!
+//! Requests without an answer in time aren't repeated, because the server may still be busy with the first
+//! one. Changes of how long points are kept are never repeated once they were sent.
+//! [`Error::is_uncertain`] tells whether a failed write may have been stored.
+//!
+//! # Security
+//!
+//! Connections are neither encrypted nor protected by a password. Use them only in a network that you trust.
+
+mod connection;
+mod error;
+mod options;
+mod pool;
+mod requests;
+mod writer;
+
+use std::{
+    borrow::Borrow,
+    fmt,
+    io::{self, ErrorKind},
+    ops::RangeInclusive,
+    sync::Arc,
+    time::Duration,
+};
+
+use nova_protocol::{Command, QueryCommand, RetentionCommand, parse_result, parse_retention_list};
+use tokio::time::sleep;
+
+pub use error::Error;
+pub use nova_protocol::RetentionList;
+pub use nova_query::{Aggregation, Function, Operation, SeriesResult};
+pub use nova_types::{
+    LabelMatcher, LabelSet, MatchKind, MetricName, Point, Retention, Selector, SeriesKey,
+};
+pub use options::Options;
+pub use writer::Writer;
+
+use connection::Interrupted;
+use pool::Pool;
+use requests::{EncodedPoint, Requests};
+
+/// Most requests that are sent before their answers are read. This limits memory, and what has to be sent
+/// again after a lost connection.
+const MAX_REQUESTS_AHEAD: usize = 64;
+/// How long to wait before the first repetition.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+
+/// A connection pool for one Nova server. Clones share it.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+struct Inner {
+    options: Options,
+    pool: Pool,
+}
+
+/// What can happen if a request is carried out twice.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Effect {
+    /// Nothing.
+    Read,
+    /// Nothing, unless something else changed the same points in between.
+    Write,
+    /// Anything.
+    Other,
+}
+
+impl Client {
+    /// Connects to a server at `host:port`, with default [`Options`]. If that fails, it is
+    /// [tried again](Options::retries) like any request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Connect`] if the server can't be reached, has no place for another connection, or
+    /// is not Nova.
+    pub async fn connect(address: impl Into<String>) -> Result<Self, Error> {
+        Options::new(address).connect().await
+    }
+
+    pub(crate) async fn with_options(options: Options) -> Result<Self, Error> {
+        let pool = Pool::new(options.max_connections);
+        let client = Self(Arc::new(Inner { options, pool }));
+        client.ping().await?;
+        Ok(client)
+    }
+
+    pub(crate) fn options(&self) -> &Options {
+        &self.0.options
+    }
+
+    /// Checks that the server answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it doesn't.
+    pub async fn ping(&self) -> Result<(), Error> {
+        let request = self.command("PING", &Command::Ping)?;
+        let answer = self.ask(&request, Effect::Read).await?;
+        expect(&answer, "PONG")
+    }
+
+    /// Writes one point. A point of the same series with the same timestamp is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server did not confirm that the point is stored.
+    /// [The documentation of this crate](crate#failures) says when it may be stored anyway.
+    pub async fn write(&self, series: &SeriesKey, point: Point) -> Result<(), Error> {
+        let point = EncodedPoint::new(series, &point);
+        self.send_writes(&Requests::write(&point, self.options().max_request_bytes)?)
+            .await
+    }
+
+    /// Writes points of any series, in as many batches as necessary. If several have the same series and
+    /// timestamp, the last one counts.
+    ///
+    /// ```no_run
+    /// # async fn example(client: nova_client::Client) -> Result<(), Box<dyn std::error::Error>> {
+    /// use nova_client::Point;
+    ///
+    /// let series = "temperature".parse()?;
+    /// let points = (0..100_000).map(|second| (&series, Point::new(second * 1000, 21.5)));
+    /// client.write_many(points).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error. **Any part of the points may be stored then**, whatever the error is.
+    /// Writing all of them again is harmless under [the same condition](Options::repeat_writes) as
+    /// repeating a write.
+    pub async fn write_many<S: Borrow<SeriesKey>>(
+        &self,
+        points: impl IntoIterator<Item = (S, Point)>,
+    ) -> Result<(), Error> {
+        let mut requests = Requests::new(self.options().max_request_bytes);
+        let mut encoded = EncodedPoint::default();
+        for (series, point) in points {
+            encoded.set(series.borrow(), &point);
+            if requests.len() >= MAX_REQUESTS_AHEAD && !requests.has_room_for(&encoded) {
+                self.send_writes(&requests).await?;
+                requests.clear();
+            }
+            requests.add(&encoded)?;
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
+        self.send_writes(&requests).await
+    }
+
+    /// Starts to collect points and write them in batches. This needs a Tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it is called outside of a Tokio runtime.
+    #[must_use]
+    pub fn writer(&self) -> Writer {
+        Writer::start(self.clone())
+    }
+
+    /// Reads the points of one series whose timestamps are in a range, with the oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range ends before it starts, or the server can't be reached.
+    pub async fn range(
+        &self,
+        series: &SeriesKey,
+        timestamps: RangeInclusive<i64>,
+    ) -> Result<Vec<Point>, Error> {
+        let (start, end) = timestamps.into_inner();
+        let command = Command::Range {
+            series: series.clone(),
+            start,
+            end,
+        };
+        let request = self.command(&format!("RANGE {series} {start} {end}"), &command)?;
+        let answer = self.ask(&request, Effect::Read).await?;
+        parse_points(&answer).ok_or_else(|| Error::unexpected(&answer))
+    }
+
+    /// Reads or aggregates every series that matches a selector.
+    ///
+    /// ```no_run
+    /// # async fn example(client: nova_client::Client) -> Result<(), Box<dyn std::error::Error>> {
+    /// use nova_client::{Aggregation, Function, Operation};
+    ///
+    /// // The average of each region per minute.
+    /// let operation = Operation::Aggregate(Aggregation {
+    ///     function: Function::Avg,
+    ///     bucket_width: Some(60_000),
+    ///     group_by: Some(vec!["region".to_owned()]),
+    /// });
+    /// let selector = r#"cpu{host=~"web-.*"}"#.parse()?;
+    /// for series in client.query(&selector, 0..=3_600_000, operation).await? {
+    ///     println!("{} has {} values", series.key, series.points.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query is invalid or needs more than the server's limits allow, or the server
+    /// can't be reached.
+    pub async fn query(
+        &self,
+        selector: &Selector,
+        timestamps: RangeInclusive<i64>,
+        operation: Operation,
+    ) -> Result<Vec<SeriesResult>, Error> {
+        let (start, end) = timestamps.into_inner();
+        let text = format!("QUERY {selector} {start} {end}{}", words_of(&operation));
+        let command = Command::Query(QueryCommand {
+            selector: selector.clone(),
+            start,
+            end,
+            operation,
+        });
+        let request = self.command(&text, &command)?;
+        let answer = self.ask(&request, Effect::Read).await?;
+        parse_result(&answer).map_err(|_| Error::unexpected(&answer))
+    }
+
+    /// Returns how long points are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server can't be reached.
+    pub async fn retention(&self) -> Result<RetentionList, Error> {
+        let command = Command::Retention(RetentionCommand::List);
+        let request = self.command("RETENTION", &command)?;
+        let answer = self.ask(&request, Effect::Read).await?;
+        parse_retention_list(&answer).map_err(|_| Error::unexpected(&answer))
+    }
+
+    /// Sets how long the points of the series that match a selector are kept. **Points that are older
+    /// disappear at once, and are deleted soon after.**
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server did not confirm the change.
+    pub async fn set_retention(
+        &self,
+        selector: &Selector,
+        retention: Retention,
+    ) -> Result<(), Error> {
+        let text = format!("RETENTION SET {selector} {retention}");
+        let command = Command::Retention(RetentionCommand::Set {
+            selector: selector.clone(),
+            retention,
+        });
+        let request = self.command(&text, &command)?;
+        let answer = self.ask(&request, Effect::Other).await?;
+        expect(&answer, "OK")
+    }
+
+    /// Removes the rule with exactly the conditions of a selector. Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server did not confirm the change.
+    pub async fn remove_retention(&self, selector: &Selector) -> Result<bool, Error> {
+        let text = format!("RETENTION REMOVE {selector}");
+        let command = Command::Retention(RetentionCommand::Remove {
+            selector: selector.clone(),
+        });
+        let request = self.command(&text, &command)?;
+        match self.ask(&request, Effect::Other).await {
+            Ok(answer) => expect(&answer, "OK").map(|()| true),
+            Err(Error::Refused { code, .. }) if code == "UNKNOWN_RULE" => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Waits for the requests that were sent before this, and closes all connections. Later requests of any
+    /// clone fail with [`Error::Closed`].
+    ///
+    /// Call [`Writer::flush`] first, or points that are waiting in a writer are not sent. Without calling
+    /// this, connections are closed when the last clone is dropped.
+    pub async fn close(&self) {
+        self.0.pool.close(self.options().max_connections).await;
+    }
+
+    fn command(&self, text: &str, command: &Command) -> Result<Requests, Error> {
+        Requests::command(text, command, self.options().max_request_bytes)
+    }
+
+    /// Sends writes over one connection, so that they are stored in this order.
+    pub(crate) async fn send_writes(&self, requests: &Requests) -> Result<(), Error> {
+        for answer in self.send(requests, Effect::Write).await? {
+            expect(&answer, "OK")?;
+        }
+        Ok(())
+    }
+
+    /// Sends a single request and returns the answer.
+    async fn ask(&self, request: &Requests, effect: Effect) -> Result<String, Error> {
+        let answers = self.send(request, effect).await?;
+        Ok(answers.into_iter().next().unwrap_or_default())
+    }
+
+    /// Sends requests and returns the answers, unless one of them is an error. What is sent again after a
+    /// failure starts with the first request that has no answer.
+    async fn send(&self, requests: &Requests, effect: Effect) -> Result<Vec<String>, Error> {
+        let mut answers = Vec::with_capacity(requests.len());
+        // Why it is unknown whether something was stored.
+        let mut uncertainty = None;
+        let mut pause = FIRST_PAUSE;
+        let mut retries = self.options().retries;
+        loop {
+            let result = self.try_send(requests, &mut answers).await;
+            if let Some(refusal) = answers.iter().find_map(|answer| Error::from_answer(answer)) {
+                return Err(refusal);
+            }
+            let (error, can_repeat) = match result {
+                Ok(()) => return Ok(answers),
+                Err(Failure::NotSent(error)) => {
+                    let can_repeat = matches!(error, Error::Connect { .. });
+                    (uncertainty.clone().unwrap_or(error), can_repeat)
+                }
+                Err(Failure::Sent(error)) => {
+                    let can_repeat = matches!(error, Error::Lost(_))
+                        && match effect {
+                            Effect::Read => true,
+                            Effect::Write => self.options().repeat_writes,
+                            Effect::Other => false,
+                        };
+                    if effect != Effect::Read {
+                        uncertainty = Some(error.clone());
+                    }
+                    (error, can_repeat)
+                }
+            };
+            if !can_repeat || retries == 0 {
+                return Err(error);
+            }
+            retries -= 1;
+            sleep(pause).await;
+            pause = pause.saturating_mul(2);
+        }
+    }
+
+    /// Sends the requests that have no answer yet, once.
+    async fn try_send(
+        &self,
+        requests: &Requests,
+        answers: &mut Vec<String>,
+    ) -> Result<(), Failure> {
+        let options = self.options();
+        let mut lease = self.0.pool.take(options).await.map_err(Failure::NotSent)?;
+        let result = lease
+            .connection
+            .exchange(
+                requests.after(answers.len()),
+                requests.len(),
+                options.answer_timeout,
+                answers,
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                lease.give_back();
+                Ok(())
+            }
+            Err(Interrupted::Unread) => {
+                let source = io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "the server needed the connection for another client",
+                );
+                Err(Failure::NotSent(Error::Connect {
+                    address: options.address.clone(),
+                    source: Arc::new(source),
+                }))
+            }
+            Err(Interrupted::Lost(error)) => Err(Failure::Sent(Error::Lost(Arc::new(error)))),
+            Err(Interrupted::Timeout) => Err(Failure::Sent(Error::Timeout)),
+        }
+    }
+}
+
+/// The address, but not how many connections there are.
+impl fmt::Debug for Client {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_tuple("Client");
+        debug.field(&self.options().address).finish()
+    }
+}
+
+enum Failure {
+    /// The server didn't receive the requests without an answer, or said that it didn't read them.
+    NotSent(Error),
+    /// The server may have received the requests without an answer.
+    Sent(Error),
+}
+
+fn expect(answer: &str, expected: &str) -> Result<(), Error> {
+    if answer == expected {
+        Ok(())
+    } else {
+        Err(Error::unexpected(&answer))
+    }
+}
+
+/// Formats an operation as in a `QUERY`, with a space before each word.
+fn words_of(operation: &Operation) -> String {
+    let aggregation = match operation {
+        Operation::Points => return String::new(),
+        Operation::First(count) => return format!(" FIRST {count}"),
+        Operation::Last(count) => return format!(" LAST {count}"),
+        Operation::Aggregate(aggregation) => aggregation,
+    };
+    let function = match aggregation.function {
+        Function::Min => "MIN",
+        Function::Max => "MAX",
+        Function::Sum => "SUM",
+        Function::Count => "COUNT",
+        Function::Avg => "AVG",
+        Function::Rate => "RATE",
+    };
+    let period = aggregation.bucket_width;
+    let period = period.map_or(String::new(), |width| format!(" EVERY {width}"));
+    let groups = match aggregation.group_by.as_deref() {
+        None => String::new(),
+        Some([]) => " COMBINED".to_owned(),
+        Some(labels) => format!(" BY {}", labels.join(",")),
+    };
+    format!(" {function}{period}{groups}")
+}
+
+/// Parses the answer to a `RANGE`: `POINTS <count> <timestamp> <value>;<timestamp> <value>;...`
+fn parse_points(answer: &str) -> Option<Vec<Point>> {
+    let (count, points) = answer
+        .strip_prefix("POINTS ")?
+        .split_once(' ')
+        .unwrap_or((&answer["POINTS ".len()..], ""));
+    let points = points.split_terminator(';').map(|point| {
+        let (timestamp, value) = point.split_once(' ')?;
+        Some(Point::new(timestamp.parse().ok()?, value.parse().ok()?))
+    });
+    let points: Vec<_> = points.collect::<Option<_>>()?;
+    (count.parse() == Ok(points.len())).then_some(points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Point, parse_points};
+
+    #[test]
+    fn only_complete_points_are_accepted() {
+        assert_eq!(parse_points("POINTS 0 "), Some(vec![]));
+        assert_eq!(parse_points("POINTS 0"), Some(vec![]));
+        let two = vec![Point::new(-1, 1.5), Point::new(2, f64::INFINITY)];
+        assert_eq!(parse_points("POINTS 2 -1 1.5;2 inf"), Some(two));
+        for answer in [
+            "OK",
+            "POINTS",
+            "POINTS ",
+            "POINTS 2 1 1.5",
+            "POINTS 1 1 1.5;2 2",
+            "POINTS 1 1",
+            "POINTS 1 x 1",
+            "POINTS 1 1 x",
+        ] {
+            assert_eq!(parse_points(answer), None, "{answer}");
+        }
+    }
+}

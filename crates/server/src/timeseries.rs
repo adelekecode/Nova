@@ -1,0 +1,412 @@
+//! Answers the time-series commands of Redis.
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use nova_engine::{Description, Engine, EngineError, PreparedWrite};
+use nova_protocol::{
+    resp::{Reply, Version},
+    timeseries::{CreateOptions, NewPoint, RangeOptions, Search, ShownLabels, TimeSeriesCommand},
+};
+use nova_query::{Aggregation, Function, Operation, Query, QueryError, Selection, TimeRange};
+use nova_types::{Point, SeriesKey};
+use tokio::task;
+
+use crate::{SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries};
+
+/// A command that can be carried out.
+pub enum Prepared {
+    /// Creates a series.
+    Create(SeriesKey, CreateOptions),
+    /// Writes points. The series has to be created first if there is something to say about it.
+    Write {
+        create: Option<(SeriesKey, CreateOptions)>,
+        writes: Writes,
+    },
+    Read(Read),
+}
+
+/// A command that only reads.
+pub enum Read {
+    One(SeriesKey, Wanted),
+    Many(Search, Wanted),
+}
+
+/// Which points to read.
+#[derive(Clone, Debug)]
+pub enum Wanted {
+    Newest,
+    Range(RangeOptions),
+}
+
+/// Points to write, in parts that are stored as a whole each.
+pub struct Writes {
+    pub parts: Vec<PreparedWrite>,
+    pub answer: WriteAnswer,
+}
+
+impl Writes {
+    /// Returns an answer that takes its turn after those of earlier writes.
+    pub const fn known(answer: Result<Reply, Refusal>) -> Self {
+        Self {
+            parts: Vec::new(),
+            answer: WriteAnswer::Known(answer),
+        }
+    }
+}
+
+/// What to answer once all parts are stored.
+pub enum WriteAnswer {
+    /// Nothing was left to store.
+    Known(Result<Reply, Refusal>),
+    Ok,
+    Timestamp(i64),
+    /// One answer for each point. Every part covers the given number of those that aren't errors yet.
+    Each(Vec<Result<i64, Refusal>>, Vec<usize>),
+}
+
+impl Prepared {
+    pub fn kind(command: &TimeSeriesCommand) -> RequestKind {
+        match command {
+            TimeSeriesCommand::Create { .. } => RequestKind::Create,
+            TimeSeriesCommand::Add { .. } => RequestKind::Write,
+            TimeSeriesCommand::AddMany(_) => RequestKind::Batch,
+            TimeSeriesCommand::Get(_) | TimeSeriesCommand::Range(..) => RequestKind::Range,
+            TimeSeriesCommand::GetMany(_) | TimeSeriesCommand::RangeMany(..) => RequestKind::Query,
+        }
+    }
+
+    pub fn new(command: TimeSeriesCommand) -> Result<Self, Refusal> {
+        Ok(match command {
+            TimeSeriesCommand::Create { series, options } => Self::Create(series, options),
+            TimeSeriesCommand::Add {
+                series,
+                timestamp,
+                value,
+                options,
+            } => {
+                let timestamp = timestamp.unwrap_or_else(now);
+                let is_described = options != CreateOptions::default();
+                let create = is_described.then(|| (series.clone(), options));
+                let write = PreparedWrite::point(series, Point::new(timestamp, value))?;
+                Self::Write {
+                    create,
+                    writes: Writes {
+                        parts: vec![write],
+                        answer: WriteAnswer::Timestamp(timestamp),
+                    },
+                }
+            }
+            TimeSeriesCommand::AddMany(points) => Self::Write {
+                create: None,
+                writes: write_many(points),
+            },
+            TimeSeriesCommand::Get(series) => Self::Read(Read::One(series, Wanted::Newest)),
+            TimeSeriesCommand::Range(series, options) => {
+                Self::Read(Read::One(series, Wanted::Range(options)))
+            }
+            TimeSeriesCommand::GetMany(search) => Self::Read(Read::Many(search, Wanted::Newest)),
+            TimeSeriesCommand::RangeMany(search, options) => {
+                Self::Read(Read::Many(search, Wanted::Range(options)))
+            }
+        })
+    }
+}
+
+/// Returns the present time in milliseconds since 1970.
+fn now() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn write_many(points: Vec<Result<NewPoint, nova_protocol::timeseries::TimeSeriesError>>) -> Writes {
+    let now = now();
+    let mut answers = Vec::with_capacity(points.len());
+    let mut valid = Vec::with_capacity(points.len());
+    for point in points {
+        answers.push(match point {
+            Ok(point) => {
+                let write = point.at(now);
+                valid.push((write.series, Point::new(write.timestamp, write.value)));
+                Ok(write.timestamp)
+            }
+            Err(error) => Err(error.into()),
+        });
+    }
+    let mut parts = Vec::new();
+    let mut sizes = Vec::new();
+    // Until no part is too large to be stored as a whole. The order doesn't change.
+    let mut left = vec![valid.as_slice()];
+    while let Some(points) = left.pop() {
+        if points.is_empty() {
+            continue;
+        }
+        match PreparedWrite::batch(points.iter().cloned()) {
+            Ok(write) => {
+                parts.push(write);
+                sizes.push(points.len());
+            }
+            Err(error) if points.len() == 1 => {
+                // Every point before this one is in a part already.
+                let stored: usize = sizes.iter().sum();
+                let mut waiting = answers.iter_mut().filter(|answer| answer.is_ok());
+                if let Some(answer) = waiting.nth(stored) {
+                    *answer = Err(error.into());
+                }
+            }
+            Err(_) => {
+                let (first, second) = points.split_at(points.len() / 2);
+                left.extend([second, first]);
+            }
+        }
+    }
+    Writes {
+        parts,
+        answer: WriteAnswer::Each(answers, sizes),
+    }
+}
+
+impl WriteAnswer {
+    /// Returns the answer, given what became of each part. Errors that are only a part of the answer are
+    /// given to `count_error` too.
+    pub fn finish(
+        self,
+        parts: Vec<Result<(), Refusal>>,
+        count_error: impl Fn(&'static str),
+    ) -> Result<Reply, Refusal> {
+        let (answers, sizes) = match self {
+            Self::Known(answer) => return answer,
+            Self::Ok => {
+                return parts
+                    .into_iter()
+                    .collect::<Result<(), _>>()
+                    .map(|()| Reply::ok());
+            }
+            Self::Timestamp(timestamp) => {
+                let stored = parts.into_iter().collect::<Result<(), _>>();
+                return stored.map(|()| Reply::Integer(timestamp));
+            }
+            Self::Each(answers, sizes) => (answers, sizes),
+        };
+        let results = parts.into_iter().zip(sizes);
+        let mut results = results.flat_map(|(result, size)| std::iter::repeat_n(result, size));
+        let answers = answers.into_iter().map(|answer| {
+            let answer = answer.and_then(|timestamp| {
+                let stored = results.next().unwrap_or(Ok(()));
+                stored.map(|()| Reply::Integer(timestamp))
+            });
+            answer.unwrap_or_else(|refusal| {
+                count_error(refusal.code);
+                Reply::Error(refusal.to_resp())
+            })
+        });
+        Ok(Reply::Array(answers.collect()))
+    }
+}
+
+/// Creates series, and returns what became of each.
+pub async fn create(
+    engine: &SharedEngine,
+    series: Vec<(SeriesKey, CreateOptions)>,
+) -> Vec<Result<(), EngineError>> {
+    let engine = Arc::clone(engine);
+    let series = series.into_iter().map(|(series, options)| {
+        let description = Description {
+            retention: options.retention,
+            labels: options.labels,
+        };
+        (series, description)
+    });
+    let series = series.collect();
+    // This blocks on the disk.
+    task::spawn_blocking(move || engine.create_many_series(series))
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+/// Carries out a command that only reads.
+pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<Reply, Refusal> {
+    let answer = queries.run(move |runner| {
+        let engine = &runner.engine;
+        let (series, wanted, labels) = match command {
+            Read::One(series, wanted) => {
+                if !engine.has_series(&series) {
+                    return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
+                }
+                (vec![series], wanted, None)
+            }
+            Read::Many(search, wanted) => (
+                // One more than allowed, to notice that there are too many.
+                engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
+                wanted,
+                Some(search.labels),
+            ),
+        };
+        let max_series = runner.limits.max_series;
+        if series.len() > max_series {
+            let error = QueryError::SeriesLimit(max_series);
+            return Err(Refusal::new(error.code(), error));
+        }
+        let mut found = HashMap::new();
+        if !wanted.is_empty() {
+            let query = wanted.query(series.clone());
+            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            let series = runner.query(&query)?.series.into_iter();
+            found.extend(series.map(|found| (found.key, found.points)));
+        }
+        // Also series without any points.
+        let mut points = |series: &SeriesKey| {
+            let points = found.remove(series).unwrap_or_default();
+            wanted.answer(points)
+        };
+        Ok(match labels {
+            None => points(&series[0]),
+            Some(shown) => {
+                let rows = series.into_iter().map(|series| {
+                    let labels = show_labels(engine, &series, &shown, version);
+                    let points = points(&series);
+                    (Reply::Bulk(series.to_string()), labels, points)
+                });
+                wanted.table(rows, version)
+            }
+        })
+    });
+    answer.await
+}
+
+impl Wanted {
+    /// Whether no point can be in the range. Redis doesn't see a mistake in that.
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Range(options) if options.start > options.end)
+    }
+
+    fn query(&self, series: Vec<SeriesKey>) -> Result<Query, QueryError> {
+        let (range, operation) = match self {
+            Self::Newest => (TimeRange::new(i64::MIN, i64::MAX)?, Operation::Last(1)),
+            Self::Range(options) => {
+                let operation = match (options.aggregation, options.count, options.values) {
+                    (Some(buckets), ..) => Operation::Aggregate(Aggregation {
+                        function: buckets.function,
+                        bucket_width: Some(buckets.width),
+                        group_by: None,
+                    }),
+                    (None, Some(count), None) => Operation::First(count),
+                    (None, ..) => Operation::Points,
+                };
+                (TimeRange::new(options.start, options.end)?, operation)
+            }
+        };
+        Query::new(Selection::Series(series), range, operation)
+    }
+
+    /// Returns the points of one series as they are answered.
+    fn answer(&self, points: Vec<Point>) -> Reply {
+        let sample = |point: &Point| {
+            Reply::Array(vec![
+                Reply::Integer(point.timestamp),
+                Reply::Double(point.value),
+            ])
+        };
+        let options = match self {
+            Self::Newest => return points.first().map_or(Reply::Array(Vec::new()), sample),
+            Self::Range(options) => options,
+        };
+        let is_wanted = |point: &Point| {
+            let mut limits = options.values.iter();
+            limits.all(|&(min, max)| min <= point.value && point.value <= max)
+        };
+        let buckets = options.aggregation;
+        let points = points.into_iter().filter(is_wanted).map(|mut point| {
+            if let Some(buckets) = buckets {
+                point.timestamp = buckets.timestamp(point.timestamp);
+            }
+            point
+        });
+        let points = points.take(options.count.unwrap_or(usize::MAX));
+        Reply::Array(points.map(|point| sample(&point)).collect())
+    }
+
+    /// Returns the answer for many series, each with its key, labels, and points.
+    fn table(&self, rows: impl Iterator<Item = (Reply, Reply, Reply)>, version: Version) -> Reply {
+        if version == Version::Two {
+            let rows = rows.map(|(key, labels, points)| Reply::Array(vec![key, labels, points]));
+            return Reply::Array(rows.collect());
+        }
+        let aggregators = match self {
+            Self::Newest => None,
+            Self::Range(options) => {
+                let names = options.aggregation.map(|buckets| name(buckets.function));
+                let names = names.map(|name| Reply::Bulk(name.to_owned()));
+                let names = Reply::Array(names.into_iter().collect());
+                Some(Reply::Map(vec![(
+                    Reply::Bulk("aggregators".to_owned()),
+                    names,
+                )]))
+            }
+        };
+        let rows = rows.map(|(key, labels, points)| {
+            let parts = [Some(labels), aggregators.clone(), Some(points)];
+            (key, Reply::Array(parts.into_iter().flatten().collect()))
+        });
+        Reply::Map(rows.collect())
+    }
+}
+
+/// Returns the name that Redis has for a function.
+const fn name(function: Function) -> &'static str {
+    match function {
+        Function::Min => "min",
+        Function::Max => "max",
+        Function::Sum => "sum",
+        Function::Count => "count",
+        Function::Avg => "avg",
+        Function::Rate => "rate",
+    }
+}
+
+fn show_labels(
+    engine: &Engine,
+    series: &SeriesKey,
+    shown: &ShownLabels,
+    version: Version,
+) -> Reply {
+    let description = engine.description(series);
+    let described = description
+        .iter()
+        .flat_map(|description| &description.labels);
+    let described = described.map(|(name, value)| (name.as_str(), value.as_str()));
+    let mut labels = series.labels.iter().chain(described);
+    let text = |text: &str| Reply::Bulk(text.to_owned());
+    let labels: Vec<_> = match shown {
+        ShownLabels::None => Vec::new(),
+        ShownLabels::All => labels
+            .map(|(name, value)| (text(name), text(value)))
+            .collect(),
+        ShownLabels::Some(names) => {
+            let labels: HashMap<_, _> = labels.by_ref().collect();
+            let names = names.iter();
+            names
+                .map(|name| {
+                    let value = labels.get(name.as_str());
+                    (text(name), value.map_or(Reply::Null, |value| text(value)))
+                })
+                .collect()
+        }
+    };
+    match version {
+        Version::Two => {
+            let pairs = labels.into_iter();
+            Reply::Array(
+                pairs
+                    .map(|(name, value)| Reply::Array(vec![name, value]))
+                    .collect(),
+            )
+        }
+        Version::Three => Reply::Map(labels),
+    }
+}

@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     sync::Arc,
+    time::Instant,
 };
 
 use nova_index::{IndexError, IndexLimits, SeriesIndex};
@@ -20,8 +21,8 @@ const LATE_POINT_BYTES: usize = 32;
 /// Sizes are estimates that don't include the allocator's own overhead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
-    /// Bytes for all series, the points in memory, and the indexes of segments on disk. Writes wait
-    /// for points to be moved to disk when this is reached, and are refused if that doesn't help. A
+    /// Bytes for all series and their descriptions, the points in memory, and the indexes of segments on
+    /// disk. Writes wait for points to be moved to disk when this is reached, and are refused if that doesn't help. A
     /// growing buffer can exceed this by up to the size of one segment.
     pub total_bytes: usize,
     /// Points after which a segment is sealed.
@@ -56,6 +57,8 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
+    /// What the descriptions of series take. They are kept elsewhere.
+    pub description_bytes: usize,
     /// The series of writes that are being stored. They may not have any points yet.
     storing: Vec<SeriesId>,
     limits: MemoryLimits,
@@ -67,6 +70,8 @@ pub struct Sealed {
     pub segment: Arc<Segment>,
     /// If set, this segment and those before it hold everything in the logs before this one.
     pub next_log: Option<u64>,
+    /// When it was sealed.
+    pub since: Instant,
 }
 
 impl Memory {
@@ -79,6 +84,7 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
+            description_bytes: 0,
             storing: Vec::new(),
             limits,
         }
@@ -122,8 +128,8 @@ impl Memory {
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to
-    /// them failed.
-    pub fn forget_unused(&mut self, series: impl IntoIterator<Item = SeriesId>) {
+    /// them failed. This looks at every segment on disk for each series, so that each is only wanted once.
+    pub fn forget_unused(&mut self, series: HashSet<SeriesId>) {
         for id in series {
             let Some(key) = self.index.shared_key(id) else {
                 continue;
@@ -185,6 +191,7 @@ impl Memory {
         self.sealed.push_back(Sealed {
             segment: Arc::new(segment),
             next_log,
+            since: Instant::now(),
         });
     }
 
@@ -268,9 +275,10 @@ impl Memory {
         self.disk_points + self.segments().map(|segment| segment.points).sum::<usize>()
     }
 
-    /// Estimates the memory used by all series, points, and segment indexes, in bytes.
+    /// Estimates the memory used by all series, their descriptions, points, and segment indexes, in bytes.
     pub fn bytes(&self) -> usize {
         self.index.approximate_bytes()
+            + self.description_bytes
             + self.disk_index_bytes
             + self.segments().map(Segment::bytes).sum::<usize>()
     }

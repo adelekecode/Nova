@@ -30,3 +30,35 @@ during it.
 
 On Linux, recording processor time needs `kernel.perf_event_paranoid` to be 1 or less. The script checks
 this and explains how to change it, but doesn't change it.
+
+## Slow disks
+
+`slow_disk.sh` shows what moving points to disk and merging segments cost writes. It puts the same load on three
+servers in turns: one that does neither, one that only moves points, and one that does both.
+
+```bash
+scripts/slow_disk.sh /mnt/data            # the disk as it is
+scripts/slow_disk.sh /mnt/data 125M 3000  # 125 MB/s and 3,000 operations per second
+scripts/slow_disk.sh /mnt/data 20M 200
+```
+
+The databases are created in the given directory, and are deleted again. Results are saved in `target/slow-disk`:
+latencies, the longest wait of every second, the server's metrics, and its log with the time of every segment.
+
+Limiting the disk needs Linux with systemd, version 2 of control groups, and a file system whose delayed writes are
+counted, such as ext4. The script uses `sudo` for this, and only to start the server, which then runs as
+the current user. Without a limit, it also runs on macOS.
+
+These variables change the load. It should be about half of what the disk can take, and long enough for several merges.
+If `nova-bench` warns that requests were never sent, the results only show that the load is too high.
+
+| Variable | Default | |
+| --- | ---: | --- |
+| `RATE` | 500 | Requests per second |
+| `DATASET` | iot | Data to write, as for `nova-bench`. Data that compresses well leaves little to merge |
+| `BATCH_SIZE` | 20 | Points in each request |
+| `CLIENTS` | 64 | Connections |
+| `SECONDS_PER_RUN` | 600 | There are nine runs |
+| `REPEATS` | 3 | How often each server is measured |
+| `SEGMENT_POINTS` | 100000 | Points after which a segment is moved to disk |
+| `PORT`, `STATUS_PORT` | 17422, 17423 | Ports on this machine |

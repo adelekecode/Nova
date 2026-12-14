@@ -373,7 +373,31 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
     Ok(files)
 }
 
-fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
+/// Returns the files of the live segments, oldest first, without creating or opening anything.
+pub fn live_paths(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    if !directory
+        .try_exists()
+        .map_err(|error| StorageError::io(directory, error))?
+    {
+        return Ok(Vec::new());
+    }
+    let numbers = match Manifest::load(directory)? {
+        Some(manifest) => manifest.segments,
+        None if list_segment_files(directory)?
+            .iter()
+            .any(|file| !file.temporary) =>
+        {
+            return Err(StorageError::MissingManifest(directory.to_owned()));
+        }
+        None => Vec::new(),
+    };
+    let paths = numbers
+        .iter()
+        .map(|&number| segment_path(directory, number));
+    Ok(paths.collect())
+}
+
+pub fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
     match Segment::open(&path) {
         Ok(segment) => Ok(Arc::new(segment)),
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {

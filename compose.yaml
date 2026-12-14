@@ -1,4 +1,6 @@
-# Builds Nova from this directory and starts it: docker compose up --detach
+# Builds Nova from this directory and starts it. Make a password first, which Compose reads from the file .env:
+#   echo "NOVA_PASSWORD=$(openssl rand -hex 32)" > .env
+#   docker compose up --detach --wait
 name: nova
 
 services:
@@ -8,9 +10,11 @@ services:
       args:
         # Shown by `INFO`. Set it with: export NOVA_COMMIT="$(git rev-parse HEAD)"
         NOVA_COMMIT: ${NOVA_COMMIT:-}
+    environment:
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
     ports:
-      # Nova has no password yet. Without 127.0.0.1, everyone who can reach this machine could read and
-      # change the data, and Docker opens the port even if a firewall such as ufw blocks it.
+      # Connections aren't encrypted yet. Without 127.0.0.1, others on the network could read the password and
+      # the data, and Docker opens the port even if a firewall such as ufw blocks it.
       - "127.0.0.1:7422:7422"
     volumes:
       - data:/data

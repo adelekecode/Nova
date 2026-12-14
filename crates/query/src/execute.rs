@@ -112,7 +112,7 @@ fn run<S: Source>(
 ) -> Result<QueryResult, QueryError> {
     budget.check()?;
     // One more than allowed shows that there are too many.
-    let mut found = source.find_series(query.selector(), limits.max_series.saturating_add(1))?;
+    let mut found = source.find_series(query.selection(), limits.max_series.saturating_add(1))?;
     if found.len() > limits.max_series {
         return Err(QueryError::SeriesLimit(limits.max_series));
     }
@@ -129,8 +129,9 @@ fn run<S: Source>(
     }
 
     let series = match query.operation() {
-        Operation::Points => select(query, source, &found, None, &mut budget)?,
-        Operation::Last(count) => select(query, source, &found, Some(*count), &mut budget)?,
+        Operation::Points | Operation::First(_) | Operation::Last(_) => {
+            select(query, source, &found, &mut budget)?
+        }
         Operation::Aggregate(aggregation) => {
             aggregate(query, aggregation, source, &found, &mut budget)?
         }
@@ -141,24 +142,23 @@ fn run<S: Source>(
     })
 }
 
-/// Returns the points of each series, or only the last ones.
+/// Returns the points of each series, or only the first or last ones.
 fn select<S: Source>(
     query: &Query,
     source: &S,
     found: &[(SeriesKey, S::Series)],
-    last: Option<usize>,
     budget: &mut Budget,
 ) -> Result<Vec<SeriesResult>, QueryError> {
-    let direction = if last.is_some() {
-        Direction::NewestFirst
-    } else {
-        Direction::OldestFirst
+    let (direction, limit) = match query.operation() {
+        Operation::First(count) => (Direction::OldestFirst, *count),
+        Operation::Last(count) => (Direction::NewestFirst, *count),
+        Operation::Points | Operation::Aggregate(_) => (Direction::OldestFirst, usize::MAX),
     };
     let mut results = Vec::new();
     for series in found {
         let mut merge = Merge::open(query, source, series, direction, budget)?;
         let mut points = Vec::new();
-        while last.is_none_or(|count| points.len() < count)
+        while points.len() < limit
             && let Some(piece) = merge.next(budget)?
         {
             budget.return_point()?;

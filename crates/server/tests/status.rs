@@ -98,7 +98,7 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            serve_monitored(listener, engine, limits, monitor, shutdown)
+            serve_monitored(listener, engine, limits, None, monitor, shutdown)
                 .await
                 .unwrap();
         });
@@ -147,6 +147,17 @@ async fn health_and_readiness_follow_the_life_of_a_server() {
     task.await.unwrap();
     assert_eq!(get(status, "/health").await, (200, "ok\n".to_owned()));
     assert_eq!(get(status, "/ready").await, (503, "stopping\n".to_owned()));
+}
+
+/// An answer can have an error for each point of a batch.
+#[tokio::test]
+async fn errors_that_are_a_part_of_an_answer_are_counted() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut redis = server.connect().await;
+    let request = "*7\r\n$7\r\nTS.MADD\r\n$1\r\nx\r\n$1\r\n1\r\n$3\r\nbad\r\n$1\r\nx\r\n$3\r\nbad\r\n$1\r\n1\r";
+    assert_eq!(redis.send(request).await, "*2");
+    let errors = r#"nova_errors_total{command="batch",code="ERR"}"#;
+    assert_number(metric(server.status, errors).await, 2.0);
 }
 
 #[tokio::test]
@@ -256,11 +267,14 @@ async fn metrics_count_what_clients_do() {
 async fn idle_clients_are_counted() {
     let limits = ServerLimits {
         client_idle_timeout: Duration::from_millis(20),
+        max_connections: 1,
         ..ServerLimits::default()
     };
     let server = Server::start(limits).await;
     let mut answer = String::new();
     let mut idle = server.connect().await.0;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _new = server.connect().await;
     idle.read_line(&mut answer).await.unwrap();
     assert!(answer.starts_with("ERR IDLE_TIMEOUT"));
     let errors = r#"nova_errors_total{command="none",code="IDLE_TIMEOUT"}"#;

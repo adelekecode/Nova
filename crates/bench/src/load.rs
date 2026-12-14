@@ -7,7 +7,7 @@
 
 use std::{
     net::SocketAddr,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, bail, ensure};
@@ -17,7 +17,7 @@ use tokio::{sync::watch, task::JoinSet, time};
 use crate::{
     client::Connection,
     dataset::{Dataset, Generator, Order, Written},
-    report::{Measurement, ScenarioResult},
+    report::{LongestWaits, Measurement, ScenarioResult},
 };
 
 /// Timers are only accurate to a millisecond and fire late, so they are set this much early.
@@ -80,12 +80,28 @@ impl Window {
 struct Writes {
     /// Latency of each measured request, including a lower bound for each unsent one.
     latencies: Vec<Duration>,
+    /// The longest of these for each second of the measurement window in which a request was due.
+    longest: Vec<Duration>,
     /// Requests acknowledged inside the measurement window.
     measured: usize,
     /// Requests acknowledged over the whole run, including warm-up.
     acknowledged: usize,
     /// Requests that were due inside the measurement window, but were still held up at its end.
     unsent: usize,
+}
+
+impl Writes {
+    /// Counts the latency of a request that was due, or sent if there is no schedule, at some time.
+    fn add(&mut self, window: Window, started: Instant, latency: Duration) {
+        self.latencies.push(latency);
+        // One that was sent during the warm-up counts if it was answered later.
+        let second = started.saturating_duration_since(window.from).as_secs();
+        let second = usize::try_from(second).unwrap_or(usize::MAX);
+        if self.longest.len() <= second {
+            self.longest.resize(second + 1, Duration::ZERO);
+        }
+        self.longest[second] = self.longest[second].max(latency);
+    }
 }
 
 /// What one reading client observed.
@@ -107,6 +123,7 @@ pub async fn run(
     let read_connections = connect(shards, scenario.workload.readers).await?;
 
     let start = Instant::now();
+    let measured_from = SystemTime::now() + scenario.warmup;
     let from = start + scenario.warmup;
     let window = Window {
         start,
@@ -131,6 +148,11 @@ pub async fn run(
     while let Some(client) = writes.join_next().await {
         let client = client??;
         total.latencies.extend(client.latencies);
+        let seconds = total.longest.len().max(client.longest.len());
+        total.longest.resize(seconds, Duration::ZERO);
+        for (longest, latency) in total.longest.iter_mut().zip(client.longest) {
+            *longest = latency.max(*longest);
+        }
         total.measured += client.measured;
         total.acknowledged += client.acknowledged;
         total.unsent += client.unsent;
@@ -165,6 +187,10 @@ pub async fn run(
             })
             .transpose()?,
         server_usage: None,
+        longest_waits: LongestWaits {
+            from: Some(measured_from),
+            seconds: total.longest,
+        },
     };
     Ok((result, total.acknowledged * scenario.batch_size))
 }
@@ -220,7 +246,7 @@ async fn write(
         if window.contains(due.unwrap_or(received)) {
             // The timer can fire slightly early, which must not make the server look faster.
             let started = due.map_or(sent, |due| due.min(sent));
-            result.latencies.push(received - started);
+            result.add(window, started, received - started);
         }
         if let Some(latest) = &latest {
             latest.send_replace(Some(request.last));
@@ -233,7 +259,7 @@ async fn write(
     // These would have been sent by now if the server had kept up, so leaving them out would hide
     // how far behind it is.
     for due in schedule.filter(|&due| due >= window.from) {
-        result.latencies.push(stopped - due);
+        result.add(window, due, stopped - due);
         result.unsent += 1;
     }
     Ok(result)
@@ -291,7 +317,10 @@ fn range_count(response: &str) -> anyhow::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{
+        net::SocketAddr,
+        time::{Duration, SystemTime},
+    };
 
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -353,6 +382,29 @@ mod tests {
             slow_server(|number| Duration::from_millis(if number == 20 { 400 } else { 0 })).await;
         let (result, _) = run(&[address], scenario()).await.unwrap();
         assert!(result.writes.p95_ms > 200.0, "{result:?}");
+    }
+
+    /// A wait belongs to the second in which its request was due, not to the one in which it ended.
+    #[tokio::test]
+    async fn the_longest_wait_of_every_second_is_kept() {
+        let delay = |number| Duration::from_millis(if number == 180 { 400 } else { 0 });
+        let address = slow_server(delay).await;
+        let scenario = Scenario {
+            warmup: Duration::from_secs(1),
+            duration: Duration::from_secs(2),
+            ..scenario()
+        };
+        let before = SystemTime::now();
+        let (result, _) = run(&[address], scenario).await.unwrap();
+        let waits = &result.longest_waits;
+        let [first, second] = waits.seconds[..] else {
+            panic!("{waits:?}");
+        };
+        assert!(first.as_millis() >= 400, "{waits:?}");
+        // The requests of this second that were due before the long one ended waited as well.
+        assert!((100..400).contains(&second.as_millis()), "{waits:?}");
+        let from = waits.from.unwrap().duration_since(before).unwrap();
+        assert!((1000..1500).contains(&from.as_millis()), "{from:?}");
     }
 
     #[tokio::test]

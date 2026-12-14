@@ -12,7 +12,7 @@ mod load;
 mod local_server;
 mod report;
 
-use std::{fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use anyhow::{Context, ensure};
 use clap::{Args, Parser, Subcommand, value_parser};
@@ -21,6 +21,7 @@ use client::{ServerInfo, server_info};
 use dataset::{Dataset, Order};
 use load::{Scenario, Workload};
 use local_server::{LocalServer, ServerSettings};
+use nova_server::{PASSWORD_VARIABLE, read_password};
 use report::{Report, ScenarioResult, ServerUsage};
 
 #[derive(Debug, Parser)]
@@ -65,7 +66,7 @@ enum Command {
 #[derive(Debug, Args)]
 struct LoadArguments {
     /// Benchmark a running server instead of a temporary one. This writes generated metrics to its
-    /// database.
+    /// database. If it has a password, set `NOVA_PASSWORD_FILE` or `NOVA_PASSWORD`.
     #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards"])]
     address: Option<SocketAddr>,
     #[command(flatten)]
@@ -89,6 +90,9 @@ struct LoadArguments {
     /// Also write the results to this file as JSON.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Also write the longest wait of every second to this file as CSV, to find out what the server did then.
+    #[arg(long)]
+    longest_waits: Option<PathBuf>,
     /// Data to write.
     #[arg(long, value_enum, default_value_t)]
     dataset: Dataset,
@@ -164,6 +168,14 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         eprintln!("warning: this is a debug build; use --release for meaningful results");
     }
 
+    // A server that this program starts itself has none.
+    if arguments.address.is_some() {
+        let file = env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from);
+        if let Some(password) = read_password(file.as_deref(), env::var(PASSWORD_VARIABLE))? {
+            client::PASSWORD.get_or_init(|| password);
+        }
+    }
+
     let mut report: Option<Report> = None;
     for &batch_size in &arguments.batch_sizes {
         for &clients in &arguments.clients {
@@ -198,6 +210,11 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         }
     }
 
+    if let (Some(path), Some(report)) = (arguments.longest_waits, &report) {
+        let rows = report.results.iter().map(ScenarioResult::longest_wait_rows);
+        let csv = ScenarioResult::LONGEST_WAITS_HEADER.to_owned() + &rows.collect::<String>();
+        fs::write(&path, csv).with_context(|| format!("failed to write {}", path.display()))?;
+    }
     if let (Some(path), Some(report)) = (arguments.json, report) {
         let json = serde_json::to_string_pretty(&report)?;
         fs::write(&path, json + "\n")

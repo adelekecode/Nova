@@ -59,11 +59,49 @@ again.
 - Series without any points left no longer count towards the limits.
 - The setting isn't stored. If you leave it out at the next start, points that still exist are visible again.
 
-The file `RULES` in the data directory holds the limits that clients set. **Include it in backups:** without it, only
-the setting applies, and points that a rule kept for longer are deleted. If it is damaged, the server doesn't
-start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the rules
+The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
+clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. **Include both in backups:** without
+them, only the setting applies, and points that should be kept for longer are deleted. If one of them is damaged, the server doesn't
+start, since guessing a limit could delete data. Restore that file from a backup, or remove it and set the limits
 again. If you remove it, start the server with a limit that is long enough until then.
 [RFC 0008](rfcs/0008-data-expiry.md) has the details.
+
+## Passwords
+
+Nova only listens on an address that other machines can reach if it has a password. Make one and start the server
+with it:
+
+```bash
+cargo run -p nova-server -- password > nova-password
+chmod 600 nova-password
+cargo run -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+```
+
+A password has 16 to 128 bytes without spaces. The server reads it once, so changing it needs a restart. The data
+doesn't depend on it, so a lost password can simply be replaced.
+
+| Setting | Environment | |
+| --- | --- | --- |
+| `password_file` | `NOVA_PASSWORD_FILE` | **Recommended.** The file with the password |
+| | `NOVA_PASSWORD` | The password itself. `docker inspect` and some crash reports show it |
+| `allow_without_password` | `NOVA_ALLOW_WITHOUT_PASSWORD` | `true` lets everyone who can connect read and change all data |
+
+There is no option for the password itself, because other users of the machine could see it. The configuration
+file can't contain it either.
+
+- If there is a password, **it is needed on every address**, also on 127.0.0.1.
+- Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client.
+- After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
+  clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
+  `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
+- A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+
+**Connections aren't encrypted yet.** Others on the network can read the password, so use a network that you trust or
+an encrypted tunnel, such as SSH or WireGuard.
+
+In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
+owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
+the file. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
 
 ## Monitoring
 
@@ -83,7 +121,7 @@ cargo run -p nova-server -- --status-listen 127.0.0.1:7423
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
-There is no password, so only use an address that others can't reach. Both addresses need file handles, one
+This address has no password, so only use one that others can't reach. Both addresses need file handles, one
 for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
 
 ## Repairing a damaged log
@@ -103,9 +141,75 @@ or was repaired, 2 if it found damage and left it in place, and 1 on errors.
 
 If a damaged write had replaced an earlier value, the earlier value becomes visible again.
 
-There is no repair for damaged segments yet. If part of one is damaged, reads that need that part fail
-with `CORRUPT` and name the file. If its index is damaged or the file is missing, the server doesn't
-start. Restore the data directory from a backup in both cases.
+## Repairing damaged segments
+
+Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
+starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
+Stop the server first:
+
+```bash
+cargo run -p nova-server -- repair --data-dir ./nova-data
+```
+
+A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
+damaged ones, with the series, the number of points, and the time from the first to the last of them:
+
+```text
+Segments        2, of which 1 damaged
+Intact          9999 points
+
+Segment         ./nova-data/segments/00000000000000000002.seg
+Intact          4999 points in 4 of 5 blocks
+Damaged         1 block. This is lost:
+  cpu{host="web-01"}
+    3 points from 1700000000000 to 1700000020000 (bytes 12 to 55: checksum mismatch)
+    Older segments have 1 value from 1700000010000 to 1700000010000. What the lost points had
+    replaced becomes visible again:
+      1700000010000 41.5
+```
+
+This changes no data. Add `--apply` to write a new segment without the damaged blocks. **The points in those blocks
+are lost**, so restore a backup instead if you have a recent one. What else to know before using it:
+
+- **Earlier values can come back.** If a point was written twice, an older segment may still hold the first value. It
+  becomes visible again if the second one is lost. The report counts these values and shows the first ten for each
+  block. It can't tell which of them had really been replaced, and it doesn't look into the logs. A newer value in a
+  log stays in use. After the repair, `RANGE` shows every value in that time.
+- **Expired points don't count as lost**, since reads don't return them anyway. This uses the stored limits and the
+  setting `retention`, so run the command with the same settings as the server. Check the system's clock too: if it is
+  ahead, points look expired. If a limit is raised after the repair, earlier values can come back for expired points
+  as well.
+- **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
+  them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
+  damaged segment.
+- **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
+  missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
+  `repair` names the file and changes no segment. Restore the data directory from a backup.
+- **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
+  for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
+  In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.
+  `repair` changes no segment then, and exits with 1.
+- **Blocks that the disk can't read** count as damaged, with the reason `the disk can't read it`. Such a disk is
+  usually failing. If you can, copy the data directory to another one before you repair it.
+- **An interrupted repair** can be repeated. Each segment is replaced in one step, after the new one was read back
+  as a check. The command names each segment as soon as it is repaired.
+
+Logs and segments are repaired independently, and the exit codes are the same for both. The command locks the data
+directory, so it needs permission to write there, and creates the file `nova.lock` if it is missing. The file `RULES` is never
+changed. If it is damaged, the command names it and checks only the logs, see [Data expiry](#data-expiry).
+
+## Listing segments
+
+With the server stopped, this lists every segment in use, oldest first, with its size, its number of series and
+points, and its first and last time. `--series` adds the points, times, and bytes of each series:
+
+```bash
+cargo run -p nova-server -- segments --series --data-dir ./nova-data
+```
+
+Where two segments have a point for the same series and time, the one that is listed later is used. The command only
+reads the index of each segment, so it is fast but finds only damage to that. It exits with 0, with 2 if a segment
+can't be opened, and with 1 on errors.
 
 ## Configuration file
 
@@ -115,13 +219,15 @@ start. Restore the data directory from a backup in both cases.
 listen = "127.0.0.1:7422"
 data_dir = "./nova-data"
 status_listen = "127.0.0.1:7423"
+password_file = "/etc/nova/password"
+allow_without_password = false
 no_banner = false
 durability = "group"
 max_unsynced_ms = 1000
 retention = "forever"
 expiry_delay_ms = 600000
 max_connections = 1024
-max_request_bytes = 8192
+max_request_bytes = 262144
 client_idle_timeout_ms = 60000
 max_series = 1000000
 max_series_per_metric = 100000
@@ -140,10 +246,11 @@ query_timeout_ms = 30000
 Pass it with `--config path/to/nova.toml` or `NOVA_CONFIG`. Configuration precedence is explicit:
 defaults, then config file, then environment variables, then command-line flags. Supported
 environment overrides are `NOVA_LISTEN`, `NOVA_DATA_DIR`, `NOVA_STATUS_LISTEN`,
-`NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
+`NOVA_PASSWORD_FILE`, `NOVA_ALLOW_WITHOUT_PASSWORD`, `NOVA_NO_BANNER`, `NOVA_DURABILITY`, `NOVA_MAX_UNSYNCED_MS`, `NOVA_RETENTION`,
 `NOVA_EXPIRY_DELAY_MS`, `NOVA_MAX_CONNECTIONS`,
 `NOVA_MAX_REQUEST_BYTES`, `NOVA_CLIENT_IDLE_TIMEOUT_MS`, `NOVA_MAX_SERIES`,
 `NOVA_MAX_SERIES_PER_METRIC`, `NOVA_MAX_VALUES_PER_LABEL`, `NOVA_MAX_MEMORY_BYTES`,
 `NOVA_MAX_SEGMENT_POINTS`, `NOVA_MAX_SEGMENT_BYTES`, `NOVA_MAX_CONCURRENT_QUERIES`,
 `NOVA_MAX_QUERY_SERIES`, `NOVA_MAX_QUERY_SCANNED_POINTS`, `NOVA_MAX_QUERY_RESULT_POINTS`,
-`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`.
+`NOVA_MAX_QUERY_MEMORY_BYTES`, and `NOVA_QUERY_TIMEOUT_MS`. `NOVA_PASSWORD` has no
+setting in the file.

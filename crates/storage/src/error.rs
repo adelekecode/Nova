@@ -66,6 +66,18 @@ impl StorageError {
         }
     }
 
+    /// Returns whether the file is intact, but only a newer build can read it.
+    #[must_use]
+    pub fn needs_newer_version(&self) -> bool {
+        match self {
+            Self::UnsupportedVersion { .. } => true,
+            Self::DamagedBlock(damage) => {
+                damage.fault == BlockFault::Column(CodecError::UnknownCodec)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn io(path: &Path, source: io::Error) -> Self {
         Self::Io {
             path: path.to_owned(),
@@ -122,6 +134,9 @@ pub enum BlockFault {
     Column(CodecError),
     /// The points are out of order or disagree with the block's statistics.
     Points,
+    /// The disk reports that it can't read the bytes. Only a check for a repair returns this. Other reads
+    /// fail with [`StorageError::Io`].
+    Unreadable,
 }
 
 impl fmt::Display for BlockFault {
@@ -130,6 +145,7 @@ impl fmt::Display for BlockFault {
             Self::Checksum => formatter.write_str("checksum mismatch"),
             Self::Column(error) => error.fmt(formatter),
             Self::Points => formatter.write_str("points do not match the index"),
+            Self::Unreadable => formatter.write_str("the disk can't read it"),
         }
     }
 }

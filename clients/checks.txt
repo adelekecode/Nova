@@ -1,0 +1,22 @@
+connects
+creates a series with labels and a retention
+writes a point
+writes a point with the time of the server
+writes many points in one command
+writes 10,000 points in one pipeline
+reads the newest point
+reads a range
+reads a limited number of points
+reads averages per minute
+finds series by label
+reads ranges by label
+finds series by the labels in their names
+replaces a value that is written again
+hides points that are older than the retention
+sets a retention for a metric
+runs a query of Nova
+reports an unknown command
+reports a wrong value
+reports one wrong command in a pipeline and carries out the others
+works again after the server restarted
+still has every point after that

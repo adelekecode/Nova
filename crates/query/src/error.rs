@@ -10,7 +10,7 @@ pub enum QueryError {
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
     /// The last zero points were requested.
-    #[error("the number of last points must be at least 1")]
+    #[error("the number of points must be at least 1")]
     InvalidLast,
     /// The bucket width is zero or negative.
     #[error("bucket width must be at least 1 millisecond")]

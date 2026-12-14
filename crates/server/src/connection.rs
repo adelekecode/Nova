@@ -1,0 +1,1080 @@
+//! One client's connection.
+//!
+//! A client can send requests without waiting for the answers to earlier ones. Writes that arrive
+//! together are stored together, and every other command waits until the writes before it are visible.
+//! Answers are always in the order of the requests.
+
+use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind},
+    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+use anyhow::anyhow;
+use nova_engine::EngineError;
+use nova_metrics::Entered;
+use nova_protocol::{
+    Command, Login, parse, parse_auth,
+    resp::{self, MalformedRequest, Reply, Start, Version},
+    timeseries::{CreateOptions, TimeSeriesCommand},
+};
+use nova_types::SeriesKey;
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{Notify, Semaphore, SemaphorePermit, watch},
+    time::{self, sleep_until, timeout},
+};
+
+use crate::{
+    ServerLimits, Services,
+    commands::{self, Prepared, Refusal},
+    logins::LoginError,
+    monitor::RequestKind,
+    redis::{self, Connection},
+    slots::Slot,
+    timeseries::{self, WriteAnswer, Writes},
+    writer::{Commit, CommitError},
+};
+
+static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+/// Most writes of one connection that are stored at the same time.
+const MAX_PENDING_WRITES: usize = 1024;
+/// How much is read at once at first. This doubles while a client sends more.
+const MIN_READ_BYTES: usize = 8 * 1024;
+const MAX_READ_BYTES: usize = 64 * 1024;
+/// Answers are sent once there are this many bytes, or no more requests.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Requests wait once this many bytes of answers were not taken by the client. Many clients send all
+/// requests of a pipeline before they read the first answer, so this decides how long one can be.
+const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client can accept no bytes of an answer before it has logged in.
+const GUEST_STALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// The longest request before that.
+const MAX_GUEST_REQUEST_BYTES: usize = 1024;
+/// The connection is closed once this many bytes of answers were not taken by the client before that.
+const MAX_GUEST_UNSENT_BYTES: usize = 256 * 1024;
+/// The connection is closed after this many wrong passwords.
+const MAX_WRONG_PASSWORDS: u32 = 3;
+
+/// How many bytes of answers can wait in this way for all clients together, without the first
+/// [`MAX_OUTPUT_BYTES`] of each.
+const MAX_TOTAL_UNSENT_BYTES: usize = if cfg!(test) {
+    2 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+
+/// The memory for answers that clients don't take yet, without the first few bytes of each.
+#[derive(Debug)]
+pub struct Unsent {
+    bytes: AtomicUsize,
+    /// Wakes connections that wait for room.
+    freed: Notify,
+    /// Lets one connection at a time go on without room.
+    turn: Semaphore,
+}
+
+impl Default for Unsent {
+    fn default() -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            freed: Notify::new(),
+            turn: Semaphore::new(1),
+        }
+    }
+}
+
+impl Unsent {
+    fn free(&self, bytes: usize) {
+        if bytes > 0 {
+            self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.freed.notify_waiters();
+        }
+    }
+}
+
+/// The part of one connection.
+struct Reservation<'a> {
+    total: &'a Unsent,
+    bytes: usize,
+    /// Set while more answers wait than there is room for.
+    turn: Option<SemaphorePermit<'a>>,
+}
+
+impl Reservation<'_> {
+    /// Changes the size of this part, which ends the turn. Returns false, and changes nothing, if there would be
+    /// too many bytes in all.
+    fn resize(&mut self, bytes: usize) -> bool {
+        if bytes <= self.bytes {
+            self.total.free(self.bytes - bytes);
+        } else {
+            let total = &self.total.bytes;
+            let more = bytes - self.bytes;
+            let add = |total: usize| {
+                let total = total.checked_add(more)?;
+                (total <= MAX_TOTAL_UNSENT_BYTES).then_some(total)
+            };
+            let added = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+            if added.is_err() {
+                return false;
+            }
+        }
+        self.bytes = bytes;
+        self.turn = None;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.total.free(self.bytes);
+    }
+}
+
+/// Refuses a connection because there are too many.
+pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
+    stream
+        .write_all(b"ERR TOO_MANY_CONNECTIONS maximum connection limit reached\n")
+        .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Answers requests until the client leaves, the server shuts down, or another client needs the place.
+pub async fn serve(
+    stream: TcpStream,
+    services: &Services,
+    shutdown: watch::Receiver<bool>,
+    limits: ServerLimits,
+    slot: &Slot,
+) -> anyhow::Result<()> {
+    let metrics = &services.monitor.metrics;
+    let _connected = metrics.connections.enter();
+    metrics.connections_accepted.increment();
+    let (reader, writer) = stream.into_split();
+    let mut session = Session {
+        services,
+        slot,
+        limits,
+        writer,
+        input: Input::new(reader),
+        protocol: None,
+        pending: VecDeque::new(),
+        creations: Vec::new(),
+        output: Vec::new(),
+        sent: 0,
+        reservation: Reservation {
+            total: &services.unsent,
+            bytes: 0,
+            turn: None,
+        },
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        guest: None,
+        wrong_passwords: 0,
+        shutdown,
+    };
+    session.forget_login();
+    loop {
+        let end = session.answer_all().await?;
+        session.finish_writes().await;
+        if end || *session.shutdown.borrow() {
+            session.send().await?;
+            break;
+        }
+        session.send_some()?;
+        let has_unsent = session.unsent() > 0;
+        let login_until = session.guest.as_ref().map(|guest| guest.until);
+        if !has_unsent {
+            slot.wait();
+        }
+        tokio::select! {
+            read = session.input.fill() => {
+                // A request that was cut off isn't carried out, since a part of it may be missing.
+                if read? == 0 {
+                    return session.send().await;
+                }
+            }
+            // Some clients only read answers after they have sent everything.
+            ready = timeout(limits.client_idle_timeout, session.writer.writable()), if has_unsent => {
+                ready.map_err(|_| stalled(limits.client_idle_timeout))??;
+            }
+            () = slot.evicted() => {
+                session.say_goodbye();
+                session.send().await?;
+                break;
+            }
+            () = sleep_until(login_until.unwrap_or_else(time::Instant::now)), if login_until.is_some() => {
+                session.say_goodbye();
+                session.send().await?;
+                break;
+            }
+            changed = session.shutdown.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    session.writer.shutdown().await?;
+    Ok(())
+}
+
+/// What a client speaks, which its first byte decides.
+#[derive(Clone, Copy)]
+enum Protocol {
+    /// Nova's own, with one command on each line.
+    Text,
+    Resp(Version),
+}
+
+struct Session<'a> {
+    services: &'a Services,
+    slot: &'a Slot,
+    limits: ServerLimits,
+    input: Input,
+    writer: OwnedWriteHalf,
+    /// Not set until something arrives.
+    protocol: Option<Protocol>,
+    pending: VecDeque<PendingWrite<'a>>,
+    /// Commands after the pending writes that create series, and writes among them. They wait for more of
+    /// them, so that all are stored together.
+    creations: Vec<Creation<'a>>,
+    /// Answers, of which the first `sent` bytes were sent.
+    output: Vec<u8>,
+    sent: usize,
+    /// What the answers that were not sent take of the memory for those of all clients.
+    reservation: Reservation<'a>,
+    /// Tells this connection apart from all others since the server started.
+    id: i64,
+    /// Set as long as the client has to log in.
+    guest: Option<Guest<'a>>,
+    wrong_passwords: u32,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// A client that has to log in.
+struct Guest<'a> {
+    /// When it must have done that.
+    until: time::Instant,
+    _counted: Entered<'a>,
+}
+
+/// A write whose answer comes next, after those before it.
+struct PendingWrite<'a> {
+    commits: Vec<Result<Commit, CommitError>>,
+    answer: WriteAnswer,
+    kind: RequestKind,
+    started: Instant,
+    _running: Entered<'a>,
+}
+
+/// A series to create, points to write, or both.
+struct Creation<'a> {
+    series: Option<(SeriesKey, CreateOptions)>,
+    writes: Option<Writes>,
+    kind: RequestKind,
+    started: Instant,
+    running: Entered<'a>,
+}
+
+/// A complete request.
+struct Request {
+    command: Result<redis::Request, Refusal>,
+    /// How many bytes of the input it takes.
+    length: usize,
+}
+
+impl<'a> Session<'a> {
+    /// Answers every request that has arrived completely. Returns whether the connection has to end.
+    async fn answer_all(&mut self) -> anyhow::Result<bool> {
+        loop {
+            let request = match self.next_request() {
+                Ok(Some(request)) => request,
+                Ok(None) => return Ok(false),
+                Err(refusal) => {
+                    let metrics = &self.services.monitor.metrics;
+                    metrics.count_connection_error(refusal.code);
+                    self.finish_writes().await;
+                    self.answer(Err(refusal));
+                    return Ok(true);
+                }
+            };
+            if !self.slot.begin() {
+                self.say_goodbye();
+                return Ok(true);
+            }
+            self.input.consume(request.length);
+            match request.command {
+                Ok(redis::Request::Connection(command)) => {
+                    if self.manage(command).await? {
+                        return Ok(true);
+                    }
+                }
+                Ok(redis::Request::Login(login)) => {
+                    if self.authenticate(&login).await? {
+                        return Ok(true);
+                    }
+                }
+                Ok(redis::Request::Nova(command)) => self.execute(command).await,
+                Ok(redis::Request::Info) => self.show_info().await,
+                Ok(redis::Request::TimeSeries(command)) => self.execute_redis(command).await,
+                Err(refusal) => self.refuse(RequestKind::Invalid, refusal).await,
+            }
+            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES {
+                self.finish_writes().await;
+            }
+            if self.output.len() >= MAX_OUTPUT_BYTES {
+                self.send_some()?;
+            }
+            if self.guest.is_some() && self.unsent() >= MAX_GUEST_UNSENT_BYTES {
+                return Ok(true);
+            }
+            if self.unsent() >= MAX_UNSENT_BYTES {
+                self.send().await?;
+            } else if !self.reserve() && self.reservation.turn.is_none() {
+                if self.guest.is_some() {
+                    self.send().await?;
+                } else {
+                    self.wait_for_room().await?;
+                }
+            }
+        }
+    }
+
+    /// Counts the answers that wait for the client. Returns false if there is no room for them.
+    fn reserve(&mut self) -> bool {
+        let waiting = self.unsent().saturating_sub(MAX_OUTPUT_BYTES);
+        self.reservation.resize(waiting)
+    }
+
+    /// Waits until there is room for the answers that wait for the client, or until it is the turn of this
+    /// connection to go on without.
+    ///
+    /// Waiting for the client isn't enough. It may only read after it has sent everything, as all others may
+    /// that take the room. With the turn, one of them can always finish, and then makes room for the next.
+    async fn wait_for_room(&mut self) -> anyhow::Result<()> {
+        let total = self.reservation.total;
+        let stall_timeout = self.limits.client_idle_timeout;
+        let turn = total.turn.acquire();
+        tokio::pin!(turn);
+        let mut until = time::Instant::now() + stall_timeout;
+        loop {
+            // It notices everything that is freed from here on.
+            let freed = total.freed.notified();
+            let before = self.unsent();
+            self.send_some()?;
+            if self.reserve() {
+                return Ok(());
+            }
+            if self.unsent() < before {
+                until = time::Instant::now() + stall_timeout;
+            }
+            tokio::select! {
+                turn = &mut turn => {
+                    self.reservation.turn = Some(turn?);
+                    return Ok(());
+                }
+                () = freed => {}
+                ready = self.writer.writable() => ready?,
+                () = sleep_until(until) => return Err(stalled(stall_timeout)),
+            }
+        }
+    }
+
+    /// Reads the next request, or returns `None` if its end hasn't arrived. Fails if nothing after it can
+    /// be understood.
+    fn next_request(&mut self) -> Result<Option<Request>, Refusal> {
+        let is_guest = self.guest.is_some();
+        let max_bytes = if is_guest {
+            MAX_GUEST_REQUEST_BYTES.min(self.limits.max_request_bytes)
+        } else {
+            self.limits.max_request_bytes
+        };
+        let too_large = || {
+            if is_guest {
+                login_needed()
+            } else {
+                too_large(max_bytes)
+            }
+        };
+        loop {
+            let input = self.input.rest();
+            let Some(&first) = input.first() else {
+                return Ok(None);
+            };
+            let protocol = *self.protocol.get_or_insert(if first == b'*' {
+                Protocol::Resp(Version::default())
+            } else {
+                Protocol::Text
+            });
+            match protocol {
+                Protocol::Text => {
+                    let line = self.input.line(max_bytes).map_err(|TooLong| too_large())?;
+                    let Some(line) = line else {
+                        return Ok(None);
+                    };
+                    let length = line.len();
+                    let line = line.strip_suffix(b"\n").unwrap_or(line);
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    let line = std::str::from_utf8(line)
+                        .map_err(|_| Refusal::new("INVALID_TEXT", "the line is not valid UTF-8"))?;
+                    if is_http(line) {
+                        return Err(Refusal::new(
+                            "HTTP_NOT_SUPPORTED",
+                            "this address is for Nova and Redis clients, not for HTTP",
+                        ));
+                    }
+                    let command = match parse_auth(line) {
+                        Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
+                        None if is_guest => Err(login_needed()),
+                        None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
+                    };
+                    return Ok(Some(Request { command, length }));
+                }
+                Protocol::Resp(_) => {
+                    if input.len() < self.input.needed {
+                        return Ok(None);
+                    }
+                    let start =
+                        resp::read_request(input, max_bytes).map_err(|error| match error {
+                            MalformedRequest::Syntax => Refusal::new("ERR", error),
+                            MalformedRequest::TooLarge => too_large(),
+                        })?;
+                    let request = match start {
+                        Start::Request(request) => request,
+                        Start::Incomplete { needed } => {
+                            self.input.needed = needed;
+                            return Ok(None);
+                        }
+                    };
+                    let length = request.length;
+                    if request.arguments.is_empty() {
+                        self.input.consume(length);
+                        continue;
+                    }
+                    let command = if is_guest && !redis::is_for_guests(request.arguments[0]) {
+                        Err(login_needed())
+                    } else {
+                        redis::parse_request(&request.arguments)
+                    };
+                    return Ok(Some(Request { command, length }));
+                }
+            }
+        }
+    }
+
+    /// Carries out a command, or starts to if it is a write.
+    async fn execute(&mut self, command: Command) {
+        let started = Instant::now();
+        let kind = RequestKind::from(&command);
+        let metrics = self.services.monitor.metrics.request(kind);
+        let running = metrics.running.enter();
+        let result = match commands::prepare(command) {
+            Ok(Prepared::Write(writes)) => {
+                self.create_series().await;
+                return self.submit(writes, kind, started, running).await;
+            }
+            Ok(Prepared::Read(command)) => {
+                self.finish_writes().await;
+                commands::execute(command, self.services).await
+            }
+            Err(refusal) => {
+                self.finish_writes().await;
+                Err(refusal)
+            }
+        };
+        self.finish(kind, started, result);
+    }
+
+    /// Carries out one of the time-series commands of Redis, or starts to.
+    async fn execute_redis(&mut self, command: TimeSeriesCommand) {
+        let started = Instant::now();
+        let kind = timeseries::Prepared::kind(&command);
+        let running = self.services.monitor.metrics.request(kind).running.enter();
+        let engine = &self.services.engine;
+        let existing = match &command {
+            TimeSeriesCommand::Add { series, .. } => engine.has_series(series),
+            _ => false,
+        };
+        let result = match timeseries::Prepared::new(command) {
+            Ok(timeseries::Prepared::Create(series, options)) => {
+                self.creations.push(Creation {
+                    series: Some((series, options)),
+                    writes: None,
+                    kind,
+                    started,
+                    running,
+                });
+                return;
+            }
+            Ok(timeseries::Prepared::Write { create, writes }) => {
+                let series = create.filter(|_| !existing);
+                // A series that exists already makes no difference to those that are created before this.
+                if series.is_some() || (existing && !self.creations.is_empty()) {
+                    self.creations.push(Creation {
+                        series,
+                        writes: Some(writes),
+                        kind,
+                        started,
+                        running,
+                    });
+                    return;
+                }
+                self.create_series().await;
+                return self.submit(writes, kind, started, running).await;
+            }
+            Ok(timeseries::Prepared::Read(command)) => {
+                self.finish_writes().await;
+                let version = match self.protocol {
+                    Some(Protocol::Resp(version)) => version,
+                    _ => Version::default(),
+                };
+                timeseries::read(command, &self.services.queries, version).await
+            }
+            Err(refusal) => {
+                self.finish_writes().await;
+                Err(refusal)
+            }
+        };
+        self.finish(kind, started, result);
+    }
+
+    /// Creates all series that wait for it, and starts to store the points that came with them.
+    async fn create_series(&mut self) {
+        if self.creations.is_empty() {
+            return;
+        }
+        // Earlier writes can be what creates one of them.
+        self.finish_pending().await;
+        let mut creations = std::mem::take(&mut self.creations);
+        let mut is_new = Vec::with_capacity(creations.len());
+        let mut series = Vec::with_capacity(creations.len());
+        for creation in &mut creations {
+            let wanted = creation.series.take();
+            is_new.push(wanted.is_some());
+            series.extend(wanted);
+        }
+        let results = timeseries::create(&self.services.engine, series).await;
+        let mut results = results.into_iter();
+        for (creation, is_new) in creations.into_iter().zip(is_new) {
+            let result = if is_new { results.next() } else { None };
+            let writes = match (result.unwrap_or(Ok(())), creation.writes) {
+                (Ok(()) | Err(EngineError::SeriesExists), Some(writes)) => writes,
+                (Ok(()), None) => Writes::known(Ok(Reply::ok())),
+                (Err(EngineError::SeriesExists), None) => {
+                    Writes::known(Err(Refusal::new("ERR", "TSDB: key already exists")))
+                }
+                (Err(error), _) => Writes::known(Err(error.into())),
+            };
+            let Creation {
+                kind,
+                started,
+                running,
+                ..
+            } = creation;
+            self.submit(writes, kind, started, running).await;
+        }
+    }
+
+    /// Starts to store points. The answer follows later.
+    async fn submit(
+        &mut self,
+        writes: Writes,
+        kind: RequestKind,
+        started: Instant,
+        running: Entered<'a>,
+    ) {
+        let mut commits = Vec::with_capacity(writes.parts.len());
+        for part in writes.parts {
+            commits.push(self.services.queue.submit(part).await);
+        }
+        self.pending.push_back(PendingWrite {
+            commits,
+            answer: writes.answer,
+            kind,
+            started,
+            _running: running,
+        });
+    }
+
+    /// Answers `INFO` in the form that clients of Redis can read.
+    async fn show_info(&mut self) {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let facts = commands::info(&self.services.engine);
+        let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
+        let reply = Reply::Bulk(format!("# Nova\r\n{}", facts.concat()));
+        self.finish(RequestKind::Info, started, Ok(reply));
+    }
+
+    /// Answers a request, and counts it.
+    fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
+        let metrics = self.services.monitor.metrics.request(kind);
+        metrics.duration.record(started.elapsed());
+        if let Err(refusal) = &result {
+            let metrics = &self.services.monitor.metrics;
+            metrics.count_error(kind, refusal.code);
+        }
+        self.answer(result);
+    }
+
+    /// Answers a question about the connection. Returns whether it has to end.
+    async fn manage(&mut self, mut command: Connection) -> anyhow::Result<bool> {
+        let started = Instant::now();
+        // Answers to earlier requests depend on the version that this can change.
+        self.finish_writes().await;
+        if let Connection::Hello(_, login) = &mut command {
+            let refusal = match login.take() {
+                Some(login) => match self.log_in(&login).await? {
+                    LoginResult::Done => None,
+                    LoginResult::Refused(refusal) => Some(refusal),
+                    LoginResult::Gone => return Ok(true),
+                },
+                None => self.guest.is_some().then(login_needed),
+            };
+            if let Some(refusal) = refusal {
+                return Ok(self.refuse_login(started, refusal));
+            }
+        }
+        if command == Connection::Reset {
+            self.forget_login();
+        }
+        let Some(Protocol::Resp(version)) = &mut self.protocol else {
+            return Ok(true);
+        };
+        let is_end = command == Connection::Quit;
+        let reply = command.answer(version, self.id);
+        self.finish(RequestKind::Connection, started, Ok(reply));
+        Ok(is_end)
+    }
+
+    /// Answers `AUTH`. Returns whether the connection has to end.
+    async fn authenticate(&mut self, login: &Login) -> anyhow::Result<bool> {
+        let started = Instant::now();
+        self.finish_writes().await;
+        match self.log_in(login).await? {
+            LoginResult::Done => {
+                self.finish(RequestKind::Auth, started, Ok(Reply::ok()));
+                Ok(false)
+            }
+            LoginResult::Refused(refusal) => Ok(self.refuse_login(started, refusal)),
+            LoginResult::Gone => Ok(true),
+        }
+    }
+
+    /// Answers a login that failed. Returns whether the connection has to end.
+    fn refuse_login(&mut self, started: Instant, refusal: Refusal) -> bool {
+        let is_end =
+            refusal.code == TOO_MANY_ATTEMPTS || self.wrong_passwords >= MAX_WRONG_PASSWORDS;
+        self.finish(RequestKind::Auth, started, Err(refusal));
+        is_end
+    }
+
+    /// Checks a user and a password. A connection stays what it was unless they are right.
+    async fn log_in(&mut self, login: &Login) -> anyhow::Result<LoginResult> {
+        let Some(logins) = &self.services.logins else {
+            let is_resp = matches!(self.protocol, Some(Protocol::Resp(_)));
+            let code = if is_resp { "ERR" } else { "NO_PASSWORD_SET" };
+            let message = "AUTH was sent, but this server has no password";
+            return Ok(LoginResult::Refused(Refusal::new(code, message)));
+        };
+        // This can take a while, and the answers before it are ready.
+        self.send_some()?;
+        let before = time::Instant::now();
+        let result = tokio::select! {
+            result = logins.check(self.slot.origin(), login) => result,
+            () = self.slot.evicted() => {
+                self.say_goodbye();
+                return Ok(LoginResult::Gone);
+            }
+            _ = self.shutdown.changed() => return Ok(LoginResult::Gone),
+        };
+        match result {
+            Ok(()) => {
+                if self.guest.is_some() && !self.slot.leave_guests() {
+                    self.say_goodbye();
+                    return Ok(LoginResult::Gone);
+                }
+                self.guest = None;
+                Ok(LoginResult::Done)
+            }
+            Err(error) => {
+                if let Some(guest) = &mut self.guest {
+                    guest.until += before.elapsed();
+                }
+                Ok(LoginResult::Refused(match error {
+                    LoginError::Wrong => {
+                        self.wrong_passwords += 1;
+                        Refusal::new("WRONGPASS", "the user or the password is wrong")
+                    }
+                    LoginError::TooMany => Refusal::new(
+                        TOO_MANY_ATTEMPTS,
+                        "too many passwords from this address wait to be checked; try again later",
+                    ),
+                }))
+            }
+        }
+    }
+
+    /// Makes the client log in, if the server has a password.
+    fn forget_login(&mut self) {
+        if self.services.logins.is_none() {
+            return;
+        }
+        self.slot.join_guests();
+        self.guest = Some(Guest {
+            until: time::Instant::now() + LOGIN_TIMEOUT,
+            _counted: self
+                .services
+                .monitor
+                .metrics
+                .connections_before_login
+                .enter(),
+        });
+    }
+
+    /// Answers a request that can't be carried out.
+    async fn refuse(&mut self, kind: RequestKind, refusal: Refusal) {
+        self.finish_writes().await;
+        self.finish(kind, Instant::now(), Err(refusal));
+    }
+
+    /// Waits until everything is stored that clients sent so far, and answers it.
+    async fn finish_writes(&mut self) {
+        self.create_series().await;
+        self.finish_pending().await;
+    }
+
+    async fn finish_pending(&mut self) {
+        while let Some(write) = self.pending.pop_front() {
+            let mut stored = Vec::with_capacity(write.commits.len());
+            for commit in write.commits {
+                let result = match commit {
+                    Ok(commit) => commit.wait().await,
+                    Err(error) => Err(error),
+                };
+                stored.push(result.map_err(Refusal::from));
+            }
+            let metrics = &self.services.monitor.metrics;
+            let count = |code| metrics.count_error(write.kind, code);
+            let result = write.answer.finish(stored, count);
+            self.finish(write.kind, write.started, result);
+        }
+    }
+
+    /// Adds an answer to those that will be sent.
+    fn answer(&mut self, result: Result<Reply, Refusal>) {
+        match self.protocol {
+            Some(Protocol::Resp(version)) => {
+                let reply = result.unwrap_or_else(|refusal| Reply::Error(refusal.to_resp()));
+                reply.write(version, &mut self.output);
+            }
+            Some(Protocol::Text) | None => {
+                match result {
+                    Ok(Reply::Simple(text) | Reply::Bulk(text)) => {
+                        self.output.extend_from_slice(text.as_bytes());
+                    }
+                    // Only clients of Redis can ask for anything else.
+                    Ok(_) => {}
+                    Err(refusal) => self
+                        .output
+                        .extend_from_slice(refusal.to_string().as_bytes()),
+                }
+                self.output.push(b'\n');
+            }
+        }
+    }
+
+    /// Says why the connection ends. Clients of Redis don't expect an answer without a question.
+    fn say_goodbye(&mut self) {
+        let refusal = if self.guest.is_some() {
+            login_needed()
+        } else {
+            let timeout = self.limits.client_idle_timeout.as_millis();
+            let message = format!("connection idle for more than {timeout} ms");
+            Refusal::new("IDLE_TIMEOUT", message)
+        };
+        let metrics = &self.services.monitor.metrics;
+        metrics.count_connection_error(refusal.code);
+        if !matches!(self.protocol, Some(Protocol::Resp(_))) {
+            self.answer(Err(refusal));
+        }
+    }
+
+    /// Sends all answers, however long the client takes.
+    async fn send(&mut self) -> anyhow::Result<()> {
+        let unsent = &self.output[self.sent..];
+        let stall_timeout = if self.guest.is_some() {
+            GUEST_STALL_TIMEOUT.min(self.limits.client_idle_timeout)
+        } else {
+            self.limits.client_idle_timeout
+        };
+        write_response(&mut self.writer, unsent, stall_timeout).await?;
+        self.sent = self.output.len();
+        self.forget_sent();
+        self.reservation.resize(0);
+        Ok(())
+    }
+
+    /// Sends as much as the client takes right now.
+    fn send_some(&mut self) -> anyhow::Result<()> {
+        while self.unsent() > 0 {
+            match self.writer.try_write(&self.output[self.sent..]) {
+                Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero).into()),
+                Ok(written) => self.sent += written,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.forget_sent();
+        // If there isn't room for more, the caller has to wait for it.
+        self.reserve();
+        Ok(())
+    }
+
+    const fn unsent(&self) -> usize {
+        self.output.len() - self.sent
+    }
+
+    /// Frees the memory of answers that were sent, once there are more of them than of the others.
+    fn forget_sent(&mut self) {
+        if self.sent * 2 < self.output.len() {
+            return;
+        }
+        self.output.drain(..self.sent);
+        self.sent = 0;
+        // After a large answer, the memory isn't needed while waiting for the next request.
+        self.output
+            .shrink_to(MAX_READ_BYTES.max(self.output.len() * 2));
+    }
+}
+
+const TOO_MANY_ATTEMPTS: &str = "TOO_MANY_ATTEMPTS";
+
+/// What became of a login.
+enum LoginResult {
+    Done,
+    Refused(Refusal),
+    /// The connection has to end without an answer.
+    Gone,
+}
+
+fn login_needed() -> Refusal {
+    Refusal::new(
+        "NOAUTH",
+        "Authentication required. Send AUTH <password> first",
+    )
+}
+
+/// Returns whether a line starts an HTTP request, such as `GET / HTTP/1.1`.
+///
+/// Nothing after it may be taken for a command. A web page can make a browser send any text to a server on the
+/// same computer, where it would come after this line.
+fn is_http(line: &str) -> bool {
+    let last = line.split_ascii_whitespace().next_back();
+    let Some((name, version)) = last.and_then(|word| word.split_once('/')) else {
+        return false;
+    };
+    let is_version = |byte: u8| byte.is_ascii_digit() || byte == b'.';
+    name.eq_ignore_ascii_case("HTTP") && version.bytes().all(is_version)
+}
+
+fn too_large(max_bytes: usize) -> Refusal {
+    Refusal::new(
+        "REQUEST_TOO_LARGE",
+        format!("request exceeds maximum of {max_bytes} bytes"),
+    )
+}
+
+/// A line that is longer than allowed.
+struct TooLong;
+
+/// What has arrived but was not used yet.
+struct Input {
+    reader: OwnedReadHalf,
+    bytes: Vec<u8>,
+    /// Where the part starts that was not used yet.
+    start: usize,
+    /// How many bytes of that part were searched for the end of a line, without success.
+    searched: usize,
+    /// How long that part must be before it can contain a complete request, as far as is known.
+    needed: usize,
+    read_bytes: usize,
+}
+
+impl Input {
+    const fn new(reader: OwnedReadHalf) -> Self {
+        Self {
+            reader,
+            bytes: Vec::new(),
+            start: 0,
+            searched: 0,
+            needed: 0,
+            read_bytes: MIN_READ_BYTES,
+        }
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+
+    fn consume(&mut self, length: usize) {
+        self.start += length;
+        self.searched = 0;
+        self.needed = 0;
+    }
+
+    /// Returns the next line with its end, or `None` if that hasn't arrived. Fails if the line is longer
+    /// than allowed.
+    fn line(&mut self, max_bytes: usize) -> Result<Option<&[u8]>, TooLong> {
+        let rest = &self.bytes[self.start..];
+        let end = rest[self.searched..].iter().position(|&byte| byte == b'\n');
+        let length = end.map_or(rest.len(), |end| self.searched + end + 1);
+        if length > max_bytes {
+            return Err(TooLong);
+        }
+        if end.is_none() {
+            self.searched = length;
+            return Ok(None);
+        }
+        Ok(Some(&rest[..length]))
+    }
+
+    /// Waits until more arrives, and returns how much. Nothing is lost if this is cancelled.
+    async fn fill(&mut self) -> io::Result<usize> {
+        self.bytes.drain(..self.start);
+        self.start = 0;
+        if self.bytes.is_empty() {
+            self.bytes.shrink_to(self.read_bytes);
+        }
+        self.bytes.reserve(self.read_bytes);
+        let mut limited = (&mut self.reader).take(self.read_bytes as u64);
+        let read = limited.read_buf(&mut self.bytes).await?;
+        self.read_bytes = if read == self.read_bytes {
+            (self.read_bytes * 2).min(MAX_READ_BYTES)
+        } else {
+            MIN_READ_BYTES
+        };
+        Ok(read)
+    }
+}
+
+fn stalled(timeout: Duration) -> anyhow::Error {
+    anyhow!(
+        "client accepted no response data for {} ms",
+        timeout.as_millis()
+    )
+}
+
+/// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
+///
+/// The timeout restarts whenever the client makes progress, so a slow reader of a large response
+/// is not cut off.
+async fn write_response(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut response: &[u8],
+    stall_timeout: Duration,
+) -> anyhow::Result<()> {
+    while !response.is_empty() {
+        let written = timeout(stall_timeout, writer.write(response))
+            .await
+            .map_err(|_| stalled(stall_timeout))??;
+        if written == 0 {
+            return Err(io::Error::from(ErrorKind::WriteZero).into());
+        }
+        response = &response[written..];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future, sync::Arc, time::Duration};
+
+    use nova_engine::Engine;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket},
+        task::JoinSet,
+        time::timeout,
+    };
+
+    use super::{MAX_TOTAL_UNSENT_BYTES, Reservation, Unsent};
+    use crate::{ServerLimits, serve_with_limits_until_shutdown};
+
+    #[test]
+    fn answers_for_all_clients_share_one_limit() {
+        let total = Unsent::default();
+        let reservation = || Reservation {
+            total: &total,
+            bytes: 0,
+            turn: None,
+        };
+        let (mut first, mut second) = (reservation(), reservation());
+        assert!(first.resize(MAX_TOTAL_UNSENT_BYTES - 10));
+        assert!(second.resize(10));
+        second.turn = Some(total.turn.try_acquire().unwrap());
+        assert!(!second.resize(11));
+        assert!(total.turn.try_acquire().is_err());
+        // What was refused changes nothing, and what is given back can be used by others.
+        assert!(first.resize(5));
+        assert!(second.resize(MAX_TOTAL_UNSENT_BYTES - 5));
+        assert!(total.turn.try_acquire().is_ok(), "the turn is over");
+        assert!(!first.resize(usize::MAX));
+        drop(second);
+        assert!(first.resize(MAX_TOTAL_UNSENT_BYTES));
+        drop(first);
+        assert!(reservation().resize(MAX_TOTAL_UNSENT_BYTES));
+    }
+
+    /// All of them send everything before they read, and their answers need far more than the limit.
+    #[tokio::test]
+    async fn clients_that_read_late_do_not_wait_for_each_other() {
+        const CLIENTS: usize = 8;
+        const REQUESTS: usize = 2_000;
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ServerLimits {
+            client_idle_timeout: Duration::from_secs(10),
+            ..ServerLimits::default()
+        };
+        tokio::spawn(serve_with_limits_until_shutdown(
+            listener,
+            engine,
+            limits,
+            future::pending(),
+        ));
+
+        let message = "x".repeat(4096);
+        let request = format!("*2\r\n$4\r\nPING\r\n$4096\r\n{message}\r\n").repeat(REQUESTS);
+        let answers: Arc<str> = format!("$4096\r\n{message}\r\n").repeat(REQUESTS).into();
+        let request: Arc<str> = request.into();
+        let mut clients = JoinSet::new();
+        for _ in 0..CLIENTS {
+            let (request, answers) = (Arc::clone(&request), Arc::clone(&answers));
+            clients.spawn(async move {
+                let socket = TcpSocket::new_v4().unwrap();
+                // The system keeps less, so that more waits in the server.
+                socket.set_recv_buffer_size(4096).unwrap();
+                let mut stream = socket.connect(address).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut received = vec![0; answers.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert!(received == answers.as_bytes());
+            });
+        }
+        let all = async { while clients.join_next().await.transpose().unwrap().is_some() {} };
+        timeout(Duration::from_secs(60), all).await.unwrap();
+    }
+}

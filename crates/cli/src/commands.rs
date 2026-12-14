@@ -36,11 +36,10 @@ pub fn run_local_command(command: LocalCommand, output: OutputMode) -> anyhow::R
             println!("{}", command_help());
         }
         LocalCommand::Clear => {
-            if output.raw {
-                return Ok(());
+            if output.terminal {
+                print!("\x1b[2J\x1b[H");
+                io::stdout().flush()?;
             }
-            print!("\x1b[2J\x1b[H");
-            io::stdout().flush()?;
         }
         LocalCommand::Quit | LocalCommand::Doctor => {}
     }
@@ -52,15 +51,22 @@ fn command_help() -> &'static str {
 
 Server commands:
   PING
-  WRITE <series> <timestamp-ms> <value>
-  BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]
-  RANGE <series> <start-ms> <end-ms>
-  QUERY <selector> <start-ms> <end-ms> [<operation>]
-  EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]
+  WRITE <series> <time> <value>
+  BATCH <series> <time> <value> [<series> <time> <value> ...]
+  RANGE <series> <start> <end>
+  QUERY <selector> <start> <end> [<operation>]
+  EXPLAIN QUERY <selector> <start> <end> [<operation>]
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
   INFO
+
+Files:
+  IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
+  EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
+
+A time is in milliseconds since 1970, or relative: now, -1h, -1h30m, or now+5s.
+A period, such as 5m, and a relative time use the units ms, s, m, h, d, w, and y.
 
 A series is a metric name with optional labels:
   cpu.usage
@@ -74,25 +80,35 @@ A selector finds every series of a metric, optionally with conditions on labels:
 A limit says how long points are kept, such as 12h, 30d, 1y, or forever.
 
 Operations, which are applied to each series:
+  FIRST <count>
   LAST <count>
   MIN | MAX | SUM | COUNT | AVG | RATE
-      [EVERY <ms>]                     One result per period
+      [EVERY <period>]                     One result per period
       [BY <label>,... | COMBINED]      Combine series by labels, or all of them
 
 Local commands:
   HELP, ?, .help       Show this help
   CLEAR, .clear        Clear the terminal
-  DOCTOR, .doctor      Check TCP connectivity and server metadata
+  DOCTOR, .doctor      Check the connection, the password, and the server
+  AUTH                 Log in again. The password isn't shown while you type it
   QUIT, EXIT, Q        Exit interactive mode
 
 Typing:
   Tab                  Complete a command or a word of a query
   Right arrow          Accept the gray hint
 
+Output:
+  --json, --csv        For other programs
+  --raw                As the server sent it
+
 Connection:
   nova-cli --address 127.0.0.1:7422
   nova-cli -h 127.0.0.1 -p 7422
-  NOVA_ADDRESS, NOVA_HOST, and NOVA_PORT are supported"
+  NOVA_ADDRESS, NOVA_HOST, and NOVA_PORT are supported
+
+Password:
+  nova-cli --password-file <file>
+  NOVA_PASSWORD_FILE and NOVA_PASSWORD are supported. Without them, nova-cli asks"
 }
 
 #[cfg(test)]

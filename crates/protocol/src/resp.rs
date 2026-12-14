@@ -1,0 +1,450 @@
+//! Reading requests and writing replies in RESP, the protocol of Redis, in its versions 2 and 3.
+//!
+//! Clients send every request as an array of strings. The server answers in the version that the
+//! client chose with `HELLO`, which is 2 until then.
+
+use thiserror::Error;
+
+/// Most arguments in one request. A request is also limited in bytes, but each argument costs memory
+/// beyond its own bytes.
+pub const MAX_ARGUMENTS: usize = 64 * 1024;
+/// Longest line that announces a number, without its end. No number that is allowed needs more.
+const MAX_HEADER_BYTES: usize = 16;
+
+/// The version of RESP that a reply is written in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Version {
+    /// What every client understands.
+    #[default]
+    Two,
+    /// Has types of its own for numbers, maps, and missing values.
+    Three,
+}
+
+/// Why a request can't be read. Nothing after it can be understood either.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum MalformedRequest {
+    /// It isn't an array of strings.
+    #[error("Protocol error: expected an array of bulk strings")]
+    Syntax,
+    /// It announces more than is allowed.
+    #[error("request is too large")]
+    TooLarge,
+}
+
+/// A request at the start of some input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request<'a> {
+    /// The command and its arguments. Empty requests are allowed, and need no reply.
+    pub arguments: Vec<&'a [u8]>,
+    /// How many bytes of the input it takes.
+    pub length: usize,
+}
+
+/// What some input starts with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Start<'a> {
+    /// A request that has arrived completely.
+    Request(Request<'a>),
+    /// A part of a request.
+    Incomplete {
+        /// How long the input must be at least before it is worth looking at it again. A large request
+        /// that arrives in many pieces would otherwise be read from the start for each of them.
+        needed: usize,
+    },
+}
+
+/// Reads the request at the start of `input`.
+///
+/// What a request announces is checked before it arrives, so that at most `max_bytes` have to be kept
+/// for one that is incomplete.
+///
+/// # Errors
+///
+/// Returns an error if no further input could make this a request of at most `max_bytes`.
+pub fn read_request(input: &[u8], max_bytes: usize) -> Result<Start<'_>, MalformedRequest> {
+    // Clients can end a list of commands with an empty line, or send an array that is missing.
+    for empty in [b"\r\n".as_slice(), b"*-1\r\n"] {
+        if input.starts_with(empty) {
+            return Ok(Start::Request(Request {
+                arguments: Vec::new(),
+                length: empty.len(),
+            }));
+        }
+        if !input.is_empty() && input != b"*" && empty.starts_with(input) {
+            return Ok(Start::Incomplete {
+                needed: input.len() + 1,
+            });
+        }
+    }
+    let mut reader = Reader { input, position: 0 };
+    let Some(count) = reader.header(b'*')? else {
+        return reader.incomplete(0, max_bytes);
+    };
+    if count > MAX_ARGUMENTS {
+        return Err(MalformedRequest::TooLarge);
+    }
+    // Every argument takes at least the six bytes of an empty one.
+    reader.require(count.saturating_mul(6), max_bytes)?;
+    let mut arguments = Vec::new();
+    for remaining in (0..count).rev() {
+        let Some(length) = reader.header(b'$')? else {
+            return reader.incomplete((remaining + 1) * 6, max_bytes);
+        };
+        let needed = length.saturating_add(2 + remaining * 6);
+        reader.require(needed, max_bytes)?;
+        let Some(argument) = reader
+            .input
+            .get(reader.position..reader.position + length + 2)
+        else {
+            return Ok(Start::Incomplete {
+                needed: reader.position + needed,
+            });
+        };
+        let Some(argument) = argument.strip_suffix(b"\r\n") else {
+            return Err(MalformedRequest::Syntax);
+        };
+        reader.position += length + 2;
+        arguments.push(argument);
+    }
+    Ok(Start::Request(Request {
+        arguments,
+        length: reader.position,
+    }))
+}
+
+struct Reader<'a> {
+    input: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads a line such as `$12`, or returns `None` if its end is missing.
+    fn header(&mut self, kind: u8) -> Result<Option<usize>, MalformedRequest> {
+        let rest = &self.input[self.position..];
+        let Some((&found, rest)) = rest.split_first() else {
+            return Ok(None);
+        };
+        if found != kind {
+            return Err(MalformedRequest::Syntax);
+        }
+        let Some(end) = rest.iter().position(|&byte| byte == b'\r') else {
+            let is_number = rest.iter().all(u8::is_ascii_digit) && rest.len() <= MAX_HEADER_BYTES;
+            return if is_number {
+                Ok(None)
+            } else {
+                Err(MalformedRequest::Syntax)
+            };
+        };
+        let digits = &rest[..end];
+        if digits.is_empty() || end > MAX_HEADER_BYTES || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(MalformedRequest::Syntax);
+        }
+        let number = digits.iter().fold(0_usize, |number, digit| {
+            number
+                .saturating_mul(10)
+                .saturating_add(usize::from(digit - b'0'))
+        });
+        match rest.get(end + 1) {
+            None => Ok(None),
+            Some(b'\n') => {
+                self.position += end + 3;
+                Ok(Some(number))
+            }
+            Some(_) => Err(MalformedRequest::Syntax),
+        }
+    }
+
+    /// Fails if the request needs more than is allowed, given that `bytes` are still to come.
+    fn require(&self, bytes: usize, max_bytes: usize) -> Result<(), MalformedRequest> {
+        if self.position.saturating_add(bytes) > max_bytes {
+            return Err(MalformedRequest::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// The result for a request that ends in the middle of a header, at which at least `bytes` follow.
+    fn incomplete(&self, bytes: usize, max_bytes: usize) -> Result<Start<'a>, MalformedRequest> {
+        let rest = self.input.len() - self.position;
+        let bytes = bytes.max(rest + 1);
+        self.require(bytes, max_bytes)?;
+        Ok(Start::Incomplete {
+            needed: self.position + bytes,
+        })
+    }
+}
+
+/// An answer to a request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    /// A short text, such as `OK`.
+    Simple(String),
+    /// Why a command failed. Starts with a word in capital letters by which programs can tell.
+    Error(String),
+    /// A whole number, such as a timestamp.
+    Integer(i64),
+    /// A measured value.
+    Double(f64),
+    /// Any text.
+    Bulk(String),
+    /// Any bytes, which don't have to be text.
+    Bytes(Vec<u8>),
+    /// There is no answer.
+    Null,
+    /// Several replies.
+    Array(Vec<Reply>),
+    /// Names with values. Version 2 has no maps, so it gets an array of both in turns.
+    Map(Vec<(Reply, Reply)>),
+}
+
+impl Reply {
+    /// A successful reply without any more information.
+    #[must_use]
+    pub fn ok() -> Self {
+        Self::Simple("OK".to_owned())
+    }
+
+    /// Adds this reply to `output` in the given version.
+    pub fn write(&self, version: Version, output: &mut Vec<u8>) {
+        match (self, version) {
+            (Self::Simple(text), _) => push_line(output, '+', text),
+            (Self::Error(text), _) => push_line(output, '-', text),
+            (Self::Integer(number), _) => push_line(output, ':', &number.to_string()),
+            (Self::Bulk(text), _) => push_bytes(output, text.as_bytes()),
+            (Self::Bytes(bytes), _) => push_bytes(output, bytes),
+            (Self::Null, Version::Two) => output.extend_from_slice(b"$-1\r\n"),
+            (Self::Null, Version::Three) => output.extend_from_slice(b"_\r\n"),
+            // As Redis writes values of time series in version 2.
+            (Self::Double(value), Version::Two) => push_line(output, '+', &number(*value)),
+            (Self::Double(value), Version::Three) => push_line(output, ',', &number(*value)),
+            (Self::Array(items), _) => {
+                push_line(output, '*', &items.len().to_string());
+                for item in items {
+                    item.write(version, output);
+                }
+            }
+            (Self::Map(entries), _) => {
+                match version {
+                    Version::Two => push_line(output, '*', &(entries.len() * 2).to_string()),
+                    Version::Three => push_line(output, '%', &entries.len().to_string()),
+                }
+                for (name, value) in entries {
+                    name.write(version, output);
+                    value.write(version, output);
+                }
+            }
+        }
+    }
+}
+
+/// Adds text in a place that ends with the line. Line breaks in it become spaces.
+fn push_line(output: &mut Vec<u8>, kind: char, text: &str) {
+    output.push(kind as u8);
+    output.extend(text.bytes().map(|byte| match byte {
+        b'\r' | b'\n' => b' ',
+        other => other,
+    }));
+    output.extend_from_slice(b"\r\n");
+}
+
+fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    push_line(output, '$', &bytes.len().to_string());
+    output.extend_from_slice(bytes);
+    output.extend_from_slice(b"\r\n");
+}
+
+/// Writes a value with as few digits as are needed to read it back.
+fn number(value: f64) -> String {
+    if value.is_nan() {
+        "nan".to_owned()
+    } else if value.is_infinite() {
+        if value > 0.0 { "inf" } else { "-inf" }.to_owned()
+    } else {
+        value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{MAX_ARGUMENTS, MalformedRequest, Reply, Request, Start, Version};
+
+    fn read_request(
+        input: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Request<'_>>, MalformedRequest> {
+        match super::read_request(input, max_bytes)? {
+            Start::Request(request) => Ok(Some(request)),
+            Start::Incomplete { needed } => {
+                assert!(needed > input.len() && needed <= max_bytes);
+                Ok(None)
+            }
+        }
+    }
+
+    fn encode(arguments: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = format!("*{}\r\n", arguments.len()).into_bytes();
+        for argument in arguments {
+            bytes.extend(format!("${}\r\n", argument.len()).as_bytes());
+            bytes.extend(argument);
+            bytes.extend(b"\r\n");
+        }
+        bytes
+    }
+
+    fn written(reply: &Reply, version: Version) -> String {
+        let mut output = Vec::new();
+        reply.write(version, &mut output);
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn refuses_what_is_not_an_array_of_strings() {
+        for input in [
+            "PING\r\n",
+            "*x\r\n",
+            "\n",
+            "\rP",
+            "*-2\r\n",
+            "*-1\n",
+            "*1\n",
+            "*\r\n",
+            "*1\r$",
+            "*1\r\n:5\r\n",
+            "*1\r\n*1\r\n",
+            "*1\r\n$-1\r\n",
+            "*1\r\n$1\r\nabc",
+            "*00000000000000001\r\n",
+            "*1\r\n$+1\r\na\r\n",
+        ] {
+            let result = read_request(input.as_bytes(), 100);
+            assert_eq!(result, Err(MalformedRequest::Syntax), "{input:?}");
+        }
+    }
+
+    /// Otherwise, a client could make the server keep what can never become a request.
+    #[test]
+    fn refuses_what_is_too_large_before_it_arrives() {
+        for input in [
+            "*1\r\n$90\r\n",
+            "*20\r\n",
+            "*2\r\n$84\r\n",
+            "*9999999999999999\r\n",
+        ] {
+            let result = read_request(input.as_bytes(), 100);
+            assert_eq!(result, Err(MalformedRequest::TooLarge), "{input:?}");
+        }
+        let many = format!("*{}\r\n", MAX_ARGUMENTS + 1);
+        let result = read_request(many.as_bytes(), usize::MAX);
+        assert_eq!(result, Err(MalformedRequest::TooLarge));
+        for input in ["*1\r\n$89\r\n", "*2\r\n$83\r\n"] {
+            assert_eq!(read_request(input.as_bytes(), 100), Ok(None), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn empty_requests_are_read() {
+        let arguments = Vec::new();
+        assert_eq!(
+            read_request(b"*0\r\n*1", 100),
+            Ok(Some(Request {
+                arguments,
+                length: 4
+            }))
+        );
+        for empty in ["\r\n", "*-1\r\n"] {
+            let request = read_request(empty.as_bytes(), 100).unwrap().unwrap();
+            assert_eq!(request.arguments, [b""; 0]);
+            assert_eq!(request.length, empty.len());
+            for end in 1..empty.len() {
+                assert_eq!(read_request(&empty.as_bytes()[..end], 100), Ok(None));
+            }
+        }
+        assert_eq!(read_request(b"", 100), Ok(None));
+    }
+
+    #[test]
+    fn replies_fit_the_version() {
+        let reply = Reply::Map(vec![(
+            Reply::Bulk("a".to_owned()),
+            Reply::Array(vec![Reply::Integer(-5), Reply::Double(1.5), Reply::Null]),
+        )]);
+        assert_eq!(
+            written(&reply, Version::Two),
+            "*2\r\n$1\r\na\r\n*3\r\n:-5\r\n+1.5\r\n$-1\r\n"
+        );
+        assert_eq!(
+            written(&reply, Version::Three),
+            "%1\r\n$1\r\na\r\n*3\r\n:-5\r\n,1.5\r\n_\r\n"
+        );
+        for (value, text) in [
+            (f64::NAN, ",nan\r\n"),
+            (-f64::NAN, ",nan\r\n"),
+            (f64::INFINITY, ",inf\r\n"),
+            (f64::NEG_INFINITY, ",-inf\r\n"),
+            (-0.0, ",-0\r\n"),
+        ] {
+            assert_eq!(written(&Reply::Double(value), Version::Three), text);
+        }
+    }
+
+    /// Otherwise, text could be read as further replies.
+    #[test]
+    fn line_breaks_do_not_end_a_reply() {
+        let error = Reply::Error("ERR a\r\n+OK\nb".to_owned());
+        assert_eq!(written(&error, Version::Two), "-ERR a  +OK b\r\n");
+        let bulk = Reply::Bulk("a\r\nb".to_owned());
+        assert_eq!(written(&bulk, Version::Two), "$4\r\na\r\nb\r\n");
+    }
+
+    /// Otherwise, sending a large request byte by byte would keep the processor busy for seconds.
+    #[test]
+    fn a_request_in_pieces_is_not_looked_at_for_each() {
+        let request = encode(&vec![b"1".to_vec(); 10_000]);
+        let (mut looks, mut length) = (0, 1);
+        while let Start::Incomplete { needed } =
+            super::read_request(&request[..length], usize::MAX).unwrap()
+        {
+            looks += 1;
+            length = needed;
+        }
+        assert_eq!(length, request.len());
+        assert!(looks < 30, "{looks}");
+    }
+
+    proptest! {
+        /// Requests are read however they are cut, and never take bytes of the next one.
+        #[test]
+        fn requests_round_trip(
+            arguments in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..30), 0..10),
+            rest in prop::collection::vec(any::<u8>(), 0..10),
+        ) {
+            let bytes = encode(&arguments);
+            let max_bytes = bytes.len();
+            for end in 0..max_bytes {
+                let start = super::read_request(&bytes[..end], max_bytes);
+                let Ok(Start::Incomplete { needed }) = start else {
+                    panic!("{end} bytes are no request");
+                };
+                // More than that would mean that a complete request has to wait for the next one.
+                prop_assert!(end < needed && needed <= max_bytes);
+            }
+            let input = [bytes.as_slice(), &rest].concat();
+            let request = read_request(&input, max_bytes).unwrap().unwrap();
+            prop_assert_eq!(request.length, max_bytes);
+            prop_assert_eq!(request.arguments, arguments);
+            prop_assert_eq!(
+                read_request(&input, max_bytes - 1),
+                Err(MalformedRequest::TooLarge)
+            );
+        }
+
+        #[test]
+        fn never_asks_for_more_than_allowed(input in prop::collection::vec(any::<u8>(), 0..60)) {
+            if read_request(&input, 40) == Ok(None) {
+                prop_assert!(input.len() < 40);
+            }
+        }
+    }
+}

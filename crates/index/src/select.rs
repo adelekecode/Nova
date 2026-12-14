@@ -1,6 +1,6 @@
 //! Evaluating selectors against posting lists.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use nova_types::{LabelMatcher, MatchKind, Selector, SeriesId, SeriesKey};
 use regex::Regex;
@@ -165,6 +165,32 @@ impl SeriesIndex {
             found.retain(|id| self.keys.contains_key(id));
         }
         found
+    }
+}
+
+impl SeriesIndex {
+    /// Returns the series of any metric that have a label with a value, in ascending order of identifier.
+    /// They start with the first one after `after`, so that a caller can release a lock in between.
+    pub fn with_label(
+        &self,
+        name: &str,
+        value: &str,
+        after: Option<SeriesId>,
+    ) -> impl Iterator<Item = (SeriesId, &Arc<SeriesKey>)> {
+        let ids = ids(self.label_postings(name, value));
+        let start = ids.partition_point(|&id| Some(id) <= after);
+        let keys = ids[start..].iter();
+        keys.filter_map(|&id| Some((id, self.keys.get(&id)?)))
+    }
+
+    /// Returns how many series of any metric have a label with a value.
+    #[must_use]
+    pub fn count_with_label(&self, name: &str, value: &str) -> usize {
+        self.label_postings(name, value).map_or(0, Postings::live)
+    }
+
+    fn label_postings(&self, name: &str, value: &str) -> Option<&Postings> {
+        self.labels.get(name)?.values.get(value)
     }
 }
 

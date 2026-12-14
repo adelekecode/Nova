@@ -1,33 +1,41 @@
 //! TCP server runtime for Nova.
 
+mod commands;
+mod connection;
+mod logins;
 mod monitor;
+mod password;
 mod queries;
+mod redis;
+mod slots;
 mod status;
+mod timeseries;
 mod writer;
 
 use std::{
-    fmt::{self, Display},
+    fmt::Display,
     future::Future,
-    io::{self, ErrorKind, IsTerminal},
+    io::IsTerminal,
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, ensure};
+use connection::Unsent;
+use logins::{Logins, Origin};
 pub use monitor::Monitor;
-use monitor::RequestKind;
-use nova_engine::{Durability, Engine, EngineError, EngineOptions, PreparedWrite};
-use nova_protocol::{Command, RetentionCommand, RetentionList, parse, write_retention_list};
+use nova_engine::{Durability, Engine, EngineOptions};
 use nova_query::Limits;
-use nova_types::{Point, Retention, SeriesKey};
-use queries::{Answer, Queries};
+use nova_types::Retention;
+pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
+use queries::Queries;
 use serde::{Deserialize, Deserializer, de::Error as _};
+use slots::Slots;
 pub use status::serve_status;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::{self, JoinSet},
@@ -55,10 +63,11 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(500);
 pub type SharedEngine = Arc<Engine>;
 
 /// Maximum accepted request line length, in bytes.
-pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
-/// Maximum time a client can stay connected without completing a request line, in milliseconds.
+/// How long a client can be idle before its connection can be closed to make room for another, in
+/// milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// Maximum time shutdown waits for active connections to finish, in milliseconds.
 pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
@@ -73,8 +82,8 @@ pub struct ServerLimits {
     pub max_connections: usize,
     /// Maximum accepted request line length, in bytes.
     pub max_request_bytes: usize,
-    /// Maximum time a client can stay connected without completing a request line, or without
-    /// accepting any bytes of a pending response.
+    /// How long a connection can wait for its next request before it has to make room if there are too
+    /// many, and maximum time for which a client can accept no bytes of an answer.
     pub client_idle_timeout: Duration,
     /// Maximum time shutdown waits for active connections before closing them.
     pub shutdown_grace: Duration,
@@ -94,6 +103,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Address on which Nova answers HTTP requests for its health and metrics, if any.
     pub status_listen: Option<String>,
+    /// A file that contains the password which clients need. See [`read_password`].
+    pub password_file: Option<PathBuf>,
+    /// Whether other machines can connect although there is no password. See [`check_exposure`].
+    pub allow_without_password: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -109,6 +122,8 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
             status_listen: None,
+            password_file: None,
+            allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
@@ -125,6 +140,10 @@ pub struct ServerConfigOverrides {
     pub data_dir: Option<PathBuf>,
     /// Override for [`ServerConfig::status_listen`].
     pub status_listen: Option<String>,
+    /// Override for [`ServerConfig::password_file`].
+    pub password_file: Option<PathBuf>,
+    /// Override for [`ServerConfig::allow_without_password`].
+    pub allow_without_password: Option<bool>,
     /// Override for [`ServerConfig::no_banner`].
     pub no_banner: Option<bool>,
     /// Override for [`EngineOptions::durability`].
@@ -173,6 +192,8 @@ struct ConfigFile {
     listen: Option<String>,
     data_dir: Option<PathBuf>,
     status_listen: Option<String>,
+    password_file: Option<PathBuf>,
+    allow_without_password: Option<bool>,
     no_banner: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_text")]
     durability: Option<Durability>,
@@ -210,6 +231,8 @@ impl From<ConfigFile> for ServerConfigOverrides {
             listen: value.listen,
             data_dir: value.data_dir,
             status_listen: value.status_listen,
+            password_file: value.password_file,
+            allow_without_password: value.allow_without_password,
             no_banner: value.no_banner,
             durability: value.durability,
             max_unsynced_ms: value.max_unsynced_ms,
@@ -273,8 +296,24 @@ pub fn load_server_config(
 fn read_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
+    // An error about this line would repeat it.
+    ensure!(
+        !contents.lines().any(is_password),
+        "the config file {} contains a password. Such files are often shared, so put it in a file of its \
+         own, and name that with password_file",
+        path.display()
+    );
     toml::from_str(&contents)
         .with_context(|| format!("failed to parse config file {}", path.display()))
+}
+
+/// Returns whether a line of a configuration file sets a password.
+fn is_password(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(key, _)| {
+        let key = key.trim().trim_matches(['"', '\'']);
+        key.to_ascii_lowercase().contains("password")
+            && !matches!(key, "password_file" | "allow_without_password")
+    })
 }
 
 fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
@@ -282,6 +321,8 @@ fn server_config_overrides_from_env() -> anyhow::Result<ServerConfigOverrides> {
         listen: std::env::var("NOVA_LISTEN").ok(),
         data_dir: std::env::var_os("NOVA_DATA_DIR").map(PathBuf::from),
         status_listen: std::env::var("NOVA_STATUS_LISTEN").ok(),
+        password_file: std::env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from),
+        allow_without_password: parse_optional_bool_env("NOVA_ALLOW_WITHOUT_PASSWORD")?,
         no_banner: parse_optional_bool_env("NOVA_NO_BANNER")?,
         durability: std::env::var("NOVA_DURABILITY")
             .ok()
@@ -371,6 +412,12 @@ fn apply_overrides(config: &mut ServerConfig, overrides: ServerConfigOverrides) 
     }
     if let Some(status_listen) = overrides.status_listen {
         config.status_listen = Some(status_listen);
+    }
+    if let Some(password_file) = overrides.password_file {
+        config.password_file = Some(password_file);
+    }
+    if let Some(allow_without_password) = overrides.allow_without_password {
+        config.allow_without_password = allow_without_password;
     }
     if let Some(no_banner) = overrides.no_banner {
         config.no_banner = no_banner;
@@ -515,26 +562,35 @@ pub async fn serve_with_limits_until_shutdown(
     limits: ServerLimits,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    serve_monitored(listener, engine, limits, Arc::default(), shutdown).await
+    serve_monitored(listener, engine, limits, None, Arc::default(), shutdown).await
 }
 
-/// Does the same as [`serve_with_limits_until_shutdown`], and reports what happens to a monitor.
+/// Does the same as [`serve_with_limits_until_shutdown`], and reports what happens to a monitor. If there is
+/// a password, clients need it.
 ///
 /// # Errors
 ///
-/// Returns an error if the shutdown future reports one, or if the engine cannot be flushed.
+/// Returns an error if the shutdown future reports one, if the engine cannot be flushed, or if the system
+/// has no random numbers.
 pub async fn serve_monitored(
     listener: TcpListener,
     engine: SharedEngine,
     limits: ServerLimits,
+    password: Option<&Password>,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     tokio::pin!(shutdown);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
+    let logins = password.map(Logins::new).transpose()?.map(Arc::new);
+    let slots = Slots::new(
+        limits.max_connections,
+        limits.client_idle_timeout,
+        logins.is_some(),
+    );
     let (queue, write_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
-    monitor.start(&engine, limits);
+    monitor.start(&engine, limits, logins.is_some());
     let services = Services {
         engine: Arc::clone(&engine),
         queue,
@@ -545,34 +601,32 @@ pub async fn serve_monitored(
             Arc::clone(&monitor),
         ),
         monitor: Arc::clone(&monitor),
+        unsent: Arc::default(),
+        logins,
     };
 
     loop {
         tokio::select! {
             (mut stream, peer) = accept(&listener) => {
                 drain_finished_connections(&mut connections);
-                if connections.len() >= limits.max_connections {
+                let Some(slot) = slots.enter(Origin::new(peer.ip())) else {
                     monitor.metrics.count_connection_error("TOO_MANY_CONNECTIONS");
-                    if let Err(error) = reject_connection(&mut stream).await {
+                    if let Err(error) = connection::reject(&mut stream).await {
                         warn!(%peer, %error, "failed to reject connection");
                     }
                     continue;
-                }
+                };
                 let services = services.clone();
                 let shutdown_receiver = shutdown_receiver.clone();
-                let max_request_bytes = limits.max_request_bytes;
-                let client_idle_timeout = limits.client_idle_timeout;
                 connections.spawn(async move {
-                    (
-                        peer,
-                        handle_connection(
-                            stream,
-                            services,
-                            shutdown_receiver,
-                            max_request_bytes,
-                            client_idle_timeout,
-                        ).await,
-                    )
+                    let result = connection::serve(
+                        stream,
+                        &services,
+                        shutdown_receiver,
+                        limits,
+                        &slot,
+                    );
+                    (peer, result.await)
                 });
             }
             Some(connection) = connections.join_next(), if !connections.is_empty() => {
@@ -619,6 +673,10 @@ struct Services {
     queue: WriteQueue,
     queries: Queries,
     monitor: Arc<Monitor>,
+    /// Answers that wait for clients.
+    unsent: Arc<Unsent>,
+    /// Set if clients have to log in.
+    logins: Option<Arc<Logins>>,
 }
 
 /// Waits for the next connection, however many attempts fail.
@@ -643,327 +701,12 @@ fn drain_finished_connections(connections: &mut JoinSet<(SocketAddr, anyhow::Res
     }
 }
 
-async fn reject_connection(stream: &mut TcpStream) -> anyhow::Result<()> {
-    stream
-        .write_all(b"ERR TOO_MANY_CONNECTIONS maximum connection limit reached\n")
-        .await?;
-    stream.shutdown().await?;
-    Ok(())
-}
-
 fn log_connection_result(connection: Result<(SocketAddr, anyhow::Result<()>), task::JoinError>) {
     match connection {
         Ok((_, Ok(()))) => {}
         Ok((peer, Err(error))) => warn!(%peer, %error, "connection failed"),
         Err(error) => warn!(%error, "connection task failed"),
     }
-}
-
-async fn handle_connection(
-    stream: TcpStream,
-    services: Services,
-    mut shutdown: watch::Receiver<bool>,
-    max_request_bytes: usize,
-    client_idle_timeout: Duration,
-) -> anyhow::Result<()> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let monitor = Arc::clone(&services.monitor);
-    let _connected = monitor.metrics.connections.enter();
-    monitor.metrics.connections_accepted.increment();
-
-    loop {
-        tokio::select! {
-            line = timeout(client_idle_timeout, read_line_limited(&mut reader, max_request_bytes)) => {
-                match line {
-                    Ok(Ok(ReadLine::Line(line))) => {
-                        let mut response = execute_monitored(&line, &services).await;
-                        response.push('\n');
-                        write_response(&mut writer, response.as_bytes(), client_idle_timeout)
-                            .await?;
-                    }
-                    Ok(Ok(ReadLine::TooLarge)) => {
-                        monitor.metrics.count_connection_error("REQUEST_TOO_LARGE");
-                        writer
-                            .write_all(
-                                format!(
-                                    "ERR REQUEST_TOO_LARGE request exceeds maximum of {max_request_bytes} bytes\n"
-                                )
-                                .as_bytes(),
-                            )
-                            .await?;
-                        writer.shutdown().await?;
-                        return Ok(());
-                    }
-                    Ok(Ok(ReadLine::Eof)) => return Ok(()),
-                    Ok(Err(error)) => return Err(error.into()),
-                    Err(_) => {
-                        monitor.metrics.count_connection_error("IDLE_TIMEOUT");
-                        writer
-                            .write_all(
-                                format!(
-                                    "ERR IDLE_TIMEOUT connection idle for more than {} ms\n",
-                                    client_idle_timeout.as_millis()
-                                )
-                                .as_bytes(),
-                            )
-                            .await?;
-                        writer.shutdown().await?;
-                        return Ok(());
-                    }
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    writer.shutdown().await?;
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-/// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
-///
-/// The timeout restarts whenever the client makes progress, so a slow reader of a large response
-/// is not cut off.
-async fn write_response(
-    writer: &mut (impl AsyncWrite + Unpin),
-    mut response: &[u8],
-    stall_timeout: Duration,
-) -> anyhow::Result<()> {
-    while !response.is_empty() {
-        let written = timeout(stall_timeout, writer.write(response))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "client accepted no response data for {} ms",
-                    stall_timeout.as_millis()
-                )
-            })??;
-        if written == 0 {
-            return Err(io::Error::from(ErrorKind::WriteZero).into());
-        }
-        response = &response[written..];
-    }
-    Ok(())
-}
-
-enum ReadLine {
-    Line(String),
-    Eof,
-    TooLarge,
-}
-
-async fn read_line_limited(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    max_bytes: usize,
-) -> io::Result<ReadLine> {
-    let mut line = Vec::new();
-
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if line.is_empty() {
-                return Ok(ReadLine::Eof);
-            }
-            return decode_line(line);
-        }
-
-        let take = available
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(available.len(), |position| position + 1);
-
-        if line.len() + take > max_bytes {
-            return Ok(ReadLine::TooLarge);
-        }
-
-        let ends_line = available[..take].ends_with(b"\n");
-        line.extend_from_slice(&available[..take]);
-        reader.consume(take);
-
-        if ends_line {
-            if line.ends_with(b"\n") {
-                line.pop();
-            }
-            if line.ends_with(b"\r") {
-                line.pop();
-            }
-            return decode_line(line);
-        }
-    }
-}
-
-fn decode_line(line: Vec<u8>) -> io::Result<ReadLine> {
-    String::from_utf8(line)
-        .map(ReadLine::Line)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
-}
-
-/// An error response, shown as `ERR <CODE> <message>`.
-#[derive(Debug)]
-struct Refusal {
-    /// A stable, machine-readable identifier. See each crate's `code()` method.
-    code: &'static str,
-    /// The human-readable [`Display`] text.
-    message: String,
-}
-
-impl Refusal {
-    fn new(code: &'static str, message: impl Display) -> Self {
-        Self {
-            code,
-            message: message.to_string(),
-        }
-    }
-}
-
-impl Display for Refusal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ERR {} {}", self.code, self.message)
-    }
-}
-
-/// Executes a request and records how long that took and whether it failed.
-async fn execute_monitored(input: &str, services: &Services) -> String {
-    let started = Instant::now();
-    let command = parse(input);
-    let kind = RequestKind::from(&command);
-    let metrics = &services.monitor.metrics;
-    let request = metrics.request(kind);
-    let result = {
-        let _running = request.running.enter();
-        match command {
-            Ok(command) => execute(command, services).await,
-            Err(error) => Err(Refusal::new(error.code(), error)),
-        }
-    };
-    request.duration.record(started.elapsed());
-    result.unwrap_or_else(|refusal| {
-        metrics.count_error(kind, refusal.code);
-        refusal.to_string()
-    })
-}
-
-async fn execute(command: Command, services: &Services) -> Result<String, Refusal> {
-    let Services {
-        engine,
-        queue,
-        queries,
-        ..
-    } = services;
-    match command {
-        Command::Ping => Ok("PONG".to_owned()),
-        Command::Write {
-            series,
-            timestamp,
-            value,
-        } => {
-            let write = PreparedWrite::point(series, Point::new(timestamp, value));
-            commit(write, queue).await
-        }
-        Command::Batch { writes } => {
-            let write = PreparedWrite::batch(
-                writes
-                    .into_iter()
-                    .map(|write| (write.series, Point::new(write.timestamp, write.value))),
-            );
-            commit(write, queue).await
-        }
-        Command::Range { series, start, end } => {
-            let points = read_range(engine, &series, start, end)
-                .await
-                .map_err(|error| Refusal::new(error.code(), error))?;
-            let body = points
-                .iter()
-                .map(|point| format!("{} {}", point.timestamp, point.value))
-                .collect::<Vec<_>>()
-                .join(";");
-            Ok(format!("POINTS {} {body}", points.len()))
-        }
-        Command::Query(query) => queries.answer(query, Answer::Result).await,
-        Command::Explain(query) => queries.answer(query, Answer::Explanation).await,
-        Command::Retention(command) => execute_retention(command, engine).await,
-        Command::Info => {
-            let status = engine.status();
-            Ok(format!(
-                "INFO version={VERSION} git={GIT_SHA} rustc={RUSTC_VERSION} profile={PROFILE} durability={} retention={} retention_rules={} metrics={} series={} memory_bytes={} segments={} points={}",
-                engine.durability(),
-                engine.default_retention(),
-                engine.retention_rules().len(),
-                status.metrics,
-                status.series,
-                status.memory_bytes,
-                status.disk_segments,
-                status.points
-            ))
-        }
-    }
-}
-
-async fn execute_retention(
-    command: RetentionCommand,
-    engine: &SharedEngine,
-) -> Result<String, Refusal> {
-    if command == RetentionCommand::List {
-        let rules = engine.retention_rules().into_iter();
-        return Ok(write_retention_list(&RetentionList {
-            default: engine.default_retention(),
-            rules: rules.map(|rule| (rule.selector, rule.retention)).collect(),
-        }));
-    }
-    let engine = Arc::clone(engine);
-    // Rules are stored before they apply, which blocks on the disk.
-    let is_known = task::spawn_blocking(move || match command {
-        RetentionCommand::List => Ok(true),
-        RetentionCommand::Set {
-            selector,
-            retention,
-        } => engine.set_retention(selector, retention).map(|()| true),
-        RetentionCommand::Remove { selector } => engine.remove_retention(selector),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
-    .map_err(|error| Refusal::new(error.code(), error))?;
-    if is_known {
-        Ok("OK".to_owned())
-    } else {
-        Err(Refusal::new(
-            "UNKNOWN_RULE",
-            "there is no retention rule with exactly these conditions",
-        ))
-    }
-}
-
-/// Reads a range, on a thread where blocking on the disk doesn't hold up connections if it needs to.
-async fn read_range(
-    engine: &Engine,
-    series: &SeriesKey,
-    start: i64,
-    end: i64,
-) -> Result<Vec<Point>, EngineError> {
-    let read = engine.start_range(series, start, end)?;
-    if !read.needs_disk() {
-        return read.finish();
-    }
-    task::spawn_blocking(move || read.finish())
-        .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
-}
-
-/// Waits until a write is acknowledged. A write that could not be prepared is refused on its own, so it
-/// never affects the other writes it would have been grouped with.
-async fn commit(
-    write: Result<PreparedWrite, EngineError>,
-    queue: &WriteQueue,
-) -> Result<String, Refusal> {
-    let write = write.map_err(|error| Refusal::new(error.code(), error))?;
-    queue
-        .commit(write)
-        .await
-        .map_err(|error| Refusal::new(error.code(), error))?;
-    Ok("OK".to_owned())
 }
 
 #[cfg(test)]
@@ -988,6 +731,8 @@ mod tests {
                 listen: Some("127.0.0.1:7000".to_owned()),
                 data_dir: Some(PathBuf::from("/config")),
                 status_listen: Some("127.0.0.1:7001".to_owned()),
+                password_file: Some(PathBuf::from("/config-password")),
+                allow_without_password: Some(true),
                 no_banner: Some(true),
                 durability: Some(Durability::Always),
                 max_unsynced_ms: Some(1),
@@ -1013,6 +758,8 @@ mod tests {
                 listen: Some("127.0.0.1:8000".to_owned()),
                 data_dir: Some(PathBuf::from("/env")),
                 status_listen: Some("127.0.0.1:8001".to_owned()),
+                password_file: Some(PathBuf::from("/env-password")),
+                allow_without_password: Some(false),
                 no_banner: Some(false),
                 durability: Some(Durability::Unsafe),
                 max_unsynced_ms: Some(2),
@@ -1038,6 +785,8 @@ mod tests {
                 listen: Some("127.0.0.1:9000".to_owned()),
                 data_dir: None,
                 status_listen: None,
+                password_file: None,
+                allow_without_password: None,
                 no_banner: Some(true),
                 durability: None,
                 max_unsynced_ms: Some(3),
@@ -1067,6 +816,8 @@ mod tests {
                 listen: "127.0.0.1:9000".to_owned(),
                 data_dir: PathBuf::from("/env"),
                 status_listen: Some("127.0.0.1:8001".to_owned()),
+                password_file: Some(PathBuf::from("/env-password")),
+                allow_without_password: false,
                 no_banner: true,
                 limits: ServerLimits {
                     max_connections: 20,
@@ -1154,5 +905,30 @@ max_series = 5000
         assert!(error.contains("a retention must be forever"), "{error}");
         std::fs::write(&path, "durability = \"unsafe\"\nmax_unsynced_ms = 0").unwrap();
         assert!(load_server_config(Some(&path), ServerConfigOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn a_config_file_names_the_password_file_but_holds_no_password() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nova.toml");
+        let settings = "password_file = \"/run/secrets/nova\"\nallow_without_password = true";
+        std::fs::write(&path, settings).unwrap();
+        let config = load_server_config(Some(&path), ServerConfigOverrides::default()).unwrap();
+        assert_eq!(
+            config.password_file,
+            Some(PathBuf::from("/run/secrets/nova"))
+        );
+        assert!(config.allow_without_password);
+
+        for line in [
+            "password = \"hunter2\"",
+            "  \"Password\"=hunter2",
+            "nova_password = 'hunter2",
+        ] {
+            std::fs::write(&path, format!("listen = \"127.0.0.1:1\"\n{line}")).unwrap();
+            let error = format!("{:#}", read_config_file(&path).unwrap_err());
+            assert!(error.contains("password_file"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 }

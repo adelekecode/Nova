@@ -8,7 +8,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 async fn start_server() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -206,6 +206,34 @@ async fn reports_structured_errors_over_tcp() {
     server.await.expect("server task");
 }
 
+/// Otherwise, a web page could make a browser carry out commands, which it sends as the text of a form.
+#[tokio::test]
+async fn nothing_in_an_http_request_is_carried_out() {
+    let (address, shutdown, server) = start_server().await;
+    let body = "WRITE planted 1 1\nAUTH x\n";
+    for start in [
+        "POST / HTTP/1.1",
+        "GET /a?b=c HTTP/1.0",
+        "OPTIONS * http/1.1",
+    ] {
+        let request = format!("{start}\r\nHost: 127.0.0.1:7422\r\n\r\n{body}");
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        // The connection can also be reset, since the server doesn't read the rest.
+        let _ = stream.read_to_string(&mut answer).await;
+        assert!(answer.is_empty() || answer.starts_with("ERR HTTP_NOT_SUPPORTED "));
+        assert!(answer.lines().count() <= 1, "{answer}");
+    }
+    assert_eq!(send(address, "RANGE planted 0 9").await, "POINTS 0 ");
+    // This is no such request.
+    let limit = r#"RETENTION REMOVE a{b="GET / HTTP/1.1"}"#;
+    assert!(!send(address, limit).await.contains("HTTP_NOT"));
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
 #[tokio::test]
 async fn labels_select_separate_series() {
     let (address, shutdown, server) = start_server().await;
@@ -398,35 +426,66 @@ async fn rejects_connections_over_the_limit() {
 }
 
 #[tokio::test]
-async fn closes_idle_connections_after_timeout() {
+async fn an_idle_connection_is_only_closed_to_make_room() {
     let limits = ServerLimits {
+        max_connections: 2,
         client_idle_timeout: Duration::from_millis(50),
         ..ServerLimits::default()
     };
     let (address, shutdown, server) = start_server_with_limits(limits).await;
-    let stream = TcpStream::connect(address)
-        .await
-        .expect("connect idle client");
-    let mut lines = BufReader::new(stream).lines();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        assert_eq!(ask(&mut client, "PING\n").await, "PONG\n");
+        clients.push(client);
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(150)).await;
+    // Nobody needs their places, so both still work. This one is now the idlest.
+    assert_eq!(ask(&mut clients[1], "PING\n").await, "PONG\n");
+    assert_eq!(ask(&mut clients[0], "PING\n").await, "PONG\n");
+    sleep(Duration::from_millis(100)).await;
 
+    let mut third = BufReader::new(TcpStream::connect(address).await.unwrap());
+    assert_eq!(ask(&mut third, "PING\n").await, "PONG\n");
+    let mut rest = String::new();
+    clients[1].read_to_string(&mut rest).await.unwrap();
     assert_eq!(
-        lines
-            .next_line()
-            .await
-            .expect("read idle timeout")
-            .expect("idle timeout response"),
-        "ERR IDLE_TIMEOUT connection idle for more than 50 ms"
+        rest,
+        "ERR IDLE_TIMEOUT connection idle for more than 50 ms\n"
     );
-    assert!(
-        lines
-            .next_line()
-            .await
-            .expect("read eof after idle timeout")
-            .is_none()
-    );
+    assert_eq!(ask(&mut clients[0], "PING\n").await, "PONG\n");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");
+}
+
+/// A client that dies while it sends `42.5` must not store `4`.
+#[tokio::test]
+async fn a_command_that_was_cut_off_is_ignored() {
+    let (address, shutdown, server) = start_server().await;
+    for request in [
+        "WRITE cpu 1 4",
+        "*4\r\n$5\r\nWRITE\r\n$3\r\ncpu\r\n$1\r\n1\r\n$2\r\n42",
+    ] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(answer, "");
+    }
+    assert_eq!(send(address, "RANGE cpu 0 9").await, "POINTS 0 ");
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+/// Sends a request, and returns the first line of the answer.
+async fn ask(client: &mut BufReader<TcpStream>, request: &str) -> String {
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    client.read_line(&mut answer).await.unwrap();
+    answer
 }
 
 #[tokio::test]
@@ -467,10 +526,10 @@ async fn queries_select_and_aggregate_series() {
             "SERIES 0",
             "SERIES 0",
             "ERR INVALID_RANGE range start must be less than or equal to range end",
-            "ERR INVALID_LAST the number of last points must be at least 1",
+            "ERR INVALID_LAST the number of points must be at least 1",
             "ERR INVALID_BUCKET bucket width must be at least 1 millisecond",
             r#"ERR INVALID_GROUPING invalid or repeated label name in grouping: "az""#,
-            "ERR INVALID_OPERATION expected LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
+            "ERR INVALID_OPERATION expected FIRST <count>, LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
             r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
             r#"ERR INVALID_MATCHER conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
             r#"ERR INVALID_MATCHER invalid label name in selector: "1a""#,

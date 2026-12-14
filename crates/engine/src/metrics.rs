@@ -24,6 +24,9 @@ pub struct EngineMetrics {
     pub log_sync_failures: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
+    /// Time that each segment in memory waited until writing it to disk started. If that failed, the time
+    /// until it was tried again is included.
+    pub checkpoint_wait_seconds: Durations,
     /// Time to write each segment from memory to disk.
     pub checkpoint_seconds: Durations,
     /// Bytes of the segments written from memory.
