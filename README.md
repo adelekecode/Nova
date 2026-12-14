@@ -93,6 +93,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), and a [library for Rust](crates/client/README.md) |
+| **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
@@ -102,8 +103,9 @@ network that you trust.**
 
 ## What comes next
 
-1. **A better `nova-cli`.** It already completes commands, understands times such as `-1h`, and imports and exports
-   files. Live views and charts in the terminal follow.
+1. **Installing Nova in one step,** without building it.
+2. **Deleting** points and series.
+3. **Encrypted connections,** and users with different rights.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 

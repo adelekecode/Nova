@@ -350,6 +350,45 @@ How both behave:
   never replaces an existing file, and a file only gets its name when it is complete.
 - An export covers one metric, because the server can't list its metrics yet.
 
+### Charts and live views
+
+```text
+CHART <selector> <start> <end> [<operation>]
+LIVE <selector> [<period>] [<operation>]
+TOP
+LATENCY [<period>]
+```
+
+```text
+nova> CHART cpu.usage{host="web-01"} -1h now
+cpu.usage{host="web-01"}  last 45, lowest 12, highest 87.86
+        88 ┤              ⢰                                       ⡇
+           │              ⣸⠴⠒⠋⠉⠉⠓⠲⢤⡀                             ⣀⡧⠖⠋⠉⠉⠙⠲⢤⣀
+           │           ⢀⡴⠚⠁        ⠉⠳⣄ ⢠                       ⣠⠞⠁        ⠈⠳⣄  ⢀
+           │         ⢀⡴⠋             ⠈⠳⣼                     ⣠⠞⠁            ⠈⠳⣄⢸
+           │        ⣰⠋                 ⠈⠳⡄                 ⣠⠞⠁                ⠈⠻
+           │      ⣠⠞⠁                    ⠙⢦⡀             ⣠⠞⠁
+           │ ⢸ ⢀⡤⠞⠁                        ⠙⠲⣄       ⡇⢀⣠⠞⠁
+        12 ┤⣠⠼⠖⠋                             ⠈⠓⠦⢤⣀⣀⣀⡤⠗⠋
+           └────────────────────────────────────────────────────────────────────
+            2026-12-14 01:33:21 UTC                      2026-12-14 02:33:21 UTC
+```
+
+- `CHART` draws a range of time, with a chart for each series. Without an operation, every column shows the lowest and the
+  highest value of its time, so that no peak is missing.
+- `LIVE` draws the last 5 minutes, or the last `<period>`, again and again. For example, `LIVE cpu.usage 1h AVG BY region`.
+- `TOP` shows what `INFO` reports, how many points are new in each second, and how much memory the server uses. Replaced and
+  expired points can make the number of new ones lower than it is.
+- `LATENCY` sends `PING` about 100 times per second for 10 seconds, or for `<period>`, and shows how long the answers took.
+  The time on the network and in the CLI is part of that. It also works with `--json` and `--csv`, in microseconds.
+
+Operations are those of [queries](#queries). Without `EVERY`, the period fits the width of the terminal. A line connects
+two points even if there is a long time between them. Up to eight series are drawn, and fewer if the terminal has no
+room for them. All times are in UTC.
+
+Press Q or Ctrl-C to end a view. The terminal is then as it was before. If the server stops in the meantime, the view
+says so and goes on when it is back. A view ends if the server then has another password. `CHART` and `LATENCY` also work without a terminal, while `LIVE` and `TOP` need one.
+
 ### Lost connections
 
 If the server was restarted, or closed the connection because nothing was sent for a while, the next command

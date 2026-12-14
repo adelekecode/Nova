@@ -12,6 +12,10 @@ pub const COMMANDS: &[&str] = &[
     "INFO",
     "IMPORT",
     "EXPORT",
+    "CHART",
+    "LIVE",
+    "TOP",
+    "LATENCY",
     "AUTH",
     "HELP",
     "CLEAR",
@@ -38,6 +42,7 @@ const WRITE: &[&str] = &["<series>", "<time>", "<value>"];
 const NEXT_WRITE: &[&str] = &["[<series> <time> <value> ...]"];
 const RANGE: &[&str] = &["<series>", "<start>", "<end>"];
 const QUERY: &[&str] = &["<selector>", "<start>", "<end>", "[<operation>]"];
+const LIVE: &[&str] = &["<selector>", "[<period>]", "[<operation>]"];
 const EXPLAIN: &[&str] = &["QUERY", "<selector>", "<start>", "<end>", "[<operation>]"];
 const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
@@ -79,7 +84,9 @@ pub fn following(words: &[&str]) -> Following {
         "BATCH" if arguments.len().is_multiple_of(WRITE.len()) => Following::arguments(NEXT_WRITE),
         "BATCH" => Following::arguments(&WRITE[arguments.len() % WRITE.len()..]),
         "RANGE" => positional(RANGE, arguments),
-        "QUERY" => query(arguments),
+        "QUERY" | "CHART" => query(arguments),
+        "LIVE" => live(arguments),
+        "LATENCY" if arguments.is_empty() => Following::arguments(&["[<period>]"]),
         "EXPLAIN" => match arguments.split_first() {
             None => Following {
                 keywords: &EXPLAIN[..1],
@@ -156,11 +163,36 @@ fn retention(arguments: &[&str]) -> Following {
 }
 
 fn query(arguments: &[&str]) -> Following {
-    let Some((function, options)) = arguments.get(3..).and_then(<[_]>::split_first) else {
-        return Following {
+    match arguments.get(3..) {
+        Some(words) if !words.is_empty() => operation(words),
+        _ => Following {
             keywords: if arguments.len() == 3 { FUNCTIONS } else { &[] },
             ..positional(QUERY, arguments)
-        };
+        },
+    }
+}
+
+fn live(arguments: &[&str]) -> Following {
+    let has_period = |word: &str| word.starts_with(|first: char| first.is_ascii_digit());
+    match arguments {
+        [] => Following::arguments(LIVE),
+        [_] => Following {
+            keywords: FUNCTIONS,
+            arguments: &LIVE[1..],
+        },
+        [_, period] if has_period(period) => Following {
+            keywords: FUNCTIONS,
+            arguments: &LIVE[2..],
+        },
+        [_, period, words @ ..] if has_period(period) => operation(words),
+        [_, words @ ..] => operation(words),
+    }
+}
+
+/// Returns what can follow the beginning of an operation, which has at least its first word.
+fn operation(words: &[&str]) -> Following {
+    let Some((function, options)) = words.split_first() else {
+        return Following::default();
     };
     let function = function.to_ascii_uppercase();
     if matches!(function.as_str(), "FIRST" | "LAST") {
@@ -280,6 +312,22 @@ mod tests {
             ("IMPORT a into", "<series>"),
             ("IMPORT a into cpu as", "csv|jsonl|influx"),
             ("IMPORT a precision", "ns|us|ms|s"),
+            ("CHART cpu", "<start> <end> [<operation>]"),
+            (
+                "CHART cpu 1 2 AVG EVERY",
+                "<period> [BY <label>,... | COMBINED]",
+            ),
+            ("LIVE", "<selector> [<period>] [<operation>]"),
+            ("LIVE cpu", "[<period>] [<operation>]"),
+            ("LIVE cpu 5m", "[<operation>]"),
+            (
+                "LIVE cpu 5m MAX",
+                "[EVERY <period>] [BY <label>,... | COMBINED]",
+            ),
+            ("LIVE cpu AVG BY", "<label>,..."),
+            ("TOP", ""),
+            ("LATENCY", "[<period>]"),
+            ("LATENCY 5m", ""),
             ("DELETE cpu", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");

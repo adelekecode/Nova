@@ -82,6 +82,8 @@ Nova has not had a release yet.
 - `nova-cli IMPORT` reads points from CSV, JSON Lines, and the line protocol of InfluxDB, and `nova-cli EXPORT` writes
   CSV and JSON Lines. Numbers stay exact, and memory doesn't grow with the file.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
+- `CHART` in `nova-cli` draws a range of time in the terminal, and `LIVE` the last minutes of a metric again and
+  again. `TOP` shows the server, and `LATENCY` how long answers take.
 - `nova-bench` measures write throughput and latency.
 
 ### Changed

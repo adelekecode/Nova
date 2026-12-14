@@ -85,6 +85,7 @@ machines, or real users stay open until that evidence exists.
   while keeping `--help` available
 - [x] `nova-cli` completion with the Tab key, hints while typing, and automatic reconnection (N-23)
 - [x] `nova-cli` relative times, output as JSON or CSV, and import and export of files (N-23)
+- [x] `nova-cli` charts, live views of the server and of a metric, and a latency test (N-23)
 
 ### Still open from the original slice checklist (see `ROADMAP.md`)
 

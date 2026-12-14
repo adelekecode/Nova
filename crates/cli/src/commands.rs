@@ -65,6 +65,13 @@ Files:
   IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]
   EXPORT <file> <selector> [<start> <end>] [AS csv|jsonl]
 
+Charts and live views:
+  CHART <selector> <start> <end> [<operation>]
+  LIVE <selector> [<period>] [<operation>]
+                       The last 5 minutes, or the last <period>, until you press Q
+  TOP                  The server, until you press Q
+  LATENCY [<period>]   How long answers take, measured for 10 seconds or <period>
+
 A time is in milliseconds since 1970, or relative: now, -1h, -1h30m, or now+5s.
 A period, such as 5m, and a relative time use the units ms, s, m, h, d, w, and y.
 
