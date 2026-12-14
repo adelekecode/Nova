@@ -58,7 +58,7 @@ N-01 to N-11, N-13, and N-14 (data expiry, Milestone 8) are built. Of the second
 
 - N-15: Redis clients can use Nova, with the most-used `TS.*` commands (Milestone 9).
 - N-16: packages that install Nova in one step. Nothing is published yet.
-- N-17, part 1: guides and checks for Redis clients in four languages. Part 2 is a Python package.
+- N-17: guides and checks for Redis clients in four languages, and a Python package, which isn't published yet.
 - N-18, part 1: a password. Part 2 is encryption, and users with different rights.
 - N-21: a Rust client.
 - N-23: the upgraded `nova-cli`, except for live views and charts.

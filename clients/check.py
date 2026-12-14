@@ -1,6 +1,6 @@
 """Checks that the usual Redis client of a language works with Nova.
 
-    python3 clients/check.py python
+    python3 clients/check.py python python/package
     python3 clients/check.py typescript go java --server target/release/nova-server
 
 Starts a server of its own with an empty database. For each language, this runs the checks in versions 2 and 3
@@ -20,12 +20,19 @@ import tempfile
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-CHECKS = (HERE / "checks.txt").read_text().splitlines()
 
 # How to run a program, the file with the checks, and a name for the program in the guide. A command in
-# "before" looks for mistakes in both files without running them.
+# "before" looks for mistakes in both files without running them. Each language is a directory.
 LANGUAGES = {
     "python": {"run": [sys.executable], "checks": "checks.py", "guide": "guide.py"},
+    # Our own package has its own list of checks.
+    "python/package": {
+        "run": [sys.executable],
+        "checks": "checks.py",
+        "guide": "guide.py",
+        "before": [[sys.executable, "-W", "error", "-m", "unittest", "discover", "tests"]],
+        "settings": {"NOVA_MAX_SERIES_PER_METRIC": "2000"},
+    },
     "typescript": {"run": ["node"], "checks": "checks.ts", "guide": "guide.ts", "before": [["npx", "tsc"]]},
     "go": {
         "run": ["go", "run"],
@@ -41,8 +48,9 @@ LANGUAGES = {
 class Server:
     """A server with an empty database, which can be restarted."""
 
-    def __init__(self, program):
+    def __init__(self, program, settings):
         self.program = program
+        self.environment = {**os.environ, **settings}
         self.directory = tempfile.mkdtemp(prefix="nova-clients-")
         with socket.create_server(("127.0.0.1", 0)) as free:
             self.port = free.getsockname()[1]
@@ -52,6 +60,7 @@ class Server:
         self.process = subprocess.Popen(
             [self.program, "--listen", f"127.0.0.1:{self.port}", "--data-dir", self.directory, "--no-banner"],
             stdout=subprocess.DEVNULL,
+            env=self.environment,
         )
         deadline = time.monotonic() + 30
         while True:
@@ -90,6 +99,11 @@ def command(language, file):
     return [*words, file]
 
 
+def expected_checks(language):
+    own = HERE / language / "checks.txt"
+    return (own if own.exists() else HERE / "checks.txt").read_text().splitlines()
+
+
 def run_checks(language, protocol, server):
     """Runs the checks, and returns what is wrong."""
     process = subprocess.Popen(
@@ -117,9 +131,10 @@ def run_checks(language, protocol, server):
             problems.append(line)
     if process.wait() != 0 and not problems:
         problems.append(f"the program ended with code {process.returncode}")
-    if not problems and passed != CHECKS:
+    expected = expected_checks(language)
+    if not problems and passed != expected:
         # Otherwise, a check that one language leaves out would go unnoticed.
-        problems.append(f"expected exactly the checks in checks.txt, missing {sorted(set(CHECKS) - set(passed))}")
+        problems.append(f"expected exactly the checks in checks.txt, missing {sorted(set(expected) - set(passed))}")
     return problems
 
 
@@ -130,7 +145,7 @@ def blocks(text, kind):
 def guide(language):
     """Returns the program in the guide, and what it should print."""
     text = (HERE / language / "README.md").read_text()
-    programs, outputs = blocks(text, language), blocks(text, "text")
+    programs, outputs = blocks(text, language.split("/")[0]), blocks(text, "text")
     if len(programs) != 1 or len(outputs) != 1:
         sys.exit(f"clients/{language}/README.md needs one program and one block with what it prints")
     return programs[0], outputs[0]
@@ -151,7 +166,7 @@ def run_guide(language, server):
 
 def check(language, program):
     file = HERE / language / LANGUAGES[language]["guide"]
-    server = Server(program)
+    server = Server(program, LANGUAGES[language].get("settings", {}))
     file.write_text(guide(language)[0].replace("7422", str(server.port)))
     try:
         for words in LANGUAGES[language].get("before", []):

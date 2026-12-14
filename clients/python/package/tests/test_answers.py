@@ -1,0 +1,97 @@
+import random
+import unittest
+
+from nova_timeseries import MalformedAnswer, Point, Retention, Series, series_name
+from nova_timeseries._answers import (
+    parse_list,
+    parse_points,
+    parse_query,
+    parse_retention,
+    parse_series,
+)
+
+
+class Names(unittest.TestCase):
+    def test_are_written_and_read(self):
+        self.assertEqual(series_name("cpu.usage"), "cpu.usage")
+        self.assertEqual(series_name("cpu", room="b", host="a"), 'cpu{host="a",room="b"}')
+        value = 'a "b" \\ } , é'
+        name = series_name("cpu", host=value)
+        self.assertEqual(name, 'cpu{host="a \\"b\\" \\\\ } , é"}')
+        self.assertEqual(parse_series(name), ("cpu", {"host": value}))
+        # The server accepts these too.
+        self.assertEqual(parse_series("cpu{}"), ("cpu", {}))
+        self.assertEqual(parse_series('cpu{ b = "1" , a="2" }'), ("cpu", {"b": "1", "a": "2"}))
+
+    def test_random_values_come_back(self):
+        choose = random.Random(1)
+        for _ in range(2000):
+            labels = {
+                f"label_{index}": "".join(choose.choices('ab {}",=\\é\u2028', k=choose.randint(1, 12)))
+                for index in range(choose.randint(0, 4))
+            }
+            name = series_name("cpu", **labels)
+            self.assertEqual(parse_series(name), ("cpu", labels))
+            text = f"SERIES 2 {name} 1 5 1.5 {name} 0"
+            self.assertEqual(
+                parse_query(text), [Series(name, "cpu", labels, [Point(5, 1.5)]), Series(name, "cpu", labels, [])]
+            )
+
+    def test_what_the_server_would_refuse_is_refused_here(self):
+        for name in (
+            "", "a b", "a/b", "a" * 256, "cpu 1 2 mem", "cpu\n", "cpu{", "cpu}", "cpu{a}", "cpu{a=1}", 'cpu{a="1"',
+            'cpu{a="1",}', 'cpu{a="1"} ', 'cpu{a="1"}\n', 'cpu{a="1"}b', 'cpu{a="1" b="2"}', 'cpu{a="\\n"}', 'cpu{a=""}',
+            'cpu{1a="1"}', 'cpu{a="1",a="2"}', 'cpu{a="\n"}', 'cpu{a="\x85"}', '{a="1"}', "cpu{{}", 'cpu{\x1ca="1"}',
+            'cpu{a="' + "é" * 128 + '"}', "cpu{" + "a" * 65 + '="1"}',
+            "cpu{" + ",".join(f'a{index}="1"' for index in range(33)) + "}",
+        ):  # fmt: skip
+            with self.subTest(name), self.assertRaises(ValueError):
+                parse_series(name)
+        for labels in ({"a b": "1"}, {"a": ""}, {"a": "x\ny"}):
+            with self.subTest(labels), self.assertRaises(ValueError):
+                series_name("cpu", **labels)
+
+
+class Answers(unittest.TestCase):
+    def test_points(self):
+        self.assertEqual(parse_points(b"POINTS 0 "), [])
+        points = parse_points("POINTS 3 -1 2.5;2 inf;3 10000000000000000")
+        self.assertEqual(points, [(-1, 2.5), (2, float("inf")), (3, 1e16)])
+        self.assertEqual((points[0].timestamp, points[0].value), (-1, 2.5))
+        self.assertNotEqual(parse_points("POINTS 1 1 NaN")[0].value, 0)
+
+    def test_queries(self):
+        self.assertEqual(parse_query(b"SERIES 0"), [])
+        found = parse_query('SERIES 2 cpu 0 cpu{a="é } 2",b="x"} 2 0 20 60000 21.5'.encode())
+        self.assertEqual(
+            found,
+            [
+                Series("cpu", "cpu", {}, []),
+                Series('cpu{a="é } 2",b="x"}', "cpu", {"a": "é } 2", "b": "x"}, [Point(0, 20), Point(60000, 21.5)]),
+            ],
+        )
+
+    def test_lists(self):
+        self.assertEqual(parse_list("LIST 0 END"), ([], False))
+        self.assertEqual(parse_list(b"LIST 2 MORE cpu mem"), (["cpu", "mem"], True))
+        names = parse_list('LIST 3 END web-1 "a \\"b\\" {" cpu{a="b c"}')
+        self.assertEqual(names, (["web-1", 'a "b" {', 'cpu{a="b c"}'], False))
+
+    def test_retention(self):
+        self.assertEqual(parse_retention("RETENTION forever 0"), Retention("forever", {}))
+        rules = parse_retention('RETENTION 30d 2 cpu 1d cpu{env="a b",!host} 12h')
+        self.assertEqual(rules, Retention("30d", {"cpu": "1d", 'cpu{env="a b",!host}': "12h"}))
+
+    def test_nothing_else_is_accepted(self):
+        for parse, texts in {
+            parse_points: ["", "POINTS", "POINTS 1 ", "POINTS 2 1 2", "POINTS 1 1", "POINTS 1 a 2", "OK", "POINTS 1 1 2 3"],
+            parse_query: [
+                "", "SERIES", "SERIES 1", "SERIES 1 cpu 1 1", "SERIES 1 cpu 2 1 2", "SERIES 1 cpu 1 1 2 3", "SERIES 0 cpu",
+                "SERIES 1 cpu -1", 'SERIES 1 cpu{a="} 0', "SERIES  0", "SERIES 1 a/b 0", "OK",
+            ],
+            parse_list: ["", "LIST", "LIST 0", "LIST 1 END", "LIST 0 END a", 'LIST 1 END "a', "LIST 0 end"],
+            parse_retention: ["", "RETENTION", "RETENTION 1d", "RETENTION 1d 1 cpu", "RETENTION 1d 0 cpu 1d"],
+        }.items():  # fmt: skip
+            for answer in [*texts, None, 1, [b"a"]]:
+                with self.subTest(parse=parse.__name__, answer=answer), self.assertRaises(MalformedAnswer):
+                    parse(answer)
