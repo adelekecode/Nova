@@ -31,10 +31,11 @@
 //! | --- | --- | --- |
 //! | [`Client::write`] | Single points | Whether this point is stored |
 //! | [`Client::write_many`] | Points that are there already | Whether all of them are stored |
+//! | [`Client::write_batch`] | Points that belong together, up to a limit | Whether all or none of them are stored |
 //! | [`Writer`] | Points that arrive one by one | With each [`flush`](Writer::flush), whether all are stored |
 //!
-//! The last two divide points into batches that the server accepts. The server stores each batch completely
-//! or not at all, but this doesn't hold for several batches.
+//! [`Client::write_many`] and [`Writer`] divide points into batches that the server accepts. The server stores
+//! each batch completely or not at all, but this doesn't hold for several batches.
 //!
 //! # Failures
 //!
@@ -47,16 +48,18 @@
 //! | The server closed the connection because it needed the place, and says that it did not read the request | Repeated | Repeated |
 //! | The connection was lost before the answer arrived | Repeated | [`Error::Lost`], or repeated with [`Options::repeat_writes`] |
 //! | No answer arrived in time | [`Error::Timeout`] | [`Error::Timeout`] |
-//! | The server refused the request | [`Error::Refused`] | [`Error::Refused`] |
+//! | The server refused the request, or the password | [`Error::Refused`] | [`Error::Refused`] |
 //!
 //! Requests without an answer in time aren't repeated, because the server may still be busy with the first
-//! one. Changes of how long points are kept are never repeated once they were sent.
-//! [`Error::is_uncertain`] tells whether a failed write may have been stored.
+//! one. Changes of how long points are kept are never repeated once they were sent. [`Options::reconnect`] can
+//! turn all repetitions off. [`Error::is_uncertain`] tells whether a failed write may have been stored.
 //!
 //! # Security
 //!
-//! Connections are neither encrypted nor protected by a password. Use them only in a network that you trust.
+//! [`Options::password`] logs in to a server that has one. **Connections aren't encrypted**, so others in the same
+//! network can read the password and the data. Use them only in a network that you trust.
 
+mod batch;
 mod connection;
 mod error;
 mod options;
@@ -76,6 +79,7 @@ use std::{
 use nova_protocol::{Command, QueryCommand, RetentionCommand, parse_result, parse_retention_list};
 use tokio::time::sleep;
 
+pub use batch::Batch;
 pub use error::Error;
 pub use nova_protocol::RetentionList;
 pub use nova_query::{Aggregation, Function, Operation, SeriesResult};
@@ -200,6 +204,39 @@ impl Client {
         self.send_writes(&requests).await
     }
 
+    /// Starts an empty [`Batch`] for this server.
+    #[must_use]
+    pub fn batch(&self) -> Batch {
+        Batch::new(self.options().max_request_bytes)
+    }
+
+    /// Writes the points of a batch. The server stores all of them or none. If several have the same series
+    /// and timestamp, the last one counts. An empty batch changes nothing.
+    ///
+    /// ```no_run
+    /// # async fn example(client: nova_client::Client) -> Result<(), Box<dyn std::error::Error>> {
+    /// use nova_client::Point;
+    ///
+    /// // Nobody ever sees only one of these.
+    /// let mut batch = client.batch();
+    /// batch.add(&r#"balance{account="1"}"#.parse()?, Point::new(1_000, 50.0))?;
+    /// batch.add(&r#"balance{account="2"}"#.parse()?, Point::new(1_000, 150.0))?;
+    /// client.write_batch(&batch).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server did not confirm that the points are stored.
+    /// [The documentation of this crate](crate#failures) says when they may be stored anyway.
+    pub async fn write_batch(&self, batch: &Batch) -> Result<(), Error> {
+        if batch.requests().is_empty() {
+            return Ok(());
+        }
+        self.send_writes(batch.requests()).await
+    }
+
     /// Starts to collect points and write them in batches. This needs a Tokio runtime.
     ///
     /// # Panics
@@ -272,6 +309,18 @@ impl Client {
         let request = self.command(&text, &command)?;
         let answer = self.ask(&request, Effect::Read).await?;
         parse_result(&answer).map_err(|_| Error::unexpected(&answer))
+    }
+
+    /// Returns what the server says about itself with `INFO`, such as `version` and `points`, as names and
+    /// values in its order. Later versions can have more of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server can't be reached.
+    pub async fn info(&self) -> Result<Vec<(String, String)>, Error> {
+        let request = self.command("INFO", &Command::Info)?;
+        let answer = self.ask(&request, Effect::Read).await?;
+        parse_info(&answer).ok_or_else(|| Error::unexpected(&answer))
     }
 
     /// Returns how long points are kept.
@@ -359,7 +408,12 @@ impl Client {
         // Why it is unknown whether something was stored.
         let mut uncertainty = None;
         let mut pause = FIRST_PAUSE;
-        let mut retries = self.options().retries;
+        let options = self.options();
+        let mut retries = if options.reconnect {
+            options.retries
+        } else {
+            0
+        };
         loop {
             let result = self.try_send(requests, &mut answers).await;
             if let Some(refusal) = answers.iter().find_map(|answer| Error::from_answer(answer)) {
@@ -375,7 +429,7 @@ impl Client {
                     let can_repeat = matches!(error, Error::Lost(_))
                         && match effect {
                             Effect::Read => true,
-                            Effect::Write => self.options().repeat_writes,
+                            Effect::Write => options.repeat_writes,
                             Effect::Other => false,
                         };
                     if effect != Effect::Read {
@@ -402,7 +456,7 @@ impl Client {
         let options = self.options();
         let mut lease = self.0.pool.take(options).await.map_err(Failure::NotSent)?;
         let result = lease
-            .connection
+            .connection()
             .exchange(
                 requests.after(answers.len()),
                 requests.len(),
@@ -412,7 +466,7 @@ impl Client {
             .await;
         match result {
             Ok(()) => {
-                lease.give_back();
+                lease.give_back(options);
                 Ok(())
             }
             Err(Interrupted::Unread) => {
@@ -492,6 +546,16 @@ fn parse_points(answer: &str) -> Option<Vec<Point>> {
     });
     let points: Vec<_> = points.collect::<Option<_>>()?;
     (count.parse() == Ok(points.len())).then_some(points)
+}
+
+/// Parses the answer to an `INFO`: `INFO <name>=<value> <name>=<value> ...`
+fn parse_info(answer: &str) -> Option<Vec<(String, String)>> {
+    let facts = answer.strip_prefix("INFO ")?.split(' ');
+    let facts = facts.map(|fact| {
+        let (name, value) = fact.split_once('=')?;
+        Some((name.to_owned(), value.to_owned()))
+    });
+    facts.collect()
 }
 
 #[cfg(test)]

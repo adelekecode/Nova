@@ -10,7 +10,7 @@ use std::{
 };
 
 use nova_engine::Engine;
-use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
+use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -31,17 +31,28 @@ impl Server {
     }
 
     pub async fn start_at(address: &str, directory: &Path, limits: ServerLimits) -> Self {
+        Self::start_with(address, directory, limits, None).await
+    }
+
+    pub async fn start_with(
+        address: &str,
+        directory: &Path,
+        limits: ServerLimits,
+        password: Option<&str>,
+    ) -> Self {
         let listener = TcpListener::bind(address).await.unwrap();
         let engine = Arc::new(Engine::open(directory).unwrap());
         let address = listener.local_addr().unwrap();
         let (shutdown, stopped) = oneshot::channel();
         let shared = Arc::clone(&engine);
+        let password = password.map(|password| Password::new(password.to_owned()).unwrap());
         let task = tokio::spawn(async move {
-            serve_with_limits_until_shutdown(listener, shared, limits, async {
+            let monitor = Arc::new(Monitor::default());
+            let stop = async {
                 let _ = stopped.await;
                 Ok(())
-            })
-            .await
+            };
+            serve_monitored(listener, shared, limits, password.as_ref(), monitor, stop).await
         });
         Self {
             address,

@@ -15,6 +15,7 @@ const EMPTY_BATCH_BYTES: usize = 4;
 const BATCH: &str = "BATCH";
 
 /// One or more requests that are sent together.
+#[derive(Debug)]
 pub struct Requests {
     max_request_bytes: usize,
     text: String,
@@ -99,6 +100,16 @@ impl Requests {
         }
         self.batch_bytes += point.record_bytes;
         Ok(())
+    }
+
+    /// Adds a point to the only batch, or fails if it has no room.
+    pub fn add_to_batch(&mut self, point: &EncodedPoint) -> Result<(), Error> {
+        if self.is_empty() || self.has_room_for(point) {
+            return self.add(point);
+        }
+        Err(Error::TooLarge {
+            limit: self.max_request_bytes.min(MAX_BATCH_BYTES),
+        })
     }
 
     /// Returns the number of requests.
