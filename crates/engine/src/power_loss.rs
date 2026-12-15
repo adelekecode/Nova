@@ -33,7 +33,8 @@ use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
 use crate::{
-    Description, DiskLimits, Engine, EngineError, EngineOptions, Hook, checkpoint::tests::limits,
+    Description, DiskLimits, Engine, EngineError, EngineOptions, Hook,
+    checkpoint::tests::{is_long, keeps, limits},
     retention::Moment,
 };
 
@@ -910,16 +911,31 @@ fn nothing_confirmed_is_lost_with_the_power() {
     drop(watch);
 
     let images = disk.lock().images.take().unwrap();
-    let (mut problems, mut again) = test.recover_all(&images.after_losing_power, true);
+    assert!(images.after_losing_power.len() > 100);
+    let (mut problems, mut again) =
+        test.recover_all(&of_each_kind(images.after_losing_power), true);
     // A process that is killed leaves things that can be seen but are not durable. Then the power is lost
     // while the next one recovers the database, or after that.
-    let (after_a_crash, more) = test.recover_all(&images.after_a_crash, true);
+    let (after_a_crash, more) = test.recover_all(&of_each_kind(images.after_a_crash), true);
     problems.extend(after_a_crash);
     again.extend(more);
-    assert!(images.after_losing_power.len() > 100 && again.len() > 300);
-    let (while_recovering, _) = test.recover_all(&again, false);
+    assert!(
+        again.len() > if is_long() { 300 } else { 20 },
+        "{}",
+        again.len()
+    );
+    let (while_recovering, _) = test.recover_all(&of_each_kind(again), false);
     problems.extend(while_recovering);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Returns all images in a long run, and otherwise the first for each number of steps that can be stored.
+fn of_each_kind(images: Vec<Image>) -> Vec<Image> {
+    let mut seen = HashSet::new();
+    let images = images.into_iter();
+    images
+        .filter(|image| keeps(&mut seen, image.progress))
+        .collect()
 }
 
 #[test]
@@ -985,8 +1001,10 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     let test = Test::new(few_steps());
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
     let mut counts = [0; 2];
+    // A disk that is full after any number of synchronizations, or after every fifth.
+    let every = if is_long() { 1 } else { 5 };
     for has_reserve in [false, true] {
-        for synced in 0.. {
+        for synced in (0..).step_by(every) {
             let Some(found) = fill_up(&test, synced, has_reserve, &mut counts) else {
                 // Otherwise, this would not test everything.
                 assert!(synced > 30, "only {synced}");
@@ -998,9 +1016,14 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
             }));
         }
     }
-    assert!(counts.iter().all(|&count| count > 10), "{counts:?}");
+    let least = if is_long() { 10 } else { 2 };
+    assert!(counts.iter().all(|&count| count > least), "{counts:?}");
     println!("{} images, {counts:?}", images.len());
-    let (problems, _) = test.recover_all(&images, false);
-    assert!(images.len() > 500, "{}", images.len());
+    assert!(
+        images.len() > if is_long() { 500 } else { 100 },
+        "{}",
+        images.len()
+    );
+    let (problems, _) = test.recover_all(&of_each_kind(images), false);
     assert!(problems.is_empty(), "{problems:#?}");
 }
