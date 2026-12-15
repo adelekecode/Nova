@@ -16,7 +16,7 @@ use tokio::{
     task::{self, JoinHandle},
 };
 
-use crate::{Monitor, SharedEngine, logins::Origin, new_series::NewSeries};
+use crate::{Monitor, SharedEngine};
 
 /// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
 /// the log space one group uses. Connections wait for queue space beyond it.
@@ -29,17 +29,9 @@ const MEMORY_UNIT: usize = 1024;
 
 struct QueuedWrite {
     write: PreparedWrite,
-    payment: Payment,
     /// Its part of the memory, until it is stored.
     memory: Option<OwnedSemaphorePermit>,
     reply: oneshot::Sender<Result<(), CommitError>>,
-}
-
-/// Series that were taken from the budget of an address, because a write could create them.
-#[derive(Clone, Copy)]
-pub struct Payment {
-    pub origin: Origin,
-    pub series: usize,
 }
 
 /// The writes of one request, in order.
@@ -147,11 +139,7 @@ impl fmt::Display for CommitError {
 
 impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
-    pub fn start(
-        engine: SharedEngine,
-        monitor: Arc<Monitor>,
-        new_series: Arc<NewSeries>,
-    ) -> (Self, JoinHandle<()>) {
+    pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
         let max_units = max_units(engine.limits().memory.total_bytes);
         let max_writes = match engine.durability() {
@@ -161,9 +149,7 @@ impl WriteQueue {
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
             let _stopped = ReportStopped(&monitor);
-            commit_groups(receiver, max_writes, &new_series, |writes| {
-                engine.commit(writes)
-            });
+            commit_groups(receiver, max_writes, |writes| engine.commit(writes));
         });
         let queue = Self {
             sender,
@@ -175,11 +161,7 @@ impl WriteQueue {
 
     /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
     /// this returned.
-    pub async fn submit(
-        &self,
-        parts: Parts,
-        payments: Vec<Payment>,
-    ) -> Vec<Result<Commit, CommitError>> {
+    pub async fn submit(&self, parts: Parts) -> Vec<Result<Commit, CommitError>> {
         let units = parts.units();
         let all = units.iter().copied().fold(0, u32::saturating_add);
         // A request that takes more than there is has to wait until it is alone.
@@ -198,11 +180,10 @@ impl WriteQueue {
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
         let mut commits = Vec::with_capacity(writes.len());
-        for ((write, payment), units) in writes.into_iter().zip(payments).zip(units) {
+        for (write, units) in writes.into_iter().zip(units) {
             let (reply, result) = oneshot::channel();
             let queued = QueuedWrite {
                 write,
-                payment,
                 memory: memory.split(memory.num_permits().min(units as usize)),
                 reply,
             };
@@ -246,14 +227,13 @@ impl Drop for ReportStopped<'_> {
 fn commit_groups(
     mut queue: mpsc::Receiver<QueuedWrite>,
     max_writes: usize,
-    new_series: &NewSeries,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
     let mut group = Vec::new();
     while queue.blocking_recv_many(&mut group, max_writes) > 0 {
         let (writes, replies): (Vec<_>, Vec<_>) = group
             .drain(..)
-            .map(|queued| (queued.write, (queued.payment, queued.reply, queued.memory)))
+            .map(|queued| (queued.write, (queued.reply, queued.memory)))
             .unzip();
         let refused = CommitError::from;
         let results = match commit(writes) {
@@ -263,9 +243,7 @@ fn commit_groups(
                 .collect(),
             Err(error) => vec![Err(refused(error)); replies.len()],
         };
-        for ((payment, reply, _memory), result) in replies.into_iter().zip(results) {
-            let created = result.as_ref().copied().unwrap_or(0);
-            new_series.settle(payment.origin, payment.series, created);
+        for ((reply, _memory), result) in replies.into_iter().zip(results) {
             let result = result.map(drop);
             // The client may have disconnected while its write was in progress.
             let _ = reply.send(result);
@@ -285,16 +263,11 @@ mod tests {
     };
 
     use super::{
-        Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, Payment, QueuedWrite,
-        WriteQueue, commit_groups, max_units,
+        Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, QueuedWrite, WriteQueue,
+        commit_groups, max_units,
     };
-    use crate::{logins::Origin, new_series::NewSeries};
 
     type Reply = oneshot::Receiver<Result<(), CommitError>>;
-
-    fn origin() -> Origin {
-        Origin::new([10, 0, 0, 1].into())
-    }
 
     fn queue_writes(count: usize) -> (mpsc::Receiver<QueuedWrite>, Vec<Reply>) {
         let (sender, receiver) = mpsc::channel(count);
@@ -303,14 +276,9 @@ mod tests {
                 let series = "cpu".parse().unwrap();
                 let write = PreparedWrite::point(series, Point::new(100, 1.5)).unwrap();
                 let (reply, result) = oneshot::channel();
-                let payment = Payment {
-                    origin: origin(),
-                    series: 1,
-                };
                 let memory = Arc::new(Semaphore::new(1)).try_acquire_owned();
                 let queued = QueuedWrite {
                     write,
-                    payment,
                     memory: memory.ok(),
                     reply,
                 };
@@ -336,10 +304,6 @@ mod tests {
             let series = format!("cpu{{{}}}", labels.join(",")).parse().unwrap();
             PreparedWrite::point(series, Point::new(100, 1.5)).unwrap()
         };
-        let payment = Payment {
-            origin: origin(),
-            series: 0,
-        };
         // Short labels take far more memory than in the log.
         let large = write(32);
         assert!(large.memory_bytes() > 2048, "{}", large.memory_bytes());
@@ -351,7 +315,7 @@ mod tests {
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
         };
-        let one = |write| queue.submit(Parts::Ready(vec![write]), vec![payment]);
+        let one = |write| queue.submit(Parts::Ready(vec![write]));
         let first = one(large).await;
         // There is a lot of room in the queue, but no memory.
         let mut second = Box::pin(one(write(3)));
@@ -360,7 +324,7 @@ mod tests {
 
         let writer = task::spawn_blocking(move || {
             let mut found = Vec::new();
-            commit_groups(receiver, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+            commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
                 found.extend(writes.iter().map(|write| (write.points(), name(write))));
                 Ok(writes.iter().map(|_| Ok(0)).collect())
             });
@@ -375,7 +339,7 @@ mod tests {
         };
         let parts = Parts::Ready(vec![batch(101), batch(102), batch(103)]);
         assert!(parts.memory_bytes() > max_units as usize * MEMORY_UNIT);
-        let commits = queue.submit(parts, vec![payment; 3]).await;
+        let commits = queue.submit(parts).await;
         assert_eq!(stored(commits).await, 3);
         assert_eq!(queue.memory.available_permits(), max_units as usize);
 
@@ -441,7 +405,7 @@ mod tests {
         let (queue, replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut groups = Vec::new();
 
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             groups.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -457,7 +421,7 @@ mod tests {
         let (queue, mut replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut failures = 1;
 
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
@@ -474,7 +438,7 @@ mod tests {
     #[test]
     fn a_refused_write_does_not_affect_the_rest_of_its_group() {
         let (queue, mut replies) = queue_writes(3);
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |_| {
+        commit_groups(queue, MAX_GROUP_WRITES, |_| {
             Ok(vec![Ok(0), Err(EngineError::InvalidRange), Ok(0)])
         });
         let refused = replies
