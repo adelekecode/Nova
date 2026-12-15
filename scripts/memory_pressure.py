@@ -213,6 +213,8 @@ def start_nova(program, data, preexec=None, arenas=None, wrap=None):
     if arenas:
         # How many heaps glibc keeps for threads. Each keeps memory that was freed in it.
         environment["MALLOC_ARENA_MAX"] = str(arenas)
+        # Trial: large blocks go to mmap and back to the kernel when freed.
+        environment["MALLOC_MMAP_THRESHOLD_"] = "1048576"
     log = open(data.parent / "nova.log", "ab")
     arguments = [program, "--listen", f"{ADDRESS[0]}:{ADDRESS[1]}", "--status-listen", STATUS, "--data-dir", str(data)]
     arguments = shlex.split(wrap) + arguments if wrap else arguments
