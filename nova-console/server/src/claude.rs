@@ -19,9 +19,8 @@ use crate::{
     together::together,
 };
 
-/// The most capable model that is widely available. The questions here are short, and a wrong chart costs more than
-/// a few seconds.
-const MODEL: &str = "claude-opus-5-5";
+/// Fast and capable enough for questions about data, at half the price of Opus.
+const MODEL: &str = "claude-sonnet-5-5";
 /// Rounds of looking at the data before Claude has to answer.
 const STEPS: usize = 6;
 /// Thinking counts towards this, too.
