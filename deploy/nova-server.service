@@ -6,10 +6,10 @@
 Description=Nova time-series database
 Documentation=https://github.com/adelekecode/Nova/blob/main/docs/OPERATIONS.md
 After=network.target
-# Nova starts again by itself after a crash, but not if it fails 5 times within a minute, such as with a mistake in
-# its settings. `systemctl reset-failed nova-server` lets it try again.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# systemd never gives up starting Nova again. A start that fails, such as on a disk that doesn't answer for a while,
+# succeeds by itself once the cause is gone, without a person. A mistake in the settings is retried as well, and the
+# journal says what it is.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -18,7 +18,7 @@ Group=nova
 ExecStart=/usr/local/bin/nova-server --no-banner --config /etc/nova/nova.toml
 # Nova recovers by itself from a crash or a kill, so it can simply start again. A clean stop isn't a failure.
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 # A stop waits for active connections for up to 5 seconds, and then writes what is in memory to disk.
 TimeoutStopSec=120
 
