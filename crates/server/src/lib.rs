@@ -13,6 +13,7 @@ mod logins;
 mod monitor;
 mod new_series;
 mod password;
+mod problems;
 mod queries;
 mod redis;
 mod slots;

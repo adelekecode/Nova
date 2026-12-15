@@ -14,7 +14,9 @@ use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
-use crate::{GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION};
+use crate::{
+    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+};
 
 /// Observes a server from before it opens its database until it has stopped.
 ///
@@ -91,17 +93,20 @@ impl Monitor {
 
     /// Fails if only a restart can make the server work again.
     pub(crate) fn health(&self) -> Result<(), &'static str> {
+        self.fatal_problem().map_or(Ok(()), |(_, text)| Err(text))
+    }
+
+    /// Returns what only a restart can repair.
+    fn fatal_problem(&self) -> Option<(Problem, &'static str)> {
         if *self.lock_phase() != Phase::Running {
-            return Ok(());
+            return None;
         }
         if self.writer_stopped.load(Relaxed) {
-            return Err(WRITER_STOPPED);
+            return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
-        if engine.is_some_and(|engine| !engine.status().is_background_running) {
-            return Err(BACKGROUND_STOPPED);
-        }
-        Ok(())
+        let is_stopped = engine.is_some_and(|engine| !engine.status().is_background_running);
+        is_stopped.then_some((Problem::BackgroundStopped, BACKGROUND_STOPPED))
     }
 
     /// Fails unless the server accepts commands.
@@ -193,60 +198,73 @@ impl Monitor {
                     &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
                 );
             }
-            for problem in self.problems(&status) {
-                line("problem", &problem);
+            for (problem, text) in self.problems(&status) {
+                line("problem", &format_args!("{text}; see {}", problem.page()));
             }
         }
         text
     }
 
-    fn problems(&self, status: &EngineStatus) -> Vec<String> {
+    fn problems(&self, status: &EngineStatus) -> Vec<(Problem, String)> {
         let mut problems = Vec::new();
-        if let Err(problem) = self.health() {
-            problems.push(problem.to_owned());
+        if let Some((problem, text)) = self.fatal_problem() {
+            problems.push((problem, text.to_owned()));
         }
-        for (what, failure) in [
-            ("the last write failed", &status.log_failure),
+        for (problem, what, failure) in [
             (
+                Problem::WriteFailed,
+                "the last write failed",
+                &status.log_failure,
+            ),
+            (
+                Problem::SyncFailed,
                 "acknowledged writes are not durable, and new ones are refused",
                 &status.sync_failure,
             ),
             (
+                Problem::CheckpointFailed,
                 "points cannot be moved from memory to disk",
                 &status.checkpoint_failure,
             ),
             (
+                Problem::MergeFailed,
                 "segments cannot be merged, or expired or deleted points cannot be removed",
                 &status.merge_failure,
             ),
             (
+                Problem::DiskUnknown,
                 "the space left on the disk is unknown",
                 &status.disk_failure,
             ),
         ] {
             if let Some(failure) = failure {
-                problems.push(format!("{what}: {}", failure.replace('\n', " ")));
+                let text = format!("{what}: {}", failure.replace('\n', " "));
+                problems.push((problem, text));
             }
         }
         if let Some(usage) = &status.memory_shortage {
-            problems.push(format!(
+            let text = format!(
                 "writes are refused or may be soon, because points have too little memory: of {} bytes, series take {}, \
                  the indexes of segments {}, and points {}. Raise max_memory_bytes, or shorten the retention",
                 usage.limit, usage.series, usage.segment_indexes, usage.points
-            ));
+            );
+            problems.push((Problem::MemoryShort, text));
         }
-        problems.extend(status.series_warning.clone());
+        if let Some(warning) = &status.series_warning {
+            problems.push((Problem::ManySeries, warning.clone()));
+        }
         if status.is_waiting_for_room {
-            problems.push(WAITING_FOR_ROOM.to_owned());
+            problems.push((Problem::WaitingForRoom, WAITING_FOR_ROOM.to_owned()));
         }
         if let Some(disk) = &status.disk {
             problems.extend(disk_problem(disk));
             let age = disk.checked_at.elapsed();
             if age > DISK_STATUS_MAX_AGE {
-                problems.push(format!(
+                let text = format!(
                     "the disk doesn't answer: its free space is from {} seconds ago",
                     age.as_secs()
-                ));
+                );
+                problems.push((Problem::DiskNotAnswering, text));
             }
         }
         problems
@@ -286,20 +304,22 @@ impl Monitor {
 }
 
 /// Says how little space the disk has, if it has too little.
-fn disk_problem(disk: &DiskStatus) -> Option<String> {
+fn disk_problem(disk: &DiskStatus) -> Option<(Problem, String)> {
     let free = disk.free_bytes;
     if disk.minimum.is_reached {
         let resume = disk.minimum.ends_at();
-        Some(format!(
+        let text = format!(
             "writes are refused because the disk is almost full: {free} bytes are left, and it takes {resume} \
              (min_free_disk_bytes and a quarter)"
-        ))
+        );
+        Some((Problem::DiskFull, text))
     } else if disk.warning.is_reached {
         let limit = disk.warning.bytes;
-        Some(format!(
+        let text = format!(
             "the disk is filling up: {free} bytes are left, and the warning starts at {limit} \
              (warn_free_disk_bytes)"
-        ))
+        );
+        Some((Problem::DiskFillingUp, text))
     } else {
         None
     }
@@ -771,11 +791,9 @@ mod tests {
         monitor.report_writer_stopped();
         assert_eq!(monitor.health(), Err(WRITER_STOPPED));
         assert_eq!(monitor.readiness(), Err(WRITER_STOPPED));
-        assert!(
-            monitor
-                .describe()
-                .contains(&format!("problem: {WRITER_STOPPED}"))
-        );
+        assert!(monitor.describe().contains(&format!(
+            "problem: {WRITER_STOPPED}; see docs/guides/problems/writer-stopped.md\n"
+        )));
         assert_ne!(WRITER_STOPPED, BACKGROUND_STOPPED);
 
         // It also ends when the server stops, which is not a reason to kill it.

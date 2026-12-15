@@ -654,11 +654,9 @@ dependencies = [
 name = "nova-index"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "nova-types",
  "proptest",
  "regex",
- "tempfile",
  "thiserror",
 ]
 

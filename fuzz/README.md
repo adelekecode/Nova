@@ -19,7 +19,6 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `backup` | The list of files in a backup is read exactly as it was stored, or not at all, and names no file outside of the backup |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
-| `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 
 ## Running
@@ -66,9 +65,8 @@ Formats with checksums reject almost all random input at once. Give the input co
 decoder behind them is reached too. There are two ways to do it:
 
 - `write_log` in `src/lib.rs` puts a correct frame header before parts of the input.
-- `segment` and `index_snapshot` build a file that is mostly valid, change a few bytes, and only then
-  compute the checksums. This reaches much deeper. If nothing was changed, the target also knows what the
-  file has to contain.
+- `segment` builds a file that is mostly valid, changes a few bytes, and only then computes the checksums. This
+  reaches much deeper. If nothing was changed, the target also knows what the file has to contain.
 
 Text has a similar problem, since random text almost never spells a keyword. There are two ways to solve it:
 
@@ -88,4 +86,3 @@ These files build formats by hand, and have to change when the format does:
 | The list of files in a backup | `fuzz_targets/backup.rs` |
 | Descriptions of series | `fuzz_targets/descriptions.rs` |
 | Deletions | `fuzz_targets/deletions.rs` |
-| Index snapshots | `fuzz_targets/index_snapshot.rs` |

@@ -65,6 +65,10 @@ jobs:
         run: |
           pip install -r clients/python/requirements.txt ./clients/python/package
           python examples/run_all.py
+      - name: Follow the guides
+        run: |
+          sudo apt-get update && sudo apt-get install --yes redis-tools
+          python scripts/follow_guides.py target/debug
       # The fuzz targets are a workspace of their own. They only run each week, but have to fit the
       # code they test at all times. Checking them doesn't need a nightly compiler.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check

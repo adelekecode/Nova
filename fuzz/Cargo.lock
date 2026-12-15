@@ -443,7 +443,6 @@ dependencies = [
  "crc32fast",
  "libfuzzer-sys",
  "nova-compression",
- "nova-index",
  "nova-promql",
  "nova-protocol",
  "nova-server",
@@ -457,7 +456,6 @@ dependencies = [
 name = "nova-index"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "nova-types",
  "regex",
  "thiserror",
