@@ -29,7 +29,7 @@ use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{
         Stage,
-        tests::{copy_at_one_moment, damage_block},
+        tests::{copy_at_one_moment, damage_block, is_long, keeps},
     },
     logs, repair_logs,
     retention::tests::{
@@ -932,11 +932,15 @@ fn a_deletion_during_a_merge_applies_to_its_result() {
     assert_eq!(engine.point_count(), 9);
 }
 
-/// A copy of a database as a crash would leave it, with what is visible then.
+/// The points of each series in [`NAMES`].
+type Visible = Vec<Vec<(i64, f64)>>;
+
+/// A copy of a database as a crash would leave it, with what may be visible then. Before a client has the answer to a
+/// deletion, its points may be visible or not, but nothing in between.
 struct Image {
     context: String,
     directory: TempDir,
-    visible: Vec<Vec<(i64, f64)>>,
+    visible: Vec<Visible>,
 }
 
 const NAMES: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
@@ -1019,19 +1023,28 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
     let directory = tempdir().unwrap();
     let setup = setup();
     let images = Arc::new(Mutex::new(Vec::new()));
-    // What is visible before and after the current operation.
-    let expected = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    // What is visible before and after the current operation, and whether a deletion has yet to be stored.
+    let expected = Arc::new(Mutex::new((Vec::new(), Vec::new(), false)));
     let engine = {
         let (images, expected) = (Arc::clone(&images), Arc::clone(&expected));
         let path = directory.path().to_owned();
         setup.open_with(directory.path(), move |stage| {
-            let (before, after) = expected.lock().unwrap().clone();
+            let (before, after, is_open) = {
+                let mut expected = expected.lock().unwrap();
+                if stage == Stage::DeletionStored {
+                    expected.2 = false;
+                }
+                expected.clone()
+            };
             let visible = match stage {
                 // The second is right before other steps, and nothing is different yet.
                 Stage::Append | Stage::SpaceNeeded => return Ok(()),
                 // The client has no answer yet, and the deletion isn't stored.
-                Stage::LogCreated | Stage::DeletionsRequired => before,
-                _ => after,
+                Stage::LogCreated | Stage::DeletionsRequired => vec![before],
+                // A deletion starts a new log, so a checkpoint can write the points before it is stored. A crash then
+                // shows them, and one right after storing it doesn't.
+                _ if is_open && before != after => vec![before, after],
+                _ => vec![after],
             };
             images.lock().unwrap().push((
                 stage,
@@ -1045,7 +1058,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
         })
     };
     let empty = vec![Vec::new(); NAMES.len()];
-    *expected.lock().unwrap() = (empty.clone(), empty.clone());
+    *expected.lock().unwrap() = (empty.clone(), empty.clone(), false);
     let mut model = empty;
     let mut value = 0.0;
     let changes: [Change; 12] = [
@@ -1070,7 +1083,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
                     model[index].retain(|&(time, _)| time < start || time > end);
                 }
             }
-            *expected.lock().unwrap() = (before, model.clone());
+            *expected.lock().unwrap() = (before, model.clone(), true);
             delete(&engine, name, (start, end)).unwrap();
         } else {
             let index = NAMES.iter().position(|other| *other == name).unwrap();
@@ -1081,7 +1094,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
                 model[index].sort_by_key(|&(time, _)| time);
             }
             // A write is in the log before anything else happens.
-            *expected.lock().unwrap() = (model.clone(), model.clone());
+            *expected.lock().unwrap() = (model.clone(), model.clone(), false);
             let records = times
                 .iter()
                 .map(|&time| (key(name), Point::new(time, value)));
@@ -1090,7 +1103,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
         // So that each image has one exact state.
         let_it_finish(&engine);
         assert_eq!(state(&engine), model);
-        *expected.lock().unwrap() = (model.clone(), model.clone());
+        *expected.lock().unwrap() = (model.clone(), model.clone(), false);
     }
     setup.clock.advance(DUE_AFTER_MS);
     wait_until_erased(&engine);
@@ -1102,11 +1115,17 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
     for stage in COVERED {
         assert!(stages.contains(&stage), "{stage:?}");
     }
-    let mut seen = HashSet::new();
-    for (_, image) in images {
+    let (mut seen, mut kinds) = (HashSet::new(), HashSet::new());
+    for (stage, image) in images {
+        // While a deletion isn't stored, two states are right, and those are a kind of their own.
+        if !keeps(&mut kinds, (stage, image.visible.len())) {
+            continue;
+        }
         for nested in recover(&setup, &image) {
-            // Once for each pair of steps, since there are many.
-            if seen.insert(nested.context.clone()) {
+            // Once for each pair of steps, since there are many, or else once for each step during a recovery.
+            let (_, during) = nested.context.rsplit_once(", then ").unwrap();
+            let kind = if is_long() { &nested.context } else { during };
+            if seen.insert(kind.to_owned()) {
                 recover(&setup, &nested);
             }
         }
@@ -1133,15 +1152,23 @@ fn recover(setup: &Setup, image: &Image) -> Vec<Image> {
             Ok(())
         })
     };
-    assert_eq!(&state(&engine), visible, "{context}");
+    let found = state(&engine);
+    assert!(
+        visible.contains(&found),
+        "{context}: {found:?} is none of {visible:?}"
+    );
     wait_until_erased(&engine);
-    assert_eq!(&state(&engine), visible, "{context}");
+    assert_eq!(state(&engine), found, "{context}");
     drop(engine);
-    let images = std::mem::take(&mut *images.lock().unwrap());
+    // What the first start found is decided, and crashes during it must keep it.
+    let mut images = std::mem::take(&mut *images.lock().unwrap());
+    for image in &mut images {
+        image.visible = vec![found.clone()];
+    }
 
     // New points are newer than every deletion, whatever is left of it.
     let engine = setup.open(directory.path());
-    let mut visible = visible.clone();
+    let mut visible = found;
     for (points, name) in visible.iter_mut().zip(NAMES) {
         write_value(&engine, name, 3, 99.0);
         points.retain(|&(time, _)| time != 3);
@@ -1559,7 +1586,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    // A quarter of them, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 96 } else { 24 }))]
 
     /// Whatever happens, and even if every few steps fail:
     ///

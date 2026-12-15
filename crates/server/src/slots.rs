@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time};
 
 use crate::logins::Origin;
 
@@ -85,6 +85,7 @@ impl Slots {
             slots: Arc::clone(self),
             id,
             origin,
+            accepted: time::Instant::now(),
             waiting,
         })
     }
@@ -141,6 +142,7 @@ pub struct Slot {
     slots: Arc<Slots>,
     id: u64,
     origin: Origin,
+    accepted: time::Instant,
     waiting: Arc<Waiting>,
 }
 
@@ -167,6 +169,11 @@ impl Slot {
     /// Returns where the client connects from.
     pub const fn origin(&self) -> Origin {
         self.origin
+    }
+
+    /// Returns when the connection was accepted.
+    pub const fn accepted(&self) -> time::Instant {
+        self.accepted
     }
 
     /// Says that the client has logged in. Returns false if it was evicted before that.

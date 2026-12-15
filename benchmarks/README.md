@@ -16,13 +16,36 @@ By default, every client sends its next write as soon as the last one is acknowl
 - `--durability` and `--max-unsynced-ms` set when the temporary server acknowledges writes.
 - `--longest-waits` saves the longest wait of every second, to find out what the server did then.
 - `--shards` divides the clients among several databases, to compare with a single writer.
+- `--pipeline 10` keeps 10 requests of each client in flight. It sends them together, and the next ones once all are
+  answered.
+- `--command` sends other requests than `WRITE`: `ts-add` writes one point with `TS.ADD`, as clients of Redis do,
+  `latest` reads the newest point of a series with `QUERY ... LAST 1`, `range` reads 10,000 points at once with
+  `RANGE`, `ts-range` reads them with `TS.RANGE`, `ts-mrange` reads 1,000 points of each of 10 series with
+  `TS.MRANGE ... FILTER`, and `ping` sends `PING`, which shows what a request costs without any data. `connect` opens a new connection
+  for each request, logs in, and sends `PING`, which shows what a handshake costs. Their batch size is 1.
+- `--tls-ca cert.pem` encrypts the connections to `--address`, which then is the server's
+  [`tls_listen`](../docs/OPERATIONS.md#encryption). `--no-resumption` begins each one with the whole handshake.
+
+**What encryption costs** shows when the same measurement runs against `listen` and against `tls_listen` of one server:
+
+```bash
+cargo run --release -p nova-bench -- --address 127.0.0.1:7422 --command write --pipeline 100
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command write --pipeline 100
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command connect
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command connect --no-resumption
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command range
+```
+
+These are many small writes over one connection, new connections each second with and without resuming a session, and
+large reads.
 
 Results include memory, processor time, database size, and restart time when `nova-bench` starts the
-server itself. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
+server itself. Processor time is also shown for each request, for the server and for `nova-bench`. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
 by more than 10%.
 
 **Latency includes the [Rust client](../crates/client/README.md),** which checks the answers and reads the numbers in
-them. Nothing is repeated, and a lost connection ends the measurement. The results below are older, and come from
+them. With `--pipeline` or `--command`, `nova-bench` writes the requests itself and only checks how each answer starts,
+which costs less. `--rate` and `--readers` need the client. Nothing is repeated, and a lost connection ends the measurement. The results below are older, and come from
 simpler code that did less. Where the disk isn't involved, they look about 2 µs faster for each write, and 5 µs for
 each read of 100 points. With the default durability, writes show no difference. So measure both versions of Nova
 with the same version of `nova-bench`, as `--address` allows.

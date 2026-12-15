@@ -42,6 +42,11 @@ cargo test --workspace --all-features
 Add tests for bug fixes and observable behavior changes. Changes to durable formats must include
 recovery and corruption tests and explain compatibility implications.
 
+CI runs the tests on macOS with [cargo-nextest](https://nexte.st), which runs the test programs side by side.
+If you have it, `cargo nextest run --workspace --all-features` does the same here, and `cargo test --doc` adds the
+examples in the documentation. Tests that depend on how fast a background thread is are listed in
+`.config/nextest.toml` and never run next to each other.
+
 To work on one crate, name it: `cargo test -p nova-wal`. [ARCHITECTURE.md](ARCHITECTURE.md#crate-boundaries)
 says what each crate is responsible for.
 
@@ -53,8 +58,10 @@ CI also runs the tests on macOS, and checks the
 It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than
 before. [The limits](.github/workflows/ci.yml) are at the end of the coverage job.
 
-Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, and ThreadSanitizer. To run them for a branch,
-start the workflow "Scheduled checks" by hand.
+Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, ThreadSanitizer, and the long tests of crashes, power
+loss, and random cases, and measures [slow disks](scripts/README.md#slow-disks). Other runs of those tests check one
+state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the workflows "Scheduled checks"
+and "Slow disks" by hand.
 
 ## Other tools
 

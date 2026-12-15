@@ -3,12 +3,26 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use crate::{Explain, QueryError};
+use nova_types::SeriesKey;
+
+use crate::{Explain, QueryError, TimeRange};
+
+/// Points of a series that could be in an answer, but can't be read. The answer goes on without them, so a sum or a
+/// count over this time can be too small, and an earlier value of a point can show instead of the one that was lost.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Incomplete {
+    /// The series itself, also when the answer has groups.
+    pub series: SeriesKey,
+    /// The time in which points are missing, within the range of the query.
+    pub range: TimeRange,
+    /// How many points are missing at most, if that is known.
+    pub points: Option<u64>,
+}
 
 /// How many points to process between looking at the clock and the cancellation.
 const POINTS_PER_CHECK: u64 = 4096;
@@ -59,9 +73,15 @@ impl Clock for SystemClock {
     }
 }
 
-/// Stops a running query from another thread. Clones control the same query.
+/// Stops a running query from another thread, and says how much memory it holds. Clones control the same query.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    cancelled: AtomicBool,
+    memory_bytes: AtomicU64,
+}
 
 impl Cancellation {
     /// Creates a cancellation that has not been requested yet.
@@ -72,13 +92,24 @@ impl Cancellation {
 
     /// Asks the query to stop. This cannot be undone.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.cancelled.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether the query was asked to stop.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Returns the memory that the query holds now, as it counts it toward `max_memory_bytes`.
+    #[must_use]
+    pub fn memory_bytes(&self) -> u64 {
+        self.0.memory_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Shows the memory that the query holds now, for work that doesn't count it with a [`Budget`].
+    pub fn show_memory(&self, bytes: u64) {
+        self.0.memory_bytes.store(bytes, Ordering::Relaxed);
     }
 }
 
@@ -92,6 +123,8 @@ pub struct Budget<'a> {
     points_until_check: u64,
     memory_bytes: u64,
     pub explain: Explain,
+    /// What the answer lacks.
+    pub incomplete: Vec<Incomplete>,
 }
 
 impl<'a> Budget<'a> {
@@ -104,7 +137,29 @@ impl<'a> Budget<'a> {
             points_until_check: POINTS_PER_CHECK,
             memory_bytes: 0,
             explain: Explain::default(),
+            incomplete: Vec::new(),
         }
+    }
+
+    /// Notes that points of a series that could be in the answer can't be read.
+    pub fn add_incomplete(
+        &mut self,
+        series: &SeriesKey,
+        range: TimeRange,
+        points: Option<u64>,
+    ) -> Result<(), QueryError> {
+        let bytes = size_of::<Incomplete>() + series.metric.as_str().len();
+        let labels = series
+            .labels
+            .iter()
+            .map(|(name, value)| name.len() + value.len());
+        self.hold_memory((bytes + labels.sum::<usize>()) as u64)?;
+        self.incomplete.push(Incomplete {
+            series: series.clone(),
+            range,
+            points,
+        });
+        Ok(())
     }
 
     /// Fails if the query was cancelled or has run out of time.
@@ -170,11 +225,18 @@ impl<'a> Budget<'a> {
         }
         self.memory_bytes = total;
         self.explain.peak_memory_bytes = self.explain.peak_memory_bytes.max(total);
+        self.show_memory();
         Ok(())
     }
 
     /// Gives back memory taken with [`Budget::hold_memory`].
-    pub const fn release_memory(&mut self, bytes: u64) {
+    pub fn release_memory(&mut self, bytes: u64) {
         self.memory_bytes -= bytes;
+        self.show_memory();
+    }
+
+    /// Lets others see through the cancellation how much the query holds.
+    fn show_memory(&self) {
+        self.cancellation.show_memory(self.memory_bytes);
     }
 }

@@ -194,13 +194,38 @@ impl Instances {
     pub async fn stop(&self, id: Uuid) {
         let change = self.change(id);
         let _change = change.lock().await;
+        self.stop_locked(id).await;
+    }
+
+    /// Returns whether it was running.
+    async fn stop_locked(&self, id: Uuid) -> bool {
         let slot = self.slots().remove(&id);
-        if let Some(stop) = slot.and_then(|slot| slot.stop) {
-            let (done, wait) = oneshot::channel();
-            if stop.send(done).is_ok() {
-                let _ = wait.await;
-            }
+        let Some(stop) = slot.and_then(|slot| slot.stop) else {
+            return false;
+        };
+        let (done, wait) = oneshot::channel();
+        if stop.send(done).is_ok() {
+            let _ = wait.await;
         }
+        true
+    }
+
+    /// Runs `work` while the files of a database don't change. A running database stops for that time and starts
+    /// again afterwards, and nobody can start, stop, or delete it meanwhile.
+    pub async fn while_still<T>(&self, id: Uuid, work: impl AsyncFnOnce(&Path) -> T) -> T {
+        let change = self.change(id);
+        let _change = change.lock().await;
+        let was_running = self.stop_locked(id).await;
+        let result = work(&self.directory(id)).await;
+        if was_running {
+            let _ = self.start_locked(id).await;
+        }
+        result
+    }
+
+    /// The folder that holds every database.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub async fn stop_all(&self) {

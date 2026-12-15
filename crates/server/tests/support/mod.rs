@@ -53,8 +53,14 @@ impl ServerProcess {
         if !arguments.contains(&"--listen") {
             command.args(["--listen", "127.0.0.1:0"]);
         }
+        // Only Nova's own settings would change what is tested. Others stay, such as the options of a sanitizer, and the
+        // path where it finds the program that names functions in its reports.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(|name| name.starts_with("NOVA_")) {
+                command.env_remove(name);
+            }
+        }
         let mut child = command
-            .env_clear()
             .env("NO_COLOR", "1")
             .args(["--no-banner", "--data-dir"])
             .arg(data_directory)
@@ -67,6 +73,10 @@ impl ServerProcess {
     }
 
     /// Waits until the server accepts connections and returns its address.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
     pub fn wait_until_ready(&mut self) -> SocketAddr {
         self.wait_for_address("Nova is ready", "address=")
     }
@@ -88,6 +98,16 @@ impl ServerProcess {
     )]
     pub fn wait_for_http_address(&mut self) -> SocketAddr {
         self.wait_for_address("Nova accepts requests over HTTP", "http_address=")
+    }
+
+    /// Waits until the server accepts encrypted connections and returns the address for them. This comes before
+    /// [`ServerProcess::wait_until_ready`].
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn wait_for_tls_address(&mut self) -> SocketAddr {
+        self.wait_for_address("Nova accepts encrypted connections", "tls_address=")
     }
 
     fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {

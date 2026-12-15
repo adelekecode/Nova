@@ -1,6 +1,6 @@
 //! Sends one combination of load settings to a server and measures the responses.
 //!
-//! Without a rate, each client sends its next request as soon as the previous one is answered.
+//! Without a rate, each client sends its next requests as soon as the previous ones are answered.
 //! With a rate, every request has a time at which it should be sent, and its latency counts from
 //! then. Requests held up behind a slow response are therefore measured as slow too, instead of
 //! quietly being sent later ("coordinated omission").
@@ -8,12 +8,14 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, ensure};
-use nova_client::{Batch, Client, Options, Point, SeriesKey};
+use nova_client::{Batch, Client, Point, SeriesKey};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
+    client::Server,
     dataset::{Dataset, Generator, Order, Written},
+    raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
     report::{LongestWaits, Measurement, ScenarioResult},
 };
 
@@ -32,6 +34,24 @@ pub struct Workload {
     pub burst: u32,
     /// Clients that read while the others write.
     pub readers: usize,
+    /// What each request does.
+    #[serde(default)]
+    pub command: Command,
+    /// How many requests each client keeps in flight.
+    #[serde(default = "one")]
+    pub pipeline: usize,
+}
+
+const fn one() -> usize {
+    1
+}
+
+impl Workload {
+    /// Whether the client library sends the requests, one after the other, as before other commands and pipelines
+    /// could be chosen.
+    pub const fn uses_client(&self) -> bool {
+        self.command.has_client() && self.pipeline == 1
+    }
 }
 
 /// What every run did before workloads were recorded.
@@ -44,6 +64,8 @@ impl Default for Workload {
             rate: None,
             burst: 1,
             readers: 0,
+            command: Command::Write,
+            pipeline: 1,
         }
     }
 }
@@ -83,6 +105,8 @@ struct Writes {
     measured: usize,
     /// Requests acknowledged over the whole run, including warm-up.
     acknowledged: usize,
+    /// Points that the server holds because of this client.
+    points: usize,
     /// Requests that were due inside the measurement window, but were still held up at its end.
     unsent: usize,
 }
@@ -108,25 +132,32 @@ struct Reads {
     points: usize,
 }
 
-/// Runs one scenario. Returns its result and the number of points acknowledged in total.
+/// How many requests were answered in a scenario, including the warm-up, and how many points the server holds.
+pub struct Totals {
+    pub requests: usize,
+    pub points: usize,
+}
+
+/// Runs one scenario.
 ///
 /// If there are several shards, each client only uses one of them. A real sharded server would also
 /// have to split up batches, so this shows the most that sharding can gain.
 pub async fn run(
-    shards: &[Options],
+    shards: &[Server],
     scenario: Scenario,
-) -> anyhow::Result<(ScenarioResult, usize)> {
-    let write_clients = connect(shards, scenario.clients).await?;
-    let read_clients = connect(shards, scenario.workload.readers).await?;
+) -> anyhow::Result<(ScenarioResult, Totals)> {
     let Workload {
         dataset,
         order,
         seed,
+        command,
         ..
     } = scenario.workload;
-    let generators: Vec<_> = (0..scenario.clients)
+    let mut generators: Vec<_> = (0..scenario.clients)
         .map(|client| Generator::new(dataset, order, seed, client))
         .collect();
+    let senders = open(shards, scenario.workload, &mut generators).await?;
+    let read_clients = connect(shards, scenario.workload.readers).await?;
 
     let start = Instant::now();
     let measured_from = SystemTime::now() + scenario.warmup;
@@ -139,9 +170,19 @@ pub async fn run(
 
     let (latest, acknowledged) = watch::channel(None);
     let mut writes = JoinSet::new();
-    for (number, (client, generator)) in write_clients.into_iter().zip(generators).enumerate() {
-        let latest = (scenario.workload.readers > 0).then(|| latest.clone());
-        writes.spawn(write(client, number, generator, scenario, window, latest));
+    for (number, (sender, generator)) in senders.into_iter().zip(generators).enumerate() {
+        match sender {
+            Sender::Library(client) => {
+                let latest = (scenario.workload.readers > 0).then(|| latest.clone());
+                writes.spawn(write(client, number, generator, scenario, window, latest));
+            }
+            Sender::Raw(connection, series) => {
+                writes.spawn(send(connection, series, generator, scenario, window));
+            }
+            Sender::Connect(server) => {
+                writes.spawn(connect_again(server, window));
+            }
+        }
     }
     drop(latest);
     let mut reads = JoinSet::new();
@@ -161,6 +202,7 @@ pub async fn run(
         }
         total.measured += client.measured;
         total.acknowledged += client.acknowledged;
+        total.points += client.points;
         total.unsent += client.unsent;
     }
     let mut total_reads = Reads::default();
@@ -176,10 +218,10 @@ pub async fn run(
         writes: Measurement::new(
             scenario.duration,
             total.measured,
-            total.measured * scenario.batch_size,
+            total.measured * points_per_request(command, scenario.batch_size),
             total.latencies,
         )
-        .context("no write was measured")?,
+        .context("no request was measured")?,
         unsent_requests: total.unsent,
         reads: (scenario.workload.readers > 0)
             .then(|| {
@@ -193,20 +235,228 @@ pub async fn run(
             })
             .transpose()?,
         server_usage: None,
+        client_usage: None,
         longest_waits: LongestWaits {
             from: Some(measured_from),
             seconds: total.longest,
         },
     };
-    Ok((result, total.acknowledged * scenario.batch_size))
+    let totals = Totals {
+        requests: total.acknowledged,
+        points: total.points,
+    };
+    Ok((result, totals))
 }
 
-async fn connect(shards: &[Options], count: usize) -> anyhow::Result<Vec<Client>> {
+async fn connect(shards: &[Server], count: usize) -> anyhow::Result<Vec<Client>> {
     let mut clients = Vec::with_capacity(count);
-    for options in shards.iter().cycle().take(count) {
-        clients.push(options.clone().connect().await?);
+    for server in shards.iter().cycle().take(count) {
+        clients.push(server.options().connect().await?);
     }
     Ok(clients)
+}
+
+/// How many points one request writes or reads.
+const fn points_per_request(command: Command, batch_size: usize) -> usize {
+    match command {
+        Command::Ping | Command::Connect => 0,
+        Command::Range | Command::TsRange | Command::TsMrange => RANGE_POINTS,
+        Command::Write | Command::TsAdd | Command::Latest => batch_size,
+    }
+}
+
+/// Connects each client that sends requests.
+async fn open(
+    shards: &[Server],
+    workload: Workload,
+    generators: &mut [Generator],
+) -> anyhow::Result<Vec<Sender>> {
+    let mut senders = Vec::with_capacity(generators.len());
+    for (server, generator) in shards.iter().cycle().zip(generators) {
+        senders.push(if workload.uses_client() {
+            Sender::Library(server.options().connect().await?)
+        } else if workload.command == Command::Connect {
+            Sender::Connect(server.clone())
+        } else {
+            let mut connection = Connection::open(server, workload.command).await?;
+            let series = match workload.command {
+                Command::Latest => write_once(&mut connection, generator).await?,
+                Command::Range | Command::TsRange => {
+                    let key = "nova_bench.range".parse()?;
+                    fill(&mut connection, vec![key], RANGE_POINTS).await?
+                }
+                Command::TsMrange => {
+                    let (name, value) = MRANGE_LABEL;
+                    let keys = (0..MRANGE_SERIES).map(|part| {
+                        format!("nova_bench.mrange{{{name}=\"{value}\",part=\"{part}\"}}").parse()
+                    });
+                    let keys = keys.collect::<Result<_, _>>()?;
+                    fill(&mut connection, keys, RANGE_POINTS / MRANGE_SERIES).await?
+                }
+                Command::Write | Command::TsAdd | Command::Ping | Command::Connect => Vec::new(),
+            };
+            Sender::Raw(connection, series)
+        });
+    }
+    Ok(senders)
+}
+
+/// How a client sends its requests.
+enum Sender {
+    /// With the client library, one at a time.
+    Library(Client),
+    /// As this program writes them, with the series to read.
+    Raw(Connection, Vec<SeriesKey>),
+    /// On a new connection each time.
+    Connect(Server),
+}
+
+/// Writes so many points to each of some series that nothing else writes, so that each read returns a large answer
+/// of the same size. Returns the series.
+async fn fill(
+    connection: &mut Connection,
+    keys: Vec<SeriesKey>,
+    each: usize,
+) -> anyhow::Result<Vec<SeriesKey>> {
+    // The same for every client and every run, so that the series never have more.
+    let first = 1_700_000_000_000;
+    let points: Vec<_> = keys
+        .iter()
+        .flat_map(|key| {
+            (0..each).map(move |offset| {
+                let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+                (key, Point::new(first + offset, 42.5))
+            })
+        })
+        .collect();
+    // A batch has to fit in one frame of the log.
+    for batch in points.chunks(100) {
+        connection.push_write(batch);
+    }
+    connection
+        .send(|_| {})
+        .await
+        .context("failed to write the points to read")?;
+    Ok(keys)
+}
+
+/// Opens a new connection for each request, one after the other, until the window ends.
+async fn connect_again(server: Server, window: Window) -> anyhow::Result<Writes> {
+    let mut result = Writes::default();
+    loop {
+        let sent = Instant::now();
+        let mut connection = Connection::open(&server, Command::Connect)
+            .await
+            .context("failed to connect")?;
+        connection.push_ping();
+        let mut last = sent;
+        connection
+            .send(|received| {
+                result.acknowledged += 1;
+                if window.contains(received) {
+                    result.measured += 1;
+                    result.add(window, sent, received - sent);
+                }
+                last = received;
+            })
+            .await
+            .context("a request failed")?;
+        if last >= window.until {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+/// Writes one point to each series of a client, so that there is something to read. Returns the series.
+async fn write_once(
+    connection: &mut Connection,
+    generator: &mut Generator,
+) -> anyhow::Result<Vec<SeriesKey>> {
+    let mut series = Vec::new();
+    loop {
+        let (index, point) = generator.next_point();
+        // The generator takes the series in turn, so this is the first one again.
+        if index < series.len() {
+            break;
+        }
+        let key = generator.key(index).clone();
+        connection.push_write(&[(&key, point)]);
+        series.push(key);
+    }
+    connection
+        .send(|_| {})
+        .await
+        .context("failed to write the points to read")?;
+    Ok(series)
+}
+
+/// Sends requests that this program writes itself, as many at once as the pipeline holds, until the window ends.
+async fn send(
+    mut connection: Connection,
+    series: Vec<SeriesKey>,
+    mut generator: Generator,
+    scenario: Scenario,
+    window: Window,
+) -> anyhow::Result<Writes> {
+    let Workload {
+        command, pipeline, ..
+    } = scenario.workload;
+    let mut result = Writes {
+        points: match command {
+            Command::Range | Command::TsRange => series.len() * RANGE_POINTS,
+            Command::TsMrange => RANGE_POINTS,
+            _ => series.len(),
+        },
+        ..Writes::default()
+    };
+    let mut reads = series.iter().cycle();
+    loop {
+        for _ in 0..pipeline {
+            match command {
+                Command::Write | Command::TsAdd => {
+                    let points: Vec<_> = (0..scenario.batch_size)
+                        .map(|_| generator.next_point())
+                        .collect();
+                    let points: Vec<_> = points
+                        .into_iter()
+                        .map(|(series, point)| (generator.key(series), point))
+                        .collect();
+                    connection.push_write(&points);
+                }
+                Command::Ping | Command::Connect => connection.push_ping(),
+                Command::Latest => {
+                    let series = reads.next().context("there is no series to read")?;
+                    connection.push_latest(series);
+                }
+                Command::Range | Command::TsRange => {
+                    let series = reads.next().context("there is no series to read")?;
+                    connection.push_range(series);
+                }
+                Command::TsMrange => connection.push_mrange(),
+            }
+        }
+        let sent = Instant::now();
+        let mut last = sent;
+        connection
+            .send(|received| {
+                result.acknowledged += 1;
+                if window.contains(received) {
+                    result.measured += 1;
+                    result.add(window, sent, received - sent);
+                }
+                last = received;
+            })
+            .await
+            .context("a request failed")?;
+        if last >= window.until {
+            break;
+        }
+    }
+    if matches!(command, Command::Write | Command::TsAdd) {
+        result.points += result.acknowledged * scenario.batch_size;
+    }
+    Ok(result)
 }
 
 /// A write that only has to be sent.
@@ -287,6 +537,7 @@ async fn write(
         response.context("a write failed")?;
 
         result.acknowledged += 1;
+        result.points += scenario.batch_size;
         if window.contains(received) {
             result.measured += 1;
         }
@@ -359,7 +610,6 @@ async fn read(
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use nova_client::Options;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -367,11 +617,43 @@ mod tests {
     };
 
     use super::{Scenario, Workload, run, send_offset};
-    use crate::client::options;
+    use crate::{
+        client::Server,
+        raw::{Command, RANGE_POINTS},
+    };
+
+    /// Accepts any number of connections, and answers `PING`, writes, and `RANGE` at once.
+    async fn quick_server() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut requests = BufReader::new(reader).lines();
+                    while let Ok(Some(request)) = requests.next_line().await {
+                        let answer = match request.split(' ').next() {
+                            Some("PING") => "PONG\n".to_owned(),
+                            Some("RANGE") => format!("POINTS {RANGE_POINTS} 1 2\n"),
+                            _ => "OK\n".to_owned(),
+                        };
+                        if writer.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Server {
+            address,
+            password: None,
+            encryption: None,
+        }
+    }
 
     /// Serves one client, acknowledging each request after the delay that `delay` gives for its
     /// number.
-    async fn slow_server(delay: impl Fn(usize) -> Duration + Send + 'static) -> Options {
+    async fn slow_server(delay: impl Fn(usize) -> Duration + Send + 'static) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -392,7 +674,11 @@ mod tests {
                 }
             }
         });
-        options(address, None)
+        Server {
+            address,
+            password: None,
+            encryption: None,
+        }
     }
 
     /// 100 requests over one second, from one client.
@@ -451,11 +737,66 @@ mod tests {
         assert!((1000..1500).contains(&from.as_millis()), "{from:?}");
     }
 
+    /// The requests of a pipeline are sent together, and the next ones once all are answered.
+    #[tokio::test]
+    async fn every_request_of_a_pipeline_is_counted() {
+        let server = slow_server(|_| Duration::ZERO).await;
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                pipeline: 10,
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let (result, totals) = run(&[server], scenario).await.unwrap();
+        assert!(totals.requests >= 10, "{result:?}");
+        assert_eq!(totals.requests % 10, 0, "{result:?}");
+        assert_eq!(totals.points, totals.requests, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn each_request_of_connect_has_a_connection_of_its_own() {
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                command: Command::Connect,
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        assert!(totals.requests >= 2, "{result:?}");
+        assert_eq!(totals.points, 0, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn every_point_that_range_reads_is_counted() {
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                command: Command::Range,
+                pipeline: 2,
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        let writes = &result.writes;
+        assert!(writes.requests >= 2, "{result:?}");
+        let points = writes.requests_per_second * f64::from(u32::try_from(RANGE_POINTS).unwrap());
+        assert!(
+            (writes.points_per_second - points).abs() < 1.0,
+            "{result:?}"
+        );
+        assert_eq!(totals.points, RANGE_POINTS, "{result:?}");
+    }
+
     #[tokio::test]
     async fn requests_an_overloaded_server_never_received_are_counted() {
         let server = slow_server(|_| Duration::from_millis(50)).await;
-        let (result, acknowledged) = run(&[server], scenario()).await.unwrap();
-        assert!(acknowledged <= 21, "{result:?}");
+        let (result, totals) = run(&[server], scenario()).await.unwrap();
+        assert!(totals.points <= 21, "{result:?}");
         assert!(result.unsent_requests >= 79, "{result:?}");
         assert!(result.writes.p50_ms > 200.0, "{result:?}");
     }

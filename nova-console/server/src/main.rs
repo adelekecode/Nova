@@ -2,6 +2,8 @@
 
 mod assistant;
 mod auth;
+mod backup;
+mod cache;
 mod command;
 mod config;
 mod dashboards;
@@ -53,6 +55,7 @@ const STARTS_AT_ONCE: usize = 4;
 pub struct App {
     config: Config,
     postgres: deadpool_postgres::Pool,
+    cache: cache::Cache,
     instances: Arc<Instances>,
     samples: sample::Samples,
     demo: demo::Demo,
@@ -67,8 +70,18 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova_console=info".into()),
         )
         .init();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|command| command == "restore")
+    {
+        return backup::restore(&arguments[1..]).await;
+    }
     let config = Config::load()?;
-    let postgres = db::connect(&config.database_url).await?;
+    let postgres = db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
+    let cache = cache::Cache::load(&postgres)
+        .await
+        .context("can't read the keys and sign-ins")?;
     let instances = Instances::new(&config.nova_server, &config.data_dir).await?;
     instances
         .start(SYSTEM)
@@ -81,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(App {
         config,
         postgres,
+        cache,
         instances: Arc::clone(&instances),
         samples: sample::Samples::default(),
         demo: demo::Demo::default(),
@@ -93,6 +107,8 @@ async fn main() -> anyhow::Result<()> {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
     tokio::spawn(start_databases(Arc::clone(&app)));
+    tokio::spawn(cache::keep(Arc::clone(&app)));
+    tokio::spawn(backup::keep(Arc::clone(&app)));
     tokio::spawn(usage::record(Arc::clone(&instances)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
@@ -110,11 +126,12 @@ async fn main() -> anyhow::Result<()> {
     let stopped = async move {
         tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
     };
-    axum::serve(listener, router(app))
+    axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(stopped)
         .await?;
     info!("stopping all databases");
     let _ = usage::store(&instances).await;
+    let _ = app.cache.store(&app.postgres).await;
     instances.stop_all().await;
     Ok(())
 }

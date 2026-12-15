@@ -3,13 +3,15 @@
 //! By default each client keeps one request in flight and sends the next as soon as the previous
 //! one is acknowledged. The results then show the most the server can sustain at a given number of
 //! clients. `--rate` sends requests on a schedule instead, which shows the latency of a server
-//! running below capacity.
+//! running below capacity. `--pipeline` keeps more requests in flight, and `--command` sends others
+//! than writes.
 
 mod client;
 mod compare;
 mod dataset;
 mod load;
 mod local_server;
+mod raw;
 mod report;
 
 use std::{env, fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
@@ -17,13 +19,14 @@ use std::{env, fs, net::SocketAddr, path::PathBuf, process::ExitCode, time::Dura
 use anyhow::{Context, ensure};
 use clap::{Args, Parser, Subcommand, value_parser};
 
-use client::{ServerInfo, options, server_info};
+use client::{Server, ServerInfo, server_info};
 use dataset::{Dataset, Order};
-use load::{Scenario, Workload};
-use local_server::{LocalServer, ServerSettings};
-use nova_client::Options;
+use load::{Scenario, Totals, Workload};
+use local_server::{LocalServer, ProcessUsage, ServerSettings};
+use nova_client::Encryption;
 use nova_server::{PASSWORD_VARIABLE, read_password};
-use report::{Report, ScenarioResult, ServerUsage};
+use raw::Command as RequestCommand;
+use report::{ClientUsage, Report, ScenarioResult, ServerUsage, per_request};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -70,6 +73,13 @@ struct LoadArguments {
     /// database. If it has a password, set `NOVA_PASSWORD_FILE` or `NOVA_PASSWORD`.
     #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards"])]
     address: Option<SocketAddr>,
+    /// Encrypt the connections to `--address`, and trust a server with a certificate in this PEM file.
+    #[arg(long, value_name = "FILE", requires = "address")]
+    tls_ca: Option<PathBuf>,
+    /// Begin every encrypted connection with the whole handshake, instead of resuming the session of an earlier one.
+    /// With `--command connect`, this shows what resuming saves.
+    #[arg(long, requires = "tls_ca")]
+    no_resumption: bool,
     #[command(flatten)]
     server: ServerSettings,
     /// Where to create temporary databases. Must be on the storage device being measured.
@@ -113,6 +123,14 @@ struct LoadArguments {
     /// Clients that repeatedly read recent data with `RANGE` while the others write.
     #[arg(long, default_value_t = 0)]
     readers: usize,
+    /// What each request does. `ping` shows what a request costs without any data, `range`, `ts-range`, and
+    /// `ts-mrange` read 10,000 points at once, and `connect` opens a new connection for each request.
+    #[arg(long, value_enum, default_value_t)]
+    command: RequestCommand,
+    /// Requests that each client keeps in flight. With more than one, or with another command than `write`, this
+    /// program writes the requests itself instead of the client library.
+    #[arg(long, default_value_t = 1)]
+    pipeline: usize,
 }
 
 impl LoadArguments {
@@ -124,6 +142,8 @@ impl LoadArguments {
             rate: self.rate,
             burst: self.burst,
             readers: self.readers,
+            command: self.command,
+            pipeline: self.pipeline,
         }
     }
 }
@@ -151,12 +171,44 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
+/// How to encrypt the connections, if at all.
+fn encryption(arguments: &LoadArguments) -> anyhow::Result<Option<Encryption>> {
+    let Some(file) = &arguments.tls_ca else {
+        return Ok(None);
+    };
+    let encryption = Encryption::trusting(file);
+    let encryption = encryption.with_context(|| format!("can't use {}", file.display()))?;
+    Ok(Some(if arguments.no_resumption {
+        encryption.without_resumption()
+    } else {
+        encryption
+    }))
+}
+
 /// Runs every combination of the requested settings and reports the results.
 async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
+    let writes_batches = arguments.command == RequestCommand::Write;
     if arguments.batch_sizes.is_empty() {
-        arguments.batch_sizes = arguments.dataset.default_batch_sizes().to_vec();
+        arguments.batch_sizes = if writes_batches {
+            arguments.dataset.default_batch_sizes().to_vec()
+        } else {
+            vec![1]
+        };
     }
     ensure!(arguments.seconds > 0, "--seconds must be at least 1");
+    ensure!(arguments.pipeline > 0, "--pipeline must be at least 1");
+    ensure!(
+        arguments.command != RequestCommand::Connect || arguments.pipeline == 1,
+        "--command connect sends one request on each connection, so it needs --pipeline 1"
+    );
+    ensure!(
+        writes_batches || arguments.batch_sizes == [1],
+        "only --command write sends several points in one request"
+    );
+    ensure!(
+        arguments.workload().uses_client() || (arguments.rate.is_none() && arguments.readers == 0),
+        "--rate and --readers only work with --command write and --pipeline 1"
+    );
     ensure!(
         arguments
             .clients
@@ -174,7 +226,11 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         Some(address) => {
             let file = env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from);
             let password = read_password(file.as_deref(), env::var(PASSWORD_VARIABLE))?;
-            Some([options(address, password.as_ref())])
+            Some([Server {
+                address,
+                password,
+                encryption: encryption(&arguments)?,
+            }])
         }
         None => None,
     };
@@ -191,7 +247,7 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
             };
             let (server, result) = match &running_server {
                 Some(server) => {
-                    let (result, _) = load::run(server, scenario).await?;
+                    let (result, _) = run(server, scenario).await?;
                     (server_info(server).await?, result)
                 }
                 // A fresh database per scenario keeps earlier runs from affecting later ones.
@@ -233,16 +289,16 @@ async fn run_on_new_server(
     scenario: Scenario,
 ) -> anyhow::Result<(ServerInfo, ScenarioResult)> {
     let mut server = LocalServer::start(&arguments.data_dir, arguments.server)?;
-    let (mut result, acknowledged) = load::run(&server.options(), scenario).await?;
+    let (mut result, totals) = run(&server.servers(), scenario).await?;
     // Read usage first, because counting points also takes processor time.
     let process = server
         .process_usage()
         .inspect_err(|error| eprintln!("warning: server usage is unknown: {error:#}"))
         .ok();
-    let info = server_with_points(&server.options(), acknowledged).await?;
+    let info = server_with_points(&server.servers(), totals.points).await?;
 
     let restart = server.restart()?;
-    server_with_points(&server.options(), acknowledged)
+    server_with_points(&server.servers(), totals.points)
         .await
         .context("after a restart")?;
     server.stop()?;
@@ -250,13 +306,36 @@ async fn run_on_new_server(
     result.server_usage = Some(ServerUsage {
         memory_bytes: process.as_ref().map(|usage| usage.memory_bytes),
         cpu_seconds: process.as_ref().map(|usage| usage.cpu_seconds),
+        cpu_us_per_request: process
+            .as_ref()
+            .and_then(|usage| per_request(usage.cpu_seconds, totals.requests)),
         database_bytes: restart.database_bytes,
         restart_ms: restart.duration.as_secs_f64() * 1000.0,
     });
     Ok((info, result))
 }
 
-async fn server_with_points(servers: &[Options], expected: usize) -> anyhow::Result<ServerInfo> {
+/// Runs a scenario, and adds what it cost this program.
+async fn run(servers: &[Server], scenario: Scenario) -> anyhow::Result<(ScenarioResult, Totals)> {
+    let before = own_cpu_seconds();
+    let (mut result, totals) = load::run(servers, scenario).await?;
+    if let (Some(before), Some(after)) = (before, own_cpu_seconds()) {
+        let cpu_seconds = after - before;
+        result.client_usage = Some(ClientUsage {
+            cpu_seconds,
+            cpu_us_per_request: per_request(cpu_seconds, totals.requests),
+        });
+    }
+    Ok((result, totals))
+}
+
+fn own_cpu_seconds() -> Option<f64> {
+    let usage = ProcessUsage::of(std::process::id());
+    let usage = usage.inspect_err(|error| eprintln!("warning: own usage is unknown: {error:#}"));
+    usage.ok().map(|usage| usage.cpu_seconds)
+}
+
+async fn server_with_points(servers: &[Server], expected: usize) -> anyhow::Result<ServerInfo> {
     let info = server_info(servers).await?;
     ensure!(
         info.points == expected,

@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use nova_engine::{Engine, EngineLimits, MemoryLimits};
 use nova_query::Limits;
@@ -93,12 +100,53 @@ async fn store_large_series(address: SocketAddr) {
     );
 }
 
-/// Sends requests without reading any response until the connection fails.
-async fn request_without_reading(stream: &mut TcpStream) -> std::io::Error {
+/// A long answer that comes first takes the place of the output, and one that follows is added to it.
+#[tokio::test]
+async fn long_answers_arrive_whole_and_in_order() {
+    let (address, shutdown, server) = start_server().await;
+    let batches: Vec<_> = (0..20)
+        .map(|batch| {
+            (0..500).fold("BATCH".to_owned(), |command, index| {
+                format!("{command} long {} 1.5", batch * 500 + index)
+            })
+        })
+        .collect();
+    let commands: Vec<_> = batches.iter().map(String::as_str).collect();
+    assert!(
+        send_all(address, &commands)
+            .await
+            .iter()
+            .all(|answer| answer == "OK")
+    );
+
+    let points = (0..10_000).map(|timestamp| format!(" {timestamp} 1.5"));
+    let expected = format!("SERIES 1 long 10000{}", points.collect::<String>());
+    assert!(expected.len() > 64 * 1024);
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let query = "QUERY long 0 99999\n";
+    stream
+        .write_all(format!("{query}PING\n{query}").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    for wanted in [expected.as_str(), "PONG", expected.as_str()] {
+        let answer = timeout(Duration::from_secs(10), lines.next_line()).await;
+        assert!(
+            answer.unwrap().unwrap().unwrap() == wanted,
+            "an answer is not what it should be"
+        );
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
+/// Sends requests without reading any response until the connection fails. Counts those that were sent.
+async fn request_without_reading(stream: &mut TcpStream, sent: &AtomicUsize) -> std::io::Error {
     loop {
         if let Err(error) = stream.write_all(b"RANGE big 0 999999\n").await {
             return error;
         }
+        sent.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -191,12 +239,26 @@ async fn closes_clients_that_stop_reading_responses() {
     store_large_series(address).await;
     let mut stream = TcpStream::connect(address).await.expect("connect client");
 
+    let (sent, sent_halfway) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let halfway = {
+        let (sent, sent_halfway) = (Arc::clone(&sent), Arc::clone(&sent_halfway));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            sent_halfway.store(sent.load(Ordering::Relaxed), Ordering::Relaxed);
+        })
+    };
     timeout(
         Duration::from_secs(20),
-        request_without_reading(&mut stream),
+        request_without_reading(&mut stream, &sent),
     )
     .await
-    .expect("server closes the stalled connection");
+    .unwrap_or_else(|_| {
+        // If the number still grew until the end, the server took requests, and the buffers of the system were not
+        // full yet. Otherwise, it stopped making progress, but didn't close the connection.
+        let sent = (sent.load(Ordering::Relaxed), sent_halfway.load(Ordering::Relaxed));
+        panic!("the server didn't close the stalled connection: {sent:?} requests sent at the end and halfway")
+    });
+    halfway.abort();
     assert_eq!(send(address, "PING").await, "PONG");
 
     shutdown.send(()).expect("send shutdown");

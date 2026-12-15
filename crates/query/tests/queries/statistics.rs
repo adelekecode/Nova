@@ -1,6 +1,7 @@
 //! When chunks are pruned or answered from their statistics.
 
 use nova_query::{Explain, Function, Operation, Statistics};
+use nova_types::STALE_MARKER;
 
 use crate::support::{TestChunk, TestSource, aggregation, only_points, query, run};
 
@@ -21,6 +22,7 @@ fn marked_chunk(points: &[(i64, f64)]) -> TestChunk {
             sum: Some(1000.0),
             first_value: Some(1000.0),
             last_value: Some(1000.0),
+            ends: Some(0),
         }),
         ..TestChunk::new(points)
     }
@@ -181,6 +183,66 @@ fn the_last_points_are_found_without_reading_older_chunks() {
     let cut = last(1, 5);
     assert_eq!(chunk_counts(&cut.explain), [1, 2, 0]);
     assert_eq!(only_points(cut), [(5, 5.0)]);
+}
+
+#[test]
+fn chunks_are_read_if_nobody_knows_whether_a_series_ended_there() {
+    let end = f64::from_bits(STALE_MARKER);
+    let source = |points: &[(i64, f64)]| {
+        let mut chunk = TestChunk::new(points).with_statistics();
+        chunk.statistics.as_mut().unwrap().ends = None;
+        TestSource::single(vec![chunk])
+    };
+    let numbers = source(&[(0, 1.0), (1, end), (2, 3.0)]);
+    for (function, counts, expected) in [
+        (Function::Min, [0, 0, 1], 1.0),
+        (Function::Max, [0, 0, 1], 3.0),
+        (Function::Sum, [1, 0, 0], 4.0),
+        (Function::Count, [1, 0, 0], 2.0),
+        (Function::Avg, [1, 0, 0], 2.0),
+    ] {
+        let result = run(&query((0, 9), aggregation(function, None)), &numbers);
+        assert_eq!(chunk_counts(&result.explain), counts, "{function:?}");
+        assert_eq!(only_points(result), [(0, expected)], "{function:?}");
+    }
+    // Without any number, there could be nothing that counts.
+    for (value, expected) in [(end, 0), (f64::NAN, 1)] {
+        let source = source(&[(0, value)]);
+        for function in FUNCTIONS {
+            let result = run(&query((0, 9), aggregation(function, None)), &source);
+            assert_eq!(chunk_counts(&result.explain), [1, 0, 0]);
+            assert_eq!(result.series.len(), expected, "{function:?}");
+        }
+    }
+}
+
+#[test]
+fn chunks_that_only_say_that_a_series_ended_need_not_be_read() {
+    let end = f64::from_bits(STALE_MARKER);
+    let source = TestSource::single(vec![
+        TestChunk::new(&[(0, 1.0), (1, 2.0)]).with_statistics(),
+        TestChunk::new(&[(2, 4.0), (3, end)]).with_statistics(),
+        TestChunk::new(&[(4, end), (5, end)]).with_statistics(),
+    ]);
+    for (function, value) in [
+        (Function::Min, 1.0),
+        (Function::Max, 4.0),
+        (Function::Sum, 7.0),
+        (Function::Count, 3.0),
+        (Function::Avg, 7.0 / 3.0),
+    ] {
+        let result = run(&query((0, 9), aggregation(function, None)), &source);
+        assert_eq!(chunk_counts(&result.explain), [0, 0, 3]);
+        assert_eq!(only_points(result), [(0, value)], "{function:?}");
+    }
+    // Nothing is left of the last bucket.
+    let counts = run(
+        &query((0, 9), aggregation(Function::Count, Some(4))),
+        &source,
+    );
+    assert_eq!(only_points(counts), [(0, 3.0)]);
+    let last = run(&query((0, 9), Operation::Last(1)), &source);
+    assert_eq!(only_points(last), [(2, 4.0)]);
 }
 
 #[test]

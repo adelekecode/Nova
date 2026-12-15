@@ -2,7 +2,7 @@
 
 /// The bits of a *stale marker*, which Prometheus sends when a series ends. It is a note in place of a
 /// value, so it isn't a measurement. Every other NaN is one.
-const STALE_MARKER: u64 = 0x7FF0_0000_0000_0002;
+pub const STALE_MARKER: u64 = 0x7FF0_0000_0000_0002;
 
 /// Returns whether a value is a stale marker, which takes exactly its bits.
 #[must_use]

@@ -33,7 +33,7 @@ fn check_damage(encoded: &[u8], count: usize, decode: impl Fn(&[u8]) -> Result<u
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 32 }))]
 
     #[test]
     fn damaged_timestamps_never_decode_to_another_length(column in timestamps(24)) {
@@ -69,7 +69,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1_024))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 1_024 }))]
 
     #[test]
     fn arbitrary_bytes_never_decode_to_another_length(
