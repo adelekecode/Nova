@@ -277,7 +277,9 @@ async fn retention_can_be_read_and_changed() {
 #[tokio::test]
 async fn a_restart_goes_unnoticed() {
     let directory = tempdir().unwrap();
-    let server = Server::start(directory.path()).await;
+    // Other tests start servers on any free port of 127.0.0.1, and one could take this port while it is free. They
+    // don't use IPv6, which has ports of its own.
+    let server = Server::start_at("[::1]:0", directory.path(), ServerLimits::default()).await;
     let address = server.address.to_string();
     let client = Client::connect(&address).await.unwrap();
     client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
