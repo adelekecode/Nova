@@ -267,7 +267,8 @@ impl Resolved {
             bytes += write.points() * memory::POINT_BYTES;
             memory.check_room(bytes).ok()?;
             let records = write.records.iter();
-            let found = records.map(|record| Some((memory.index.id(&record.series)?, record.point.clone())));
+            let found = records
+                .map(|record| Some((memory.index.id(&record.series)?, record.point.clone())));
             accepted.push(found.collect::<Option<Vec<_>>>()?);
         }
         Some(Self {

@@ -303,7 +303,9 @@ impl Memory {
     }
 
     fn storing_mut(&mut self) -> &mut Vec<SeriesId> {
-        self.storing.get_mut().unwrap_or_else(PoisonError::into_inner)
+        self.storing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to

@@ -818,7 +818,9 @@ fn queries_go_on_while_a_write_finds_its_series() {
     let query = engine.shared.read_memory();
     thread::scope(|scope| {
         let writer = scope.spawn(|| write(&engine, "cpu", [START + 1]));
-        wait_until("the write to reach the log", || is_appending.load(Ordering::SeqCst));
+        wait_until("the write to reach the log", || {
+            is_appending.load(Ordering::SeqCst)
+        });
         drop(query);
         writer.join().unwrap();
     });
