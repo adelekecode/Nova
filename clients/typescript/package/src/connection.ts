@@ -73,9 +73,9 @@ export class Connections {
 
   /**
    * Sends a command and returns the answer. If the connection is lost, it tries again for some seconds. A command that isn't
-   * `repeatable` is only sent once.
+   * `repeatable` is only sent once. Without an answer for `timeout` milliseconds, it throws `NoAnswer`.
    */
-  async read(command: Command, isRepeatable = true): Promise<string> {
+  async read(command: Command, isRepeatable = true, timeout = this.#readTimeout): Promise<string> {
     if (this.#readers < MAX_READERS) this.#readers++;
     else await new Promise<void>((resolve) => this.#waiting.push(resolve));
     try {
@@ -86,7 +86,7 @@ export class Connections {
         try {
           const connection = this.#takeIdle() ?? (await this.#connect());
           wasSent = true;
-          [answer] = (await connection.send([command], this.#readTimeout)) as [Answer];
+          [answer] = (await connection.send([command], timeout)) as [Answer];
           if (connection.isOpen) this.#idle.push(connection);
         } catch (error) {
           answer = asNovaError(error);

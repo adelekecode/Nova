@@ -60,8 +60,10 @@ class Server:
 
     def __init__(self, program, settings):
         self.program = program
-        self.environment = {**os.environ, **settings}
         self.directory = tempfile.mkdtemp(prefix="nova-clients-")
+        # For the packages that make backups.
+        self.backups = tempfile.mkdtemp(prefix="nova-clients-backups-")
+        self.environment = {**os.environ, "NOVA_BACKUP_DIR": self.backups, **settings}
         with socket.create_server(("127.0.0.1", 0)) as free:
             self.port = free.getsockname()[1]
         self.start()
@@ -98,6 +100,7 @@ class Server:
         self.process.kill()
         self.process.wait()
         shutil.rmtree(self.directory, ignore_errors=True)
+        shutil.rmtree(self.backups, ignore_errors=True)
 
 
 def command(language, file):
@@ -176,8 +179,10 @@ def run_guide(language, server):
 
 def check(language, program):
     file = HERE / language / LANGUAGES[language]["guide"]
+    # Before the server starts, which a README without a guide would leave running.
+    text = guide(language)[0]
     server = Server(program, LANGUAGES[language].get("settings", {}))
-    file.write_text(guide(language)[0].replace("7422", str(server.port)))
+    file.write_text(text.replace("7422", str(server.port)))
     try:
         for words in LANGUAGES[language].get("before", []):
             if subprocess.run(words, cwd=HERE / language).returncode != 0:

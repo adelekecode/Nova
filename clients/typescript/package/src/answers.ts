@@ -2,7 +2,7 @@
 
 import { UnexpectedAnswer } from "./errors.ts";
 import { MAX_TIME, readSeries, shown, unquoted } from "./names.ts";
-import type { Missing, Point, QueryAnswer, Retention, Series, SeriesName } from "./types.ts";
+import type { Backup, Missing, Point, QueryAnswer, Retention, Rollup, Series, SeriesName } from "./types.ts";
 
 /** How many times with missing points an answer lists at most. */
 const MAX_INCOMPLETE = 100;
@@ -75,6 +75,59 @@ export function readRetention(answer: string): Retention {
   const rules: Retention["rules"] = [];
   for (let index = 0; index < words.length; index += 2) rules.push({ selector: words[index]!, limit: words[index + 1]! });
   return { default: limit, rules };
+}
+
+/** How many words describe a rollup. Later versions can add more. */
+const ROLLUP_WORDS = 8;
+
+/** Reads the answer to `ROLLUP`. */
+export function readRollups(answer: string): Rollup[] {
+  const [kind, size, ...words] = split(answer);
+  const rollups = count(size, answer);
+  if (kind !== "ROLLUPS") throw unexpected(answer);
+  if (rollups === 0 && words.length === 0) return [];
+  const each = rollups > 0 ? Math.floor(words.length / rollups) : 0;
+  if (each < ROLLUP_WORDS || each * rollups !== words.length) throw unexpected(answer);
+  const result: Rollup[] = [];
+  for (let start = 0; start < words.length; start += each) {
+    const [name, selector, width, functions, limit, complete, frozen, waiting] = words.slice(start, start + ROLLUP_WORDS) as [
+      string, string, string, string, string, string, string, string,
+    ];
+    const rollup: Rollup = { name, selector, width, functions: functions.split(","), limit, waitingSegments: count(waiting, answer) };
+    if (complete !== "-") rollup.complete = readTime(complete, answer);
+    if (frozen !== "-") rollup.frozen = readTime(frozen, answer);
+    result.push(rollup);
+  }
+  return result;
+}
+
+/** Reads the answer to `BACKUP START`. */
+export function readBackup(answer: string): Backup {
+  const [kind, name, points, bytes, damaged, unusable] = answer.split(" ");
+  if (kind !== "BACKUP" || name === undefined) throw unexpected(answer);
+  return {
+    name,
+    points: count(points, answer),
+    bytes: count(bytes, answer),
+    damagedBlocks: count(damaged, answer),
+    unusableSegments: count(unusable, answer),
+  };
+}
+
+/** Reads the answer to `BACKUP STATUS`. */
+export function readBackupStatus(answer: string): Record<string, string> {
+  // The message is the last field, and can have spaces.
+  const at = answer.indexOf(" message=");
+  const head = at < 0 ? answer : answer.slice(0, at);
+  const [kind, ...fields] = head.split(" ");
+  if (kind !== "BACKUPS" || !fields.every((field) => field.includes("="))) throw unexpected(answer);
+  const status: Record<string, string> = {};
+  for (const field of fields) {
+    const equals = field.indexOf("=");
+    status[field.slice(0, equals)] = field.slice(equals + 1);
+  }
+  if (at >= 0) status["message"] = answer.slice(at + " message=".length);
+  return status;
 }
 
 /**

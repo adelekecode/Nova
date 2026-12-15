@@ -8,6 +8,8 @@ reads a range
 runs queries of Nova
 lists metrics, labels, values, and series
 shows the retention
+keeps rollups
+makes backups
 reports points that the server refuses
 hands back points when the server is away
 stores points that were written while the server restarted

@@ -2,6 +2,7 @@ export { NotConnected, NotStored, NovaError, ServerError, UnexpectedAnswer } fro
 export { connect, Nova, type NovaOptions, type WriterOptions } from "./nova.ts";
 export { type Condition, type Conditions, exists, matches, not, oneOf, type Query } from "./query.ts";
 export type {
+  Backup,
   Duration,
   Labels,
   Measurement,
@@ -10,6 +11,7 @@ export type {
   Point,
   QueryAnswer,
   Retention,
+  Rollup,
   Series,
   SeriesName,
   Time,
