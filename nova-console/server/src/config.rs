@@ -14,6 +14,8 @@ pub struct Config {
     /// are when they sign in, and it decides whether cookies need HTTPS.
     pub web_url: Url,
     pub database_url: String,
+    /// Checks whose certificate Postgres has. Without it, the connection is encrypted, as `sslmode=require` does.
+    pub database_ca_file: Option<PathBuf>,
     /// `None` until the keys are set. Everything but signing in works without them.
     pub github: Option<GithubKeys>,
     pub github_url: Url,
@@ -22,6 +24,9 @@ pub struct Config {
     pub claude: Option<Claude>,
     pub nova_server: PathBuf,
     pub data_dir: PathBuf,
+    /// `None` without `BACKUP_URL`.
+    pub backups: Option<crate::backup::Backups>,
+    pub billing: Option<Billing>,
 }
 
 pub struct GithubKeys {
@@ -35,6 +40,53 @@ pub struct Claude {
     pub url: Url,
     /// Of all people together, so that nobody can run up a large bill.
     pub questions_per_day: i64,
+}
+
+/// Payments through Bachs. Without it, everybody has Free and nothing can be bought.
+pub struct Billing {
+    pub url: Url,
+    pub key: String,
+    pub webhook_secret: String,
+    /// The products of Pro, monthly and yearly.
+    pub monthly: String,
+    pub yearly: Option<String>,
+    /// A Discord webhook that hears about customers, payments, refunds and payouts.
+    pub discord: Option<Url>,
+    pub is_sandbox: bool,
+}
+
+impl Billing {
+    fn load() -> anyhow::Result<Option<Self>> {
+        let (Some(key), Some(webhook_secret), Some(monthly)) = (
+            setting("BACHS_API_KEY"),
+            setting("BACHS_WEBHOOK_SECRET"),
+            setting("BACHS_PRO_MONTHLY"),
+        ) else {
+            return Ok(None);
+        };
+        // A sandbox key only works in the sandbox, so the address follows from the key.
+        let sandbox = key.starts_with("sk_sandbox_");
+        let url = or(
+            "BACHS_API_URL",
+            if sandbox {
+                "https://sandbox-api.bachs.io"
+            } else {
+                "https://api.bachs.io"
+            },
+        );
+        Ok(Some(Self {
+            url: url.parse().context("BACHS_API_URL is not an address")?,
+            key: key.trim().to_owned(),
+            webhook_secret: webhook_secret.trim().to_owned(),
+            monthly: monthly.trim().to_owned(),
+            yearly: setting("BACHS_PRO_YEARLY").map(|yearly| yearly.trim().to_owned()),
+            discord: setting("DISCORD_BILLING_WEBHOOK")
+                .map(|url| url.trim().parse::<Url>())
+                .transpose()
+                .context("DISCORD_BILLING_WEBHOOK is not an address")?,
+            is_sandbox: sandbox,
+        }))
+    }
 }
 
 impl Config {
@@ -73,12 +125,15 @@ impl Config {
             listen: listen.parse().context("LISTEN or PORT is not valid")?,
             web_url,
             database_url: setting("DATABASE_URL").context("DATABASE_URL is not set")?,
+            database_ca_file: setting("DATABASE_CA_FILE").map(PathBuf::from),
             github,
             github_url: or("GITHUB_URL", "https://github.com").parse()?,
             github_api_url: or("GITHUB_API_URL", "https://api.github.com").parse()?,
             claude,
             nova_server: or("NOVA_SERVER", "../target/release/nova-server").into(),
             data_dir: or("DATA_DIR", "data").into(),
+            backups: crate::backup::Backups::load(setting)?,
+            billing: Billing::load()?,
         })
     }
 

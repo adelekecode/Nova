@@ -3,8 +3,8 @@
 PromQL is the query language of Prometheus, which Grafana and many dashboards use. Nova understands a part of it, and
 follows the rules of Prometheus 3.17.0.
 
-**The server doesn't answer PromQL yet.** Nova can read, check, and compute such queries, but there is no way to send
-them to the server. [RFC 0018](rfcs/0018-promql.md) has the plan. Until then, use [`QUERY`](COMMANDS.md).
+The server answers it [over HTTP](HTTP.md), in the same way as Prometheus. Nova's own language is [`QUERY`](COMMANDS.md#queries),
+which has other rules. For example, its `RATE` doesn't estimate what happened at the edges of a window.
 
 Everything that isn't supported is an error, which names it and its place in the query. Nova never answers only a part
 of a query, or a similar one:
@@ -15,10 +15,63 @@ at 1:1: the function histogram_quantile isn't supported by Nova. See https://git
 
 A name that Prometheus doesn't know either is an `unknown function`, so it is probably misspelled.
 
+- [Using it](#using-it)
 - [What is supported](#what-is-supported)
 - [How to write it](#how-to-write-it)
 - [What isn't supported](#what-isnt-supported)
 - [Limits](#limits)
+
+## Using it
+
+Start the server with an [address for HTTP](HTTP.md). In Grafana, add a data source of the type *Prometheus* with the address
+`http://127.0.0.1:7424/prometheus`. If the server has a password, enter it under *Basic auth* with the user `default`.
+*Scrape interval* should say how often your programs write, because Grafana computes `$__rate_interval` from it.
+
+Other programs can send what they would send to Prometheus:
+
+```bash
+curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query=avg by (host) (cpu_usage)'
+```
+
+```json
+{"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"host": "web-01"}, "value": [1700000000, "42.5"]}]}}
+```
+
+| Path after `/prometheus/api/v1/` | Methods | Parameters |
+| --- | --- | --- |
+| `query` | `GET`, `POST` | `query`, and `time`, `timeout`, `limit`, `lookback_delta` |
+| `query_range` | `GET`, `POST` | `query`, `start`, `end`, `step`, and `timeout`, `limit`, `lookback_delta` |
+| `labels` | `GET`, `POST` | `match[]`, `limit` |
+| `label/<name>/values` | `GET` | `match[]`, `limit` |
+| `series` | `GET`, `POST` | `match[]`, which is needed, and `limit` |
+| `status/buildinfo` | `GET` | |
+| `metadata`, `rules` | `GET` | They are always empty, because Nova has neither |
+
+[Prometheus describes them](https://prometheus.io/docs/prometheus/latest/querying/api/). In a few things, Nova differs:
+
+- **`start` and `end` have no effect on lists.** They show everything that is stored, also what has no points in this time.
+- **Labels that only [`TS.CREATE`](REDIS.md) stored** can't be used in PromQL, and aren't in lists.
+- The answer has no notes such as that a name doesn't look like a counter.
+- An [error](#errors) never comes with a part of the result.
+
+### Errors
+
+```json
+{"status": "error", "errorType": "execution", "error": "SCAN_LIMIT query scans more than the maximum of 50000000 points"}
+```
+
+The text starts with the [code](COMMANDS.md) that other clients get, if there is one.
+
+| Status | `errorType` | Meaning |
+| --- | --- | --- |
+| 400 | `bad_data` | The query or another parameter is wrong, or something in it isn't supported |
+| 401, 403, 429 | `bad_data` | As [for all requests](HTTP.md#errors) |
+| 404 | `not_found` | Nova doesn't answer this |
+| 422 | `execution` | A [limit](#limits) doesn't allow it, or it isn't clear which series belong together |
+| 500 | `internal` | The server has a problem, such as a damaged file |
+| 503 | `timeout`, `unavailable` | The time was over, or the server is busy |
+
+The metric `nova_promql_unsupported` counts which functions were asked for and are missing.
 
 ## What is supported
 
@@ -106,6 +159,12 @@ Texts in quotes have to be UTF-8. Prometheus also accepts `"\xff"`, which is a s
 | Patterns in a query | 100 |
 | Length of a pattern | 4,096 bytes |
 | Shortest window | 1 millisecond |
+| Steps between `start` and `end` | 11,000 |
+| Patterns in all `match[]` of a request | 100 |
+| Names or series in a list | `max_query_series`, which is 10,000 |
+
+The limits for [other queries](OPERATIONS.md#configuration-file) also apply. `max_query_series` counts the series of all
+selectors, and `max_query_result_points` the values in the answer.
 
 A pattern that only lists values, such as `a|b|c`, doesn't count towards the limits for patterns. This is what Grafana
 writes when several values of a variable are chosen.

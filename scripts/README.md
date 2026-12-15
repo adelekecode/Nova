@@ -3,6 +3,12 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+## Installing as a service
+
+`sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
+`nova`, the programs in `/usr/local/bin`, `/etc/nova/nova.toml`, and the unit of systemd, and starts Nova.
+[OPERATIONS.md](../docs/OPERATIONS.md#as-a-service) explains it. CI runs it on Linux for every change.
+
 ## Versions
 
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
@@ -31,6 +37,51 @@ python3 scripts/follow_guides.py target/debug
 
 Add names of guides, such as `expiry`, to follow only those. The workflow for the container image also runs the commands
 for Docker, which it gets with `--show`.
+
+## Comparing two revisions
+
+`compare_benches.py` says whether a change makes Nova faster, with one of the Criterion benchmarks of `nova-bench`. It
+checks out and builds both revisions in `target/compare`, runs them in alternating rounds, and compares the medians.
+The new one ships if the benchmarks it is meant to speed up are together at least `--faster` percent faster (5 by
+default), and none is more than `--slower` percent slower (3). Exit status 0 means it ships, 1 that it doesn't.
+
+```bash
+python3 scripts/compare_benches.py origin/dev origin/faster-aggregation --filter query/ --expect '_by_|rate' --rounds 8
+```
+
+Numbers from a laptop settle nothing: [the dedicated Linux server](../benchmarks/README.md) does. `read_path` times each
+stage of reading a block, and whole queries; options after `--` go to Criterion, such as `-- --measurement-time 5`.
+
+## Comparing writes on this machine
+
+`compare_local.py` sends the writes of [the comparison with other databases](../benchmarks/comparison/README.md) with
+Redis's own `redis-benchmark`: TS.ADD from 1 to 500 clients, one at a time or in pipelines. It compares builds of Nova
+with each other, or with Redis, in alternating rounds, and prints writes per second, the server's processor time per
+write, and the median time of a request. It waits while the machine is busy, and stops every server it started.
+
+```bash
+python3 scripts/compare_local.py nova:origin/dev nova:.          # the checkout as it is, against dev
+python3 scripts/compare_local.py nova:. redis --redis-module /path/to/redistimeseries.so
+```
+
+`--durability fast`, the default, lets both lose a second of writes, and `safe` nothing. On macOS, a sync of either
+takes about 5 ms, so `safe` mostly measures the disk. It is for tuning: speed against other databases is measured on
+Linux. Redis needs its time series, which Homebrew's Redis doesn't have.
+
+## Comparing PromQL with Prometheus
+
+`scripts/compare_prometheus.py` asks Nova and a real Prometheus the same random queries about the same random data. CI
+runs it with a fixed number, and each week with others. It prints the number, which repeats a run with `--seed`. If an
+answer differs, it prints the smallest query that shows it, with the data.
+
+```bash
+scripts/get_prometheus.sh target/prometheus
+cargo build -p nova-server
+python3 scripts/compare_prometheus.py --prometheus target/prometheus --nova target/debug/nova-server
+```
+
+`get_prometheus.sh` downloads the right version for Linux on x86-64, and checks it. For other systems, unpack
+[its release](https://github.com/prometheus/prometheus/releases) yourself. The comparison only needs Python 3.10 or newer.
 
 ## Profiling
 

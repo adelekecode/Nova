@@ -341,6 +341,11 @@ fn print_segment(segment: &CheckedSegment) {
         check.blocks - lost,
         counted(check.blocks, "block")
     );
+    if check.index_from_copy {
+        println!(
+            "Index           Damaged, so its copy was read. --apply writes the segment again."
+        );
+    }
     if !check.misdescribed.is_empty() {
         let blocks = check.misdescribed.len() as u64;
         println!(
