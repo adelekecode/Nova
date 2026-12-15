@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     io::ErrorKind,
+    mem,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -14,6 +15,7 @@ use nova_wal::sync;
 use crate::{
     Segment, SegmentMerge, SegmentWriter, StorageError,
     files::TEMPORARY_SUFFIX,
+    index_copy,
     manifest::{Manifest, RequiredFiles},
 };
 
@@ -31,6 +33,8 @@ pub struct SegmentStore {
     manifest: Manifest,
     segments: Vec<Arc<Segment>>,
     orphans: Vec<PathBuf>,
+    /// Live segments whose index had no copy when the store was opened.
+    without_copy: Vec<u64>,
     next_number: u64,
     /// What the next manifest needs, besides what this one does.
     required_next: RequiredFiles,
@@ -108,11 +112,23 @@ impl SegmentStore {
             .map(|file| file.path.clone())
             .collect();
         orphans.sort_unstable();
+        let copies: HashSet<_> = files
+            .iter()
+            .filter(|file| file.is_copy && !file.temporary)
+            .map(|file| file.number)
+            .collect();
+        let without_copy = manifest
+            .segments
+            .iter()
+            .filter(|number| !copies.contains(number))
+            .copied()
+            .collect();
         Ok(Self {
             directory,
             manifest,
             segments,
             orphans,
+            without_copy,
             next_number,
             required_next: RequiredFiles::default(),
             is_uncertain: false,
@@ -371,10 +387,13 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// Protects segments that became live from [`SegmentStore::remove_orphans`].
+    /// Protects segments that became live, and the copies of their indexes, from [`SegmentStore::remove_orphans`].
     fn adopt(&mut self, segments: &[Arc<Segment>]) {
+        let is_of = |segment: &Arc<Segment>, orphan: &PathBuf| {
+            segment.path() == orphan || index_copy::copy_path(segment.path()) == *orphan
+        };
         self.orphans
-            .retain(|orphan| !segments.iter().any(|segment| segment.path() == orphan));
+            .retain(|orphan| !segments.iter().any(|segment| is_of(segment, orphan)));
     }
 
     /// Returns the segment files that were not live when the store was opened, complete or not.
@@ -384,6 +403,16 @@ impl SegmentStore {
     #[must_use]
     pub fn orphans(&self) -> &[PathBuf] {
         &self.orphans
+    }
+
+    /// Returns the live segments whose index has no copy, and forgets them. An older version can have written
+    /// them, or the copy was lost. [`Segment::write_index_copy`] writes it.
+    pub fn take_without_index_copy(&mut self) -> Vec<Arc<Segment>> {
+        let numbers: HashSet<_> = mem::take(&mut self.without_copy).into_iter().collect();
+        let live = self.segments.iter().zip(&self.manifest.segments);
+        live.filter(|(_, number)| numbers.contains(number))
+            .map(|(segment, _)| Arc::clone(segment))
+            .collect()
     }
 
     /// Deletes the files listed by [`SegmentStore::orphans`].
@@ -430,6 +459,8 @@ struct SegmentFile {
     path: PathBuf,
     number: u64,
     temporary: bool,
+    /// Whether it is the copy of a segment's index.
+    is_copy: bool,
 }
 
 /// Lists segment files by name. Other files are left alone.
@@ -441,12 +472,20 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let complete = name.strip_suffix(TEMPORARY_SUFFIX);
-        let number = parse_segment_name(complete.unwrap_or(name));
-        if let Some(number) = number {
+        let name = complete.unwrap_or(name);
+        let copy = Path::new(name).with_extension(SEGMENT_SUFFIX.trim_start_matches('.'));
+        let is_copy = Path::new(name).extension() == Some(index_copy::EXTENSION.as_ref());
+        let copy = copy
+            .to_str()
+            .filter(|_| is_copy)
+            .and_then(parse_segment_name);
+        let number = parse_segment_name(name);
+        if let Some(number) = number.or(copy) {
             files.push(SegmentFile {
                 path: entry.path(),
                 number,
                 temporary: complete.is_some(),
+                is_copy: copy.is_some(),
             });
         }
     }

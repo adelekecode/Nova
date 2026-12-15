@@ -209,9 +209,14 @@ If a damaged write had replaced an earlier value, the earlier value becomes visi
 
 ## Repairing damaged segments
 
-Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
-starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
-Stop the server first:
+**Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
+`<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
+Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
+The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
+the start.
+
+If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
+name the file. The same command finds and repairs this. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
