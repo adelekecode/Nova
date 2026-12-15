@@ -1,5 +1,6 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
+mod account;
 mod assistant;
 mod auth;
 mod backup;
@@ -225,6 +226,7 @@ fn router(app: Arc<App>) -> Router {
             get(dashboards::answers),
         )
         .route("/databases/{id}/overview", get(overview::show))
+        .route("/account/deletion", post(account::ask))
         .route("/billing", get(billing::show))
         .route("/billing/checkout", post(billing::checkout))
         .route("/billing/portal", post(billing::portal))

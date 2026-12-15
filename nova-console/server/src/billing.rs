@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use axum::{
     Json,
     body::Bytes,
@@ -219,6 +220,65 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
     let answer = send(&app, billing, &path, &json!({})).await?;
     let url = answer["url"].as_str().ok_or_else(unavailable)?;
     Ok(Json(json!({ "url": url })))
+}
+
+/// Ends every subscription of a person at once, for an account that is deleted. Succeeds if there is nothing to end.
+pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT customer_id FROM subscriptions WHERE user_id = $1",
+            &[&user],
+        )
+        .await?;
+    drop(client);
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let customer: String = row.get(0);
+    let billing = app
+        .config
+        .billing
+        .as_ref()
+        .context("this person has a subscription, but BACHS_API_KEY isn't set to end it")?;
+    let url = format!("{}/v1/subscriptions", base(billing));
+    let list: Value = app
+        .http
+        .get(&url)
+        .bearer_auth(&billing.key)
+        .query(&[("customer_id", customer.as_str()), ("limit", "100")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let items = list["items"].as_array().cloned().unwrap_or_default();
+    let open = items.iter().filter_map(|item| {
+        let id = item["id"].as_str()?;
+        (item["status"].as_str() != Some("canceled")).then(|| id.to_owned())
+    });
+    let url = &url;
+    let ends = open.map(|id| async move {
+        let answer = app
+            .http
+            .delete(format!("{url}/{id}"))
+            .bearer_auth(&billing.key)
+            .json(&json!({
+                "cancel_at_period_end": false,
+                "reason": "The customer deleted their Nova Console account.",
+            }))
+            .send()
+            .await?;
+        // Bachs refuses to end what has ended already, which is what is wanted anyway.
+        if answer.status() != StatusCode::BAD_REQUEST {
+            answer.error_for_status()?;
+        }
+        anyhow::Ok(())
+    });
+    for ended in futures_util::future::join_all(ends).await {
+        ended?;
+    }
+    Ok(())
 }
 
 async fn send(app: &App, billing: &Billing, path: &str, body: &Value) -> ApiResult<Value> {

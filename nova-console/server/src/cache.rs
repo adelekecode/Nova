@@ -242,6 +242,16 @@ impl Cache {
         write(&self.owners).remove(&database);
     }
 
+    /// Everything of a person that was deleted: sessions, databases, their keys, and the plan.
+    pub fn remove_user(&self, user: Uuid, databases: &[Uuid]) {
+        self.changed();
+        write(&self.sessions).retain(|_, session| session.user.id != user);
+        write(&self.keys).retain(|_, key| !databases.contains(&key.database));
+        write(&self.owners)
+            .retain(|database, owner| *owner != user && !databases.contains(database));
+        write(&self.paying).remove(&user);
+    }
+
     /// Every database there is.
     pub fn databases(&self) -> Vec<Uuid> {
         read(&self.owners).keys().copied().collect()

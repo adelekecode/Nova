@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router";
 import { Databases } from "../console/databases.tsx";
+import { AccountPage } from "../console/account.tsx";
 import { BillingPage } from "../console/billing.tsx";
 import { Connect } from "../console/connect.tsx";
 import { DashboardsPage } from "../console/dashboards.tsx";
@@ -24,6 +25,7 @@ export default function Console() {
       <Route element={<Shell user={session.user} />}>
         <Route index element={<Databases />} />
         <Route path="billing" element={<BillingPage />} />
+        <Route path="account" element={<AccountPage />} />
         <Route path=":id" element={<DatabaseFrame />}>
           <Route index element={<Overview />} />
           <Route path="explore" element={<Explore />} />

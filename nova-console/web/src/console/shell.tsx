@@ -287,6 +287,10 @@ function Account({
       <div className="px-2.5 py-2 text-[13px] text-muted">
         Signed in as <b className="font-semibold text-ink">{user.login}</b>
       </div>
+      <Link to="/app/account" className={menuItem}>
+        <Icon name="settings" />
+        Account
+      </Link>
       <Link to="/app/billing" className={menuItem}>
         <Icon name="key" />
         <span className="flex-1">Plan and billing</span>
