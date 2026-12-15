@@ -165,7 +165,7 @@ impl Monitor {
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
-                &format_args!("{queries} of {}", limits.max_concurrent_queries),
+                &format_args!("{queries} of {}", limits.concurrent_queries().number),
             );
             let engine_limits = engine.limits();
             line(

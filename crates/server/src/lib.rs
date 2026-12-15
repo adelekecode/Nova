@@ -1,6 +1,7 @@
 //! TCP server runtime for Nova.
 
 mod commands;
+mod concurrency;
 mod config;
 mod connection;
 #[cfg(feature = "http")]
@@ -29,6 +30,7 @@ use std::{
 };
 
 use anyhow::Context;
+pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{ServerConfig, add_options, load_config};
 use connection::Unsent;
 use logins::{Logins, Origin};
@@ -79,8 +81,6 @@ pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
 
 /// How many series one address can create per second once it has created many at once.
 pub const MAX_NEW_SERIES_PER_SECOND: usize = 1_000;
-/// Maximum number of queries that run at the same time.
-pub const MAX_CONCURRENT_QUERIES: usize = 4;
 
 /// Runtime limits for the TCP server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,8 +95,8 @@ pub struct ServerLimits {
     /// Maximum time shutdown waits for active connections before closing them.
     pub shutdown_grace: Duration,
     /// Maximum number of queries that run at the same time, which is at least one. Others wait for
-    /// up to the time limit of a query.
-    pub max_concurrent_queries: usize,
+    /// up to the time limit of a query. If it isn't set, [`ServerLimits::concurrent_queries`] chooses it.
+    pub max_concurrent_queries: Option<usize>,
     /// How many series one address can create per second once it has created 100,000 at once. Its writes that
     /// create more have to wait. There is no limit if this is 0.
     pub max_new_series_per_second: usize,
@@ -111,7 +111,7 @@ impl Default for ServerLimits {
             max_request_bytes: MAX_REQUEST_BYTES,
             client_idle_timeout: Duration::from_millis(CLIENT_IDLE_TIMEOUT_MS),
             shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
-            max_concurrent_queries: MAX_CONCURRENT_QUERIES,
+            max_concurrent_queries: None,
             max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
         }
@@ -247,6 +247,11 @@ pub async fn serve(
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     check_http(http.is_some())?;
+    // From here on, the number stays the same.
+    let limits = ServerLimits {
+        max_concurrent_queries: Some(limits.concurrent_queries().number),
+        ..limits
+    };
     monitor.has_http.store(http.is_some(), Ordering::Relaxed);
     tokio::pin!(shutdown);
     let shared = http
@@ -375,7 +380,7 @@ impl Services {
         );
         let queries = Queries::new(
             Arc::clone(engine),
-            limits.max_concurrent_queries,
+            limits.concurrent_queries().number,
             limits.query,
             Arc::clone(monitor),
         );
