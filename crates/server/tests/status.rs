@@ -555,9 +555,9 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
 #[tokio::test]
 async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
     let directory = tempdir().unwrap();
-    // Writing past 4 KiB fails, as it would on a full disk.
+    // Writing past 8 KiB fails, as it would on a full disk. The start of a log takes about 4 KiB of that.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
         &["--status-listen", "127.0.0.1:0"],
     );
@@ -594,8 +594,9 @@ async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
 #[tokio::test]
 async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     let directory = tempdir().unwrap();
+    // As above: about 4 KiB for the writes in each log.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
         &["--durability=fast", "--max-unsynced-ms=600000"],
     );

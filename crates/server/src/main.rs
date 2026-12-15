@@ -213,10 +213,10 @@ async fn execute(
         info!("{note}");
     }
     if let Some(error) = not_limited {
-        let (variable, heaps) = (heaps::VARIABLE, heaps::HEAPS);
-        warn!(%error, "Nova couldn't start again with {variable}={heaps}, so glibc keeps more memory");
+        let (heaps, large) = (heaps::HEAPS_VARIABLE, heaps::LARGE_VARIABLE);
+        warn!(%error, "Nova couldn't start again with {heaps} and {large}, so glibc keeps more memory");
     }
-    info!(heaps = %heaps::describe(), "heaps of memory for threads");
+    info!(heaps = %heaps::describe(), "how glibc keeps memory for threads");
     if config.engine.durability == Durability::Fast {
         info!(
             max_unsynced = ?config.engine.max_unsynced,

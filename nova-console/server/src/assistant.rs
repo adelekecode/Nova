@@ -1,9 +1,10 @@
 //! Turns questions in plain words into commands, with Claude.
 //!
-//! Claude sees the question, the names in the database, and a summary of the result that somebody is looking at.
-//! It can't run anything: the website runs the command as this person, and only commands that read get that far.
+//! Claude sees the question, the names in the database, and a summary of the result that somebody is looking at. It
+//! can look at the data with commands that only read, and the website runs the command it writes as this person.
+//! An answer is a job in the background, so it goes on while somebody is on another page.
 
-use std::{fmt::Write, sync::Arc, time::Duration};
+use std::{fmt::Write, sync::Arc};
 
 use axum::{
     Json,
@@ -12,25 +13,25 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::{
     App,
     auth::User,
+    claude::{Talk, converse, unavailable},
     command,
     config::Claude,
     databases,
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
-    limits::LIMITS,
+    jobs::Jobs,
+    limits::Plan,
     time,
     together::together,
 };
 
-const MODEL: &str = "claude-sonnet-5-5";
 /// What every question has in common. It comes first and never changes, so Claude can reuse it cheaply.
-const GUIDE: &str = include_str!("assistant.md");
+const GUIDE: &str = concat!(include_str!("assistant.md"), "\n", include_str!("nova.md"));
 const MAX_TURNS: usize = 16;
 const MAX_TEXT: usize = 2000;
 const MAX_RESULT: usize = 8000;
@@ -68,31 +69,53 @@ pub async fn ask(
     user: User,
     Path(id): Path<Uuid>,
     Body(asked): Body<Asked>,
-) -> ApiResult<Json<Value>> {
-    let claude = app.config.claude.as_ref().ok_or_else(|| {
-        let message = "The assistant isn't set up on this server.";
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "NO_ASSISTANT", message)
-    })?;
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
     check(&asked)?;
     let instance = databases::find_running(&app, &user, id).await?;
-    let database = describe(&instance).await?;
     let left = count_question(&app, &user, claude.questions_per_day).await?;
-    match answer(&app, claude, asked, &database).await {
-        Ok(reply) => Ok(Json(json!({
-            "reply": reply.reply,
-            "command": reply.command,
-            "view": reply.view,
-            "next": reply.next,
-            "left": left,
-        }))),
+    let person = user.id;
+    let started = Jobs::start(&app, user.id, move |app, job| async move {
+        let result = async {
+            let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
+            let progress = |step: String| app.jobs.say(job, step);
+            progress("Reading what is in the database".to_owned());
+            let database = describe(&instance).await?;
+            let reply = answer(&app, claude, &instance, asked, &database, &progress).await?;
+            Ok(json!({
+                "reply": reply.reply,
+                "command": reply.command,
+                "view": reply.view,
+                "next": reply.next,
+                "left": left,
+            }))
+        }
+        .await;
+        if result.is_err() {
+            uncount(&app, person).await;
+        }
+        result
+    });
+    match started {
+        Ok(job) => Ok((StatusCode::ACCEPTED, Json(json!({ "job": job })))),
         Err(problem) => {
-            // A question without an answer shouldn't count.
-            let client = app.postgres.get().await?;
-            let query = "UPDATE assistant_questions SET asked = asked - 1
-                 WHERE day = current_date AND user_id = $1 AND asked > 0";
-            client.execute(query, &[&user.id]).await?;
+            uncount(&app, person).await;
             Err(problem)
         }
+    }
+}
+
+pub fn no_assistant() -> ApiError {
+    let message = "The assistant isn't set up on this server.";
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "NO_ASSISTANT", message)
+}
+
+/// A question without an answer shouldn't count.
+pub async fn uncount(app: &App, user: Uuid) {
+    let query = "UPDATE assistant_questions SET asked = asked - 1
+         WHERE day = current_date AND user_id = $1 AND asked > 0";
+    if let Ok(client) = app.postgres.get().await {
+        let _ = client.execute(query, &[&user]).await;
     }
 }
 
@@ -131,7 +154,16 @@ fn check(asked: &Asked) -> ApiResult<()> {
 }
 
 /// Counts one question, and returns how many are left today.
-async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<i32> {
+pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<i32> {
+    let plan = app.cache.plan(user.id);
+    let most = plan.limits().assistant_questions;
+    // The questions of all people together are limited by what the server may spend on Free. People who pay have
+    // their own, and never find them used up by others.
+    let of_everybody = if plan == Plan::Pro {
+        i64::MAX
+    } else {
+        of_everybody
+    };
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
@@ -142,7 +174,7 @@ async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<
              ON CONFLICT (day, user_id) DO UPDATE SET asked = assistant_questions.asked + 1
                  WHERE assistant_questions.asked < $3
              RETURNING asked",
-            &[&user.id, &of_everybody, &LIMITS.assistant_questions],
+            &[&user.id, &of_everybody, &most],
         )
         .await?;
     let asked: i32 = row
@@ -152,11 +184,11 @@ async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "ASSISTANT_LIMIT", message)
         })?
         .get(0);
-    Ok(LIMITS.assistant_questions - asked)
+    Ok(most - asked)
 }
 
 /// The metrics of a database with their labels and some values of each.
-async fn describe(instance: &Instance) -> ApiResult<String> {
+pub async fn describe(instance: &Instance) -> ApiResult<String> {
     let answer = instance.ask("TOP METRICS LIMIT 200").await?;
     let metrics = nova_protocol::parse_top_answer(&answer)
         .map_err(|_| anyhow::anyhow!("Nova answered TOP in an unknown form"))?;
@@ -183,7 +215,14 @@ async fn describe(instance: &Instance) -> ApiResult<String> {
     Ok(text)
 }
 
-async fn answer(app: &App, claude: &Claude, asked: Asked, database: &str) -> ApiResult<Reply> {
+async fn answer(
+    app: &App,
+    claude: &Claude,
+    instance: &Instance,
+    asked: Asked,
+    database: &str,
+    progress: &(dyn Fn(String) + Send + Sync),
+) -> ApiResult<Reply> {
     let Asked {
         turns,
         result,
@@ -217,17 +256,32 @@ async fn answer(app: &App, claude: &Claude, asked: Asked, database: &str) -> Api
         };
         messages.push(json!({ "role": role, "content": text }));
     }
-    let mut written = send(app, claude, &messages).await?;
+    let talk = Talk {
+        guide: GUIDE,
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "reply": { "type": "string" },
+                "command": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "view": { "type": "string", "enum": ["chart", "table"] },
+                "next": { "type": "array", "items": { "type": "string" } },
+            },
+            "required": ["reply", "command", "view", "next"],
+            "additionalProperties": false,
+        }),
+        instance,
+        progress,
+    };
+    let mut written = read(converse(app, claude, &talk, &mut messages).await?)?;
     let Some(problem) = problem_of(&written) else {
         return Ok(written);
     };
     // Nova's own words about a mistake are usually all that is needed to correct it.
-    messages.push(json!({ "role": "assistant", "content": json!(written).to_string() }));
     messages.push(json!({
         "role": "user",
         "content": format!("This command can't run: {problem} Answer my question again with one that works."),
     }));
-    written = send(app, claude, &messages).await?;
+    written = read(converse(app, claude, &talk, &mut messages).await?)?;
     if problem_of(&written).is_some() {
         written.command = None;
         written.reply = "I couldn't turn this into a command that works. Try to say it in another way, or ask for \
@@ -244,88 +298,8 @@ fn problem_of(reply: &Reply) -> Option<String> {
         .map(|error| error.message)
 }
 
-/// Asks Claude once.
-async fn send(app: &App, claude: &Claude, messages: &[Value]) -> ApiResult<Reply> {
-    let unavailable = |message: &str| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ASSISTANT_UNAVAILABLE",
-            message,
-        )
-    };
-    let body = json!({
-        "model": MODEL,
-        "max_tokens": 8000,
-        "system": [{ "type": "text", "text": GUIDE, "cache_control": { "type": "ephemeral" } }],
-        "messages": messages,
-        // Another model answers if this one wrongly takes a question for a dangerous one.
-        "fallbacks": "default",
-        "output_config": {
-            "effort": "low",
-            "format": { "type": "json_schema", "schema": {
-                "type": "object",
-                "properties": {
-                    "reply": { "type": "string" },
-                    "command": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
-                    "view": { "type": "string", "enum": ["chart", "table"] },
-                    "next": { "type": "array", "items": { "type": "string" } },
-                },
-                "required": ["reply", "command", "view", "next"],
-                "additionalProperties": false,
-            } },
-        },
-    });
-    let answer = app
-        .http
-        .post(format!(
-            "{}/v1/messages",
-            claude.url.as_str().trim_end_matches('/')
-        ))
-        .header("x-api-key", &claude.key)
-        .header("anthropic-version", "2026-10-21")
-        .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .timeout(Duration::from_secs(60))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|problem| {
-            warn!(error = %problem.without_url(), "Claude can't be reached");
-            unavailable("The assistant didn't answer in time. Please try again.")
-        })?;
-    let status = answer.status();
-    let body: Value = answer.json().await.unwrap_or_default();
-    if !status.is_success() {
-        let reason = body["error"]["message"].as_str().unwrap_or("no reason");
-        error!(%status, reason, "Claude refused a request");
-        return Err(match status.as_u16() {
-            429 | 500.. => unavailable("The assistant is busy. Please try again in a moment."),
-            _ => unavailable("The assistant doesn't work at the moment. Commands work as always."),
-        });
-    }
-    match body["stop_reason"].as_str() {
-        Some("refusal") => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "ASSISTANT_REFUSED",
-                "The assistant can't answer this. Try to ask about your data in another way.",
-            ));
-        }
-        Some("max_tokens") => {
-            return Err(unavailable(
-                "The answer became too long. Try to ask for one thing at a time.",
-            ));
-        }
-        _ => {}
-    }
-    let text = body["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rfind(|part| part["type"] == "text")
-        .and_then(|part| part["text"].as_str())
-        .unwrap_or_default();
-    let mut reply: Reply = serde_json::from_str(text).map_err(|problem| {
-        error!(%problem, "Claude answered in an unknown form");
+fn read(written: Value) -> ApiResult<Reply> {
+    let mut reply: Reply = serde_json::from_value(written).map_err(|_| {
         unavailable("The assistant gave an answer that can't be read. Please try again.")
     })?;
     reply.command = reply

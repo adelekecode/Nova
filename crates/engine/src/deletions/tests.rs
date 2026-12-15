@@ -269,18 +269,34 @@ fn aggregate(engine: &Engine, selector: &str, function: Function) -> Vec<f64> {
     series.iter().map(|series| series.points[0].value).collect()
 }
 
-/// Returns whether a text is in any file of a database.
+/// Returns whether a text is in any file of a database. The engine can remove a file while it is searched, after a
+/// merge, so the search starts again then.
 fn is_in_files(directory: &Path, text: &str) -> bool {
-    fs::read_dir(directory).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            return is_in_files(&path, text);
+    for _ in 0..100 {
+        match search_files(directory, text) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result.unwrap(),
         }
-        let bytes = fs::read(&path).unwrap();
-        bytes
-            .windows(text.len())
-            .any(|window| window == text.as_bytes())
-    })
+    }
+    panic!("files kept disappearing from {}", directory.display());
+}
+
+fn search_files(directory: &Path, text: &str) -> io::Result<bool> {
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let is_found = if path.is_dir() {
+            search_files(&path, text)?
+        } else {
+            let bytes = fs::read(&path)?;
+            bytes
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        };
+        if is_found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Waits until no file has any deleted points.

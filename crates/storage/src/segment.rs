@@ -2,6 +2,7 @@
 
 use std::{
     fs::{self, File},
+    io::{self, ErrorKind},
     iter,
     ops::Range,
     path::{Path, PathBuf},
@@ -18,7 +19,9 @@ use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, files,
     format::{self, HEADER_BYTES},
     index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
+    index_copy::{self, Image},
     index_v2::{self, Header},
+    repair::is_unreadable,
 };
 
 pub const MAGIC: [u8; 4] = *b"NVSG";
@@ -45,6 +48,10 @@ pub struct Segment {
     /// The first and the last timestamp, or `None` if there are no points.
     span: Option<(i64, i64)>,
     file_bytes: u64,
+    /// Where the index is in the file: after a start of this length, and after the blocks.
+    index_parts: (u64, u64),
+    /// Whether the index in the file is damaged, so that the one in its copy is used.
+    uses_copy: bool,
     is_replaced: AtomicBool,
 }
 
@@ -53,6 +60,7 @@ impl Drop for Segment {
         if *self.is_replaced.get_mut() {
             // If this fails, the file is an orphan that the next start removes.
             let _ = fs::remove_file(&self.path);
+            index_copy::remove(&self.path);
         }
     }
 }
@@ -69,24 +77,108 @@ impl Segment {
     }
 
     /// Like [`Segment::open`], but keeps what `share` returns for each key, in ascending order.
+    ///
+    /// If the start or the index of the file is damaged, or can't be read, this uses the copy of the index if that
+    /// is intact. The blocks are still read from the file, and those that are damaged or missing too are reported
+    /// as damaged.
     pub(crate) fn open_sharing(
         path: PathBuf,
-        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
     ) -> Result<Self, StorageError> {
         let file = open_file(&path)?;
-        let (series, file_bytes) = read_index(&path, &file, share)?;
+        let (index, uses_copy) = match read_index(&path, &file, &mut share) {
+            Ok(index) => (index, false),
+            Err(error) if is_damage(&error) => {
+                let copy = index_copy::read(&path).and_then(|copy| {
+                    // Damage can shorten a file, but never lengthen it. So the copy is of another segment.
+                    let len = file.len().map_err(|error| StorageError::io(&path, error))?;
+                    if len > copy.segment_len() {
+                        return Err(StorageError::damaged(
+                            &path,
+                            "the copy of the index is of another segment",
+                        ));
+                    }
+                    Ok(copy)
+                });
+                let index = copy.and_then(|copy| read_index(&path, &copy, &mut share));
+                // The copy can't be used if it is damaged as well, but it isn't what failed first.
+                (index.map_err(|_| error)?, true)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self::with_index(path, index, uses_copy))
+    }
+
+    fn with_index(path: PathBuf, index: Index, uses_copy: bool) -> Self {
+        let Index {
+            series,
+            file_bytes,
+            parts: index_parts,
+        } = index;
         let blocks = || series.iter().flat_map(|entry| &entry.blocks);
         let points = blocks().map(|block| u64::from(block.count())).sum();
         let first = blocks().map(BlockEntry::start).min();
         let last = blocks().map(BlockEntry::end).max();
-        Ok(Self {
+        Self {
             path,
             series,
             points,
             span: first.zip(last),
             file_bytes,
+            index_parts,
+            uses_copy,
             is_replaced: AtomicBool::new(false),
-        })
+        }
+    }
+
+    /// Opens only the copy of a segment's index, without the segment, for example because that is missing. Its
+    /// series and their times can be used, but reading points fails.
+    pub(crate) fn open_index_copy(
+        path: PathBuf,
+        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Result<Self, StorageError> {
+        let copy = index_copy::read(&path)?;
+        let index = read_index(&path, &copy, share)?;
+        Ok(Self::with_index(path, index, true))
+    }
+
+    /// Returns whether the index in the file is damaged, so that the copy of it is used.
+    #[must_use]
+    pub const fn uses_index_copy(&self) -> bool {
+        self.uses_copy
+    }
+
+    /// Returns whether the file with the copy of the index exists. It may still be damaged.
+    #[must_use]
+    pub fn has_index_copy(&self) -> bool {
+        index_copy::copy_path(&self.path).exists()
+    }
+
+    /// Writes the copy of the index again from the file, after reading it back as a check. The copy can be missing
+    /// because an older version wrote the segment, or it can be damaged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index in the file is damaged, or the copy can't be written.
+    pub fn write_index_copy(&self) -> Result<(), StorageError> {
+        if self.uses_copy {
+            return Err(StorageError::damaged(
+                &self.path,
+                "the index is damaged, so only its copy has it",
+            ));
+        }
+        let file = open_file(&self.path)?;
+        let (start, blocks_end) = self.index_parts;
+        let head = read_bytes(&self.path, &file, 0, start)?;
+        let tail = read_bytes(&self.path, &file, blocks_end, self.file_bytes)?;
+        let image = Image::new(self.file_bytes, head, tail)
+            .ok_or_else(|| StorageError::damaged(&self.path, "the index overlaps its start"))?;
+        // The file can have been damaged since it was opened.
+        let found = read_index(&self.path, &image, Arc::new)?;
+        if found.series.len() != self.series.len() {
+            return Err(StorageError::damaged(&self.path, "the index has changed"));
+        }
+        index_copy::write(&self.path, &image)
     }
 
     /// The file this segment is stored in.
@@ -111,6 +203,13 @@ impl Segment {
     #[must_use]
     pub const fn file_bytes(&self) -> u64 {
         self.file_bytes
+    }
+
+    /// Returns the size of the copy of the index, which is written next to the file.
+    #[must_use]
+    pub const fn index_copy_bytes(&self) -> u64 {
+        let (start, blocks_end) = self.index_parts;
+        index_copy::copy_bytes(start, self.file_bytes - blocks_end)
     }
 
     /// Deletes the file once nothing uses this segment anymore, so that reads which already started
@@ -352,8 +451,24 @@ impl<'a> SegmentBlock<'a> {
         let path = &self.series.segment.path;
         let entry = self.entry();
         let range = entry.bytes();
-        let bytes = read_bytes(path, file, range.start, range.end)?;
+        let bytes = self.read_bytes(path, file, range)?;
         decode_block(&bytes, entry, compare_sum).map_err(|fault| self.damaged(fault).into())
+    }
+
+    /// Reads the bytes of this block. A file that ends before them is damaged, which only a segment that was
+    /// opened with the copy of its index can notice.
+    fn read_bytes(
+        &self,
+        path: &Path,
+        file: &File,
+        range: Range<u64>,
+    ) -> Result<Vec<u8>, StorageError> {
+        match read_bytes(path, file, range.start, range.end) {
+            Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::UnexpectedEof => {
+                Err(self.damaged(BlockFault::Missing).into())
+            }
+            bytes => bytes,
+        }
     }
 
     /// Reads the points of a block whose index entry describes them wrongly, or returns `None` if they can't be
@@ -369,8 +484,10 @@ impl<'a> SegmentBlock<'a> {
         let path = &self.series.segment.path;
         let entry = self.entry();
         let file = files.get(self.series.segment)?;
-        let range = entry.bytes();
-        let bytes = read_bytes(path, file, range.start, range.end)?;
+        let bytes = match self.read_bytes(path, file, entry.bytes()) {
+            Err(StorageError::DamagedBlock(_)) => return Ok(None),
+            bytes => bytes?,
+        };
         let Ok(columns) = intact_columns(&bytes, entry) else {
             return Ok(None);
         };
@@ -492,45 +609,97 @@ pub fn footer_for(len: u64, checksum: u32) -> Option<[u8; FOOTER_BYTES]> {
     Some(footer)
 }
 
-/// Returns the index and the size of the file.
+/// What a segment's index says.
+struct Index {
+    series: Vec<SeriesEntry>,
+    /// The size of the file.
+    file_bytes: u64,
+    /// The length of the start, and where the blocks end.
+    parts: (u64, u64),
+}
+
+/// Where an index can be read from: the segment, or the copy of its index.
+trait Positioned {
+    fn len(&self) -> io::Result<u64>;
+
+    /// Fills a buffer from a position in the segment.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+impl Positioned for File {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        files::read_exact_at(self, buffer, offset)
+    }
+}
+
+impl Positioned for Image {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.segment_len())
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        self.read_exact_at(buffer, offset)
+    }
+}
+
+/// Returns whether an error opening a segment means that its start or index is damaged, so that the copy of its
+/// index may help. A newer version is no damage, and errors such as too many open files say nothing about the data.
+pub(crate) fn is_damage(error: &StorageError) -> bool {
+    match error {
+        StorageError::Damaged { .. } => true,
+        StorageError::Io { source, .. } => is_unreadable(source),
+        _ => false,
+    }
+}
+
+/// Reads the index of a segment.
 fn read_index(
     path: &Path,
-    file: &File,
+    file: &impl Positioned,
     share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-) -> Result<(Vec<SeriesEntry>, u64), StorageError> {
+) -> Result<Index, StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);
 
-    let len = file.metadata().map_err(read_error)?.len();
+    let len = file.len().map_err(read_error)?;
     let too_short = || damaged("file is too short to be a segment");
     if len < HEADER_BYTES as u64 {
         return Err(too_short());
     }
     let mut start = [0; HEADER_BYTES];
-    files::read_exact_at(file, &mut start, 0).map_err(read_error)?;
+    file.read_at(&mut start, 0).map_err(read_error)?;
     let versions = [VERSION_1, index_v2::VERSION];
-    let series = if format::check_header(path, start, MAGIC, &versions)? == VERSION_1 {
+    let (series, parts) = if format::check_header(path, start, MAGIC, &versions)? == VERSION_1 {
         read_index_v1(path, file, len, share)?
     } else {
         if len < index_v2::HEADER_BYTES as u64 {
             return Err(too_short());
         }
         let mut header = [0; index_v2::HEADER_BYTES];
-        files::read_exact_at(file, &mut header, 0).map_err(read_error)?;
+        file.read_at(&mut header, 0).map_err(read_error)?;
         let header = Header::decode(&header, len).map_err(damaged)?;
         let sections = read_bytes(path, file, header.blocks_end(), len)?;
-        index_v2::decode(&header, &sections, share).map_err(damaged)?
+        let series = index_v2::decode(&header, &sections, share).map_err(damaged)?;
+        (series, (index_v2::HEADER_BYTES as u64, header.blocks_end()))
     };
-    Ok((series, len))
+    Ok(Index {
+        series,
+        file_bytes: len,
+        parts,
+    })
 }
 
-/// Returns the index of a segment of version 1, whose file has this length.
+/// Returns the index of a segment of version 1, whose file has this length, and where its parts are.
 fn read_index_v1(
     path: &Path,
-    file: &File,
+    file: &impl Positioned,
     len: u64,
     share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-) -> Result<Vec<SeriesEntry>, StorageError> {
+) -> Result<(Vec<SeriesEntry>, (u64, u64)), StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);
 
@@ -541,7 +710,7 @@ fn read_index_v1(
     let index_end = HEADER_BYTES as u64 + body_len;
 
     let mut found = [0; FOOTER_BYTES];
-    files::read_exact_at(file, &mut found, index_end).map_err(read_error)?;
+    file.read_at(&mut found, index_end).map_err(read_error)?;
     if found[12..] != END_MAGIC {
         return Err(damaged("file does not end with a segment footer"));
     }
@@ -559,7 +728,8 @@ fn read_index_v1(
     if footer(&index) != Some(found) {
         return Err(damaged("index checksum mismatch"));
     }
-    index::decode(&index, index_start, share).map_err(damaged)
+    let series = index::decode(&index, index_start, share).map_err(damaged)?;
+    Ok((series, (HEADER_BYTES as u64, index_start)))
 }
 
 pub fn open_file(path: &Path) -> Result<File, StorageError> {
@@ -567,11 +737,17 @@ pub fn open_file(path: &Path) -> Result<File, StorageError> {
 }
 
 /// Reads part of a file. The range must lie within the file, which bounds the allocation.
-fn read_bytes(path: &Path, file: &File, start: u64, end: u64) -> Result<Vec<u8>, StorageError> {
+fn read_bytes(
+    path: &Path,
+    file: &impl Positioned,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, StorageError> {
     let len = usize::try_from(end - start)
         .map_err(|_| StorageError::damaged(path, "a part is too large for this platform"))?;
     let mut bytes = vec![0; len];
-    files::read_exact_at(file, &mut bytes, start).map_err(|error| StorageError::io(path, error))?;
+    file.read_at(&mut bytes, start)
+        .map_err(|error| StorageError::io(path, error))?;
     Ok(bytes)
 }
 

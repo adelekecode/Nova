@@ -30,11 +30,14 @@ import { isImporting, stopAll } from "../import/jobs.ts";
 import { NewDatabaseDialog } from "./new-database.tsx";
 import { Palette } from "./palette.tsx";
 import { RunningImports } from "./running-imports.tsx";
+import { TourButton, TourGuide } from "../ui/tour.tsx";
+import { useSession } from "../lib/session.tsx";
 
 export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
   ["explore", "Explore", "explore"],
   ["dashboards", "Dashboards", "dashboards"],
+  ["alerts", "Alerts", "bell"],
   ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],
@@ -79,147 +82,161 @@ export function Shell({ user }: { user: User }) {
   };
 
   return (
-    <div className="min-h-svh lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
-      <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
-        <Link
-          to="/app"
-          aria-label="All databases"
-          className="justify-self-start rounded-md lg:px-2"
-        >
-          <span className="max-lg:hidden">
-            <Wordmark />
-          </span>
-          <span className="lg:hidden">
-            <Logo size={20} />
-          </span>
-        </Link>
-        <div className="min-w-0 lg:col-span-full lg:row-start-2">
-          <Menu
-            label="Choose a database"
-            button={
-              <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
-                <span
-                  className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
-                />
-                <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-                  {current?.name ?? "All databases"}
-                </span>
-                <Icon name="down" size={16} className="shrink-0 text-faint" />
-              </span>
-            }
+    <TourGuide>
+      <div className="min-h-svh lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
+        <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
+          <Link
+            to="/app"
+            aria-label="All databases"
+            className="justify-self-start rounded-md lg:px-2"
           >
-            <div className="w-64 max-w-[70vw]">
-              {databases.data?.map((database) => (
-                <Link
-                  key={database.id}
-                  to={`/app/${database.id}`}
-                  aria-current={database.id === id || undefined}
-                  className={menuItem}
-                >
-                  <span className="min-w-0 flex-1 truncate">
-                    {database.name}
+            <span className="max-lg:hidden">
+              <Wordmark />
+            </span>
+            <span className="lg:hidden">
+              <Logo size={20} />
+            </span>
+          </Link>
+          <div className="min-w-0 lg:col-span-full lg:row-start-2">
+            <Menu
+              label="Choose a database"
+              button={
+                <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
+                  <span
+                    className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
+                  />
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold">
+                    {current?.name ?? "All databases"}
                   </span>
-                  {database.id === id && (
-                    <Icon
-                      name="check"
-                      size={16}
-                      className="shrink-0 text-accent"
-                    />
-                  )}
+                  <Icon name="down" size={16} className="shrink-0 text-faint" />
+                </span>
+              }
+            >
+              <div className="w-64 max-w-[70vw]">
+                {databases.data?.map((database) => (
+                  <Link
+                    key={database.id}
+                    to={`/app/${database.id}`}
+                    aria-current={database.id === id || undefined}
+                    className={menuItem}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {database.name}
+                    </span>
+                    {database.id === id && (
+                      <Icon
+                        name="check"
+                        size={16}
+                        className="shrink-0 text-accent"
+                      />
+                    )}
+                  </Link>
+                ))}
+                {Boolean(databases.data?.length) && (
+                  <div className="my-1 border-t border-line" />
+                )}
+                <Link to="/app" className={menuItem}>
+                  All databases
                 </Link>
+                <button type="button" className={menuItem} onClick={openNew}>
+                  <Icon name="plus" size={16} />
+                  New database
+                </button>
+              </div>
+            </Menu>
+          </div>
+          <div className="flex items-center lg:col-start-2 lg:row-start-1">
+            <IconButton
+              icon="search"
+              label={`Search and jump (${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "}K)`}
+              onClick={() => setPaletteOpen(true)}
+            />
+            <span className="lg:hidden">
+              <Account
+                user={user}
+                theme={theme}
+                toggleTheme={toggleTheme}
+                signOut={signOut}
+                side="below"
+              />
+            </span>
+          </div>
+
+          <nav
+            aria-label="Database"
+            className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0"
+          >
+            {id &&
+              current &&
+              PAGES.map(([path, name, icon]) => (
+                <NavLink
+                  key={path}
+                  end={!path}
+                  to={`/app/${id}${path && `/${path}`}`}
+                  className={({ isActive }) =>
+                    `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`
+                  }
+                >
+                  <Icon name={icon} className="shrink-0 max-sm:hidden" />
+                  {name}
+                </NavLink>
               ))}
-              {Boolean(databases.data?.length) && (
-                <div className="my-1 border-t border-line" />
-              )}
-              <Link to="/app" className={menuItem}>
-                All databases
-              </Link>
-              <button type="button" className={menuItem} onClick={openNew}>
-                <Icon name="plus" size={16} />
-                New database
-              </button>
-            </div>
-          </Menu>
-        </div>
-        <div className="flex items-center lg:col-start-2 lg:row-start-1">
-          <IconButton
-            icon="search"
-            label={`Search and jump (${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "}K)`}
-            onClick={() => setPaletteOpen(true)}
-          />
-          <span className="lg:hidden">
+          </nav>
+
+          <RunningImports current={id} />
+
+          <div className="col-span-full -mx-3 hidden border-t border-line p-3 lg:row-start-5 lg:block">
+            <TourButton className={`${menuItem} text-muted`} />
+            <Link to="/docs" className={`${menuItem} text-muted`}>
+              <Icon name="book" />
+              Docs
+            </Link>
             <Account
               user={user}
               theme={theme}
               toggleTheme={toggleTheme}
               signOut={signOut}
-              side="below"
+              side="above"
             />
-          </span>
-        </div>
-
-        <nav
-          aria-label="Database"
-          className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0"
-        >
-          {id &&
-            current &&
-            PAGES.map(([path, name, icon]) => (
-              <NavLink
-                key={path}
-                end={!path}
-                to={`/app/${id}${path && `/${path}`}`}
-                className={({ isActive }) =>
-                  `flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-semibold transition-colors max-lg:flex-1 max-lg:justify-center lg:px-2.5 lg:text-sm ${isActive ? "bg-accent-soft text-accent" : "text-muted hover:bg-sunken hover:text-ink"}`
-                }
-              >
-                <Icon name={icon} className="shrink-0 max-sm:hidden" />
-                {name}
-              </NavLink>
-            ))}
-        </nav>
-
-        <RunningImports current={id} />
-
-        <div className="col-span-full -mx-3 hidden border-t border-line p-3 lg:row-start-5 lg:block">
-          <Link to="/docs" className={`${menuItem} text-muted`}>
-            <Icon name="book" />
-            Docs
-          </Link>
-          <Account
-            user={user}
-            theme={theme}
-            toggleTheme={toggleTheme}
-            signOut={signOut}
-            side="above"
-          />
-        </div>
-      </aside>
-
-      <main className="min-w-0">
-        {Boolean(databases.error) && databases.data && (
-          <div className="px-5 pt-5 sm:px-8">
-            <Problem>
-              {messageOf(databases.error)} What you see may be old.
-            </Problem>
           </div>
-        )}
-        <Outlet context={{ databases, openNew } satisfies ShellContext} />
-      </main>
-      <NewDatabaseDialog
-        isOpen={isNewOpen}
-        onClose={() => setNewOpen(false)}
-        onCreated={databases.reload}
-      />
-      <Palette
-        isOpen={isPaletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        databases={databases.data ?? []}
-        current={current}
-        openNew={openNew}
-        toggleTheme={toggleTheme}
-      />
-    </div>
+        </aside>
+
+        <main className="min-w-0">
+          {Boolean(databases.error) && databases.data && (
+            <div className="px-5 pt-5 sm:px-8">
+              <Problem>
+                {messageOf(databases.error)} What you see may be old.
+              </Problem>
+            </div>
+          )}
+          <Outlet context={{ databases, openNew } satisfies ShellContext} />
+        </main>
+        <NewDatabaseDialog
+          isOpen={isNewOpen}
+          onClose={() => setNewOpen(false)}
+          onCreated={databases.reload}
+        />
+        <Palette
+          isOpen={isPaletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          databases={databases.data ?? []}
+          current={current}
+          openNew={openNew}
+          toggleTheme={toggleTheme}
+        />
+      </div>
+    </TourGuide>
+  );
+}
+
+/** Which plan somebody has, small, beside their name. */
+function PlanBadge() {
+  const plan = useSession().data?.plan;
+  if (!plan) return null;
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-wide uppercase ${plan === "pro" ? "bg-accent text-ground" : "bg-sunken text-muted"}`}>
+      {plan}
+    </span>
   );
 }
 
@@ -271,10 +288,20 @@ function Account({
       <div className="px-2.5 py-2 text-[13px] text-muted">
         Signed in as <b className="font-semibold text-ink">{user.login}</b>
       </div>
+      <Link to="/app/account" className={menuItem}>
+        <Icon name="settings" />
+        Account
+      </Link>
+      <Link to="/app/billing" className={menuItem}>
+        <Icon name="key" />
+        <span className="flex-1">Plan and billing</span>
+        <PlanBadge />
+      </Link>
       <button type="button" className={menuItem} onClick={toggleTheme}>
         <Icon name={theme === "dark" ? "sun" : "moon"} />
         {theme === "dark" ? "Light colors" : "Dark colors"}
       </button>
+      {side === "below" && <TourButton className={menuItem} />}
       {side === "below" && (
         <Link to="/docs" className={menuItem}>
           <Icon name="book" />

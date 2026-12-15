@@ -1,0 +1,112 @@
+# The console on a VPS
+
+One machine runs the console's server and every Nova database. Postgres, which only holds accounts, keys, and
+dashboards, stays on Railway. The server keeps keys and sign-ins in memory, so a request never waits for Postgres.
+
+```text
+Browser ──► Cloudflare (HTTPS) ──► Caddy ──► server ──► Nova, one for each database
+                                     VPS: all on one machine          │
+                                                                     └──► Postgres on Railway, encrypted
+```
+
+- **Cloudflare** gives visitors HTTPS and hides the VPS. Caddy turns away everybody else, so nobody can go around it.
+- **Caddy** passes requests to the server. Its certificate comes from Cloudflare, so nothing asks Let's Encrypt.
+- **GitHub** builds the server for every change on `dev`, signs in to the VPS with its password, sends the server
+  there, and starts it.
+
+## Setting it up
+
+These steps need your accounts, so you do them. Nothing here is secret but the files that the steps say are.
+
+### 1. Cloudflare
+
+1. Buy a domain at Cloudflare: **Domain Registration > Register Domains**. It then uses Cloudflare already.
+2. **DNS > Records > Add record**: type `A`, name `api`, the IPv4 address of the VPS, **Proxied** on. Add no `AAAA`
+   record, because Caddy only knows Cloudflare's visitors by their IPv4 address.
+3. **SSL/TLS > Overview**: choose **Full (strict)**.
+4. **SSL/TLS > Origin Server > Create Certificate**, for `api.` and your domain. Keep the two texts it shows, for
+   step 2.3. The private key is secret, and Cloudflare shows it only once.
+
+### 2. The VPS
+
+It needs Docker with the compose plugin. Signed in as the user that GitHub will use:
+
+1. The folder: `mkdir -p /srv/nova-console/caddy`. If that user isn't root, it has to be in the `docker` group, and
+   own the folder.
+2. Copy [`.env.example`](.env.example) to `/srv/nova-console/.env`, and fill it in. Then
+   `chmod 600 /srv/nova-console/.env`.
+3. Save the certificate as `/srv/nova-console/caddy/origin.pem` and the key as `/srv/nova-console/caddy/origin.key`,
+   then `chmod 600 /srv/nova-console/caddy/origin.key`.
+
+If something on the VPS uses port 443 already, set `PUBLIC_PORT=8443` in `.env`, and in Cloudflare add **Rules >
+Origin Rules** that send `api.` and your domain to port 8443.
+
+### 3. GitHub
+
+In the repository: **Settings > Secrets and variables > Actions > New repository secret**.
+
+| Secret | What |
+| --- | --- |
+| `VPS_HOST` | The IPv4 address of the VPS |
+| `VPS_USER` | The user that signs in, such as `root` |
+| `VPS_PASSWORD` | Its password |
+| `VPS_KNOWN_HOSTS` | What `ssh-keyscan <address>` prints. Check that it matches what the VPS shows with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. |
+| `VPS_PORT` | Only if SSH doesn't use port 22 |
+| `VPS_FOLDER` | Only if it isn't `/srv/nova-console` |
+
+Then **Actions > Console > Run workflow** on `dev`. The first build takes about 15 minutes, later ones a few. Once
+it's done, `https://api.<your domain>/health` answers `ok`.
+
+### 4. Moving over
+
+1. At Cloudflare Pages, set `SERVER_URL` to `https://api.<your domain>`, and deploy the website again. It is built
+   into the website, which shows it to programs as the address of the API.
+2. Nothing changes at GitHub's sign-in app: people still sign in through the website.
+3. At Railway, delete the server's service, and keep Postgres. Otherwise both servers would run the same databases.
+4. Set up the backups, below.
+
+The databases on Railway lost their points with each deploy, as Railway kept no volume. Their names, keys, and
+dashboards are in Postgres, so they are all there on the VPS, empty, and imports go to the VPS from then on.
+
+## Backups
+
+Every night at `BACKUP_HOUR` (UTC), the server backs up each database to the R2 bucket `nova-backups`, one after the
+other. A database stops for the seconds it takes to copy its folder, so that the copy is whole, and starts again. The
+copy is then compressed and encrypted on the VPS, and sent as `backups/<database id>/<date>.nbk`.
+
+- **Encrypted with `BACKUP_KEY`.** Cloudflare, or anybody with the R2 token, only sees unreadable files. Without the
+  key, no backup can be read, so keep it in your password manager too.
+- **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
+  the VPS. A server that was broken into can't take the backups with it.
+- **Deleted after 8 days.** Another rule of the bucket does that, so there are always the last 7 or 8 nights.
+
+The bucket and both rules exist already. What is left:
+
+1. In Cloudflare: **R2 > Manage API tokens > Create Account API token**. Permission **Object Read & Write**, for the
+   bucket `nova-backups` only. Put its **Access Key ID** and **Secret Access Key** into `BACKUP_ACCESS_KEY_ID` and
+   `BACKUP_SECRET_ACCESS_KEY`.
+2. The other `BACKUP_` settings are in `nova-console/deploy/.env` on the computer where this was set up. Copy that file
+   to the VPS, as step 2.2 says.
+
+`docker compose logs server | grep backed` shows each night's backups. To try it right away, set `BACKUP_HOUR` to the
+next hour and run `sh update.sh`.
+
+### Restoring a database
+
+The name of each backup is in the bucket, under **R2 > nova-backups > Objects**. In `/srv/nova-console`:
+
+```bash
+docker compose stop server
+docker compose run --rm server nova-console restore <database id> <date, such as 2026-12-15T03-00-00Z>
+docker compose start server
+```
+
+The database as it was stays next to it, in the volume, as `<database id>.before-<date>`. Delete it once the restored one
+is right.
+
+## Every day
+
+- Every change on `dev` that touches the server or Nova deploys itself. Changes of the website deploy at Cloudflare.
+- Starting the new server stops the databases for a few seconds, and they write everything to disk first.
+- `docker compose logs -f server` in `/srv/nova-console` shows what happens. `sh update.sh` starts everything again.
+- The volume `nova-console_databases` holds every database. Don't delete it.

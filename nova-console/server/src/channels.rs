@@ -1,0 +1,540 @@
+//! Where alerts are sent: a Discord or Slack channel, or any HTTPS address.
+//!
+//! Discord and Slack get a message that reads well there. A webhook gets JSON, signed like Bachs signs its own:
+//! `X-Nova-Signature: t=<seconds>,v1=<hex>`, where the hex is HMAC-SHA256 with the channel's secret over
+//! `<seconds>.<body>`.
+//!
+//! A webhook can name any address, so it could point at the console's own network. Its address is looked up before
+//! each message, refused unless every address it has is on the public internet, and then used as it was found, so
+//! that a second lookup can't answer differently. Redirects aren't followed.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use tracing::warn;
+use url::Url;
+use uuid::Uuid;
+
+use crate::{
+    App,
+    alerts::{Condition, Reading, number},
+    auth::User,
+    databases::check_name,
+    error::{ApiError, ApiResult, Body},
+    secret, time,
+    together::together,
+};
+
+const MOST: i64 = 10;
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Channels told at the same time about one change.
+const AT_ONCE: usize = 4;
+const RED: u32 = 0x00e5_484d;
+const GREEN: u32 = 0x0030_a46c;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Discord,
+    Slack,
+    Webhook,
+}
+
+impl Kind {
+    fn parse(word: &str) -> Option<Self> {
+        serde_json::from_value(Value::String(word.to_owned())).ok()
+    }
+}
+
+/// A series that fired or resolved.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub series: String,
+    /// Missing for a series that stopped answering.
+    pub value: Option<f64>,
+    pub is_firing: bool,
+}
+
+impl Change {
+    pub fn new(reading: &Reading, is_firing: bool) -> Self {
+        Self {
+            series: reading.series.clone(),
+            value: Some(reading.value),
+            is_firing,
+        }
+    }
+}
+
+/// What a rule tells its channels after one check.
+pub struct Notice {
+    pub alert: Uuid,
+    pub name: String,
+    pub sentence: String,
+    pub condition: Condition,
+    pub database: Uuid,
+    pub database_name: String,
+    pub changes: Vec<Change>,
+    /// Series named in a message. The rest are counted.
+    pub named: usize,
+}
+
+pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Value>> {
+    let client = app.postgres.get().await?;
+    let rows = client
+        .query(
+            "SELECT id, kind, name, url, secret FROM channels WHERE user_id = $1 ORDER BY created_at",
+            &[&user.id],
+        )
+        .await?;
+    let channels = rows.iter().map(|row| {
+        let kind: String = row.get(1);
+        let url: String = row.get(3);
+        json!({
+            "id": row.get::<_, Uuid>(0),
+            "kind": kind,
+            "name": row.get::<_, String>(2),
+            // The address of a Discord or Slack webhook is a secret too. Only where it goes is shown.
+            "where": Url::parse(&url).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default(),
+            "secret": (kind == "webhook").then(|| row.get::<_, String>(4)),
+        })
+    });
+    Ok(Json(Value::Array(channels.collect())))
+}
+
+#[derive(Deserialize)]
+pub struct NewChannel {
+    kind: Kind,
+    name: String,
+    url: String,
+}
+
+pub async fn create(
+    State(app): State<Arc<App>>,
+    user: User,
+    Body(new): Body<NewChannel>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let name = check_name(&new.name)?;
+    let url = check_url(new.kind, &new.url)?;
+    let secret = secret::random()?;
+    let client = app.postgres.get().await?;
+    let row = client
+        .query_opt(
+            "INSERT INTO channels (user_id, kind, name, url, secret)
+             SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text
+             WHERE (SELECT count(*) FROM channels WHERE user_id = $1) < $6
+             RETURNING id",
+            &[
+                &user.id,
+                &kind_word(new.kind),
+                &name,
+                &url.as_str(),
+                &secret,
+                &MOST,
+            ],
+        )
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "TOO_MANY",
+                format!("An account has {MOST} channels at most."),
+            )
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "id": row.get::<_, Uuid>(0) })),
+    ))
+}
+
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    let deleted = transaction
+        .execute(
+            "DELETE FROM channels WHERE id = $1 AND user_id = $2",
+            &[&id, &user.id],
+        )
+        .await?;
+    if deleted == 0 {
+        return Err(ApiError::not_found());
+    }
+    // Rules stop naming it, so that they can be saved again.
+    transaction
+        .execute(
+            "UPDATE alerts SET channel_ids = array_remove(channel_ids, $1) WHERE $1 = ANY(channel_ids)",
+            &[&id],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sends a message that says it is a test, and answers what the receiver said if it refused.
+pub async fn test(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let client = app.postgres.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT kind, url, secret FROM channels WHERE id = $1 AND user_id = $2",
+            &[&id, &user.id],
+        )
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    drop(client);
+    let kind = Kind::parse(row.get(0)).ok_or_else(ApiError::not_found)?;
+    let (url, secret): (String, String) = (row.get(1), row.get(2));
+    let link = format!("{}/app", app.config.web_origin());
+    let body = match kind {
+        Kind::Discord => json!({
+            "username": "Nova",
+            "embeds": [{
+                "title": "Alerts from Nova arrive here",
+                "description": "This is a test. When an alert fires or resolves, it is told in this channel.",
+                "color": GREEN,
+                "url": link,
+            }],
+        }),
+        Kind::Slack => json!({
+            "text": format!("*Alerts from Nova arrive here*\nThis is a test. When an alert fires or resolves, it is told in this channel. <{link}|Open Nova>"),
+        }),
+        Kind::Webhook => json!({ "type": "test", "at": time::now(), "url": link }),
+    };
+    send(&app, kind, &url, &secret, &body)
+        .await
+        .map_err(|problem| ApiError::invalid(format!("The message wasn't accepted: {problem}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Tells each channel of a rule what changed. A channel that fails is noted, and the others are still told.
+pub async fn notify(app: &Arc<App>, owner: Uuid, ids: &[Uuid], notice: &Notice) {
+    let rows = async {
+        let client = app.postgres.get().await?;
+        let rows = client
+            .query(
+                "SELECT kind, url, secret FROM channels WHERE user_id = $1 AND id = ANY($2)",
+                &[&owner, &ids],
+            )
+            .await?;
+        anyhow::Ok(rows)
+    };
+    let rows = match rows.await {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(
+                error = format!("{error:#}"),
+                "an alert's channels couldn't be read"
+            );
+            return;
+        }
+    };
+    let link = format!("{}/app/{}/alerts", app.config.web_origin(), notice.database);
+    let sends = rows.iter().filter_map(|row| {
+        let kind = Kind::parse(row.get(0))?;
+        let (url, secret): (String, String) = (row.get(1), row.get(2));
+        let body = message(kind, notice, &link);
+        Some(async move {
+            if let Err(problem) = send(app, kind, &url, &secret, &body).await {
+                warn!(alert = %notice.alert, ?kind, problem, "an alert wasn't delivered");
+            }
+        })
+    });
+    together(AT_ONCE, sends.collect()).await;
+}
+
+fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
+    let fired = notice
+        .changes
+        .iter()
+        .filter(|change| change.is_firing)
+        .count();
+    let resolved = notice.changes.len() - fired;
+    let headline = match (fired, resolved) {
+        (_, 0) => format!("🔴 {} is firing", notice.name),
+        (0, _) => format!("✅ {} resolved", notice.name),
+        _ => format!("🔴 {}: {fired} firing, {resolved} resolved", notice.name),
+    };
+    let lines: Vec<String> = notice
+        .changes
+        .iter()
+        .take(notice.named)
+        .map(|change| {
+            let state = if change.is_firing {
+                "firing"
+            } else {
+                "resolved"
+            };
+            format!(
+                "{} · {} · {state}",
+                change.series,
+                shown(notice.condition, change.value)
+            )
+        })
+        .collect();
+    let more = notice.changes.len().saturating_sub(notice.named);
+    let mut text = lines.join("\n");
+    if more > 0 {
+        text.push_str(&format!("\nand {more} more"));
+    }
+    match kind {
+        Kind::Discord => json!({
+            "username": "Nova",
+            "embeds": [{
+                "title": headline,
+                "url": link,
+                "description": format!("When {}.\n```\n{text}\n```", notice.sentence),
+                "color": if fired > 0 { RED } else { GREEN },
+                "footer": { "text": notice.database_name },
+                "timestamp": iso(time::now()),
+            }],
+        }),
+        Kind::Slack => json!({
+            "text": format!("*{headline}*\nWhen {}.\n```{text}```\n{} · <{link}|Open in Nova>", notice.sentence, notice.database_name),
+        }),
+        Kind::Webhook => json!({
+            "type": if fired > 0 { "alert.fired" } else { "alert.resolved" },
+            "alert": { "id": notice.alert, "name": notice.name, "condition": notice.sentence },
+            "database": { "id": notice.database, "name": notice.database_name },
+            "changes": notice.changes.iter().map(|change| json!({
+                "series": change.series,
+                "value": change.value,
+                "state": if change.is_firing { "firing" } else { "resolved" },
+            })).collect::<Vec<_>>(),
+            "at": time::now(),
+            "url": link,
+        }),
+    }
+}
+
+/// A value as a message shows it. For a series that stopped, how long ago.
+fn shown(condition: Condition, value: Option<f64>) -> String {
+    match (condition, value) {
+        (_, None) => "no answer".to_owned(),
+        (Condition::Missing, Some(ms)) => format!("silent for {} min", (ms / 60_000.0).round()),
+        (_, Some(value)) => number(value),
+    }
+}
+
+async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> Result<(), String> {
+    let url = Url::parse(url).map_err(|_| "the address is invalid".to_owned())?;
+    let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
+    let request = match kind {
+        Kind::Discord | Kind::Slack => app.http.post(url.as_str()),
+        Kind::Webhook => {
+            let client = pinned(&url).await?;
+            let seconds = time::now() / 1000;
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+                .map_err(|error| error.to_string())?;
+            mac.update(format!("{seconds}.").as_bytes());
+            mac.update(&bytes);
+            let signature: String = mac
+                .finalize()
+                .into_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            client
+                .post(url.as_str())
+                .header("x-nova-signature", format!("t={seconds},v1={signature}"))
+        }
+    };
+    let answer = request
+        .header("content-type", "application/json")
+        .timeout(TIMEOUT)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let status = answer.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("it answered {status}"))
+    }
+}
+
+/// A client that only reaches the public addresses the webhook's name has now.
+async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
+    let host = url.host_str().ok_or("the address has no host")?.to_owned();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| format!("{host} wasn't found"))?
+        .collect();
+    if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
+        return Err(format!("{host} isn't on the public internet"));
+    }
+    reqwest::Client::builder()
+        .user_agent("nova-console")
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &found)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || a == 0
+                || a >= 224
+                // Shared addresses of providers, such as 100.64.0.0/10.
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn check_url(kind: Kind, text: &str) -> ApiResult<Url> {
+    let url = Url::parse(text.trim()).map_err(|_| ApiError::invalid("That isn't an address."))?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::invalid("The address has to start with https://."));
+    }
+    let host = url.host_str().unwrap_or_default();
+    let path = url.path();
+    let is_right = match kind {
+        Kind::Discord => {
+            [
+                "discord.com",
+                "discordapp.com",
+                "ptb.discord.com",
+                "canary.discord.com",
+            ]
+            .contains(&host)
+                && path.starts_with("/api/webhooks/")
+        }
+        Kind::Slack => {
+            host == "hooks.slack.com"
+                && (path.starts_with("/services/") || path.starts_with("/triggers/"))
+        }
+        Kind::Webhook => match url.host() {
+            Some(url::Host::Ipv4(ip)) => is_public(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => is_public(IpAddr::V6(ip)),
+            Some(url::Host::Domain(domain)) => {
+                domain.contains('.')
+                    && !domain.ends_with(".internal")
+                    && !domain.ends_with(".local")
+            }
+            None => false,
+        },
+    };
+    if !is_right {
+        return Err(ApiError::invalid(match kind {
+            Kind::Discord => {
+                "A Discord webhook starts with https://discord.com/api/webhooks/. Copy it from the channel's settings, under Integrations."
+            }
+            Kind::Slack => "A Slack webhook starts with https://hooks.slack.com/services/.",
+            Kind::Webhook => "The address has to be on the public internet.",
+        }));
+    }
+    Ok(url)
+}
+
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Discord => "discord",
+        Kind::Slack => "slack",
+        Kind::Webhook => "webhook",
+    }
+}
+
+/// Year-month-dayThour:minute:secondZ, as Discord wants a time.
+pub fn iso(ms: i64) -> String {
+    let seconds = ms.div_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    // Days since 1970 to a date, by Howard Hinnant's method.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_are_reached() {
+        for private in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "100.100.1.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_checked_for_their_kind() {
+        assert!(check_url(Kind::Discord, "https://discord.com/api/webhooks/1/abc").is_ok());
+        assert!(check_url(Kind::Discord, "https://evil.example/api/webhooks/1").is_err());
+        assert!(check_url(Kind::Slack, "https://hooks.slack.com/services/T/B/x").is_ok());
+        assert!(check_url(Kind::Webhook, "https://example.com/hook").is_ok());
+        assert!(check_url(Kind::Webhook, "http://example.com/hook").is_err());
+        assert!(check_url(Kind::Webhook, "https://10.0.0.1/hook").is_err());
+        assert!(check_url(Kind::Webhook, "https://localhost/hook").is_err());
+        assert!(check_url(Kind::Webhook, "https://postgres.railway.internal/hook").is_err());
+    }
+
+    #[test]
+    fn times_are_written_for_discord() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso(1_797_350_400_000), "2026-12-15T16:00:00Z");
+    }
+}

@@ -543,7 +543,14 @@ impl Services {
 async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((stream, peer)) => {
+                // Answers leave as soon as they are written. Otherwise, one written while the one before isn't
+                // acknowledged waits for that, which a client sending many commands at once delays by up to 40 ms.
+                if let Err(error) = stream.set_nodelay(true) {
+                    warn!(%peer, %error, "answers to this connection may be delayed");
+                }
+                return (stream, peer);
+            }
             Err(error) => {
                 warn!(%error, "failed to accept a connection");
                 sleep(ACCEPT_RETRY).await;
@@ -664,5 +671,20 @@ fn log_connection_result(connection: Result<(SocketAddr, anyhow::Result<()>), ta
         Ok((_, Ok(()))) => {}
         Ok((peer, Err(error))) => warn!(%peer, %error, "connection failed"),
         Err(error) => warn!(%error, "connection task failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn answers_leave_without_waiting_for_the_one_before() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = super::accept(&listener).await;
+        assert!(stream.nodelay().unwrap());
     }
 }

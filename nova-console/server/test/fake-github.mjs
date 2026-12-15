@@ -42,6 +42,18 @@ export function fakeGithub(port, { clientId = "test-id", clientSecret = "test-se
       tokens.set(token, found.account);
       return send(200, { access_token: token, token_type: "bearer" });
     }
+    // Taking back an app's access, as a deleted account does. GitHub checks the app with its own keys.
+    if (request.method === "DELETE" && url.pathname === `/applications/${clientId}/grant`) {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const keys = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+      if (request.headers.authorization !== `Basic ${keys}`) return send(401, {});
+      const { access_token } = JSON.parse(body || "{}");
+      if (!tokens.has(access_token)) return send(404, {});
+      server.revoked.push(tokens.get(access_token));
+      tokens.delete(access_token);
+      return response.writeHead(204).end();
+    }
     const account = accounts[tokens.get(request.headers.authorization?.replace("Bearer ", ""))];
     if (!account) return send(401, {});
     const { email, ...profile } = account;
@@ -50,5 +62,7 @@ export function fakeGithub(port, { clientId = "test-id", clientSecret = "test-se
     send(404, {});
   });
   server.next = 1;
+  /** Accounts whose access was taken back, for tests. */
+  server.revoked = [];
   return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve(server)));
 }
