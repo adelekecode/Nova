@@ -24,6 +24,7 @@ mod tls;
 #[cfg(not(feature = "tls"))]
 #[path = "without_tls.rs"]
 mod tls;
+mod users;
 mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -51,6 +52,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{info, warn};
+pub use users::{Right, Users, describe_user};
 use writer::WriteQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -259,10 +261,11 @@ pub async fn serve_monitored(
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    serve(listener.into(), engine, limits, password, monitor, shutdown).await
+    let users = Users::new(password);
+    serve(listener.into(), engine, limits, &users, monitor, shutdown).await
 }
 
-/// Does the same as [`serve_monitored`], and also accepts connections at all addresses that are given.
+/// Does the same as [`serve_monitored`], but with several users, and at all addresses that are given.
 ///
 /// # Errors
 ///
@@ -272,7 +275,7 @@ pub async fn serve(
     addresses: Addresses,
     engine: SharedEngine,
     limits: ServerLimits,
-    password: Option<&Password>,
+    users: &Users,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -294,7 +297,11 @@ pub async fn serve(
         .map(|http| http::Http::new(http.max_body_bytes, http.allow_any_host));
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let logins = password.map(Logins::new).transpose()?.map(Arc::new);
+    let logins = if users.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Logins::new(users)?))
+    };
     let slots = Slots::new(
         limits.max_connections,
         limits.client_idle_timeout,

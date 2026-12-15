@@ -223,8 +223,9 @@ AUTH 3f1c...
 OK
 ```
 
-Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The only user is
-`default`, who doesn't have to be named. The answer to a wrong password takes a second, and the third ends the connection.
+Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The user
+`default` doesn't have to be named. [Others](OPERATIONS.md#users) do, as in `AUTH grafana 3f1c...`, and may be allowed to send
+only some commands. The rest is refused with `NOPERM`. The answer to a wrong password takes a second, and the third ends the connection.
 A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
 
 ## Formats and limits
@@ -311,6 +312,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
+| `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
@@ -411,6 +413,9 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 ```bash
 NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 ```
+
+If the server [has several users](OPERATIONS.md#users), name yours with `--user` or `NOVA_USER`. Otherwise, the password is
+that of `default`.
 
 - There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
   line and the shell saves it.

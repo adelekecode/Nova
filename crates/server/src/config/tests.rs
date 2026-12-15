@@ -117,6 +117,7 @@ fn defaults_stay_the_same() {
         http_listen: None,
         http_max_body_bytes: 4_194_304,
         password_file: None,
+        users_file: None,
         allow_without_password: false,
         tls_listen: None,
         tls_cert_file: None,

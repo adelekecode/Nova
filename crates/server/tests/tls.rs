@@ -11,7 +11,9 @@ use std::{
 };
 
 use nova_engine::Engine;
-use nova_server::{Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, serve};
+use nova_server::{
+    Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, Users, serve,
+};
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -87,6 +89,7 @@ impl Server {
             allow_any_host: false,
         });
         let password = password.map(|password| Password::new(password.to_owned()).unwrap());
+        let users = Users::new(password.as_ref());
         let monitor = Arc::new(Monitor::default());
         let (stop, stopped) = oneshot::channel();
         let http_address = http.is_some().then_some(http_address);
@@ -101,16 +104,9 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            serve(
-                addresses,
-                shared,
-                limits,
-                password.as_ref(),
-                observer,
-                until,
-            )
-            .await
-            .unwrap();
+            serve(addresses, shared, limits, &users, observer, until)
+                .await
+                .unwrap();
         });
         Self {
             plain: plain_address,

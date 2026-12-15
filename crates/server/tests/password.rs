@@ -116,6 +116,85 @@ fn makes_a_password_that_it_accepts() {
     assert_eq!(client.ask(&format!("AUTH {password}")), "OK\n");
 }
 
+/// What the program prints for users can be put into the file as it is.
+#[test]
+fn makes_users_that_it_accepts() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let mut passwords = Vec::new();
+    let mut entries = String::new();
+    for (user, rights) in [("sensor.1", "write"), ("grafana", "read,admin")] {
+        let output = run(
+            &data,
+            &[],
+            &["password", "--user", user, "--rights", rights],
+        );
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let password = text.lines().nth(1).unwrap().strip_prefix("# ").unwrap();
+        passwords.push(password.to_owned());
+        entries += &text;
+    }
+    let file = directory.path().join("users.toml");
+    fs::write(&file, entries).unwrap();
+    for wrong in [
+        &["password", "--user", "a b", "--rights", "read"][..],
+        &["password", "--user", "ann", "--rights", "all"],
+        &["password", "--user", "ann"],
+        &["password", "--rights", "read"],
+    ] {
+        assert!(!run(&data, &[], wrong).status.success(), "{wrong:?}");
+    }
+
+    let data = tempdir().unwrap();
+    let arguments = ["--users-file", file.to_str().unwrap()];
+    let mut server = ServerProcess::spawn_with(data.path(), &arguments);
+    let address = server.wait_until_ready();
+    let mut sensor = Client::connect(address);
+    assert_eq!(
+        sensor.ask(&format!("AUTH sensor.1 {}\n", passwords[0])),
+        "OK\n"
+    );
+    assert_eq!(sensor.ask("WRITE cpu 1 2\n"), "OK\n");
+    assert!(sensor.ask("RANGE cpu 0 9\n").starts_with("ERR NOPERM "));
+    let mut grafana = Client::connect(address);
+    assert_eq!(
+        grafana.ask(&format!("AUTH grafana {}\n", passwords[1])),
+        "OK\n"
+    );
+    assert_eq!(grafana.ask("RANGE cpu 0 9\n"), "POINTS 1 1 2\n");
+    assert_eq!(grafana.ask("DELETE cpu ALL\n"), "OK\n");
+}
+
+/// With a mistake in its file, the server doesn't start, and doesn't show what is in the file.
+#[test]
+fn refuses_a_file_of_users_with_a_mistake() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let file = directory.path().join("users.toml");
+    let arguments = ["--users-file", file.to_str().unwrap()];
+    let error = fail(&data, &[], &arguments);
+    assert!(error.contains("users_file can't be used"), "{error}");
+    fs::write(
+        &file,
+        format!("[users.ann]\nrights = [\"read\"]\npassword_sha256 = [\"{PASSWORD}\"]\n"),
+    )
+    .unwrap();
+    let error = fail(&data, &[], &arguments);
+    assert!(error.contains("line 3 must be"), "{error}");
+    assert!(!error.contains(PASSWORD), "{error}");
+
+    // Both would be the same user.
+    let hash = "0".repeat(64);
+    fs::write(
+        &file,
+        format!("[users.default]\nrights = [\"read\"]\npassword_sha256 = [\"{hash}\"]\n"),
+    )
+    .unwrap();
+    let error = fail(&data, &[("NOVA_PASSWORD", PASSWORD)], &arguments);
+    assert!(error.contains("Remove one of them"), "{error}");
+}
+
 /// With the most detailed log, mistakes of every kind, and everything that the server can be asked for.
 #[test]
 fn never_shows_a_password() {

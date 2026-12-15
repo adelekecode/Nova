@@ -4,7 +4,9 @@
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};
-use nova_server::{Addresses, HttpAddress, Monitor, Password, ServerLimits, serve};
+use nova_server::{
+    Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user, serve,
+};
 use nova_types::SeriesKey;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -34,6 +36,8 @@ struct Server {
 #[derive(Default)]
 struct Settings {
     password: Option<&'static str>,
+    /// Others who can log in. Nobody needs to if there is neither this nor a password.
+    users: Option<Users>,
     allow_any_host: bool,
     max_body_bytes: Option<usize>,
     limits: ServerLimits,
@@ -69,21 +73,17 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
+            let users = settings
+                .users
+                .unwrap_or_else(|| Users::new(password.as_ref()));
             let addresses = Addresses {
                 plain: Some(nova),
                 http: Some(http),
                 ..Addresses::default()
             };
-            serve(
-                addresses,
-                shared,
-                settings.limits,
-                password.as_ref(),
-                monitor,
-                until,
-            )
-            .await
-            .unwrap();
+            serve(addresses, shared, settings.limits, &users, monitor, until)
+                .await
+                .unwrap();
         });
         Self {
             address,
@@ -486,6 +486,61 @@ async fn everything_needs_the_password() {
         );
     }
     assert_eq!(client.post("/v1/query", LOGIN, "cpu 0 5").await.status, 200);
+    assert_eq!(server.points(), 1);
+}
+
+#[tokio::test]
+async fn users_can_only_do_what_they_have_the_right_to() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let mut logins = Vec::new();
+    let mut entries = String::new();
+    for (name, right) in [
+        ("reader", Right::Read),
+        ("writer", Right::Write),
+        ("admin", Right::Admin),
+    ] {
+        let password = format!("the-password-of-{name}");
+        logins.push(format!(
+            "Authorization: Basic {}\r\n",
+            base64(&format!("{name}:{password}"))
+        ));
+        entries += &describe_user(name, &[right], &Password::new(password).unwrap()).unwrap();
+    }
+    std::fs::write(&file, entries).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let [reader, writer, admin] = &logins[..] else {
+        unreachable!()
+    };
+    // On the same connection, so that nobody gets the rights of whoever sent the last request.
+    let mut client = server.connect().await;
+    for _ in 0..2 {
+        for (path, login, status) in [
+            ("/v1/write", writer, 200),
+            ("/v1/write", reader, 403),
+            ("/v1/write", admin, 403),
+            ("/v1/query", reader, 200),
+            ("/v1/query", writer, 403),
+            ("/v1/query", admin, 403),
+        ] {
+            let body = if path == "/v1/write" {
+                "cpu 1 2"
+            } else {
+                "cpu 0 5"
+            };
+            let answer = client.post(path, login, body).await;
+            assert_eq!(answer.status, status, "{path}: {answer:?}");
+            if status == 403 {
+                assert_eq!(answer.code(), "NOPERM");
+            }
+        }
+        // There is no `default`.
+        assert_eq!(client.post("/v1/query", "", "cpu 0 5").await.status, 401);
+    }
     assert_eq!(server.points(), 1);
 }
 

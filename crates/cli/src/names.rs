@@ -559,6 +559,7 @@ mod tests {
         let login = None;
         names.start_command(Some(Access {
             address,
+            user: None,
             login,
             encryption: None,
         }));

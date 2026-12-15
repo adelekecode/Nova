@@ -45,6 +45,7 @@ use crate::{
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
     slots::Slot,
+    users::{Right, Rights, right_needed},
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -88,21 +89,13 @@ enum Action {
     Ready,
 }
 
-/// What a client must be allowed to do.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Right {
-    /// Everyone can ask for this, also without a login.
-    Nothing,
-    Read,
-    Write,
-}
-
 #[derive(Debug)]
 struct Route {
     path: &'static str,
     /// What the answer says about it if another method was used.
     methods: &'static str,
-    right: Right,
+    /// What a user must be allowed to do. Without it, nobody needs a login.
+    right: Option<Right>,
     action: Action,
 }
 
@@ -111,25 +104,25 @@ const ROUTES: [Route; 4] = [
     Route {
         path: "/v1/write",
         methods: "POST",
-        right: Right::Write,
+        right: Some(Right::Write),
         action: Action::Write,
     },
     Route {
         path: "/v1/query",
         methods: "GET, POST",
-        right: Right::Read,
+        right: Some(Right::Read),
         action: Action::Query,
     },
     Route {
         path: "/health",
         methods: "GET, HEAD",
-        right: Right::Nothing,
+        right: None,
         action: Action::Health,
     },
     Route {
         path: "/ready",
         methods: "GET, HEAD",
-        right: Right::Nothing,
+        right: None,
         action: Action::Ready,
     },
 ];
@@ -257,9 +250,9 @@ struct Session<'a> {
     slot: &'a Slot,
     /// Set as long as nobody has logged in.
     guest: Mutex<Option<Guest<'a>>>,
-    /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts
-    /// of its address, which someone else can do who guesses passwords there.
-    known: Mutex<Option<Fingerprint>>,
+    /// The login of the last request that was allowed, and what its user may do. Another with the same is allowed
+    /// without using up the attempts of its address, which someone else can do who guesses passwords there.
+    known: Mutex<Option<(Fingerprint, Rights)>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -352,7 +345,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
         ],
     ),
     (StatusCode::UNAUTHORIZED, &["NOAUTH", "WRONGPASS"]),
-    (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN"]),
+    (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN", "NOPERM"]),
     (StatusCode::NOT_FOUND, &["UNKNOWN_COMMAND", "UNKNOWN_RULE"]),
     (StatusCode::REQUEST_TIMEOUT, &["TIMEOUT", "IDLE_TIMEOUT"]),
     (StatusCode::PAYLOAD_TOO_LARGE, &["REQUEST_TOO_LARGE"]),
@@ -501,9 +494,11 @@ impl<'a> Session<'a> {
         let path = head.uri.path();
         let route = ROUTES.iter().find(|route| route.path == path);
         // Nobody finds out what there is without a login.
-        if route.is_none_or(|route| route.right != Right::Nothing) {
-            self.log_in(&head.headers).await?;
-        }
+        let rights = if route.is_some_and(|route| route.right.is_none()) {
+            Rights::default()
+        } else {
+            self.log_in(&head.headers).await?
+        };
         let Some(route) = route else {
             let paths = ROUTES.map(|route| route.path).join(", ");
             let message = format!("there is nothing at this path, only at {paths}");
@@ -516,6 +511,9 @@ impl<'a> Session<'a> {
             let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
             failure.methods = Some(route.methods);
             return Err(failure);
+        }
+        if let Some(right) = route.right.filter(|right| !rights.has(*right)) {
+            return Err(right_needed(right).into());
         }
         Ok(route.action)
     }
@@ -548,15 +546,15 @@ impl<'a> Session<'a> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks who sends a request, if the server has a password.
-    async fn log_in(&self, headers: &HeaderMap) -> Result<(), Failure> {
+    /// Checks who sends a request, if the server has a password, and returns what they may do.
+    async fn log_in(&self, headers: &HeaderMap) -> Result<Rights, Failure> {
         let header = headers.get(header::AUTHORIZATION);
         let Some(logins) = &self.services.logins else {
             if header.is_some() {
                 let message = "the request has a password, but this server has none";
                 return Err(Refusal::new("NO_PASSWORD_SET", message).into());
             }
-            return Ok(());
+            return Ok(Rights::ALL);
         };
         let Some(header) = header else {
             let message = "a password is needed, in the header `Authorization: Basic`";
@@ -567,15 +565,17 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("NOAUTH", message).into());
         };
         let fingerprint = logins.fingerprint(&login);
-        if *self.known() == Some(fingerprint) {
-            return Ok(());
+        if let Some((known, rights)) = *self.known()
+            && known == fingerprint
+        {
+            return Ok(rights);
         }
-        self.check_login(logins, &login).await?;
-        *self.known() = Some(fingerprint);
-        Ok(())
+        let rights = self.check_login(logins, &login).await?;
+        *self.known() = Some((fingerprint, rights));
+        Ok(rights)
     }
 
-    fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
+    fn known(&self) -> MutexGuard<'_, Option<(Fingerprint, Rights)>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -583,16 +583,16 @@ impl<'a> Session<'a> {
         &self,
         logins: &Logins,
         login: &nova_protocol::Login,
-    ) -> Result<(), Failure> {
+    ) -> Result<Rights, Failure> {
         let started = Instant::now();
         let result = logins.check(self.slot.origin(), login).await;
         let mut guest = self.guest();
         match result {
-            Ok(()) => {
+            Ok(rights) => {
                 if guest.take().is_some() && !self.slot.leave_guests() {
                     self.is_evicted.store(true, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(rights)
             }
             Err(error) => {
                 if let Some(guest) = &mut *guest {
@@ -762,7 +762,7 @@ mod tests {
     };
 
     use super::{STATUSES, status};
-    use crate::{Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
+    use crate::{Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve};
 
     /// Documented codes that mean that something is wrong in the server.
     const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
@@ -822,7 +822,7 @@ mod tests {
                 addresses,
                 Arc::clone(&engine),
                 limits,
-                None,
+                Box::leak(Box::<Users>::default()),
                 Arc::clone(&monitor),
                 future::pending(),
             ));
