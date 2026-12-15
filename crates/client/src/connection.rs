@@ -217,12 +217,14 @@ async fn exchange(
                 {
                     let line: Vec<_> = input.drain(..=end).collect();
                     searched = 0;
-                    let answer = String::from_utf8(line)
+                    let mut answer = String::from_utf8(line)
                         .map_err(|_| Interrupted::Lost(io::Error::from(ErrorKind::InvalidData)))?;
                     if answer.starts_with("ERR IDLE_TIMEOUT ") {
                         return Err(Interrupted::Unread);
                     }
-                    answers.push(answer.trim_ascii_end().to_owned());
+                    // Without copying a long answer once more.
+                    answer.truncate(answer.trim_ascii_end().len());
+                    answers.push(answer);
                 }
                 searched = input.len();
             }
