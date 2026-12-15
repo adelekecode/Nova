@@ -114,7 +114,7 @@ fn choose(cores: usize, memory: Option<u64>, per_query: u64) -> ConcurrentQuerie
 
 /// Returns how many bytes of memory this process can use, or `None` if the system isn't Linux. This is the memory of the
 /// machine, or less if it runs in a container or another group of processes with a limit.
-fn usable_memory(root: &Path) -> Option<u64> {
+pub(crate) fn usable_memory(root: &Path) -> Option<u64> {
     let total = fs::read_to_string(root.join("proc/meminfo")).ok()?;
     let total = total
         .lines()

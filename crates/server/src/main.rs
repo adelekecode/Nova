@@ -135,6 +135,9 @@ async fn execute(
                 println!("warning: {warning}");
             }
             prepare(&config).await?;
+            if let Some(note) = &config.memory_note {
+                println!("{note}.");
+            }
             println!("{}.", config.limits.concurrent_queries());
             println!("The settings are valid.");
             return Ok(ExitCode::SUCCESS);
@@ -143,6 +146,9 @@ async fn execute(
     }
     for warning in warnings {
         warn!("{warning}");
+    }
+    if let Some(note) = &config.memory_note {
+        info!("{note}");
     }
 
     run(config).await?;
