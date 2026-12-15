@@ -606,6 +606,50 @@ again with `MALLOC_ARENA_MAX=2` once, as the same process with the same argument
 already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
 `/status` shows it as `memory_heaps`.
 
+### On a machine with 1 GiB
+
+Nova runs on a machine or in a container with 1 GiB of memory, with nothing to set. Every pull request is tested that
+way: Nova runs in a container with 1 GiB and no swap, next to another program that takes up to 700 MiB of it, while
+clients write, create series and query. The test fails if the kernel stops Nova, if a confirmed write is missing, or
+if a read of the last 10 minutes isn't answered.
+
+**What Nova does by itself.** On Linux:
+
+- It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
+  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
+  most, half of the memory.
+- It keeps two heaps of memory for its threads.
+- It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
+  give it back.
+
+In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
+threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+
+**What gets refused first**, as memory gets short, always with a code and the connection kept open:
+
+1. Large answers wait longer for room, and can get `MEMORY_LIMIT` (level 1).
+2. Queries over many points get `MEMORY_LIMIT`, writes that would create a series get `SERIES_MEMORY_LIMIT`, and
+   requests longer than 64 KiB get `REQUEST_TOO_LARGE` (level 2).
+3. Every 5 seconds, the query that holds the most memory is stopped with `MEMORY_LIMIT`. A read whose answer is larger
+   than a quarter of `max_query_memory_bytes`, 8 MiB with 1 GiB or about 200,000 points of one series, gets
+   `MEMORY_LIMIT` (level 3). Only a client that takes none of its answers for 5 seconds loses its connection.
+
+Writes to series that exist are never refused for memory, and neither are reads of recent points, such as a dashboard
+makes. Once memory is back, the levels go down one at a time after 30 calm seconds, and what was refused works again.
+
+**What to look at.** `/status` on the status address shows:
+
+- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_bytes`: what Nova counts, and `max_memory_bytes`.
+- `memory_heaps`: `2, set by Nova` on Linux with glibc.
+- `series` and `queries_running`, each with its limit.
+
+The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
+limits Nova lowered and how many queries run at once, and when each level starts and ends.
+
+If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+other programs on it.
+
 ### Mistakes in settings
 
 **Mistakes are found at the start:**
