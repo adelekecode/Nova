@@ -429,6 +429,18 @@ pub fn explain(error: SendError) -> anyhow::Error {
     }
 }
 
+/// Adds what to do when there is no server to an error that ends the program. The server can also go away after the
+/// first connection.
+pub fn explain_any(error: anyhow::Error) -> anyhow::Error {
+    let hint = match error.downcast_ref::<SendError>() {
+        Some(SendError::Connect { address, .. }) => {
+            address_mistake(address).unwrap_or_else(|| connection_hint(address))
+        }
+        _ => return error,
+    };
+    error.context(hint)
+}
+
 /// Says what is wrong with an address that can't work, whether there is a server or not.
 fn address_mistake(address: &str) -> Option<String> {
     if address.parse::<SocketAddr>().is_ok() {
@@ -558,6 +570,26 @@ pub mod tests {
 
     pub fn received(mut commands: mpsc::UnboundedReceiver<String>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok()).collect()
+    }
+
+    /// The server can go away after the first connection, and a command connects again.
+    #[test]
+    fn a_later_failure_to_connect_is_explained_too() {
+        let error = SendError::Connect {
+            address: "127.0.0.1:1".to_owned(),
+            source: std::io::ErrorKind::ConnectionRefused.into(),
+        };
+        let error = anyhow::Error::new(error).context("stopped at line 5 of the input");
+        let shown = format!("{:?}", super::explain_any(error));
+        for part in [
+            "Start the server",
+            "stopped at line 5",
+            "could not connect to Nova at 127.0.0.1:1",
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        let other = super::explain_any(anyhow::anyhow!("something else"));
+        assert_eq!(format!("{other:?}"), "something else");
     }
 
     #[test]

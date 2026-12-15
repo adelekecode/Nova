@@ -1246,11 +1246,11 @@ accounts and publish under them.
 Decided: Nova and its packages always have the same version and are released together. The packages are called
 `nova-timeseries` on npm and PyPI. Open: the version, the date, and creating the accounts.
 
-**4. Is an unsafe setting ever the default?** (N-15, N-18)
+**4. Is a setting that can lose writes ever the default?** (N-15, N-18)
 
-Recommendation: no. Writes are on disk before they are confirmed, and the server doesn't listen to other machines
-without a password. Benchmarks against Redis will then look slower, so publish them with the equivalent Redis
-settings.
+Decided by the owner on 15 December 2026: yes, fast by default. A write is confirmed before it is on the disk, as in
+Redis, and losing power loses at most the last second. If only Nova ends, nothing is lost. `group` stays as a setting,
+and the mode `unsafe` is called `fast`. It became the default once Nova started by itself after losing power.
 
 **5. Does the crash matrix have to be finished before the first release?** (N-12)
 

@@ -43,7 +43,7 @@ export function ChartForm({ database, metrics, chart, onSave, onClose }: Props) 
     event.preventDefault();
     setBusy(true);
     setError(undefined);
-    try { await onSave({ title: name, command: asked, view, is_wide: width === "whole" }); } catch (error) { (setError(error), setBusy(false)); }
+    try { await onSave({ title: name, command: asked, also: chart?.also, view, is_wide: width === "whole" }); } catch (error) { (setError(error), setBusy(false)); }
   };
 
   return (
@@ -61,7 +61,7 @@ export function ChartForm({ database, metrics, chart, onSave, onClose }: Props) 
         <textarea value={command} onChange={(event) => setCommand(event.target.value)} rows={2} required spellCheck={false} autoCapitalize="off" className="mt-1.5 block w-full resize-y rounded-md border border-line-strong bg-surface px-3 py-2 font-mono text-[13px] leading-relaxed outline-offset-0" />
       </label>
       <div className="flex flex-wrap gap-x-8 gap-y-4">
-        <div><div className="mb-1.5 text-sm font-semibold">Show as</div><Segments label="Show as" options={[["chart", "Chart"], ["number", "Number"], ["table", "Table"]]} value={view} onChange={setView} /></div>
+        <div><div className="mb-1.5 text-sm font-semibold">Show as</div><Segments label="Show as" options={[["chart", "Lines"], ["area", "Areas"], ["bars", "Bars"], ["number", "Number"], ["table", "Table"]]} value={view} onChange={setView} /></div>
         <div><div className="mb-1.5 text-sm font-semibold">Width</div><Segments label="Width" options={view === "number" ? [["half", "A quarter"], ["whole", "Half"]] : [["half", "Half"], ["whole", "Whole"]]} value={width} onChange={setWidth} /></div>
       </div>
       <div className={`min-h-64 rounded-lg border border-line p-4 transition-opacity ${tried && tried.command !== asked ? "opacity-50" : ""}`} aria-label="Preview" role="group">

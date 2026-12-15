@@ -277,7 +277,11 @@ fn age_key(path: &Path) -> (u128, u64, PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs, time::Duration};
+    use std::{
+        cell::Cell,
+        fs,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
 
     use tempfile::tempdir;
 
@@ -291,6 +295,34 @@ mod tests {
     use crate::{BlockFault, DamagedBlock, StorageError};
 
     const SHORT: &[Duration] = &[Duration::ZERO, Duration::from_millis(1)];
+
+    /// Names have the time in milliseconds, so two files of the same name can come within one. Every name of the
+    /// next two seconds is taken here, so that this happens every time.
+    #[test]
+    fn two_files_within_one_millisecond_keep_both() {
+        let data = tempdir().unwrap();
+        let directory = damaged_directory(data.path());
+        fs::create_dir_all(&directory).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        for millis in now..now + 2_000 {
+            fs::write(directory.join(format!("block.{millis}")), b"").unwrap();
+        }
+        let first = put_bytes_aside(data.path(), "block", b"first").unwrap();
+        let second = put_bytes_aside(data.path(), "block", b"second").unwrap();
+        let name =
+            |path: &std::path::Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name(&first).ends_with("-1"), "{first:?}");
+        assert!(
+            name(&second).ends_with("-1") || name(&second).ends_with("-2"),
+            "{second:?}"
+        );
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+    }
 
     fn damaged() -> StorageError {
         StorageError::damaged("x".as_ref(), "checksum mismatch")

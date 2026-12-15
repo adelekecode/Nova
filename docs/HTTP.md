@@ -27,6 +27,7 @@ curl http://127.0.0.1:7424/v1/query --data-binary 'cpu.usage 0 1800000000000 LAS
 | `/v1/write` | `POST` | Write points |
 | `/v1/query` | `GET`, `POST` | Run a query |
 | `/prometheus/api/v1/write` | `POST` | Receive data from [Prometheus](PROMETHEUS.md) |
+| `/prometheus/…` | `GET`, `POST` | What [Grafana and other programs for Prometheus](PROMQL.md#using-it) ask for, with queries in PromQL |
 | `/health`, `/ready` | `GET`, `HEAD` | The same as on the [status address](OPERATIONS.md#monitoring), for load balancers |
 
 The rest of this page is about the paths that start with `/v1/`. They keep their meaning. Objects in answers can get more fields later, so ignore those that you
@@ -48,7 +49,7 @@ The body has one point on each line: a series, a time in milliseconds since 1970
 - Times such as `now` aren't allowed, because sending the same request again would then store other points.
 
 **Sending the same request again is always safe.** Do that after `503`, and if the connection ended before the answer.
-Nova stores a body in parts of up to 16 KiB, so some of the points can be there already.
+Nova stores a body in parts of up to 32 KiB, so some of the points can be there already.
 
 If a point would create more series than a [limit](OPERATIONS.md#configuration-file) allows, the points of all other
 series are still stored, and the error says how many:
@@ -56,10 +57,6 @@ series are still stored, and the error says how many:
 ```json
 {"error": {"code": "SERIES_LIMIT", "message": "..."}, "points": 1200}
 ```
-
-One address can create 100,000 series at once, and then 1,000 [per second](OPERATIONS.md#configuration-file). A request
-that creates more waits, but for at most 10 seconds. After that, it gets the status `503` and says how many points were
-stored. Send it again until it succeeds.
 
 ### Points as JSON
 
@@ -117,6 +114,8 @@ An error has this body, with one of the [codes](COMMANDS.md) that all clients ge
 ```json
 {"error": {"code": "INVALID_NUMBER", "message": "...", "line": 3}}
 ```
+
+Below `/prometheus/`, errors [look like those of Prometheus](PROMQL.md#errors).
 
 | Status | Meaning |
 | --- | --- |
@@ -177,7 +176,7 @@ For a web application, let a server of your own ask Nova. Otherwise, the passwor
 | Time for the headers | 10 seconds | |
 | Time for a body | 10 seconds, and one more for each 16 KiB that arrived | |
 | Bodies of all clients together | 64 MiB, and 128 MiB for their points, or less on a machine with [little memory](OPERATIONS.md#queries-at-once). Others wait | |
-| Connections | 1024, together with those of the other protocols | `max_connections` |
+| Connections | 10000, together with those of the other protocols, or fewer if the system allows too few open files | `max_connections` |
 
 Queries have the same limits as those of other clients.
 

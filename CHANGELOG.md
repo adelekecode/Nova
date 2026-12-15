@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
+  never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
+  `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
+  [What it does](docs/OPERATIONS.md#a-damaged-log)
 - **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
@@ -44,6 +48,8 @@ Nova has not had a release yet.
   others are stored, and the log of Prometheus says why. [How to set it up](docs/PROMETHEUS.md)
 - Queries leave out the notes with which Prometheus says that a series ended. These are values with exactly the bits
   `0x7ff0000000000002`, which can't be written as text.
+- **Nova answers PromQL**, in the way in which Grafana asks Prometheus. It understands a part of the language, and refuses
+  everything else by name. [What works, and how to use it](docs/PROMQL.md)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
@@ -102,8 +108,10 @@ Nova has not had a release yet.
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
 - `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
-  share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
-  loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
+  share (`group`), or before it (`fast`, the default, as in Redis). **With `fast`, losing power loses confirmed
+  writes**, at most those of one period of `max_unsynced_ms`; if only Nova ends, none are lost. Set
+  `durability = "group"` to confirm writes only once they are on disk. The old name `unsafe` still works, with a
+  warning. `INFO` and `/status` show the mode. [What each mode promises](docs/OPERATIONS.md#durability)
 - Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
   Both are less on small disks. Reads go on, and `DELETE` and expiry can still make room then. If a server has that little
   space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and
@@ -178,6 +186,14 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
+  startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
+  that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or
+  `LimitNOFILE` for systemd).
+- **Writes that create series no longer wait**, however many a client creates. The memory that series take is still
+  limited by `max_memory_bytes` and `max_series`, and new series are refused when memory runs short.
+  `max_new_series_per_second` and `NOVA_MAX_NEW_SERIES_PER_SECOND` have no effect anymore, and Nova starts with a
+  warning if they are set. `/metrics` no longer has `nova_new_series_wait_seconds`.
 - **If Nova has a password and other machines can reach the address in `status_listen`, `/metrics` and `/status` need a
   login** with the right `read`. If Prometheus or another program reads them from another machine, give it a user with
   `basic_auth`, or set `status_allow_without_password` to keep them open. Nothing changes where `status_listen` isn't
@@ -201,15 +217,12 @@ Nova has not had a release yet.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
-- A batch can take 16 KiB in the log instead of 1 KiB.
+- A batch can take 32 KiB in the log instead of 1 KiB.
 - A log ends once it has 1 GiB, and not only after 1,000,000 points or 64 MiB in memory. This limits how long a start
   takes. Only series with long labels reach it.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
 - `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
-- One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
-  others don't. A series with long labels counts several times. `max_new_series_per_second` changes the limit, and 0
-  turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
@@ -235,6 +248,12 @@ Nova has not had a release yet.
   as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
+- `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+- **The log has a new format.** Each entry has a checksum over its header, so Nova always knows where it ends. The first start moves
+  everything from an earlier log to a segment and begins a new one, so it needs a little space on the disk. **Earlier builds then
+  refuse to open the database.** If the start of a log is so damaged that its format is unclear, the repair changes
+  nothing, unless `--assume-log-format` says which one it is.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
   unreadable at the next startup.
 - A damaged length in the log is reported as damage. Before, it could cause that record and everything

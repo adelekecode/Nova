@@ -251,7 +251,7 @@ fn new_series_leave_room_for_the_points_of_all() {
         // Each point is a write of its own. This would take minutes if each waited for the disk.
         let options = |limits| EngineOptions {
             limits,
-            durability: Durability::Unsafe,
+            durability: Durability::Fast,
             ..EngineOptions::default()
         };
         let engine = Engine::open_with_options(directory.path(), options(limits)).unwrap();
@@ -285,6 +285,8 @@ fn new_series_leave_room_for_the_points_of_all() {
                 write(number, round).unwrap();
             }
         }
+        // Writes don't wait for the segments to be written while there is room, so it can be behind.
+        wait_until_idle(&engine);
         assert!(engine.metrics().checkpoint_seconds.count() > 10);
         assert_eq!(write(series, 0).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
         let found = engine.range(&key(series - 1), i64::MIN, i64::MAX).unwrap();
@@ -309,7 +311,7 @@ fn each_created_series_needs_room_of_its_own() {
     limits.memory.total_bytes = 2 * 1024 * 1024;
     let options = EngineOptions {
         limits,
-        durability: Durability::Unsafe,
+        durability: Durability::Fast,
         ..EngineOptions::default()
     };
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
@@ -427,7 +429,7 @@ fn wait_for_merge_without_danger(paused: usize) -> bool {
     });
     let options = EngineOptions {
         limits: tight(),
-        durability: Durability::Unsafe,
+        durability: Durability::Fast,
         // Only a write that has to wait synchronizes the log.
         max_unsynced: Duration::from_secs(1_000),
         ..EngineOptions::default()

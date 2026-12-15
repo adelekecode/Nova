@@ -1,0 +1,37 @@
+# The console on a VPS: the server with every Nova database, and Caddy in front of it. Cloudflare is in front of
+# Caddy, and Postgres stays on Railway. README.md in this folder says how to set it up.
+name: nova-console
+
+services:
+  server:
+    # Sent by the GitHub Action, so it is never downloaded from anywhere.
+    image: nova-console:latest
+    pull_policy: never
+    env_file: .env
+    ports:
+      # Only Caddy, on this machine, can reach it.
+      - "127.0.0.1:4401:4401"
+    volumes:
+      - databases:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Time for all databases to write everything to disk.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.10-alpine
+    # It sees the real address of each visitor, so that it can turn away all but Cloudflare.
+    network_mode: host
+    environment:
+      PUBLIC_PORT: ${PUBLIC_PORT:-443}
+    volumes:
+      - ./caddy:/etc/caddy:ro
+      - caddy:/data
+    restart: unless-stopped
+
+volumes:
+  # Every database. Deleting this volume deletes all of them.
+  databases:
+  caddy:

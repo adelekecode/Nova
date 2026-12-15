@@ -179,6 +179,11 @@ fn increases_are_extended_to_the_edges() {
             increase / 60.0,
         );
     }
+    // Prometheus divides by the seconds first. In the other order, the last digit would be another one.
+    let stored = single(&[(10, 100.0), (50, 107.0)]);
+    let rate = value("rate(x[1m])", MINUTE, &stored);
+    assert_eq!(rate, Some(7.0 * (1.5 / 60.0)));
+    assert_ne!(rate, Some(7.0 * 1.5 / 60.0));
     // For a difference, nothing restarts, and it can have started below zero.
     let stored = single(&[(40, 2.0), (55, 17.0)]);
     assert_close(value("delta(x[1m])", MINUTE, &stored), 27.5);

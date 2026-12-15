@@ -26,7 +26,7 @@ client
   v
 TCP line protocol -> parser -> engine with a single writer
                                   |
-                                  +-> append + sync checksummed WAL (sync later if unsafe)
+                                  +-> append + sync checksummed WAL (sync later if fast)
                                   |
                                   +-> ordered in-memory series
 ```
@@ -103,9 +103,9 @@ receive -> parse -> validate -> resolve series -> append WAL -> memory segment -
                                                      seal and flush in background
 ```
 
-Writes are synchronized before they are acknowledged, either each on its own (`always`) or in groups
-(`group`, the default). With `unsafe`, they are acknowledged first and synchronized by a background thread,
-and losing power can undo the last second of them. [RFC 0007](docs/rfcs/0007-durability-modes.md) describes
+With `fast`, the default, writes are acknowledged first and synchronized by a background thread, and losing power
+can undo the last second of them. Otherwise they are synchronized before they are acknowledged, either each on its own
+(`always`) or in groups (`group`). [RFC 0007](docs/rfcs/0007-durability-modes.md) describes
 what each mode guarantees, also when the disk is slow or fails.
 
 There is one writer. On a laptop, splitting writes among several logs is slower, because their
@@ -194,10 +194,17 @@ is synchronized and replayed as a check before it atomically replaces the log, a
 kept under another name. Frames are independent upserts, so dropping a damaged one affects only the
 points it held: an earlier value for the same timestamp becomes visible again.
 
-Power loss during a synchronization can persist parts of an unacknowledged group out of order. That
-can look the same as a damaged frame, so Nova stops rather than guess, and the log needs a repair
-even though no acknowledged write was lost. With the durability `unsafe`, this can also affect writes that
-were acknowledged but not synchronized.
+A repair writes a log with a newer format, which Nova reads and continues like any other. It has a start of 4,108 bytes with
+a random number, the salt, and each entry has a checksum over its header, so Nova always knows where it ends.
+[RFC 0003](docs/rfcs/0003-labels.md#salted-logs) describes it.
+
+A frame that matches its checksum, but holds something that only a newer version knows, isn't damage. A repair refuses
+to drop it unless `--drop-unknown-records` is given. The marker that replaces the contents of log 0 only counts as the first
+frame of a log, since Nova never writes it anywhere else.
+
+Power loss during a synchronization can persist parts of an unacknowledged group out of order. Nova cuts off the
+end of the log after the last synchronization by itself when it starts. With the durability `fast`, this also
+removes writes that were acknowledged but not synchronized.
 
 Damaged segments are repaired by the same command. Their index has its own checksum and says where each block is,
 so a repair copies the intact blocks to a new segment and never searches damaged bytes. If the index is wrong about

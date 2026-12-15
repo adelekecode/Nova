@@ -7,6 +7,7 @@ mod body;
 mod json;
 mod points;
 mod prometheus;
+mod promql;
 mod read_json;
 mod store;
 mod stream;
@@ -30,6 +31,7 @@ use hyper::{
     service::service_fn,
 };
 use nova_metrics::Entered;
+use nova_prometheus_api::Endpoint;
 use nova_protocol::{parse_query, times::now};
 use points::{Malformed, memory_for, parse_lines};
 pub use prometheus::Metrics as PrometheusMetrics;
@@ -47,6 +49,7 @@ use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services,
     basic::parse_login,
     commands::Refusal,
+    connection::Held,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
@@ -86,16 +89,17 @@ impl Http {
 }
 
 /// What a request can ask for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Action {
     Write,
     Query,
     Prometheus,
     Health,
     Ready,
+    Promql(Endpoint),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Route {
     path: &'static str,
     /// What the answer says about it if another method was used.
@@ -105,7 +109,8 @@ struct Route {
     action: Action,
 }
 
-/// Everything there is. Each outside system gets paths that begin with its name, and code of its own.
+/// Everything there is, except for what [`find_route`] adds. Each outside system gets paths that begin with its name,
+/// and code of its own.
 const ROUTES: [Route; 5] = [
     Route {
         path: "/v1/write",
@@ -139,12 +144,22 @@ const ROUTES: [Route; 5] = [
     },
 ];
 
+/// Returns what is at a path. Each outside system gets paths that begin with its name, and code of its own, and this is
+/// the only place that knows them.
+fn find_route(path: &str) -> Option<Route> {
+    let mut routes = ROUTES.iter();
+    let found = routes.find(|route| route.path == path).cloned();
+    found.or_else(|| promql::find_route(path))
+}
+
 /// Reads a text in every way in which a request can have one. Panics if points were read that can't be stored.
 pub fn read_everything(text: &str) {
     for points in [parse_lines(text), parse_json(text)].into_iter().flatten() {
         points.check();
     }
-    text::parse_parameters(text);
+    if let Some(parameters) = text::parse_parameters(text) {
+        promql::read_everything(text, &parameters);
+    }
     parse_login(text);
     text::is_fixed_host(text);
 }
@@ -204,7 +219,6 @@ pub async fn serve(
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
-        shutdown: shutdown.clone(),
     };
     let stream = Stream::new(reader, writer, slot, progress, limits.client_idle_timeout);
     let connection = http1::Builder::new()
@@ -269,7 +283,6 @@ struct Session<'a> {
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
     progress: Arc<Progress>,
-    shutdown: watch::Receiver<bool>,
 }
 
 /// The connection has to end without an answer.
@@ -296,6 +309,8 @@ pub struct Failure {
     points: Option<usize>,
     /// Something more for the head of the answer, such as the methods that the path has.
     header: Option<(HeaderName, HeaderValue)>,
+    /// What a program for Prometheus gets to see.
+    promql: Option<nova_prometheus_api::Failure>,
     /// Whether the connection has to end.
     is_last: bool,
 }
@@ -312,6 +327,14 @@ impl Failure {
     fn unavailable(refusal: Refusal) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, refusal)
     }
+
+    /// A query that was refused. If clients of other connections don't take their answers, that passes.
+    fn from_answer(refusal: Refusal) -> Self {
+        if refusal.message == NO_ROOM {
+            return Self::unavailable(refusal);
+        }
+        Self::from(refusal)
+    }
 }
 
 impl From<Refusal> for Failure {
@@ -324,6 +347,7 @@ impl From<Refusal> for Failure {
             line: None,
             points: None,
             header: None,
+            promql: None,
             is_last,
         }
     }
@@ -396,6 +420,8 @@ enum Reader {
     Write,
     /// It repeats a request only after a status from 500, and otherwise drops the data for good.
     Prometheus,
+    /// A program that asks as it would ask Prometheus, such as Grafana. It reads errors as Prometheus writes them.
+    Promql,
 }
 
 impl Reader {
@@ -404,8 +430,9 @@ impl Reader {
             Some(route) => match route.action {
                 Action::Write => Self::Write,
                 Action::Prometheus => Self::Prometheus,
-                Action::Query | Action::Health | Action::Ready => Self::Query,
+                Action::Query | Action::Health | Action::Ready | Action::Promql(_) => Self::Query,
             },
+            None if promql::has(path) => Self::Promql,
             None => Self::Query,
         }
     }
@@ -414,7 +441,7 @@ impl Reader {
 fn status(code: &str, reader: Reader) -> StatusCode {
     let can_work_later = match reader {
         // It needs too much memory, or finds damage.
-        Reader::Query => false,
+        Reader::Query | Reader::Promql => false,
         Reader::Write => matches!(code, "MEMORY_LIMIT" | "IO"),
         // Nobody looked at the password, or the network is slow.
         Reader::Prometheus => {
@@ -470,13 +497,24 @@ impl<'a> Session<'a> {
             line,
             points,
             header,
+            promql,
             ..
         } = failure;
         let status = status.unwrap_or_else(|| self::status(refusal.code, reader));
-        let (kind, body) = match reader {
+        let (status, kind, body) = match reader {
             // Others show the text to people, as it is.
-            Reader::Prometheus => (TEXT, format!("{}: {}\n", refusal.code, refusal.message)),
-            Reader::Query | Reader::Write => (JSON, json::write_error(&refusal, line, points)),
+            Reader::Prometheus => (
+                status,
+                TEXT,
+                format!("{}: {}\n", refusal.code, refusal.message),
+            ),
+            Reader::Query | Reader::Write => {
+                (status, JSON, json::write_error(&refusal, line, points))
+            }
+            Reader::Promql => {
+                let (status, body) = promql::write_failure(promql, &refusal, status);
+                (status, JSON, body)
+            }
         };
         let mut response = self.response(status, kind, body);
         let extra: Option<(HeaderName, HeaderValue)> = match status {
@@ -522,12 +560,14 @@ impl<'a> Session<'a> {
                 return Err(failure);
             }
         };
-        let kind = match action {
+        let kind = match &action {
             Action::Write => RequestKind::HttpWrite,
             Action::Query => RequestKind::HttpQuery,
             Action::Prometheus => RequestKind::PrometheusWrite,
             Action::Health => return Ok(self.check(self.services.monitor.health(), "ok\n")),
             Action::Ready => return Ok(self.check(self.services.monitor.readiness(), "ready\n")),
+            Action::Promql(endpoint) if endpoint.is_query() => RequestKind::PromqlQuery,
+            Action::Promql(_) => RequestKind::PromqlList,
         };
         let request = metrics.request(kind);
         let _running = request.running.enter();
@@ -535,6 +575,7 @@ impl<'a> Session<'a> {
         let result = match action {
             Action::Write => self.write(head, body).await,
             Action::Prometheus => self.receive(head, body).await,
+            Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
             _ => self.query(head, body).await,
         };
         request.duration.record(started.elapsed());
@@ -548,21 +589,24 @@ impl<'a> Session<'a> {
     async fn route(&self, head: &Parts) -> Result<Action, Failure> {
         self.check_origin(head)?;
         let path = head.uri.path();
-        let route = ROUTES.iter().find(|route| route.path == path);
+        let route = find_route(path);
         // Nobody finds out what there is without a login.
-        let rights = if route.is_some_and(|route| route.right.is_none()) {
+        let rights = if route.as_ref().is_some_and(|route| route.right.is_none()) {
             Rights::default()
         } else {
             self.log_in(&head.headers).await?
         };
         let Some(route) = route else {
+            if promql::has(path) {
+                return Err(promql::unknown_path().into());
+            }
             let paths = ROUTES.map(|route| route.path).join(", ");
             let message = format!("there is nothing at this path, only at {paths}");
             return Err(Refusal::new("UNKNOWN_COMMAND", message).into());
         };
         let mut methods = route.methods.split(", ");
         if !methods.any(|method| head.method.as_str() == method) {
-            let message = format!("{} only understands {}", route.path, route.methods);
+            let message = format!("{path} only understands {}", route.methods);
             let refusal = Refusal::new("UNKNOWN_COMMAND", message);
             let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
             failure.header = Some((header::ALLOW, HeaderValue::from_static(route.methods)));
@@ -734,7 +778,7 @@ impl<'a> Session<'a> {
             failure.line = Some(line);
             failure
         })?;
-        let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
+        let writer = Writer::new(self.services);
         let Outcome {
             stored,
             limit,
@@ -775,18 +819,17 @@ impl<'a> Session<'a> {
                 json::write_result(&result.series, &result.incomplete)
             })
             .await;
-        let Answered { answer, room } = answered.map_err(|refusal| {
-            // Clients of other connections don't take their answers. That passes.
-            if refusal.message == NO_ROOM {
-                return Failure::unavailable(refusal);
-            }
-            Failure::from(refusal)
-        })?;
-        let answer = Answer::new(answer, Some(room), self.progress.clone());
-        let mut response = Response::new(answer);
-        response.headers_mut().insert(header::CONTENT_TYPE, JSON);
-        Ok(response)
+        let Answered { answer, room } = answered.map_err(Failure::from_answer)?;
+        Ok(json_response(answer, room, self.progress.clone()))
     }
+}
+
+/// Returns an answer in JSON, with the memory that is taken for it until the client has it.
+fn json_response(answer: String, room: Held, progress: Arc<Progress>) -> Response<Answer> {
+    let answer = Answer::new(answer, Some(room), progress);
+    let mut response = Response::new(answer);
+    response.headers_mut().insert(header::CONTENT_TYPE, JSON);
+    response
 }
 
 /// Returns the text of a query from the parameters of an address.
@@ -866,8 +909,7 @@ mod tests {
     }
 
     impl Server {
-        /// In tests, an address can create 1,000 series at once.
-        async fn start(max_new_series_per_second: usize) -> Self {
+        async fn start() -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -879,7 +921,6 @@ mod tests {
                 allow_any_host: false,
             };
             let limits = ServerLimits {
-                max_new_series_per_second,
                 max_waiting_bytes: 3 * MAX_BODIES_BYTES,
                 ..ServerLimits::default()
             };
@@ -940,7 +981,7 @@ mod tests {
     /// In tests, a head and a body have one second instead of ten.
     #[tokio::test]
     async fn slow_clients_are_closed() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let expected = 900..4_000;
 
         // The whole head has to arrive in time, however regularly a part of it does.
@@ -996,7 +1037,7 @@ mod tests {
     /// In tests, all bodies together can take 8 MiB.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
         let started = Instant::now();
         let mut slow = Vec::new();
@@ -1017,69 +1058,5 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
         assert_eq!(reserved.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn creating_many_series_takes_time() {
-        let server = Server::start(500).await;
-        let (answer, _) = server.write("a", 1_000).await;
-        assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-        // The budget is empty now. Series that exist don't need it.
-        let waiting = async {
-            let (answer, time) = server.write("b", 1_500).await;
-            assert!(answer.ends_with("{\"points\":1500}\n"), "{answer}");
-            assert!(time > Duration::from_millis(300), "{time:?}");
-        };
-        let others = async {
-            for _ in 0..5 {
-                let (answer, time) = server.write("a", 1_000).await;
-                assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-                assert!(time < Duration::from_millis(300), "{time:?}");
-            }
-        };
-        tokio::join!(waiting, others);
-    }
-
-    #[tokio::test]
-    async fn nobody_waits_for_too_many_series() {
-        let server = Server::start(1).await;
-        let (answer, time) = server.write("a", 3_000).await;
-        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
-        assert!(answer.to_lowercase().contains("\r\nretry-after: 1\r\n"));
-        assert!(
-            answer.contains("\"code\":\"DEADLINE_EXCEEDED\""),
-            "{answer}"
-        );
-        let stored = server.engine.series_count();
-        assert!(
-            answer.ends_with(&format!(",\"points\":{stored}}}\n")),
-            "{answer}"
-        );
-        assert!((1..3_000).contains(&stored), "{stored}");
-        assert!(time < Duration::from_secs(15), "{time:?}");
-    }
-
-    #[tokio::test]
-    async fn a_client_that_leaves_while_it_waits_frees_everything() {
-        let server = Server::start(100).await;
-        server.write("a", 1_000).await;
-        // The first part is stored at once. The second one waits for about four seconds because of it.
-        let waiting = server.send("b", 800).await;
-        let connections = &server.monitor.metrics.http_connections;
-        sleep(Duration::from_millis(300)).await;
-        assert_eq!(connections.get(), 1);
-        drop(waiting);
-        let closed = async {
-            while connections.get() > 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        timeout(Duration::from_secs(1), closed).await.unwrap();
-        // Whoever comes next waits for the first part, but not for series that were never created.
-        let before = server.engine.series_count();
-        let (answer, time) = server.write("c", 100).await;
-        assert!(answer.ends_with("{\"points\":100}\n"), "{answer}");
-        assert!(time < Duration::from_secs(7), "{time:?}");
-        assert!(before < 1_800, "{before}");
     }
 }

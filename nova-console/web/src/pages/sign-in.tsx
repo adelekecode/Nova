@@ -31,6 +31,12 @@ export function SignIn() {
           <h1 className="display text-[clamp(2.6rem,4vw,3.5rem)]">Sign in to Nova</h1>
           <p className="mt-4 text-[17px] text-muted">You need a GitHub account, and nothing else. Your first visit creates your account here.</p>
           <div className="mt-8 space-y-4">
+            {parameters.has("deleted") && (
+              <div role="status" className="rounded-md bg-sunken px-4 py-3.5 text-sm">
+                <p className="font-semibold">Your account was deleted</p>
+                <p className="mt-1 text-muted">Its databases, keys and subscription are gone, and Nova can no longer read your GitHub account. Thank you for trying Nova.</p>
+              </div>
+            )}
             {problem && <Problem>{problem}</Problem>}
             {Boolean(error) && <Problem onRetry={reload}>{error instanceof ApiError && error.code !== "UNKNOWN" ? error.message : "Nova can't be reached at the moment, so signing in may not work."}</Problem>}
             {isSetUp ? (

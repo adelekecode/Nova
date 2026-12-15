@@ -10,7 +10,10 @@ use proptest::{collection::vec, option, prelude::*, sample::Index, sample::selec
 use tempfile::tempdir;
 
 use super::Description;
-use crate::{Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, SERIES_PER_LOCK};
+use crate::{
+    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, SERIES_PER_LOCK,
+    checkpoint::tests::write_both,
+};
 
 fn open(directory: &Path) -> Engine {
     Engine::open(directory).unwrap()
@@ -177,7 +180,7 @@ fn a_damaged_file_keeps_the_database_closed() {
     let path = directory.path().join("DESCRIPTIONS");
     let mut bytes = fs::read(&path).unwrap();
     bytes[30] ^= 1;
-    fs::write(&path, bytes).unwrap();
+    write_both(&path, &bytes);
     let error = Engine::open(directory.path()).err().unwrap();
     assert_eq!(error.code(), "CORRUPT");
 }
@@ -525,7 +528,7 @@ proptest! {
         let mut changed = intact.clone();
         changed[position.index(intact.len())] ^= mask;
         for damaged in [intact[..cut.index(intact.len())].to_vec(), changed] {
-            fs::write(&path, &damaged).unwrap();
+            write_both(&path, &damaged);
             match open() {
                 Ok(engine) => {
                     let exist = |(series, _): &&(SeriesKey, Description)| engine.has_series(series);

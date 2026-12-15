@@ -11,8 +11,8 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine, LimitFile};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
     Right, ServerConfig, StatusAddress, Users, add_options, check_exposure, check_http,
@@ -61,12 +61,25 @@ enum Command {
         /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+        /// Also drop records in the logs that only a newer version of Nova can read. Look at them first, without
+        /// --apply.
+        #[arg(long)]
+        drop_unknown_records: bool,
+        /// Read logs whose start is so damaged that their format is unclear as logs of this format. If it's the wrong
+        /// one, the result is wrong. Look at it first, without --apply.
+        #[arg(long, value_name = "FORMAT")]
+        assume_log_format: Option<LogFormat>,
         /// Only give up a lost file with limits that clients set, so that the server starts without it.
         ///
         /// With --apply, this puts an empty file in its place. Points are deleted that the limits in the lost file
         /// would have kept, so restore it from a backup if you can. A file that exists is never changed, even if it
         /// is damaged.
-        #[arg(long, value_name = "FILE", value_enum)]
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_enum,
+            conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
+        )]
         without: Option<LostFile>,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
@@ -81,7 +94,7 @@ enum Command {
 }
 
 /// A file that the server can do without, if somebody decides so.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
     /// Limits set with RETENTION SET.
@@ -97,6 +110,14 @@ impl From<LostFile> for LimitFile {
             LostFile::Descriptions => Self::Descriptions,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LogFormat {
+    /// The one that earlier versions of Nova wrote, without a start.
+    Earlier,
+    /// The one with a start.
+    Current,
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -144,12 +165,29 @@ async fn execute(
     not_limited: Option<io::Error>,
 ) -> anyhow::Result<ExitCode> {
     match command {
-        Some(Command::Repair { apply, without }) => {
+        Some(Command::Repair {
+            apply,
+            drop_unknown_records,
+            assume_log_format,
+            without,
+        }) => {
             let (directory, retention) = (&config.data_dir, config.engine.retention);
-            return match without {
-                Some(file) => repair_command::run_without(directory, retention, file.into(), apply),
-                None => repair_command::run(directory, retention, apply),
+            if let Some(file) = without {
+                return repair_command::run_without(directory, retention, file.into(), apply);
+            }
+            let options = RepairOptions {
+                unknown: if drop_unknown_records {
+                    UnknownRecords::Drop
+                } else {
+                    UnknownRecords::Refuse
+                },
+                unclear: match assume_log_format {
+                    Some(LogFormat::Earlier) => UnclearStart::AssumeEarlierFormat,
+                    Some(LogFormat::Current) => UnclearStart::AssumeCurrentFormat,
+                    None => UnclearStart::Refuse,
+                },
             };
+            return repair_command::run(directory, retention, apply, options);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
@@ -175,10 +213,17 @@ async fn execute(
         info!("{note}");
     }
     if let Some(error) = not_limited {
-        let (variable, heaps) = (heaps::VARIABLE, heaps::HEAPS);
-        warn!(%error, "Nova couldn't start again with {variable}={heaps}, so glibc keeps more memory");
+        let (heaps, large) = (heaps::HEAPS_VARIABLE, heaps::LARGE_VARIABLE);
+        warn!(%error, "Nova couldn't start again with {heaps} and {large}, so glibc keeps more memory");
     }
-    info!(heaps = %heaps::describe(), "heaps of memory for threads");
+    info!(heaps = %heaps::describe(), "how glibc keeps memory for threads");
+    if config.engine.durability == Durability::Fast {
+        info!(
+            max_unsynced = ?config.engine.max_unsynced,
+            "writes are confirmed before they are on the disk: if this machine loses power, those of the last moments \
+             are lost, as with Redis. If only Nova ends, none are. With durability = \"group\", writes wait for the disk"
+        );
+    }
 
     run(config).await?;
     Ok(ExitCode::SUCCESS)
@@ -267,12 +312,6 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
                 "connections to the status address aren't encrypted: everyone on the way can read the password"
             );
         }
-    }
-    if config.engine.durability == Durability::Unsafe {
-        warn!(
-            max_unsynced = ?config.engine.max_unsynced,
-            "the durability is unsafe: if this machine loses power, acknowledged writes are lost"
-        );
     }
     Ok(Prepared {
         files,

@@ -174,8 +174,15 @@ fn an_engine_watches_its_disk() {
     // Opening it looks at the disk right away.
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let log = std::fs::metadata(directory.path().join("nova.wal")).unwrap();
-    assert_eq!(engine.status().disk.unwrap().log_bytes, log.len());
-    assert!(log.len() > 0);
+    // The start may add a mark after the look.
+    let looked = engine.status().disk.unwrap().log_bytes;
+    let mark = crate::checkpoint::tests::END_MARK_BYTES as u64;
+    assert!(
+        looked == log.len() || looked + mark == log.len(),
+        "{looked}"
+    );
+    // Without the point, it would have 4,108.
+    assert!(log.len() > 4108);
 }
 
 // How an engine uses the limits.
@@ -340,6 +347,29 @@ fn space_is_kept_once_the_disk_fills_up() {
         assert!(!reserve.exists());
     }
     setup.disk.set_free(11_000);
+    wait_until("the reserve", || reserve.exists());
+    assert_eq!(std::fs::metadata(&reserve).unwrap().len(), 1_000);
+}
+
+#[test]
+fn space_that_cant_be_kept_is_kept_later() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = open(&setup, directory.path());
+    let reserve = directory.path().join("RESERVE");
+    // The reserve is written there first, and a directory can't be written.
+    let unfinished = directory.path().join("RESERVE.tmp");
+    std::fs::create_dir(&unfinished).unwrap();
+    setup.disk.set_free(11_000);
+    wait_for_look(&engine, 11_000);
+    // Once more, to be sure that it was tried after the look.
+    engine.shared.signals.request();
+    let_it_run(&engine);
+    assert!(!reserve.exists());
+    try_to_write(&engine, "cpu", START).unwrap();
+
+    std::fs::remove_dir(&unfinished).unwrap();
+    engine.shared.signals.request();
     wait_until("the reserve", || reserve.exists());
     assert_eq!(std::fs::metadata(&reserve).unwrap().len(), 1_000);
 }

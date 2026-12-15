@@ -42,24 +42,13 @@ impl FromRequestParts<Arc<App>> for Key {
             .ok_or_else(|| {
                 refused("Send your API key in the header \"Authorization: Bearer <key>\".")
             })?;
-        let client = app.postgres.get().await?;
-        let statement = client
-            .prepare_cached(
-                "SELECT id, database_id, can_read, can_write,
-                     coalesce(last_used_at < now() - interval '1 minute', true)
-                 FROM api_keys WHERE key_hash = $1",
-            )
-            .await?;
-        let row = client.query_opt(&statement, &[&secret::hash(key)]).await?;
-        let row = row.ok_or_else(|| refused("This API key doesn't exist or was deleted."))?;
-        if row.get(4) {
-            let query = "UPDATE api_keys SET last_used_at = now() WHERE id = $1";
-            client.execute(query, &[&row.get::<_, Uuid>(0)]).await?;
-        }
+        // From memory: a request with a key never waits for Postgres.
+        let found = app.cache.key(&app.postgres, &secret::hash(key)).await?;
+        let found = found.ok_or_else(|| refused("This API key doesn't exist or was deleted."))?;
         Ok(Self {
-            database: row.get(1),
-            can_read: row.get(2),
-            can_write: row.get(3),
+            database: found.database,
+            can_read: found.can_read,
+            can_write: found.can_write,
         })
     }
 }
@@ -93,7 +82,7 @@ pub async fn write(
     Body(body): Body<Value>,
 ) -> ApiResult<Json<Value>> {
     let instance = key.instance(&app, key.can_write, |instance| &instance.writes)?;
-    let points = command::read_points(body)?;
+    let points = command::read_points(body, instance.limits)?;
     let written = command::write(&instance, points).await?;
     Ok(Json(json!({ "written": written })))
 }

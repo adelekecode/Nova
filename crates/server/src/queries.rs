@@ -262,6 +262,14 @@ impl Queries {
         Self { incomplete, ..self }
     }
 
+    /// Returns the same queue, with less time for each query. It never has more than usual.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub fn within(&self, time: Duration) -> Self {
+        let mut queries = self.clone();
+        queries.limits.timeout = time.min(self.limits.timeout);
+        queries
+    }
+
     /// Returns the response to a query. Dropping the future stops the query.
     pub async fn answer(
         &self,
@@ -440,7 +448,7 @@ impl Queries {
 pub struct QueryRunner {
     pub engine: SharedEngine,
     pub limits: Limits,
-    cancellation: Cancellation,
+    pub cancellation: Cancellation,
     monitor: Arc<Monitor>,
     incomplete: IncompleteAnswers,
 }
@@ -509,8 +517,7 @@ impl QueryRunner {
     pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
         let result = self.engine.query(query, &self.limits, &self.cancellation);
         let result = result.map_err(|error| Refusal::new(error.code(), error))?;
-        let scanned = result.explain.points_scanned;
-        self.monitor.metrics.query_points_scanned.add(scanned);
+        self.count_scanned(result.explain.points_scanned);
         if let Some(first) = result.incomplete.first() {
             self.monitor.metrics.incomplete_answers.add(1);
             if self.incomplete == IncompleteAnswers::Refuse {
@@ -524,6 +531,11 @@ impl QueryRunner {
             }
         }
         Ok(result)
+    }
+
+    /// Counts the points that a successful query read.
+    pub fn count_scanned(&self, points: u64) {
+        self.monitor.metrics.query_points_scanned.add(points);
     }
 }
 
@@ -644,6 +656,33 @@ pub(crate) mod tests {
         });
         engine.commit(batches.collect()).unwrap();
         (directory, Arc::new(engine))
+    }
+
+    /// Each value is written so that it reads back the same, however small, large, or odd it is.
+    #[tokio::test]
+    async fn a_range_writes_every_value_exactly() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let values = [-0.0, 1e300, f64::NAN, 0.1 + 0.2, -5e-324];
+        let points = values
+            .iter()
+            .zip(-2..)
+            .map(|(&value, time)| ("cpu".parse().unwrap(), Point::new(time, value)));
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        let queries = Queries::new(Arc::new(engine), 1, Limits::default(), Arc::default());
+        let answer = queries
+            .range("cpu".parse().unwrap(), i64::MIN, i64::MAX)
+            .await;
+        assert_eq!(
+            answer.unwrap().answer,
+            // Very large and very small values are written with all their digits.
+            format!(
+                "POINTS 5 -2 -0;-1 {};0 NaN;1 0.30000000000000004;2 {}",
+                1e300, -5e-324
+            )
+        );
     }
 
     #[tokio::test]
@@ -874,7 +913,8 @@ pub(crate) mod tests {
         };
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let cpu: SeriesKey = "cpu".parse().unwrap();
-        let writes = (0..1_000).map(|batch| {
+        // Enough points that the query takes many times longer than stopping it, also on a busy machine.
+        let writes = (0..4_000).map(|batch| {
             let times = batch * 600..(batch + 1) * 600;
             PreparedWrite::batch(times.map(|time| (cpu.clone(), Point::new(time, 1.0)))).unwrap()
         });

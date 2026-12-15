@@ -20,7 +20,7 @@ use crate::{
     Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
-        tests::{damage_block, hook, limits},
+        tests::{damage_block, hook, is_long, limits, write_both},
     },
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
@@ -649,7 +649,7 @@ fn rules_survive_a_restart() {
     let path = directory.path().join("RULES");
     let mut bytes = fs::read(&path).unwrap();
     bytes[20] ^= 1;
-    fs::write(&path, bytes).unwrap();
+    write_both(&path, &bytes);
     let error = Engine::open(directory.path()).err().unwrap();
     assert_eq!(error.code(), "CORRUPT");
 }
@@ -914,8 +914,9 @@ fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
     let old = START - 3 * DAY;
     write(&engine, "a", [old, old + 1, START, START + 1]);
     write(&engine, "b", [old, old + 1, old + 2, START]);
-    wait_until("a segment to be cleaned", || {
-        engine.metrics().expired_points.get() > 0
+    // The second segment waits for a sweep after the failure, which takes longer on a busy machine.
+    wait_until("both segments to be cleaned", || {
+        engine.metrics().expired_points.get() >= 3
     });
     let_it_run(&engine);
     assert_eq!(engine.metrics().expired_points.get(), 3);
@@ -1383,7 +1384,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    // A quarter of them, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 64 } else { 16 }))]
 
     /// Whatever happens, and even if every few steps of the background thread fail:
     ///

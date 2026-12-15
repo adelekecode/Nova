@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use nova_protocol::{MAX_INCOMPLETE, write_value};
+use nova_protocol::{MAX_INCOMPLETE, estimated_bytes, write_value};
 use nova_query::{Incomplete, SeriesResult};
 use nova_types::{Point, SeriesKey};
 
@@ -11,7 +11,10 @@ use crate::commands::Refusal;
 /// Writes the result of a query. If points can't be read, `incomplete` lists at most [`MAX_INCOMPLETE`] of the times
 /// in which they are missing.
 pub fn write_result(series: &[SeriesResult], incomplete: &[Incomplete]) -> String {
-    let mut text = r#"{"series":["#.to_owned();
+    // JSON adds about a dozen bytes to each point.
+    let points: usize = series.iter().map(|series| series.points.len()).sum();
+    let mut text = String::with_capacity(estimated_bytes(series) + 12 * points);
+    text.push_str(r#"{"series":["#);
     for (index, SeriesResult { key, points }) in series.iter().enumerate() {
         if index > 0 {
             text.push(',');
@@ -160,6 +163,14 @@ mod tests {
             assert!(found.to_bits() == value.to_bits() || (found.is_nan() && value.is_nan()));
         }
         assert_eq!(write_result(&[], &[]), "{\"series\":[]}\n");
+        let series = [SeriesResult {
+            key: r#"cpu{host="a"}"#.parse().unwrap(),
+            points: vec![Point::new(-5, 1.5), Point::new(7, f64::NAN)],
+        }];
+        assert_eq!(
+            write_result(&series, &[]),
+            "{\"series\":[{\"metric\":\"cpu\",\"labels\":{\"host\":\"a\"},\"points\":[[-5,1.5],[7,\"NaN\"]]}]}\n"
+        );
     }
 
     #[test]

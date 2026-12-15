@@ -48,9 +48,10 @@ fn commands_work_after_the_server_was_restarted() {
 
 #[test]
 fn says_how_to_start_a_server_if_there_is_none() {
-    let unused = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .unwrap();
+    // Bound but not listening: connections are refused, and no server of another test gets the port meanwhile.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let unused = reserved.local_addr().unwrap();
     let result = nova_cli(unused).arg("PING").output().unwrap();
     assert_eq!(result.status.code(), Some(1));
     let error = String::from_utf8(result.stderr).unwrap();

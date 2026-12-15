@@ -4,6 +4,8 @@ mod checkpoint;
 mod counting;
 mod deletions;
 mod descriptions;
+#[cfg(test)]
+mod direct_tests;
 mod discovery;
 mod disk;
 mod durability;
@@ -14,11 +16,13 @@ mod merge_policy;
 mod metrics;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
+mod recovery;
 mod removal_policy;
 mod required;
 mod reserve;
 mod retention;
 mod segments;
+mod snapshot;
 mod view;
 
 use std::{
@@ -49,17 +53,19 @@ use gaps::GapBook;
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
-pub use metrics::{EngineMetrics, EngineStatus};
+pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
-    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
+    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LogStart,
+    LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError,
+    UnclearStart, UnknownRecords,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
-    StoredRule, Wal, WalError, WalFrame, WalRecord, damaged, store_rules, sync,
+    StoredRule, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
+    store_rules, sync,
 };
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
@@ -69,8 +75,9 @@ use reserve::Reserve;
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
+pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
-use tracing::warn;
+use tracing::{error, warn};
 use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
@@ -189,7 +196,7 @@ pub struct EngineOptions {
     /// When writes are acknowledged.
     pub durability: Durability,
     /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
-    /// is [`Durability::Unsafe`]. Writes wait for the disk when it is too slow for this.
+    /// is [`Durability::Fast`]. Writes wait for the disk when it is too slow for this.
     pub max_unsynced: Duration,
     /// How long to keep the points of series that no [`RetentionRule`] matches.
     pub retention: Retention,
@@ -288,6 +295,16 @@ impl Resolved {
             refused: None,
         })
     }
+}
+
+/// A write that [`Engine::try_commit`] committed.
+#[derive(Debug)]
+pub struct DirectCommit {
+    /// The same as the result of [`Engine::commit`] for it.
+    pub result: Result<(), EngineError>,
+    /// Whether memory or the log is full now. A call of [`Engine::commit`] without writes then starts a new log, which
+    /// takes several synchronizations.
+    pub is_full: bool,
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -419,9 +436,6 @@ pub enum EngineError {
     /// Reading or writing a segment failed.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// A log that holds acknowledged writes does not exist.
-    #[error("log {} is missing; restore it from a backup", .0.display())]
-    MissingLog(PathBuf),
     /// The disk has only this many bytes left, which are kept for deleting and moving data. Nothing was
     /// written. See [`DiskLimits::min_free_bytes`].
     #[error("the disk is almost full, with only {0} bytes left; nothing was written")]
@@ -518,7 +532,6 @@ impl EngineError {
             Self::Wal(error) => error.code(),
             Self::Index(error) => error.code(),
             Self::Storage(error) => error.code(),
-            Self::MissingLog(_) => "MISSING_LOG",
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
             Self::SeriesMemoryLimit { .. } | Self::MemoryShort => "SERIES_MEMORY_LIMIT",
@@ -607,6 +620,7 @@ impl Engine {
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        let healed = heal_small_files(directory)?;
         let existing = required::check(directory)?;
         let gaps = GapBook::load(directory)?;
         let descriptions = Arc::new(Descriptions::load(
@@ -626,6 +640,7 @@ impl Engine {
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
+        logs::remove_unfinished(directory)?;
 
         let last_deletion = deletions.last_log();
         memory.description_bytes = descriptions.bytes();
@@ -634,19 +649,9 @@ impl Engine {
             memory.add_disk_segment(Arc::clone(segment));
         }
         memory.set_unusable(&store);
-        let logs = logs::live(directory, store.first_log())?;
-        let (number, wal, bytes) = match logs.last() {
-            Some(last) => {
-                let wal = Wal::open(&last.path)?;
-                let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
-                (last.number, wal, bytes)
-            }
-            None => (0, Wal::create(logs::path(directory, 0))?, 0),
-        };
-        if let Some(missing) = last_deletion.filter(|&last| last > number) {
-            // New writes would go to a log that counts as older than the deletion.
-            return Err(EngineError::MissingLog(logs::path(directory, missing)));
-        }
+        let first_log = store.first_log();
+        let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
+        let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
         let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
@@ -688,22 +693,24 @@ impl Engine {
             hook,
             _directory_lock: directory_lock,
         });
+        shared.metrics.copies_healed.add(healed);
         let checkpointer = Checkpointer::start(Arc::clone(&shared)).map_err(WalError::from)?;
         let mut engine = Self {
             shared,
             checkpointer: Some(checkpointer),
             syncer: None,
         };
+        engine.shared.note_missing(&missing)?;
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().limit_series(limits.series);
-        if durability == Durability::Unsafe {
-            let syncer = durability::start_syncer(Arc::clone(&engine.shared));
-            engine.syncer = Some(syncer.map_err(WalError::from)?);
-        }
+        engine.shared.sync_after_start();
+        let is_fast = durability == Durability::Fast;
+        let syncer = durability::start_syncer(Arc::clone(&engine.shared), is_fast);
+        engine.syncer = Some(syncer.map_err(WalError::from)?);
         Ok(engine)
     }
 
-    /// Writes a point. It is durable when this returns, unless the mode is [`Durability::Unsafe`].
+    /// Writes a point. It is durable when this returns, unless the mode is [`Durability::Fast`].
     ///
     /// A write is an upsert keyed on `(series, timestamp)`: writing the same timestamp again
     /// replaces the previously visible value, and the point count does not grow. Points may be
@@ -719,7 +726,7 @@ impl Engine {
     }
 
     /// Writes a batch of points as a single atomic WAL frame. It is durable when this returns, unless
-    /// the mode is [`Durability::Unsafe`].
+    /// the mode is [`Durability::Fast`].
     ///
     /// The batch becomes visible only after the full frame has been stored.
     /// Within the batch, duplicate `(series, timestamp)` pairs use the last value in command
@@ -764,7 +771,71 @@ impl Engine {
             let commit_one = |write| self.commit_group(vec![write])?.into_iter().sum();
             return Ok(writes.into_iter().map(commit_one).collect());
         }
+        #[cfg(test)]
+        let writes = match <[PreparedWrite; 1]>::try_from(writes) {
+            Ok([write]) if tests::commits_directly() => match self.try_commit(write) {
+                Ok(commit) => {
+                    // As the server does: the writer starts a new log.
+                    if commit.is_full {
+                        self.commit_group(Vec::new())?;
+                    }
+                    return Ok(vec![commit.result.map(|()| 0)]);
+                }
+                Err(write) => vec![write],
+            },
+            Ok(writes) => writes.into(),
+            Err(writes) => writes,
+        };
         self.commit_group(writes)
+    }
+
+    /// Commits a write right away if that needs no waiting, no synchronization and no new log, or gives it back
+    /// unchanged. Only in [`Durability::Fast`], and only for series that exist.
+    ///
+    /// It changes nothing before it decides, so a write that comes back can go to [`Engine::commit`] as it is. The
+    /// order of writes is the order in which they took the log, as with [`Engine::commit`].
+    ///
+    /// # Errors
+    ///
+    /// Gives the write back if it has to wait for [`Engine::commit`].
+    pub fn try_commit(&self, write: PreparedWrite) -> Result<DirectCommit, PreparedWrite> {
+        let shared = &self.shared;
+        if shared.durability != Durability::Fast {
+            return Err(write);
+        }
+        // Every check of `commit_group` that can wait, synchronize or start a new log comes first.
+        let Some(mut log) = shared.try_lock_log() else {
+            return Err(write);
+        };
+        let is_ready = !shared.is_sync_due(&log)
+            && shared.disk_shortage().is_none()
+            && log.wal.takes_writes()
+            && log.bytes < MAX_LOG_BYTES;
+        if !is_ready {
+            return Err(write);
+        }
+        let Some(memory) = shared.try_read_memory() else {
+            return Err(write);
+        };
+        let writes = [write];
+        // Only for series that exist and room that is free. The memory isn't changed.
+        let resolved = (!memory.is_full())
+            .then(|| Resolved::existing(&memory, &writes))
+            .flatten();
+        let [write] = writes;
+        let Some(resolved) = resolved else {
+            drop(memory);
+            return Err(write);
+        };
+
+        memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
+        drop(memory);
+        let frames = [write.frame];
+        let result = shared.store(&mut log, &frames, resolved.accepted, Vec::new());
+        Ok(DirectCommit {
+            is_full: result.as_ref().is_ok_and(|is_full| *is_full),
+            result: result.map(drop),
+        })
     }
 
     fn commit_group(
@@ -775,11 +846,7 @@ impl Engine {
         let mut log = shared.lock_log();
         let points: usize = writes.iter().map(|write| write.records.len()).sum();
         shared.sync_if_due(&mut log)?;
-        if let Some(free) = shared.disk_shortage() {
-            let records = writes.iter().flat_map(|write| &write.records);
-            shared.note_refused(records.map(|record| record.point.timestamp));
-            return Err(EngineError::DiskFull(free));
-        }
+        shared.can_write(&mut log, &writes)?;
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
         let mut needed = points * memory::POINT_BYTES;
@@ -826,7 +893,6 @@ impl Engine {
             mut results,
             refused,
         } = resolved;
-        let accepted_points: usize = accepted.iter().map(Vec::len).sum();
         let is_accepted = writes.into_iter().zip(&results);
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
@@ -841,28 +907,7 @@ impl Engine {
             new_keys.extend(keys);
         }
 
-        let appended = shared.append(&mut log, &frames);
-        let mut memory = shared.write_memory();
-        memory.finish_storing();
-        if let Err(error) = appended {
-            memory.forget(created);
-            // Those that existed were kept for this write, even if all of their points expired meanwhile.
-            let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
-            memory.forget_unused(series);
-            let error = EngineError::from(error);
-            if error.is_disk_full() {
-                let points = accepted.iter().flatten();
-                shared.note_refused(points.map(|(_, point)| point.timestamp));
-            }
-            return Err(error);
-        }
-        shared.metrics.points_written.add(accepted_points as u64);
-        memory.insert(accepted.into_iter().flatten());
-        if !created.is_empty() {
-            memory.warn_of_series();
-        }
-        let is_full = memory.is_full() || log.bytes >= MAX_LOG_BYTES;
-        drop(memory);
+        let is_full = shared.store(&mut log, &frames, accepted, created)?;
         if is_full {
             shared.replace_log(&mut log);
         }
@@ -1273,7 +1318,7 @@ impl Engine {
         self.shared.durability
     }
 
-    /// Returns how far back unsynchronized writes can go if the mode is [`Durability::Unsafe`].
+    /// Returns how far back unsynchronized writes can go if the mode is [`Durability::Fast`].
     #[must_use]
     pub fn max_unsynced(&self) -> Duration {
         self.shared.max_unsynced
@@ -1319,6 +1364,7 @@ impl Engine {
             disk: disk_status,
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
+            damaged_logs: recovery::damaged_logs(&self.shared.directory),
         }
     }
 
@@ -1369,6 +1415,8 @@ impl Drop for Engine {
             // A panic there was already reported, and the logs still have everything.
             let _ = thread.map(JoinHandle::join);
         }
+        // So that a start knows how far the log was synchronized. Without it, a start is only more careful.
+        self.shared.mark_log(&mut self.shared.lock_log());
     }
 }
 
@@ -1399,26 +1447,51 @@ impl Shared {
             let mut is_split = false;
             let mut index_error = None;
             let mut replayed = 0_usize;
-            Wal::replay_each(&log.path, log.end, |WalRecord { series, point }| {
-                let mut memory = self.write_memory();
-                match memory.index.get_or_create(&series) {
-                    Ok(id) => memory.insert([(id, point)]),
-                    Err(error) => index_error = Some(error),
+            let mut apply = |records: Vec<WalRecord>| {
+                for WalRecord { series, point } in records {
+                    let mut memory = self.write_memory();
+                    match memory.index.get_or_create(&series) {
+                        Ok(id) => memory.insert([(id, point)]),
+                        Err(error) => index_error = Some(error),
+                    }
+                    // Within the limit, as writes are, but nothing is refused. Counting takes a little time, so
+                    // only now and then.
+                    replayed += 1;
+                    let is_over = replayed.is_multiple_of(REPLAY_CHECK_POINTS)
+                        && !memory.has_room(memory::POINT_BYTES)
+                        && memory.is_worth_sealing();
+                    if memory.is_full() || is_over {
+                        memory.seal(None);
+                        drop(memory);
+                        is_split = true;
+                        self.signals.request();
+                        self.wait_for_room(memory::POINT_BYTES, false);
+                    }
                 }
-                // Within the limit, as writes are, but nothing is refused. Counting takes a little time, so only
-                // now and then.
-                replayed += 1;
-                let is_over = replayed.is_multiple_of(REPLAY_CHECK_POINTS)
-                    && !memory.has_room(memory::POINT_BYTES)
-                    && memory.is_worth_sealing();
-                if memory.is_full() || is_over {
-                    memory.seal(None);
-                    drop(memory);
-                    is_split = true;
-                    self.signals.request();
-                    self.wait_for_room(memory::POINT_BYTES, false);
+            };
+            // Usually, nothing is damaged, and the log is read once.
+            let unclear = UnclearStart::Either;
+            let report = read_for_start(&log.path, log.end, unclear, |write| {
+                if !write.is_after_damage {
+                    apply(write.records);
                 }
             })?;
+            if !report.unknown.is_empty() {
+                return Err(WalError::UnsupportedRecord.into());
+            }
+            let decision = recovery::decide(&report, log.end);
+            match decision {
+                recovery::Decision::Intact => {}
+                recovery::Decision::Cut { at } => self.cut_log(&log.path, &report, at)?,
+                recovery::Decision::Keep { reason } => {
+                    read_for_start(&log.path, log.end, unclear, |write| {
+                        if write.is_after_damage {
+                            apply(write.records);
+                        }
+                    })?;
+                    self.keep_log(&log.path, &report, reason);
+                }
+            }
             if let Some(error) = index_error {
                 return Err(error.into());
             }
@@ -1426,25 +1499,145 @@ impl Shared {
                 self.write_memory().seal(Some(log.number + 1));
                 self.signals.request();
                 self.wait_for_room(memory::POINT_BYTES, false);
-            } else if is_split {
+                continue;
+            }
+            let mut active = self.lock_log();
+            if active.number == log.number && matches!(decision, recovery::Decision::Keep { .. }) {
+                active.wal.refuse_writes();
+            }
+            if active.number != log.number {
+                // The log couldn't be opened, and a new one took its place.
+                self.write_memory().seal(Some(active.number));
+                self.signals.request();
+            } else if let Err(error) = self.leave_earlier_log(&mut active) {
+                // Queries work without it, and so does what can free space on a full disk.
+                warn!(%error, "failed to start a new log; writes are refused until it works");
+            } else if is_split && active.number == log.number {
                 // Otherwise every restart would replay this log in full until the next checkpoint.
-                self.replace_log(&mut self.lock_log());
+                self.replace_log(&mut active);
             }
         }
         Ok(())
     }
 
-    /// Stores frames, and makes them durable unless the mode is unsafe.
+    /// Notes the logs that are missing, although later ones are there. Writes in them are lost.
+    fn note_missing(&self, missing: &[u64]) -> Result<(), EngineError> {
+        for &number in missing {
+            let path = logs::path(&self.directory, number);
+            error!(log = %path.display(), "a log is missing, and writes in it are lost; Nova goes on without it; see docs/guides/problems/damaged-log.md");
+            let note = recovery::Note::missing(&path, self.now().wall);
+            self.with_reserve(|| Ok(note.store(&self.directory).map_err(WalError::from)?))?;
+        }
+        Ok(())
+    }
+
+    /// Cuts a log where it is damaged after its last synchronization, as a loss of power leaves it.
+    fn cut_log(&self, path: &Path, report: &LogReport, at: u64) -> Result<(), EngineError> {
+        nova_storage::cut(path, at)?;
+        let bytes = report.len - at;
+        let since = report.marks.last().map(|(_, mark)| mark.time_ms);
+        warn!(
+            log = %path.display(),
+            bytes,
+            synchronized_until_ms = since,
+            "cut the end of the log, which was never synchronized; the writes from then on are missing"
+        );
+        self.metrics.log_bytes_cut.add(bytes);
+        Ok(())
+    }
+
+    /// Keeps a damaged log as it is, after its intact writes were read. A note says what is missing, so that it is
+    /// renamed instead of deleted.
+    fn keep_log(&self, path: &Path, report: &LogReport, reason: &str) {
+        let mut note = recovery::Note::of(path, report, reason, self.now().wall);
+        // A later start finds it again, before its points are in segments, and maybe for another reason: the start made a
+        // new log without an end to this one. What the first start found is what happened.
+        if let Some(earlier) = recovery::note_of(path) {
+            note.found_ms = earlier.found_ms;
+            note.reason = earlier.reason;
+        }
+        error!(
+            log = %path.display(),
+            reason = note.reason,
+            damaged_bytes = note.damaged_bytes,
+            writes = note.writes,
+            points = note.points,
+            "a log is damaged, and writes in it can be missing; Nova keeps it as it is, with all intact writes, and goes on; see docs/guides/problems/damaged-log.md"
+        );
+        let stored =
+            self.with_reserve(|| Ok(note.store(&self.directory).map_err(WalError::from)?));
+        if let Err(error) = stored {
+            error!(
+                %error,
+                log = %path.display(),
+                "failed to store the note about a damaged log; it is deleted like any other once its points are in segments"
+            );
+        }
+    }
+
+    /// Fails if writes can't go into the log now: if the disk is full, or the log takes no writes and no new one can be
+    /// started. Refused points are counted if the disk is full.
+    fn can_write(&self, log: &mut ActiveLog, writes: &[PreparedWrite]) -> Result<(), EngineError> {
+        let note_refused = || {
+            let records = writes.iter().flat_map(|write| &write.records);
+            self.note_refused(records.map(|record| record.point.timestamp));
+        };
+        if let Some(free) = self.disk_shortage() {
+            note_refused();
+            return Err(EngineError::DiskFull(free));
+        }
+        self.leave_earlier_log(log).inspect_err(|error| {
+            if error.is_disk_full() {
+                note_refused();
+            }
+        })
+    }
+
+    /// Appends the frames of writes whose series are found and that take part in [`Memory::start_storing`], and then
+    /// adds their points to memory. Returns whether memory or the log is full now, so that a new log should start.
+    fn store(
+        &self,
+        log: &mut ActiveLog,
+        frames: &[WalFrame],
+        accepted: Vec<Vec<(SeriesId, Point)>>,
+        created: Vec<SeriesId>,
+    ) -> Result<bool, EngineError> {
+        let appended = self.append(log, frames);
+        let mut memory = self.write_memory();
+        memory.finish_storing();
+        if let Err(error) = appended {
+            memory.forget(created);
+            // Those that existed were kept for this write, even if all of their points expired meanwhile.
+            let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
+            memory.forget_unused(series);
+            let error = EngineError::from(error);
+            if error.is_disk_full() {
+                let points = accepted.iter().flatten();
+                self.note_refused(points.map(|(_, point)| point.timestamp));
+            }
+            return Err(error);
+        }
+        let points: usize = accepted.iter().map(Vec::len).sum();
+        self.metrics.points_written.add(points as u64);
+        memory.insert(accepted.into_iter().flatten());
+        if !created.is_empty() {
+            memory.warn_of_series();
+        }
+        Ok(memory.is_full() || log.bytes >= MAX_LOG_BYTES)
+    }
+
+    /// Stores frames, and makes them durable unless the mode is fast.
     fn append(&self, log: &mut ActiveLog, frames: &[WalFrame]) -> Result<(), WalError> {
         if frames.is_empty() {
             return Ok(());
         }
         let started = Instant::now();
-        let is_unsafe = self.durability == Durability::Unsafe;
+        let before = log.wal.bytes();
+        let is_fast = self.durability == Durability::Fast;
         let mut append = || {
             #[cfg(test)]
             self.reach(Stage::Append)?;
-            if is_unsafe {
+            if is_fast {
                 log.wal.write_frames(frames)
             } else {
                 log.wal.append_frames(frames)
@@ -1458,19 +1651,34 @@ impl Shared {
             metrics.log_failures.increment();
             self.lock_failures().log = Some(error.to_string());
         } else {
-            if is_unsafe {
+            if is_fast {
                 self.add_unsynced(started);
             }
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
-            let bytes: usize = frames.iter().map(WalFrame::size).sum();
-            metrics.log_bytes.add(bytes as u64);
-            log.bytes += bytes as u64;
+            // A mark in front of the frames counts too.
+            let bytes = log.wal.bytes() - before;
+            metrics.log_bytes.add(bytes);
+            log.bytes += bytes;
             if let Some(disk) = &self.disk {
-                disk.add_written(bytes as u64);
+                disk.add_written(bytes);
             }
             self.lock_failures().log = None;
         }
+        result
+    }
+
+    /// Starts a new log if nothing can be added to the current one: an earlier version of Nova wrote it, or the start
+    /// keeps it as damaged.
+    fn leave_earlier_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        if log.wal.takes_writes() {
+            return Ok(());
+        }
+        let result = self.try_replace_log(log);
+        if result.is_err() {
+            self.metrics.log_failures.increment();
+        }
+        self.lock_failures().log = result.as_ref().err().map(ToString::to_string);
         result
     }
 
@@ -1490,13 +1698,19 @@ impl Shared {
     /// Does the same as [`Shared::replace_log`], and returns why it failed.
     fn try_replace_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let number = log.number + 1;
+        // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
+        if !log.is_suspect {
+            log.wal.end()?;
+            self.add_unsynced(Instant::now());
+        }
         self.sync_contents(log)?;
         let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
         self.reach(Stage::LogCreated)?;
+        let bytes = wal.file_bytes()?;
         *log = ActiveLog {
             number,
             wal,
-            bytes: 0,
+            bytes,
             is_stuck: false,
             is_suspect: false,
         };
@@ -1659,6 +1873,15 @@ impl Shared {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns `None` if another thread holds the log.
+    fn try_lock_log(&self) -> Option<MutexGuard<'_, ActiveLog>> {
+        match self.log.try_lock() {
+            Ok(log) => Some(log),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     // Files are only changed as a whole, and what is in memory only afterwards.
     fn lock_files(&self) -> MutexGuard<'_, Files> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1675,6 +1898,15 @@ impl Shared {
 
     fn read_memory(&self) -> RwLockReadGuard<'_, Memory> {
         self.memory.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns `None` if another thread changes the memory.
+    fn try_read_memory(&self) -> Option<RwLockReadGuard<'_, Memory>> {
+        match self.memory.try_read() {
+            Ok(memory) => Some(memory),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn write_memory(&self) -> RwLockWriteGuard<'_, Memory> {
@@ -1809,7 +2041,7 @@ fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
 }
 
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that
-/// were replaced by segments are not included.
+/// were replaced by segments are not included. `unclear` says how to read a log whose format can't be told.
 ///
 /// # Errors
 ///
@@ -1817,11 +2049,12 @@ fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
 /// error if a log does not exist or cannot be read.
 pub fn inspect_logs(
     data_directory: impl AsRef<Path>,
+    unclear: UnclearStart,
 ) -> Result<Vec<(PathBuf, LogReport)>, EngineError> {
     let (logs, _lock) = lock_existing_logs(data_directory.as_ref())?;
     logs.into_iter()
         .map(|log| {
-            let report = nova_storage::inspect(&log.path, log.end)?;
+            let report = nova_storage::inspect(&log.path, log.end, unclear)?;
             Ok((log.path, report))
         })
         .collect()
@@ -1836,11 +2069,12 @@ pub fn inspect_logs(
 /// error if a log does not exist or cannot be repaired. That original log is then still in place.
 pub fn repair_logs(
     data_directory: impl AsRef<Path>,
+    options: RepairOptions,
 ) -> Result<Vec<(PathBuf, LogRepair)>, EngineError> {
     let (logs, _lock) = lock_existing_logs(data_directory.as_ref())?;
     logs.into_iter()
         .map(|log| {
-            let repair = nova_storage::repair(&log.path, log.end)?;
+            let repair = nova_storage::repair(&log.path, log.end, options)?;
             Ok((log.path, repair))
         })
         .collect()
@@ -1851,13 +2085,83 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
     fs::metadata(logs::path(data_directory, 0)).map_err(WalError::from)?;
     let lock = lock_data_directory(data_directory)?;
     let first_log = SegmentStore::read_first_log(&data_directory.join(SEGMENTS_DIRECTORY_NAME))?;
-    Ok((logs::live(data_directory, first_log)?, lock))
+    Ok((logs::live(data_directory, first_log)?.0, lock))
+}
+
+/// Writes copies of small files again that are missing, damaged, or older than the other copy, and says so. Returns how
+/// many.
+fn heal_small_files(directory: &Path) -> Result<u64, EngineError> {
+    // A copy that only looks damaged for a moment isn't replaced. Waiting for that happens only with real damage, which
+    // tests make often.
+    let pauses = if cfg!(test) {
+        damaged::AT_START
+    } else {
+        damaged::IN_BACKGROUND
+    };
+    let segments = directory.join(SEGMENTS_DIRECTORY_NAME);
+    let healed = heal_copies(directory, &segments, pauses)?;
+    for healed in &healed {
+        let file = healed.path.display();
+        match &healed.failure {
+            None => {
+                warn!(%file, problem = %healed.fault, "wrote a copy of a file again from the other one");
+            }
+            Some(failure) => warn!(
+                %file,
+                problem = %healed.fault,
+                %failure,
+                "could not write a copy of a file again; the other one is used"
+            ),
+        }
+    }
+    Ok(healed.len() as u64)
 }
 
 /// Takes an exclusive lock on a data directory, creating the directory if needed.
 ///
 /// The operating system releases the lock when the returned file closes, including after a crash,
 /// so a leftover lock file never blocks a restart.
+/// Opens the log that new writes go to, or creates it. Also returns the logs to read at the start, and those that are
+/// missing among them.
+fn open_active_log(
+    directory: &Path,
+    first_log: u64,
+    last_deletion: Option<u64>,
+) -> Result<(Vec<logs::LiveLog>, u64, Wal, Vec<u64>), EngineError> {
+    let (logs, mut missing) = logs::live(directory, first_log)?;
+    // New writes have to go to a log that counts as newer than the last deletion. A log that a checkpoint left as
+    // the first one must exist too.
+    let needed = last_deletion.max((first_log > 0).then_some(first_log));
+    let (number, wal) = match logs.last() {
+        Some(last) if needed.is_none_or(|needed| last.number >= needed) => {
+            match Wal::open(&last.path) {
+                Ok(wal) => (last.number, wal),
+                // Its start is damaged. The start reads what is left of it, and keeps it as it is.
+                Err(WalError::Corrupt(_) | WalError::UnclearStart | WalError::LostStart) => {
+                    let number = last.number + 1;
+                    (number, Wal::create(logs::path(directory, number))?)
+                }
+                // A newer version wrote it, and nothing may change. Any other error, such as a file that can't be read
+                // at the moment, isn't damage: a new log would leave this one without its end.
+                Err(error) => return Err(error.into()),
+            }
+        }
+        last => {
+            let number = match needed {
+                None => 0,
+                Some(needed) => {
+                    // These logs are gone, although writes or deletions counted on them.
+                    let after = last.map_or(first_log, |last| last.number + 1);
+                    missing.extend(after..=needed);
+                    needed + 1
+                }
+            };
+            (number, Wal::create(logs::path(directory, number))?)
+        }
+    };
+    Ok((logs, number, wal, missing))
+}
+
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     sync::create_directory(directory, LOCK_FILE_NAME).map_err(WalError::from)?;
     let file = OpenOptions::new()
@@ -1877,21 +2181,34 @@ fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    /// Whether [`super::Engine::commit`] tries [`super::Engine::try_commit`] first in tests, so that they also run on the
+    /// path that a connection takes when nothing else is written. Set with `NOVA_TEST_DIRECT_COMMITS`.
+    pub fn commits_directly() -> bool {
+        static IS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_SET.get_or_init(|| std::env::var_os("NOVA_TEST_DIRECT_COMMITS").is_some())
+    }
+
     use std::{
         fs::{self, OpenOptions},
-        io::Write,
-        sync::mpsc,
+        io::{self, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
 
-    use nova_storage::{Wal, WalError, WalFrame, WalRecord};
+    use nova_storage::{WalError, WalFrame, WalRecord};
     use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 
     use super::{
-        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite, inspect_logs,
-        repair_logs,
+        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite, RepairOptions,
+        UnclearStart,
+        checkpoint::{Stage, tests::hook},
+        inspect_logs, repair_logs,
     };
 
     fn series(text: &str) -> SeriesKey {
@@ -2094,17 +2411,22 @@ mod tests {
     fn repair_requires_an_existing_database_that_is_not_open() {
         let directory = tempdir().unwrap();
         let missing = directory.path().join("missing");
-        assert!(repair_logs(&missing).is_err());
-        assert!(inspect_logs(&missing).is_err());
+        assert!(repair_logs(&missing, RepairOptions::default()).is_err());
+        assert!(inspect_logs(&missing, UnclearStart::Refuse).is_err());
         assert!(!missing.exists());
 
         let engine = Engine::open(directory.path()).unwrap();
         assert!(matches!(
-            repair_logs(directory.path()),
+            repair_logs(directory.path(), RepairOptions::default()),
             Err(EngineError::DataDirectoryLocked(_))
         ));
         drop(engine);
-        assert!(repair_logs(directory.path()).unwrap()[0].1.backup.is_none());
+        assert!(
+            repair_logs(directory.path(), RepairOptions::default()).unwrap()[0]
+                .1
+                .backup
+                .is_none()
+        );
     }
 
     #[test]
@@ -2274,7 +2596,7 @@ mod tests {
         }
 
         let wal_path = directory.path().join("nova.wal");
-        let valid_len = fs::metadata(&wal_path).unwrap().len();
+        let valid = fs::read(&wal_path).unwrap();
         OpenOptions::new()
             .append(true)
             .open(&wal_path)
@@ -2288,7 +2610,13 @@ mod tests {
                 engine.range(&metric, 0, 300).unwrap(),
                 vec![Point::new(100, 1.0), Point::new(200, 2.0)]
             );
-            assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
+            // The damage is cut off, and a mark follows that says how far the log is synchronized.
+            let log = fs::read(&wal_path).unwrap();
+            assert_eq!(log[..valid.len()], valid[..]);
+            assert_eq!(
+                log.len(),
+                valid.len() + crate::checkpoint::tests::END_MARK_BYTES
+            );
             engine.write(metric.clone(), &Point::new(300, 3.0)).unwrap();
         }
 
@@ -2372,18 +2700,22 @@ mod tests {
         assert!(engine.write(series("c"), &Point::new(200, 1.0)).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_commit_does_not_use_up_series_limits() {
         let directory = tempdir().unwrap();
-        let engine = Engine::open_with_limits(directory.path(), series_limit(1)).unwrap();
-        // This device accepts data but cannot be synchronized.
-        let failing = Wal::open("/dev/null").unwrap();
-        let working = std::mem::replace(&mut engine.shared.lock_log().wal, failing);
+        let is_failing = Arc::new(AtomicBool::new(true));
+        let failing = Arc::clone(&is_failing);
+        let hook = hook(move |stage| {
+            if stage == Stage::Append && failing.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), series_limit(1), hook).unwrap();
         assert!(engine.write(series("a"), &Point::new(100, 1.0)).is_err());
         assert_eq!((engine.metric_count(), engine.series_count()), (0, 0));
 
-        engine.shared.lock_log().wal = working;
+        is_failing.store(false, Ordering::Relaxed);
         engine.write(series("b"), &Point::new(100, 1.0)).unwrap();
         assert_eq!(engine.series_count(), 1);
     }
