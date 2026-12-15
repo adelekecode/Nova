@@ -12,9 +12,11 @@ name = "nova-server"
 path = "src/main.rs"
 
 [features]
-default = ["http"]
-# Writing and querying over HTTP.
-http = ["dep:hyper", "dep:serde", "dep:serde_json"]
+default = ["http", "tls"]
+# Encrypted connections. This needs a C compiler.
+tls = ["dep:rustls", "dep:tokio-rustls"]
+# Writing and querying over HTTP, and receiving data from Prometheus.
+http = ["dep:hyper", "dep:nova-prometheus", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,13 +25,16 @@ getrandom.workspace = true
 hyper = { workspace = true, optional = true }
 nova-engine.workspace = true
 nova-metrics.workspace = true
+nova-prometheus = { workspace = true, optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
+rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -37,6 +42,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 crc32fast.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format"] }
+rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

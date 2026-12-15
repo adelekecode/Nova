@@ -61,6 +61,8 @@
 
 mod batch;
 mod connection;
+#[cfg(feature = "tls")]
+mod encryption;
 mod error;
 mod options;
 mod pool;
@@ -80,6 +82,8 @@ use nova_protocol::{Command, QueryCommand, RetentionCommand, parse_result, parse
 use tokio::time::sleep;
 
 pub use batch::Batch;
+#[cfg(feature = "tls")]
+pub use encryption::Encryption;
 pub use error::Error;
 pub use nova_protocol::RetentionList;
 pub use nova_query::{Aggregation, Function, Operation, SeriesResult};

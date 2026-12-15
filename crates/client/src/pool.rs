@@ -69,8 +69,12 @@ impl Pool {
         }
         let connection = loop {
             match state.idle.pop() {
-                Some((connection, _)) if connection.is_open() => break Some(connection),
-                Some(_) => state.has_lost_one = true,
+                Some((mut connection, _)) => {
+                    if connection.is_open() {
+                        break Some(connection);
+                    }
+                    state.has_lost_one = true;
+                }
                 None => break None,
             }
         };
@@ -97,7 +101,7 @@ impl Pool {
 }
 
 async fn open(options: &Options) -> Result<Connection, Error> {
-    let opening = Connection::open(&options.address, options.password.as_ref());
+    let opening = Connection::open(options);
     match timeout(options.connect_timeout, opening).await {
         Ok(Ok(connection)) => Ok(connection),
         Ok(Err(NotOpened::Refused(error))) => Err(error),

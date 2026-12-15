@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Context;
-use nova_client::Options;
+use nova_client::{Encryption, Options};
 use nova_server::Password;
 
 /// A server to measure.
@@ -11,6 +11,8 @@ use nova_server::Password;
 pub struct Server {
     pub address: SocketAddr,
     pub password: Option<Password>,
+    /// Whether and how to encrypt the connections.
+    pub encryption: Option<Encryption>,
 }
 
 impl Server {
@@ -25,6 +27,10 @@ impl Server {
             .reconnect(false)
             .answer_timeout(Duration::MAX)
             .max_request_bytes(usize::MAX);
+        let options = match &self.encryption {
+            Some(encryption) => options.encryption(encryption.clone()),
+            None => options,
+        };
         match &self.password {
             Some(password) => options.password(password.reveal()),
             None => options,

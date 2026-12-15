@@ -1,5 +1,7 @@
 //! Deciding what to do with each chunk of a series before reading any of them.
 
+use nova_types::is_stale_marker;
+
 use crate::{ChunkInfo, Function, Operation, Query, TimeRange, bucket::Bucket};
 
 /// A chunk that overlaps the queried range.
@@ -64,6 +66,10 @@ fn validate<C>(info: &ChunkInfo<C>) -> Result<(), &'static str> {
     {
         return Err("chunk statistics contradict each other");
     }
+    let ends = info.statistics.and_then(|statistics| statistics.ends);
+    if ends.is_some_and(|ends| ends > info.count) {
+        return Err("chunk has more ends than points");
+    }
     Ok(())
 }
 
@@ -77,11 +83,23 @@ fn statistics_suffice<C>(query: &Query, range: TimeRange, info: &ChunkInfo<C>) -
     }
     match query.operation() {
         Operation::Points | Operation::First(_) => false,
-        Operation::Last(count) => *count == 1 && statistics.last_value.is_some(),
+        // If the series ended there, the last real value is somewhere before.
+        Operation::Last(count) => {
+            *count == 1
+                && statistics
+                    .last_value
+                    .is_some_and(|value| !is_stale_marker(value))
+        }
         Operation::Aggregate(aggregation) => {
             let known = match aggregation.function {
-                Function::Min | Function::Max | Function::Count => true,
-                Function::Sum | Function::Avg => statistics.sum.is_some(),
+                // Without any number, the chunk can be one that doesn't count at all.
+                Function::Min | Function::Max => {
+                    statistics.ends.is_some() || !statistics.min.is_nan()
+                }
+                Function::Count => statistics.ends.is_some(),
+                Function::Sum | Function::Avg => {
+                    statistics.sum.is_some() && statistics.ends.is_some()
+                }
                 // Statistics do not tell whether the values decreased within the chunk.
                 Function::Rate => false,
             };

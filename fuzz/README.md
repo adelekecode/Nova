@@ -11,6 +11,8 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `timeseries` | Parsing a time series command of Redis never panics, the result keeps the rules that the server relies on, and it can be written and read again |
 | `promql` | Reading a query of Prometheus never panics or exceeds its limits, and what was read can be written and read again |
 | `http` | Lines, JSON, and other texts in HTTP requests never cause a panic, and all points that are accepted can be stored and mean the same in Nova's own protocol |
+| `remote_write` | A message from Prometheus is read the same twice, nothing in it disappears without being counted, and every series that is accepted can be written as text and read again |
+| `remote_write_body` | A compressed body never takes more memory than it announces, and is expanded or refused without panicking |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 <<<<<<< HEAD
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
@@ -36,9 +38,9 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, and `values` write small files for
-every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
-macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
+All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, `remote_write`, `remote_write_body`, and `values`
+write small files for every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them
+much faster. On macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
 
 ```bash
 diskutil erasevolume HFS+ nova-fuzz $(hdiutil attach -nomount ram://131072)

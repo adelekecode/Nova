@@ -6,12 +6,12 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
 
-use crate::{Error, options::Password};
+use crate::{Error, options::Options};
 
 /// How much is read at once.
 const READ_BYTES: usize = 16 * 1024;
@@ -41,8 +41,53 @@ impl From<io::Error> for NotOpened {
     }
 }
 
+/// The bytes to and from a server.
+enum Stream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Encrypted(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl Stream {
+    async fn open(options: &Options) -> io::Result<Self> {
+        let stream = TcpStream::connect(&options.address).await?;
+        // Requests are written in one piece, so waiting for more would only delay them.
+        stream.set_nodelay(true)?;
+        #[cfg(feature = "tls")]
+        if let Some(encryption) = &options.encryption {
+            let stream = encryption.connect(&options.address, stream).await?;
+            return Ok(Self::Encrypted(Box::new(stream)));
+        }
+        Ok(Self::Plain(stream))
+    }
+
+    /// Whether the server has neither sent anything nor closed the connection.
+    fn is_silent(&mut self) -> bool {
+        match self {
+            Self::Plain(stream) => {
+                let read = stream.try_read(&mut [0]);
+                matches!(read, Err(error) if error.kind() == ErrorKind::WouldBlock)
+            }
+            // This also reads what only the encryption needs, which isn't an answer.
+            #[cfg(feature = "tls")]
+            Self::Encrypted(stream) => {
+                use std::{
+                    pin::Pin,
+                    task::{Context, Waker},
+                };
+                use tokio::io::{AsyncRead, ReadBuf};
+
+                let mut context = Context::from_waker(Waker::noop());
+                let mut byte = [0];
+                let read = Pin::new(stream).poll_read(&mut context, &mut ReadBuf::new(&mut byte));
+                read.is_pending()
+            }
+        }
+    }
+}
+
 pub struct Connection {
-    stream: TcpStream,
+    stream: Stream,
     /// What has arrived, but doesn't belong to a complete answer yet.
     input: Vec<u8>,
 }
@@ -52,19 +97,18 @@ impl Connection {
     ///
     /// A server without one accepts the connection, says so, and closes it. Without this check, the first
     /// request could get lost that way, and nobody would know whether it was carried out.
-    pub async fn open(address: &str, password: Option<&Password>) -> Result<Self, NotOpened> {
-        let stream = TcpStream::connect(address).await?;
-        // Requests are written in one piece, so waiting for more would only delay them.
-        stream.set_nodelay(true)?;
+    pub async fn open(options: &Options) -> Result<Self, NotOpened> {
+        let (user, password) = (options.user.as_deref(), options.password.as_ref());
         let mut connection = Self {
-            stream,
+            stream: Stream::open(options).await?,
             input: Vec::new(),
         };
         let (requests, expected): (_, &[_]) = match password {
-            Some(password) => (
-                format!("AUTH {}\nPING\n", password.reveal()),
-                &["OK", "PONG"],
-            ),
+            Some(password) => {
+                let user = user.unwrap_or("default");
+                let requests = format!("AUTH {user} {}\nPING\n", password.reveal());
+                (requests, &["OK", "PONG"])
+            }
             None => ("PING\n".to_owned(), &["PONG"]),
         };
         let mut answers = Vec::new();
@@ -96,9 +140,8 @@ impl Connection {
     ///
     /// The server only sends something without being asked before it closes a connection, so anything
     /// that has arrived means that it can't.
-    pub fn is_open(&self) -> bool {
-        let read = self.stream.try_read(&mut [0]);
-        self.input.is_empty() && matches!(read, Err(error) if error.kind() == ErrorKind::WouldBlock)
+    pub fn is_open(&mut self) -> bool {
+        self.input.is_empty() && self.stream.is_silent()
     }
 
     /// Sends some requests and adds the answer to each to `answers`, until it has `count`.
@@ -111,54 +154,88 @@ impl Connection {
         limit: Duration,
         answers: &mut Vec<String>,
     ) -> Result<(), Interrupted> {
-        let (mut reader, mut writer) = self.stream.split();
-        let mut unsent = requests.as_bytes();
-        let mut failure = None;
-        // How much of the input has no end of a line.
-        let mut searched = 0;
-        while answers.len() < count {
-            self.input.reserve(READ_BYTES);
-            let step = async {
-                tokio::select! {
-                    written = writer.write(unsent), if !unsent.is_empty() => Step::Sent(written),
-                    read = reader.read_buf(&mut self.input) => Step::Received(read),
-                }
-            };
-            match timeout(limit, step).await {
-                Err(_) => return Err(Interrupted::Timeout),
-                Ok(Step::Sent(Ok(written))) if written > 0 => unsent = &unsent[written..],
-                Ok(Step::Sent(result)) => {
-                    // The server may have said why it closed the connection, so go on reading.
-                    failure = Some(result.err().unwrap_or_else(|| ErrorKind::WriteZero.into()));
-                    unsent = &[];
-                }
-                Ok(Step::Received(Ok(read))) if read > 0 => {
-                    while answers.len() < count
-                        && let Some(end) = find_end(&self.input, searched)
-                    {
-                        let line: Vec<_> = self.input.drain(..=end).collect();
-                        searched = 0;
-                        let answer = String::from_utf8(line).map_err(|_| {
-                            Interrupted::Lost(io::Error::from(ErrorKind::InvalidData))
-                        })?;
-                        if answer.starts_with("ERR IDLE_TIMEOUT ") {
-                            return Err(Interrupted::Unread);
-                        }
-                        answers.push(answer.trim_ascii_end().to_owned());
-                    }
-                    searched = self.input.len();
-                }
-                Ok(Step::Received(result)) => {
-                    let error = failure.or_else(|| result.err());
-                    let error = error.unwrap_or_else(|| ErrorKind::UnexpectedEof.into());
-                    return Err(Interrupted::Lost(error));
-                }
+        let input = &mut self.input;
+        match &mut self.stream {
+            Stream::Plain(stream) => {
+                let halves = stream.split();
+                exchange(halves, input, requests, count, limit, answers).await
+            }
+            #[cfg(feature = "tls")]
+            Stream::Encrypted(stream) => {
+                let halves = tokio::io::split(stream);
+                exchange(halves, input, requests, count, limit, answers).await
             }
         }
-        // After a long answer, the memory isn't needed while the connection waits for its next use.
-        self.input.shrink_to(READ_BYTES);
-        Ok(())
     }
+}
+
+async fn exchange(
+    (mut reader, mut writer): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    input: &mut Vec<u8>,
+    requests: &str,
+    count: usize,
+    limit: Duration,
+    answers: &mut Vec<String>,
+) -> Result<(), Interrupted> {
+    let mut unsent = requests.as_bytes();
+    // Some of it can still be in a buffer once everything was written.
+    let mut is_sent = false;
+    let mut failure = None;
+    // How much of the input has no end of a line.
+    let mut searched = 0;
+    while answers.len() < count {
+        input.reserve(READ_BYTES);
+        let send = async {
+            if unsent.is_empty() {
+                Step::Flushed(writer.flush().await)
+            } else {
+                Step::Sent(writer.write(unsent).await)
+            }
+        };
+        let step = async {
+            tokio::select! {
+                step = send, if !is_sent => step,
+                read = reader.read_buf(input) => Step::Received(read),
+            }
+        };
+        match timeout(limit, step).await {
+            Err(_) => return Err(Interrupted::Timeout),
+            Ok(Step::Sent(Ok(written))) if written > 0 => unsent = &unsent[written..],
+            Ok(Step::Sent(result)) => {
+                // The server may have said why it closed the connection, so go on reading.
+                failure = Some(result.err().unwrap_or_else(|| ErrorKind::WriteZero.into()));
+                unsent = &[];
+                is_sent = true;
+            }
+            Ok(Step::Flushed(result)) => {
+                failure = result.err();
+                is_sent = true;
+            }
+            Ok(Step::Received(Ok(read))) if read > 0 => {
+                while answers.len() < count
+                    && let Some(end) = find_end(input, searched)
+                {
+                    let line: Vec<_> = input.drain(..=end).collect();
+                    searched = 0;
+                    let answer = String::from_utf8(line)
+                        .map_err(|_| Interrupted::Lost(io::Error::from(ErrorKind::InvalidData)))?;
+                    if answer.starts_with("ERR IDLE_TIMEOUT ") {
+                        return Err(Interrupted::Unread);
+                    }
+                    answers.push(answer.trim_ascii_end().to_owned());
+                }
+                searched = input.len();
+            }
+            Ok(Step::Received(result)) => {
+                let error = failure.or_else(|| result.err());
+                let error = error.unwrap_or_else(|| ErrorKind::UnexpectedEof.into());
+                return Err(Interrupted::Lost(error));
+            }
+        }
+    }
+    // After a long answer, the memory isn't needed while the connection waits for its next use.
+    input.shrink_to(READ_BYTES);
+    Ok(())
 }
 
 fn is_about_login(error: &Error) -> bool {
@@ -173,6 +250,7 @@ fn is_about_login(error: &Error) -> bool {
 
 enum Step {
     Sent(io::Result<usize>),
+    Flushed(io::Result<()>),
     Received(io::Result<usize>),
 }
 

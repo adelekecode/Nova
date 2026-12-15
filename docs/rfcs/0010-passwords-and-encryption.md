@@ -1,7 +1,7 @@
 # RFC 0010: Passwords and encryption
 
-- Status: part 1 is implemented. Part 2 was accepted on 14 December 2026, and isn't implemented yet. The
-  [decisions](#decisions) were made by the owner
+- Status: implemented, except for `nova-cli --tls`, which would trust the certificates that the system trusts. Part 2
+  was accepted on 14 December 2026. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 10 (issue N-18)
 
 ## Problem
@@ -252,7 +252,7 @@ set up the server, and can't be changed through a stolen login.
 | Right | Commands |
 | --- | --- |
 | Any | `PING`, `AUTH`, `HELLO`, `CLIENT SETINFO`, `SELECT 0`, `RESET`, `QUIT` |
-| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, `RETENTION` without arguments, `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.MRANGE` |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, `RETENTION` without arguments, `LIST`, `TOP`, `MEMORY`, `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.MRANGE` |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, `TS.CREATE` |
 | `admin` | `RETENTION SET`, `RETENTION REMOVE`, `DELETE` |
 
@@ -298,8 +298,31 @@ cryptography itself:
 
 Recommendation: `aws-lc-rs`. It is what `rustls` uses by default, and it is maintained more actively. Nova needs no C
 compiler today. So encryption is a feature, `tls`, that is on in released programs and can be left out when building
-from source. Before accepting this part, check that it builds for every system that releases support, and how much
-larger and slower the build gets.
+from source. The workflow for releases builds it for every system that releases support, and encrypts a connection there.
+
+**What it costs,** measured on a laptop with an Apple processor on 14 December 2026. The client and the server were one small
+program that has nothing of Nova:
+
+| | Not encrypted | Encrypted |
+| --- | --- | --- |
+| Throughput of one connection | 776 MiB/s | 400 MiB/s |
+| Time of a small request and its answer | 45 µs | 42 µs |
+| A new connection, with the work of both sides | | 1.5 ms |
+| Size of the program | 0.6 MB | 3.4 MB |
+| Building the library, with 3 jobs | | 28 s |
+| Packages that `nova-server` needs | 87 | 96 |
+
+The two times of a small request are the same within what such a measurement can tell. CMake wasn't needed.
+
+These numbers only show that nothing is far off. **What counts has to be measured on the dedicated Linux server,** with
+Nova itself and a client on another machine, each with and without encryption:
+
+- Points per second for writes in batches, and the 50th and 99th percentile of the time of a small query.
+- Memory for each open connection, with 1,000 of them.
+- New connections per second, and what they cost everyone else: how much slower writes of clients that stay connected
+  get while others connect as fast as they can.
+- The same as above without the right password, since the handshake comes before the login.
+- The size of `nova-server` and how long a build takes, with the feature and without it.
 
 ### Changes without a restart
 

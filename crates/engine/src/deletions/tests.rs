@@ -29,7 +29,7 @@ use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
-        tests::{copy_at_one_moment, damage_block},
+        tests::{copy_at_one_moment, damage_block, is_long, keeps},
     },
     logs, repair_logs,
     retention::tests::{
@@ -1115,11 +1115,17 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
     for stage in COVERED {
         assert!(stages.contains(&stage), "{stage:?}");
     }
-    let mut seen = HashSet::new();
-    for (_, image) in images {
+    let (mut seen, mut kinds) = (HashSet::new(), HashSet::new());
+    for (stage, image) in images {
+        // While a deletion isn't stored, two states are right, and those are a kind of their own.
+        if !keeps(&mut kinds, (stage, image.visible.len())) {
+            continue;
+        }
         for nested in recover(&setup, &image) {
-            // Once for each pair of steps, since there are many.
-            if seen.insert(nested.context.clone()) {
+            // Once for each pair of steps, since there are many, or else once for each step during a recovery.
+            let (_, during) = nested.context.rsplit_once(", then ").unwrap();
+            let kind = if is_long() { &nested.context } else { during };
+            if seen.insert(kind.to_owned()) {
                 recover(&setup, &nested);
             }
         }
@@ -1593,7 +1599,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    // A quarter of them, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 96 } else { 24 }))]
 
     /// Whatever happens, and even if every few steps fail:
     ///

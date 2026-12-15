@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -409,19 +409,22 @@ fn fill_at_each_step(run: impl Fn(&Setup, &Engine, &Path)) -> usize {
         let directory = tempdir().unwrap();
         let reserve = directory.path().join("RESERVE");
         let setup = Setup::default();
-        let calls = Arc::new(AtomicUsize::new(0));
+        // The steps that went on, and whether one failed. Two threads can reach a step at once, such as a deletion
+        // that starts a log while the checkpoint writes a segment, so both are decided under one lock.
+        let calls = Arc::new(Mutex::new((0, false)));
         let engine = {
             let (reserve, calls) = (reserve.clone(), Arc::clone(&calls));
             setup.open_with(directory.path(), move |stage| {
-                let is_full = stage == Stage::SpaceNeeded
-                    && calls.load(Relaxed) == full_at
-                    && reserve.exists();
-                if stage == Stage::SpaceNeeded && !is_full {
-                    calls.fetch_add(1, Relaxed);
+                if stage != Stage::SpaceNeeded {
+                    return Ok(());
                 }
-                if is_full {
+                let mut calls = calls.lock().unwrap();
+                let (count, has_failed) = &mut *calls;
+                if *count == full_at && !*has_failed && reserve.exists() {
+                    *has_failed = true;
                     return Err(io::ErrorKind::StorageFull.into());
                 }
+                *count += 1;
                 Ok(())
             })
         };
@@ -430,7 +433,8 @@ fn fill_at_each_step(run: impl Fn(&Setup, &Engine, &Path)) -> usize {
         let metrics = engine.metrics();
         assert_eq!(metrics.checkpoint_failures.get(), 0, "step {full_at}");
         assert_eq!(metrics.merge_failures.get(), 0, "step {full_at}");
-        if calls.load(Relaxed) <= full_at {
+        let (count, _) = *calls.lock().unwrap();
+        if count <= full_at {
             assert!(reserve.exists());
             return full_at;
         }
