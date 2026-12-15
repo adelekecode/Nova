@@ -38,4 +38,5 @@ Copy [the template](template.md) to the next number.
 - [0021: Replication](0021-replication.md) (proposed)
 - [0022: Protocol versions](0022-protocol-versions.md) (proposed)
 - [0023: Upgrades and older files](0023-upgrades.md) (proposed)
+- [0024: Queries on several cores](0024-queries-on-several-cores.md) (proposed)
 - [0025: Store the index, or not](0025-store-the-index.md)
