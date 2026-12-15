@@ -10,11 +10,8 @@ use clap::ValueEnum;
 use nova_client::{Point, SeriesKey};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
+    net::TcpStream,
 };
 
 use crate::client::Server;
@@ -32,6 +29,10 @@ pub enum Command {
     Ping,
     /// Reads the newest point of a series, with `QUERY ... LAST 1`.
     Latest,
+    /// Reads all 10,000 points of a series, with `RANGE`.
+    Range,
+    /// Opens a new connection, logs in if there is a password, and sends `PING`. This shows what a handshake costs.
+    Connect,
 }
 
 impl Command {
@@ -46,10 +47,18 @@ impl Command {
     }
 }
 
+/// How many points each series has that `range` reads.
+pub const RANGE_POINTS: usize = 10_000;
+
+/// A connection, encrypted or not.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> Stream for S {}
+
 /// A connection that sends requests as they are written here.
 pub struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<Box<dyn Stream>>>,
+    writer: WriteHalf<Box<dyn Stream>>,
     command: Command,
     /// The requests that are sent next.
     requests: String,
@@ -70,12 +79,23 @@ enum Answer {
 }
 
 impl Connection {
-    /// Connects, and logs in if the server needs a password.
+    /// Connects, encrypts the connection if the server is described so, and logs in if it needs a password.
     pub async fn open(server: &Server, command: Command) -> anyhow::Result<Self> {
         let stream = TcpStream::connect(server.address).await?;
         // Requests are written in one piece, so waiting for more would only delay them.
         stream.set_nodelay(true)?;
-        let (reader, writer) = stream.into_split();
+        if command == Command::Connect {
+            // Otherwise, each closed connection keeps its port for a while, and there soon is none left.
+            stream.set_zero_linger()?;
+        }
+        let stream: Box<dyn Stream> = match &server.encryption {
+            Some(encryption) => {
+                let address = server.address.to_string();
+                Box::new(encryption.connect(&address, stream).await?)
+            }
+            None => Box::new(stream),
+        };
+        let (reader, writer) = tokio::io::split(stream);
         let mut connection = Self {
             reader: BufReader::new(reader),
             writer,
@@ -122,9 +142,16 @@ impl Connection {
         );
     }
 
+    /// Adds a request that reads all points of a series.
+    pub fn push_range(&mut self, series: &SeriesKey) {
+        let series = series.to_string();
+        let end = i64::MAX.to_string();
+        self.push(&["RANGE", &series, "0", &end], Answer::To(Command::Range));
+    }
+
     /// Adds a request that only asks for an answer.
     pub fn push_ping(&mut self) {
-        self.push(&["PING"], Answer::To(Command::Ping));
+        self.push(&["PING"], Answer::To(self.command));
     }
 
     fn push(&mut self, words: &[&str], expected: Answer) {
@@ -178,7 +205,11 @@ fn is_expected(expected: Answer, answer: &str) -> bool {
         Answer::Written | Answer::To(Command::Write) => answer == "OK",
         // The timestamp of the point.
         Answer::To(Command::TsAdd) => answer.starts_with(':'),
-        Answer::To(Command::Ping) => answer == "PONG",
+        Answer::To(Command::Ping | Command::Connect) => answer == "PONG",
+        Answer::To(Command::Range) => answer
+            .strip_prefix("POINTS ")
+            .and_then(|rest| rest.split(' ').next())
+            .is_some_and(|count| count == RANGE_POINTS.to_string()),
         Answer::To(Command::Latest) => answer.starts_with("SERIES 1 "),
     }
 }
@@ -214,6 +245,7 @@ mod tests {
         let server = Server {
             address,
             password: None,
+            encryption: None,
         };
         (server, received)
     }
