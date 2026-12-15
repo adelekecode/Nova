@@ -143,13 +143,18 @@ def measure(server, clients, batch, options):
     whole = clients * batch
 
     def send(count):
+        start = time.monotonic()
         done = subprocess.run([str(part) for part in (*command, "-n", count, *WRITE)], capture_output=True, text=True)
+        seconds = time.monotonic() - start
         lines = done.stdout.splitlines()
         header = next((number for number, line in enumerate(lines) if line.startswith('"test"')), None)
         # It also prints errors, and then goes on.
         if done.returncode or header is None or len(lines) < header + 2 or "rror" in done.stdout + done.stderr:
             raise Failure(f"redis-benchmark failed with status {done.returncode}:\n{done.stdout}{done.stderr}")
-        return next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        row = next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        # redis-benchmark's own rate is off by up to 250 ms of time: with threads, it only sees the end of a run on a
+        # tick of 250 ms, so a run of 640,000 writes was always 2.504 s for both databases. The time is taken here.
+        return row | {"rps": count / seconds}
 
     # The first runs create the series and find how many writes fill the time. A short run looks slower than it is.
     count = 20 * whole
