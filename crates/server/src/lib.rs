@@ -13,6 +13,7 @@ mod logins;
 mod monitor;
 mod new_series;
 mod password;
+mod pressure;
 mod problems;
 mod queries;
 mod redis;
@@ -374,6 +375,17 @@ struct Services {
     new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
+    /// Watches memory as long as there are services.
+    _pressure: Arc<Stopped>,
+}
+
+/// Stops a task once it is dropped.
+struct Stopped(task::JoinHandle<()>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Services {
@@ -398,11 +410,18 @@ impl Services {
             Arc::clone(monitor),
         )
         .with_answers(Arc::clone(&unsent), limits.client_idle_timeout);
+        let watch = task::spawn(pressure::watch(pressure::Parts {
+            engine: Arc::clone(engine),
+            queries: queries.clone(),
+            unsent: Arc::clone(&unsent),
+            monitor: Arc::clone(monitor),
+        }));
         let services = Self {
             engine: Arc::clone(engine),
             queue,
             queries,
             monitor: Arc::clone(monitor),
+            _pressure: Arc::new(Stopped(watch)),
             unsent,
             new_series,
             logins,

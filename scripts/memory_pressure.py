@@ -22,8 +22,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 ADDRESS = ("127.0.0.1", 7499)
+STATUS = "127.0.0.1:7498"
 WRITERS = 4
 SERIES_PER_WRITER = 50
 # Times of points start here, one second apart for each batch.
@@ -207,7 +209,7 @@ class Load:
 def start_nova(program, data, preexec=None):
     environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true", "NOVA_MAX_NEW_SERIES_PER_SECOND": "0"}
     log = open(data.parent / "nova.log", "ab")
-    arguments = [program, "--listen", f"{ADDRESS[0]}:{ADDRESS[1]}", "--data-dir", str(data)]
+    arguments = [program, "--listen", f"{ADDRESS[0]}:{ADDRESS[1]}", "--status-listen", STATUS, "--data-dir", str(data)]
     process = subprocess.Popen(arguments, env=environment, stdout=log, stderr=log, preexec_fn=preexec)
     connect(time.monotonic() + 120).close()
     return process
@@ -220,6 +222,19 @@ def resident(process):
             if line.startswith("VmRSS:"):
                 return int(line.split()[1]) * 1024
     return None
+
+
+def metrics():
+    """What Nova counts as its memory, and how short memory is, as Nova sees it, or "?" for each."""
+    found = {"nova_memory_bytes": "?", "nova_memory_level": "?"}
+    with contextlib.suppress(OSError, ValueError):
+        with urllib.request.urlopen(f"http://{STATUS}/metrics", timeout=2) as response:
+            for line in response.read().decode().splitlines():
+                name, _, value = line.partition(" ")
+                if name in found:
+                    found[name] = int(float(value))
+    counted = found["nova_memory_bytes"]
+    return ("?" if counted == "?" else counted // MIB), found["nova_memory_level"]
 
 
 def check(program, data, load):
@@ -309,8 +324,10 @@ def main():
                 nova_mb = resident(nova)
                 nova_mb = "?" if nova_mb is None else nova_mb // MIB
                 confirmed = sum(len(batches) for batches in load.confirmed.values())
-                print(f"{time.monotonic() - started:5.0f} s {phase:<9} group {used} MiB, Nova {nova_mb} MiB, "
-                      f"{confirmed} batches confirmed, {load.new_series} new series", flush=True)
+                counted, level = metrics()
+                print(f"{time.monotonic() - started:5.0f} s {phase:<9} group {used} MiB, Nova {nova_mb} MiB "
+                      f"(counts {counted} MiB, level {level}), {confirmed} batches confirmed, "
+                      f"{load.new_series} new series", flush=True)
             if killed is not None:
                 break
     finally:

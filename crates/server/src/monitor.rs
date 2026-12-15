@@ -15,7 +15,8 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, pressure::Pressure,
+    problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -32,6 +33,8 @@ pub struct Monitor {
     /// Set if there is an address for HTTP.
     pub(crate) has_http: AtomicBool,
     pub(crate) metrics: ServerMetrics,
+    /// How short memory is.
+    pub(crate) pressure: Pressure,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +52,16 @@ struct Serving {
     has_password: bool,
 }
 
+/// Says how short memory is, for the status.
+const fn memory_level(level: u8) -> &'static str {
+    match level {
+        0 => "no",
+        1 => "a little, so queries use less",
+        2 => "yes, so no series are created and large requests are refused",
+        _ => "very, so the oldest queries are stopped and slow clients closed",
+    }
+}
+
 impl Default for Monitor {
     fn default() -> Self {
         Self {
@@ -59,6 +72,7 @@ impl Default for Monitor {
             writer_stopped: AtomicBool::new(false),
             has_http: AtomicBool::new(false),
             metrics: ServerMetrics::default(),
+            pressure: Pressure::default(),
         }
     }
 }
@@ -164,6 +178,7 @@ impl Monitor {
                 "queries_running",
                 &format_args!("{queries} of {}", limits.concurrent_queries().number),
             );
+            line("memory_level", &memory_level(self.pressure.level()));
             let engine_limits = engine.limits();
             line(
                 "series",
@@ -293,6 +308,11 @@ impl Monitor {
             "nova_ready",
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
+        );
+        text.gauge(
+            "nova_memory_level",
+            "How short memory is on the machine: 0 if it isn't, up to 3. Nova uses less at each level.",
+            self.pressure.level(),
         );
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {

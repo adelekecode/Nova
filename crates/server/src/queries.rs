@@ -7,7 +7,10 @@ use std::{
     fmt::Write,
     mem,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,7 +21,11 @@ use nova_protocol::{
 };
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
 use nova_types::{Point, Selector, SeriesKey};
-use tokio::{sync::Semaphore, task, time::timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task,
+    time::timeout,
+};
 
 use crate::{
     Monitor, SharedEngine,
@@ -36,6 +43,9 @@ pub const JSON_POINT_BYTES: u64 = 56;
 pub const REPLY_POINT_BYTES: u64 = 160;
 /// Why a finished query was refused if the answers that other clients don't read leave no room for its answer.
 pub const NO_ROOM: &str = "there is no room for the answer, because of those that other clients don't read; try again later";
+/// Why a query was stopped while it ran.
+pub const STOPPED: &str =
+    "memory is short on this machine, so the query was stopped; try again later";
 /// What a point takes in a result.
 const RESULT_POINT_BYTES: u64 = mem::size_of::<Point>() as u64;
 /// What a series takes in an answer, without its name and its points.
@@ -65,6 +75,38 @@ pub struct Queries {
     unsent: Arc<Unsent>,
     /// How long a finished query waits for room for its answer.
     wait: Duration,
+    /// How many can run at once while memory isn't short.
+    concurrency: usize,
+    /// Turns that are taken away while memory is short.
+    withheld: Arc<Mutex<Withheld>>,
+    /// Those that run, oldest first.
+    running: Arc<Mutex<Vec<Running>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Withheld {
+    permits: Vec<OwnedSemaphorePermit>,
+    wanted: usize,
+}
+
+struct Running {
+    id: u64,
+    cancellation: Cancellation,
+    stopped: Arc<AtomicBool>,
+}
+
+/// Forgets a query that ran.
+struct Ran<'a> {
+    running: &'a Mutex<Vec<Running>>,
+    id: u64,
+}
+
+impl Drop for Ran<'_> {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|query| query.id != self.id);
+    }
 }
 
 /// What an answer takes in memory until it is sent.
@@ -118,6 +160,43 @@ impl Queries {
             monitor,
             unsent: Arc::default(),
             wait: Duration::from_secs(60),
+            concurrency: permits,
+            withheld: Arc::default(),
+            running: Arc::default(),
+            next_id: Arc::default(),
+        }
+    }
+
+    /// Lets half as many queries run at once for each step, but always one, while memory is short. Those that run
+    /// already finish. See [`Queries::keep_concurrency`].
+    pub fn set_concurrency(&self, steps: u8) {
+        let allowed = (self.concurrency >> steps).max(1);
+        let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        let wanted = self.concurrency - allowed;
+        withheld.wanted = wanted;
+        withheld.permits.truncate(wanted);
+    }
+
+    /// Takes away the turns of queries that [`Queries::set_concurrency`] wants, as those that run end.
+    pub fn keep_concurrency(&self) {
+        let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        while withheld.permits.len() < withheld.wanted {
+            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                return;
+            };
+            withheld.permits.push(permit);
+        }
+    }
+
+    /// Stops the query that runs longest, which answers with `MEMORY_LIMIT`.
+    pub fn stop_oldest(&self) {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(query) = running
+            .iter()
+            .find(|query| !query.stopped.load(Ordering::Relaxed))
+        {
+            query.stopped.store(true, Ordering::Relaxed);
+            query.cancellation.cancel();
         }
     }
 
@@ -291,9 +370,23 @@ impl Queries {
         };
 
         let cancellation = CancelOnDrop(Cancellation::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Running {
+                id,
+                cancellation: cancellation.0.clone(),
+                stopped: Arc::clone(&stopped),
+            });
+        let _ran = Ran {
+            running: &self.running,
+            id,
+        };
         let runner = QueryRunner {
             engine: Arc::clone(&self.engine),
-            limits: self.limits,
+            limits: self.monitor.pressure.query_limits(self.limits),
             cancellation: cancellation.0.clone(),
             monitor: Arc::clone(&self.monitor),
         };
@@ -305,6 +398,9 @@ impl Queries {
         let (answer, permit) = response
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        if stopped.load(Ordering::Relaxed) {
+            return Err(Refusal::new("MEMORY_LIMIT", STOPPED));
+        }
         let answer = answer?;
         let room = self.unsent.hold(answer.answer_bytes(), self.wait).await;
         drop(permit);
@@ -406,7 +502,9 @@ mod tests {
         time::{sleep, timeout},
     };
 
-    use super::{Answer, NO_ROOM, Queries, SharedEngine, Unsent};
+    use std::sync::Barrier;
+
+    use super::{Answer, NO_ROOM, Queries, QueryRunner, STOPPED, SharedEngine, Unsent, validate};
 
     fn command(text: &str) -> QueryCommand {
         match parse(text).unwrap() {
@@ -542,6 +640,55 @@ mod tests {
         drop(turn);
         assert_eq!(range().await.unwrap(), bytes);
         drop(room);
+    }
+
+    #[tokio::test]
+    async fn fewer_queries_run_while_memory_is_short() {
+        let (_directory, engine) = with_points(10);
+        let queries = Queries::new(engine, 4, Limits::default(), Arc::default());
+        let available = || queries.permits.available_permits();
+        queries.set_concurrency(1);
+        queries.keep_concurrency();
+        assert_eq!(available(), 2);
+        let running = Arc::clone(&queries.permits)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        queries.set_concurrency(2);
+        queries.keep_concurrency();
+        assert_eq!(available(), 0);
+        // Those that run finish, and then their turns are taken away.
+        drop(running);
+        queries.keep_concurrency();
+        assert_eq!(available(), 1);
+        queries.set_concurrency(0);
+        assert_eq!(available(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_query_that_runs_longest_can_be_stopped() {
+        let (_directory, engine) = with_points(1000);
+        let queries = Queries::new(engine, 2, Limits::default(), Arc::default());
+        let (started, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let running = {
+            let (queries, started, release) =
+                (queries.clone(), Arc::clone(&started), Arc::clone(&release));
+            task::spawn(async move {
+                let stop = move |runner: &QueryRunner| {
+                    started.wait();
+                    release.wait();
+                    let query = validate(command("QUERY cpu 0 99999")).unwrap();
+                    runner.query(&query).map(|_| String::new())
+                };
+                queries.run(stop).await.map(|_| ())
+            })
+        };
+        task::spawn_blocking(move || started.wait()).await.unwrap();
+        queries.stop_oldest();
+        release.wait();
+        let refusal = running.await.unwrap().unwrap_err();
+        assert_eq!((refusal.code, &*refusal.message), ("MEMORY_LIMIT", STOPPED));
+        assert!(queries.running.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -153,7 +153,8 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
-or while writes are refused for that reason. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
 ### Disk space
 
@@ -407,6 +408,30 @@ machine has less than 6 GiB.
 
 The log says at the start how many queries run at once and why, and which limits for memory Nova lowered. `check-config`
 says it too.
+
+### When memory gets short
+
+Other programs can take memory that was free when Nova started. On Linux, Nova looks four times a second at how much
+memory is left for it, in its container or group of processes and on the machine, and at how long programs wait for
+memory. From that it chooses a level, and uses less at each one:
+
+| Level | Starts when | What Nova does | What clients see |
+| --- | --- | --- | --- |
+| 0 | | Uses the limits from the start | Nothing |
+| 1 | Less than a quarter of the memory is left | Moves points to disk sooner. Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers that wait for clients get half the memory | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before |
+| 2 | Less than a tenth is left, or programs wait for memory more than a tenth of the time | One query runs at a time, with a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE`. Queries wait for each other |
+| 3 | Less than a twentieth is left, all programs wait for memory more than 5% of the time, or the container reached its limit | Moves the points in memory to disk at once. Every 5 seconds, stops the query that has run longest. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
+
+Points move to disk once those that arrived last take half of the usual amount at level 1, a quarter at level 2, and an
+eighth at level 3, but at least 1 MiB. The usual amount is 64 MiB, or an eighth of `max_memory_bytes` if that is less.
+
+A level starts at once. It ends after 30 calm seconds, one level at a time, and Nova then uses more again, up to the
+limits from the start. None of this changes the log or what a confirmed write means, so no confirmed write is lost.
+Nobody has to do anything: the log says when a level starts and ends, `/status` shows it as `memory_level`, and the
+metric `nova_memory_level` has the level.
+
+On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
+systems, it stays at level 0 and keeps the limits from the start.
 
 ### Mistakes in settings
 

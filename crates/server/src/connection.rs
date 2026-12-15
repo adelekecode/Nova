@@ -84,8 +84,9 @@ const MAX_TOTAL_UNSENT_BYTES: usize = if cfg!(test) {
 #[derive(Debug)]
 pub struct Unsent {
     bytes: AtomicUsize,
-    /// The most that they can take.
+    /// The most that they can take, and that while memory isn't short.
     limit: AtomicUsize,
+    base: usize,
     /// Wakes connections that wait for room.
     freed: Notify,
     /// Lets one connection at a time go on without room.
@@ -103,9 +104,15 @@ impl Unsent {
         Self {
             bytes: AtomicUsize::new(0),
             limit: AtomicUsize::new(limit),
+            base: limit,
             freed: Notify::new(),
             turn: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Lowers the limit to a half for each step, while memory is short. Answers that take more already go on.
+    pub fn set_share(&self, steps: u8) {
+        self.limit.store(self.base >> steps, Ordering::Relaxed);
     }
 
     /// Takes more memory. Returns false, and changes nothing, if there would be too many bytes in all.
@@ -468,7 +475,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// that take the room. With the turn, one of them can always finish, and then makes room for the next.
     async fn wait_for_room(&mut self) -> anyhow::Result<()> {
         let total = self.reservation.total;
-        let stall_timeout = self.limits.client_idle_timeout;
+        let pressure = &self.services.monitor.pressure;
+        let stall_timeout = pressure.stall_timeout(self.limits.client_idle_timeout);
         let turn = Arc::clone(&total.turn).acquire_owned();
         tokio::pin!(turn);
         let mut until = time::Instant::now() + stall_timeout;
@@ -505,7 +513,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let max_bytes = if is_guest {
             MAX_GUEST_REQUEST_BYTES.min(self.limits.max_request_bytes)
         } else {
-            self.limits.max_request_bytes
+            let pressure = &self.services.monitor.pressure;
+            pressure.max_request_bytes(self.limits.max_request_bytes)
         };
         let too_large = || {
             if is_guest {

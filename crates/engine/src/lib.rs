@@ -73,6 +73,8 @@ const LOCK_FILE_NAME: &str = "nova.lock";
 const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 /// Series that a search by labels takes at once while it holds a lock.
 const SERIES_PER_LOCK: usize = 1024;
+/// Points in memory always take up to this much before they are moved to disk, so that segments aren't tiny.
+pub const LEAST_MEMORY_TARGET: usize = 1024 * 1024;
 /// A replay looks whether it has to make room each time that it has read this many points.
 const REPLAY_CHECK_POINTS: usize = 1024;
 
@@ -465,6 +467,11 @@ pub enum EngineError {
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
+    /// Memory is short on the machine, so no series are created for now. Writes to existing series still work.
+    #[error(
+        "memory is short on this machine, so no series are created for now; writes to existing series still work"
+    )]
+    MemoryShort,
     /// Another engine already has the data directory open.
     #[error("data directory {} is already in use by another Nova instance", .0.display())]
     DataDirectoryLocked(PathBuf),
@@ -483,7 +490,7 @@ impl EngineError {
             Self::MissingLog(_) => "MISSING_LOG",
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
-            Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
+            Self::SeriesMemoryLimit { .. } | Self::MemoryShort => "SERIES_MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::SeriesExists => "SERIES_EXISTS",
@@ -867,6 +874,29 @@ impl Engine {
     ) -> Result<RangeRead, EngineError> {
         // Comparing the series with selectors can take long, so only new ones are left for later.
         self.start_range_after(&self.shared.deletions(), series, start, end)
+    }
+
+    /// Moves points to disk sooner while memory is short on the machine: once those that arrived last take `bytes`,
+    /// but at least [`LEAST_MEMORY_TARGET`]. `None` moves them at the usual size again. This changes neither the log
+    /// nor what a confirmed write means.
+    pub fn set_memory_target(&self, bytes: Option<usize>) {
+        let bytes = bytes.map_or(usize::MAX, |bytes| bytes.max(LEAST_MEMORY_TARGET));
+        self.shared.write_memory().set_point_target(bytes);
+    }
+
+    /// Moves the points that arrived last to disk now, if they take at least [`LEAST_MEMORY_TARGET`]. Writes go on in
+    /// the meantime.
+    pub fn seal_now(&self) {
+        let mut log = self.shared.lock_log();
+        if self.shared.read_memory().active_bytes() >= LEAST_MEMORY_TARGET {
+            self.shared.replace_log(&mut log);
+        }
+    }
+
+    /// Refuses writes that would create a series, with [`EngineError::MemoryShort`], or allows them again. Writes to
+    /// existing series are never refused for this.
+    pub fn refuse_new_series(&self, refuses: bool) {
+        self.shared.write_memory().refuse_series(refuses);
     }
 
     /// Starts to read a range. This also finds deletions that are later than the `earlier` ones.
@@ -1852,6 +1882,46 @@ mod tests {
         assert!(written > 6 * limit, "{written}");
         assert!(replayed <= 2 * limit, "{replayed}");
         assert_eq!(engine.range(&cpu, 0, i64::MAX).unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn points_move_to_disk_sooner_while_memory_is_short() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let write = |name: &str, count: i64| {
+            let key = series(name);
+            let batches = (0..count / 500).map(|batch| {
+                let times = batch * 500..(batch + 1) * 500;
+                PreparedWrite::batch(times.map(|time| (key.clone(), Point::new(time, 1.0))))
+                    .unwrap()
+            });
+            let results = engine.commit(batches.collect())?;
+            results
+                .into_iter()
+                .try_for_each(|result| result.map(|_| ()))
+        };
+        let active = || engine.shared.read_memory().active_bytes();
+        write("cpu", 100_000).unwrap();
+        let before = active();
+        assert!(before > super::LEAST_MEMORY_TARGET, "{before}");
+
+        // Now and with the next write.
+        engine.seal_now();
+        assert_eq!(active(), 0);
+        engine.set_memory_target(Some(1));
+        write("cpu", 100_000).unwrap();
+        assert!(active() < before, "{}", active());
+        engine.set_memory_target(None);
+        write("cpu", 100_000).unwrap();
+        assert!(active() >= before);
+
+        // Writes to existing series go on, but none create a series.
+        engine.refuse_new_series(true);
+        assert_eq!(write("mem", 500).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        write("cpu", 500).unwrap();
+        engine.refuse_new_series(false);
+        write("mem", 500).unwrap();
+        assert_eq!(engine.range(&series("cpu"), 0, 99).unwrap().len(), 100);
     }
 
     #[test]
