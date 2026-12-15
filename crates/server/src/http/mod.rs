@@ -7,6 +7,7 @@ mod body;
 mod json;
 mod points;
 mod prometheus;
+mod promql;
 mod read_json;
 mod store;
 mod stream;
@@ -30,6 +31,7 @@ use hyper::{
     service::service_fn,
 };
 use nova_metrics::Entered;
+use nova_prometheus_api::Endpoint;
 use nova_protocol::{parse_query, times::now};
 use points::{Malformed, memory_for, parse_lines};
 pub use prometheus::Metrics as PrometheusMetrics;
@@ -84,16 +86,17 @@ impl Http {
 }
 
 /// What a request can ask for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Action {
     Write,
     Query,
     Prometheus,
     Health,
     Ready,
+    Promql(Endpoint),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Route {
     path: &'static str,
     /// What the answer says about it if another method was used.
@@ -103,7 +106,8 @@ struct Route {
     action: Action,
 }
 
-/// Everything there is. Each outside system gets paths that begin with its name, and code of its own.
+/// Everything there is, except for what [`find_route`] adds. Each outside system gets paths that begin with its name,
+/// and code of its own.
 const ROUTES: [Route; 5] = [
     Route {
         path: "/v1/write",
@@ -137,12 +141,22 @@ const ROUTES: [Route; 5] = [
     },
 ];
 
+/// Returns what is at a path. Each outside system gets paths that begin with its name, and code of its own, and this is
+/// the only place that knows them.
+fn find_route(path: &str) -> Option<Route> {
+    let mut routes = ROUTES.iter();
+    let found = routes.find(|route| route.path == path).cloned();
+    found.or_else(|| promql::find_route(path))
+}
+
 /// Reads a text in every way in which a request can have one. Panics if points were read that can't be stored.
 pub fn read_everything(text: &str) {
     for points in [parse_lines(text), parse_json(text)].into_iter().flatten() {
         points.check();
     }
-    text::parse_parameters(text);
+    if let Some(parameters) = text::parse_parameters(text) {
+        promql::read_everything(text, &parameters);
+    }
     parse_login(text);
     text::is_fixed_host(text);
 }
@@ -294,6 +308,8 @@ pub struct Failure {
     points: Option<usize>,
     /// Something more for the head of the answer, such as the methods that the path has.
     header: Option<(HeaderName, HeaderValue)>,
+    /// What a program for Prometheus gets to see.
+    promql: Option<nova_prometheus_api::Failure>,
     /// Whether the connection has to end.
     is_last: bool,
 }
@@ -322,6 +338,7 @@ impl From<Refusal> for Failure {
             line: None,
             points: None,
             header: None,
+            promql: None,
             is_last,
         }
     }
@@ -394,6 +411,8 @@ enum Reader {
     Write,
     /// It repeats a request only after a status from 500, and otherwise drops the data for good.
     Prometheus,
+    /// A program that asks as it would ask Prometheus, such as Grafana. It reads errors as Prometheus writes them.
+    Promql,
 }
 
 impl Reader {
@@ -402,8 +421,9 @@ impl Reader {
             Some(route) => match route.action {
                 Action::Write => Self::Write,
                 Action::Prometheus => Self::Prometheus,
-                Action::Query | Action::Health | Action::Ready => Self::Query,
+                Action::Query | Action::Health | Action::Ready | Action::Promql(_) => Self::Query,
             },
+            None if promql::has(path) => Self::Promql,
             None => Self::Query,
         }
     }
@@ -412,7 +432,7 @@ impl Reader {
 fn status(code: &str, reader: Reader) -> StatusCode {
     let can_work_later = match reader {
         // It needs too much memory, or finds damage.
-        Reader::Query => false,
+        Reader::Query | Reader::Promql => false,
         Reader::Write => matches!(code, "MEMORY_LIMIT" | "IO"),
         // Nobody looked at the password, or the network is slow.
         Reader::Prometheus => {
@@ -468,13 +488,24 @@ impl<'a> Session<'a> {
             line,
             points,
             header,
+            promql,
             ..
         } = failure;
         let status = status.unwrap_or_else(|| self::status(refusal.code, reader));
-        let (kind, body) = match reader {
+        let (status, kind, body) = match reader {
             // Others show the text to people, as it is.
-            Reader::Prometheus => (TEXT, format!("{}: {}\n", refusal.code, refusal.message)),
-            Reader::Query | Reader::Write => (JSON, json::write_error(&refusal, line, points)),
+            Reader::Prometheus => (
+                status,
+                TEXT,
+                format!("{}: {}\n", refusal.code, refusal.message),
+            ),
+            Reader::Query | Reader::Write => {
+                (status, JSON, json::write_error(&refusal, line, points))
+            }
+            Reader::Promql => {
+                let (status, body) = promql::write_failure(promql, &refusal, status);
+                (status, JSON, body)
+            }
         };
         let mut response = self.response(status, kind, body);
         let extra: Option<(HeaderName, HeaderValue)> = match status {
@@ -520,12 +551,14 @@ impl<'a> Session<'a> {
                 return Err(failure);
             }
         };
-        let kind = match action {
+        let kind = match &action {
             Action::Write => RequestKind::HttpWrite,
             Action::Query => RequestKind::HttpQuery,
             Action::Prometheus => RequestKind::PrometheusWrite,
             Action::Health => return Ok(self.check(self.services.monitor.health(), "ok\n")),
             Action::Ready => return Ok(self.check(self.services.monitor.readiness(), "ready\n")),
+            Action::Promql(endpoint) if endpoint.is_query() => RequestKind::PromqlQuery,
+            Action::Promql(_) => RequestKind::PromqlList,
         };
         let request = metrics.request(kind);
         let _running = request.running.enter();
@@ -533,6 +566,7 @@ impl<'a> Session<'a> {
         let result = match action {
             Action::Write => self.write(head, body).await,
             Action::Prometheus => self.receive(head, body).await,
+            Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
             _ => self.query(head, body).await,
         };
         request.duration.record(started.elapsed());
@@ -546,21 +580,24 @@ impl<'a> Session<'a> {
     async fn route(&self, head: &Parts) -> Result<Action, Failure> {
         self.check_origin(head)?;
         let path = head.uri.path();
-        let route = ROUTES.iter().find(|route| route.path == path);
+        let route = find_route(path);
         // Nobody finds out what there is without a login.
-        let rights = if route.is_some_and(|route| route.right.is_none()) {
+        let rights = if route.as_ref().is_some_and(|route| route.right.is_none()) {
             Rights::default()
         } else {
             self.log_in(&head.headers).await?
         };
         let Some(route) = route else {
+            if promql::has(path) {
+                return Err(promql::unknown_path().into());
+            }
             let paths = ROUTES.map(|route| route.path).join(", ");
             let message = format!("there is nothing at this path, only at {paths}");
             return Err(Refusal::new("UNKNOWN_COMMAND", message).into());
         };
         let mut methods = route.methods.split(", ");
         if !methods.any(|method| head.method.as_str() == method) {
-            let message = format!("{} only understands {}", route.path, route.methods);
+            let message = format!("{path} only understands {}", route.methods);
             let refusal = Refusal::new("UNKNOWN_COMMAND", message);
             let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
             failure.header = Some((header::ALLOW, HeaderValue::from_static(route.methods)));
@@ -771,6 +808,11 @@ impl<'a> Session<'a> {
         let answer = queries
             .answer_with(command, |result, _| json::write_result(&result.series))
             .await?;
+        self.send(answer).await
+    }
+
+    /// Returns an answer that can be large, once there is room for it.
+    async fn send(&self, answer: String) -> Result<Response<Answer>, Failure> {
         let wait = self.limits.client_idle_timeout;
         let Some(room) = self.services.unsent.hold(answer.len(), wait).await else {
             let message = "there is no room for the answer, because of those that other clients don't read; \
