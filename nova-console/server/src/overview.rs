@@ -172,7 +172,7 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
             return None;
         };
         let answer = instance.client.query(selector, from..=range.to, operation);
-        answer.await.ok()
+        answer.await.ok().map(|answer| answer.series)
     };
     let ask = async |operation| ask_since(range.from, operation).await.unwrap_or_default();
     let combined = async |function| -> Option<Points> {

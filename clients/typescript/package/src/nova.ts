@@ -5,7 +5,7 @@ import { checkCount, checkDuration, checkText, quoted, shown } from "./names.ts"
 import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
-import type { Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Series, SeriesName, Time } from "./types.ts";
+import type { Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, SeriesName, Time } from "./types.ts";
 import { measurementOf, refusedError, Writer } from "./writer.ts";
 
 const DEFAULT_PORT = 7422;

@@ -746,7 +746,7 @@ async fn queries_select_and_aggregate_series() {
     assert!(
         explained.starts_with(
             "EXPLAIN series_considered=3 chunks_read=3 chunks_pruned=0 chunks_from_statistics=0 \
-             points_scanned=3 points_returned=1 peak_memory_bytes="
+             chunks_lost=0 points_scanned=3 points_returned=1 peak_memory_bytes="
         ),
         "{explained}"
     );
