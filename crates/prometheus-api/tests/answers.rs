@@ -5,7 +5,7 @@ use std::time::Duration;
 use nova_engine::{Engine, EngineLimits, MemoryLimits};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_query::{Cancellation, Limits};
-use nova_storage::Wal;
+use nova_storage::{Segment, Wal};
 use nova_types::{Point, SeriesKey};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -18,7 +18,7 @@ const STALE_MARKER: u64 = 0x7ff0_0000_0000_0002;
 struct Nova {
     engine: Engine,
     limits: Limits,
-    _directory: TempDir,
+    directory: TempDir,
 }
 
 /// The status, what Prometheus calls the error, and the text.
@@ -45,7 +45,7 @@ impl Nova {
         Self {
             engine: Engine::open_with_limits(directory.path(), limits).unwrap(),
             limits: Limits::default(),
-            _directory: directory,
+            directory,
         }
     }
 
@@ -563,4 +563,45 @@ fn lists_and_answers_say_if_something_is_missing() {
     }
     let (status, _, text) = nova.refusal("/api/v1/query", &[("query", "cpu"), ("limit", "4")]);
     assert_eq!(status, 422, "{text}");
+}
+
+#[test]
+fn answers_say_which_points_they_lack() {
+    let nova = Nova::with_segments(10);
+    let points: Vec<_> = (0..10).map(|age| (age, 1.0)).collect();
+    nova.write("cpu", &points);
+    nova.write("mem", &[(1, 2.0)]);
+    while nova.engine.disk_segment_count() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let files = std::fs::read_dir(nova.directory.path().join("segments")).unwrap();
+    let path = files
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .unwrap();
+    let segment = Segment::open(&path).unwrap();
+    let block = segment
+        .series()
+        .next()
+        .unwrap()
+        .blocks(i64::MIN, i64::MAX)
+        .next()
+        .unwrap();
+    let position = usize::try_from(block.file_range().start).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[position] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    let answer = nova
+        .ask("/api/v1/query", &[("query", "count_over_time(cpu[1m])")])
+        .unwrap();
+    assert_eq!(answer["data"]["result"], json!([]), "{answer}");
+    let warning = "points of cpu from 1700000091 to 1700000100 can't be read, so values that need them are missing or \
+                   wrong";
+    assert_eq!(answer["warnings"], json!([warning]));
+    // Other series are whole.
+    assert_eq!(
+        nova.now("mem"),
+        json!([{"metric": {"__name__": "mem"}, "value": [1_700_000_100, "2"]}])
+    );
 }
