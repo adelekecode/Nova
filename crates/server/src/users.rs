@@ -222,6 +222,12 @@ impl Users {
         self.0.is_empty()
     }
 
+    /// Returns how many there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Returns each password with its user, and what that one may do.
     pub fn passwords(&self) -> impl Iterator<Item = (&str, &PasswordHash, Rights)> {
         self.0.iter().flat_map(|(name, user)| {

@@ -1,6 +1,8 @@
 //! Encrypted connections, as clients see them.
 #![cfg(feature = "tls")]
 
+mod support;
+
 use std::{
     fmt::Write as _,
     fs,
@@ -12,7 +14,8 @@ use std::{
 
 use nova_engine::Engine;
 use nova_server::{
-    Access, Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, Users, serve,
+    Access, Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, StatusAddress,
+    Users, serve, serve_status,
 };
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use rustls::{
@@ -20,13 +23,14 @@ use rustls::{
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
+use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -457,4 +461,96 @@ async fn uses_a_new_certificate_for_new_connections() {
         assert!(connect(files.certificate.clone()).await.is_ok());
         assert!(connect(server.certificate.clone()).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn encrypts_the_status_address() {
+    let directory = tempdir().unwrap();
+    let files = make_certificate(directory.path(), "server", 2020, 2100);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let status = StatusAddress {
+        listener,
+        access: None,
+        certificate: Some(Certificate::read(&files.certificate, &files.key).unwrap()),
+    };
+    tokio::spawn(serve_status(status, Arc::new(Monitor::default())));
+
+    let request = "GET /status HTTP/1.1\r\nHost: nova\r\n\r\n";
+    let stream = TcpStream::connect(address).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let stream = connector(&files.certificate).connect(name, stream).await;
+    let mut client = Client(stream.unwrap());
+    client.send(request.as_bytes()).await;
+    let answer = client.rest().await;
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    assert!(answer.contains("state: starting"), "{answer}");
+
+    let mut client = Client(TcpStream::connect(address).await.unwrap());
+    client.send(request.as_bytes()).await;
+    let answer = client.rest().await;
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert!(answer.contains("TLS_NEEDED"), "{answer}");
+}
+
+/// The program itself, with its settings. Everything else is tested without waiting for the files.
+#[tokio::test]
+async fn the_program_uses_new_files_without_a_restart() {
+    const NEXT: &str = "battery-horse-correct";
+    let directory = tempdir().unwrap();
+    let first = make_certificate(directory.path(), "first", 2020, 2100);
+    let second = make_certificate(directory.path(), "second", 2020, 2100);
+    let used = |name: &str| directory.path().join(name);
+    let install = |files: &Files| {
+        fs::copy(&files.certificate, used("cert.pem")).unwrap();
+        fs::copy(&files.key, used("key.pem")).unwrap();
+    };
+    install(&first);
+    fs::write(used("password"), PASSWORD).unwrap();
+    let text = |name: &str| used(name).to_str().unwrap().to_owned();
+    let (certificate, key, password) = (text("cert.pem"), text("key.pem"), text("password"));
+    let data = directory.path().join("data");
+    let mut server = ServerProcess::spawn_with(
+        &data,
+        &[
+            "--listen",
+            "off",
+            "--tls-listen",
+            "127.0.0.1:0",
+            "--tls-cert-file",
+            &certificate,
+            "--tls-key-file",
+            &key,
+            "--password-file",
+            &password,
+        ],
+    );
+    let address = server.wait_for_tls_address();
+    let log_in = async |files: &Files, password: &str| {
+        let stream = TcpStream::connect(address).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let connecting = connector(&files.certificate).connect(name, stream);
+        let stream = timeout(PATIENCE, connecting).await.expect("a handshake");
+        let mut client = Client(stream.ok()?);
+        client
+            .send(format!("AUTH {password}\nPING\n").as_bytes())
+            .await;
+        let mut answer = [0; 3];
+        let read = timeout(PATIENCE, client.0.read_exact(&mut answer)).await;
+        read.expect("an answer in time").ok()?;
+        (answer == *b"OK\n").then_some(client)
+    };
+    let mut before = log_in(&first, PASSWORD).await.expect("the first login");
+    before.expect("PONG\n").await;
+
+    install(&second);
+    fs::write(used("password"), NEXT).unwrap();
+    let changed = Instant::now();
+    while log_in(&second, NEXT).await.is_none() {
+        assert!(changed.elapsed() < Duration::from_secs(40));
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert!(log_in(&first, PASSWORD).await.is_none());
+    let goodbye = before.rest().await;
+    assert!(goodbye.starts_with("ERR NOAUTH "), "{goodbye}");
 }

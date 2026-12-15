@@ -123,6 +123,8 @@ fn defaults_stay_the_same() {
         tls_cert_file: None,
         tls_key_file: None,
         http_tls: false,
+        status_tls: false,
+        status_allow_without_password: false,
         no_banner: false,
         limits: ServerLimits {
             max_connections: 1_024,

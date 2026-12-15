@@ -1,5 +1,6 @@
 //! TCP server runtime for Nova.
 
+mod basic;
 mod commands;
 mod concurrency;
 mod config;
@@ -45,7 +46,7 @@ pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, re
 use queries::Queries;
 pub use reload::Files;
 use slots::{Slot, Slots};
-pub use status::serve_status;
+pub use status::{StatusAddress, serve_status};
 pub use tls::Certificate;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -305,9 +306,8 @@ pub async fn serve(
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let needs_login = logins.is_some();
-    let (services, write_task) = Services::start(&engine, limits, logins, &monitor);
-    monitor.start(&engine, limits, needs_login);
+    let (services, write_task) = Services::start(&engine, limits, logins.clone(), &monitor);
+    monitor.start(&engine, limits, logins);
     // Programs wait for this line, and then expect an answer, also from the status address.
     info!(address = %main, "Nova is ready");
 
@@ -330,6 +330,7 @@ pub async fn serve(
                     continue;
                 };
                 let certificate = door.certificate.cloned();
+                let language = if door.is_http { Language::Http } else { Language::Nova };
                 let shared = shared.clone().filter(|_| door.is_http);
                 let services = services.clone();
                 let stop = shutdown_receiver.clone();
@@ -342,7 +343,7 @@ pub async fn serve(
                     let accept = tls::accept(
                         stream,
                         &certificate,
-                        http.is_some(),
+                        language,
                         &services,
                         &slot,
                         stop.clone(),
@@ -523,6 +524,16 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
 #[doc(hidden)]
 pub fn fuzz_http(text: &str) {
     http::read_everything(text);
+}
+
+/// What clients speak at one of the addresses.
+#[derive(Clone, Copy)]
+enum Language {
+    /// Nova's own protocol, or that of Redis.
+    Nova,
+    Http,
+    /// HTTP too, but at the address that only tells how the server is.
+    Status,
 }
 
 /// One of the addresses, and what connections to it have to be like.

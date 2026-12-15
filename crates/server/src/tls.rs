@@ -30,7 +30,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::warn;
 
 use crate::{
-    LOGIN_TIMEOUT, Services, TLS_FIRST_BYTE, commands::Refusal, connection, http, slots::Slot,
+    LOGIN_TIMEOUT, Language, Services, TLS_FIRST_BYTE, commands::Refusal, connection, http,
+    slots::Slot, status,
 };
 
 /// Most encrypted bytes of one connection that wait to be sent, besides the answers that are counted elsewhere.
@@ -225,32 +226,14 @@ impl Failures {
 /// Until then, it is like a connection that has to log in. It takes the same places, and there is as much time for both
 /// together.
 pub async fn accept(
-    mut stream: TcpStream,
+    stream: TcpStream,
     certificate: &Certificate,
-    is_http: bool,
+    language: Language,
     services: &Services,
     slot: &Slot,
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<Encrypted> {
-    let handshake = async {
-        let mut first = [0];
-        if stream.peek(&mut first).await? == 0 {
-            return Ok(None);
-        }
-        if first[0] != TLS_FIRST_BYTE {
-            refuse(&mut stream, first[0], is_http).await?;
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "the client doesn't encrypt anything",
-            ));
-        }
-        let Current { nova, http, .. } = certificate.current();
-        let acceptor = if is_http { http } else { nova };
-        let limit = |connection: &mut rustls::ServerConnection| {
-            connection.set_buffer_limit(Some(MAX_UNSENT_BYTES));
-        };
-        acceptor.accept_with(stream, limit).await.map(Some)
-    };
+    let handshake = shake_hands(stream, certificate, language);
     let result = tokio::select! {
         result = timeout_at(slot.accepted() + LOGIN_TIMEOUT, handshake) => {
             result.unwrap_or_else(|elapsed| Err(elapsed.into()))
@@ -259,7 +242,7 @@ pub async fn accept(
         _ = shutdown.wait_for(|stop| *stop) => return None,
     };
     match result {
-        Ok(stream) => stream.map(Encrypted),
+        Ok(stream) => stream,
         Err(error) => {
             let monitor = &services.monitor;
             monitor.metrics.count_connection_error("TLS_FAILED");
@@ -269,16 +252,45 @@ pub async fn accept(
     }
 }
 
+/// Does that however long it takes. Returns `None` if the client leaves before it sends anything.
+pub async fn shake_hands(
+    mut stream: TcpStream,
+    certificate: &Certificate,
+    language: Language,
+) -> io::Result<Option<Encrypted>> {
+    let mut first = [0];
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(None);
+    }
+    if first[0] != TLS_FIRST_BYTE {
+        refuse(&mut stream, first[0], language).await?;
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "the client doesn't encrypt anything",
+        ));
+    }
+    let Current { nova, http, .. } = certificate.current();
+    let acceptor = match language {
+        Language::Nova => nova,
+        Language::Http | Language::Status => http,
+    };
+    let limit = |connection: &mut rustls::ServerConnection| {
+        connection.set_buffer_limit(Some(MAX_UNSENT_BYTES));
+    };
+    let stream = acceptor.accept_with(stream, limit).await?;
+    Ok(Some(Encrypted(stream)))
+}
+
 /// Tells a client in its own language that it has to encrypt the connection.
-async fn refuse(stream: &mut TcpStream, first: u8, is_http: bool) -> io::Result<()> {
+async fn refuse(stream: &mut TcpStream, first: u8, language: Language) -> io::Result<()> {
     let refusal = Refusal::new(
         "TLS_NEEDED",
         "connections to this address have to be encrypted. Turn on TLS in the client, or use another address",
     );
-    let answer = if is_http {
-        http::refuse_unencrypted(&refusal)
-    } else {
-        connection::refuse_unencrypted(&refusal, first)
+    let answer = match language {
+        Language::Nova => connection::refuse_unencrypted(&refusal, first),
+        Language::Http => http::refuse_unencrypted(&refusal),
+        Language::Status => status::refuse_unencrypted(&refusal),
     };
     stream.write_all(answer.as_bytes()).await?;
     // The request was never read, so the system may take the answer back if this doesn't wait a moment.

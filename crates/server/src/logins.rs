@@ -7,7 +7,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     net::{IpAddr, Ipv6Addr},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -80,13 +83,21 @@ pub struct Logins {
     key: [u8; 32],
     /// What each user and password may do.
     rights: RwLock<HashMap<Digest, Rights>>,
+    /// How many there are. Some have two passwords.
+    users: AtomicUsize,
     /// Says that these are others now.
     changes: watch::Sender<()>,
     state: Mutex<State>,
 }
 
+impl fmt::Debug for Logins {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Logins").finish_non_exhaustive()
+    }
+}
+
 /// Who may connect to a server. All copies of this change together.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Access(pub(crate) Option<Arc<Logins>>);
 
 impl Access {
@@ -216,6 +227,7 @@ impl Logins {
         let logins = Self {
             key: random_bytes()?,
             rights: RwLock::default(),
+            users: AtomicUsize::new(0),
             changes: watch::Sender::default(),
             state: Mutex::default(),
         };
@@ -230,6 +242,7 @@ impl Logins {
             .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
             .collect();
         *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
+        self.users.store(users.len(), Ordering::Relaxed);
         // A password that was wrong can be right now.
         let mut state = self.lock();
         let State {
@@ -246,6 +259,10 @@ impl Logins {
     pub fn rights(&self, Fingerprint(digest): Fingerprint) -> Option<Rights> {
         let rights = self.rights.read().unwrap_or_else(PoisonError::into_inner);
         rights.get(&digest).copied()
+    }
+
+    pub fn users(&self) -> usize {
+        self.users.load(Ordering::Relaxed)
     }
 
     /// Tells when [`Self::rights`] could have another answer.

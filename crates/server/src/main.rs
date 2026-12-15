@@ -15,8 +15,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
-    Right, ServerConfig, Users, add_options, check_exposure, check_http, describe_user,
-    is_reachable, load_config, print_banner, serve, serve_status, start_runtime,
+    Right, ServerConfig, StatusAddress, Users, add_options, check_exposure, check_http,
+    describe_user, is_reachable, load_config, print_banner, serve, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -247,10 +247,17 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     if let Some(place) = &status
         && place.is_reachable()
     {
-        warn!(
-            status_listen = place.text,
-            "everyone who can connect to the status address may read it"
-        );
+        if !needs_login || config.status_allow_without_password {
+            warn!(
+                status_listen = place.text,
+                "everyone who can connect to the status address may read it"
+            );
+        } else if !config.status_tls {
+            warn!(
+                status_listen = place.text,
+                "connections to the status address aren't encrypted: everyone on the way can read the password"
+            );
+        }
     }
     if config.engine.durability == Durability::Unsafe {
         warn!(
@@ -271,7 +278,7 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
 
 /// Returns where the certificate and its key are, if the settings name them.
 fn certificate_files(config: &ServerConfig) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
-    let is_needed = config.tls_listen.is_some() || config.http_tls;
+    let is_needed = config.tls_listen.is_some() || config.http_tls || config.status_tls;
     let files = match (&config.tls_cert_file, &config.tls_key_file) {
         (Some(certificate), Some(key)) => (certificate.clone(), key.clone()),
         (None, None) => {
@@ -285,7 +292,9 @@ fn certificate_files(config: &ServerConfig) -> anyhow::Result<Option<(PathBuf, P
         (None, Some(_)) => bail!("tls_key_file also needs tls_cert_file"),
     };
     if !is_needed {
-        warn!("nothing is encrypted with the certificate. Set tls_listen or http_tls to use it");
+        warn!(
+            "nothing is encrypted with the certificate. Set tls_listen, http_tls, or status_tls to use it"
+        );
     }
     Ok(Some(files))
 }
@@ -372,7 +381,13 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     if let Some(place) = &status {
         let listener = place.bind().await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
-        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+        let is_open = !place.is_reachable() || config.status_allow_without_password;
+        let address = StatusAddress {
+            listener,
+            access: (!is_open).then(|| access.clone()),
+            certificate: certificate.clone().filter(|_| config.status_tls),
+        };
+        tokio::spawn(serve_status(address, Arc::clone(&monitor)));
     }
     // If another program has an address, the database stays untouched, and nobody waits for its logs.
     for place in [&plain, &encrypted, &http].into_iter().flatten() {

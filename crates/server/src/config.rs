@@ -25,6 +25,10 @@ pub const OFF: &str = "off";
 
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a setting of its own"
+)]
 pub struct ServerConfig {
     /// Address on which Nova accepts TCP connections that aren't encrypted, or [`OFF`].
     pub listen: String,
@@ -50,6 +54,10 @@ pub struct ServerConfig {
     pub tls_key_file: Option<PathBuf>,
     /// Whether connections over HTTP have to be encrypted.
     pub http_tls: bool,
+    /// Whether connections to the status address have to be encrypted.
+    pub status_tls: bool,
+    /// Whether everyone may read everything at the status address although there is a password.
+    pub status_allow_without_password: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -76,6 +84,8 @@ impl Default for ServerConfig {
             tls_cert_file: None,
             tls_key_file: None,
             http_tls: false,
+            status_tls: false,
+            status_allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
@@ -102,7 +112,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "status_listen",
             "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
-             default. Anyone who can reach it can read them",
+             default. If there is a password and other machines can reach it, the last two need a user with the \
+             right to read",
             |config| &mut config.status_listen,
         ),
         setting(
@@ -155,6 +166,17 @@ fn settings() -> Vec<Setting> {
             "http_tls",
             "Only accept encrypted connections on the address in http_listen, with the same certificate",
             |config| &mut config.http_tls,
+        ),
+        setting(
+            "status_tls",
+            "Only accept encrypted connections on the address in status_listen, with the same certificate",
+            |config| &mut config.status_tls,
+        ),
+        setting(
+            "status_allow_without_password",
+            "Let everyone who can connect to the address in status_listen read /metrics and /status, although there is \
+             a password",
+            |config| &mut config.status_allow_without_password,
         ),
         setting(
             "durability",
@@ -956,7 +978,10 @@ fn is_password(line: &str) -> bool {
     line.split_once('=').is_some_and(|(key, _)| {
         let key = key.trim().trim_matches(['"', '\'']);
         key.to_ascii_lowercase().contains("password")
-            && !matches!(key, "password_file" | "allow_without_password")
+            && !matches!(
+                key,
+                "password_file" | "allow_without_password" | "status_allow_without_password"
+            )
     })
 }
 

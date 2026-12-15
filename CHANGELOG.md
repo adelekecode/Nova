@@ -154,6 +154,12 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **If Nova has a password and other machines can reach the address in `status_listen`, `/metrics` and `/status` need a
+  login** with the right `read`. If Prometheus or another program reads them from another machine, give it a user with
+  `basic_auth`, or set `status_allow_without_password` to keep them open. Nothing changes where `status_listen` isn't
+  set, which is the default, or where only the same machine can reach it, as with Nova Console. `/health` and `/ready`
+  stay open. [How to set it up](docs/OPERATIONS.md#monitoring)
+- `status_tls` encrypts that address.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.

@@ -259,7 +259,10 @@ fn never_shows_a_password() {
     server.wait().unwrap();
 
     assert!(answers.contains("WRONGPASS"), "{answers}");
-    assert!(answers.contains("password: needed"), "{answers}");
+    assert!(
+        answers.contains("password: needed\nusers: 1\n"),
+        "{answers}"
+    );
     assert!(
         answers.contains("nova_errors_total{command=\"auth\",code=\"WRONGPASS\"} 3"),
         "{answers}"

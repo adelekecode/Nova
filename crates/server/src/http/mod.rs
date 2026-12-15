@@ -41,6 +41,7 @@ use tokio::{
 
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services,
+    basic::parse_login,
     commands::Refusal,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
@@ -133,7 +134,7 @@ pub fn read_everything(text: &str) {
         points.check();
     }
     text::parse_parameters(text);
-    text::parse_login(text);
+    parse_login(text);
     text::is_fixed_host(text);
 }
 
@@ -560,7 +561,7 @@ impl<'a> Session<'a> {
             let message = "a password is needed, in the header `Authorization: Basic`";
             return Err(Refusal::new("NOAUTH", message).into());
         };
-        let Some(login) = header.to_str().ok().and_then(text::parse_login) else {
+        let Some(login) = header.to_str().ok().and_then(parse_login) else {
             let message = "the header `Authorization` is malformed. Only `Basic` is supported";
             return Err(Refusal::new("NOAUTH", message).into());
         };

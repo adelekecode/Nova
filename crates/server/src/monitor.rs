@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write,
     sync::{
-        Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime},
@@ -16,7 +16,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
-    problems::Problem,
+    logins::Logins, problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -60,7 +60,8 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
-    has_password: bool,
+    /// Who may connect, if not everyone may.
+    logins: Option<Arc<Logins>>,
 }
 
 impl Default for Monitor {
@@ -79,13 +80,18 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
+    pub(crate) fn start(
+        &self,
+        engine: &SharedEngine,
+        limits: ServerLimits,
+        logins: Option<Arc<Logins>>,
+    ) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
         let _ = self.serving.set(Serving {
             engine,
             limits,
-            has_password,
+            logins,
         });
         *self.lock_phase() = Phase::Running;
     }
@@ -181,12 +187,11 @@ impl Monitor {
                 "connections_before_login",
                 &metrics.connections_before_login.get(),
             );
-            let password = if serving.has_password {
-                "needed"
-            } else {
-                "none"
-            };
+            let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
+            if let Some(logins) = &serving.logins {
+                line("users", &logins.users());
+            }
             if let Some(addresses) = self.addresses.get() {
                 let encryption = match (addresses.is_plain, addresses.is_encrypted) {
                     (true, true) => "on one of two addresses",
@@ -858,7 +863,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -885,7 +890,7 @@ mod tests {
         limits.series.series = 1;
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
@@ -907,7 +912,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let (queue, task) = WriteQueue::start(
             Arc::clone(&engine),
             Arc::clone(&monitor),
@@ -933,7 +938,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());
