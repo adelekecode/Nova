@@ -26,6 +26,8 @@ pub struct EngineMetrics {
     pub log_sync_failures: Counter,
     /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
     pub log_bytes_cut: Counter,
+    /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.
+    pub damaged_logs_removed: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time that each segment in memory waited until writing it to disk started. If that failed, the time

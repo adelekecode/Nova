@@ -262,3 +262,32 @@ fn a_lost_connection_ends_the_measurement() {
         assert!(listener.accept().is_err(), "it connected again");
     }
 }
+
+/// Each request reads all 10,000 points, which the answers have to hold, and the server keeps them.
+#[test]
+fn redis_clients_read_many_points_at_once() {
+    for command in ["ts-range", "ts-mrange"] {
+        let directory = tempdir().unwrap();
+        let output = nova_bench(
+            directory.path(),
+            &[
+                "--clients=1",
+                "--seconds=1",
+                "--warmup-seconds=0",
+                "--durability=unsafe",
+                &format!("--command={command}"),
+                "--json=result.json",
+            ],
+        );
+        assert!(output.status.success(), "{command}: {output:?}");
+        let report = read_json(&directory.path().join("result.json"));
+        let result = &report["results"][0];
+        let requests = result["requests_per_second"].as_f64().unwrap();
+        let points = result["points_per_second"].as_f64().unwrap();
+        assert!(requests > 0.0, "{command}: {result}");
+        assert!(
+            (points - requests * 10_000.0).abs() < 1.0,
+            "{command}: {result}"
+        );
+    }
+}

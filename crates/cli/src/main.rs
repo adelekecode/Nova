@@ -31,7 +31,7 @@ use clap::{CommandFactory, Parser, error::ErrorKind};
 use crate::{
     arguments::Arguments,
     commands::{LocalCommand, parse_one_shot_local_command, run_local_command},
-    connection::{Access, Ask, Client, Encryption, SendError, explain},
+    connection::{Access, Ask, Client, Encryption, SendError, explain, explain_any},
     doctor::run_doctor,
     login::{Login, PASSWORD_VARIABLE, ask, auth_arguments},
     output::{Format, OutputMode},
@@ -123,7 +123,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         } else {
             run_arguments(&mut client, &arguments.command, output).await
         }
-    }?;
+    }
+    .map_err(explain_any)?;
     Ok(match outcome {
         Outcome::Refused => ExitCode::FAILURE,
         Outcome::Done | Outcome::Quit => ExitCode::SUCCESS,

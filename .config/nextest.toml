@@ -1,0 +1,16 @@
+# Settings of cargo-nextest, which runs the tests on macOS in CI. It runs the test programs side by side instead of one
+# after another, as `cargo test` does. See CONTRIBUTING.md.
+
+[profile.ci]
+# Every failure is shown, not only the first.
+fail-fast = false
+# A test that takes long is named after a minute, and stopped after ten.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Tests that depend on how fast a thread in the background is. They never run next to each other.
+[test-groups]
+timing = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(/^checkpoint::relief_tests::/) | test(/^disk::tests::/) | test(/^names::tests::/)"
+test-group = "timing"

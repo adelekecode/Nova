@@ -51,7 +51,7 @@ pub fn decide(report: &LogReport, end: LogEnd) -> Decision {
         // Before a new log replaces it, a log gets a mark that says it is complete. Without one, its end is missing.
         if end == LogEnd::Closed && report.is_salted && !report.is_complete() {
             return Decision::Keep {
-                reason: "its end is missing",
+                reason: "its end is missing, because a synchronization of it failed or its end is damaged",
             };
         }
         return Decision::Intact;
@@ -175,6 +175,38 @@ impl Note {
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// Returns the note about a log, if there is one that can be read.
+pub fn note_of(log: &Path) -> Option<Note> {
+    let text = fs::read_to_string(with_suffix(log, NOTE_SUFFIX)).ok()?;
+    Note::decode(&text)
+}
+
+/// Deletes the files that are kept for the note that was found first, and the note, to make room on a full disk. Only
+/// files whose points are in segments, so the start no longer reads the log. Returns that note, if there was one.
+pub fn remove_oldest_kept(directory: &Path) -> io::Result<Option<Note>> {
+    let is_read = |note: &Note| directory.join(&note.log).exists();
+    let notes = notes(directory)?.into_iter();
+    let oldest = notes
+        .filter(|(note, kept_bytes)| *kept_bytes > 0 && !is_read(note))
+        .min_by_key(|(note, _)| note.found_ms);
+    let Some((note, _)) = oldest else {
+        return Ok(None);
+    };
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = file_name(&path);
+        let is_kept = name
+            .strip_prefix(note.log.as_str())
+            .is_some_and(|rest| rest.starts_with(KEPT_SUFFIX));
+        if is_kept {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::remove_file(directory.join(format!("{}{NOTE_SUFFIX}", note.log)))?;
+    sync::directory(directory)?;
+    Ok(Some(note))
 }
 
 /// Returns whether a log has a note, so that it must be kept.

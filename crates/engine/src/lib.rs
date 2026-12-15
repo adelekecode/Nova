@@ -1464,10 +1464,16 @@ impl Shared {
     /// Keeps a damaged log as it is, after its intact writes were read. A note says what is missing, so that it is
     /// renamed instead of deleted.
     fn keep_log(&self, path: &Path, report: &LogReport, reason: &str) {
-        let note = recovery::Note::of(path, report, reason, self.now().wall);
+        let mut note = recovery::Note::of(path, report, reason, self.now().wall);
+        // A later start finds it again, before its points are in segments, and maybe for another reason: the start made a
+        // new log without an end to this one. What the first start found is what happened.
+        if let Some(earlier) = recovery::note_of(path) {
+            note.found_ms = earlier.found_ms;
+            note.reason = earlier.reason;
+        }
         error!(
             log = %path.display(),
-            reason,
+            reason = note.reason,
             damaged_bytes = note.damaged_bytes,
             writes = note.writes,
             points = note.points,
@@ -1544,7 +1550,8 @@ impl Shared {
         result
     }
 
-    /// Starts a new log if an earlier version of Nova wrote the current one, because nothing can be added to that.
+    /// Starts a new log if nothing can be added to the current one: an earlier version of Nova wrote it, or the start
+    /// keeps it as damaged.
     fn leave_earlier_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         if log.wal.takes_writes() {
             return Ok(());
@@ -1936,13 +1943,14 @@ fn open_active_log(
         Some(last) if needed.is_none_or(|needed| last.number >= needed) => {
             match Wal::open(&last.path) {
                 Ok(wal) => (last.number, wal),
-                // A newer version wrote it, and nothing may change.
-                Err(error @ WalError::UnsupportedRecord) => return Err(error.into()),
-                // The start reads what is left of it, and keeps it as it is.
-                Err(_) => {
+                // Its start is damaged. The start reads what is left of it, and keeps it as it is.
+                Err(WalError::Corrupt(_) | WalError::UnclearStart | WalError::LostStart) => {
                     let number = last.number + 1;
                     (number, Wal::create(logs::path(directory, number))?)
                 }
+                // A newer version wrote it, and nothing may change. Any other error, such as a file that can't be read
+                // at the moment, isn't damage: a new log would leave this one without its end.
+                Err(error) => return Err(error.into()),
             }
         }
         last => {
@@ -2388,7 +2396,7 @@ mod tests {
         }
 
         let wal_path = directory.path().join("nova.wal");
-        let valid_len = fs::metadata(&wal_path).unwrap().len();
+        let valid = fs::read(&wal_path).unwrap();
         OpenOptions::new()
             .append(true)
             .open(&wal_path)
@@ -2402,7 +2410,13 @@ mod tests {
                 engine.range(&metric, 0, 300).unwrap(),
                 vec![Point::new(100, 1.0), Point::new(200, 2.0)]
             );
-            assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
+            // The damage is cut off, and a mark follows that says how far the log is synchronized.
+            let log = fs::read(&wal_path).unwrap();
+            assert_eq!(log[..valid.len()], valid[..]);
+            assert_eq!(
+                log.len(),
+                valid.len() + crate::checkpoint::tests::END_MARK_BYTES
+            );
             engine.write(metric.clone(), &Point::new(300, 3.0)).unwrap();
         }
 
