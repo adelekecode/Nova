@@ -82,7 +82,7 @@ impl<'a> Execution<'a> {
     }
 
     /// Gives back memory that was accounted for with [`Execution::hold_memory`], and no more than that.
-    pub const fn release_memory(&mut self, bytes: u64) {
+    pub fn release_memory(&mut self, bytes: u64) {
         self.budget.release_memory(bytes);
     }
 
@@ -204,8 +204,11 @@ fn select<S: Source>(
         while points.len() < limit
             && let Some(piece) = merge.next(budget)?
         {
+            if piece.is_end() {
+                continue;
+            }
             budget.return_point()?;
-            budget.hold_memory(POINT_BYTES)?;
+            make_room(&mut points, budget)?;
             points.push(match piece {
                 Piece::Point(point) => point,
                 Piece::Statistics {
@@ -235,6 +238,18 @@ fn select<S: Source>(
         });
     }
     Ok(results)
+}
+
+/// Makes room for one more point in a list, and counts what growing it takes before it grows. A list that only
+/// grows when it is full doubles, so up to half of it would be uncounted otherwise.
+fn make_room(points: &mut Vec<Point>, budget: &mut Budget) -> Result<(), QueryError> {
+    if points.len() < points.capacity() {
+        return Ok(());
+    }
+    let more = points.capacity().max(4);
+    budget.hold_memory(more as u64 * POINT_BYTES)?;
+    points.reserve_exact(more);
+    Ok(())
 }
 
 /// Aggregates each series by bucket, and combines the series of each group.
@@ -270,6 +285,9 @@ fn aggregate<S: Source>(
                 add_row(rows, bucket.start, &summary, budget)?;
             }
             let Some(piece) = piece else { break };
+            if piece.is_end() {
+                continue;
+            }
             let (_, partial) = current.get_or_insert_with(|| {
                 let timestamp = piece.first_timestamp();
                 let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());

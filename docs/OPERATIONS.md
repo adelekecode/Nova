@@ -97,6 +97,43 @@ Deleting doesn't reach copies: older backups, and the originals that [`repair`](
 still have the points. Delete those yourself if you have to.
 [RFC 0013](rfcs/0013-deleting-points.md) has the details.
 
+## On a network that you don't control
+
+On the internet, in a cloud, or in any network where others could read what is sent, Nova needs three things: a
+password, encryption, and addresses that only open what clients need. This is all of it:
+
+```toml
+# nova.toml
+listen = "127.0.0.1:7422"      # not encrypted, so only for this computer
+tls_listen = "0.0.0.0:7425"    # encrypted, for all others
+tls_cert_file = "/etc/nova/cert.pem"
+tls_key_file = "/etc/nova/key.pem"
+password_file = "/etc/nova/password"
+# Only if clients write or query over HTTP:
+# http_listen = "0.0.0.0:7480"
+# http_tls = true
+# Only for monitoring:
+# status_listen = "0.0.0.0:7423"
+# status_tls = true
+```
+
+1. **Make a password** with `nova-server password`, as [below](#passwords). Without one, Nova refuses to listen on an
+   address that other machines can reach. Better still, give each program a [user](#users) with only the rights that it
+   needs.
+2. **Get a certificate.** If the server has a name on the internet, get one from an issuer such as Let's Encrypt. Clients
+   then trust it without a file: `nova-cli --address nova.example:7425 --tls`. Otherwise, [make one](#encryption) and
+   give its file to each client.
+3. **Choose the addresses.** Only `tls_listen` should be reachable from other machines. Keep `listen` on `127.0.0.1`, or
+   set it to `off`. A plain connection to it sends the password as it is, so anyone on the way can read it. Over HTTP,
+   set `http_tls = true`, and for the [status address](#monitoring) `status_tls = true`. From other machines, it then
+   needs a user with the right to read for `/metrics` and `/status`.
+4. **Check the firewall.** Open only the port of `tls_listen`, and of `http_listen` if you use it. With Docker, write the
+   address of a port that should stay private, as in `127.0.0.1:7422:7422`, because Docker opens ports past firewalls
+   such as `ufw`.
+
+At the start, the log names every address that Nova listens on. Check from another machine that only the ones you meant
+answer. What this still doesn't protect against is listed in the [security policy](../SECURITY.md).
+
 ## Passwords
 
 Nova only listens on an address that other machines can reach if it has a password. Make one and start the server
@@ -107,19 +144,20 @@ with it:
 cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
-With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The server reads it once,
-so changing it needs a restart. The data doesn't depend on it, so a lost password can simply be replaced.
+With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The data doesn't depend on it,
+so a lost password can simply be replaced, also [while the server runs](#changes-without-a-restart).
 
 | Setting | Environment | |
 | --- | --- | --- |
 | `password_file` | `NOVA_PASSWORD_FILE` | **Recommended.** The file with the password |
 | | `NOVA_PASSWORD` | The password itself. `docker inspect` and some crash reports show it |
+| `users_file` | `NOVA_USERS_FILE` | A file with [several users](#users), each with a password and rights of their own |
 | `allow_without_password` | `NOVA_ALLOW_WITHOUT_PASSWORD` | `true` lets everyone who can connect read and change all data |
 
 There is no option for the password itself, because other users of the machine could see it. The configuration
 file can't contain it either.
 
-- If there is a password, **it is needed on every address**, also on 127.0.0.1.
+- If there is a password or a user, **everyone has to log in on every address**, also on 127.0.0.1.
 - Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client, and over HTTP
   [with each request](HTTP.md#passwords).
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
@@ -127,13 +165,110 @@ file can't contain it either.
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
 - A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
 
-**Connections aren't encrypted yet.** Others on the network can read the password, so use a network that you trust or
-an encrypted tunnel, such as SSH or WireGuard.
+### Users
+
+With `password_file` or `NOVA_PASSWORD`, there is one user, `default`, who may do everything. If several programs use
+Nova, give each a user of its own that can only do what it needs. Then a stolen password of a sensor can't delete
+anything, and you can replace one without touching the others:
+
+```bash
+(umask 077; cargo run --release -p nova-server -- password --user sensors --rights write >> nova-users.toml)
+(umask 077; cargo run --release -p nova-server -- password --user grafana --rights read >> nova-users.toml)
+cargo run --release -p nova-server -- --users-file nova-users.toml
+```
+
+Each command makes a password and prints it in a comment, with what the server needs to know:
+
+```toml
+# The password of this user is shown only now:
+# 3f1c...
+# Add the rest to the file in users_file. A running server uses it after 20 seconds.
+[users.sensors]
+rights = ["write"]
+password_sha256 = ["9d2e..."]
+```
+
+Give the password to the program, and **then delete the comments from the file**. The hash is enough for the server, and
+nobody can find the password with it.
+
+| Right | Allows |
+| --- | --- |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, and the commands of Redis that read |
+| `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
+| `admin` | `DELETE`, `RETENTION SET`, and `RETENTION REMOVE` |
+
+- **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
+  in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
+- **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
+  points that exist, and find out with `TS.CREATE` whether a series exists.
+- **Only use passwords that `nova-server password` made.** The hash of one that people can remember is guessed quickly.
+- A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
+  programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.
+- A file can have 1,000 users. Their names have 1 to 64 letters, digits, `_`, `-`, or `.`.
+- With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
+
+**Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
+trust, or [encrypt the connections](#encryption).
 
 In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
 the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
 password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+
+## Encryption
+
+Nova can encrypt connections on an address of their own. It needs a certificate, which says who the server is, and the
+key that belongs to it:
+
+```toml
+# nova.toml
+listen = "127.0.0.1:7422"      # for programs on this computer
+tls_listen = "0.0.0.0:7425"    # for all others
+tls_cert_file = "/etc/nova/cert.pem"
+tls_key_file = "/etc/nova/key.pem"
+password_file = "/etc/nova/password"
+```
+
+- **On `tls_listen`, every connection is encrypted.** Nova's own protocol and that of Redis work as they do without.
+- **On `listen`, none is.** Set it to `off` if there should only be encrypted ones.
+- [HTTP](HTTP.md) is encrypted with `http_tls = true`, and the [status address](#monitoring) with `status_tls = true`. Both
+  use the same certificate.
+- Encryption doesn't replace the password. It hides what is sent, but doesn't say who sends it.
+
+**Where the certificate comes from.** If the server has a name on the internet, programs such as Certbot get one for
+free. `tls_cert_file` is then the file that usually is called `fullchain.pem`. In a network of your own, make one, with the
+name or the address that clients use:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem -subj /CN=nova \
+  -addext "subjectAltName=DNS:nova.example,IP:192.168.0.10" -addext "basicConstraints=critical,CA:FALSE"
+```
+
+Nobody knows that certificate, so each client needs the file `cert.pem` as one that it trusts. For `redis-cli`, that is
+`redis-cli --tls --cacert cert.pem -h nova.example -p 7425`. Keep `key.pem` on the server, and only let its user read it.
+
+- Nova uses TLS 1.3 and 1.2, with what the library `rustls` regards as safe. There are no settings for that.
+- The server warns if the certificate has expired or will in the next 14 days. `/status` and the metric
+  `nova_certificate_expiry_timestamp_seconds` show until when it is valid.
+- A client has 10 seconds to agree on the encryption and to log in.
+- A client that doesn't encrypt its connection to `tls_listen` gets the error `TLS_NEEDED`. If a connection can't be
+  encrypted for another reason, the log says why, at most once a minute, and `nova_errors_total` counts it with the code
+  `TLS_FAILED`.
+
+Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
+`--no-default-features --features http`.
+
+## Changes without a restart
+
+The server looks every 10 seconds at the files in `password_file`, `users_file`, `tls_cert_file`, and `tls_key_file`. If
+one changed and is still the same at the next look, it is used, so after 20 seconds at most. The log says so.
+
+- **A connection is closed if its user was removed or the password that it logged in with isn't valid anymore.** Changed
+  rights apply from the next command on.
+- A new certificate is used for new connections.
+- **If something can't be used, everything stays as it was,** such as when a file is missing or the key doesn't belong to
+  the certificate. The log and `/status` say why, and `nova_failing{task="reload"}` is 1.
+- Only a restart can add the first password or remove the last one. `NOVA_PASSWORD` and all other settings also need one.
 
 ## Monitoring
 
@@ -151,9 +286,26 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
 | `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
+If Nova has a password and other machines can reach this address, `/metrics` and `/status` need a login with the right
+`read`. Give Prometheus a [user of its own](#users):
+
+```yaml
+scrape_configs:
+  - job_name: nova
+    static_configs:
+      - targets: ["nova.example:7423"]
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/nova-password
+```
+
+`/health` and `/ready` stay open for load balancers. With `status_tls = true`, every request has to use `https://`. With
+`status_allow_without_password = true`, no login is needed, for example if only Prometheus can reach the address.
+
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
-or while writes are refused for that reason. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
 ### Disk space
 
@@ -329,13 +481,20 @@ the directory, or write `./~/` to use it.
 
 | Setting | Default | Values | Meaning |
 | --- | --- | --- | --- |
-| `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
+| `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
-| `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
+| `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. If there is a password and other machines can reach it, the last two need a user with the right to read |
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
+| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, and admin only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
+| `tls_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a certificate |
+| `tls_cert_file` | not set | a path | File with the certificate of this server and those that it was issued with, as PEM |
+| `tls_key_file` | not set | a path | File with the key that belongs to the certificate, as PEM without a passphrase |
+| `http_tls` | `false` | true or false | Only accept encrypted connections on the address in http_listen, with the same certificate |
+| `status_tls` | `false` | true or false | Only accept encrypted connections on the address in status_listen, with the same certificate |
+| `status_allow_without_password` | `false` | true or false | Let everyone who can connect to the address in status_listen read /metrics and /status, although there is a password |
 | `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |
@@ -349,10 +508,10 @@ the directory, or write `./~/` to use it.
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
 | `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
-| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less |
+| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
-| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share a quarter of the memory |
+| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
@@ -367,7 +526,7 @@ the directory, or write `./~/` to use it.
 Every query runs on one core. If `max_concurrent_queries` isn't set, Nova chooses how many run at once:
 
 - One less than the number of cores, so that writes always have one. A limit on the cores of a container counts too.
-- But not more than can share a quarter of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
+- But not more than can share an eighth of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
   memory of the machine, or less if its container or service has a lower limit.
 - Never fewer than 4. It also stays 4 on systems other than Linux, where Nova doesn't look up how much memory there is.
 
@@ -376,35 +535,121 @@ If `max_query_memory_bytes` isn't set:
 | Cores | Memory | Queries at once | Memory they can use together |
 | ---: | ---: | ---: | ---: |
 | 4 | 16 GiB | 4 | 1 GiB |
-| 16 | 8 GiB | 8 | 2 GiB |
+| 16 | 16 GiB | 8 | 2 GiB |
 | 16 | 64 GiB | 15 | 3.75 GiB |
-| 64 | 1 GiB | 4 | 256 MiB |
-| 64 | 64 GiB | 63 | 15.75 GiB |
+| 64 | 1 GiB | 4 | 128 MiB |
+| 64 | 64 GiB | 32 | 8 GiB |
 
-The system reports slightly less memory than a machine has, so the number can be one lower. While Nova writes the text of an
-answer, it can need more memory than the table says, up to about 100 MB for a query with a million points.
+The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
 
-- `max_memory_bytes` is at most a third of it, so 2 GiB from 6 GiB on.
-- `max_query_memory_bytes` is at most a sixteenth of it, so 256 MiB from 4 GiB on. The 4 queries that always run at once
-  can then use a quarter of the memory together.
-- Neither goes below 16 MiB by itself, and neither is ever raised. A number that is set always counts, even if it is the
-  default.
+- `max_memory_bytes` is at most a quarter of it, so 2 GiB from 8 GiB on.
+- `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
+  once can then use an eighth of the memory together.
+- Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
+  points. That is 128 MiB from 2 GiB on.
+- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
+  and other programs.
+- None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
+  the default.
 
 | Memory | `max_memory_bytes` | `max_query_memory_bytes` |
 | ---: | ---: | ---: |
-| 512 MiB | 170 MiB | 32 MiB |
-| 1 GiB | 341 MiB | 64 MiB |
-| 4 GiB | 1365 MiB | 256 MiB |
-| 6 GiB or more | 2 GiB | 256 MiB |
+| 512 MiB | 128 MiB | 16 MiB |
+| 1 GiB | 256 MiB | 32 MiB |
+| 4 GiB | 1 GiB | 128 MiB |
+| 8 GiB or more | 2 GiB | 256 MiB |
 
 On systems other than Linux, Nova doesn't look up how much memory there is, and nothing changes. Set both there if the
-machine has less than 6 GiB.
+machine has less than 8 GiB.
 
 The log says at the start how many queries run at once and why, and which limits for memory Nova lowered. `check-config`
 says it too.
+
+### When memory gets short
+
+Other programs can take memory that was free when Nova started. On Linux, Nova looks four times a second at how much
+memory is left for it, in its container or group of processes and on the machine, and at how long programs wait for
+memory. From that it chooses a level, and uses less at each one:
+
+| Level | Starts when | What Nova does | What clients see |
+| --- | --- | --- | --- |
+| 0 | | Uses the limits from the start | Nothing |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory | A large answer can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
+| 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
+
+Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
+a segment is full, as usual, and at level 3 at once. Writing a segment, and merging segments, takes about 400 bytes for
+each series in it until it is done. `nova_memory_bytes` includes that, but writes don't wait for it, because merges are
+what makes room for them when series fill the memory. It also includes points and indexes that have left for the disk
+or a merge while a query still reads them, until that query ends.
+
+Files that the kernel can drop at once count as left, since they would only fill the memory up otherwise. Levels start
+early, so that Nova has time to free memory before the container's limit.
+
+A level starts at once. It ends after 30 calm seconds, one level at a time, and Nova then uses more again, up to the
+limits from the start. None of this changes the log or what a confirmed write means, so no confirmed write is lost.
+Nobody has to do anything: the log says when a level starts and ends, `/status` shows it as `memory_level`, and the
+metric `nova_memory_level` has the level.
+
+On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
+systems, it stays at level 0 and keeps the limits from the start.
+
+On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
+Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
+Nova running out of memory and not. glibc only reads `MALLOC_ARENA_MAX` when a program starts, so Nova starts itself
+again with `MALLOC_ARENA_MAX=2` once, as the same process with the same arguments, unless `MALLOC_ARENA_MAX` is set
+already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
+`/status` shows it as `memory_heaps`.
+
+### On a machine with 1 GiB
+
+Nova runs on a machine or in a container with 1 GiB of memory, with nothing to set. Every pull request is tested that
+way: Nova runs in a container with 1 GiB and no swap, next to another program that takes up to 700 MiB of it, while
+clients write, create series and query. The test fails if the kernel stops Nova, if a confirmed write is missing, or
+if a read of the last 10 minutes isn't answered.
+
+**What Nova does by itself.** On Linux:
+
+- It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
+  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
+  most, half of the memory.
+- It keeps two heaps of memory for its threads.
+- It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
+  give it back.
+
+In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
+threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+
+**What gets refused first**, as memory gets short, always with a code and the connection kept open:
+
+1. Large answers wait longer for room, and can get `MEMORY_LIMIT` (level 1).
+2. Queries over many points get `MEMORY_LIMIT`, writes that would create a series get `SERIES_MEMORY_LIMIT`, and
+   requests longer than 64 KiB get `REQUEST_TOO_LARGE` (level 2).
+3. A query or read that needs more than a quarter of `max_query_memory_bytes`, 8 MiB with 1 GiB or about 200,000
+   points of one series, gets `MEMORY_LIMIT`. One that started earlier and holds more than that is stopped with
+   `MEMORY_LIMIT`, the largest every 5 seconds (level 3). Only a client that takes none of its answers for 5 seconds
+   loses its connection.
+
+Writes to series that exist are never refused for memory, and neither are reads of recent points, such as a dashboard
+makes. Once memory is back, the levels go down one at a time after 30 calm seconds, and what was refused works again.
+
+**What to look at.** `/status` on the status address shows:
+
+- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_bytes`: what Nova counts, and `max_memory_bytes`.
+- `memory_heaps`: `2, set by Nova` on Linux with glibc.
+- `series` and `queries_running`, each with its limit.
+
+The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
+limits Nova lowered and how many queries run at once, and when each level starts and ends.
+
+If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+other programs on it.
 
 ### Mistakes in settings
 

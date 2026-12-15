@@ -1,9 +1,11 @@
 //! TCP server runtime for Nova.
 
+mod basic;
 mod commands;
 mod concurrency;
 mod config;
 mod connection;
+pub mod heaps;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(not(feature = "http"))]
@@ -13,43 +15,50 @@ mod logins;
 mod monitor;
 mod new_series;
 mod password;
+mod pressure;
 mod problems;
 mod queries;
 mod redis;
+mod reload;
 mod slots;
 mod status;
 mod timeseries;
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(not(feature = "tls"))]
+#[path = "without_tls.rs"]
+mod tls;
+mod users;
 mod writer;
 
-use std::{
-    future::Future,
-    io::IsTerminal,
-    net::SocketAddr,
-    path::Path,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context;
 pub use concurrency::{ConcurrentQueries, start_runtime};
-pub use config::{ServerConfig, add_options, load_config};
+pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
+pub use logins::Access;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
+use monitor::ShownAddresses;
 use new_series::NewSeries;
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
 use queries::Queries;
-use slots::Slots;
-pub use status::serve_status;
+pub use reload::Files;
+use slots::{Slot, Slots};
+pub use status::{StatusAddress, serve_status};
+pub use tls::Certificate;
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::{self, JoinSet},
     time::{sleep, timeout},
 };
 use tracing::{info, warn};
+pub use users::{Right, Users, describe_user};
 use writer::WriteQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,6 +73,12 @@ const PROFILE: &str = if cfg!(debug_assertions) {
     "release"
 };
 
+/// How long a client has to log in, and before that to agree on how to encrypt the connection. Waiting because of
+/// wrong passwords doesn't count.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first byte of every encrypted connection. No request of any other protocol here starts with it.
+const TLS_FIRST_BYTE: u8 = 0x16;
+
 /// How long to wait after failing to accept a connection.
 const ACCEPT_RETRY: Duration = Duration::from_millis(500);
 
@@ -74,6 +89,8 @@ pub type SharedEngine = Arc<Engine>;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
+/// Default for [`ServerLimits::max_waiting_bytes`].
+pub const MAX_WAITING_BYTES: usize = 128 * 1024 * 1024;
 /// How long a client can be idle before its connection can be closed to make room for another, in
 /// milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
@@ -103,6 +120,10 @@ pub struct ServerLimits {
     pub max_new_series_per_second: usize,
     /// What a single query may use.
     pub query: Limits,
+    /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
+    /// of requests over HTTP may take half as much together, and their points as much. Nova lowers it on machines
+    /// with little memory.
+    pub max_waiting_bytes: usize,
 }
 
 impl Default for ServerLimits {
@@ -115,6 +136,7 @@ impl Default for ServerLimits {
             max_concurrent_queries: None,
             max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
+            max_waiting_bytes: MAX_WAITING_BYTES,
         }
     }
 }
@@ -203,11 +225,33 @@ pub async fn serve_with_limits_until_shutdown(
     serve_monitored(listener, engine, limits, None, Arc::default(), shutdown).await
 }
 
+/// Where to accept connections. At least one of the first two is needed.
+#[derive(Debug, Default)]
+pub struct Addresses {
+    /// For connections that aren't encrypted.
+    pub plain: Option<TcpListener>,
+    /// For those that are, with Nova's own protocol and that of Redis.
+    pub encrypted: Option<(TcpListener, Certificate)>,
+    /// For HTTP.
+    pub http: Option<HttpAddress>,
+}
+
+impl From<TcpListener> for Addresses {
+    fn from(listener: TcpListener) -> Self {
+        Self {
+            plain: Some(listener),
+            ..Self::default()
+        }
+    }
+}
+
 /// Where to accept requests over HTTP.
 #[derive(Debug)]
 pub struct HttpAddress {
     /// The address. It must not be that for the other protocols.
     pub listener: TcpListener,
+    /// Set if connections to it have to be encrypted.
+    pub certificate: Option<Certificate>,
     /// Most bytes of a request that writes points.
     pub max_body_bytes: usize,
     /// Whether requests can be meant for a host with any name although there is no password. A web page could then use
@@ -230,87 +274,100 @@ pub async fn serve_monitored(
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    serve(listener, None, engine, limits, password, monitor, shutdown).await
+    let access = Access::new(&Users::new(password))?;
+    serve(listener.into(), engine, limits, access, monitor, shutdown).await
 }
 
-/// Does the same as [`serve_monitored`], and also accepts requests over HTTP if there is an address for them.
+/// Does the same as [`serve_monitored`], but with several users, and at all addresses that are given.
 ///
 /// # Errors
 ///
-/// Returns an error in the same cases, or if this was built without the feature `http` and there is such an address.
+/// Returns an error in the same cases, if there is no address for Nova's own protocol, or if this was built without the
+/// feature `http` and there is an address for that.
 pub async fn serve(
-    listener: TcpListener,
-    http: Option<HttpAddress>,
+    addresses: Addresses,
     engine: SharedEngine,
     limits: ServerLimits,
-    password: Option<&Password>,
+    Access(logins): Access,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
+    let Addresses {
+        plain,
+        encrypted,
+        http,
+    } = addresses;
     check_http(http.is_some())?;
     // From here on, the number stays the same.
     let limits = ServerLimits {
         max_concurrent_queries: Some(limits.concurrent_queries().number),
         ..limits
     };
-    monitor.has_http.store(http.is_some(), Ordering::Relaxed);
+    let main = show_addresses(plain.as_ref(), encrypted.as_ref(), http.as_ref(), &monitor)?;
     tokio::pin!(shutdown);
-    let shared = http
-        .as_ref()
-        .map(|http| http::Http::new(http.max_body_bytes, http.allow_any_host));
+    let shared = http.as_ref().map(|http| {
+        http::Http::new(
+            http.max_body_bytes,
+            http.allow_any_host,
+            limits.max_waiting_bytes,
+        )
+    });
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let logins = password.map(Logins::new).transpose()?.map(Arc::new);
     let slots = Slots::new(
         limits.max_connections,
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let needs_login = logins.is_some();
-    let (services, write_task) = Services::start(&engine, limits, logins, &monitor);
-    monitor.start(&engine, limits, needs_login);
-    let address = listener
-        .local_addr()
-        .context("failed to read the listening address")?;
-    if let Some(http) = &http {
-        let address = http
-            .listener
-            .local_addr()
-            .context("failed to read the address for HTTP")?;
-        info!(http_address = %address, "Nova accepts requests over HTTP");
-    }
+    let (services, write_task) = Services::start(&engine, limits, logins.clone(), &monitor);
+    monitor.start(&engine, limits, logins);
     // Programs wait for this line, and then expect an answer, also from the status address.
-    info!(%address, "Nova is ready");
+    info!(address = %main, "Nova is ready");
 
+    let doors = Door::all(plain.as_ref(), encrypted.as_ref(), http.as_ref());
     loop {
         tokio::select! {
-            (mut stream, peer, is_http) = accept_any(&listener, http.as_ref()) => {
+            (mut stream, peer, door) = accept_any(&doors) => {
                 drain_finished_connections(&mut connections);
                 let Some(slot) = slots.enter(Origin::new(peer.ip())) else {
                     monitor.metrics.count_connection_error("TOO_MANY_CONNECTIONS");
-                    let rejected = if is_http {
-                        http::reject(&mut stream).await
-                    } else {
-                        connection::reject(&mut stream).await
+                    let rejected = match door {
+                        // Saying why would cost more than most connections do.
+                        Door { certificate: Some(_), .. } => Ok(()),
+                        Door { is_http: true, .. } => http::reject(&mut stream).await,
+                        Door { .. } => connection::reject(&mut stream).await,
                     };
                     if let Err(error) = rejected {
                         warn!(%peer, %error, "failed to reject connection");
                     }
                     continue;
                 };
-                let shared = shared.clone().filter(|_| is_http);
+                let certificate = door.certificate.cloned();
+                let language = if door.is_http { Language::Http } else { Language::Nova };
+                let shared = shared.clone().filter(|_| door.is_http);
                 let services = services.clone();
                 let stop = shutdown_receiver.clone();
                 connections.spawn(async move {
-                    let (reader, writer) = stream.into_split();
-                    let result = if let Some(http) = &shared {
-                        // Otherwise, connections with the other protocols would take as much memory.
-                        let serve = http::serve(reader, writer, http, &services, stop, limits, &slot);
-                        Box::pin(serve).await
-                    } else {
-                        connection::serve(reader, writer, &services, stop, limits, &slot).await
+                    let http = shared.as_ref();
+                    let Some(certificate) = certificate else {
+                        let halves = stream.into_split();
+                        return (peer, serve_one(halves, http, &services, stop, limits, &slot).await);
                     };
-                    (peer, result)
+                    let accept = tls::accept(
+                        stream,
+                        &certificate,
+                        language,
+                        &services,
+                        &slot,
+                        stop.clone(),
+                    );
+                    let Some(stream) = Box::pin(accept).await else {
+                        return (peer, Ok(()));
+                    };
+                    let halves = tokio::io::split(stream);
+                    let serve = serve_one(halves, http, &services, stop, limits, &slot);
+                    // Otherwise, connections that aren't encrypted would take as much memory.
+                    (peer, Box::pin(serve).await)
                 });
             }
             Some(connection) = connections.join_next(), if !connections.is_empty() => {
@@ -326,7 +383,68 @@ pub async fn serve(
 
     monitor.stop();
     let _ = shutdown_sender.send(true);
-    let drained = timeout(limits.shutdown_grace, async {
+    shut_down(
+        connections,
+        limits.shutdown_grace,
+        services,
+        write_task,
+        &engine,
+    )
+    .await
+}
+
+/// Tells the monitor and the log where connections are accepted. Returns the address that stands for the server.
+fn show_addresses(
+    plain: Option<&TcpListener>,
+    encrypted: Option<&(TcpListener, Certificate)>,
+    http: Option<&HttpAddress>,
+    monitor: &Monitor,
+) -> anyhow::Result<SocketAddr> {
+    let mut main = None;
+    for listener in plain
+        .into_iter()
+        .chain(encrypted.map(|(listener, _)| listener))
+    {
+        let address = listener.local_addr();
+        main = main.or(Some(
+            address.context("failed to read the listening address")?,
+        ));
+    }
+    let main = main.context("there is no address to listen on")?;
+    monitor.show_addresses(ShownAddresses {
+        is_plain: plain.is_some(),
+        is_encrypted: encrypted.is_some(),
+        http: http.map(|http| http.certificate.is_some()),
+        certificate: encrypted
+            .map(|(_, certificate)| certificate)
+            .or_else(|| http?.certificate.as_ref())
+            .cloned(),
+    });
+    if let Some(http) = http {
+        let address = http
+            .listener
+            .local_addr()
+            .context("failed to read the address for HTTP")?;
+        info!(http_address = %address, "Nova accepts requests over HTTP");
+    }
+    if let Some((listener, _)) = encrypted {
+        let address = listener
+            .local_addr()
+            .context("failed to read the address for encrypted connections")?;
+        info!(tls_address = %address, "Nova accepts encrypted connections");
+    }
+    Ok(main)
+}
+
+/// Gives connections until `grace` is over to finish, then lets the writer finish, and makes everything durable.
+async fn shut_down(
+    mut connections: JoinSet<(SocketAddr, anyhow::Result<()>)>,
+    grace: Duration,
+    services: Services,
+    write_task: task::JoinHandle<()>,
+    engine: &Engine,
+) -> anyhow::Result<()> {
+    let drained = timeout(grace, async {
         while let Some(connection) = connections.join_next().await {
             log_connection_result(connection);
         }
@@ -363,6 +481,17 @@ struct Services {
     new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
+    /// Watches memory as long as there are services.
+    _pressure: Arc<Stopped>,
+}
+
+/// Stops a task once it is dropped.
+struct Stopped(task::JoinHandle<()>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Services {
@@ -379,18 +508,27 @@ impl Services {
             Arc::clone(monitor),
             Arc::clone(&new_series),
         );
+        let unsent = Arc::new(Unsent::new(limits.max_waiting_bytes));
         let queries = Queries::new(
             Arc::clone(engine),
             limits.concurrent_queries().number,
             limits.query,
             Arc::clone(monitor),
-        );
+        )
+        .with_answers(Arc::clone(&unsent), limits.client_idle_timeout);
+        let watch = task::spawn(pressure::watch(pressure::Parts {
+            engine: Arc::clone(engine),
+            queries: queries.clone(),
+            unsent: Arc::clone(&unsent),
+            monitor: Arc::clone(monitor),
+        }));
         let services = Self {
             engine: Arc::clone(engine),
             queue,
             queries,
             monitor: Arc::clone(monitor),
-            unsent: Arc::default(),
+            _pressure: Arc::new(Stopped(watch)),
+            unsent,
             new_series,
             logins,
         };
@@ -421,19 +559,85 @@ pub fn fuzz_http(text: &str) {
     http::read_everything(text);
 }
 
-/// Waits for the next connection, and returns whether it uses HTTP.
-async fn accept_any(
-    listener: &TcpListener,
-    http: Option<&HttpAddress>,
-) -> (TcpStream, SocketAddr, bool) {
-    let Some(http) = http else {
-        let (stream, peer) = accept(listener).await;
-        return (stream, peer, false);
-    };
-    tokio::select! {
-        (stream, peer) = accept(listener) => (stream, peer, false),
-        (stream, peer) = accept(&http.listener) => (stream, peer, true),
+/// What clients speak at one of the addresses.
+#[derive(Clone, Copy)]
+enum Language {
+    /// Nova's own protocol, or that of Redis.
+    Nova,
+    Http,
+    /// HTTP too, but at the address that only tells how the server is.
+    Status,
+}
+
+/// One of the addresses, and what connections to it have to be like.
+#[derive(Clone, Copy)]
+struct Door<'a> {
+    listener: &'a TcpListener,
+    certificate: Option<&'a Certificate>,
+    is_http: bool,
+}
+
+impl<'a> Door<'a> {
+    /// Returns those of the addresses that are there.
+    fn all(
+        plain: Option<&'a TcpListener>,
+        encrypted: Option<&'a (TcpListener, Certificate)>,
+        http: Option<&'a HttpAddress>,
+    ) -> [Option<Self>; 3] {
+        [
+            plain.map(|listener| Self {
+                listener,
+                certificate: None,
+                is_http: false,
+            }),
+            encrypted.map(|(listener, certificate)| Self {
+                listener,
+                certificate: Some(certificate),
+                is_http: false,
+            }),
+            http.map(|http| Self {
+                listener: &http.listener,
+                certificate: http.certificate.as_ref(),
+                is_http: true,
+            }),
+        ]
     }
+}
+
+/// Waits for the next connection to any of the addresses.
+async fn accept_any<'a>(doors: &'a [Option<Door<'a>>; 3]) -> (TcpStream, SocketAddr, Door<'a>) {
+    let knock = async |door: &Option<Door<'a>>| match door {
+        Some(door) => {
+            let (stream, peer) = accept(door.listener).await;
+            (stream, peer, *door)
+        }
+        None => std::future::pending().await,
+    };
+    let [first, second, third] = doors;
+    tokio::select! {
+        accepted = knock(first) => accepted,
+        accepted = knock(second) => accepted,
+        accepted = knock(third) => accepted,
+    }
+}
+
+/// Serves a connection, whatever it is made of.
+async fn serve_one(
+    (reader, writer): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    http: Option<&http::Http>,
+    services: &Services,
+    stop: watch::Receiver<bool>,
+    limits: ServerLimits,
+    slot: &Slot,
+) -> anyhow::Result<()> {
+    let Some(http) = http else {
+        return connection::serve(reader, writer, services, stop, limits, slot).await;
+    };
+    // Otherwise, connections with the other protocols would take as much memory.
+    Box::pin(http::serve(
+        reader, writer, http, services, stop, limits, slot,
+    ))
+    .await
 }
 
 /// Fails if HTTP is wanted and this program was built without it.

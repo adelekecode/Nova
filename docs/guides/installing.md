@@ -20,7 +20,8 @@ The second to last command builds Nova, which takes a few minutes the first time
 answers and the password is right.
 
 Programs on this computer connect to `127.0.0.1:7422` with the password from the file `.env`. Others on the network
-can't connect, because connections [aren't encrypted yet](../OPERATIONS.md#passwords).
+can't connect, because connections to this port aren't encrypted. To let them, see
+[on a network that you don't control](../OPERATIONS.md#on-a-network-that-you-dont-control).
 
 | To | Use |
 | --- | --- |

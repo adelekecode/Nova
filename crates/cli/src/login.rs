@@ -67,20 +67,21 @@ impl Login {
     /// Takes the password from a file, or else from [`PASSWORD_VARIABLE`]. The rules are those of the
     /// server, so both can use the same file.
     pub fn find(
+        user: Option<&str>,
         file: Option<&Path>,
         variable: Result<String, VarError>,
     ) -> anyhow::Result<Option<Self>> {
         if let Some(path) = file {
             return read_file(path)
                 .and_then(|password| {
-                    Self::new(None, &password, format!("in {}", path.display()))
+                    Self::new(user, &password, format!("in {}", path.display()))
                         .map_err(|error| anyhow!(error))
                 })
                 .with_context(|| format!("could not read {}", name_of(path)))
                 .map(Some);
         }
         match variable {
-            Ok(password) => Self::new(None, &password, format!("in {PASSWORD_VARIABLE}"))
+            Ok(password) => Self::new(user, &password, format!("in {PASSWORD_VARIABLE}"))
                 .map_err(|error| anyhow!("{PASSWORD_VARIABLE} is invalid: {error}"))
                 .map(Some),
             Err(VarError::NotPresent) => Ok(None),
@@ -240,7 +241,7 @@ mod tests {
 
     fn find(file: Option<&Path>, variable: Option<&str>) -> Result<Option<String>, String> {
         let variable = variable.map(str::to_owned).ok_or(VarError::NotPresent);
-        Login::find(file, variable)
+        Login::find(None, file, variable)
             .map(|login| login.map(|login| login.command()))
             .map_err(|error| format!("{error:#}"))
     }
@@ -264,6 +265,13 @@ mod tests {
             error.contains(&directory.path().display().to_string()),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_user_is_named_if_there_is_one() {
+        let login = Login::find(Some("grafana"), None, Ok(GOOD.to_owned()));
+        let login = login.unwrap().unwrap();
+        assert_eq!(login.command(), format!("AUTH grafana {GOOD}"));
     }
 
     /// Otherwise, a password that the server accepts could be unusable here.
@@ -358,7 +366,7 @@ mod tests {
             "{error}"
         );
         let variable = Err(VarError::NotUnicode(OsString::from("hunter2")));
-        let error = format!("{:?}", Login::find(None, variable).unwrap_err());
+        let error = format!("{:?}", Login::find(None, None, variable).unwrap_err());
         assert!(!error.contains("hunter2"), "{error}");
         let login = Login::typed(Some("hunter2"), "hunter2-hunter2-hunter2").unwrap();
         assert!(!format!("{login:?}").contains("hunter2"));

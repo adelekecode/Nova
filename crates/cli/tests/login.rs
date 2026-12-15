@@ -80,6 +80,13 @@ fn gives_the_password_to_the_server() {
         .arg(&file)
         .args(read);
     assert_eq!(run(&mut command, ""), expected);
+    let user = |name: &str| {
+        let mut command = cli(&["--user", name, "INFO"]);
+        run(command.env("NOVA_PASSWORD", RIGHT), "")
+    };
+    assert_eq!(user("default").0, 0);
+    assert!(user("ann").2.contains("WRONGPASS"));
+    assert!(user("ann x").2.contains("the name of a user has"));
     let script = format!("AUTH {RIGHT}\nRANGE cpu 0 9\n");
     let (status, output, _) = run(&mut cli(&[]), &script);
     assert_eq!((status, output.as_str()), (0, "OK\nPOINTS 1 1 2\n"));

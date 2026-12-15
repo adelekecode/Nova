@@ -253,8 +253,17 @@ fn compare(
     Ok(())
 }
 
+/// The number of random cases: all in the scheduled checks, with `NOVA_LONG_TESTS` set, and an eighth otherwise.
+fn cases(all: u32) -> u32 {
+    if std::env::var_os("NOVA_LONG_TESTS").is_some() {
+        all
+    } else {
+        all / 8
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4_000))]
+    #![proptest_config(ProptestConfig::with_cases(cases(4_000)))]
 
     #[test]
     fn answers_are_those_of_the_slow_calculation(

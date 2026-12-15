@@ -33,7 +33,10 @@ impl fmt::Debug for Password {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub(crate) address: String,
+    pub(crate) user: Option<String>,
     pub(crate) password: Option<Password>,
+    #[cfg(feature = "tls")]
+    pub(crate) encryption: Option<crate::Encryption>,
     pub(crate) max_connections: u16,
     pub(crate) max_request_bytes: usize,
     pub(crate) connect_timeout: Duration,
@@ -51,7 +54,10 @@ impl Options {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
             address: address.into(),
+            user: None,
             password: None,
+            #[cfg(feature = "tls")]
+            encryption: None,
             max_connections: 8,
             max_request_bytes: 8 * 1024,
             connect_timeout: Duration::from_secs(5),
@@ -66,14 +72,33 @@ impl Options {
 
     /// The password of the server, if it has one. Every connection logs in with it when it is opened.
     ///
-    /// **It is sent without encryption**, so use it only in a network that you trust. `Debug` doesn't show it,
-    /// and neither does any error.
+    /// **It is sent without encryption**, so use it only in a network that you trust, or encrypt the connection with
+    /// the feature `tls` and `Options::encryption`. `Debug` doesn't show it, and neither does any error.
     ///
     /// If the server refuses it, or has no password, requests fail with [`Error::Refused`] and aren't
     /// repeated.
     #[must_use]
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(Password(password.into()));
+        self
+    }
+
+    /// The user whose [password](Self::password) it is, if the server has several users. Otherwise, it belongs to
+    /// `default`.
+    ///
+    /// A request that needs another right than the user has fails with [`Error::Refused`] and the code `NOPERM`.
+    #[must_use]
+    pub fn user(mut self, name: impl Into<String>) -> Self {
+        self.user = Some(name.into());
+        self
+    }
+
+    /// Encrypts every connection. The address must be the one in the server's setting `tls_listen`, and its certificate
+    /// must be for the name or the number in it.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn encryption(mut self, encryption: crate::Encryption) -> Self {
+        self.encryption = Some(encryption);
         self
     }
 
@@ -178,11 +203,21 @@ impl Options {
     /// Returns [`Error::Connect`] if the server can't be reached, has no place for another connection, or
     /// is not Nova, and [`Error::Refused`] if it needs another [password](Self::password).
     pub async fn connect(self) -> Result<Client, Error> {
-        let is_valid = |password: &Password| {
+        // Anything else would be another command.
+        let is_word = |text: &str| {
             let is_space = |letter: char| letter.is_whitespace() || letter.is_control();
-            !password.0.is_empty() && !password.0.contains(is_space)
+            !text.is_empty() && !text.contains(is_space)
         };
-        if !self.password.as_ref().is_none_or(is_valid) {
+        if !self.user.as_deref().is_none_or(is_word) {
+            return Err(Error::Invalid(
+                "the name of a user can't be empty or contain spaces, line breaks, or control characters",
+            ));
+        }
+        if self.user.is_some() && self.password.is_none() {
+            return Err(Error::Invalid("a user also needs a password"));
+        }
+        let password = self.password.as_ref().map(Password::reveal);
+        if !password.is_none_or(is_word) {
             return Err(Error::Invalid(
                 "a password can't be empty or contain spaces, line breaks, or control characters",
             ));
