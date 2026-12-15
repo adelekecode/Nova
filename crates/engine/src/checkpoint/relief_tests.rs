@@ -655,10 +655,18 @@ fn merging_goes_on_once_a_deletion_has_made_room_on_the_disk() {
     let directory = tempdir().unwrap();
     let opened: Arc<OnceLock<Weak<Shared>>> = Arc::default();
     let is_full = Arc::new(AtomicBool::new(false));
+    let (started, has_started) = mpsc::channel();
+    let (go_on, can_go_on) = mpsc::channel::<()>();
     let call = {
         let (opened, is_full) = (Arc::clone(&opened), Arc::clone(&is_full));
+        let first = Mutex::new(Some((started, can_go_on)));
         move |stage| {
             if stage == Stage::SegmentWritten && is_full.load(Ordering::SeqCst) {
+                let first = first.lock().unwrap().take();
+                if let Some((started, can_go_on)) = first {
+                    started.send(()).unwrap();
+                    let _ = can_go_on.recv_timeout(Duration::from_secs(20));
+                }
                 return Err(io::ErrorKind::StorageFull.into());
             }
             if stage == Stage::MergedFilesRemoved && is_full.swap(false, Ordering::SeqCst) {
@@ -694,10 +702,11 @@ fn merging_goes_on_once_a_deletion_has_made_room_on_the_disk() {
     for round in ROUNDS..2 * ROUNDS {
         write_round(&engine, SERIES, round).unwrap();
     }
-    wait_until("the failure", || {
-        engine.metrics().checkpoint_failures.get() > 0
-    });
+    has_started.recv_timeout(Duration::from_secs(20)).unwrap();
     engine.delete_series(deleted, i64::MIN, i64::MAX).unwrap();
+    // As if the thread had paused after a failure during the deletion. Otherwise, this would also make it merge.
+    assert!(engine.shared.signals.take_request());
+    go_on.send(()).unwrap();
     wait_until("the deletion", || {
         !is_full.load(Ordering::SeqCst) && engine.shared.signals.is_waiting()
     });

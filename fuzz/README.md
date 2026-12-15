@@ -13,7 +13,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `http` | Lines, JSON, and other texts in HTTP requests never cause a panic, and all points that are accepted can be stored and mean the same in Nova's own protocol |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
-| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
+| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden. A copy in a backup has the same points and the same index, whatever happens to the file meanwhile |
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
 | `backup` | The list of files in a backup is read exactly as it was stored, or not at all, and names no file outside of the backup |

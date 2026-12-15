@@ -1,0 +1,63 @@
+# Measures what merging large segments costs writes on slow disks. Only starts by hand. See scripts/README.md.
+name: Slow disks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    # Preparing takes a few minutes, and the six runs half an hour.
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 20 MB/s
+            speed: 20M 200
+          - name: 125 MB/s
+            speed: 125M 3000
+          - name: No limit
+            speed: ""
+    env:
+      SPEED: ${{ matrix.speed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Measure
+        # Less than the job, so that the steps below still run.
+        timeout-minutes: 85
+        run: |
+          mkdir "$RUNNER_TEMP/slow-disk"
+          df -hT "$RUNNER_TEMP/slow-disk"
+          # Two words or none.
+          # shellcheck disable=SC2086
+          scripts/slow_disk.sh "$RUNNER_TEMP/slow-disk" $SPEED
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo '```text'
+            cat target/slow-disk/2*/README.txt target/slow-disk/2*/results.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The names of the artifacts must not have a slash.
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-disk-${{ strategy.job-index }}
+          path: target/slow-disk/2*/
+          if-no-files-found: ignore
+      - name: Stop what is left and delete the databases
+        if: always()
+        run: |
+          sudo pkill nova-server || true
+          sudo rm -rf "$RUNNER_TEMP/slow-disk"

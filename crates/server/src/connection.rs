@@ -214,29 +214,7 @@ pub async fn serve(
     let metrics = &services.monitor.metrics;
     let _connected = metrics.connections.enter();
     metrics.connections_accepted.increment();
-    let mut session = Session {
-        services,
-        slot,
-        limits,
-        writer,
-        input: Input::new(reader),
-        protocol: None,
-        pending: VecDeque::new(),
-        creations: Vec::new(),
-        creation_bytes: 0,
-        output: Vec::new(),
-        sent: 0,
-        needs_flush: false,
-        reservation: Reservation {
-            total: &services.unsent,
-            bytes: 0,
-            turn: None,
-        },
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        guest: None,
-        wrong_passwords: 0,
-        shutdown,
-    };
+    let mut session = Session::new(reader, writer, services, shutdown, limits, slot);
     session.forget_login();
     loop {
         let end = session.answer_all().await?;
@@ -374,6 +352,39 @@ struct Request {
 }
 
 impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
+    fn new(
+        reader: R,
+        writer: W,
+        services: &'a Services,
+        shutdown: watch::Receiver<bool>,
+        limits: ServerLimits,
+        slot: &'a Slot,
+    ) -> Self {
+        Self {
+            services,
+            slot,
+            limits,
+            writer,
+            input: Input::new(reader),
+            protocol: None,
+            pending: VecDeque::new(),
+            creations: Vec::new(),
+            creation_bytes: 0,
+            output: Vec::new(),
+            sent: 0,
+            needs_flush: false,
+            reservation: Reservation {
+                total: &services.unsent,
+                bytes: 0,
+                turn: None,
+            },
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            guest: None,
+            wrong_passwords: 0,
+            shutdown,
+        }
+    }
+
     /// Answers every request that has arrived completely. Returns whether the connection has to end.
     async fn answer_all(&mut self) -> anyhow::Result<bool> {
         loop {
@@ -1211,8 +1222,8 @@ mod tests {
     };
 
     use super::{
-        CreateOptions, MAX_TOTAL_UNSENT_BYTES, Parts, Reply, Reservation, Unsent, Writes,
-        creation_bytes, serve,
+        CreateOptions, MAX_CREATION_BYTES, MAX_TOTAL_UNSENT_BYTES, Parts, Reply, Reservation,
+        Session, Unsent, Writes, creation_bytes, serve,
     };
     use crate::{
         ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
@@ -1234,6 +1245,62 @@ mod tests {
             ..Writes::known(Ok(Reply::ok()))
         };
         assert!(creation_bytes(None, Some(&writes)) > bytes);
+    }
+
+    /// All of them have arrived, but together they would take more memory than one client may use for this.
+    #[tokio::test]
+    async fn a_long_row_of_new_series_is_created_in_parts() {
+        const LABELS: usize = 30;
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let limits = ServerLimits::default();
+        let (services, _) = Services::start(&engine, limits, None, &Arc::default());
+        let slots = Slots::new(2, Duration::from_secs(60), false);
+        let exists = |number: usize| engine.has_series(&format!("s{number}").parse().unwrap());
+        // Enough to go beyond the limit twice, and too few for it.
+        for (first, count) in [(0, 2 * MAX_CREATION_BYTES / (80 * LABELS)), (1_000, 3)] {
+            let mut request = Vec::new();
+            for number in first..first + count {
+                let mut words = vec![
+                    "TS.CREATE".to_owned(),
+                    format!("s{number}"),
+                    "LABELS".to_owned(),
+                ];
+                words.extend((0..LABELS).flat_map(|label| [format!("l{label}"), "1".to_owned()]));
+                request.extend(format!("*{}\r\n", words.len()).bytes());
+                let words = words
+                    .iter()
+                    .map(|word| format!("${}\r\n{word}\r\n", word.len()));
+                request.extend(words.flat_map(String::into_bytes));
+            }
+            let slot = slots.enter(Origin::new([127, 0, 0, 1].into())).unwrap();
+            let (_shutdown, receiver) = watch::channel(false);
+            let mut session = Session::new(
+                request.as_slice(),
+                Vec::new(),
+                &services,
+                receiver,
+                limits,
+                &slot,
+            );
+            while session.input.fill().await.unwrap() > 0 {}
+            assert!(!session.answer_all().await.unwrap());
+
+            let waiting = session.creations.len();
+            assert!(session.creation_bytes < MAX_CREATION_BYTES);
+            if count == 3 {
+                assert_eq!(waiting, count);
+            } else {
+                assert!(waiting <= count / 2, "{waiting} of {count}");
+            }
+            for number in first..first + count {
+                assert_eq!(exists(number), number < first + count - waiting, "{number}");
+            }
+            session.finish_writes().await;
+            assert!((first..first + count).all(exists));
+            session.send().await.unwrap();
+            assert_eq!(session.writer, b"+OK\r\n".repeat(count));
+        }
     }
 
     #[test]
