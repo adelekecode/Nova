@@ -193,23 +193,7 @@ impl Monitor {
                 line("users", &logins.users());
             }
             if let Some(addresses) = self.addresses.get() {
-                let encryption = match (addresses.is_plain, addresses.is_encrypted) {
-                    (true, true) => "on one of two addresses",
-                    (false, true) => "always",
-                    (_, false) => "none",
-                };
-                line("encryption", &encryption);
-                let certificate = addresses.certificate.as_ref();
-                if let Some(until) = certificate.and_then(Certificate::valid_until) {
-                    let days = days_until(until);
-                    line("certificate", &format_args!("valid for {days} more days"));
-                }
-                let http = match addresses.http {
-                    Some(true) => "on, encrypted",
-                    Some(false) => "on, not encrypted",
-                    None => "off",
-                };
-                line("http", &http);
+                describe_addresses(addresses, &mut line);
             }
             #[cfg(feature = "http")]
             if let Some((ago, refused)) = metrics.prometheus.describe() {
@@ -251,6 +235,8 @@ impl Monitor {
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
             line("segments_unusable", &status.unusable_segments);
+            line("gaps", &status.gaps);
+            line("points_missing", &status.missing_points);
             line("segment_file_bytes", &status.disk_bytes);
             if let Some(disk) = &status.disk {
                 line("log_file_bytes", &disk.log_bytes);
@@ -380,6 +366,30 @@ impl Monitor {
         }
         text.finish()
     }
+}
+
+/// Describes how clients connect: whether that is encrypted, how long the certificate is valid, and HTTP.
+fn describe_addresses(
+    addresses: &ShownAddresses,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    let encryption = match (addresses.is_plain, addresses.is_encrypted) {
+        (true, true) => "on one of two addresses",
+        (false, true) => "always",
+        (_, false) => "none",
+    };
+    line("encryption", &encryption);
+    let certificate = addresses.certificate.as_ref();
+    if let Some(until) = certificate.and_then(Certificate::valid_until) {
+        let days = days_until(until);
+        line("certificate", &format_args!("valid for {days} more days"));
+    }
+    let http = match addresses.http {
+        Some(true) => "on, encrypted",
+        Some(false) => "on, not encrypted",
+        None => "off",
+    };
+    line("http", &http);
 }
 
 /// Returns how many whole days are left until a time in seconds since 1970.
@@ -714,6 +724,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "Blocks that reads needed from segments on disk.",
         metrics.blocks_read.get(),
     );
+    text.counter(
+        "nova_reads_repeated",
+        "Blocks that were damaged when read, and were read again after the system forgot its cached copy.",
+        metrics.reads_repeated.get(),
+    );
 }
 
 fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
@@ -781,8 +796,18 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
     text.gauge(
         "nova_unusable_segments",
-        "Segments on disk that can't be read. Reads that may need them fail.",
+        "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
         status.unusable_segments,
+    );
+    text.gauge(
+        "nova_gaps",
+        "Blocks of points that can't be read, and that answers which need them leave out.",
+        status.gaps,
+    );
+    text.gauge(
+        "nova_points_missing",
+        "Points in blocks that can't be read, as far as the indexes say.",
+        status.missing_points,
     );
     text.gauge(
         "nova_segment_file_bytes",

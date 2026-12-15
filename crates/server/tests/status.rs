@@ -247,6 +247,8 @@ async fn metrics_count_what_clients_do() {
         ("nova_series", 2.0),
         ("nova_points", 3.0),
         ("nova_segments", 0.0),
+        ("nova_gaps", 0.0),
+        ("nova_reads_repeated_total", 0.0),
         (r#"nova_failing{task="log"}"#, 0.0),
     ] {
         let found = metric(server.status, name).await;

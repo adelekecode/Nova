@@ -4,13 +4,12 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
-    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, SegmentStore, StorageError, WalRecord};
+use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -140,10 +139,34 @@ pub struct Sealed {
 }
 
 /// A live segment that can't be read.
-struct Unusable {
-    path: PathBuf,
+pub struct Unusable {
+    number: u64,
     /// The copy of its index, if that can be read.
     index: Option<Arc<DiskSegment>>,
+}
+
+impl Unusable {
+    /// Returns the time in which it may have points of a series within a range, and how many at most, if that is
+    /// known. Without the copy of its index, that is the whole range.
+    pub fn missing(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Option<((i64, i64), Option<u64>)> {
+        let Some(index) = &self.index else {
+            return Some(((start, end), None));
+        };
+        let blocks = index.get(key)?.blocks(start, end);
+        let (mut first, mut last, mut points) = (i64::MAX, i64::MIN, 0_u64);
+        for block in blocks {
+            let stats = block.stats();
+            first = first.min(stats.start);
+            last = last.max(stats.end);
+            points += u64::from(stats.count);
+        }
+        (points > 0).then(|| ((first.max(start), last.min(end)), Some(points)))
+    }
 }
 
 impl Memory {
@@ -171,38 +194,25 @@ impl Memory {
     /// Learns which live segments can't be read from the store.
     pub fn set_unusable(&mut self, store: &SegmentStore) {
         let unusable = store.unusable().iter().map(|segment| Unusable {
-            path: segment.path.clone(),
+            number: segment.number,
             index: segment.index.clone(),
         });
         self.unusable = Arc::new(unusable.collect());
     }
 
+    /// Returns the live segments that can't be read.
+    pub fn unusable(&self) -> Arc<Vec<Unusable>> {
+        Arc::clone(&self.unusable)
+    }
+
+    /// Returns whether a live segment can't be read.
+    pub fn is_unusable(&self, number: u64) -> bool {
+        self.unusable.iter().any(|segment| segment.number == number)
+    }
+
     /// Returns how many live segments can't be read.
     pub fn unusable_count(&self) -> usize {
         self.unusable.len()
-    }
-
-    /// Returns an error if a segment that can't be read may hold points of a series between two times. If the copy
-    /// of its index can't be read either, that is any series at any time.
-    pub fn check_unusable(
-        &self,
-        key: &SeriesKey,
-        start: i64,
-        end: i64,
-    ) -> Result<(), StorageError> {
-        let may_hold = |segment: &&Unusable| {
-            segment.index.as_ref().is_none_or(|index| {
-                let series = index.get(key);
-                series.is_some_and(|series| series.blocks(start, end).len() > 0)
-            })
-        };
-        match self.unusable.iter().find(may_hold) {
-            Some(segment) => Err(StorageError::Damaged {
-                path: segment.path.clone(),
-                reason: "the segment can't be read, and may hold points that were asked for",
-            }),
-            None => Ok(()),
-        }
     }
 
     /// Adds a segment on disk that could be read again, in the same place as in the store.
