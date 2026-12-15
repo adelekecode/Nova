@@ -102,7 +102,8 @@ fn a_restored_database_is_like_the_one_before() {
     let places = Places::new();
     let setup = setup("forever");
     let engine = setup.open(&places.data());
-    write(&engine, "cpu", 0..6);
+    // On disk first. Otherwise the segment can leave out the deleted points, since it may be written after the deletion.
+    write_segment(&engine, "cpu", &[0, 1, 2, 3, 4, 5]);
     engine.delete_series(key("cpu"), 1, 2).unwrap();
     engine
         .set_retention(key_selector("cpu"), "9000d".parse().unwrap())
