@@ -7,7 +7,7 @@ mod sum;
 
 use std::{borrow::Borrow, fmt};
 
-pub use marker::is_stale_marker;
+pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
     ADDED_SERIES_BYTES, Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter,
