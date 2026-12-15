@@ -188,13 +188,16 @@ impl Queries {
         }
     }
 
-    /// Stops the query that holds the most memory, or the one that runs longest of those that hold the most. It
-    /// answers with `MEMORY_LIMIT`.
+    /// Stops the query that holds the most memory, or the one that runs longest of those that hold the most, if it holds
+    /// more than a quarter of `max_query_memory_bytes`. It answers with `MEMORY_LIMIT`.
     pub fn stop_largest(&self) {
+        // That is all that one query may hold while memory is shortest. Stopping one that holds less would refuse a
+        // client and free little, and those that run then keep within it.
+        let large = self.limits.max_memory_bytes / 4;
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let candidates = running
-            .iter()
-            .filter(|query| !query.stopped.load(Ordering::Relaxed));
+        let candidates = running.iter().filter(|query| {
+            !query.stopped.load(Ordering::Relaxed) && query.cancellation.memory_bytes() > large
+        });
         let largest = candidates.fold(None, |largest: Option<&Running>, query| match largest {
             Some(other)
                 if other.cancellation.memory_bytes() >= query.cancellation.memory_bytes() =>
@@ -561,6 +564,18 @@ mod tests {
         assert_eq!(answer().await, "SERIES 0");
     }
 
+    /// Returns the memory that a query holds when it is done.
+    fn held_by(engine: &SharedEngine, query: &str) -> u64 {
+        let runner = QueryRunner {
+            engine: Arc::clone(engine),
+            limits: Limits::default(),
+            cancellation: Cancellation::new(),
+            monitor: Arc::default(),
+        };
+        runner.query(&validate(command(query)).unwrap()).unwrap();
+        runner.cancellation.memory_bytes()
+    }
+
     fn with_points(count: i64) -> (TempDir, SharedEngine) {
         let directory = tempdir().unwrap();
         let engine = Engine::open(directory.path()).unwrap();
@@ -685,17 +700,24 @@ mod tests {
     #[tokio::test]
     async fn the_largest_query_can_be_stopped() {
         let (_directory, engine) = with_points(1000);
-        let queries = Queries::new(engine, 2, Limits::default(), Arc::default());
+        let held = held_by(&engine, "QUERY cpu 0 99999");
+        // So that the query holds more than a quarter of what it may.
+        let limits = Limits {
+            max_memory_bytes: 2 * held,
+            ..Limits::default()
+        };
+        let queries = Queries::new(engine, 2, limits, Arc::default());
         let (started, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let running = {
             let (queries, started, release) =
                 (queries.clone(), Arc::clone(&started), Arc::clone(&release));
             task::spawn(async move {
                 let stop = move |runner: &QueryRunner| {
+                    let query = validate(command("QUERY cpu 0 99999")).unwrap();
+                    let answer = runner.query(&query).map(|_| String::new());
                     started.wait();
                     release.wait();
-                    let query = validate(command("QUERY cpu 0 99999")).unwrap();
-                    runner.query(&query).map(|_| String::new())
+                    answer
                 };
                 queries.run(stop).await.map(|_| ())
             })
@@ -711,7 +733,11 @@ mod tests {
     #[test]
     fn the_query_that_holds_the_most_is_stopped_first() {
         let (_directory, engine) = with_points(1000);
-        let queries = Queries::new(Arc::clone(&engine), 4, Limits::default(), Arc::default());
+        let limits = Limits {
+            max_memory_bytes: 2 * held_by(&engine, "QUERY cpu 0 999"),
+            ..Limits::default()
+        };
+        let queries = Queries::new(Arc::clone(&engine), 4, limits, Arc::default());
         // Each holds its result at the end, so the one with more points holds more.
         let ran = |end: i64| {
             let runner = QueryRunner {
@@ -736,16 +762,20 @@ mod tests {
         queries.stop_largest();
         let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
         assert_eq!(cancelled, [false, true, false]);
-        // The next one is the largest of those that aren't stopped yet.
+        // The others hold too little to be stopped: they would free little, and their clients would get nothing.
         queries.stop_largest();
         let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
-        assert_eq!(cancelled, [true, true, false]);
+        assert_eq!(cancelled, [false, true, false]);
     }
 
     #[test]
     fn a_read_of_one_series_shows_what_it_holds() {
         let (_directory, engine) = with_points(1000);
-        let queries = Queries::new(Arc::clone(&engine), 4, Limits::default(), Arc::default());
+        let limits = Limits {
+            max_memory_bytes: 64 * 1024,
+            ..Limits::default()
+        };
+        let queries = Queries::new(Arc::clone(&engine), 4, limits, Arc::default());
         let runner = |cancellation: &Cancellation| QueryRunner {
             engine: Arc::clone(&engine),
             limits: Limits::default(),
