@@ -803,7 +803,7 @@ mod tests {
             };
             let limits = ServerLimits {
                 max_new_series_per_second,
-                max_waiting_bytes: 2 * MAX_BODIES_BYTES,
+                max_waiting_bytes: 3 * MAX_BODIES_BYTES,
                 ..ServerLimits::default()
             };
             let monitor = Arc::new(Monitor::default());

@@ -45,11 +45,11 @@ pub struct RequestMemory {
 }
 
 impl RequestMemory {
-    /// Bodies can take half of `bytes` together, and their points all of it.
+    /// Bodies can take a third of `bytes` together, and their points two thirds.
     pub fn new(bytes: usize) -> Self {
         Self {
-            bodies: Pool::new(bytes / 2),
-            points: Pool::new(bytes),
+            bodies: Pool::new(bytes / 3),
+            points: Pool::new(bytes - bytes / 3),
         }
     }
 }

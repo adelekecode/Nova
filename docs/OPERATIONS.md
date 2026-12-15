@@ -350,10 +350,10 @@ the directory, or write `./~/` to use it.
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
 | `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
-| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less |
+| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
-| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share a quarter of the memory |
+| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
@@ -368,7 +368,7 @@ the directory, or write `./~/` to use it.
 Every query runs on one core. If `max_concurrent_queries` isn't set, Nova chooses how many run at once:
 
 - One less than the number of cores, so that writes always have one. A limit on the cores of a container counts too.
-- But not more than can share a quarter of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
+- But not more than can share an eighth of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
   memory of the machine, or less if its container or service has a lower limit.
 - Never fewer than 4. It also stays 4 on systems other than Linux, where Nova doesn't look up how much memory there is.
 
@@ -377,10 +377,10 @@ If `max_query_memory_bytes` isn't set:
 | Cores | Memory | Queries at once | Memory they can use together |
 | ---: | ---: | ---: | ---: |
 | 4 | 16 GiB | 4 | 1 GiB |
-| 16 | 8 GiB | 8 | 2 GiB |
+| 16 | 16 GiB | 8 | 2 GiB |
 | 16 | 64 GiB | 15 | 3.75 GiB |
-| 64 | 1 GiB | 4 | 256 MiB |
-| 64 | 64 GiB | 63 | 15.75 GiB |
+| 64 | 1 GiB | 4 | 128 MiB |
+| 64 | 64 GiB | 32 | 8 GiB |
 
 The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
 toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
@@ -388,23 +388,25 @@ toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` i
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
 
-- `max_memory_bytes` is at most a third of it, so 2 GiB from 6 GiB on.
-- `max_query_memory_bytes` is at most a sixteenth of it, so 256 MiB from 4 GiB on. The 4 queries that always run at once
-  can then use a quarter of the memory together.
+- `max_memory_bytes` is at most a quarter of it, so 2 GiB from 8 GiB on.
+- `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
+  once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points. That is 128 MiB from 2 GiB on.
+- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
+  and other programs.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
   the default.
 
 | Memory | `max_memory_bytes` | `max_query_memory_bytes` |
 | ---: | ---: | ---: |
-| 512 MiB | 170 MiB | 32 MiB |
-| 1 GiB | 341 MiB | 64 MiB |
-| 4 GiB | 1365 MiB | 256 MiB |
-| 6 GiB or more | 2 GiB | 256 MiB |
+| 512 MiB | 128 MiB | 16 MiB |
+| 1 GiB | 256 MiB | 32 MiB |
+| 4 GiB | 1 GiB | 128 MiB |
+| 8 GiB or more | 2 GiB | 256 MiB |
 
 On systems other than Linux, Nova doesn't look up how much memory there is, and nothing changes. Set both there if the
-machine has less than 6 GiB.
+machine has less than 8 GiB.
 
 The log says at the start how many queries run at once and why, and which limits for memory Nova lowered. `check-config`
 says it too.
