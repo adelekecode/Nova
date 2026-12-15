@@ -39,7 +39,7 @@ jobs:
       - name: Check that the engine doesn't use PromQL
         run: |
           tree=$(cargo tree --locked --package nova-engine --all-features --edges all --prefix none)
-          ! grep nova-promql <<< "$tree"
+          ! grep -E 'nova-prom(ql|etheus)' <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
@@ -65,6 +65,10 @@ jobs:
             --data-urlencode 'q=cpu.usage{host=~"web-.*"} 0 1800000000000 LAST 1')
           echo "$answer"
           test "$(jq -c '[.series[].points[0][1]]' <<< "$answer")" = '[42.5,17]'
+          answer=$(curl --fail-with-body --silent --show-error http://127.0.0.1:7424/prometheus/api/v1/query \
+            --data-urlencode 'query=sum({"cpu.usage"})' --data time=1700000060)
+          echo "$answer"
+          test "$(jq -c '.data.result[0].value' <<< "$answer")" = '[1700000060,"59.5"]'
       - name: Encrypt connections, as the documentation does
         run: |
           cargo build -p nova-server -p nova-cli
@@ -89,6 +93,12 @@ jobs:
           fi
           redis-cli --version > /dev/null 2>&1 || sudo apt-get install --yes redis-tools
           test "$(redis-cli --tls --cacert cert.pem -p 7425 PING)" = PONG
+      # Always the same data and queries, so that a change can't fail because of something else. Others run each week.
+      - name: Compare PromQL with Prometheus
+        run: |
+          scripts/get_prometheus.sh "$RUNNER_TEMP/prometheus"
+          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus" --nova target/debug/nova-server \
+            --seed 1 --databases 3 --queries 500
       - name: Test on a full disk
         run: |
           mkdir "$RUNNER_TEMP/small-disk"

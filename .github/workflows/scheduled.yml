@@ -124,6 +124,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo test --locked -p nova-engine -p nova-promql
 
+  # The same answers to random queries. The output has a number to repeat a run with.
+  prometheus:
+    name: Compare PromQL with Prometheus
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo build --release -p nova-server
+      - run: scripts/get_prometheus.sh "$RUNNER_TEMP/prometheus"
+      - run: >
+          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus"
+          --nova target/release/nova-server --databases 60 --queries 2000
+
   advisories:
     name: New dependency advisories
     runs-on: ubuntu-latest
