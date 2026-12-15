@@ -244,33 +244,43 @@ impl Monitor {
                     &format_args!("{} of {}", age.as_millis(), limit.as_millis()),
                 );
             }
-            line("retention", &engine.default_retention());
-            line("retention_rules", &engine.retention_rules().len());
-            line("deletions_waiting", &status.waiting_deletions);
-            line("points", &status.points);
-            line("segments_waiting", &status.sealed_segments);
-            line("segments_on_disk", &status.disk_segments);
-            line("segment_file_bytes", &status.disk_bytes);
-            if let Some(disk) = &status.disk {
-                line("log_file_bytes", &disk.log_bytes);
-                line(
-                    "disk_free_bytes",
-                    &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
-                );
-            }
-            let mut problems = self.problems(&status);
-            if engine.backup_directory().is_some() {
-                let backups = engine.backup_status();
-                for (name, value) in backups::describe(&backups) {
-                    line(name, &value);
-                }
-                problems.extend(backups::problems(&backups));
-            }
-            for (problem, text) in problems {
-                line("problem", &format_args!("{text}; see {}", problem.page()));
-            }
+            self.describe_data(&engine, &status, &mut line);
         }
         text
+    }
+
+    /// Describes the data and the disk, for [`Monitor::describe`].
+    fn describe_data(
+        &self,
+        engine: &SharedEngine,
+        status: &EngineStatus,
+        line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+    ) {
+        line("retention", &engine.default_retention());
+        line("retention_rules", &engine.retention_rules().len());
+        line("deletions_waiting", &status.waiting_deletions);
+        line("points", &status.points);
+        line("segments_waiting", &status.sealed_segments);
+        line("segments_on_disk", &status.disk_segments);
+        line("segment_file_bytes", &status.disk_bytes);
+        if let Some(disk) = &status.disk {
+            line("log_file_bytes", &disk.log_bytes);
+            line(
+                "disk_free_bytes",
+                &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
+            );
+        }
+        let mut problems = self.problems(status);
+        if engine.backup_directory().is_some() {
+            let backups = engine.backup_status();
+            for (name, value) in backups::describe(&backups) {
+                line(name, &value);
+            }
+            problems.extend(backups::problems(&backups));
+        }
+        for (problem, text) in problems {
+            line("problem", &format_args!("{text}; see {}", problem.page()));
+        }
     }
 
     fn problems(&self, status: &EngineStatus) -> Vec<(Problem, String)> {
