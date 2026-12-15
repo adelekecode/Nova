@@ -556,6 +556,8 @@ pub struct ServerMetrics {
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
+    /// Writes that their connection stored, because no other write was waiting.
+    pub writes_without_writer: Counter,
     #[cfg(feature = "tls")]
     pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
@@ -627,6 +629,11 @@ impl ServerMetrics {
             "nova_connections_accepted",
             "Client connections that were accepted.",
             self.connections_accepted.get(),
+        );
+        text.counter(
+            "nova_writes_without_writer",
+            "Writes that their connection stored, because no other write was waiting.",
+            self.writes_without_writer.get(),
         );
 
         let labels = RequestKind::NAMES.map(|name| [("command", name)]);
