@@ -18,7 +18,7 @@ use nova_engine::{Durability, EngineOptions};
 use nova_types::Retention;
 use toml::de::{DeTable, DeValue};
 
-use crate::{PASSWORD_VARIABLE, ServerLimits};
+use crate::{PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
 
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,6 +44,8 @@ pub struct ServerConfig {
     /// Limits on the series that clients can create and on memory, when writes are acknowledged, and how
     /// long points are kept.
     pub engine: EngineOptions,
+    /// Says which limits for memory Nova lowered because there is little, if it did.
+    pub memory_note: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -59,6 +61,7 @@ impl Default for ServerConfig {
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
+            memory_note: None,
         }
     }
 }
@@ -197,7 +200,7 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
-             is reached",
+             is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less",
             |config| &mut config.engine.limits.memory.total_bytes,
         )
         .in_bytes()
@@ -220,7 +223,8 @@ fn settings() -> Vec<Setting> {
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
             "max_concurrent_queries",
-            "Maximum number of queries that run at once. Others wait",
+            "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
+             cores, but at least 4, and not more than can share a quarter of the memory",
             |config| &mut config.limits.max_concurrent_queries,
         )
         .at_least(1),
@@ -244,7 +248,8 @@ fn settings() -> Vec<Setting> {
         .at_least(1),
         setting(
             "max_query_memory_bytes",
-            "Approximate bytes of memory one query can use",
+            "Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a \
+             sixteenth of the memory is less",
             |config| &mut config.limits.query.max_memory_bytes,
         )
         .in_bytes()
@@ -559,6 +564,15 @@ impl<T: Value> Value for Option<T> {
     }
 }
 
+/// Points and series can use one in so many bytes of the memory, if `max_memory_bytes` isn't set. The process takes about
+/// a fifth more than that, and queries can use a quarter of the memory together.
+const MEMORY_PART: u64 = 3;
+/// One query can use one in so many bytes of the memory, if `max_query_memory_bytes` isn't set. So the 4 queries that
+/// always run at once use a quarter of it.
+const QUERY_MEMORY_PART: u64 = 16;
+/// Nova doesn't lower a limit for memory below this by itself, since less can hardly work.
+const LEAST_FOLLOWED_BYTES: u64 = 16 << 20;
+
 /// The subcommand that takes every option too, because whoever runs it adds its name to a command that works.
 const CHECK_CONFIG: &str = "check-config";
 
@@ -615,6 +629,17 @@ pub fn load_config(
     variables: &BTreeMap<OsString, OsString>,
     options: &ArgMatches,
 ) -> anyhow::Result<(ServerConfig, Vec<String>)> {
+    let memory = usable_memory(Path::new("/"));
+    load_config_with(file, variables, options, memory)
+}
+
+/// Does the same as [`load_config`], for a machine or container with this much memory, if it is known.
+fn load_config_with(
+    file: Option<&Path>,
+    variables: &BTreeMap<OsString, OsString>,
+    options: &ArgMatches,
+    memory: Option<u64>,
+) -> anyhow::Result<(ServerConfig, Vec<String>)> {
     let mut loader = Loader::default();
     if let Some(path) = file {
         let path = expand_home(path.to_owned(), variables)
@@ -653,6 +678,7 @@ pub fn load_config(
     loader.expand_paths(variables);
     loader.check_numbers(&settings);
     loader.check_disk_limits();
+    loader.follow_memory(memory);
     loader.find_unknown(&settings, variables);
     ensure!(loader.problems.is_empty(), loader.problems.join("\n"));
     Ok((loader.config, loader.warnings))
@@ -769,6 +795,39 @@ impl Loader {
         ) {
             self.problems.push(format!(
                 "{warn} must be at least as large as {min}, or 0 for no warning"
+            ));
+        }
+    }
+
+    /// Lowers the limits for memory that aren't set, if the machine or container has little. A number that was set
+    /// always counts, and the defaults are never raised.
+    fn follow_memory(&mut self, memory: Option<u64>) {
+        let Some(memory) = memory else {
+            return;
+        };
+        let follow = |part: u64| (memory / part).max(LEAST_FOLLOWED_BYTES);
+        let mut lowered = Vec::new();
+        if !self.origins.contains_key("max_memory_bytes") {
+            let limit = &mut self.config.engine.limits.memory.total_bytes;
+            let followed = usize::try_from(follow(MEMORY_PART)).unwrap_or(usize::MAX);
+            if followed < *limit {
+                *limit = followed;
+                lowered.push(format!("max_memory_bytes to {} MiB", followed >> 20));
+            }
+        }
+        if !self.origins.contains_key("max_query_memory_bytes") {
+            let limit = &mut self.config.limits.query.max_memory_bytes;
+            let followed = follow(QUERY_MEMORY_PART);
+            if followed < *limit {
+                *limit = followed;
+                lowered.push(format!("max_query_memory_bytes to {} MiB", followed >> 20));
+            }
+        }
+        if !lowered.is_empty() {
+            self.config.memory_note = Some(format!(
+                "Nova lowered {}, because this process can use {} MiB of memory",
+                lowered.join(" and "),
+                memory >> 20
             ));
         }
     }

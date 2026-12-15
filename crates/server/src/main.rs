@@ -16,6 +16,7 @@ use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
     HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure,
     check_http, is_reachable, load_config, print_banner, read_password, serve, serve_status,
+    start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -88,8 +89,7 @@ impl From<LostFile> for LimitFile {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<ExitCode> {
+fn main() -> anyhow::Result<ExitCode> {
     // Other programs and files get no colors, nor does anyone who doesn't want them.
     let has_colors = io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -110,7 +110,16 @@ async fn main() -> anyhow::Result<ExitCode> {
         &std::env::vars_os().collect(),
         &options,
     )?;
-    match arguments.command {
+    let runtime = start_runtime(&config.limits).context("failed to start the threads")?;
+    runtime.block_on(execute(arguments.command, config, warnings))
+}
+
+async fn execute(
+    command: Option<Command>,
+    config: ServerConfig,
+    warnings: Vec<String>,
+) -> anyhow::Result<ExitCode> {
+    match command {
         Some(Command::Repair { apply, without }) => {
             let (directory, retention) = (&config.data_dir, config.engine.retention);
             return match without {
@@ -126,6 +135,10 @@ async fn main() -> anyhow::Result<ExitCode> {
                 println!("warning: {warning}");
             }
             prepare(&config).await?;
+            if let Some(note) = &config.memory_note {
+                println!("{note}.");
+            }
+            println!("{}.", config.limits.concurrent_queries());
             println!("The settings are valid.");
             return Ok(ExitCode::SUCCESS);
         }
@@ -133,6 +146,9 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     for warning in warnings {
         warn!("{warning}");
+    }
+    if let Some(note) = &config.memory_note {
+        info!("{note}");
     }
 
     run(config).await?;
@@ -274,6 +290,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
 
     let limits = config.limits;
+    info!("{}", limits.concurrent_queries());
     serve(
         listener,
         http,
