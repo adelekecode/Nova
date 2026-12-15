@@ -16,7 +16,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
-    logins::Logins, problems::Problem,
+    logins::Logins, pressure::Pressure, problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -35,6 +35,8 @@ pub struct Monitor {
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+    /// How short memory is.
+    pub(crate) pressure: Pressure,
 }
 
 /// Which addresses there are, and whether connections to them are encrypted.
@@ -64,6 +66,40 @@ struct Serving {
     logins: Option<Arc<Logins>>,
 }
 
+/// Says how short memory is, for the status.
+/// Describes for people how clients reach the server.
+fn describe_addresses(
+    addresses: &ShownAddresses,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    let encryption = match (addresses.is_plain, addresses.is_encrypted) {
+        (true, true) => "on one of two addresses",
+        (false, true) => "always",
+        (_, false) => "none",
+    };
+    line("encryption", &encryption);
+    let certificate = addresses.certificate.as_ref();
+    if let Some(until) = certificate.and_then(Certificate::valid_until) {
+        let days = days_until(until);
+        line("certificate", &format_args!("valid for {days} more days"));
+    }
+    let http = match addresses.http {
+        Some(true) => "on, encrypted",
+        Some(false) => "on, not encrypted",
+        None => "off",
+    };
+    line("http", &http);
+}
+
+const fn memory_level(level: u8) -> &'static str {
+    match level {
+        0 => "no",
+        1 => "a little, so queries use less",
+        2 => "yes, so no series are created and large requests are refused",
+        _ => "very, so the oldest queries are stopped and slow clients closed",
+    }
+}
+
 impl Default for Monitor {
     fn default() -> Self {
         Self {
@@ -75,6 +111,7 @@ impl Default for Monitor {
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
+            pressure: Pressure::default(),
         }
     }
 }
@@ -193,23 +230,7 @@ impl Monitor {
                 line("users", &logins.users());
             }
             if let Some(addresses) = self.addresses.get() {
-                let encryption = match (addresses.is_plain, addresses.is_encrypted) {
-                    (true, true) => "on one of two addresses",
-                    (false, true) => "always",
-                    (_, false) => "none",
-                };
-                line("encryption", &encryption);
-                let certificate = addresses.certificate.as_ref();
-                if let Some(until) = certificate.and_then(Certificate::valid_until) {
-                    let days = days_until(until);
-                    line("certificate", &format_args!("valid for {days} more days"));
-                }
-                let http = match addresses.http {
-                    Some(true) => "on, encrypted",
-                    Some(false) => "on, not encrypted",
-                    None => "off",
-                };
-                line("http", &http);
+                describe_addresses(addresses, &mut line);
             }
             #[cfg(feature = "http")]
             if let Some((ago, refused)) = metrics.prometheus.describe() {
@@ -224,6 +245,7 @@ impl Monitor {
                 "queries_running",
                 &format_args!("{queries} of {}", limits.concurrent_queries().number),
             );
+            line("memory_level", &memory_level(self.pressure.level()));
             let engine_limits = engine.limits();
             line(
                 "series",
@@ -236,6 +258,7 @@ impl Monitor {
                     status.memory_bytes, engine_limits.memory.total_bytes
                 ),
             );
+            line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
             if engine.durability() == Durability::Unsafe {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
@@ -364,6 +387,11 @@ impl Monitor {
             "nova_ready",
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
+        );
+        text.gauge(
+            "nova_memory_level",
+            "How short memory is on the machine: 0 if it isn't, up to 3. Nova uses less at each level.",
+            self.pressure.level(),
         );
         let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
         if let Some(until) = certificate.and_then(Certificate::valid_until) {
@@ -760,7 +788,7 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
     );
     text.gauge(
         "nova_memory_bytes",
-        "Estimated memory for series, their descriptions, points, and the indexes of segments.",
+        "Estimated memory for series, their descriptions, points, the indexes of segments, and segments that are written or merged.",
         status.memory_bytes,
     );
     text.gauge(

@@ -405,6 +405,28 @@ struct Written {
 }
 
 /// The background thread's state.
+/// Counts what a segment that is written, or a merge, takes in memory, until it is dropped.
+struct Working {
+    shared: Arc<Shared>,
+    bytes: usize,
+}
+
+impl Working {
+    fn start(shared: &Arc<Shared>, series: usize) -> Self {
+        let bytes = shared.write_memory().start_work(series);
+        Self {
+            shared: Arc::clone(shared),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.shared.write_memory().end_work(self.bytes);
+    }
+}
+
 pub struct Checkpointer {
     shared: Arc<Shared>,
     /// Segments that are complete but not yet in the manifest. Their points are still in the logs.
@@ -728,6 +750,7 @@ impl Checkpointer {
         let waited = started.duration_since(sealed.since);
         let segment = &sealed.segment;
         let ids: Vec<_> = segment.series().collect();
+        let _working = Working::start(&self.shared, ids.len());
         let mut series = Vec::with_capacity(ids.len());
         for ids in ids.chunks(KEYS_PER_LOCK) {
             let memory = self.shared.read_memory();
@@ -1087,6 +1110,8 @@ impl Checkpointer {
         keep: &Keep,
     ) -> Result<Option<Merged>, EngineError> {
         let started = Instant::now();
+        let series = inputs.iter().map(|input| input.series().len()).sum();
+        let _working = Working::start(&self.shared, series);
         let (mut merge, deletions) = {
             let mut files = self.shared.lock_files();
             let merge = files.store.start_merge(&inputs)?;
