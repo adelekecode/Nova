@@ -118,6 +118,35 @@ jobs:
           name: memory-pressure
           path: ${{ runner.temp }}/memory/nova.log
 
+  heap:
+    name: Heap of Nova by where it was taken
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Names of functions and lines, so that the profile can say where memory was taken.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y heaptrack && mkdir -p "$RUNNER_TEMP/heap"
+      - run: cargo build --release --locked -p nova-server
+      # The same load as the test of little memory, without the group and the other program: Nova's heap is
+      # already far larger than what it counts while memory is plentiful.
+      - run: >-
+          python3 scripts/memory_pressure.py target/release/nova-server --trial --seconds 60
+          --wrap "heaptrack -o $RUNNER_TEMP/heap/nova" --work "$RUNNER_TEMP/memory"
+      - name: Where the most memory was taken at its peak
+        run: >-
+          heaptrack_print --print-peaks 1 --peak-limit 30 --sub-peak-limit 4 --print-allocators 0
+          --print-temporary 0 --print-leaks 0 -f "$(ls "$RUNNER_TEMP"/heap/nova* | head -n 1)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: heap
+          path: ${{ runner.temp }}/heap
+
   minimum-rust:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest

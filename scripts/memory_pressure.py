@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import os
 import pathlib
+import shlex
 import signal
 import socket
 import subprocess
@@ -206,22 +207,47 @@ class Load:
         self.run(f"read {number}", work)
 
 
-def start_nova(program, data, preexec=None, arenas=None):
+def start_nova(program, data, preexec=None, arenas=None, wrap=None):
+    """Starts Nova, after the command in `wrap` if given, such as a profiler that starts it."""
     environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true", "NOVA_MAX_NEW_SERIES_PER_SECOND": "0"}
     if arenas:
         # How many heaps glibc keeps for threads. Each keeps memory that was freed in it.
         environment["MALLOC_ARENA_MAX"] = str(arenas)
     log = open(data.parent / "nova.log", "ab")
     arguments = [program, "--listen", f"{ADDRESS[0]}:{ADDRESS[1]}", "--status-listen", STATUS, "--data-dir", str(data)]
+    arguments = shlex.split(wrap) + arguments if wrap else arguments
     process = subprocess.Popen(arguments, env=environment, stdout=log, stderr=log, preexec_fn=preexec)
     connect(time.monotonic() + 120).close()
+    process.nova_pid = find_nova(process.pid, program) if wrap else process.pid
     return process
+
+
+def find_nova(pid, program):
+    """Returns the process of `program` among those that `pid` started, at any depth."""
+    path = pathlib.Path(program).resolve()
+    waiting = [pid]
+    while waiting:
+        pid = waiting.pop()
+        with contextlib.suppress(OSError):
+            if pathlib.Path(f"/proc/{pid}/exe").resolve() == path:
+                return pid
+            for task in pathlib.Path(f"/proc/{pid}/task").iterdir():
+                waiting += [int(child) for child in (task / "children").read_text().split()]
+    sys.exit(f"{program} didn't start")
+
+
+def stop_nova(process, seconds):
+    """Asks Nova to stop, and waits for it, and for what started it."""
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.nova_pid, signal.SIGTERM)
+        process.wait(seconds)
 
 
 def resident(process, field="VmRSS"):
     """Memory that a process really uses, from Linux. RssAnon is its heap and stacks, without its program file."""
     with contextlib.suppress(OSError):
-        for line in pathlib.Path(f"/proc/{process.pid}/status").read_text().splitlines():
+        for line in pathlib.Path(f"/proc/{process.nova_pid}/status").read_text().splitlines():
             if line.startswith(f"{field}:"):
                 return int(line.split()[1]) * 1024
     return None
@@ -260,8 +286,7 @@ def check(program, data, load):
                 missing += len(lost)
         client.close()
     finally:
-        nova.send_signal(signal.SIGTERM)
-        nova.wait(60)
+        stop_nova(nova, 60)
     return missing
 
 
@@ -276,6 +301,7 @@ def main():
     parser.add_argument("--max-stall", type=float, default=30, help="the longest time without a confirmed write")
     parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the data and the log")
     parser.add_argument("--arenas", type=int, help="the most heaps of glibc for Nova's threads, if given")
+    parser.add_argument("--wrap", help="a command that starts Nova during the test, such as a profiler")
     parser.add_argument("--trial", action="store_true", help="without the group and the other program")
     options = parser.parse_args()
     program = options.nova_server.resolve()
@@ -289,7 +315,7 @@ def main():
         sys.exit(f"{work} isn't empty.")
     data = work / "data"
     load = Load()
-    nova = start_nova(program, data, group.enter if group else None, options.arenas)
+    nova = start_nova(program, data, group.enter if group else None, options.arenas, options.wrap)
     other = None
     threads = [threading.Thread(target=load.writer, args=(number,)) for number in range(WRITERS)]
     threads += [threading.Thread(target=load.reader, args=(number,)) for number in range(options.readers)]
@@ -343,9 +369,7 @@ def main():
             other.wait()
         for thread in threads:
             thread.join(150)
-        if nova.poll() is None:
-            nova.send_signal(signal.SIGTERM)
-            nova.wait(120)
+        stop_nova(nova, 120)
         events = group.events() if group else {}
         if group:
             group.remove()
