@@ -59,6 +59,8 @@ const ROOM_PERIOD: Duration = if cfg!(test) {
 };
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
+/// How many copies of indexes are written in one round, so that other work doesn't wait long.
+const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
 /// How often to look for expired and deleted points.
 const EXPIRY_PERIOD: Duration = if cfg!(test) {
     Duration::from_millis(5)
@@ -418,6 +420,8 @@ pub struct Checkpointer {
     was_short: bool,
     /// When to look for expired and deleted points next.
     expiry_at: Instant,
+    /// Segments whose index has no copy yet.
+    without_index_copy: Vec<Arc<DiskSegment>>,
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
@@ -426,7 +430,15 @@ pub struct Checkpointer {
 impl Checkpointer {
     /// Starts the thread. The logs before the store's first log must have been removed.
     pub fn start(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
-        let first_log = shared.lock_files().store.first_log();
+        let mut files = shared.lock_files();
+        let first_log = files.store.first_log();
+        let without_index_copy = files.store.take_without_index_copy();
+        for segment in files.store.segments() {
+            if segment.uses_index_copy() {
+                warn!(path = %segment.path().display(), "the index of a segment is damaged, so its copy is used");
+            }
+        }
+        drop(files);
         let settling = Settling::start(shared.rules.get(), shared.now());
         // There can be segments to merge already.
         shared.signals.request();
@@ -445,6 +457,7 @@ impl Checkpointer {
             has_made_room: false,
             was_short: false,
             expiry_at: Instant::now(),
+            without_index_copy,
             settling,
             memory_since: None,
         };
@@ -467,6 +480,7 @@ impl Checkpointer {
             if is_merge_due {
                 self.try_merge();
             }
+            self.write_index_copies();
             if self.is_failing() && self.has_made_room && self.try_checkpoint() {
                 // Nothing could be merged before that, and writes may need it.
                 shared.signals.request();
@@ -475,6 +489,24 @@ impl Checkpointer {
             shared
                 .signals
                 .report(|state| state.exhausted = is_exhausted);
+        }
+    }
+
+    /// Writes the copies of some indexes that have none, and asks for another round if there are more. A segment
+    /// whose copy can't be written gets it after the next start.
+    fn write_index_copies(&mut self) {
+        if self.is_failing() || self.without_index_copy.is_empty() {
+            return;
+        }
+        let start = self.without_index_copy.len().saturating_sub(COPIES_AT_ONCE);
+        for segment in self.without_index_copy.split_off(start) {
+            // If a merge replaced it already, the copy goes with it.
+            if let Err(error) = segment.write_index_copy() {
+                warn!(%error, "failed to write the copy of an index");
+            }
+        }
+        if !self.without_index_copy.is_empty() {
+            self.shared.signals.request();
         }
     }
 
@@ -1261,7 +1293,7 @@ pub mod tests {
     }
 
     /// Waits until the background thread has nothing left to do. Only the active log is left then, next
-    /// to the marker for log 0.
+    /// to the marker for log 0, and every segment has the copy of its index.
     pub fn wait_until_idle(engine: &Engine) {
         let directory = &engine.shared.directory;
         wait_until("the background thread", || engine.shared.signals.is_idle());
@@ -1271,7 +1303,8 @@ pub mod tests {
         assert!(active == 0 || nova_storage::Wal::is_moved(logs::path(directory, 0)).unwrap());
         let segments = engine.shared.read_memory().disk();
         let files = list_files(&directory.join("segments")).unwrap();
-        assert_eq!(files.len(), segments.len() + 1, "{files:?}");
+        // Each segment with the copy of its index, and the manifest.
+        assert_eq!(files.len(), 2 * segments.len() + 1, "{files:?}");
         assert_keys_are_shared(engine);
     }
 
@@ -1861,6 +1894,46 @@ pub mod tests {
         assert_eq!(error.code(), "CORRUPT");
         assert!(engine.range(&series(0), 13, 13).is_ok());
         assert!(engine.range(&series(1), i64::MIN, i64::MAX).is_ok());
+    }
+
+    #[test]
+    fn indexes_get_their_copy_and_a_damaged_one_is_read_from_it() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let mut model = Model::new();
+        for operation in operations() {
+            apply(&engine, &mut model, &operation);
+            wait_until_idle(&engine);
+            if engine.disk_segment_count() == 2 {
+                break;
+            }
+        }
+        let paths = |engine: &Engine| -> Vec<PathBuf> {
+            let memory = engine.shared.read_memory();
+            memory
+                .disk()
+                .iter()
+                .map(|segment| segment.path().to_owned())
+                .collect()
+        };
+        let written = paths(&engine);
+        assert_eq!(written.len(), 2);
+        drop(engine);
+        let copy = |path: &Path| path.with_extension("index");
+        // Older versions wrote no copies.
+        for path in &written[1..] {
+            fs::remove_file(copy(path)).unwrap();
+        }
+        let mut bytes = fs::read(&written[0]).unwrap();
+        bytes[20] ^= 0x01;
+        fs::write(&written[0], &bytes).unwrap();
+
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        wait_until_idle(&engine);
+        check(&engine, &model, "with the copy of an index");
+        let live = paths(&engine);
+        assert!(live.contains(&written[0]));
+        assert!(live.iter().all(|path| copy(path).exists()), "{live:?}");
     }
 
     proptest! {
