@@ -174,8 +174,15 @@ fn an_engine_watches_its_disk() {
     // Opening it looks at the disk right away.
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let log = std::fs::metadata(directory.path().join("nova.wal")).unwrap();
-    assert_eq!(engine.status().disk.unwrap().log_bytes, log.len());
-    assert!(log.len() > 0);
+    // The start may add a mark after the look.
+    let looked = engine.status().disk.unwrap().log_bytes;
+    let mark = crate::checkpoint::tests::END_MARK_BYTES as u64;
+    assert!(
+        looked == log.len() || looked + mark == log.len(),
+        "{looked}"
+    );
+    // Without the point, it would have 4,108.
+    assert!(log.len() > 4108);
 }
 
 // How an engine uses the limits.

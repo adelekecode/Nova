@@ -78,9 +78,10 @@ The modes differ in what happens when the machine loses power:
 | `unsafe` | before the disk sync | The last writes are lost |
 
 With `unsafe`, confirmed writes that can be lost were all made within one second, or the period that
-`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. After losing power, the log
-can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
+`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. Only use it for data that you
 can afford to lose.
+
+In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).
 
 How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
 that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
@@ -213,7 +214,8 @@ file can't contain it either.
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
   clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
-- A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+- A client has 10 seconds to log in. At most 128 connections, and half of those that Nova allows (`max_connections`),
+  can be waiting for that.
 
 ### Users
 
@@ -390,24 +392,68 @@ of these then work: storing the list of files, moving points from memory to disk
 starting the server again. This can't be promised if another program takes the space before Nova does.
 
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
-for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+for each connection. At startup, Nova raises its limit for open files to make room for `max_connections` and its own
+files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
+the log says how many.
 
-## Repairing a damaged log
+## A damaged log
 
-If the log is damaged, the server refuses to start instead of guessing what is missing. With the
-server stopped, see what is damaged and what can be recovered. This checks every log that isn't in
-segments yet:
+Nova always starts by itself. Before it confirms a write, the write is in a log, and the log notes from time to time how
+much of it is on the disk. At the start, Nova reads every log that isn't in segments yet:
+
+- **Damage after the last synchronization**, as a loss of power leaves it: these writes were never on the disk. Nova cuts
+  them off and goes on. With `group` and `always`, none of them was confirmed. The log has a warning about it, and
+  `nova_log_cut_bytes_total` counts the bytes.
+- **Damage in a part that was on the disk**, or a log that a later one replaced and that isn't complete: writes can be
+  missing. Nova reads every intact write, also those after the damage, keeps the log as it is, and goes on with a new
+  one. If a damaged write had replaced an earlier value, the earlier value is visible again.
+- **A missing log**, while later ones are there: the writes in it are lost. Nova goes on with the others.
+
+In the last two cases, the log of Nova has an error, `/status` lists the log with what is missing among its problems,
+and `nova_damaged_logs` is 1 or more, so alert on it. Nova keeps a damaged log next to a note with the same name and
+`.damage` at the end. Once its points are in segments, the log itself is renamed to `.damaged-1`. `nova_damaged_log_file_bytes`
+is the size of these files. Delete the note and the files when nobody needs them anymore. If the disk gets so full that
+writes are refused, Nova deletes the oldest of them by itself, with a warning in its log.
+
+A log that a newer version of Nova wrote is the one exception: Nova doesn't start with it, and changes nothing. Start
+that newer version instead.
+
+### Looking at a log
+
+`repair` shows what is damaged in the logs, and what can be recovered. Nova does all of this by itself at the start, so
+nobody needs to run it. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
-This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
-and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
-needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
-or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+This changes nothing. `--apply` writes a new log with every intact write, including those after the damage. The
+original log is kept next to it as `nova.wal.damaged-1`, so a repair needs enough free space for a second copy of the
+log. The command exits with 0 if the log is intact or was repaired, 2 if it found damage or records from a newer version
+and left them in place, and 1 on errors.
 
-If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+**Records from a newer version.** The check also lists records that only a newer version of Nova can read. `--apply` then
+changes no log and exits with 1. If a newer version has used this database, repair it with that one. To leave these
+records out as well, read the list first, which shows everything that would be dropped:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+```
+
+This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
+
+**A damaged start.** A log begins with what Nova needs to read the rest, twice. If one of the two is damaged, the repair loses
+nothing. If both are, nothing in this log can be read, and you need a backup.
+
+Logs of earlier versions have no such start, but the first start of this version replaces them. If the beginning is so damaged that it's unclear which kind of log it is,
+`--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+```
+
+For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
+but the original is kept in any case.
 
 ## Repairing damaged segments
 
@@ -565,13 +611,12 @@ the directory, or write `./~/` to use it.
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
 | `warn_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
 | `min_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk |
-| `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
+| `max_connections` | `10000` | a whole number of at least 1 | Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit for open files if it is lower, or allows fewer connections if the system doesn't let it |
 | `max_request_bytes` | `256KiB` | a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
 | `max_series` | `1000000` | a whole number of at least 1 | Maximum number of series. Writes that would create more are refused |
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
-| `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |

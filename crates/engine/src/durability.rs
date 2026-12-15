@@ -168,6 +168,40 @@ impl Shared {
         // a segment.
         if log.number == number {
             self.finish_sync(&mut log, started, &result);
+            // Writes that follow would add it anyway, but there may be none for a while.
+            if result.is_ok() {
+                self.mark_log(&mut log);
+            }
+        }
+    }
+
+    /// Notes in the log how far it was synchronized, if that changed since the last mark.
+    pub fn mark_log(&self, log: &mut ActiveLog) {
+        // What the system said about it is not to be trusted anymore.
+        if log.is_suspect {
+            return;
+        }
+        let before = log.wal.bytes();
+        if let Err(error) = log.wal.mark() {
+            warn!(%error, "failed to note in the log how far it was synchronized");
+        }
+        let bytes = log.wal.bytes() - before;
+        self.metrics.log_bytes.add(bytes);
+        log.bytes += bytes;
+    }
+
+    /// Makes what a start found in the log durable, and notes that in it. A loss of power can't take it anymore then.
+    pub fn sync_after_start(&self) {
+        let mut log = self.lock_log();
+        // Reading the log can have removed an unfinished write from its end.
+        let result = log.wal.reread_length().and_then(|()| log.wal.flush());
+        log.bytes = log.wal.bytes();
+        match result {
+            Ok(()) => self.mark_log(&mut log),
+            Err(error) => {
+                warn!(%error, "failed to synchronize the log; writes are refused until it succeeds");
+                log.is_suspect = true;
+            }
         }
     }
 
@@ -189,15 +223,27 @@ impl Shared {
     }
 }
 
-/// Starts the thread that synchronizes the log while writes don't wait for it.
-pub fn start_syncer(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
+/// How long a sync may go without a mark when no writes follow. See [`nova_storage::Mark`].
+pub const MARK_PERIOD: Duration = Duration::from_secs(1);
+
+/// Starts the thread that synchronizes the log while writes don't wait for it, if `sync` is set. In any case, it notes
+/// in the log how far it was synchronized when no writes follow.
+pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()>> {
     // Half of the limit for waiting, and half for the disk. Writes only wait if that isn't enough.
-    let period = (shared.max_unsynced / 2).max(Duration::from_millis(1));
+    let period = if sync {
+        (shared.max_unsynced / 2).max(Duration::from_millis(1))
+    } else {
+        MARK_PERIOD
+    };
     thread::Builder::new()
         .name("nova-log-sync".into())
         .spawn(move || {
             while !shared.signals.wait_for_stop(period) {
-                shared.sync_in_background();
+                if sync {
+                    shared.sync_in_background();
+                } else {
+                    shared.mark_log(&mut shared.lock_log());
+                }
             }
             let _ = shared.sync_log(&mut shared.lock_log());
         })

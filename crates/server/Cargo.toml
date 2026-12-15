@@ -30,6 +30,7 @@ nova-prometheus-api = { workspace = true, optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -42,6 +43,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
+nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -33,6 +33,8 @@ problems! {
     DiskUnknown => "disk-unknown",
     MemoryShort => "memory-short",
     ManySeries => "many-series",
+    /// Writes can be missing from a log that a start found damaged or missing.
+    DamagedLog => "damaged-log",
     /// Merging segments, or removing points from them, needs more space than there is.
     WaitingForRoom => "waiting-for-room",
     DiskFull => "disk-full",

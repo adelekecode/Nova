@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Error,
+    io::{Error, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -12,10 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nova_storage::{LogEnd, Mark, UnclearStart, inspect};
 use nova_types::{Point, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
-use super::{Durability, Unsynced};
+use super::{Durability, MARK_PERIOD, Unsynced};
 use crate::{
     Description, Engine, EngineOptions, MAX_LOG_BYTES, PreparedWrite,
     checkpoint::{
@@ -23,6 +24,9 @@ use crate::{
         tests::{copy_at_one_moment, hook, limits},
     },
 };
+
+/// The length of a mark in a log, with its header.
+const MARK_FRAME_BYTES: u64 = 12 + 19;
 
 /// Long enough that the background thread does nothing during a test.
 const NEVER: Duration = Duration::from_secs(1_000);
@@ -404,33 +408,32 @@ fn a_log_also_ends_once_it_is_large() {
         let options = options(Durability::Group, 100, NEVER);
         Engine::open_with_options(directory.path(), options).unwrap()
     };
+    // What the engine counts is what is in the file, marks included.
     let log = |engine: &Engine| {
+        let path = engine.wal_path();
         let log = engine.shared.lock_log();
-        (log.number, log.bytes)
+        assert_eq!(log.bytes, fs::metadata(path).unwrap().len());
+        log.number
     };
-    let size = |engine: &Engine| fs::metadata(engine.wal_path()).unwrap().len();
 
     let engine = open();
-    assert_eq!(log(&engine), (0, 0));
+    assert_eq!(log(&engine), 0);
     write(&engine, 1).unwrap();
-    let one = size(&engine);
-    assert!(one > 0);
-    assert_eq!(log(&engine), (0, one));
+    assert_eq!(log(&engine), 0);
     drop(engine);
     // What was written before the start counts, too.
     let engine = open();
     write(&engine, 2).unwrap();
-    assert_eq!(size(&engine), 2 * one);
-    assert_eq!(log(&engine), (0, 2 * one));
+    assert_eq!(log(&engine), 0);
 
     // The first write after this reaches the limit, and the next one is in a new log.
-    engine.shared.lock_log().bytes = MAX_LOG_BYTES - 2 * one;
+    engine.shared.lock_log().bytes = MAX_LOG_BYTES - 1;
     write(&engine, 3).unwrap();
-    assert_eq!(log(&engine), (0, MAX_LOG_BYTES - one));
+    assert_eq!(log(&engine), 1);
     write(&engine, 4).unwrap();
-    assert_eq!(log(&engine), (1, 0));
+    assert_eq!(log(&engine), 1);
     write(&engine, 5).unwrap();
-    assert_eq!(log(&engine), (1, one));
+    assert_eq!(log(&engine), 1);
     assert_eq!(timestamps(&engine), [1, 2, 3, 4, 5]);
     drop(engine);
     assert_eq!(timestamps(&open()), [1, 2, 3, 4, 5]);
@@ -524,4 +527,114 @@ fn a_late_failure_replaces_the_log_and_is_forgotten() {
     write(&engine, 1).unwrap();
     assert_eq!(engine.wal_path(), log);
     assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// Returns the marks of a log with their positions.
+fn marks(path: &Path) -> Vec<(u64, Mark)> {
+    inspect(path, LogEnd::Open, UnclearStart::Refuse)
+        .unwrap()
+        .marks
+}
+
+fn len(path: &Path) -> u64 {
+    fs::metadata(path).unwrap().len()
+}
+
+#[test]
+fn each_mode_notes_soon_how_far_the_log_was_synchronized() {
+    for durability in [Durability::Always, Durability::Group, Durability::Unsafe] {
+        let directory = tempdir().unwrap();
+        let options = options(durability, 100, Duration::from_millis(20));
+        let engine = Engine::open_with_options(directory.path(), options).unwrap();
+        let path = engine.wal_path();
+        // Nothing was written that a mark could tell about.
+        assert_eq!(marks(&path), []);
+        write(&engine, 1).unwrap();
+        let written = len(&path);
+        wait_until("a mark", || !marks(&path).is_empty());
+        let (offset, mark) = marks(&path)[0];
+        assert_eq!((offset, mark.synced), (written, written), "{durability}");
+        assert!(!mark.is_last);
+        thread::sleep(MARK_PERIOD * 2);
+        assert_eq!(marks(&path).len(), 1, "{durability}");
+
+        // The next write follows the mark.
+        write(&engine, 2).unwrap();
+        let (offset, _) = marks(&path)[0];
+        assert!(offset < len(&path));
+        assert_eq!(engine.shared.lock_log().bytes, len(&path));
+        drop(engine);
+        let engine = Engine::open_with_options(directory.path(), options).unwrap();
+        assert_eq!(timestamps(&engine), [1, 2]);
+    }
+}
+
+#[test]
+fn closing_and_opening_note_that_everything_is_durable() {
+    let directory = tempdir().unwrap();
+    let options = options(Durability::Unsafe, 100, NEVER);
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let path = engine.wal_path();
+    write(&engine, 1).unwrap();
+    assert_eq!(marks(&path), []);
+    drop(engine);
+    let (offset, mark) = *marks(&path).last().unwrap();
+    assert_eq!(
+        (mark.synced, len(&path)),
+        (offset, offset + MARK_FRAME_BYTES)
+    );
+
+    // An unfinished write is cut off, which the mark after opening takes into account.
+    let durable = len(&path);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[5, 0, 0])
+        .unwrap();
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let (offset, mark) = *marks(&path).last().unwrap();
+    assert_eq!((offset, mark.synced), (durable, durable));
+    assert_eq!(engine.shared.lock_log().bytes, len(&path));
+    write(&engine, 2).unwrap();
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    assert_eq!(timestamps(&engine), [1, 2]);
+}
+
+#[test]
+fn a_replaced_log_says_that_it_is_complete() {
+    let directory = tempdir().unwrap();
+    let options = options(Durability::Unsafe, 100, NEVER);
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    let first = engine.wal_path();
+    write(&engine, 1).unwrap();
+    engine.shared.lock_log().bytes = MAX_LOG_BYTES;
+    write(&engine, 2).unwrap();
+    assert_ne!(engine.wal_path(), first);
+    let (offset, mark) = *marks(&first).last().unwrap();
+    assert!(mark.is_last);
+    assert_eq!(offset + MARK_FRAME_BYTES, len(&first));
+    // Unsynchronized writes are only durable after the mark.
+    assert!(mark.synced < offset);
+}
+
+#[test]
+fn no_marks_follow_a_failed_synchronization() {
+    let directory = tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&fail);
+    let hook = hook(move |stage| match stage {
+        Stage::LogSync if failing.load(SeqCst) => Err(Error::other("injected failure")),
+        _ => Ok(()),
+    });
+    let options = options(Durability::Unsafe, 100, Duration::from_millis(20));
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    let path = engine.wal_path();
+    fail.store(true, SeqCst);
+    write(&engine, 1).unwrap();
+    wait_until("a failure", || engine.metrics().log_sync_failures.get() > 0);
+    thread::sleep(MARK_PERIOD);
+    drop(engine);
+    assert_eq!(marks(&path), []);
 }

@@ -194,6 +194,14 @@ is synchronized and replayed as a check before it atomically replaces the log, a
 kept under another name. Frames are independent upserts, so dropping a damaged one affects only the
 points it held: an earlier value for the same timestamp becomes visible again.
 
+A repair writes a log with a newer format, which Nova reads and continues like any other. It has a start of 4,108 bytes with
+a random number, the salt, and each entry has a checksum over its header, so Nova always knows where it ends.
+[RFC 0003](docs/rfcs/0003-labels.md#salted-logs) describes it.
+
+A frame that matches its checksum, but holds something that only a newer version knows, isn't damage. A repair refuses
+to drop it unless `--drop-unknown-records` is given. The marker that replaces the contents of log 0 only counts as the first
+frame of a log, since Nova never writes it anywhere else.
+
 Power loss during a synchronization can persist parts of an unacknowledged group out of order. That
 can look the same as a damaged frame, so Nova stops rather than guess, and the log needs a repair
 even though no acknowledged write was lost. With the durability `unsafe`, this can also affect writes that

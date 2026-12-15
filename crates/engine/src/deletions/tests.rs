@@ -26,10 +26,10 @@ use super::{
     MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
 };
 use crate::{
-    Description, Engine, EngineError, EngineOptions, PreparedWrite,
+    Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
-        tests::{copy_at_one_moment, damage_block, is_long, keeps},
+        tests::{END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps},
     },
     logs, repair_logs,
     retention::tests::{
@@ -1376,7 +1376,20 @@ fn a_database_is_not_opened_without_its_deletions() {
         target: nova_storage::StoredTarget::Series("cpu".into()),
     });
     nova_storage::store_deletions(directory.path(), &later).unwrap();
-    assert_eq!(open().err().unwrap().code(), "MISSING_LOG");
+    // The log of the deletion is missing. The start notes that, and new writes go to a later one.
+    let engine = open().unwrap();
+    assert_eq!(engine.shared.lock_log().number, number + 2);
+    let missing = engine.status().damaged_logs;
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        missing[0].log,
+        logs::path(directory.path(), number + 1)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    drop(engine);
     later.last_mut().unwrap().first_log = number;
     later.last_mut().unwrap().target = nova_storage::StoredTarget::Series("cpu{".into());
     nova_storage::store_deletions(directory.path(), &later).unwrap();
@@ -1398,11 +1411,11 @@ fn deletions_survive_the_repair_of_a_log() {
     delete(&engine, "cpu", (1, 2)).unwrap();
     write(&engine, "cpu", [2]);
     drop(engine);
-    // The third point.
+    // The third point, before the mark that says the log is complete.
     let path = logs::path(directory.path(), 0);
     let log = fs::read(&path).unwrap();
-    fs::write(&path, &log[..log.len() - 1]).unwrap();
-    repair_logs(directory.path()).unwrap();
+    fs::write(&path, &log[..log.len() - END_MARK_BYTES - 1]).unwrap();
+    repair_logs(directory.path(), RepairOptions::default()).unwrap();
     let engine = setup.open(directory.path());
     assert_eq!(read(&engine, "cpu"), [2]);
 }

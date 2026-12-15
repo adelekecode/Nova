@@ -124,7 +124,7 @@ belongs to exactly one term. When a term begins, so does a log.
 
 Every text has its length before it, as a `u32`. Integers are little-endian, as everywhere.
 
-A command can have 256 KiB and a record of the log only 16 KiB. So one change can take several records, which are
+A command can have 256 KiB and a record of the log only 32 KiB. So one change can take several records, which are
 written together. It counts once, with the last of them. If a crash leaves only some, all of them are cut off as one
 unfinished write.
 
