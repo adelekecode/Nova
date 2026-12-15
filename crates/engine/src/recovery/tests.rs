@@ -444,3 +444,35 @@ fn the_oldest_kept_files_go_when_the_disk_is_full() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].found_ms, 2);
 }
+
+/// A log that a start still reads keeps its note, however old, because its points aren't in segments yet.
+#[test]
+fn a_log_that_is_still_read_is_never_deleted_for_room() {
+    let directory = tempdir().unwrap();
+    let kept = |number: u64| {
+        let mut name = logs::path(directory.path(), number).into_os_string();
+        name.push(".damaged-1");
+        PathBuf::from(name)
+    };
+    let mut read = Note::missing(&logs::path(directory.path(), 3), 1);
+    read.bytes = 7;
+    read.store(directory.path()).unwrap();
+    fs::write(logs::path(directory.path(), 3), b"damaged").unwrap();
+    fs::write(kept(3), b"damaged").unwrap();
+    let mut renamed = Note::missing(&logs::path(directory.path(), 2), 2);
+    renamed.bytes = 7;
+    renamed.store(directory.path()).unwrap();
+    fs::write(kept(2), b"damaged").unwrap();
+
+    let removed = super::remove_oldest_kept(directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.found_ms, 2);
+    assert!(!kept(2).exists());
+    assert!(kept(3).exists() && has_note(&logs::path(directory.path(), 3)));
+    assert!(
+        super::remove_oldest_kept(directory.path())
+            .unwrap()
+            .is_none()
+    );
+}
