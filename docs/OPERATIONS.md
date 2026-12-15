@@ -16,6 +16,55 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+### As a service
+
+On Linux with systemd, `scripts/install.sh` installs Nova as a service that starts with the machine. It is in the
+packages of each release for Linux, next to the programs, and it downloads nothing itself:
+
+```bash
+tar -xzf nova-*-linux-amd64.tar.gz
+cd nova-*-linux-amd64
+sudo ./install.sh ./nova-server ./nova-cli
+```
+
+From the repository, give it what `cargo build --release` made: `sudo scripts/install.sh target/release/nova-server
+target/release/nova-cli`. It does this, and waits until Nova answers:
+
+- It adds the user `nova`, and copies the programs to `/usr/local/bin`.
+- It writes `/etc/nova/nova.toml`, which listens on `127.0.0.1:7422` and keeps data in `/var/lib/nova`. That file is
+  yours: the script never writes it again. The [settings below](#configuration-file) go there.
+- It checks the settings as the user `nova`, puts the unit
+  [`deploy/nova-server.service`](../deploy/nova-server.service) in `/etc/systemd/system`, and starts Nova.
+
+**Run it again** for a newer version. It changes only what differs, and restarts Nova only if its program or its unit
+changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
+
+The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
+without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
+a kill, systemd starts it again after 2 seconds, and Nova [recovers by itself](#durability). A stop with `systemctl
+stop` waits until Nova has written what is in memory. After 5 failures within a minute, such as with a mistake in the
+settings, systemd stops trying.
+
+```bash
+systemctl status nova-server        # whether it runs
+journalctl -u nova-server -f        # what it writes
+sudo systemctl restart nova-server  # after a change of /etc/nova/nova.toml
+sudo systemctl edit nova-server     # changes of the unit, which a newer version keeps
+```
+
+With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by itself](#when-memory-gets-short). For a
+`data_dir` elsewhere, add that directory as `ReadWritePaths=`, and let it belong to `nova`. Files that the settings name,
+such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
+belong to `root:nova` with mode `0640`.
+
+To remove Nova, stop the service, and delete the unit and the programs. The data stays in `/var/lib/nova`:
+
+```bash
+sudo systemctl disable --now nova-server
+sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
+sudo systemctl daemon-reload
+```
+
 ## Durability
 
 `--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.

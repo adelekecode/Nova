@@ -3,6 +3,12 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+## Installing as a service
+
+`sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
+`nova`, the programs in `/usr/local/bin`, `/etc/nova/nova.toml`, and the unit of systemd, and starts Nova.
+[OPERATIONS.md](../docs/OPERATIONS.md#as-a-service) explains it. CI runs it on Linux for every change.
+
 ## Versions
 
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
