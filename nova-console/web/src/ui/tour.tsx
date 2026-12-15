@@ -163,6 +163,8 @@ function tourOf(path: string): string | undefined {
   return page in TOURS ? page : undefined;
 }
 
+/** The only tour that opens by itself. */
+const FIRST = "databases";
 const SEEN = "nova-tours-seen";
 function seen(): string[] {
   try {
@@ -187,7 +189,10 @@ const Context = createContext<{ start: () => void; hasTour: boolean }>({
 /** Starts the tour of the page that is open. */
 export const useTour = () => useContext(Context);
 
-/** Shows each page's tour the first time somebody opens it, and whenever they ask. */
+/**
+ * Shows the tour of the page that is open whenever somebody asks, with "Show me around". Only the first page opens its
+ * tour by itself, once, for somebody who has never seen a tour. No other page interrupts anyone.
+ */
 export function TourGuide({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
   const tour = tourOf(pathname);
@@ -202,9 +207,13 @@ export function TourGuide({ children }: { children: ReactNode }) {
   }, [tour]);
   useEffect(() => {
     setRunning(undefined);
-    if (!tour || seen().includes(tour)) return;
-    // After the page has had time to show what the stops point at.
-    const timer = setTimeout(start, 1200);
+    if (tour !== FIRST || seen().length) return;
+    // After the page has had time to show what the stops point at. Seen from the moment it opens, so that leaving
+    // the page in the middle doesn't bring it back.
+    const timer = setTimeout(() => {
+      markSeen(tour);
+      start();
+    }, 1200);
     return () => clearTimeout(timer);
   }, [tour, start]);
   const end = () => {
