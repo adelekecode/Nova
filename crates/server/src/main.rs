@@ -16,7 +16,8 @@ use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, Un
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
     Right, ServerConfig, StatusAddress, Users, add_options, check_exposure, check_http,
-    describe_user, is_reachable, load_config, print_banner, serve, serve_status, start_runtime,
+    describe_user, heaps, is_reachable, load_config, print_banner, serve, serve_status,
+    start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -120,6 +121,8 @@ enum LogFormat {
 }
 
 fn main() -> anyhow::Result<ExitCode> {
+    // Before anything else, while this is the only thread.
+    let not_limited = heaps::limit();
     // Other programs and files get no colors, nor does anyone who doesn't want them.
     let has_colors = io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -152,13 +155,14 @@ fn main() -> anyhow::Result<ExitCode> {
         &options,
     )?;
     let runtime = start_runtime(&config.limits).context("failed to start the threads")?;
-    runtime.block_on(execute(arguments.command, config, warnings))
+    runtime.block_on(execute(arguments.command, config, warnings, not_limited))
 }
 
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
     warnings: Vec<String>,
+    not_limited: Option<io::Error>,
 ) -> anyhow::Result<ExitCode> {
     match command {
         Some(Command::Repair {
@@ -208,6 +212,11 @@ async fn execute(
     if let Some(note) = &config.memory_note {
         info!("{note}");
     }
+    if let Some(error) = not_limited {
+        let (variable, heaps) = (heaps::VARIABLE, heaps::HEAPS);
+        warn!(%error, "Nova couldn't start again with {variable}={heaps}, so glibc keeps more memory");
+    }
+    info!(heaps = %heaps::describe(), "heaps of memory for threads");
 
     run(config).await?;
     Ok(ExitCode::SUCCESS)
