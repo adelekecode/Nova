@@ -1,0 +1,46 @@
+# Sends data from a real Prometheus to Nova, and compares all of it.
+name: Prometheus
+
+on:
+  pull_request:
+    paths:
+      - crates/prometheus/**
+      - crates/server/src/http/**
+      - scripts/prometheus.py
+      - .github/workflows/prometheus.yml
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  receive:
+    name: Receive data from Prometheus
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NAME: prometheus-3.17.0.linux-amd64
+      CHECKSUM: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: prometheus.tar.gz
+          key: prometheus-3.17.0-linux-amd64
+      - name: Get Prometheus
+        run: |
+          if [ ! -f prometheus.tar.gz ]; then
+            curl --fail --location --silent --show-error --retry 3 --output prometheus.tar.gz \
+              "https://github.com/prometheus/prometheus/releases/download/v3.17.0/$NAME.tar.gz"
+          fi
+          echo "$CHECKSUM  prometheus.tar.gz" | sha256sum --check
+          tar --extract --gzip --file prometheus.tar.gz --directory "$RUNNER_TEMP" "$NAME/prometheus"
+      - run: cargo build -p nova-server
+      - run: python3 scripts/prometheus.py "$RUNNER_TEMP/$NAME/prometheus"
