@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, anyhow, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine, LimitFile};
+use nova_engine::{Durability, Engine, LimitFile, UnknownRecords};
 use nova_server::{
     HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure,
     check_http, is_reachable, load_config, print_banner, read_password, serve, serve_status,
@@ -51,12 +51,21 @@ enum Command {
         /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+        /// Also drop records in the logs that only a newer version of Nova can read. Look at them first, without
+        /// --apply.
+        #[arg(long)]
+        drop_unknown_records: bool,
         /// Only give up a lost file with limits that clients set, so that the server starts without it.
         ///
         /// With --apply, this puts an empty file in its place. Points are deleted that the limits in the lost file
         /// would have kept, so restore it from a backup if you can. A file that exists is never changed, even if it
         /// is damaged.
-        #[arg(long, value_name = "FILE", value_enum)]
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_enum,
+            conflicts_with = "drop_unknown_records"
+        )]
         without: Option<LostFile>,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
@@ -120,12 +129,21 @@ async fn execute(
     warnings: Vec<String>,
 ) -> anyhow::Result<ExitCode> {
     match command {
-        Some(Command::Repair { apply, without }) => {
+        Some(Command::Repair {
+            apply,
+            drop_unknown_records,
+            without,
+        }) => {
             let (directory, retention) = (&config.data_dir, config.engine.retention);
-            return match without {
-                Some(file) => repair_command::run_without(directory, retention, file.into(), apply),
-                None => repair_command::run(directory, retention, apply),
+            if let Some(file) = without {
+                return repair_command::run_without(directory, retention, file.into(), apply);
+            }
+            let unknown = if drop_unknown_records {
+                UnknownRecords::Drop
+            } else {
+                UnknownRecords::Refuse
             };
+            return repair_command::run(directory, retention, apply, unknown);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);

@@ -95,6 +95,60 @@ fn damaged_database_can_be_checked_repaired_and_started() {
     );
 }
 
+#[test]
+fn records_from_a_newer_version_are_listed_and_only_dropped_on_request() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let wal_path = directory.path().join("nova.wal");
+    let mut log = fs::read(&wal_path).unwrap();
+    // A frame with a kind of record that doesn't exist yet, inside the damaged part and at the end.
+    let unknown = b"NVW1\x02\0\0\0\x72\xFD\xDB\x6C\x00\xFF";
+    let frame = log.len() / 3 + 16;
+    log[frame..frame + unknown.len()].copy_from_slice(unknown);
+    log.extend_from_slice(unknown);
+    fs::write(&wal_path, &log).unwrap();
+
+    let list = [
+        "Newer version   2 records".to_owned(),
+        format!(
+            "bytes {frame} to {}, in a damaged part",
+            frame + unknown.len() - 1
+        ),
+        format!("bytes {} to {}\n", log.len() - unknown.len(), log.len() - 1),
+        "2 points in 2 writes".to_owned(),
+    ];
+    for (arguments, status, message) in [
+        (&["repair"][..], 2, "Nothing was changed."),
+        (&["repair", "--apply"], 1, "were not changed"),
+        (
+            &["repair", "--drop-unknown-records"],
+            2,
+            "the same command with --apply",
+        ),
+    ] {
+        let output = run(directory.path(), arguments);
+        let text = text(&output);
+        assert_eq!(output.status.code(), Some(status), "{text}");
+        for expected in list.iter().map(String::as_str).chain([message]) {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert_eq!(fs::read(&wal_path).unwrap(), log);
+    }
+
+    let output = run(
+        directory.path(),
+        &["repair", "--apply", "--drop-unknown-records"],
+    );
+    let text = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains(&list[1]), "{text}");
+    let backup = directory.path().join("nova.wal.damaged-1");
+    assert_eq!(fs::read(backup).unwrap(), log);
+    let engine = Engine::open(directory.path()).unwrap();
+    let series = "cpu".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&series, 0, 400).unwrap().len(), 2);
+}
+
 /// Creates a database whose second segment has a damaged block, and returns the path of that segment.
 fn database_with_damaged_segment() -> (TempDir, PathBuf) {
     let directory = tempdir().unwrap();

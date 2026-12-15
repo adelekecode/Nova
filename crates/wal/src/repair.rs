@@ -28,6 +28,27 @@ pub struct LogReport {
     /// A write that was still in progress when the log ended. Startup removes it, and it was never
     /// acknowledged.
     pub unfinished: Option<Range<u64>>,
+    /// What only a newer version can read, or seems to, in order.
+    pub unknown: Vec<UnknownRecord>,
+}
+
+/// Bytes that match their checksum, but hold a kind of record that this version doesn't know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnknownRecord {
+    /// Byte positions in the log.
+    pub bytes: Range<u64>,
+    /// Whether this is inside a damaged part. It can then also be a part of a damaged write that only looks like a
+    /// record.
+    pub is_in_damage: bool,
+}
+
+/// What a repair does with records that this version doesn't know.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnknownRecords {
+    /// The repair fails if there are any, and changes nothing.
+    Refuse,
+    /// They are missing from the repaired log, like damaged parts.
+    Drop,
 }
 
 /// A part of a log that holds no intact frames.
@@ -44,7 +65,7 @@ pub struct DamagedRange {
 pub struct LogRepair {
     /// What the log contained before the repair.
     pub report: LogReport,
-    /// Where the original log was kept, or `None` if it had no damage and was left alone.
+    /// Where the original log was kept, or `None` if there was nothing to drop and it was left alone.
     pub backup: Option<PathBuf>,
 }
 
@@ -52,8 +73,8 @@ pub struct LogRepair {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read or has records from a newer version. Damage is part of
-/// the report, not an error.
+/// Returns an error if the log cannot be read, or if its contents were moved. Damage and records from a newer version
+/// are part of the report, not an error.
 pub fn inspect(path: &Path, end: LogEnd) -> Result<LogReport, WalError> {
     scan(path, end, |_| Ok(()))
 }
@@ -65,11 +86,14 @@ pub fn inspect(path: &Path, end: LogEnd) -> Result<LogReport, WalError> {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read or has records from a newer version, or the repaired log
-/// cannot be written.
-pub fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
+/// Returns [`WalError::UnsupportedRecord`] if the log has records from a newer version that must not be dropped, or
+/// another error if the log cannot be read, or the repaired log cannot be written.
+pub fn repair(path: &Path, end: LogEnd, unknown: UnknownRecords) -> Result<LogRepair, WalError> {
     let report = inspect(path, end)?;
-    if report.damage.is_empty() {
+    if !report.unknown.is_empty() && unknown == UnknownRecords::Refuse {
+        return Err(WalError::UnsupportedRecord);
+    }
+    if report.damage.is_empty() && report.unknown.is_empty() {
         return Ok(LogRepair {
             report,
             backup: None,
@@ -105,7 +129,7 @@ fn scan(
             break;
         }
         let remaining = window.len() as u64;
-        let skipped = match parse(window) {
+        let skipped = match parse(window, offset) {
             Frame::Complete { len, records } => {
                 keep(&window[..len])?;
                 report.damage.extend(damage.take());
@@ -125,6 +149,15 @@ fn scan(
                     error: UNFINISHED_IN_CLOSED_LOG,
                 });
                 1
+            }
+            Frame::Unknown { len } => {
+                let is_in_damage = damage.is_some();
+                report.unknown.push(UnknownRecord {
+                    bytes: offset..offset + len as u64,
+                    is_in_damage,
+                });
+                // Inside damage, the length may be wrong, and intact writes could follow earlier.
+                if is_in_damage { 1 } else { len }
             }
             Frame::Damaged(error) if !error.is_damage() => return Err(error),
             Frame::Damaged(error) => {
@@ -226,8 +259,12 @@ mod tests {
     use nova_types::{MetricName, Point};
     use tempfile::{TempDir, tempdir};
 
-    use super::{copy_new, inspect, repair};
-    use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord};
+    use super::{UnknownRecords, copy_new, inspect, repair as repair_with};
+    use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord, repair::LogRepair};
+
+    fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
+        repair_with(path, end, UnknownRecords::Refuse)
+    }
 
     fn record(timestamp: i64) -> WalRecord {
         WalRecord {
@@ -398,28 +435,114 @@ mod tests {
         assert!(!copy.exists());
     }
 
-    #[test]
-    fn records_from_a_newer_version_are_never_dropped() {
-        let payload = b"\xFC\xFFsomething new";
-        let mut newer = b"NVW1".to_vec();
-        newer.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-        newer.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        newer.extend_from_slice(payload);
-        let intact = single(1).0;
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        WalFrame::new(payload).unwrap().0
+    }
 
-        for log in [
-            [&intact[..], &newer].concat(),
+    /// Returns a batch with a point whose timestamp and value are the bytes of a whole frame.
+    fn batch_with_frame_inside(payload: [u8; 2]) -> (Vec<u8>, Vec<u8>) {
+        let inner = framed(&payload);
+        let mut bytes = [0; 16];
+        bytes[..inner.len()].copy_from_slice(&inner);
+        let (timestamp, value) = bytes.split_at(8);
+        let point = Point::new(
+            i64::from_le_bytes(timestamp.try_into().unwrap()),
+            f64::from_le_bytes(value.try_into().unwrap()),
+        );
+        let first = WalRecord { point, ..record(0) };
+        (WalFrame::batch(&[first, record(1)]).unwrap().0, inner)
+    }
+
+    #[test]
+    fn records_from_a_newer_version_are_only_dropped_on_request() {
+        let newer = framed(b"\x00\xFFsomething new");
+        let intact = single(1).0;
+        let cut = &intact[..intact.len() - 1];
+
+        for (log, start, is_in_damage, writes) in [
+            ([&intact[..], &newer].concat(), intact.len(), false, 1),
+            (
+                [&intact[..], &newer, &intact].concat(),
+                intact.len(),
+                false,
+                2,
+            ),
             // After damage, and after a frame that was cut short.
-            [&b"damage"[..], &newer, &intact].concat(),
-            [&intact[..intact.len() - 1], &newer].concat(),
+            ([&b"damage"[..], &newer, &intact].concat(), 6, true, 1),
+            ([cut, &newer].concat(), cut.len(), true, 0),
         ] {
-            let (_directory, path) = log_file(&log);
-            let unsupported = |error| matches!(error, WalError::UnsupportedRecord);
-            assert!(unsupported(inspect(&path, LogEnd::Open).unwrap_err()));
-            assert!(unsupported(repair(&path, LogEnd::Open).unwrap_err()));
+            let (directory, path) = log_file(&log);
+            let report = inspect(&path, LogEnd::Open).unwrap();
+            let start = start as u64;
+            let [unknown] = &report.unknown[..] else {
+                panic!("{report:?}");
+            };
+            assert_eq!(unknown.bytes, start..start + newer.len() as u64);
+            assert_eq!(unknown.is_in_damage, is_in_damage);
+            assert_eq!(
+                (report.writes, report.damage.len()),
+                (writes, is_in_damage.into())
+            );
+            let refused = repair(&path, LogEnd::Open).unwrap_err();
+            assert!(matches!(refused, WalError::UnsupportedRecord));
             assert!(Wal::replay(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), log);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+            let repaired = repair_with(&path, LogEnd::Open, UnknownRecords::Drop).unwrap();
+            assert_eq!(fs::read(repaired.backup.unwrap()).unwrap(), log);
+            assert_eq!(timestamps(&path), vec![1; usize::try_from(writes).unwrap()]);
         }
+    }
+
+    #[test]
+    fn values_that_look_like_frames_do_not_prevent_a_repair() {
+        let intact = single(7).0;
+        for (payload, is_unknown) in [(*b"\xFD\xFF", false), (*b"\x00\xFF", true)] {
+            let (batch, _) = batch_with_frame_inside(payload);
+            let (_directory, path) = log_file(&[&intact[..], &batch, &intact].concat());
+            assert_eq!(timestamps(&path).len(), 4, "nothing is damaged yet");
+
+            let mut log = [&intact[..], &batch, &intact].concat();
+            log[intact.len() + batch.len() - 1] ^= 1;
+            fs::write(&path, &log).unwrap();
+            assert!(Wal::replay(&path).unwrap_err().is_damage());
+            assert_eq!(repair(&path, LogEnd::Open).is_err(), is_unknown);
+            if is_unknown {
+                repair_with(&path, LogEnd::Open, UnknownRecords::Drop).unwrap();
+            }
+            assert_eq!(timestamps(&path), [7, 7]);
+        }
+    }
+
+    #[test]
+    fn writes_inside_an_unknown_record_only_count_in_a_damaged_part() {
+        let intact = single(1).0;
+        let newer = framed(&[b"\x00\xFF", &intact[..]].concat());
+        // The length that seems to belong to the record can't be trusted there.
+        for (before, expected) in [(&b"damage"[..], 2), (&intact[..], 2)] {
+            let (_directory, path) = log_file(&[before, &newer, &intact].concat());
+            repair_with(&path, LogEnd::Open, UnknownRecords::Drop).unwrap();
+            assert_eq!(timestamps(&path).len(), expected);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_write_is_removed_even_if_a_value_looks_like_the_marker() {
+        let (batch, marker) = batch_with_frame_inside(*b"\xFD\xFF");
+        let intact = single(7).0;
+        for before in [&b""[..], &intact] {
+            let log = [before, &batch[..batch.len() - 5]].concat();
+            let (_directory, path) = log_file(&log);
+            assert!(inspect(&path, LogEnd::Open).unwrap().unfinished.is_some());
+            Wal::replay(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        // Nova never writes it after something else.
+        let (_directory, path) = log_file(&[&intact[..], &marker, &intact].concat());
+        assert!(Wal::replay(&path).unwrap_err().is_damage());
+        repair(&path, LogEnd::Open).unwrap();
+        assert_eq!(timestamps(&path), [7, 7]);
     }
 
     #[test]

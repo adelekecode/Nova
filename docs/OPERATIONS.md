@@ -203,9 +203,20 @@ cargo run --release -p nova-server -- repair --data-dir ./nova-data
 This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
 and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
 needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
-or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+or was repaired, 2 if it found damage or records from a newer version and left them in place, and 1 on errors.
 
 If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+
+**Records from a newer version.** The check also lists records that only a newer version of Nova can read. `--apply` then
+changes no log and exits with 1. If a newer version has used this database, repair it with that one. Otherwise, such a
+record in a damaged part is usually a piece of a damaged write that only looks like a record. Read the list, which shows
+everything that would be dropped, and then leave these records out as well:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+```
+
+This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
 
 ## Repairing damaged segments
 

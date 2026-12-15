@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, ops::Range, path::Path};
 use nova_types::{
     LabelSet, MAX_LABEL_VALUE_BYTES, MAX_METRIC_NAME_BYTES, MetricName, Point, SeriesKey,
 };
-use nova_wal::{LogEnd, Wal, WalError, WalFrame, WalRecord, inspect, repair};
+use nova_wal::{LogEnd, UnknownRecords, Wal, WalError, WalFrame, WalRecord, inspect, repair};
 use proptest::{
     collection::{btree_map, vec},
     prelude::*,
@@ -169,7 +169,7 @@ proptest! {
         prop_assert!(replay(&path, LogEnd::Open).unwrap_err().is_damage());
         prop_assert_eq!(&fs::read(&path).unwrap(), &log);
 
-        let repaired = repair(&path, LogEnd::Open).unwrap();
+        let repaired = repair(&path, LogEnd::Open, UnknownRecords::Refuse).unwrap();
         prop_assert_eq!(&fs::read(repaired.backup.unwrap()).unwrap(), &log);
         // Damaged writes that follow each other are reported as one range.
         let mut expected: Vec<Range<u64>> = Vec::new();

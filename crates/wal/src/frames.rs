@@ -17,9 +17,10 @@ pub enum Frame {
     Complete { len: usize, records: Vec<WalRecord> },
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
-    /// Data that was never written this way, or that changed since. An intact frame that this
-    /// version cannot read is also reported here, as [`WalError::UnsupportedRecord`], and so is the
-    /// one that [`crate::Wal::mark_moved`] writes.
+    /// A frame of `len` bytes that matches its checksum, but holds something that this version doesn't know.
+    Unknown { len: usize },
+    /// Data that was never written this way, or that changed since. The frame that [`crate::Wal::mark_moved`] writes
+    /// is also reported here, as [`WalError::Moved`], if it is the first one.
     Damaged(WalError),
 }
 
@@ -68,11 +69,15 @@ impl<R: Read> FrameReader<R> {
     }
 }
 
-/// Identifies the frame at the start of a window from [`FrameReader::window`].
-pub fn parse(window: &[u8]) -> Frame {
+/// Identifies the frame at the start of a window from [`FrameReader::window`]. `offset` is where that is in the log.
+pub fn parse(window: &[u8], offset: u64) -> Frame {
     match parse_frame(window) {
         Frame::Unfinished if hides_durable_data(window) => {
             Frame::Damaged(WalError::Corrupt("incomplete frame before the end"))
+        }
+        // It replaces a whole log. Elsewhere, values happen to have the same bytes.
+        Frame::Damaged(WalError::Moved) if offset > 0 => {
+            Frame::Damaged(WalError::Corrupt("a marker that isn't at the start"))
         }
         frame => frame,
     }
@@ -102,11 +107,10 @@ fn parse_frame(window: &[u8]) -> Frame {
     if crc32fast::hash(contents) != checksum {
         return Frame::Damaged(WalError::Corrupt("checksum mismatch"));
     }
+    let len = HEADER_BYTES + contents.len();
     match payload::decode(contents) {
-        Ok(records) => Frame::Complete {
-            len: HEADER_BYTES + contents.len(),
-            records,
-        },
+        Ok(records) => Frame::Complete { len, records },
+        Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
         Err(error) => Frame::Damaged(error),
     }
 }
@@ -127,7 +131,7 @@ fn hides_durable_data(window: &[u8]) -> bool {
     (1..window.len()).any(|start| {
         matches!(
             parse_frame(&window[start..]),
-            Frame::Complete { .. } | Frame::Damaged(WalError::UnsupportedRecord | WalError::Moved)
+            Frame::Complete { .. } | Frame::Unknown { .. }
         )
     })
 }

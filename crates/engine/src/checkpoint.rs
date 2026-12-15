@@ -1170,8 +1170,8 @@ pub mod tests {
 
     use super::{DiskSegment, Stage};
     use crate::{
-        Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, inspect_logs, logs,
-        repair_logs, retention::tests::wait_until,
+        Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, UnknownRecords,
+        inspect_logs, logs, repair_logs, retention::tests::wait_until,
     };
 
     const STAGES: [Stage; 10] = [
@@ -1828,7 +1828,7 @@ pub mod tests {
         let found = inspect_logs(directory.path()).unwrap();
         let found = points(found.into_iter().map(|(_, report)| report).collect());
         assert_eq!(found, [(3, 1), (3, 1), (2, 0)]);
-        let repaired = repair_logs(directory.path()).unwrap();
+        let repaired = repair_logs(directory.path(), UnknownRecords::Refuse).unwrap();
         let backups = repaired
             .iter()
             .filter(|(_, repair)| repair.backup.is_some());

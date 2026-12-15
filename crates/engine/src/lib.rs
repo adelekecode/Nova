@@ -53,7 +53,7 @@ pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
     CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
+    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError, UnknownRecord, UnknownRecords,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -1674,7 +1674,8 @@ pub fn inspect_logs(
 }
 
 /// Removes the damaged parts of a closed database's logs, keeping every intact write and a copy of
-/// each original log. Logs without damage are left alone.
+/// each original log. Logs without damage are left alone. `unknown` says what happens to records that only a newer
+/// version can read.
 ///
 /// # Errors
 ///
@@ -1682,11 +1683,12 @@ pub fn inspect_logs(
 /// error if a log does not exist or cannot be repaired. That original log is then still in place.
 pub fn repair_logs(
     data_directory: impl AsRef<Path>,
+    unknown: UnknownRecords,
 ) -> Result<Vec<(PathBuf, LogRepair)>, EngineError> {
     let (logs, _lock) = lock_existing_logs(data_directory.as_ref())?;
     logs.into_iter()
         .map(|log| {
-            let repair = nova_storage::repair(&log.path, log.end)?;
+            let repair = nova_storage::repair(&log.path, log.end, unknown)?;
             Ok((log.path, repair))
         })
         .collect()
@@ -1736,8 +1738,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite, inspect_logs,
-        repair_logs,
+        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite,
+        UnknownRecords, inspect_logs, repair_logs,
     };
 
     fn series(text: &str) -> SeriesKey {
@@ -1844,17 +1846,22 @@ mod tests {
     fn repair_requires_an_existing_database_that_is_not_open() {
         let directory = tempdir().unwrap();
         let missing = directory.path().join("missing");
-        assert!(repair_logs(&missing).is_err());
+        assert!(repair_logs(&missing, UnknownRecords::Refuse).is_err());
         assert!(inspect_logs(&missing).is_err());
         assert!(!missing.exists());
 
         let engine = Engine::open(directory.path()).unwrap();
         assert!(matches!(
-            repair_logs(directory.path()),
+            repair_logs(directory.path(), UnknownRecords::Refuse),
             Err(EngineError::DataDirectoryLocked(_))
         ));
         drop(engine);
-        assert!(repair_logs(directory.path()).unwrap()[0].1.backup.is_none());
+        assert!(
+            repair_logs(directory.path(), UnknownRecords::Refuse).unwrap()[0]
+                .1
+                .backup
+                .is_none()
+        );
     }
 
     #[test]

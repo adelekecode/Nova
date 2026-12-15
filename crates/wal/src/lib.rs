@@ -16,7 +16,9 @@ use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
 use frames::{Frame, FrameReader, parse};
-pub use repair::{DamagedRange, LogRepair, LogReport, inspect, repair};
+pub use repair::{
+    DamagedRange, LogRepair, LogReport, UnknownRecord, UnknownRecords, inspect, repair,
+};
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const HEADER_BYTES: usize = 12;
@@ -392,20 +394,22 @@ impl Wal {
 
         let mut reader = FrameReader::new(File::open(path)?);
         loop {
+            let offset = reader.offset();
             let window = reader.window()?;
             if window.is_empty() {
                 break;
             }
-            match parse(window) {
+            match parse(window, offset) {
                 Frame::Complete { len, records } => {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
                 Frame::Unfinished if end == LogEnd::Closed => return Err(UNFINISHED_IN_CLOSED_LOG),
                 Frame::Unfinished => {
-                    repair_tail(path, reader.offset())?;
+                    repair_tail(path, offset)?;
                     break;
                 }
+                Frame::Unknown { .. } => return Err(WalError::UnsupportedRecord),
                 Frame::Damaged(error) => return Err(error),
             }
         }

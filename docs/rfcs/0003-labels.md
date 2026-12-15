@@ -44,7 +44,7 @@ Frames don't change. Their payload starts with two bytes that tell what it holds
 | --- | --- |
 | `FF FF` | A batch without labels |
 | `FE FF` | A batch with labels |
-| `FD FF` and nothing else | The log's contents were moved, see [RFC 0001](0001-segment-storage.md#the-marker-for-log-0) |
+| `FD FF` and nothing else, in the first frame | The log's contents were moved, see [RFC 0001](0001-segment-storage.md#the-marker-for-log-0). In any other frame, this is damage |
 | any other `.. FF` | Reserved for later versions |
 | anything else | One point without labels, starting with the length of its metric name |
 

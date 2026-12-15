@@ -5,14 +5,15 @@ use std::{path::Path, process::ExitCode};
 use anyhow::{Context, bail};
 use nova_engine::{
     CheckedSegment, LimitFile, LogReport, LostBlock, MisdescribedBlock, RepairedSegment,
-    StorageError, find_missing, inspect_logs, inspect_segments, repair_logs,
+    StorageError, UnknownRecord, UnknownRecords, find_missing, inspect_logs, inspect_segments,
+    repair_logs,
 };
 use nova_types::Retention;
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
 /// and from errors, which exit with 1.
 pub const DAMAGE_FOUND: u8 = 2;
-/// Most damaged ranges of a log to list individually.
+/// Most damaged ranges, and most unknown records, of a log to list individually.
 const MAX_LISTED_RANGES: usize = 20;
 
 /// Why a segment can't be used, which decides what helps.
@@ -69,10 +70,15 @@ struct Found {
 
 /// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
 ///
-/// `retention` is the limit of series that no stored rule matches.
-pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<ExitCode> {
+/// `retention` is the limit of series that no stored rule matches. `unknown` is for records in the logs.
+pub fn run(
+    data_directory: &Path,
+    retention: Retention,
+    apply: bool,
+    unknown: UnknownRecords,
+) -> anyhow::Result<ExitCode> {
     // Neither needs the other, so an error in one doesn't prevent saving what is in the other.
-    let logs = run_logs(data_directory, apply);
+    let logs = run_logs(data_directory, apply, unknown);
     println!();
     let segments = run_segments(data_directory, retention, apply);
     let (logs, segments) = match (logs, segments) {
@@ -147,38 +153,69 @@ pub fn run_without(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<Found> {
-    let found = |is_damaged| Found {
-        damage: is_damaged,
-        repairable: is_damaged,
-    };
+fn run_logs(data_directory: &Path, apply: bool, unknown: UnknownRecords) -> anyhow::Result<Found> {
+    let logs = inspect_logs(data_directory)
+        .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
+    // Before anything changes.
+    for (log, report) in &logs {
+        print_log(log, report);
+    }
+    let is_damaged = logs.iter().any(|(_, report)| !report.damage.is_empty());
+    let records: Vec<_> = logs
+        .iter()
+        .flat_map(|(_, report)| &report.unknown)
+        .collect();
+    let must_stay = !records.is_empty() && unknown == UnknownRecords::Refuse;
+    if !records.is_empty() {
+        print_advice(&records, unknown);
+    }
     if !apply {
-        let logs = inspect_logs(data_directory)
-            .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
-        for (log, report) in &logs {
-            print_log(log, report);
-        }
-        let is_damaged = logs.iter().any(|(_, report)| !report.damage.is_empty());
-        return Ok(found(is_damaged));
+        let damage = is_damaged || !records.is_empty();
+        return Ok(Found {
+            damage,
+            repairable: damage && !must_stay,
+        });
+    }
+    if must_stay {
+        bail!(
+            "the logs in {} were not changed, because they have records that this version can't read",
+            data_directory.display()
+        );
     }
 
-    let logs = repair_logs(data_directory).with_context(|| {
+    let repairs = repair_logs(data_directory, unknown).with_context(|| {
         format!(
             "failed to repair the logs in {}; everything they held is still there",
             data_directory.display()
         )
     })?;
-    let mut was_damaged = false;
-    for (log, repair) in logs {
-        print_log(&log, &repair.report);
+    for (log, repair) in repairs {
         if let Some(backup) = repair.backup {
-            was_damaged = true;
             println!();
-            println!("Repaired. The log now holds only the intact writes.");
+            println!(
+                "Repaired. {} now holds only the intact writes.",
+                log.display()
+            );
             println!("Original log kept at {}", backup.display());
         }
     }
-    Ok(found(was_damaged))
+    Ok(Found::default())
+}
+
+/// Says what to do about records that this version can't read.
+fn print_advice(records: &[&UnknownRecord], unknown: UnknownRecords) {
+    println!();
+    if unknown == UnknownRecords::Drop {
+        println!("With --drop-unknown-records, what only a newer version can read is dropped too.");
+        return;
+    }
+    println!("If a newer version of Nova has used this database, repair it with that version.");
+    if records.iter().all(|record| record.is_in_damage) {
+        println!("Otherwise, these are parts of damaged writes that only look like records.");
+    }
+    println!(
+        "--drop-unknown-records drops them, and --apply changes nothing in the logs without it."
+    );
 }
 
 fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<Found> {
@@ -420,6 +457,28 @@ fn print_log(log: &Path, report: &LogReport) {
             "The damaged parts cannot be recovered. If one replaced an earlier value, the earlier"
         );
         println!("value becomes visible again.");
+    }
+
+    if !report.unknown.is_empty() {
+        println!(
+            "Newer version   {} that this version can't read:",
+            counted(report.unknown.len() as u64, "record")
+        );
+        for UnknownRecord {
+            bytes,
+            is_in_damage,
+        } in report.unknown.iter().take(MAX_LISTED_RANGES)
+        {
+            let place = if *is_in_damage {
+                ", in a damaged part"
+            } else {
+                ""
+            };
+            println!("  bytes {} to {}{place}", bytes.start, bytes.end - 1);
+        }
+        if let Some(more) = report.unknown.len().checked_sub(MAX_LISTED_RANGES + 1) {
+            println!("  and {} more", more + 1);
+        }
     }
 
     if let Some(unfinished) = &report.unfinished {
