@@ -140,6 +140,24 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo test --workspace --all-features
 
+  memory:
+    name: Little memory and another program that takes more
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p nova-server
+      # Nova and the other program share 1 GiB, and the other one takes up to 700 MiB of it.
+      - run: sudo python3 scripts/memory_pressure.py target/release/nova-server --work "$RUNNER_TEMP/memory"
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-pressure
+          path: ${{ runner.temp }}/memory/nova.log
+
   minimum-rust:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest
