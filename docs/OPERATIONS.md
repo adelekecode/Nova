@@ -304,7 +304,8 @@ scrape_configs:
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
-or while writes are refused for that reason. [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
 ### Disk space
 
@@ -507,10 +508,10 @@ the directory, or write `./~/` to use it.
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
 | `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
-| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less |
+| `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
-| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share a quarter of the memory |
+| `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
@@ -525,7 +526,7 @@ the directory, or write `./~/` to use it.
 Every query runs on one core. If `max_concurrent_queries` isn't set, Nova chooses how many run at once:
 
 - One less than the number of cores, so that writes always have one. A limit on the cores of a container counts too.
-- But not more than can share a quarter of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
+- But not more than can share an eighth of the memory, if each uses as much as `max_query_memory_bytes` allows. This is the
   memory of the machine, or less if its container or service has a lower limit.
 - Never fewer than 4. It also stays 4 on systems other than Linux, where Nova doesn't look up how much memory there is.
 
@@ -534,35 +535,121 @@ If `max_query_memory_bytes` isn't set:
 | Cores | Memory | Queries at once | Memory they can use together |
 | ---: | ---: | ---: | ---: |
 | 4 | 16 GiB | 4 | 1 GiB |
-| 16 | 8 GiB | 8 | 2 GiB |
+| 16 | 16 GiB | 8 | 2 GiB |
 | 16 | 64 GiB | 15 | 3.75 GiB |
-| 64 | 1 GiB | 4 | 256 MiB |
-| 64 | 64 GiB | 63 | 15.75 GiB |
+| 64 | 1 GiB | 4 | 128 MiB |
+| 64 | 64 GiB | 32 | 8 GiB |
 
-The system reports slightly less memory than a machine has, so the number can be one lower. While Nova writes the text of an
-answer, it can need more memory than the table says, up to about 100 MB for a query with a million points.
+The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
 
-- `max_memory_bytes` is at most a third of it, so 2 GiB from 6 GiB on.
-- `max_query_memory_bytes` is at most a sixteenth of it, so 256 MiB from 4 GiB on. The 4 queries that always run at once
-  can then use a quarter of the memory together.
-- Neither goes below 16 MiB by itself, and neither is ever raised. A number that is set always counts, even if it is the
-  default.
+- `max_memory_bytes` is at most a quarter of it, so 2 GiB from 8 GiB on.
+- `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
+  once can then use an eighth of the memory together.
+- Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
+  points. That is 128 MiB from 2 GiB on.
+- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
+  and other programs.
+- None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
+  the default.
 
 | Memory | `max_memory_bytes` | `max_query_memory_bytes` |
 | ---: | ---: | ---: |
-| 512 MiB | 170 MiB | 32 MiB |
-| 1 GiB | 341 MiB | 64 MiB |
-| 4 GiB | 1365 MiB | 256 MiB |
-| 6 GiB or more | 2 GiB | 256 MiB |
+| 512 MiB | 128 MiB | 16 MiB |
+| 1 GiB | 256 MiB | 32 MiB |
+| 4 GiB | 1 GiB | 128 MiB |
+| 8 GiB or more | 2 GiB | 256 MiB |
 
 On systems other than Linux, Nova doesn't look up how much memory there is, and nothing changes. Set both there if the
-machine has less than 6 GiB.
+machine has less than 8 GiB.
 
 The log says at the start how many queries run at once and why, and which limits for memory Nova lowered. `check-config`
 says it too.
+
+### When memory gets short
+
+Other programs can take memory that was free when Nova started. On Linux, Nova looks four times a second at how much
+memory is left for it, in its container or group of processes and on the machine, and at how long programs wait for
+memory. From that it chooses a level, and uses less at each one:
+
+| Level | Starts when | What Nova does | What clients see |
+| --- | --- | --- | --- |
+| 0 | | Uses the limits from the start | Nothing |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory | A large answer can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
+| 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
+
+Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
+a segment is full, as usual, and at level 3 at once. Writing a segment, and merging segments, takes about 400 bytes for
+each series in it until it is done. `nova_memory_bytes` includes that, but writes don't wait for it, because merges are
+what makes room for them when series fill the memory. It also includes points and indexes that have left for the disk
+or a merge while a query still reads them, until that query ends.
+
+Files that the kernel can drop at once count as left, since they would only fill the memory up otherwise. Levels start
+early, so that Nova has time to free memory before the container's limit.
+
+A level starts at once. It ends after 30 calm seconds, one level at a time, and Nova then uses more again, up to the
+limits from the start. None of this changes the log or what a confirmed write means, so no confirmed write is lost.
+Nobody has to do anything: the log says when a level starts and ends, `/status` shows it as `memory_level`, and the
+metric `nova_memory_level` has the level.
+
+On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
+systems, it stays at level 0 and keeps the limits from the start.
+
+On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
+Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
+Nova running out of memory and not. glibc only reads `MALLOC_ARENA_MAX` when a program starts, so Nova starts itself
+again with `MALLOC_ARENA_MAX=2` once, as the same process with the same arguments, unless `MALLOC_ARENA_MAX` is set
+already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
+`/status` shows it as `memory_heaps`.
+
+### On a machine with 1 GiB
+
+Nova runs on a machine or in a container with 1 GiB of memory, with nothing to set. Every pull request is tested that
+way: Nova runs in a container with 1 GiB and no swap, next to another program that takes up to 700 MiB of it, while
+clients write, create series and query. The test fails if the kernel stops Nova, if a confirmed write is missing, or
+if a read of the last 10 minutes isn't answered.
+
+**What Nova does by itself.** On Linux:
+
+- It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
+  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
+  most, half of the memory.
+- It keeps two heaps of memory for its threads.
+- It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
+  give it back.
+
+In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
+threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+
+**What gets refused first**, as memory gets short, always with a code and the connection kept open:
+
+1. Large answers wait longer for room, and can get `MEMORY_LIMIT` (level 1).
+2. Queries over many points get `MEMORY_LIMIT`, writes that would create a series get `SERIES_MEMORY_LIMIT`, and
+   requests longer than 64 KiB get `REQUEST_TOO_LARGE` (level 2).
+3. A query or read that needs more than a quarter of `max_query_memory_bytes`, 8 MiB with 1 GiB or about 200,000
+   points of one series, gets `MEMORY_LIMIT`. One that started earlier and holds more than that is stopped with
+   `MEMORY_LIMIT`, the largest every 5 seconds (level 3). Only a client that takes none of its answers for 5 seconds
+   loses its connection.
+
+Writes to series that exist are never refused for memory, and neither are reads of recent points, such as a dashboard
+makes. Once memory is back, the levels go down one at a time after 30 calm seconds, and what was refused works again.
+
+**What to look at.** `/status` on the status address shows:
+
+- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_bytes`: what Nova counts, and `max_memory_bytes`.
+- `memory_heaps`: `2, set by Nova` on Linux with glibc.
+- `series` and `queries_running`, each with its limit.
+
+The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
+limits Nova lowered and how many queries run at once, and when each level starts and ends.
+
+If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+other programs on it.
 
 ### Mistakes in settings
 

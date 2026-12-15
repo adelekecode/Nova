@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use nova_engine::{Engine, EngineLimits, MemoryLimits};
 use nova_query::Limits;
@@ -133,12 +140,13 @@ async fn long_answers_arrive_whole_and_in_order() {
     server.await.unwrap();
 }
 
-/// Sends requests without reading any response until the connection fails.
-async fn request_without_reading(stream: &mut TcpStream) -> std::io::Error {
+/// Sends requests without reading any response until the connection fails. Counts those that were sent.
+async fn request_without_reading(stream: &mut TcpStream, sent: &AtomicUsize) -> std::io::Error {
     loop {
         if let Err(error) = stream.write_all(b"RANGE big 0 999999\n").await {
             return error;
         }
+        sent.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -231,12 +239,26 @@ async fn closes_clients_that_stop_reading_responses() {
     store_large_series(address).await;
     let mut stream = TcpStream::connect(address).await.expect("connect client");
 
+    let (sent, sent_halfway) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let halfway = {
+        let (sent, sent_halfway) = (Arc::clone(&sent), Arc::clone(&sent_halfway));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            sent_halfway.store(sent.load(Ordering::Relaxed), Ordering::Relaxed);
+        })
+    };
     timeout(
         Duration::from_secs(20),
-        request_without_reading(&mut stream),
+        request_without_reading(&mut stream, &sent),
     )
     .await
-    .expect("server closes the stalled connection");
+    .unwrap_or_else(|_| {
+        // If the number still grew until the end, the server took requests, and the buffers of the system were not
+        // full yet. Otherwise, it stopped making progress, but didn't close the connection.
+        let sent = (sent.load(Ordering::Relaxed), sent_halfway.load(Ordering::Relaxed));
+        panic!("the server didn't close the stalled connection: {sent:?} requests sent at the end and halfway")
+    });
+    halfway.abort();
     assert_eq!(send(address, "PING").await, "PONG");
 
     shutdown.send(()).expect("send shutdown");

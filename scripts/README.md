@@ -55,6 +55,15 @@ during it.
 On Linux, recording processor time needs `kernel.perf_event_paranoid` to be 1 or less. The script checks
 this and explains how to change it, but doesn't change it.
 
+## Little memory
+
+`sudo python3 scripts/memory_pressure.py target/release/nova-server` runs Nova in 1 GiB of memory next to a program
+that takes up to 700 MiB of it, while clients write and query. It fails if the kernel stops Nova, if Nova confirms no
+write for 30 seconds, if a confirmed point is missing afterwards, or if a read of the last 10 minutes isn't
+answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is short. It needs Linux with control
+groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
+program.
+
 ## Starting again
 
 `restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and
