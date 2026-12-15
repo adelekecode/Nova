@@ -1,17 +1,18 @@
 //! Recovers databases from logs that were cut short or damaged at every possible byte.
 //!
 //! A cut log stands for a crash partway through an append: every complete frame must survive. A
-//! damaged log stands for storage corruption: opening it must fail without altering the file.
+//! damaged log stands for storage corruption: the database must start with every intact write, and
+//! keep the damaged log as it is unless the damage is after its last synchronization.
 
 use std::{fs, path::Path};
 
 use nova_engine::{Engine, EngineError, EngineLimits, MemoryLimits};
 use nova_types::{Point, SeriesKey};
 use nova_wal::to_earlier_format;
+use tempfile::tempdir;
 
 /// The length of a mark in a log, with its header.
 const MARK_FRAME_BYTES: usize = 12 + 19;
-use tempfile::tempdir;
 
 /// Bytes of a log without writes. Only a complete one gets its name, so no crash leaves less.
 const EMPTY: usize = 4108;
@@ -20,6 +21,16 @@ const EMPTY: usize = 4108;
 type State = Vec<Vec<Point>>;
 
 const SERIES: [&str; 3] = ["cpu", "mem.used", r#"cpu{host="web 1"}"#];
+
+const OPERATIONS: [&[(&str, i64, f64)]; 7] = [
+    &[("cpu", 100, 1.5)],
+    &[("cpu", 200, 2.5), ("mem.used", 100, 80.0)],
+    &[("cpu", 100, 9.5)],
+    &[("mem.used", 50, 70.0), ("cpu", 200, 8.5), ("cpu", 300, 3.5)],
+    &[("mem.used", 200, 90.0)],
+    &[(r#"cpu{host="web 1"}"#, 100, 4.5)],
+    &[("cpu", 400, 5.5), (r#"cpu{host="web 1"}"#, 100, 6.5)],
+];
 
 /// Opens an engine with segments so small that replaying the log moves most points to disk.
 fn open_with_small_segments(directory: &Path) -> Result<Engine, EngineError> {
@@ -45,11 +56,10 @@ fn state(engine: &Engine) -> State {
         .collect()
 }
 
-/// Returns the log and the lengths of it as an earlier version of Nova would have written them.
+/// Returns the log and the lengths of it as an earlier version of Nova would have written them, which had no marks.
 fn earlier(log: &[u8], checkpoints: &[(usize, State)]) -> (Vec<u8>, Vec<(usize, State)>) {
-    // Each write takes the same space in both.
     let checkpoints = checkpoints.iter().cloned();
-    let checkpoints = checkpoints.map(|(len, state)| (len - EMPTY, state));
+    let checkpoints = checkpoints.map(|(len, state)| (to_earlier_format(&log[..len]).len(), state));
     (to_earlier_format(log), checkpoints.collect())
 }
 
@@ -59,35 +69,41 @@ fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
     let directory = tempdir().unwrap();
     let engine = Engine::open(directory.path()).unwrap();
     let mut checkpoints = vec![(EMPTY, state(&engine))];
-    let operations: [&[(&str, i64, f64)]; 7] = [
-        &[("cpu", 100, 1.5)],
-        &[("cpu", 200, 2.5), ("mem.used", 100, 80.0)],
-        &[("cpu", 100, 9.5)],
-        &[("mem.used", 50, 70.0), ("cpu", 200, 8.5), ("cpu", 300, 3.5)],
-        &[("mem.used", 200, 90.0)],
-        &[(r#"cpu{host="web 1"}"#, 100, 4.5)],
-        &[("cpu", 400, 5.5), (r#"cpu{host="web 1"}"#, 100, 6.5)],
-    ];
-
-    for operation in operations {
-        if let [(name, timestamp, value)] = *operation {
-            engine
-                .write(series(name), &Point::new(timestamp, value))
-                .unwrap();
-        } else {
-            engine
-                .write_batch(
-                    operation.iter().map(|&(name, timestamp, value)| {
-                        (series(name), Point::new(timestamp, value))
-                    }),
-                )
-                .unwrap();
-        }
+    for operation in OPERATIONS {
+        apply(&engine, operation);
         let len = fs::read(engine.wal_path()).unwrap().len();
         checkpoints.push((len, state(&engine)));
     }
 
     (fs::read(engine.wal_path()).unwrap(), checkpoints)
+}
+
+fn apply(engine: &Engine, operation: &[(&str, i64, f64)]) {
+    if let [(name, timestamp, value)] = *operation {
+        engine
+            .write(series(name), &Point::new(timestamp, value))
+            .unwrap();
+    } else {
+        engine
+            .write_batch(
+                operation
+                    .iter()
+                    .map(|&(name, timestamp, value)| (series(name), Point::new(timestamp, value))),
+            )
+            .unwrap();
+    }
+}
+
+/// The state after all operations but one. Damage in that one may lose it, and nothing else.
+fn without(left_out: Option<usize>) -> State {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
+    for (number, operation) in OPERATIONS.iter().enumerate() {
+        if Some(number) != left_out {
+            apply(&engine, operation);
+        }
+    }
+    state(&engine)
 }
 
 fn open_with_log(directory: &Path, log: &[u8]) -> Result<Engine, EngineError> {
@@ -113,11 +129,12 @@ fn check_cuts(start: usize, log: &[u8], checkpoints: &[(usize, State)], goes_on:
         assert_eq!(&state(&engine), expected, "cut at {cut}");
         let active = fs::read(engine.wal_path()).unwrap();
         if goes_on {
-            // A start notes in a mark that what it found is synchronized.
+            // After the complete writes, the mark in front of the unfinished one can be left, and a start notes in
+            // another that what it found is synchronized.
             let (found, marked) = active.split_at(*complete_len);
             assert_eq!(found, &log[..*complete_len], "cut at {cut}");
             assert!(
-                [0, MARK_FRAME_BYTES].contains(&marked.len()),
+                [0, MARK_FRAME_BYTES, 2 * MARK_FRAME_BYTES].contains(&marked.len()),
                 "cut at {cut}"
             );
         } else {
@@ -141,53 +158,90 @@ fn check_cuts(start: usize, log: &[u8], checkpoints: &[(usize, State)], goes_on:
 }
 
 #[test]
-fn log_damaged_at_any_bit_is_refused_and_left_untouched() {
+fn a_log_damaged_at_any_bit_starts_with_every_other_write() {
     let (log, checkpoints) = build_log();
+    let ends: Vec<usize> = checkpoints.iter().map(|(len, _)| *len).collect();
     // Nearly all of the start are zeros that look the same.
-    check_damage(&log, (0..30).chain(2000..2002).chain(4090..log.len()));
-    let (log, _) = earlier(&log, &checkpoints);
-    check_damage(&log, 0..log.len());
+    check_damage(
+        &log,
+        &ends,
+        (0..30).chain(2000..2002).chain(4090..log.len()),
+    );
+    let (log, checkpoints) = earlier(&log, &checkpoints);
+    let ends: Vec<usize> = checkpoints.iter().map(|(len, _)| *len).collect();
+    check_damage(&log, &ends, 0..log.len());
 }
 
-/// A crash never leaves such a log, but a copy can be cut short.
+/// A crash never leaves such a log, but a copy can be cut short. Nothing in it can be read then.
 #[test]
-fn a_log_that_was_cut_in_its_start_is_refused_or_empty() {
+fn a_log_that_was_cut_in_its_start_is_kept_as_it_is() {
     let (log, _) = build_log();
     for cut in [1, 12, 13, 14, 24, 100, 4095, 4096, EMPTY - 1] {
         let directory = tempdir().unwrap();
-        let result = open_with_log(directory.path(), &log[..cut]);
+        let engine = open_with_log(directory.path(), &log[..cut])
+            .unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
+        assert!(state(&engine).iter().all(Vec::is_empty), "cut at {cut}");
         // That is how long it takes to see that it's a start.
-        if cut < 14 {
-            assert!(state(&result.unwrap()).iter().all(Vec::is_empty));
-        } else {
-            assert_eq!(result.err().unwrap().code(), "CORRUPT", "cut at {cut}");
+        if cut >= 14 {
             let found = fs::read(directory.path().join("nova.wal")).unwrap();
-            assert_eq!(found, log[..cut]);
+            assert_eq!(found, log[..cut], "cut at {cut}");
+            assert_eq!(engine.status().damaged_logs.len(), 1, "cut at {cut}");
         }
     }
 }
 
-fn check_damage(log: &[u8], bytes: impl Iterator<Item = usize>) {
-    let directory = tempdir().unwrap();
-    let mut undetected = Vec::new();
+/// `ends` are the lengths of the log after each operation, starting with none.
+fn check_damage(log: &[u8], ends: &[usize], bytes: impl Iterator<Item = usize>) {
+    let full = without(None);
+    let without: Vec<State> = (0..OPERATIONS.len())
+        .map(|number| without(Some(number)))
+        .collect();
+    let mut wrong = Vec::new();
 
     for byte in bytes {
-        for bit in 0..8 {
+        // The operation whose bytes these are, together with a mark in front of them.
+        let operation = ends
+            .iter()
+            .position(|end| byte < *end)
+            .and_then(|after| after.checked_sub(1));
+        // Each start takes a while, so one bit per byte. Over all bytes, it is each bit of a byte.
+        for bit in [byte % 8] {
+            let directory = tempdir().unwrap();
             let mut damaged = log.to_vec();
             damaged[byte] ^= 1 << bit;
-            let refused = match open_with_log(directory.path(), &damaged) {
-                Ok(_) => false,
-                Err(error) => error.code() == "CORRUPT",
+            let engine = match open_with_log(directory.path(), &damaged) {
+                Ok(engine) => engine,
+                Err(error) => {
+                    wrong.push(format!("({byte}, {bit}): {error}"));
+                    continue;
+                }
             };
-            let untouched = fs::read(directory.path().join("nova.wal")).unwrap() == damaged;
-            if !(refused && untouched) {
-                undetected.push((byte, bit));
+            let found = state(&engine);
+            let lost = found != full;
+            if lost && operation.is_none_or(|operation| found != without[operation]) {
+                wrong.push(format!(
+                    "({byte}, {bit}): more is missing, or something new is there"
+                ));
+            }
+            // The log is kept as it is, or cut where the damage is, with a mark after it.
+            let after = fs::read(directory.path().join("nova.wal")).unwrap();
+            let kept = [0, MARK_FRAME_BYTES].into_iter().find_map(|marks| {
+                let kept = after.len().checked_sub(marks)?;
+                (kept <= damaged.len() && after[..kept] == damaged[..kept]).then_some(kept)
+            });
+            let Some(kept) = kept else {
+                wrong.push(format!("({byte}, {bit}): the log was changed"));
+                continue;
+            };
+            // What is missing is said, unless it was never synchronized.
+            let said = !engine.status().damaged_logs.is_empty();
+            if lost && !said && kept == damaged.len() {
+                wrong.push(format!(
+                    "({byte}, {bit}): writes are missing, and nothing says so"
+                ));
             }
         }
     }
 
-    assert!(
-        undetected.is_empty(),
-        "damage accepted or log altered at (byte, bit): {undetected:?}"
-    );
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }

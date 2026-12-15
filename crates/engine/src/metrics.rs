@@ -24,6 +24,8 @@ pub struct EngineMetrics {
     pub log_sync_seconds: Durations,
     /// Failed attempts to synchronize writes that were acknowledged before.
     pub log_sync_failures: Counter,
+    /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
+    pub log_bytes_cut: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time that each segment in memory waited until writing it to disk started. If that failed, the time
@@ -104,6 +106,26 @@ pub struct EngineStatus {
     /// Whether merging segments, or removing expired or deleted points from them,
     /// waits until the disk has more space.
     pub is_waiting_for_room: bool,
+    /// Logs in which writes can be missing, as a start found them. They stay here until someone deletes their files.
+    pub damaged_logs: Vec<DamagedLog>,
+}
+
+/// A log in which writes can be missing. A start keeps it as it is, with all of its intact writes, and goes on.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DamagedLog {
+    /// The name of the log.
+    pub log: String,
+    /// What is wrong.
+    pub reason: String,
+    /// When a start found it, in Unix milliseconds.
+    pub found_ms: i64,
+    /// How much of the log is damaged.
+    pub damaged_bytes: u64,
+    /// The intact writes and their points, which are all in the database.
+    pub writes: u64,
+    pub points: u64,
+    /// The size of the files that are kept for it.
+    pub kept_bytes: u64,
 }
 
 /// The errors in [`EngineStatus`].

@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
+  never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
+  `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
+  [What it does](docs/OPERATIONS.md#a-damaged-log)
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words.

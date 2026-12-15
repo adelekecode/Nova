@@ -1354,7 +1354,20 @@ fn a_database_is_not_opened_without_its_deletions() {
         target: nova_storage::StoredTarget::Series("cpu".into()),
     });
     nova_storage::store_deletions(directory.path(), &later).unwrap();
-    assert_eq!(open().err().unwrap().code(), "MISSING_LOG");
+    // The log of the deletion is missing. The start notes that, and new writes go to a later one.
+    let engine = open().unwrap();
+    assert_eq!(engine.shared.lock_log().number, number + 2);
+    let missing = engine.status().damaged_logs;
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        missing[0].log,
+        logs::path(directory.path(), number + 1)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    drop(engine);
     later.last_mut().unwrap().first_log = number;
     later.last_mut().unwrap().target = nova_storage::StoredTarget::Series("cpu{".into());
     nova_storage::store_deletions(directory.path(), &later).unwrap();

@@ -266,6 +266,22 @@ fn one_intact_copy_of_the_salt_is_enough() {
 }
 
 #[test]
+fn a_start_reads_an_unclear_log_as_salted_if_that_finds_writes() {
+    let mut log = salted_log(&[1, 2, 3]);
+    log[COPY_AT].fill(0xAA);
+    assert_eq!(recognize(&log), Start::Unclear(Some(SALT)));
+    let (_directory, path) = log_file(&log);
+    let report = inspect(&path, LogEnd::Open, UnclearStart::Either).unwrap();
+    assert_eq!((report.start, report.writes), (LogStart::Unclear, 3));
+    // Without writes in it, it's read in the earlier format, which finds none either.
+    let mut log = salted_log(&[]);
+    log[COPY_AT].fill(0xAA);
+    let (_directory, path) = log_file(&log);
+    let report = inspect(&path, LogEnd::Open, UnclearStart::Either).unwrap();
+    assert_eq!((report.start, report.writes), (LogStart::Unclear, 0));
+}
+
+#[test]
 fn without_the_salt_nothing_changes() {
     for value in [0x00, 0xAA] {
         for bytes in [

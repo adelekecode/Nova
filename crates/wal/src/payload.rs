@@ -18,7 +18,7 @@ pub const MOVED_MARKER: [u8; 2] = [0xFD, MARKER];
 /// Only in salted logs: how far the log was synchronized. It holds no points.
 pub const MARK_MARKER: [u8; 2] = [0xFA, MARKER];
 /// The length of the payload of a mark: the marker, its kind, a position, and a time.
-const MARK_BYTES: usize = 19;
+pub const MARK_BYTES: usize = 19;
 /// Kinds of marks. Later ones are from a newer version.
 const MORE_CAN_FOLLOW: u8 = 1;
 const LOG_IS_COMPLETE: u8 = 2;

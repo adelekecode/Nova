@@ -9,11 +9,14 @@ use std::{
 };
 
 use crate::{
-    DAMAGED_START, HEADER_BYTES, LogEnd, Mark, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
+    DAMAGED_START, HEADER_BYTES, LogEnd, Mark, UNFINISHED_IN_CLOSED_LOG, Wal, WalError, WalRecord,
     format::{Format, START_BYTES, Start, encode_start, field, random_salt, recognize},
     frames::{Frame, FrameReader, parse},
-    sync,
+    payload, sync,
 };
+
+/// The length of a mark in a log, with its header.
+const MARK_FRAME_BYTES: u64 = (HEADER_BYTES + payload::MARK_BYTES) as u64;
 
 /// What a log contains, and which parts of it are unreadable.
 #[derive(Debug, Default)]
@@ -35,6 +38,51 @@ pub struct LogReport {
     pub start: LogStart,
     /// The intact marks with their positions, in order. They say how far the log was synchronized.
     pub marks: Vec<(u64, Mark)>,
+    /// Whether it is a log with a checksum over each header. Only such logs have marks.
+    pub is_salted: bool,
+}
+
+impl LogReport {
+    /// Returns where the first part begins that isn't an intact frame, if there is one.
+    #[must_use]
+    pub fn first_damage(&self) -> Option<u64> {
+        let damage = self.damage.iter().map(|damage| damage.bytes.start);
+        damage
+            .chain(self.unfinished.as_ref().map(|bytes| bytes.start))
+            .min()
+    }
+
+    /// Returns the position before which everything was synchronized, as far as the log can tell. Its marks say so,
+    /// also those after damage, and the start of a log with marks was synchronized before the log got its name.
+    #[must_use]
+    pub fn known(&self) -> u64 {
+        let start = if self.is_salted {
+            START_BYTES as u64
+        } else {
+            0
+        };
+        let marks = self.marks.iter().map(|(_, mark)| mark.synced);
+        marks.fold(start, u64::max)
+    }
+
+    /// Returns whether the log ends with a mark that says it is complete. Nova writes one before a new log replaces
+    /// it.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.marks.last().is_some_and(|&(offset, mark)| {
+            mark.is_last && offset + MARK_FRAME_BYTES == self.len && self.first_damage().is_none()
+        })
+    }
+}
+
+/// An intact write, as [`read_for_start`] passes it on.
+pub struct IntactWrite<'a> {
+    /// Where its frame begins.
+    pub offset: u64,
+    /// Whether a part that isn't intact comes before it.
+    pub is_after_damage: bool,
+    pub records: Vec<WalRecord>,
+    bytes: &'a [u8],
 }
 
 /// Whether the start of a log says how to read the rest.
@@ -69,6 +117,9 @@ pub enum UnclearStart {
     AssumeEarlierFormat,
     /// It reads the log as a salted one. If the log has the other format, the result is wrong.
     AssumeCurrentFormat,
+    /// It reads the log as a salted one if the second copy of the salt is intact and makes intact writes of it, and
+    /// otherwise in the earlier format. A header that matches its salted checksum is never there by chance.
+    Either,
 }
 
 /// What a repair does with records that this version doesn't know.
@@ -106,7 +157,25 @@ pub struct LogRepair {
 /// Returns an error if the log cannot be read, if its contents were moved, or if its start is from a newer version.
 /// Damage and records from a newer version are part of the report, not an error.
 pub fn inspect(path: &Path, end: LogEnd, unclear: UnclearStart) -> Result<LogReport, WalError> {
-    Ok(examine(path, end, unclear)?.1)
+    Ok(examine(path, end, unclear, |_| Ok(()))?.1)
+}
+
+/// Reads a log at a start, without changing it, and passes each intact write to `apply`. Then reports what is in it.
+///
+/// # Errors
+///
+/// Returns the same errors as [`inspect`].
+pub fn read_for_start(
+    path: &Path,
+    end: LogEnd,
+    unclear: UnclearStart,
+    mut apply: impl FnMut(IntactWrite<'_>),
+) -> Result<LogReport, WalError> {
+    let report = examine(path, end, unclear, |write| {
+        apply(write);
+        Ok(())
+    });
+    Ok(report?.1)
 }
 
 /// Rewrites a damaged log with only its intact writes, keeping the original next to it.
@@ -120,7 +189,7 @@ pub fn inspect(path: &Path, end: LogEnd, unclear: UnclearStart) -> Result<LogRep
 /// [`WalError::UnclearStart`] if its format is unclear and must not be assumed, [`WalError::LostStart`] if nothing in it
 /// can be read, or another error if the log cannot be read, or the repaired log cannot be written.
 pub fn repair(path: &Path, end: LogEnd, options: RepairOptions) -> Result<LogRepair, WalError> {
-    let (reading, report) = examine(path, end, options.unclear)?;
+    let (reading, report) = examine(path, end, options.unclear, |_| Ok(()))?;
     match report.start {
         LogStart::Lost => return Err(WalError::LostStart),
         LogStart::Unclear if options.unclear == UnclearStart::Refuse => {
@@ -164,6 +233,7 @@ fn examine(
     path: &Path,
     end: LogEnd,
     unclear: UnclearStart,
+    keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
 ) -> Result<(Reading, LogReport), WalError> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -171,7 +241,20 @@ fn examine(
     let is_unclear = matches!(start, Start::Unclear(_));
     let (salt, has_damaged_start) = match (start, unclear) {
         (Start::Newer, _) => return Err(WalError::UnsupportedRecord),
-        (Start::Plain, _) | (Start::Unclear(_), UnclearStart::AssumeEarlierFormat) => (None, false),
+        (Start::Plain, _)
+        | (Start::Unclear(_), UnclearStart::AssumeEarlierFormat)
+        | (Start::Unclear(None), UnclearStart::Either) => (None, false),
+        (Start::Unclear(Some(salt)), UnclearStart::Either) => {
+            let salted = Reading {
+                format: Format::Salted(salt),
+                has_damaged_start: true,
+            };
+            if scan(path, end, salted, |_| Ok(()))?.writes > 0 {
+                (Some(salt), true)
+            } else {
+                (None, false)
+            }
+        }
         (Start::Salted(salt), _) => (Some(salt), false),
         (Start::Damaged(Some(salt)), _)
         | (Start::Unclear(Some(salt)), UnclearStart::AssumeCurrentFormat) => (Some(salt), true),
@@ -207,7 +290,7 @@ fn examine(
         format: salt.map_or(Format::Plain, Format::Salted),
         has_damaged_start,
     };
-    let mut report = scan(path, end, reading, |_| Ok(()))?;
+    let mut report = scan(path, end, reading, keep)?;
     if is_unclear {
         report.start = LogStart::Unclear;
     }
@@ -219,11 +302,14 @@ fn scan(
     path: &Path,
     end: LogEnd,
     reading: Reading,
-    mut keep: impl FnMut(&[u8]) -> io::Result<()>,
+    mut keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
 ) -> Result<LogReport, WalError> {
     let format = reading.format;
     let mut reader = FrameReader::new(File::open(path)?);
-    let mut report = LogReport::default();
+    let mut report = LogReport {
+        is_salted: matches!(format, Format::Salted(_)),
+        ..LogReport::default()
+    };
     if let Format::Salted(salt) = format {
         reader.skip_start(salt)?;
     }
@@ -241,10 +327,15 @@ fn scan(
         let remaining = window.len();
         let (skipped, error) = match parse(format, window, offset, damage.is_some()) {
             Frame::Complete { len, records } => {
-                keep(&window[..len])?;
                 report.damage.extend(damage.take());
                 report.writes += 1;
                 report.points += records.len() as u64;
+                keep(IntactWrite {
+                    offset,
+                    is_after_damage: !report.damage.is_empty(),
+                    records,
+                    bytes: &window[..len],
+                })?;
                 (len, None)
             }
             // Inside a damaged range, stray bytes can look like the start of a frame.
@@ -306,7 +397,8 @@ fn write_intact_writes(
         Format::Plain => 4,
         Format::Salted(_) => 0,
     };
-    scan(path, end, reading, |frame| {
+    scan(path, end, reading, |write| {
+        let frame = write.bytes;
         let [len, checksum] = [position, position + 4].map(|position| field(frame, position));
         output.write_all(&Format::Salted(salt).header(len, checksum))?;
         output.write_all(&frame[HEADER_BYTES..])

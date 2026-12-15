@@ -59,16 +59,34 @@ fn damaged_database() -> TempDir {
 }
 
 #[test]
+fn a_damaged_database_starts_by_itself() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let wal_path = directory.path().join("nova.wal");
+    let damaged = fs::read(&wal_path).unwrap();
+    let mut server = ServerProcess::spawn(directory.path());
+    server.wait_until_ready();
+    server.kill();
+    // Every intact write is there, and the log is kept as it is.
+    assert_eq!(fs::read(&wal_path).unwrap(), damaged);
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_eq!(
+        engine
+            .range(&"cpu".parse::<SeriesKey>().unwrap(), 0, 400)
+            .unwrap(),
+        vec![Point::new(100, 1.5), Point::new(300, 1.5)]
+    );
+    let damaged_logs = engine.status().damaged_logs;
+    assert_eq!(damaged_logs.len(), 1);
+    assert_eq!((damaged_logs[0].writes, damaged_logs[0].points), (2, 2));
+}
+
+#[test]
 fn damaged_database_can_be_checked_repaired_and_started() {
     let _alone = run_alone();
     let directory = damaged_database();
     let wal_path = directory.path().join("nova.wal");
     let damaged = fs::read(&wal_path).unwrap();
-
-    let refused = run(directory.path(), &["--listen", "127.0.0.1:0"]);
-    assert_eq!(refused.status.code(), Some(1));
-    let message = String::from_utf8(refused.stderr).unwrap();
-    assert!(message.contains("nova-server repair"), "{message}");
 
     let check = run(directory.path(), &["repair"]);
     let output = String::from_utf8(check.stdout).unwrap();

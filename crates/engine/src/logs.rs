@@ -8,7 +8,7 @@ use std::{
 
 use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError};
 
-use crate::EngineError;
+use crate::{EngineError, recovery};
 
 /// Log 0 keeps the name it had when there was only one log.
 const FIRST_LOG_NAME: &str = "nova.wal";
@@ -66,27 +66,21 @@ pub fn total_bytes(directory: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Returns the logs from `first_log` on, in order. Only a new database has none.
+/// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are
+/// there. Writes in them are lost. Only a new database has no logs at all.
 ///
 /// # Errors
 ///
-/// Returns [`EngineError::MissingLog`] if there is a gap, since writes were then lost.
-pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineError> {
+/// Returns an error if the directory can't be read.
+pub fn live(directory: &Path, first_log: u64) -> Result<(Vec<LiveLog>, Vec<u64>), EngineError> {
     let numbers = list(directory).map_err(WalError::from)?;
     let live: Vec<_> = numbers
         .into_iter()
         .filter(|&number| number >= first_log)
         .collect();
-    if live.is_empty() && first_log == 0 {
-        return Ok(Vec::new());
-    }
-    for (expected, number) in (first_log..).zip(live.iter().map(Some).chain([None])) {
-        match number {
-            Some(&number) if number == expected => {}
-            None if expected > first_log => break,
-            _ => return Err(EngineError::MissingLog(path(directory, expected))),
-        }
-    }
+    let last = live.last().copied().unwrap_or(first_log);
+    let missing = (first_log..last).filter(|number| live.binary_search(number).is_err());
+    let missing = missing.collect();
 
     // A log is replaced only after all of its writes are durable. If that is interrupted once the new log exists, it
     // has no writes, though, and the old one can get more after that.
@@ -103,7 +97,7 @@ pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineErro
         logs.push(LiveLog { number, path, end });
     }
     logs.reverse();
-    Ok(logs)
+    Ok((logs, missing))
 }
 
 /// Removes every log before `first_log`, whose contents are in segments.
@@ -139,6 +133,10 @@ pub fn remove_unfinished(directory: &Path) -> Result<(), WalError> {
 /// versions of Nova from taking the directory for an empty database.
 pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
     let path = path(directory, number);
+    // A start kept it because writes are missing. It stays until someone deletes it.
+    if recovery::has_note(&path) && !matches!(Wal::is_moved(&path), Ok(true)) {
+        recovery::rename_kept(&path)?;
+    }
     if number > 0 {
         return match fs::remove_file(path) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
@@ -192,7 +190,8 @@ mod tests {
             for (number, bytes) in (0..).zip(contents) {
                 fs::write(path(directory.path(), number), bytes).unwrap();
             }
-            let logs = live(directory.path(), 0).unwrap();
+            let (logs, missing) = live(directory.path(), 0).unwrap();
+            assert_eq!(missing, []);
             logs.iter().map(|log| log.end).collect()
         };
         assert!(ends(&[]).is_empty());
@@ -202,16 +201,24 @@ mod tests {
     }
 
     #[test]
-    fn gaps_are_errors_and_old_logs_are_removed() {
+    fn gaps_are_found_and_old_logs_are_removed() {
         let directory = tempdir().unwrap();
         let log = |number| path(directory.path(), number);
         for number in [0, 1, 2, 4] {
             fs::write(log(number), b"x").unwrap();
         }
-        let missing = live(directory.path(), 1).err().unwrap();
-        assert_eq!(missing.code(), "MISSING_LOG");
-        assert!(live(directory.path(), 5).is_err());
-        assert_eq!(live(directory.path(), 4).unwrap().len(), 1);
+        let numbers = |first| {
+            let (logs, missing) = live(directory.path(), first).unwrap();
+            (
+                logs.iter().map(|log| log.number).collect::<Vec<_>>(),
+                missing,
+            )
+        };
+        assert_eq!(numbers(1), (vec![1, 2, 4], vec![3]));
+        assert_eq!(numbers(0), (vec![0, 1, 2, 4], vec![3]));
+        // Nothing tells whether later ones are missing.
+        assert_eq!(numbers(5), (vec![], vec![]));
+        assert_eq!(numbers(4), (vec![4], vec![]));
 
         for _ in 0..2 {
             remove_before(directory.path(), 4).unwrap();

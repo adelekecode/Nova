@@ -23,8 +23,8 @@ use thiserror::Error;
 use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
 pub use repair::{
-    DamagedRange, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart, UnknownRecords,
-    inspect, repair,
+    DamagedRange, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
+    UnknownRecords, inspect, read_for_start, repair,
 };
 
 const MAGIC: [u8; 4] = *b"NVW1";
@@ -45,6 +45,8 @@ pub struct Wal {
     synced: Arc<Synced>,
     /// The position in the last mark.
     marked: u64,
+    /// See [`Wal::refuse_writes`].
+    is_kept: bool,
 }
 
 /// How far a log was synchronized. It is shared with its [`LogSync`].
@@ -171,6 +173,16 @@ impl WalFrame {
         payload::decode(&self.0[HEADER_BYTES..])
     }
 
+    /// Returns a frame with any payload, as a newer version could write it. Only tests need this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload is too long.
+    #[cfg(feature = "earlier-format")]
+    pub fn with_payload(payload: &[u8]) -> Result<Self, WalError> {
+        Self::new(payload)
+    }
+
     fn new(payload: &[u8]) -> Result<Self, WalError> {
         // A single record always fits, so only a batch can exceed the limit.
         let payload_len = u32::try_from(payload.len())
@@ -291,6 +303,7 @@ impl Wal {
                 has_failed: AtomicBool::new(false),
             }),
             marked: synced,
+            is_kept: false,
         }
     }
 
@@ -324,11 +337,17 @@ impl Wal {
         Ok(Self::with(file, Format::Salted(salt), START_BYTES as u64))
     }
 
-    /// Returns whether writes can be added. An earlier version of Nova wrote the log if not, and a new one has to be
-    /// created for them.
+    /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
+    /// it is, and a new one has to be created for them.
     #[must_use]
     pub const fn takes_writes(&self) -> bool {
-        matches!(self.format, Format::Salted(_))
+        matches!(self.format, Format::Salted(_)) && !self.is_kept
+    }
+
+    /// Makes sure that nothing is added to the log anymore, not even a mark. A start does this with a damaged log that
+    /// it keeps as it is.
+    pub const fn refuse_writes(&mut self) {
+        self.is_kept = true;
     }
 
     /// Returns the length of the file in bytes. A log without writes has some already.
@@ -487,7 +506,7 @@ impl Wal {
         sync: bool,
     ) -> Result<(), WalError> {
         if !self.takes_writes() {
-            let error = "nothing can be added to a log of an earlier version";
+            let error = "nothing can be added to a log of an earlier version, or to a damaged one";
             return Err(io::Error::new(io::ErrorKind::Unsupported, error).into());
         }
         let mut bytes = Vec::new();
@@ -778,6 +797,15 @@ fn file_len(path: &Path) -> io::Result<Option<u64>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Cuts a log at `len`, and makes that durable. A start does this when what follows was never synchronized.
+///
+/// # Errors
+///
+/// Returns an error if the log can't be cut.
+pub fn cut(path: &Path, len: u64) -> Result<(), WalError> {
+    repair_tail(path, len)
 }
 
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
