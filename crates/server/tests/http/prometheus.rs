@@ -78,11 +78,12 @@ async fn samples_are_stored_and_found() {
     let found = server.query("up{} 0 9").await.json();
     let found = found["series"].as_array().unwrap();
     assert_eq!(found.len(), 2, "{found:?}");
-    assert_eq!(found[0]["labels"], super::json!({"job": "db"}));
-    assert_eq!(found[0]["points"], super::json!([[1, 5]]));
+    // Series come in the order of their keys, in which `instance` is before `job`.
     let labels = super::json!({"instance": "a:9100", "job": "node"});
-    assert_eq!(found[1]["labels"], labels);
-    assert_eq!(found[1]["points"], super::json!([[1, 0], [2, 1]]));
+    assert_eq!(found[0]["labels"], labels);
+    assert_eq!(found[0]["points"], super::json!([[1, 0], [2, 1]]));
+    assert_eq!(found[1]["labels"], super::json!({"job": "db"}));
+    assert_eq!(found[1]["points"], super::json!([[1, 5]]));
 
     // Once a minute, there are only descriptions.
     let descriptions = field(3, &field(2, b"up"));

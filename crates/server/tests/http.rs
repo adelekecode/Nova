@@ -413,7 +413,7 @@ async fn paths_and_methods_are_checked() {
         "/v1",
         "/v1/write/",
         "/v1/Write",
-        "/prometheus/api/v1/write",
+        "/prometheus/api/v1/read",
     ] {
         let answer = client.post(path, "", "cpu 1 2").await;
         assert_eq!(
