@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use crc32fast::Hasher;
 
 use crate::{
-    DAMAGED_START, HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, WalError, WalRecord,
+    DAMAGED_START, HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, Mark, WalError, WalRecord,
     format::{Format, MAX_PLAIN_PAYLOAD_BYTES, START_BYTES, Start, header_checksum, recognize},
     payload,
 };
@@ -17,6 +17,8 @@ const READ_BYTES: u64 = 64 * 1024;
 pub enum Frame {
     /// An intact frame of `len` bytes.
     Complete { len: usize, records: Vec<WalRecord> },
+    /// An intact mark of `len` bytes, which says how far the log was synchronized. Only salted logs have them.
+    Mark { len: usize, mark: Mark },
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
     /// A frame of `len` bytes that only a newer version can read. Only salted logs have them.
@@ -131,6 +133,13 @@ fn parse_salted(window: &[u8], salt: u32) -> Frame {
     if crc32fast::hash(contents) != payload_checksum {
         let error = WalError::Corrupt("checksum mismatch");
         return Frame::Damaged { len, error };
+    }
+    if payload::is_mark(contents) {
+        return match payload::decode_mark(contents) {
+            Ok(mark) => Frame::Mark { len, mark },
+            Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
+            Err(error) => Frame::Damaged { len, error },
+        };
     }
     match payload::decode(contents) {
         Ok(records) => Frame::Complete { len, records },

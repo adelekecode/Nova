@@ -128,10 +128,14 @@ fn the_bytes_of_a_salted_log_are_fixed() {
     let batch = [single.clone(), record("mem", -1, -0.0)];
     let labeled = record(r#"cpu{a="1",host="x"}"#, 100, 1.5);
 
+    // Without a sync in between, so that no marks are among them.
     let mut wal = Wal::open(&path).unwrap();
-    wal.append(&single.series, &single.point).unwrap();
-    wal.append_batch(&batch).unwrap();
-    wal.append(&labeled.series, &labeled.point).unwrap();
+    let frames = [
+        WalFrame::record(&single.series, &single.point).unwrap(),
+        WalFrame::batch(&batch).unwrap(),
+        WalFrame::record(&labeled.series, &labeled.point).unwrap(),
+    ];
+    wal.write_frames(&frames).unwrap();
     let written = [
         &start_with(&COPY)[..],
         SINGLE_POINT,

@@ -28,7 +28,10 @@ use std::os::fd::AsRawFd;
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
 use nova_index::Matcher;
-use nova_storage::sync::watch::{Synced, Watch, watch};
+use nova_storage::{
+    LogEnd, UnclearStart, inspect,
+    sync::watch::{Synced, Watch, watch},
+};
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
@@ -819,7 +822,8 @@ impl Test {
     /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
     fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
         let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect, Space::Plenty);
-        let result = self.open(&disk).and_then(|engine| {
+        let result = check_marks(&disk.database()).and_then(|()| self.open(&disk));
+        let result = result.and_then(|engine| {
             let seen = look(&engine);
             let Progress { confirmed, started } = image.progress;
             let found = (confirmed..=started).find(|&steps| self.expected[steps] == seen);
@@ -884,6 +888,36 @@ impl Test {
         let (problems, images, _) = results.into_inner().unwrap();
         (problems, images)
     }
+}
+
+/// Checks that every mark that is left in a log is true: everything before the position that it names is intact.
+fn check_marks(database: &Path) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(database) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "wal") {
+            continue;
+        }
+        // Whether the rest is as it should be is up to a start.
+        let Ok(report) = inspect(&path, LogEnd::Open, UnclearStart::Refuse) else {
+            continue;
+        };
+        let unfinished = report.unfinished.clone().into_iter();
+        let damage = report.damage.iter().map(|damage| damage.bytes.clone());
+        let first = damage.chain(unfinished).map(|bytes| bytes.start).min();
+        for (offset, mark) in &report.marks {
+            if mark.synced > *offset || first.is_some_and(|first| first < mark.synced) {
+                let name = path.file_name().unwrap().to_string_lossy();
+                return Err(format!(
+                    "{name} has a mark at {offset} for {}, but is damaged from {first:?}",
+                    mark.synced
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

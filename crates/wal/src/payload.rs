@@ -3,7 +3,7 @@
 
 use nova_types::{InvalidSeries, LabelSet, MetricName, Point, SeriesKey};
 
-use crate::{WalError, WalRecord, format::START_MARKER};
+use crate::{Mark, WalError, WalRecord, format::START_MARKER};
 
 // A payload that starts with a marker holds a batch. Any other payload is a single point and
 // starts with the length of its metric name, which is far lower than the markers. Every value with
@@ -15,6 +15,13 @@ const LABELED_BATCH_MARKER: [u8; 2] = [0xFE, MARKER];
 const LONG_BATCH_MARKER: [u8; 2] = [0xFC, MARKER];
 /// The whole payload of a log whose contents moved elsewhere.
 pub const MOVED_MARKER: [u8; 2] = [0xFD, MARKER];
+/// Only in salted logs: how far the log was synchronized. It holds no points.
+pub const MARK_MARKER: [u8; 2] = [0xFA, MARKER];
+/// The length of the payload of a mark: the marker, its kind, a position, and a time.
+const MARK_BYTES: usize = 19;
+/// Kinds of marks. Later ones are from a newer version.
+const MORE_CAN_FOLLOW: u8 = 1;
+const LOG_IS_COMPLETE: u8 = 2;
 
 const ENDS_EARLY: WalError = WalError::Corrupt("payload too short");
 const MISPLACED_MARKER: WalError = WalError::Corrupt("a marker where Nova never writes it");
@@ -125,6 +132,47 @@ fn encode_record(
     Ok(())
 }
 
+/// Encodes a mark.
+pub fn encode_mark(mark: Mark) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(MARK_BYTES);
+    payload.extend_from_slice(&MARK_MARKER);
+    payload.push(if mark.is_last {
+        LOG_IS_COMPLETE
+    } else {
+        MORE_CAN_FOLLOW
+    });
+    payload.extend_from_slice(&mark.synced.to_le_bytes());
+    payload.extend_from_slice(&mark.time_ms.to_le_bytes());
+    payload
+}
+
+/// Returns whether a payload of a salted log is a mark. It is decoded with [`decode_mark`] then.
+pub fn is_mark(payload: &[u8]) -> bool {
+    payload.starts_with(&MARK_MARKER)
+}
+
+/// Decodes a mark. A kind that this version doesn't know is from a newer one.
+pub fn decode_mark(payload: &[u8]) -> Result<Mark, WalError> {
+    let mut rest = payload.get(MARK_MARKER.len()..).ok_or(ENDS_EARLY)?;
+    let [kind] = take_array(&mut rest)?;
+    let is_last = match kind {
+        MORE_CAN_FOLLOW => false,
+        LOG_IS_COMPLETE => true,
+        0 => return Err(WalError::Corrupt("invalid kind of mark")),
+        _ => return Err(WalError::UnsupportedRecord),
+    };
+    let synced = u64::from_le_bytes(take_array(&mut rest)?);
+    let time_ms = i64::from_le_bytes(take_array(&mut rest)?);
+    if !rest.is_empty() {
+        return Err(WalError::Corrupt("invalid payload length"));
+    }
+    Ok(Mark {
+        synced,
+        time_ms,
+        is_last,
+    })
+}
+
 /// Returns how many bytes of a batch one point of a series takes at most.
 ///
 /// Every length counts as two bytes, because another series in the batch can have a long label.
@@ -158,7 +206,7 @@ fn decode_with(payload: &[u8], new_key: NewKey) -> Result<Vec<WalRecord>, WalErr
                 BATCH_MARKER => Labels::None,
                 LABELED_BATCH_MARKER => Labels::Short,
                 LONG_BATCH_MARKER => Labels::Long,
-                MOVED_MARKER | START_MARKER => return Err(MISPLACED_MARKER),
+                MOVED_MARKER | START_MARKER | MARK_MARKER => return Err(MISPLACED_MARKER),
                 _ => return Err(WalError::UnsupportedRecord),
             };
             rest = batch;
@@ -181,6 +229,7 @@ pub fn is_newer(payload: &[u8]) -> bool {
         LONG_BATCH_MARKER,
         MOVED_MARKER,
         START_MARKER,
+        MARK_MARKER,
     ];
     payload
         .first_chunk::<2>()

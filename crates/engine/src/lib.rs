@@ -651,10 +651,10 @@ impl Engine {
         };
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().limit_series(limits.series);
-        if durability == Durability::Unsafe {
-            let syncer = durability::start_syncer(Arc::clone(&engine.shared));
-            engine.syncer = Some(syncer.map_err(WalError::from)?);
-        }
+        engine.shared.sync_after_start();
+        let is_unsafe = durability == Durability::Unsafe;
+        let syncer = durability::start_syncer(Arc::clone(&engine.shared), is_unsafe);
+        engine.syncer = Some(syncer.map_err(WalError::from)?);
         Ok(engine)
     }
 
@@ -1285,6 +1285,8 @@ impl Drop for Engine {
             // A panic there was already reported, and the logs still have everything.
             let _ = thread.map(JoinHandle::join);
         }
+        // So that a start knows how far the log was synchronized. Without it, a start is only more careful.
+        self.shared.mark_log(&mut self.shared.lock_log());
     }
 }
 
@@ -1354,6 +1356,7 @@ impl Shared {
             return Ok(());
         }
         let started = Instant::now();
+        let before = log.wal.bytes();
         let is_unsafe = self.durability == Durability::Unsafe;
         let mut append = || {
             #[cfg(test)]
@@ -1377,11 +1380,12 @@ impl Shared {
             }
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
-            let bytes: usize = frames.iter().map(WalFrame::size).sum();
-            metrics.log_bytes.add(bytes as u64);
-            log.bytes += bytes as u64;
+            // A mark in front of the frames counts too.
+            let bytes = log.wal.bytes() - before;
+            metrics.log_bytes.add(bytes);
+            log.bytes += bytes;
             if let Some(disk) = &self.disk {
-                disk.add_written(bytes as u64);
+                disk.add_written(bytes);
             }
             self.lock_failures().log = None;
         }
@@ -1417,6 +1421,11 @@ impl Shared {
     /// Does the same as [`Shared::replace_log`], and returns why it failed.
     fn try_replace_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let number = log.number + 1;
+        // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
+        if !log.is_suspect {
+            log.wal.end()?;
+            self.add_unsynced(Instant::now());
+        }
         self.sync_contents(log)?;
         let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
         self.reach(Stage::LogCreated)?;

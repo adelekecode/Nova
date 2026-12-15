@@ -8,6 +8,9 @@ use std::{fs, path::Path};
 use nova_engine::{Engine, EngineError, EngineLimits, MemoryLimits};
 use nova_types::{Point, SeriesKey};
 use nova_wal::to_earlier_format;
+
+/// The length of a mark in a log, with its header.
+const MARK_FRAME_BYTES: usize = 12 + 19;
 use tempfile::tempdir;
 
 /// Bytes of a log without writes. Only a complete one gets its name, so no crash leaves less.
@@ -110,7 +113,13 @@ fn check_cuts(start: usize, log: &[u8], checkpoints: &[(usize, State)], goes_on:
         assert_eq!(&state(&engine), expected, "cut at {cut}");
         let active = fs::read(engine.wal_path()).unwrap();
         if goes_on {
-            assert_eq!(active, log[..*complete_len], "cut at {cut}");
+            // A start notes in a mark that what it found is synchronized.
+            let (found, marked) = active.split_at(*complete_len);
+            assert_eq!(found, &log[..*complete_len], "cut at {cut}");
+            assert!(
+                [0, MARK_FRAME_BYTES].contains(&marked.len()),
+                "cut at {cut}"
+            );
         } else {
             assert_eq!(active.len(), EMPTY, "cut at {cut}");
         }

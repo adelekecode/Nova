@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    DAMAGED_START, HEADER_BYTES, LogEnd, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
+    DAMAGED_START, HEADER_BYTES, LogEnd, Mark, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
     format::{Format, START_BYTES, Start, encode_start, field, random_salt, recognize},
     frames::{Frame, FrameReader, parse},
     sync,
@@ -33,6 +33,8 @@ pub struct LogReport {
     pub unknown: Vec<Range<u64>>,
     /// Whether the start of the log says how to read the rest.
     pub start: LogStart,
+    /// The intact marks with their positions, in order. They say how far the log was synchronized.
+    pub marks: Vec<(u64, Mark)>,
 }
 
 /// Whether the start of a log says how to read the rest.
@@ -258,6 +260,12 @@ fn scan(
                     Format::Salted(_) => remaining,
                 };
                 (skipped, Some(UNFINISHED_IN_CLOSED_LOG))
+            }
+            // A repaired log has other positions, so its marks would be wrong there.
+            Frame::Mark { len, mark } => {
+                report.damage.extend(damage.take());
+                report.marks.push((offset, mark));
+                (len, None)
             }
             Frame::Unknown { len } => {
                 report.damage.extend(damage.take());

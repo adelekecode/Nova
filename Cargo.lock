@@ -710,6 +710,7 @@ dependencies = [
  "nova-protocol",
  "nova-query",
  "nova-types",
+ "nova-wal",
  "serde",
  "serde_json",
  "sha2",
