@@ -21,7 +21,7 @@ use crate::{
     format::{self, ByteReader, HEADER_BYTES},
 };
 
-const FILE_NAME: &str = "DELETIONS";
+pub const FILE_NAME: &str = "DELETIONS";
 const MAGIC: [u8; 4] = *b"NVDL";
 const VERSION: u32 = 1;
 /// Longest file that is read, which bounds the memory that this can use.
@@ -121,7 +121,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Vec<StoredDeletion>, StorageError
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to hold deletions"))?;
-    format::check_header(path, *header, MAGIC, VERSION)?;
+    format::check_header(path, *header, MAGIC, &[VERSION])?;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to hold deletions"))?;

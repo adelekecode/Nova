@@ -20,7 +20,7 @@ use crate::{
     Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
-        tests::{hook, limits},
+        tests::{damage_block, hook, limits},
     },
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
@@ -668,9 +668,7 @@ fn damage_only_delays_the_removal_of_its_own_segment() {
     }
     wait_until("two segments", || engine.disk_segment_count() == 2);
     let damaged = engine.shared.read_memory().disk()[0].path().to_owned();
-    let mut bytes = fs::read(&damaged).unwrap();
-    bytes[14] ^= 1;
-    fs::write(&damaged, bytes).unwrap();
+    damage_block(&damaged, 0);
 
     // Both are overdue and have a point to keep, but only one can be written again.
     for series in ["a", "b"] {

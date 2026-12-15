@@ -20,6 +20,8 @@ Nova has not had a release yet.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - Settings that count bytes can have a unit, such as `1GiB`, and paths can start with `~/`.
   [What they mean](docs/OPERATIONS.md#configuration-file)
+- **Points can be written and queried over HTTP**, with `curl` or any other program. `http_listen` sets an address for it.
+  It is off by default. [How to use it](docs/HTTP.md)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
@@ -80,6 +82,12 @@ Nova has not had a release yet.
   `/status`. It is off by default.
 - Limits on queries, set with `max_concurrent_queries`, `max_query_series`, `max_query_scanned_points`,
   `max_query_result_points`, `max_query_memory_bytes`, and `query_timeout_ms`.
+- **More queries run at once on servers with more cores.** The default for `max_concurrent_queries` was 4. Now it is one
+  less than the number of cores, but at least 4, and not more than can share a quarter of the memory. A number that you set
+  still counts. [How it is chosen](docs/OPERATIONS.md#queries-at-once)
+- **A machine or container with 1 GiB of memory needs no settings.** On Linux, `max_memory_bytes` is at most a third of
+  the memory and `max_query_memory_bytes` at most a sixteenth, unless they are set. The defaults of 2 GiB and 256 MiB are
+  never raised. [Details](docs/OPERATIONS.md#queries-at-once)
 - Limits on the number of series, set with `max_series`, `max_series_per_metric`, and
   `max_values_per_label`.
 - `INFO` reports the number of series and segments, and memory use.
@@ -90,6 +98,13 @@ Nova has not had a release yet.
 - Numbers with a few decimal places, such as 42.7, and counters take less space on disk. Points of sensors and
   prices need about half to a quarter of what they did. Earlier builds still open the database, but **can't read
   such points**. If you may want to go back, copy the data directory before you upgrade.
+- Segment files have a new format. It stores each name and label once per file, which makes files with many series or few
+  points much smaller, and queries for `SUM`, `AVG`, and `LAST 1` read far fewer points. Existing files stay
+  readable and are converted when they are merged. Earlier builds refuse to open the database soon after the upgrade,
+  and at once after `nova-server repair --apply`.
+  **If you may want to go back, copy the data directory before you upgrade.** The last digits of `SUM` and `AVG` can
+  change when points move to disk or files are merged. Stored points never change.
+  [How much](docs/COMMANDS.md#queries)
 - Small segment files are merged into larger ones in the background, which keeps their number, and the
   memory for their indexes, small.
 - `max_segment_points` and `max_segment_bytes` set how much is kept in memory before it is moved.
@@ -159,6 +174,8 @@ Nova has not had a release yet.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
   less. Clients wait if there are more.
 - `/status`, two metrics, and the log say when memory is short, or when most series exist that the limits allow.
+- Every problem in `/status` and most in the log name a page that says whether data is at risk and what to do.
+  [All of them](docs/guides/problems/README.md)
   [How to watch this](docs/OPERATIONS.md#monitoring)
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.
@@ -171,6 +188,10 @@ Nova has not had a release yet.
   the server was killed could be lost in the same way.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
+- After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could
+  happen with nearly full memory, if expired or deleted data had made the room on the disk.
+- Writes that create series were refused with `MEMORY_LIMIT` if there was room for their points, but not for the new series
+  as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log

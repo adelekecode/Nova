@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
@@ -49,6 +50,19 @@ impl SegmentStore {
     /// Returns an error if the manifest is damaged, or is missing although there are segments, or
     /// if any live segment is missing, unreadable, or has a damaged index.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        Self::open_sharing(directory, Arc::new)
+    }
+
+    /// Like [`SegmentStore::open`], but segments keep what `share` returns for each of their keys. Without this,
+    /// a series that is in many segments takes up the memory for its key in each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentStore::open`]. `share` can have been called by then.
+    pub fn open_sharing(
+        directory: impl Into<PathBuf>,
+        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Result<Self, StorageError> {
         let directory = directory.into();
         fs::create_dir_all(&directory)
             .and_then(|()| sync::parent(&directory))
@@ -76,7 +90,7 @@ impl SegmentStore {
         let segments = manifest
             .segments
             .iter()
-            .map(|&number| open_live(segment_path(&directory, number)))
+            .map(|&number| open_live(segment_path(&directory, number), &mut share))
             .collect::<Result<_, _>>()?;
         let next_number = manifest
             .segments
@@ -130,6 +144,12 @@ impl SegmentStore {
     #[must_use]
     pub fn segments(&self) -> &[Arc<Segment>] {
         &self.segments
+    }
+
+    /// Returns the numbers of the live segments, in the same order. The names of their files have them.
+    #[must_use]
+    pub fn numbers(&self) -> &[u64] {
+        &self.manifest.segments
     }
 
     /// Returns the number of the first log that has to be replayed. Everything in the logs before
@@ -402,7 +422,7 @@ impl SegmentStore {
 #[must_use]
 pub fn segment_number(segment: &Segment) -> Option<u64> {
     let name = segment.path().file_name()?.to_str()?;
-    parse_number(name.strip_suffix(SEGMENT_SUFFIX)?)
+    parse_segment_name(name)
 }
 
 /// A file named like a segment, whether or not it is live.
@@ -421,10 +441,7 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let complete = name.strip_suffix(TEMPORARY_SUFFIX);
-        let number = complete
-            .unwrap_or(name)
-            .strip_suffix(SEGMENT_SUFFIX)
-            .and_then(parse_number);
+        let number = parse_segment_name(complete.unwrap_or(name));
         if let Some(number) = number {
             files.push(SegmentFile {
                 path: entry.path(),
@@ -460,8 +477,11 @@ pub fn live_paths(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
     Ok(paths.collect())
 }
 
-pub fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
-    match Segment::open(&path) {
+pub fn open_live(
+    path: PathBuf,
+    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+) -> Result<Arc<Segment>, StorageError> {
+    match Segment::open_sharing(path.clone(), share) {
         Ok(segment) => Ok(Arc::new(segment)),
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
             Err(StorageError::MissingSegment(path))
@@ -471,11 +491,16 @@ pub fn open_live(path: PathBuf) -> Result<Arc<Segment>, StorageError> {
 }
 
 fn segment_path(directory: &Path, number: u64) -> PathBuf {
-    directory.join(format!("{number:0NUMBER_DIGITS$}{SEGMENT_SUFFIX}"))
+    directory.join(segment_name(number))
 }
 
-/// Parses exactly what [`segment_path`] produces, so that one number never has two names.
-fn parse_number(digits: &str) -> Option<u64> {
+pub fn segment_name(number: u64) -> String {
+    format!("{number:0NUMBER_DIGITS$}{SEGMENT_SUFFIX}")
+}
+
+/// Parses exactly what [`segment_name`] returns, so that one number never has two names.
+pub fn parse_segment_name(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(SEGMENT_SUFFIX)?;
     if digits.len() != NUMBER_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

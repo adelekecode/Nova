@@ -1,5 +1,6 @@
 import { Fragment, useState, type CSSProperties, type ReactNode } from "react";
 import { bytes, count } from "../lib/format.ts";
+import { WritesChart } from "../landing/benchmarks.tsx";
 import { useWidth } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
 import { Meter, Segments } from "../ui/basics.tsx";
@@ -328,6 +329,8 @@ function Space() {
   );
 }
 
+const Writes = () => <Frame caption="Writes per second with one point each. Every one is on disk before it is answered."><WritesChart /></Frame>;
+
 export const FIGURES: Record<string, () => ReactNode> = {
   notebook: Notebook,
   name: Name,
@@ -337,4 +340,5 @@ export const FIGURES: Record<string, () => ReactNode> = {
   counter: Counter,
   series: Cardinality,
   space: Space,
+  writes: Writes,
 };

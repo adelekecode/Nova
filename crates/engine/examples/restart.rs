@@ -112,20 +112,12 @@ fn fill(
 }
 
 fn open(directory: &Path) -> Result<(), Box<dyn Error>> {
-    let store = measure("read the segments", || {
-        SegmentStore::open(directory.join("segments"))
+    let mut index = SeriesIndex::new(IndexLimits::NONE);
+    let store = measure("read the segments and create their index", || {
+        SegmentStore::open_sharing(directory.join("segments"), |key| index.share(key))
     })?;
     let segments = store.segments();
     let entries: usize = segments.iter().map(|segment| segment.series().len()).sum();
-    let mut index = SeriesIndex::new(IndexLimits::NONE);
-    measure("create their index", || {
-        for segment in segments {
-            for series in segment.series() {
-                index.get_or_create(series.key())?;
-            }
-        }
-        Ok::<_, nova_index::IndexError>(())
-    })?;
 
     // Keeping all records would take more memory than a start does, so this reads the logs twice.
     let logs = logs(directory)?;

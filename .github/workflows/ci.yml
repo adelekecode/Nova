@@ -16,6 +16,8 @@ jobs:
   test:
     name: Format, lint, and test
     runs-on: ubuntu-latest
+    # A test that hangs would otherwise be noticed after six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -24,9 +26,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
+      # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
+      - name: Check that the engine doesn't use PromQL
+        run: |
+          tree=$(cargo tree --locked --package nova-engine --all-features --edges all --prefix none)
+          ! grep nova-promql <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # Nobody else builds this, but it has to stay possible.
+      - name: Build without HTTP
+        run: cargo clippy -p nova-server --all-targets --no-default-features -- -D warnings
+      - name: Use HTTP with curl, as the documentation does
+        run: |
+          cargo build -p nova-server
+          target/debug/nova-server --listen 127.0.0.1:7422 --http-listen 127.0.0.1:7424 \
+            --data-dir "$RUNNER_TEMP/nova-http" --no-banner &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 20 --retry-connrefused --retry-delay 1 --fail --silent --show-error http://127.0.0.1:7424/ready
+          curl --fail-with-body --silent --show-error http://127.0.0.1:7424/v1/write --data-binary '
+          cpu.usage{host="web-01"} 1700000000000 42.5
+          cpu.usage{host="web-02"} 1700000000000 17'
+          answer=$(curl --fail-with-body --silent --show-error --get http://127.0.0.1:7424/v1/query \
+            --data-urlencode 'q=cpu.usage{host=~"web-.*"} 0 1800000000000 LAST 1')
+          echo "$answer"
+          test "$(jq -c '[.series[].points[0][1]]' <<< "$answer")" = '[42.5,17]'
       - name: Test on a full disk
         run: |
           mkdir "$RUNNER_TEMP/small-disk"
@@ -40,6 +65,10 @@ jobs:
         run: |
           pip install -r clients/python/requirements.txt ./clients/python/package
           python examples/run_all.py
+      - name: Follow the guides
+        run: |
+          sudo apt-get update && sudo apt-get install --yes redis-tools
+          python scripts/follow_guides.py target/debug
       # The fuzz targets are a workspace of their own. They only run each week, but have to fit the
       # code they test at all times. Checking them doesn't need a nightly compiler.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
@@ -63,6 +92,8 @@ jobs:
   macos:
     name: Test on macOS
     runs-on: macos-latest
+    # A test that hangs would otherwise be noticed after six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -94,6 +125,8 @@ jobs:
   coverage:
     name: Coverage report
     runs-on: ubuntu-latest
+    # A test that hangs would otherwise be noticed after six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -123,14 +156,19 @@ jobs:
         run: |
           check() {
             awk -F: -v path="$1" -v least="$2" '
-              /^SF:/ { counts = index($2, path) > 0 }
+              /^SF:/ { counts = index($2, path) > 0; file = $2; sub(/.*\/crates\//, "crates/", file) }
+              counts && /^DA:/ { split($2, line, ","); if (!line[2]) missed = missed "\n  " file ":" line[1] }
               counts && /^LF:/ { lines += $2 }
               counts && /^LH:/ { run += $2 }
               END {
                 if (!lines) { print "::error::no coverage found for " path; exit 1 }
                 share = 100 * run / lines
                 printf "%s: %d of %d lines, %.2f%%, at least %s%%\n", path, run, lines, share, least
-                if (share < least) { print "::error::coverage of " path " fell below " least "%"; exit 1 }
+                if (share < least) {
+                  print "::error::coverage of " path " fell below " least "%"
+                  print "Lines that no test ran:" missed
+                  exit 1
+                }
               }' lcov.info
           }
           failed=0

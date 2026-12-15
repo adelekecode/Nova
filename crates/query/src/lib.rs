@@ -12,6 +12,7 @@ mod execute;
 mod explain;
 mod merge;
 mod plan;
+mod points;
 mod query;
 mod source;
 
@@ -19,5 +20,6 @@ pub use budget::{Cancellation, Clock, Limits, SystemClock};
 pub use error::{QueryError, SourceError};
 pub use execute::{Execution, QueryResult, SeriesResult, execute};
 pub use explain::Explain;
+pub use points::SeriesPoints;
 pub use query::{Aggregation, Function, Operation, Query, Selection, TimeRange};
 pub use source::{ChunkInfo, Columns, Source, Statistics};

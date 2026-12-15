@@ -1,6 +1,6 @@
 //! Writing immutable segment files.
 
-use std::{mem, path::PathBuf};
+use std::{mem, path::PathBuf, sync::Arc};
 
 use nova_compression::{encode_timestamps, encode_values};
 use nova_types::{Point, SeriesKey};
@@ -8,9 +8,8 @@ use nova_types::{Point, SeriesKey};
 use crate::{
     BlockStats, MAX_BLOCK_POINTS, Segment, StorageError,
     files::UnpublishedFile,
-    format::{self, HEADER_BYTES},
-    index::{self, BlockEntry, SeriesEntry},
-    segment::{self, MAGIC, VERSION},
+    index::{BlockEntry, Checksums},
+    index_v2::{HEADER_BYTES, IndexBuilder},
 };
 
 /// Writes a new segment, which exists only once [`SegmentWriter::finish`] succeeds.
@@ -21,9 +20,9 @@ use crate::{
 pub struct SegmentWriter {
     file: UnpublishedFile,
     offset: u64,
-    index: Vec<u8>,
-    /// The series being written, or the last one that was.
-    last_key: Option<SeriesKey>,
+    index: IndexBuilder,
+    /// The series in the index, and the one being written.
+    keys: Vec<Arc<SeriesKey>>,
     /// The blocks of the series being written, and the points that are not in a block yet.
     blocks: Vec<BlockEntry>,
     timestamps: Vec<i64>,
@@ -36,12 +35,13 @@ pub struct SegmentWriter {
 impl SegmentWriter {
     pub(crate) fn create(path: PathBuf) -> Result<Self, StorageError> {
         let mut file = UnpublishedFile::create(path)?;
-        file.write(&format::header(MAGIC, VERSION))?;
+        // The header comes last, since it describes the rest.
+        file.write(&[0; HEADER_BYTES])?;
         Ok(Self {
             file,
             offset: HEADER_BYTES as u64,
-            index: Vec::new(),
-            last_key: None,
+            index: IndexBuilder::default(),
+            keys: Vec::new(),
             blocks: Vec::new(),
             timestamps: Vec::new(),
             values: Vec::new(),
@@ -53,7 +53,7 @@ impl SegmentWriter {
     /// Adds a series and all of its points.
     ///
     /// Series must be added in ascending key order, each with at least one point and with strictly
-    /// ascending timestamps.
+    /// ascending timestamps. The finished segment shares the key instead of having a copy.
     ///
     /// # Errors
     ///
@@ -61,7 +61,7 @@ impl SegmentWriter {
     /// another error if writing fails. The segment is then incomplete and can only be dropped.
     pub fn add_series(
         &mut self,
-        key: &SeriesKey,
+        key: &Arc<SeriesKey>,
         points: impl IntoIterator<Item = Point>,
     ) -> Result<(), StorageError> {
         self.start_series(key)?;
@@ -71,16 +71,16 @@ impl SegmentWriter {
 
     /// Starts a series. Its points follow in any number of [`SegmentWriter::add_points`] calls, and
     /// [`SegmentWriter::end_series`] completes it.
-    pub(crate) fn start_series(&mut self, key: &SeriesKey) -> Result<(), StorageError> {
+    pub(crate) fn start_series(&mut self, key: &Arc<SeriesKey>) -> Result<(), StorageError> {
         self.check_complete()?;
         self.incomplete = true;
 
-        if self.last_key.as_ref().is_some_and(|last| last >= key) {
+        if self.keys.last().is_some_and(|last| last >= key) {
             return Err(StorageError::InvalidInput(
                 "series must be in ascending key order",
             ));
         }
-        self.last_key = Some(key.clone());
+        self.keys.push(Arc::clone(key));
         self.last_timestamp = None;
         Ok(())
     }
@@ -110,12 +110,9 @@ impl SegmentWriter {
             self.write_block()?;
         }
         let blocks = mem::take(&mut self.blocks);
-        let key = self.last_key.take().filter(|_| !blocks.is_empty());
+        let key = self.keys.last().filter(|_| !blocks.is_empty());
         let key = key.ok_or(StorageError::InvalidInput("a series must have points"))?;
-        let series = SeriesEntry { key, blocks };
-        index::encode_series(&mut self.index, &series)
-            .ok_or(StorageError::InvalidInput("a series is too large to index"))?;
-        self.last_key = Some(series.key);
+        self.index.add(key, blocks);
         self.incomplete = false;
         Ok(())
     }
@@ -130,11 +127,15 @@ impl SegmentWriter {
     /// failure leaves either no segment or a complete one that is not live.
     pub fn finish(mut self) -> Result<Segment, StorageError> {
         self.check_complete()?;
-        let footer = segment::footer(&self.index).ok_or(StorageError::InvalidInput(
-            "the segment has too many series or blocks",
+        if self.index.is_empty() {
+            return Err(StorageError::InvalidInput("a segment must have series"));
+        }
+        let encoded = self.index.encode(self.offset);
+        let (header, sections) = encoded.ok_or(StorageError::InvalidInput(
+            "the segment has too many series, names, or blocks",
         ))?;
-        self.file.write(&self.index)?;
-        self.file.write(&footer)?;
+        self.file.write(&sections)?;
+        self.file.write_start(&header.encode())?;
 
         let path = self.file.path().to_owned();
         // Replacing a live segment would destroy data, so refuse even though stores never reuse a
@@ -146,7 +147,12 @@ impl SegmentWriter {
             return Err(StorageError::InvalidInput("the segment already exists"));
         }
         self.file.publish()?;
-        Segment::open(path)
+        // What was written is read back, so these are the same keys in the same order.
+        let mut keys = self.keys.into_iter();
+        Segment::open_sharing(path, |found| {
+            let key = keys.next().filter(|key| **key == found);
+            key.unwrap_or_else(|| Arc::new(found))
+        })
     }
 
     fn check_complete(&self) -> Result<(), StorageError> {
@@ -163,20 +169,27 @@ impl SegmentWriter {
         let (timestamps, values) = (&self.timestamps, &self.values);
         let stats = BlockStats::of(timestamps, values)
             .ok_or(StorageError::InvalidInput("a block has invalid points"))?;
-        let mut block = encode_timestamps(timestamps);
-        let timestamps_len = u32::try_from(block.len())
-            .map_err(|_| StorageError::InvalidInput("a column is too long"))?;
-        block.extend(encode_values(values));
-        self.file.write(&block)?;
-
-        let start = self.offset;
-        self.offset += block.len() as u64;
-        self.blocks.push(BlockEntry {
-            stats,
-            bytes: start..self.offset,
-            timestamps_len,
-            checksum: crc32fast::hash(&block),
-        });
+        let timestamps = encode_timestamps(timestamps);
+        let values = encode_values(values);
+        let len = |column: &[u8]| {
+            u32::try_from(column.len())
+                .map_err(|_| StorageError::InvalidInput("a column is too long"))
+        };
+        let checksums = Checksums::Columns {
+            timestamps: crc32fast::hash(&timestamps),
+            values: crc32fast::hash(&values),
+        };
+        let entry = BlockEntry::new(
+            &stats,
+            self.offset,
+            len(&timestamps)?,
+            len(&values)?,
+            checksums,
+        );
+        self.file.write(&timestamps)?;
+        self.file.write(&values)?;
+        self.offset = entry.bytes().end;
+        self.blocks.push(entry);
         self.timestamps.clear();
         self.values.clear();
         Ok(())

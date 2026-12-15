@@ -1,0 +1,21 @@
+# Guides
+
+Each guide does one thing from beginning to end. You can type along, and it takes a few minutes. The references have
+every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), and [Redis clients](../REDIS.md).
+
+| Guide | You learn |
+| --- | --- |
+| [Install Nova](installing.md) | How to start a server, check it, update it, and remove it |
+| [Change settings](settings.md) | How to write a file with settings, check it, and see what is in effect |
+| [Keep data for a limited time](expiry.md) | How old points disappear by themselves, and how to undo a mistake |
+| [Delete points](deleting.md) | How to remove a wrong value, a series, or everything from a test |
+| [When the disk is full](full-disk.md) | How to notice it early, and how to make room |
+| [Problems that `/status` shows](problems/README.md) | For each one: whether data is at risk, what to do, and when it is over |
+| [Use Nova from a Redis client](redis.md) | How to write and read points with the commands of Redis |
+
+For programs, there are guides for [Python, TypeScript, Go, and Java](../../clients/README.md), and for
+[Rust](../../crates/client/README.md).
+
+The guides write `nova-server` and `nova-cli`, as after [installing](installing.md) them. With Docker, `nova-cli` is in
+the container: write `docker compose exec nova nova-cli` in its place. Lines that start with `$` are what you type, and
+the lines below are the answer. Your times will be different.

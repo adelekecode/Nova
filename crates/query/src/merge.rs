@@ -81,6 +81,7 @@ pub struct Merge<'a, S: Source> {
 }
 
 impl<'a, S: Source> Merge<'a, S> {
+    /// Starts to visit what a query needs of a series, which can be the statistics of some chunks.
     pub fn open(
         query: &Query,
         source: &'a S,
@@ -88,8 +89,30 @@ impl<'a, S: Source> Merge<'a, S> {
         direction: Direction,
         budget: &mut Budget,
     ) -> Result<Self, QueryError> {
+        let range = query.range();
+        Self::start(Some(query), source, (key, series), range, direction, budget)
+    }
+
+    /// Starts to visit every point of a series in a range, from the oldest to the newest.
+    pub fn open_points(
+        source: &'a S,
+        series: (&'a SeriesKey, &S::Series),
+        range: TimeRange,
+        budget: &mut Budget,
+    ) -> Result<Self, QueryError> {
+        Self::start(None, source, series, range, Direction::OldestFirst, budget)
+    }
+
+    fn start(
+        query: Option<&Query>,
+        source: &'a S,
+        (key, series): (&'a SeriesKey, &S::Series),
+        range: TimeRange,
+        direction: Direction,
+        budget: &mut Budget,
+    ) -> Result<Self, QueryError> {
         budget.check()?;
-        let range = source.visible_range(series, query.range());
+        let range = source.visible_range(series, range);
         let mut chunks = source.chunks(series, range)?;
         for info in &mut chunks {
             if !source.hidden(&info.chunk).is_empty() {
@@ -124,6 +147,11 @@ impl<'a, S: Source> Merge<'a, S> {
             let key = self.direction.chunk_key(&chunk.info);
             self.active.peek().is_none_or(|cursor| key <= cursor.key)
         }) {
+            if chunk.info.last_timestamp < self.range.start() {
+                // It was in range until some points were skipped.
+                budget.explain.chunks_pruned += 1;
+                continue;
+            }
             // Such a chunk overlaps no other, so nothing is active that should come first.
             if chunk.use_statistics
                 && let Some(statistics) = chunk.info.statistics
@@ -153,6 +181,32 @@ impl<'a, S: Source> Merge<'a, S> {
             }
         }
         Ok(Some(Piece::Point(point)))
+    }
+
+    /// Leaves out the points before a timestamp, and doesn't read chunks that only have such points.
+    ///
+    /// Only for visiting the oldest points first.
+    pub fn skip_to(&mut self, timestamp: i64, budget: &mut Budget) {
+        debug_assert!(self.direction == Direction::OldestFirst);
+        if timestamp <= self.range.start() {
+            return;
+        }
+        let Ok(range) = TimeRange::new(timestamp, self.range.end()) else {
+            budget.explain.chunks_pruned += self.pending.len() as u64;
+            self.pending.clear();
+            for cursor in self.active.drain() {
+                budget.release_memory(cursor.bytes);
+            }
+            return;
+        };
+        self.range = range;
+        while let Some(mut cursor) = self.active.peek_mut()
+            && cursor.key < timestamp
+        {
+            if !cursor.skip_to(timestamp) {
+                budget.release_memory(PeekMut::pop(cursor).bytes);
+            }
+        }
     }
 
     /// Accounts for chunks that were never needed and memory that is still held.
@@ -282,6 +336,17 @@ impl<'a> Cursor<'a> {
             Direction::OldestFirst => self.remaining.start += 1,
             Direction::NewestFirst => self.remaining.end -= 1,
         }
+        if self.remaining.is_empty() {
+            return false;
+        }
+        self.key = self.direction.key(self.point().timestamp);
+        true
+    }
+
+    /// Moves to the first point from a timestamp on, or returns `false` if there is none.
+    fn skip_to(&mut self, timestamp: i64) -> bool {
+        let remaining = &self.columns.timestamps[self.remaining.clone()];
+        self.remaining.start += remaining.partition_point(|&earlier| earlier < timestamp);
         if self.remaining.is_empty() {
             return false;
         }

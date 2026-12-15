@@ -11,6 +11,7 @@ mod query;
 pub mod resp;
 mod retention;
 mod size;
+pub mod times;
 pub mod timeseries;
 
 use std::str::FromStr;
@@ -21,8 +22,10 @@ pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, wri
 pub use login::{DEFAULT_USER, Login, parse_auth};
 pub use mistakes::{InvalidNumber, shown};
 use mistakes::{Number, forms};
-use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Selector, SeriesKey};
-pub use query::{MalformedResult, QueryCommand, parse_result, write_result};
+use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
+pub use query::{
+    MalformedResult, QueryCommand, parse_query, parse_result, write_result, write_value,
+};
 pub use retention::{
     MalformedRetentionList, RetentionCommand, RetentionList, parse_retention_list,
     write_retention_list,
@@ -155,7 +158,9 @@ impl From<InvalidSeries> for ParseError {
     fn from(error: InvalidSeries) -> Self {
         match error {
             InvalidSeries::Metric(_) => Self::InvalidMetric,
-            InvalidSeries::Syntax | InvalidSeries::Labels(_) => Self::InvalidLabels(error),
+            InvalidSeries::Syntax | InvalidSeries::Labels(_) | InvalidSeries::TooLong => {
+                Self::InvalidLabels(error)
+            }
         }
     }
 }
@@ -226,6 +231,18 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         "DELETE" => delete::parse(arguments).map(Command::Delete),
         _ => Err(ParseError::UnknownCommand(None)),
     }
+}
+
+/// Parses a point as it is written after `WRITE`. The series is only split off, because many points in a row often have
+/// the same.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] when there is something else than three words, or a number is malformed.
+pub fn parse_point(text: &str) -> Result<(&str, Point), ParseError> {
+    let [series, timestamp, value] = words(text, forms::POINT)?;
+    let timestamp = number(timestamp, Number::Timestamp)?;
+    Ok((series, Point::new(timestamp, number(value, Number::Value)?)))
 }
 
 fn write([series, timestamp, value]: [&str; 3]) -> Result<WriteCommand, ParseError> {

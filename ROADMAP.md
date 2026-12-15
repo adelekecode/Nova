@@ -171,7 +171,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Gorilla-style XOR codec for floating-point values
 - [x] Run-length encoding for repeated values and regular intervals
 - [x] Decimal codec for values with few decimal places, and for counters
-- [~] Dictionary encoding for repeated labels and metadata
+- [x] Dictionary encoding for repeated labels and metadata
 - [~] Optional LZ4/Zstandard compression for appropriate blocks
 - [x] Codec selection by measured data characteristics
 - [~] Zero-copy or low-copy decoding interfaces
@@ -188,11 +188,11 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 6 — labels and indexing
 
 - [x] Canonical, immutable label sets
-- [~] Stable internal series IDs
+- [x] Internal series IDs that stay the same while Nova runs. Nothing needs them to last longer ([RFC 0025](docs/rfcs/0025-store-the-index.md))
 - [x] Inverted index from label pairs to candidate series
 - [x] Exact, negative, regular-expression, and existence matchers
 - [x] Cardinality accounting and configurable limits
-- [ ] Index persistence and recovery
+- [x] Index recovery from the segments and the log. Storing the index was measured, and isn't worth it ([RFC 0025](docs/rfcs/0025-store-the-index.md))
 - [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
@@ -237,7 +237,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Read correctness while compaction is active
 - [ ] Automatic rollups such as 1 second → 1 minute → 1 hour
 - [ ] User-defined rollup functions and retention windows
-- [ ] Disk-space watermarks and emergency backpressure
+- [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
 - [ ] Administrative dry-run and explain commands
 
@@ -252,7 +252,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 - [ ] Versioned native protocol with capability negotiation
 - [x] RESP3 compatibility where semantics fit Nova cleanly
-- [ ] HTTP ingestion and query API
+- [x] HTTP ingestion and query API
 - [ ] Prometheus remote write ingestion
 - [ ] PromQL-compatible query surface or a clearly documented supported subset
 - [x] OpenMetrics exposition for Nova internals

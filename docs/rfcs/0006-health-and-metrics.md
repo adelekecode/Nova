@@ -53,6 +53,8 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_start_time_seconds` | gauge | When the server started |
 | `nova_ready` | gauge | The same as `/ready` |
 | `nova_connections` | gauge | Open connections |
+| `nova_http_connections` | gauge | Those of them that use [HTTP](../HTTP.md) |
+| `nova_http_body_bytes` | gauge | Memory that is reserved for the bodies of their requests, and for the points in them |
 | `nova_connections_accepted_total` | counter | Accepted connections |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |

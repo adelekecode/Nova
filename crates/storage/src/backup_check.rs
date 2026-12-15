@@ -1,0 +1,196 @@
+//! Finds out whether a backup is complete and as it was written.
+
+use std::{
+    collections::HashSet,
+    fmt,
+    fs::{self, File},
+    io::{self, ErrorKind, Read},
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    Backup, BackupEntry, BackupFile, Segment, StorageError,
+    backup::{FILE_NAME, SEGMENTS_DIRECTORY, has_all},
+    load_deletions, load_rules,
+    manifest::Manifest,
+    read_descriptions,
+};
+
+/// How much of a file is read at once.
+const PART_BYTES: usize = 1024 * 1024;
+
+/// What a check of a backup found.
+#[derive(Debug)]
+pub struct CheckedBackup {
+    /// What the backup says about itself.
+    pub backup: Backup,
+    /// How many limits it has for some series, without those in descriptions.
+    pub rules: usize,
+    /// How many deletions still apply to points in its segments.
+    pub deletions: usize,
+    /// How many descriptions of series it has.
+    pub descriptions: usize,
+    /// The files that are not as they were when the backup was made, or that this build can't use. With any of
+    /// them, a restore is refused.
+    ///
+    /// Blocks that were damaged before that are not among these, see [`Backup::damaged_blocks`].
+    pub faults: Vec<BackupFault>,
+}
+
+impl CheckedBackup {
+    /// Returns whether every file is as it was, so that the backup can be restored.
+    #[must_use]
+    pub const fn is_intact(&self) -> bool {
+        self.faults.is_empty()
+    }
+}
+
+/// A file of a backup that can't be used anymore.
+#[derive(Debug)]
+pub struct BackupFault {
+    /// The file.
+    pub path: PathBuf,
+    /// What is wrong with it.
+    pub reason: FaultReason,
+}
+
+impl fmt::Display for BackupFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // These errors name the file already.
+        if let FaultReason::Unusable(error) = &self.reason {
+            return error.fmt(formatter);
+        }
+        write!(formatter, "{} {}", self.path.display(), self.reason)
+    }
+}
+
+/// What is wrong with a file of a backup.
+#[derive(Debug)]
+pub enum FaultReason {
+    /// There is no file with this name.
+    Missing,
+    /// The file has another length.
+    Length {
+        /// How long it is.
+        found: u64,
+        /// How long it was.
+        expected: u64,
+    },
+    /// The contents are not the same.
+    Checksum,
+    /// The file can't be read.
+    Unreadable(io::Error),
+    /// The file is as it was written, but this build can't use it. Most likely, a newer one made the backup.
+    Unusable(StorageError),
+}
+
+impl fmt::Display for FaultReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => formatter.write_str("is missing"),
+            Self::Length { found, expected } => {
+                write!(formatter, "has {found} bytes instead of {expected}")
+            }
+            Self::Checksum => formatter.write_str("doesn't match its checksum"),
+            Self::Unreadable(error) => write!(formatter, "can't be read: {error}"),
+            Self::Unusable(error) => write!(formatter, "can't be used: {error}"),
+        }
+    }
+}
+
+/// Reads every file of a backup and compares it with the list in `BACKUP`. Nothing is changed.
+///
+/// Files that are not in the list are ignored.
+///
+/// # Errors
+///
+/// Returns [`StorageError::NoBackup`] if the directory has no file `BACKUP`, or another error if that file is
+/// damaged, has an unsupported version, or can't be read. Whatever is wrong with other files is part of the
+/// result.
+pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
+    let backup = Backup::load(directory)?;
+    let mut checked = CheckedBackup {
+        backup,
+        rules: 0,
+        deletions: 0,
+        descriptions: 0,
+        faults: Vec::new(),
+    };
+    let mut buffer = vec![0; PART_BYTES];
+    let mut manifest = None;
+    for entry in &checked.backup.files {
+        let path = entry.file.path(directory);
+        let found = compare(&path, entry, &mut buffer).and_then(|()| {
+            match entry.file {
+                BackupFile::Rules => checked.rules = load_rules(directory)?.len(),
+                BackupFile::Deletions => {
+                    checked.deletions = load_deletions(directory)?.map_or(0, |found| found.len());
+                }
+                BackupFile::Descriptions => {
+                    checked.descriptions = read_descriptions(directory)?.len();
+                }
+                BackupFile::Manifest => {
+                    manifest = Manifest::load(&directory.join(SEGMENTS_DIRECTORY))?;
+                }
+                BackupFile::Segment(_) => drop(Segment::open(&path)?),
+            }
+            Ok(())
+        });
+        if let Err(reason) = found {
+            checked.faults.push(BackupFault { path, reason });
+        }
+    }
+    if let Some(problem) = manifest.and_then(|manifest| difference(&checked.backup, manifest)) {
+        let path = directory.join(FILE_NAME);
+        let reason = FaultReason::Unusable(StorageError::damaged(&path, problem));
+        checked.faults.push(BackupFault { path, reason });
+    }
+    Ok(checked)
+}
+
+/// Returns how the list of files contradicts the manifest, or `None` if it doesn't.
+fn difference(backup: &Backup, manifest: Manifest) -> Option<&'static str> {
+    if !has_all(&backup.files, manifest.required) {
+        return Some("it doesn't list a file that the manifest requires");
+    }
+    let listed = backup.files.iter().map(|entry| entry.file);
+    let segments = listed.filter(|file| matches!(file, BackupFile::Segment(_)));
+    let live = manifest.segments.into_iter().map(BackupFile::Segment);
+    let has_same = segments.collect::<HashSet<_>>() == live.collect();
+    (!has_same).then_some("it lists other segments than the manifest")
+}
+
+/// Returns an error unless a file has the length and the contents from the list.
+fn compare(path: &Path, entry: &BackupEntry, buffer: &mut [u8]) -> Result<(), FaultReason> {
+    let found = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => return Err(FaultReason::Missing),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(FaultReason::Missing),
+        Err(error) => return Err(FaultReason::Unreadable(error)),
+    };
+    let expected = entry.bytes;
+    if found != expected {
+        return Err(FaultReason::Length { found, expected });
+    }
+    let mut file = File::open(path).map_err(FaultReason::Unreadable)?;
+    let mut hasher = crc32fast::Hasher::new();
+    loop {
+        match file.read(buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(FaultReason::Unreadable(error)),
+        }
+    }
+    if hasher.finalize() == entry.checksum {
+        Ok(())
+    } else {
+        Err(FaultReason::Checksum)
+    }
+}
+
+impl From<StorageError> for FaultReason {
+    fn from(error: StorageError) -> Self {
+        Self::Unusable(error)
+    }
+}

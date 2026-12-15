@@ -67,7 +67,7 @@ fn write_store(directory: &Path, manifest: &[u8], segments: &[u64]) {
     for &number in segments {
         fs::write(
             directory.join(file_name(number)),
-            layout::assemble(&[], &[]),
+            layout::segment(1, &[], &layout::PLAIN),
         )
         .unwrap();
     }
@@ -175,7 +175,8 @@ proptest! {
         }
         let next = store.next_segment();
         match store.create_segment() {
-            Ok(writer) => {
+            Ok(mut writer) => {
+                writer.add_series(&Arc::new(key("cpu", &[])), points(&[(1, 1.0)])).unwrap();
                 let writer = writer.finish().unwrap();
                 let new = number(&writer);
                 prop_assert_eq!((new, segment_number(&writer)), (next, Some(next)));

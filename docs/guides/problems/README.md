@@ -1,0 +1,31 @@
+# Problems that `/status` shows
+
+With an [address for questions about itself](../full-disk.md#notice-it-early), Nova says what is wrong, with the name of
+the page that helps:
+
+```bash
+curl -s http://127.0.0.1:7423/status
+```
+
+| Problem | Is data at risk? | First step |
+| --- | --- | --- |
+| **The server has to be restarted** | | |
+| [The task that stores writes has ended](writer-stopped.md) | No | Restart Nova |
+| [A background thread has ended](background-stopped.md) | No | Restart Nova |
+| **Something failed** | | |
+| [The last write failed](write-failed.md) | No | Read the reason, which mostly is the disk |
+| [Confirmed writes aren't durable](sync-failed.md) | **Yes** | **Don't restart.** Save what you need, and repair the disk |
+| [Points can't be moved from memory to disk](checkpoint-failed.md) | No | Read the reason, which mostly is the disk |
+| [Segments can't be merged or cleaned](merge-failed.md) | If a file is damaged | Make a copy, then look with `nova-server repair` |
+| **The disk** | | |
+| [Writes are refused, because the disk is almost full](disk-full.md) | No | Make room |
+| [The disk is filling up](disk-filling-up.md) | No | Find out what takes the space |
+| [Cleaning up waits for space](waiting-for-room.md) | No | Make room |
+| [The free space of the disk is unknown](disk-unknown.md) | No | Check that the disk is there |
+| [The disk doesn't answer](disk-not-answering.md) | Not yet | Check the disk, and wait |
+| **Memory** | | |
+| [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
+| [There are nearly too many series](many-series.md) | No | Find out where the series come from |
+
+If nothing is wrong, there is no line that starts with `problem:`. The log has most of these too, with the page as
+`see`.

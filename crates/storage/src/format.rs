@@ -19,15 +19,15 @@ pub fn header(magic: [u8; 4], version: u32) -> [u8; HEADER_BYTES] {
     header
 }
 
-/// Checks that a file is of the expected kind and version.
+/// Checks that a file is of the expected kind, and returns its version, which must be one of these.
 ///
 /// The checksum separates a damaged version number from a file written by a newer release.
 pub fn check_header(
     path: &Path,
     found: [u8; HEADER_BYTES],
     magic: [u8; 4],
-    version: u32,
-) -> Result<(), StorageError> {
+    versions: &[u32],
+) -> Result<u32, StorageError> {
     if found[..4] != magic {
         return Err(StorageError::damaged(path, "invalid magic bytes"));
     }
@@ -35,13 +35,13 @@ pub fn check_header(
     if found != header(magic, found_version) {
         return Err(StorageError::damaged(path, "header checksum mismatch"));
     }
-    if found_version != version {
+    if !versions.contains(&found_version) {
         return Err(StorageError::UnsupportedVersion {
             path: path.to_owned(),
             version: found_version,
         });
     }
-    Ok(())
+    Ok(found_version)
 }
 
 /// Reads fields from the front of a byte slice. Errors are reasons for a
@@ -55,6 +55,16 @@ impl<'a> ByteReader<'a> {
 
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Returns how many bytes are left.
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns everything that wasn't read yet.
+    pub const fn rest(self) -> &'a [u8] {
+        self.0
     }
 
     pub fn bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {

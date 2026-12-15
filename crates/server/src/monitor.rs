@@ -14,7 +14,9 @@ use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
-use crate::{GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION};
+use crate::{
+    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+};
 
 /// Observes a server from before it opens its database until it has stopped.
 ///
@@ -27,6 +29,8 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
+    /// Set if there is an address for HTTP.
+    pub(crate) has_http: AtomicBool,
     pub(crate) metrics: ServerMetrics,
 }
 
@@ -53,6 +57,7 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
+            has_http: AtomicBool::new(false),
             metrics: ServerMetrics::default(),
         }
     }
@@ -88,17 +93,20 @@ impl Monitor {
 
     /// Fails if only a restart can make the server work again.
     pub(crate) fn health(&self) -> Result<(), &'static str> {
+        self.fatal_problem().map_or(Ok(()), |(_, text)| Err(text))
+    }
+
+    /// Returns what only a restart can repair.
+    fn fatal_problem(&self) -> Option<(Problem, &'static str)> {
         if *self.lock_phase() != Phase::Running {
-            return Ok(());
+            return None;
         }
         if self.writer_stopped.load(Relaxed) {
-            return Err(WRITER_STOPPED);
+            return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
-        if engine.is_some_and(|engine| !engine.status().is_background_running) {
-            return Err(BACKGROUND_STOPPED);
-        }
-        Ok(())
+        let is_stopped = engine.is_some_and(|engine| !engine.status().is_background_running);
+        is_stopped.then_some((Problem::BackgroundStopped, BACKGROUND_STOPPED))
     }
 
     /// Fails unless the server accepts commands.
@@ -145,10 +153,16 @@ impl Monitor {
                 "none"
             };
             line("password", &password);
+            let http = if self.has_http.load(Relaxed) {
+                "on, not encrypted"
+            } else {
+                "off"
+            };
+            line("http", &http);
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
-                &format_args!("{queries} of {}", limits.max_concurrent_queries),
+                &format_args!("{queries} of {}", limits.concurrent_queries().number),
             );
             let engine_limits = engine.limits();
             line(
@@ -184,60 +198,73 @@ impl Monitor {
                     &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
                 );
             }
-            for problem in self.problems(&status) {
-                line("problem", &problem);
+            for (problem, text) in self.problems(&status) {
+                line("problem", &format_args!("{text}; see {}", problem.page()));
             }
         }
         text
     }
 
-    fn problems(&self, status: &EngineStatus) -> Vec<String> {
+    fn problems(&self, status: &EngineStatus) -> Vec<(Problem, String)> {
         let mut problems = Vec::new();
-        if let Err(problem) = self.health() {
-            problems.push(problem.to_owned());
+        if let Some((problem, text)) = self.fatal_problem() {
+            problems.push((problem, text.to_owned()));
         }
-        for (what, failure) in [
-            ("the last write failed", &status.log_failure),
+        for (problem, what, failure) in [
             (
+                Problem::WriteFailed,
+                "the last write failed",
+                &status.log_failure,
+            ),
+            (
+                Problem::SyncFailed,
                 "acknowledged writes are not durable, and new ones are refused",
                 &status.sync_failure,
             ),
             (
+                Problem::CheckpointFailed,
                 "points cannot be moved from memory to disk",
                 &status.checkpoint_failure,
             ),
             (
+                Problem::MergeFailed,
                 "segments cannot be merged, or expired or deleted points cannot be removed",
                 &status.merge_failure,
             ),
             (
+                Problem::DiskUnknown,
                 "the space left on the disk is unknown",
                 &status.disk_failure,
             ),
         ] {
             if let Some(failure) = failure {
-                problems.push(format!("{what}: {}", failure.replace('\n', " ")));
+                let text = format!("{what}: {}", failure.replace('\n', " "));
+                problems.push((problem, text));
             }
         }
         if let Some(usage) = &status.memory_shortage {
-            problems.push(format!(
+            let text = format!(
                 "writes are refused or may be soon, because points have too little memory: of {} bytes, series take {}, \
                  the indexes of segments {}, and points {}. Raise max_memory_bytes, or shorten the retention",
                 usage.limit, usage.series, usage.segment_indexes, usage.points
-            ));
+            );
+            problems.push((Problem::MemoryShort, text));
         }
-        problems.extend(status.series_warning.clone());
+        if let Some(warning) = &status.series_warning {
+            problems.push((Problem::ManySeries, warning.clone()));
+        }
         if status.is_waiting_for_room {
-            problems.push(WAITING_FOR_ROOM.to_owned());
+            problems.push((Problem::WaitingForRoom, WAITING_FOR_ROOM.to_owned()));
         }
         if let Some(disk) = &status.disk {
             problems.extend(disk_problem(disk));
             let age = disk.checked_at.elapsed();
             if age > DISK_STATUS_MAX_AGE {
-                problems.push(format!(
+                let text = format!(
                     "the disk doesn't answer: its free space is from {} seconds ago",
                     age.as_secs()
-                ));
+                );
+                problems.push((Problem::DiskNotAnswering, text));
             }
         }
         problems
@@ -277,20 +304,22 @@ impl Monitor {
 }
 
 /// Says how little space the disk has, if it has too little.
-fn disk_problem(disk: &DiskStatus) -> Option<String> {
+fn disk_problem(disk: &DiskStatus) -> Option<(Problem, String)> {
     let free = disk.free_bytes;
     if disk.minimum.is_reached {
         let resume = disk.minimum.ends_at();
-        Some(format!(
+        let text = format!(
             "writes are refused because the disk is almost full: {free} bytes are left, and it takes {resume} \
              (min_free_disk_bytes and a quarter)"
-        ))
+        );
+        Some((Problem::DiskFull, text))
     } else if disk.warning.is_reached {
         let limit = disk.warning.bytes;
-        Some(format!(
+        let text = format!(
             "the disk is filling up: {free} bytes are left, and the warning starts at {limit} \
              (warn_free_disk_bytes)"
-        ))
+        );
+        Some((Problem::DiskFillingUp, text))
     } else {
         None
     }
@@ -327,11 +356,16 @@ pub enum RequestKind {
     Auth,
     /// The request could not be parsed.
     Invalid,
+    /// Points that came over HTTP.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    HttpWrite,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    HttpQuery,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 16] = [
+    const NAMES: [&str; 18] = [
         "ping",
         "write",
         "batch",
@@ -348,6 +382,8 @@ impl RequestKind {
         "connection",
         "auth",
         "invalid",
+        "http_write",
+        "http_query",
     ];
 
     const fn name(self) -> &'static str {
@@ -380,6 +416,10 @@ pub struct ServerMetrics {
     pub connections: Gauge,
     /// Those that still have to log in.
     pub connections_before_login: Gauge,
+    /// Those that use HTTP. They are connections too.
+    pub http_connections: Gauge,
+    /// Memory that is reserved for the bodies of their requests.
+    pub http_body_bytes: Gauge,
     pub connections_accepted: Counter,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
@@ -433,6 +473,16 @@ impl ServerMetrics {
             "nova_connections_before_login",
             "Open client connections that still have to log in.",
             self.connections_before_login.get(),
+        );
+        text.gauge(
+            "nova_http_connections",
+            "Open client connections that use HTTP.",
+            self.http_connections.get(),
+        );
+        text.gauge(
+            "nova_http_body_bytes",
+            "Memory that is reserved for the bodies of HTTP requests, and for their points.",
+            self.http_body_bytes.get(),
         );
         text.counter(
             "nova_connections_accepted",
@@ -741,11 +791,9 @@ mod tests {
         monitor.report_writer_stopped();
         assert_eq!(monitor.health(), Err(WRITER_STOPPED));
         assert_eq!(monitor.readiness(), Err(WRITER_STOPPED));
-        assert!(
-            monitor
-                .describe()
-                .contains(&format!("problem: {WRITER_STOPPED}"))
-        );
+        assert!(monitor.describe().contains(&format!(
+            "problem: {WRITER_STOPPED}; see docs/guides/problems/writer-stopped.md\n"
+        )));
         assert_ne!(WRITER_STOPPED, BACKGROUND_STOPPED);
 
         // It also ends when the server stops, which is not a reason to kill it.

@@ -1,0 +1,349 @@
+//! Backups: the list of files is read as it was written, and any change to a file is found.
+
+use std::{collections::BTreeSet, fs, path::Path};
+
+use nova_storage::{
+    Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, StorageError,
+    StoredDeletion, StoredDescription, StoredRule, StoredTarget, check_backup, store_deletions,
+    store_rules,
+};
+use proptest::{collection::vec, prelude::*, sample::Index};
+use tempfile::{TempDir, tempdir};
+
+use crate::layout::{self, NEWEST, PLAIN, sample};
+
+/// Writes the list of a backup with these files, as they are now.
+fn list(directory: &Path, files: &[(BackupFile, u32)]) -> Backup {
+    let files = files.iter().map(|&(file, damaged_blocks)| {
+        let contents = fs::read(file.path(directory)).unwrap();
+        BackupEntry {
+            file,
+            bytes: contents.len() as u64,
+            checksum: crc32fast::hash(&contents),
+            damaged_blocks,
+        }
+    });
+    let backup = Backup {
+        timestamp: 1_765_678_500_000,
+        retention_ms: 86_400_000,
+        version: "0.1.0".to_owned(),
+        points: 9,
+        files: files.collect(),
+    };
+    backup.store(directory).unwrap();
+    backup
+}
+
+fn files() -> Vec<(BackupFile, u32)> {
+    vec![
+        (BackupFile::Rules, 0),
+        (BackupFile::Deletions, 0),
+        (BackupFile::Descriptions, 0),
+        (BackupFile::Manifest, 0),
+        (BackupFile::Segment(3), 0),
+        (BackupFile::Segment(1), 1),
+    ]
+}
+
+fn deletion(selector: &str) -> StoredDeletion {
+    StoredDeletion {
+        first_log: 9,
+        first_segment: 4,
+        time: 1_765_678_000_000,
+        start: 0,
+        end: 1000,
+        target: StoredTarget::Matching(selector.to_owned()),
+    }
+}
+
+/// Creates a backup with every kind of file, and one block that was damaged before.
+fn backup() -> (TempDir, Backup) {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let rule = |selector: &str| StoredRule {
+        selector: selector.to_owned(),
+        retention_ms: 1000,
+    };
+    store_rules(path, &[rule("cpu"), rule("mem")]).unwrap();
+    store_deletions(path, &[deletion("cpu"), deletion("mem"), deletion("disk")]).unwrap();
+    let (mut descriptions, _, _) = DescriptionFile::open(path).unwrap();
+    let described = StoredDescription {
+        series: "cpu".to_owned(),
+        retention_ms: None,
+        labels: vec![("room".to_owned(), "kitchen".to_owned())],
+    };
+    descriptions.add(&[described]).unwrap();
+
+    fs::create_dir(path.join("segments")).unwrap();
+    let write = |file: BackupFile, contents: &[u8]| fs::write(file.path(path), contents).unwrap();
+    write(
+        BackupFile::Manifest,
+        &layout::manifest_requiring(7, 5, 9, &[3, 1]),
+    );
+    let mut segment = layout::segment(NEWEST, &sample(), &PLAIN);
+    write(BackupFile::Segment(3), &segment);
+    let start = layout::blocks_range(&segment).start;
+    segment[start + 3] ^= 1;
+    write(BackupFile::Segment(1), &segment);
+    let backup = list(path, &files());
+    (directory, backup)
+}
+
+/// Checks a backup in which something is wrong, and returns each file with what is wrong with it.
+fn faults(directory: &Path) -> Vec<(String, FaultReason)> {
+    let checked = check_backup(directory).unwrap();
+    assert!(!checked.is_intact());
+    let faults = checked.faults.into_iter().map(|fault| {
+        let path = fault.path.strip_prefix(directory).unwrap();
+        (path.to_str().unwrap().replace('\\', "/"), fault.reason)
+    });
+    faults.collect()
+}
+
+#[test]
+fn an_intact_backup_says_what_it_has() {
+    let (directory, written) = backup();
+    // Somebody may have put a file there.
+    fs::write(directory.path().join("notes.txt"), "before the move").unwrap();
+    let checked = check_backup(directory.path()).unwrap();
+    assert!(checked.is_intact(), "{checked:?}");
+    let CheckedBackup {
+        backup,
+        rules,
+        deletions,
+        descriptions,
+        ..
+    } = checked;
+    assert_eq!((rules, deletions, descriptions), (2, 3, 1));
+    assert_eq!(backup, written);
+    // Damage from before is known, and no reason to refuse the backup.
+    assert_eq!(backup.damaged_blocks(), 1);
+    let sizes = files().into_iter().map(|(file, _)| {
+        let metadata = fs::metadata(file.path(directory.path()));
+        metadata.unwrap().len()
+    });
+    assert_eq!(backup.bytes(), sizes.sum());
+}
+
+#[test]
+fn every_change_to_a_file_is_found() {
+    let (directory, _) = backup();
+    let directory = directory.path();
+    for (file, _) in files() {
+        let path = file.path(directory);
+        let intact = fs::read(&path).unwrap();
+        let expect = |is_expected: fn(&FaultReason) -> bool| {
+            let faults = faults(directory);
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert_eq!(faults[0].0, file.to_string());
+            assert!(is_expected(&faults[0].1), "{faults:?}");
+        };
+        for position in 0..intact.len() {
+            let mut changed = intact.clone();
+            changed[position] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            expect(|reason| matches!(reason, FaultReason::Checksum));
+        }
+        fs::write(&path, &intact[1..]).unwrap();
+        expect(|reason| matches!(reason, FaultReason::Length { .. }));
+        fs::write(&path, [&intact[..], &[0]].concat()).unwrap();
+        expect(|reason| matches!(reason, FaultReason::Length { .. }));
+        fs::remove_file(&path).unwrap();
+        expect(|reason| matches!(reason, FaultReason::Missing));
+        fs::create_dir(&path).unwrap();
+        expect(|reason| matches!(reason, FaultReason::Missing));
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, &intact).unwrap();
+    }
+    assert!(check_backup(directory).unwrap().is_intact());
+
+    // All of them are named, and not only the first.
+    fs::remove_file(directory.join("RULES")).unwrap();
+    let [first, second] = [3, 1].map(|number| BackupFile::Segment(number).path(directory));
+    fs::copy(&first, &second).unwrap();
+    let names: Vec<_> = faults(directory)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["RULES", "segments/00000000000000000001.seg"]);
+
+    fs::remove_file(directory.join("BACKUP")).unwrap();
+    assert_eq!(check_backup(directory).unwrap_err().code(), "NO_BACKUP");
+}
+
+#[test]
+fn a_fault_says_which_file_and_why() {
+    let (directory, _) = backup();
+    let path = directory.path().join("RULES");
+    let intact = fs::read(&path).unwrap();
+    let message = || {
+        let checked = check_backup(directory.path()).unwrap();
+        let message = checked.faults[0].to_string();
+        let path = path.to_str().unwrap();
+        message.strip_prefix(path).unwrap().to_owned()
+    };
+    fs::write(&path, b"NVRL").unwrap();
+    let expected = intact.len();
+    assert_eq!(message(), format!(" has 4 bytes instead of {expected}"));
+    fs::write(&path, vec![0; expected]).unwrap();
+    assert_eq!(message(), " doesn't match its checksum");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(message(), " is missing");
+
+    // From a newer build, which wrote it as it is.
+    let rules = [&layout::header(*b"NVRL", 9)[..], &[0; 4]].concat();
+    fs::write(&path, rules).unwrap();
+    list(directory.path(), &files());
+    assert_eq!(message(), " uses unsupported format version 9");
+}
+
+#[test]
+fn a_fault_of_the_disk_or_of_a_block_says_what_it_is() {
+    let error = std::io::Error::other("the disk is broken");
+    let reason = FaultReason::Unreadable(error).to_string();
+    assert_eq!(reason, "can't be read: the disk is broken");
+    let error = StorageError::InvalidInput("it is too new");
+    let reason = FaultReason::Unusable(error).to_string();
+    assert_eq!(reason, "can't be used: invalid input: it is too new");
+}
+
+#[test]
+fn a_list_that_is_too_long_is_not_read() {
+    let (directory, _) = backup();
+    let path = directory.path().join("BACKUP");
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // This takes no space on the disk.
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let error = check_backup(directory.path()).unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_not_the_directory_of_a_backup() {
+    let (directory, _) = backup();
+    let error = check_backup(&directory.path().join("RULES")).unwrap_err();
+    // Something is there, so this doesn't say that there is no backup.
+    assert_eq!(error.code(), "IO");
+}
+
+#[test]
+fn the_list_and_the_manifest_name_the_same_segments() {
+    for numbers in [&[3][..], &[3, 1, 2]] {
+        let (directory, _) = backup();
+        let manifest = layout::manifest(5, 9, numbers);
+        fs::write(BackupFile::Manifest.path(directory.path()), manifest).unwrap();
+        list(directory.path(), &files());
+        let faults = faults(directory.path());
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].0, "BACKUP");
+    }
+}
+
+/// Without its deletions, for example, the backup would show points again that were deleted.
+#[test]
+fn files_that_the_manifest_requires_are_listed() {
+    let small = [
+        BackupFile::Deletions,
+        BackupFile::Rules,
+        BackupFile::Descriptions,
+    ];
+    for (bit, missing) in small.into_iter().enumerate() {
+        let (directory, _) = backup();
+        let mut files = files();
+        files.retain(|(file, _)| *file != missing);
+        list(directory.path(), &files);
+        let found = faults(directory.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "BACKUP");
+        // A database that never had the file doesn't need it.
+        let manifest = layout::manifest_requiring(7 & !(1 << bit), 5, 9, &[3, 1]);
+        fs::write(BackupFile::Manifest.path(directory.path()), manifest).unwrap();
+        list(directory.path(), &files);
+        assert!(check_backup(directory.path()).unwrap().is_intact());
+    }
+}
+
+/// Larger than what is read at once.
+#[test]
+fn large_files_are_read_to_the_end() {
+    let (directory, _) = backup();
+    let directory = directory.path();
+    let path = BackupFile::Deletions.path(directory);
+    store_deletions(directory, &[deletion(&"cpu".repeat(1_000_000))]).unwrap();
+    let mut contents = fs::read(&path).unwrap();
+    list(directory, &files());
+    assert!(check_backup(directory).unwrap().is_intact());
+    for position in [0, 1_048_576, contents.len() - 1] {
+        contents[position] ^= 1;
+        fs::write(&path, &contents).unwrap();
+        assert!(matches!(faults(directory)[0].1, FaultReason::Checksum));
+        contents[position] ^= 1;
+    }
+}
+
+fn any_backup() -> impl Strategy<Value = Backup> {
+    let file = prop_oneof![
+        Just(BackupFile::Rules),
+        Just(BackupFile::Deletions),
+        Just(BackupFile::Descriptions),
+        any::<u64>().prop_map(BackupFile::Segment),
+    ];
+    let entry = |file: BoxedStrategy<BackupFile>| {
+        (file, any::<(u64, u32, u32)>()).prop_map(|(file, (bytes, checksum, damaged_blocks))| {
+            let has_blocks = matches!(file, BackupFile::Segment(_));
+            BackupEntry {
+                file,
+                bytes,
+                checksum,
+                damaged_blocks: if has_blocks { damaged_blocks } else { 0 },
+            }
+        })
+    };
+    let others = vec(entry(file.boxed()), 0..8);
+    let manifest = entry(Just(BackupFile::Manifest).boxed());
+    let fields = any::<(i64, u64, u64)>();
+    (fields, r"\PC{0,20}", others, manifest, any::<Index>()).prop_map(
+        |((timestamp, retention_ms, points), version, mut files, manifest, position)| {
+            let mut seen = BTreeSet::new();
+            files.retain(|entry| seen.insert(entry.file.to_string()));
+            files.insert(position.index(files.len() + 1), manifest);
+            Backup {
+                timestamp,
+                retention_ms,
+                version,
+                points,
+                files,
+            }
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn the_list_round_trips_and_damage_is_found(
+        backup in any_backup(),
+        position in any::<Index>(),
+        // A checksum notices all damage within four consecutive bytes.
+        masks in vec(any::<u8>(), 1..=4),
+        cut in any::<Index>(),
+    ) {
+        let directory = tempdir().unwrap();
+        backup.store(directory.path()).unwrap();
+        prop_assert_eq!(Backup::load(directory.path()).unwrap(), backup);
+
+        let path = directory.path().join("BACKUP");
+        let intact = fs::read(&path).unwrap();
+        let mut damaged = intact.clone();
+        for (byte, mask) in damaged[position.index(intact.len())..].iter_mut().zip(masks) {
+            *byte ^= mask;
+        }
+        prop_assume!(damaged != intact);
+        for contents in [damaged, intact[..cut.index(intact.len())].to_vec()] {
+            fs::write(&path, &contents).unwrap();
+            prop_assert!(Backup::load(directory.path()).is_err());
+        }
+    }
+}

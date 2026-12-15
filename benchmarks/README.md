@@ -27,7 +27,15 @@ simpler code that did less. Where the disk isn't involved, they look about 2 µs
 each read of 100 points. With the default durability, writes show no difference. So measure both versions of Nova
 with the same version of `nova-bench`, as `--address` allows.
 
+## Comparing with other databases
+
+[Everything for a comparison](comparison/README.md) with Redis, InfluxDB, TimescaleDB, QuestDB, VictoriaMetrics,
+ClickHouse, and Prometheus is prepared. It needs a dedicated Linux server and hasn't run yet.
+
 ## Results
+
+**All of these come from a laptop with macOS.** They show what a change did there. What a server does can be very
+different, and [some conclusions](comparison/README.md#what-has-to-be-measured-again) have to be checked again.
 
 - [2026-12-14: first profiles](results/2026-12-14-profiling/README.md)
 - [2026-12-13: durability modes and sharded writers](results/2026-12-13-durability-modes/README.md)

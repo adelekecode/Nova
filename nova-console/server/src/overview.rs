@@ -16,8 +16,10 @@ use crate::{
     auth::User,
     databases::find_running,
     error::{ApiError, ApiResult},
-    instances::{Instance, SYSTEM},
-    time, usage,
+    instances::{Instance, QUERIES_AT_ONCE, SYSTEM},
+    time,
+    together::together,
+    usage,
 };
 
 /// More would take long, and nobody looks at that many charts at once.
@@ -88,7 +90,6 @@ pub async fn show(
     // Whole periods, because an average of a part of one would be a false first value.
     let from = (to - length).div_euclid(width) * width + width;
     let range = Range { from, to, width };
-    let (metrics, has_more) = metrics(&instance, &range).await?;
     let system = app
         .instances
         .get(SYSTEM)
@@ -105,8 +106,26 @@ pub async fn show(
         id,
         recent,
         time::MINUTE,
-    )
-    .await?;
+    );
+    let (
+        (metrics, has_more),
+        recent,
+        written,
+        asked,
+        answer_us,
+        slowest_us,
+        disk_bytes,
+        memory_bytes,
+    ) = tokio::try_join!(
+        metrics(&instance, &range),
+        recent,
+        read(usage::POINTS, Function::Sum),
+        read(usage::QUERIES, Function::Sum),
+        read(usage::ANSWER_US, Function::Sum),
+        read(usage::SLOWEST_US, Function::Max),
+        read(usage::DISK_BYTES, Function::Max),
+        read(usage::MEMORY_BYTES, Function::Max),
+    )?;
     Ok(Json(json!({
         "from": from,
         "to": to,
@@ -114,12 +133,12 @@ pub async fn show(
         "recent": recent,
         "metrics": metrics,
         "has_more": has_more,
-        "written": read(usage::POINTS, Function::Sum).await?,
-        "asked": read(usage::QUERIES, Function::Sum).await?,
-        "answer_us": read(usage::ANSWER_US, Function::Sum).await?,
-        "slowest_us": read(usage::SLOWEST_US, Function::Max).await?,
-        "disk_bytes": read(usage::DISK_BYTES, Function::Max).await?,
-        "memory_bytes": read(usage::MEMORY_BYTES, Function::Max).await?,
+        "written": written,
+        "asked": asked,
+        "answer_us": answer_us,
+        "slowest_us": slowest_us,
+        "disk_bytes": disk_bytes,
+        "memory_bytes": memory_bytes,
     })))
 }
 
@@ -137,12 +156,11 @@ async fn metrics(instance: &Instance, range: &Range) -> ApiResult<(Vec<Metric>, 
     let has_more = found.len() > METRICS;
     found.truncate(METRICS);
     found.sort_unstable();
-    let mut metrics = Vec::new();
-    for (name, numbers) in found {
+    let metrics = found.into_iter().map(|(name, numbers)| {
         let series = numbers.first().copied().unwrap_or(0);
-        metrics.push(metric(instance, range, name, series).await);
-    }
-    Ok((metrics, has_more))
+        metric(instance, range, name, series)
+    });
+    Ok((together(QUERIES_AT_ONCE, metrics.collect()).await, has_more))
 }
 
 /// A question can fail because there is too much to read. The others are still worth showing.
@@ -166,17 +184,41 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
     } else {
         Function::Avg
     };
-    let counts = combined(Function::Count).await.unwrap_or_default();
-    let newest = if series <= JUDGED {
-        ask_since(range.to - 7 * time::DAY, Operation::Last(10)).await
-    } else {
-        None
+    let (has_lines, has_limits) = (series <= LINES, series > LINES && !is_rate);
+    let combined_if = async |is_wanted: bool, function| {
+        if is_wanted {
+            combined(function).await
+        } else {
+            None
+        }
     };
+    let newest = async {
+        if series <= JUDGED {
+            ask_since(range.to - 7 * time::DAY, Operation::Last(10)).await
+        } else {
+            None
+        }
+    };
+    let each = async {
+        if has_lines {
+            ask(range.by_period(course, None)).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (counts, newest, each, average, low, high) = tokio::join!(
+        combined(Function::Count),
+        newest,
+        each,
+        combined_if(!has_lines, course),
+        combined_if(has_limits, Function::Min),
+        combined_if(has_limits, Function::Max),
+    );
     let health = newest.as_deref().map(|newest| health_of(newest, range.to));
-    let (mut lines, mut low, mut high) = (Vec::new(), None, None);
-    if series <= LINES {
+    let mut lines = Vec::new();
+    if has_lines {
         let newest = newest.unwrap_or_default();
-        for result in ask(range.by_period(course, None)).await {
+        for result in each {
             let last = newest.iter().find(|newest| newest.key == result.key);
             lines.push(Line {
                 points: points_of(&result),
@@ -184,16 +226,12 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
                 labels: labels_of(&result),
             });
         }
-    } else if let Some(points) = combined(course).await {
+    } else if let Some(points) = average {
         lines.push(Line {
             labels: Vec::new(),
             points,
             latest: None,
         });
-        if !is_rate {
-            low = combined(Function::Min).await;
-            high = combined(Function::Max).await;
-        }
     }
     Metric {
         name,
@@ -202,7 +240,7 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
         lines,
         low,
         high,
-        counts,
+        counts: counts.unwrap_or_default(),
         health,
     }
 }

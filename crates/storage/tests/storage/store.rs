@@ -52,7 +52,7 @@ fn a_segment_appears_only_once_it_is_finished() {
     let mut writer = store.create_segment().unwrap();
     let series = sample();
     writer
-        .add_series(&series[0].0, series[0].1.concat())
+        .add_series(&Arc::new(series[0].0.clone()), series[0].1.concat())
         .unwrap();
     let temporary = format!("{FIRST}.tmp");
     assert_eq!(names(directory.path()), [&temporary[..], "MANIFEST"]);
@@ -73,7 +73,7 @@ fn traces_of_a_crash_before_the_commit_are_ignored() {
 
     // A crash while writing a segment leaves any prefix of it under a temporary name, a crash
     // before the commit leaves a complete one, and a crash during it leaves part of a manifest.
-    let segment = layout::segment(&sample(), &SMALLEST);
+    let segment = layout::segment(layout::NEWEST, &sample(), &SMALLEST);
     let partial = directory.path().join("00000000000000000007.seg.tmp");
     let uncommitted = directory.path().join("00000000000000000005.seg");
     fs::write(&uncommitted, &segment).unwrap();
@@ -153,7 +153,7 @@ fn an_existing_segment_is_never_replaced() {
     let mut store = SegmentStore::open(directory.path()).unwrap();
     let mut writer = store.create_segment().unwrap();
     writer
-        .add_series(&key("a", &[]), points(&[(1, 1.0)]))
+        .add_series(&Arc::new(key("a", &[])), points(&[(1, 1.0)]))
         .unwrap();
     fs::write(directory.path().join(FIRST), b"existing").unwrap();
 
@@ -189,7 +189,7 @@ fn missing_files_are_errors() {
 fn damage_to_any_byte_of_the_manifest_is_reported() {
     let directory = tempdir().unwrap();
     for name in [FIRST, SECOND] {
-        let segment = layout::segment(&sample(), &SMALLEST);
+        let segment = layout::segment(layout::NEWEST, &sample(), &SMALLEST);
         fs::write(directory.path().join(name), segment).unwrap();
     }
     let path = directory.path().join("MANIFEST");

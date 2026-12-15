@@ -3,11 +3,16 @@
 use std::{collections::BTreeMap, fs, ops::RangeInclusive, sync::Arc};
 
 use nova_storage::{Keep, MAX_BLOCK_POINTS, Segment, SegmentStore, StorageError, verify_segment};
-use nova_types::{Point, SeriesKey};
+use nova_types::{
+    MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, Point, STORED_LABEL_BYTES, SeriesKey,
+};
 use proptest::prelude::*;
 use tempfile::tempdir;
 
-use crate::layout::{Series, assert_holds, bits, key, names, points, write_segment};
+use crate::layout::{
+    self, SMALLEST, STALE_MARKER, Series, VERSIONS, assert_holds, bits, key, names, points,
+    stored_key, write_segment,
+};
 
 fn merge(store: &mut SegmentStore, inputs: &[Arc<Segment>]) -> Result<Segment, StorageError> {
     let mut merge = store.start_merge(inputs)?;
@@ -17,6 +22,22 @@ fn merge(store: &mut SegmentStore, inputs: &[Arc<Segment>]) -> Result<Segment, S
 
 fn commit(store: &mut SegmentStore, series: &[Series]) -> Arc<Segment> {
     let segment = Arc::new(write_segment(store, series));
+    store.commit(&[Arc::clone(&segment)], 0).unwrap();
+    segment
+}
+
+/// Like [`commit`], but for a segment of any version.
+fn commit_version(store: &mut SegmentStore, version: u32, series: &[Series]) -> Arc<Segment> {
+    let path = write_segment(store, series).path().to_owned();
+    let in_blocks = |points: &Vec<Point>| -> Vec<Vec<Point>> {
+        points.chunks(MAX_BLOCK_POINTS).map(<[_]>::to_vec).collect()
+    };
+    let series: Vec<Series> = series
+        .iter()
+        .map(|(key, blocks)| (key.clone(), in_blocks(&blocks.concat())))
+        .collect();
+    fs::write(&path, layout::segment(version, &series, &SMALLEST)).unwrap();
+    let segment = Arc::new(Segment::open(path).unwrap());
     store.commit(&[Arc::clone(&segment)], 0).unwrap();
     segment
 }
@@ -133,6 +154,73 @@ fn small_blocks_become_full_ones() {
 }
 
 #[test]
+fn merging_saves_as_much_memory_as_expected() {
+    let ramp = |start: i64, count: usize| -> Vec<_> {
+        (start..).take(count).map(|time| (time, 1.0)).collect()
+    };
+    let full = MAX_BLOCK_POINTS;
+    // Full blocks stay as they are, and two small ones become one.
+    for (first, second) in [
+        (full, full),
+        (3 * full, 10),
+        (10, 10),
+        (full + 10, full + 20),
+    ] {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let segments = [
+            commit(&mut store, &one("cpu", &ramp(0, first))),
+            commit(&mut store, &one("cpu", &ramp(1_000_000, second))),
+        ];
+        let [a, b] = [&segments[0], &segments[1]].map(|segment| segment.series().next().unwrap());
+        let expected = a.bytes_saved_by_merging(&b);
+        assert_eq!(expected, b.bytes_saved_by_merging(&a));
+        let before: usize = segments.iter().map(|segment| segment.index_bytes()).sum();
+        let saved = before - merge(&mut store, &segments).unwrap().index_bytes();
+        // Nearly, because places that stay free in the last block are divided among both.
+        assert!(
+            saved.abs_diff(expected) < 2,
+            "{first} {second}: {saved} {expected}"
+        );
+    }
+}
+
+#[test]
+fn segments_share_their_keys() {
+    let directory = tempdir().unwrap();
+    let keys: Vec<_> = ["a", "b", "c"].map(|name| Arc::new(key(name, &[]))).into();
+    let is_shared = |segment: &Segment, expected: &[usize]| {
+        let found: Vec<_> = segment.series().map(|series| series.shared_key()).collect();
+        assert_eq!(found.len(), expected.len());
+        let mut pairs = found.iter().zip(expected);
+        assert!(pairs.all(|(found, &expected)| Arc::ptr_eq(found, &keys[expected])));
+    };
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    for (time, present) in [(1, [0, 1]), (2, [1, 2])] {
+        let mut writer = store.create_segment().unwrap();
+        for series in present {
+            writer
+                .add_series(&keys[series], points(&[(time, 1.0)]))
+                .unwrap();
+        }
+        let segment = Arc::new(writer.finish().unwrap());
+        is_shared(&segment, &present);
+        store.commit(&[segment], 0).unwrap();
+    }
+    drop(store);
+
+    let share = |found: SeriesKey| {
+        let mut keys = keys.iter();
+        Arc::clone(keys.find(|key| ***key == found).unwrap())
+    };
+    let mut store = SegmentStore::open_sharing(directory.path(), share).unwrap();
+    let segments = store.segments().to_vec();
+    is_shared(&segments[0], &[0, 1]);
+    is_shared(&segments[1], &[1, 2]);
+    is_shared(&merge(&mut store, &segments).unwrap(), &[0, 1, 2]);
+}
+
+#[test]
 fn series_can_end_where_a_step_does() {
     let directory = tempdir().unwrap();
     let mut store = SegmentStore::open(directory.path()).unwrap();
@@ -145,6 +233,35 @@ fn series_can_end_where_a_step_does() {
     assert_holds(&merge(&mut store, &[segment]).unwrap(), &series);
 }
 
+/// Files of version 2 can have names that nothing writes yet. Merging must not change or refuse them.
+#[test]
+fn names_that_are_not_accepted_yet_survive_a_merge() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let value = "x".repeat(MAX_STORED_SERIES_BYTES - "m".len() - "n".len() - STORED_LABEL_BYTES);
+    let names: Vec<_> = (0..MAX_STORED_LABELS).map(|n| format!("{n:04}")).collect();
+    let many: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    let keys = [
+        stored_key("m", &many),
+        stored_key("m", &[("n", &value)]),
+        stored_key("m", &[("path", "two\nlines"), ("service.name", "\0")]),
+    ];
+    let series = |values: &[(i64, f64)]| -> Vec<Series> {
+        let keys = keys.iter().cloned();
+        keys.map(|key| (key, vec![points(values)])).collect()
+    };
+    let inputs = [(1, 1.0), (2, 2.0)].map(|point| commit_version(&mut store, 2, &series(&[point])));
+    let merged = Arc::new(merge(&mut store, &inputs).unwrap());
+    store.replace(&inputs, &merged).unwrap();
+
+    let expected = series(&[(1, 1.0), (2, 2.0)]);
+    let contents = fs::read(merged.path()).unwrap();
+    assert_eq!(contents, layout::segment(2, &expected, &SMALLEST));
+    drop((store, inputs, merged));
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_holds(&store.segments()[0], &expected);
+}
+
 #[test]
 fn damage_ends_a_merge_instead_of_spreading() {
     let directory = tempdir().unwrap();
@@ -152,7 +269,8 @@ fn damage_ends_a_merge_instead_of_spreading() {
     let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
     let path = segments[0].path();
     let mut bytes = fs::read(path).unwrap();
-    bytes[14] ^= 1;
+    let first = layout::blocks_range(&bytes).start;
+    bytes[first] ^= 1;
     fs::write(path, bytes).unwrap();
 
     let error = merge(&mut store, &segments).unwrap_err();
@@ -256,7 +374,8 @@ fn damage_to_points_that_are_left_out_does_not_matter() {
     let values: Vec<_> = (0..end + 2).map(|time| (time, 1.0)).collect();
     let segment = commit(&mut store, &one("cpu", &values));
     let mut bytes = fs::read(segment.path()).unwrap();
-    bytes[14] ^= 1;
+    let first = layout::blocks_range(&bytes).start;
+    bytes[first] ^= 1;
     fs::write(segment.path(), bytes).unwrap();
 
     let mut merge = store.start_merge(&[Arc::clone(&segment)]).unwrap();
@@ -324,7 +443,8 @@ fn damage_to_deleted_blocks_does_not_matter() {
     let values: Vec<_> = (0..end + 2).map(|time| (time, 1.0)).collect();
     let segment = commit(&mut store, &one("cpu", &values));
     let mut bytes = fs::read(segment.path()).unwrap();
-    bytes[14] ^= 1;
+    let blocks = layout::blocks_range(&bytes);
+    bytes[blocks.start] ^= 1;
     fs::write(segment.path(), bytes).unwrap();
 
     let keep = |deleted| Keep {
@@ -374,18 +494,21 @@ fn any_segment() -> impl Strategy<Value = Vec<(usize, i64, usize, i64, u64)>> {
         6 => 1_usize..40,
         1 => MAX_BLOCK_POINTS - 2..2 * MAX_BLOCK_POINTS + 2,
     ];
-    let run = (0_usize..4, -50_i64..50, length, 1_i64..4, any::<u64>());
+    // The values count up from this one, so that one of them can be a marker.
+    let value =
+        prop_oneof![3 => any::<u64>(), 1 => STALE_MARKER.to_bits() - 20..=STALE_MARKER.to_bits()];
+    let run = (0_usize..4, -50_i64..50, length, 1_i64..4, value);
     prop::collection::vec(run, 1..5)
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(60))]
 
-    /// Merging gives what writing every input in turn to an ordered map would, without the points that
-    /// are too old, and those that were deleted from that input.
+    /// Merging gives what writing every input in turn to an ordered map would, whatever their versions, without
+    /// the points that are too old, and those that were deleted from that input.
     #[test]
     fn agrees_with_an_ordered_map(
-        inputs in prop::collection::vec(any_segment(), 1..6),
+        inputs in prop::collection::vec((prop::sample::select(&VERSIONS[..]), any_segment()), 1..6),
         // Most blocks are cut in two by some of these, and others are left out or kept as a whole.
         keep_from in prop::array::uniform4(prop_oneof![
             2 => Just(i64::MIN),
@@ -406,7 +529,7 @@ proptest! {
         };
         let (mut left_out, mut only_expired) = (0, 0);
         let mut segments = Vec::new();
-        for (input, runs) in inputs.into_iter().enumerate() {
+        for (input, (version, runs)) in inputs.into_iter().enumerate() {
             let mut series: BTreeMap<SeriesKey, BTreeMap<i64, u64>> = BTreeMap::new();
             for (index, start, length, step, value) in runs {
                 let timestamps = (0..length).map(|point| start + step * i64::try_from(point).unwrap());
@@ -431,7 +554,7 @@ proptest! {
                     (key, vec![points.collect()])
                 })
                 .collect();
-            segments.push(commit(&mut store, &series));
+            segments.push(commit_version(&mut store, version, &series));
         }
 
         expected.retain(|_, points| !points.is_empty());
@@ -455,6 +578,14 @@ proptest! {
         let found: Vec<_> = merged
             .series()
             .map(|series| {
+                let mut blocks = series.blocks(i64::MIN, i64::MAX);
+                assert!(blocks.all(|block| {
+                    let stats = block.stats();
+                    let points = block.read().unwrap();
+                    let is_marker = |point: &&Point| point.value.to_bits() == STALE_MARKER.to_bits();
+                    let markers = points.iter().filter(is_marker).count();
+                    stats.sum.is_some() && stats.markers.map(|markers| markers as usize) == Some(markers)
+                }));
                 let points = series.read_range(i64::MIN, i64::MAX).unwrap();
                 (series.key().clone(), bits(&points))
             })

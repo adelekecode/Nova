@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shows what moving points to disk and merging cost writes, on a disk of a given speed.
+# Shows what merging large segments costs writes, on a disk of a given speed.
 # See scripts/README.md.
 #
 # Usage: scripts/slow_disk.sh DIRECTORY [BYTES_PER_SECOND OPERATIONS_PER_SECOND]
@@ -19,18 +19,24 @@ bandwidth=${2:-}
 operations=${3:-}
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# The database that every run starts with: with 64 segments of about 19 MiB, the server has eight merges of
+# 150 MiB to do, and then one of 1.2 GiB.
+prepared_segments=${PREPARED_SEGMENTS:-64}
+prepared_points=${PREPARED_POINTS:-10000000}
+prepare_seconds=${PREPARE_SECONDS:-1800}
 requests=${RATE:-500}
 # Not the default of nova-bench, whose values never change. Segments would then be almost empty.
 dataset=${DATASET:-iot}
 clients=${CLIENTS:-64}
 points=${BATCH_SIZE:-20}
-seconds=${SECONDS_PER_RUN:-600}
+seconds=${SECONDS_PER_RUN:-300}
 repeats=${REPEATS:-3}
 segment_points=${SEGMENT_POINTS:-100000}
 address=127.0.0.1:${PORT:-17422}
 status=127.0.0.1:${STATUS_PORT:-17423}
 
-for command in cargo curl git; do
+((prepared_segments >= 8)) || fail "PREPARED_SEGMENTS has to be at least 8, or there is nothing to merge"
+for command in cargo curl git python3; do
     command -v "$command" >/dev/null || fail "$command is not installed"
 done
 limit=()
@@ -48,6 +54,14 @@ fi
 
 work=$(mktemp -d "$directory/nova-slow-disk.XXXXXX")
 server=
+writer=
+stop_writer() {
+    if [[ -n $writer ]]; then
+        kill "$writer" 2>/dev/null || true
+        wait "$writer" 2>/dev/null || true
+        writer=
+    fi
+}
 stop_server() {
     if [[ -n $server ]]; then
         kill "$server" 2>/dev/null || true
@@ -55,7 +69,7 @@ stop_server() {
         server=
     fi
 }
-trap 'stop_server; rm -rf -- "$work"' EXIT
+trap 'stop_writer; stop_server; rm -rf -- "$work"' EXIT
 
 cargo build --release -p nova-server -p nova-bench
 # The same commit, but with so many segments for one merge that there never is one.
@@ -66,6 +80,7 @@ policy=$source/crates/engine/src/merge_policy.rs
 sed -i.bak 's/{ 3 } else { 8 };/{ 3 } else { 1_000_000 };/' "$policy"
 ! cmp -s "$policy" "$policy.bak" || fail "the constant in $policy has changed; update this script"
 cargo build --release -p nova-server --manifest-path "$source/Cargo.toml" --target-dir target/slow-disk/build
+without_merges=target/slow-disk/build/release/nova-server
 
 output=target/slow-disk/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$output"
@@ -78,22 +93,95 @@ mkdir -p "$output"
     df "$directory"
 } | tee "$output/README.txt"
 
-# Runs the load on a new server. Takes the name of the run, the server, and its options.
-measure() {
-    local name=$1 binary=$2
-    shift 2
-    local data=$work/$name log=$output/$name.log
+# Runs a command with the limit on the disk, and prints how many milliseconds it took.
+time_limited() {
+    local started
+    started=$(date +%s%N)
+    "${limit[@]}" "$@" 2>/dev/null || fail "this command failed with a limit on the disk: $*"
+    echo $((($(date +%s%N) - started) / 1000000))
+}
+
+# Stops if the limit has no effect, so that nobody compares numbers from a disk without one. Both tests write as much
+# as the limit allows in three seconds.
+check_limit() {
+    if ((${#limit[@]} == 0)); then
+        echo "limit on the disk: NONE, these numbers are for the disk as it is"
+        return
+    fi
+    local bytes took file=$work/limit
+    bytes=$(numfmt --from=si "$bandwidth")
+    # Delayed writes, synchronized at the end, as the server writes segments.
+    took=$(time_limited dd if=/dev/zero of="$file" bs=1M count=$((3 * bytes / 1048576)) conv=fsync)
+    ((took >= 2000)) || fail "the limit on bytes doesn't work: three seconds of writing took $took ms"
+    echo "limit on bytes: WORKS, three seconds of writing took $took ms"
+    # Each one waits for the disk, as the log does.
+    took=$(time_limited dd if=/dev/zero of="$file" bs=4k count=$((3 * operations)) oflag=dsync)
+    ((took >= 2000)) || fail "the limit on operations doesn't work: three seconds of writing took $took ms"
+    echo "limit on operations: WORKS, three seconds of writing took $took ms"
+    echo "(Much more than 3,000 ms means that the disk itself is slower than the limit.)"
+    rm -f "$file"
+}
+
+# Starts a server, with a limit on its disk if there is one. Takes a name for its log, the directory of the database,
+# and the server with its options.
+start_server() {
+    local log=$output/$1.log data=$2 binary=$3
+    shift 3
+    rm -f "$work/pid"
     # The process ID is that of the server itself, whatever starts it.
     # shellcheck disable=SC2016
     ${limit[@]+"${limit[@]}"} \
         sh -c 'echo $$ >"$0"; RUST_LOG=nova_engine=debug,info NO_COLOR=1 exec "$@"' "$work/pid" "$binary" --data-dir "$data" \
         --listen "$address" --status-listen "$status" "$@" >"$log" 2>&1 &
-    for _ in {1..100}; do
-        ! curl --silent --fail --output /dev/null "http://$status/ready" || break
+    # It may have to read a large log first.
+    for _ in {1..3000}; do
+        [[ ! -s $work/pid ]] || server=$(<"$work/pid")
+        ! curl --silent --fail --output /dev/null "http://$status/ready" || return 0
         sleep 0.1
     done
-    server=$(<"$work/pid")
-    curl --silent --fail --output /dev/null "http://$status/ready" || fail "the server didn't start; see $log"
+    fail "the server didn't start; see $log"
+}
+
+# Prints the value of a metric of the running server.
+metric() {
+    curl --silent --fail "http://$status/metrics" | awk -v metric="$1" '$1 == metric { print $2 }'
+}
+
+# Writes the database that all runs start with, as fast as the disk can. Nothing is merged yet.
+prepare() {
+    # Also for the functions that this calls.
+    local limit=() moved=0
+    echo "Preparing $prepared_segments segments of $prepared_points points"
+    start_server prepare "$work/prepared" "$without_merges" --durability unsafe \
+        --max-segment-points "$prepared_points" --max-segment-bytes 1000000000
+    # All in one run, because another one would write the same timestamps again. These are other series than those of
+    # the load. Stopped below.
+    target/release/nova-bench --address "$address" --clients 16 --batch-sizes 20 --dataset financial \
+        --seconds "$prepare_seconds" --warmup-seconds 0 >"$output/prepare.txt" 2>&1 &
+    writer=$!
+    while ((moved < prepared_segments)); do
+        sleep 0.2
+        kill -0 "$writer" 2>/dev/null || fail "the database wasn't complete in time; see $output/prepare.txt"
+        moved=$(metric nova_checkpoint_duration_seconds_count)
+    done
+    stop_writer
+    stop_server
+    echo "prepared: $moved segments, $(size_of "$work/prepared/segments") MiB" | tee -a "$output/README.txt"
+}
+
+size_of() {
+    du -sk "$1" | awk '{ print int($1 / 1024) }'
+}
+
+# Runs the load on a copy of the prepared database. Takes the name of the run, the server, and its options.
+measure() {
+    local name=$1 binary=$2
+    shift 2
+    local data=$work/$name
+    cp -R "$work/prepared" "$data"
+    # What the copy left in memory must not count for the server.
+    sync
+    start_server "$name" "$data" "$binary" "$@"
 
     echo "== $name" | tee -a "$output/results.txt"
     target/release/nova-bench --address "$address" --clients "$clients" --batch-sizes "$points" \
@@ -110,18 +198,53 @@ count() {
     awk -v metric="nova_$2_duration_seconds_count" '$1 == metric { print $2 }' "$output/$1.metrics"
 }
 
-# In turns, so that a disk that gets slower over time affects all three alike.
+# Prints the size of the largest merged file in MiB.
+largest_merge() {
+    awk '/ merged segments / && match($0, / bytes=[0-9]+/) {
+            bytes = substr($0, RSTART + 7, RLENGTH - 7)
+            if (bytes + 0 > most) most = bytes + 0
+        }
+        END { print int(most / 1048576) }' "$output/$1.log"
+}
+
+# Prints the middle one of the runs for each server.
+summarize() {
+    python3 - "$output" <<'PYTHON'
+import json, pathlib, re, statistics, sys
+
+output = pathlib.Path(sys.argv[1])
+print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'memory wait s':>14} {'checkpoint wait s':>18}")
+for server in ["b-checkpoints", "c-merges"]:
+    rows = []
+    for path in sorted(output.glob(f"{server}-*.json")):
+        writes = json.loads(path.read_text())["results"][0]
+        metrics = dict(re.findall(r"^(\w+) (\S+)$", path.with_suffix(".metrics").read_text(), re.M))
+        moved = float(metrics["nova_checkpoint_wait_seconds_count"])
+        rows.append([
+            *(writes[name] for name in ["p50_ms", "p99_ms", "p999_ms", "max_ms"]),
+            float(metrics["nova_memory_wait_seconds_total"]),
+            float(metrics["nova_checkpoint_wait_seconds_sum"]) / max(moved, 1),
+        ])
+    middle = [statistics.median(column) for column in zip(*rows)]
+    print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:14.1f} {:18.2f}".format(server, *middle))
+PYTHON
+}
+
+check_limit | tee -a "$output/README.txt"
+prepare
+size=$(size_of "$work/prepared/segments")
+
+# In turns, so that a disk that gets slower over time affects both alike.
 for ((repeat = 1; repeat <= repeats; repeat++)); do
-    # A: nothing in the background. Memory has to hold all points.
-    measure "a-nothing-$repeat" target/release/nova-server \
-        --max-segment-points 1000000000 --max-segment-bytes 1000000000000
-    [[ $(count "a-nothing-$repeat" checkpoint) == 0 ]] || fail "run A moved points to disk; shorten the runs"
     # B: points move to disk.
-    measure "b-checkpoints-$repeat" target/slow-disk/build/release/nova-server \
-        --max-segment-points "$segment_points"
+    measure "b-checkpoints-$repeat" "$without_merges" --max-segment-points "$segment_points"
+    [[ $(count "b-checkpoints-$repeat" merge) == 0 ]] || fail "run B merged segments"
     # C: points move to disk, and segments are merged.
     measure "c-merges-$repeat" target/release/nova-server --max-segment-points "$segment_points"
-    [[ $(count "c-merges-$repeat" merge) != 0 ]] || fail "run C merged nothing; use smaller segments or longer runs"
+    merged=$(largest_merge "c-merges-$repeat")
+    echo "largest merged file: $merged MiB" | tee -a "$output/results.txt"
+    ((merged * 2 >= size)) || fail "run C didn't get to the largest merge; use longer runs"
 done
 
+summarize | tee -a "$output/results.txt"
 echo "Saved $output"

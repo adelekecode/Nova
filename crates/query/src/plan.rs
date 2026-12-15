@@ -12,11 +12,11 @@ pub struct PlannedChunk<C> {
 }
 
 /// Selects the chunks that overlap the part of the queried range that a series is visible in, and those
-/// that need not be read.
+/// that need not be read. Without a query, every point is needed, so statistics are never enough.
 ///
 /// Fails with a description of the problem if a chunk's description is impossible.
 pub fn plan<C>(
-    query: &Query,
+    query: Option<&Query>,
     range: TimeRange,
     chunks: Vec<ChunkInfo<C>>,
 ) -> Result<Vec<PlannedChunk<C>>, &'static str> {
@@ -25,7 +25,7 @@ pub fn plan<C>(
         validate(&info)?;
         if info.first_timestamp <= range.end() && info.last_timestamp >= range.start() {
             planned.push(PlannedChunk {
-                use_statistics: statistics_suffice(query, range, &info),
+                use_statistics: query.is_some_and(|query| statistics_suffice(query, range, &info)),
                 info,
                 precedence,
             });

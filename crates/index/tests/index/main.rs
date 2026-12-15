@@ -2,9 +2,7 @@
 
 mod limits;
 mod model;
-mod round_trip;
 mod selectors;
-mod snapshot;
 
 use nova_types::{LabelMatcher, LabelSet, MatchKind, MetricName, Selector, SeriesKey};
 

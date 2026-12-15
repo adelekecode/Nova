@@ -22,9 +22,10 @@ use crate::{
     config::Claude,
     databases,
     error::{ApiError, ApiResult, Body},
-    instances::Instance,
+    instances::{Instance, QUERIES_AT_ONCE},
     limits::LIMITS,
     time,
+    together::together,
 };
 
 const MODEL: &str = "claude-sonnet-5-5";
@@ -162,15 +163,20 @@ async fn describe(instance: &Instance) -> ApiResult<String> {
     if metrics.is_empty() {
         return Ok("There is nothing in this database yet.".to_owned());
     }
+    let labels = metrics
+        .iter()
+        .take(DESCRIBED)
+        .map(|(metric, _)| databases::labels_of(instance, metric, 8, 20));
+    let mut labels = together(QUERIES_AT_ONCE, labels.collect())
+        .await
+        .into_iter();
     let mut text = String::new();
-    for (index, (metric, numbers)) in metrics.iter().enumerate() {
+    for (metric, numbers) in &metrics {
         let series = numbers.first().copied().unwrap_or(0);
         let _ = write!(text, "{metric} ({series} series)");
-        if index < DESCRIBED {
-            for label in databases::labels_of(instance, metric, 8, 20).await? {
-                let more = if label.has_more { ", and more" } else { "" };
-                let _ = write!(text, "\n  {}: {}{more}", label.name, json!(label.values));
-            }
+        for label in labels.next().transpose()?.unwrap_or_default() {
+            let more = if label.has_more { ", and more" } else { "" };
+            let _ = write!(text, "\n  {}: {}{more}", label.name, json!(label.values));
         }
         text.push('\n');
     }

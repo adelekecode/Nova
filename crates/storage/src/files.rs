@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -47,6 +47,14 @@ impl UnpublishedFile {
         self.output
             .write_all(bytes)
             .map_err(|error| StorageError::io(&self.temporary, error))
+    }
+
+    /// Replaces the first bytes, which must have been written already. Nothing can be written after this.
+    pub fn write_start(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.output
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| StorageError::io(&self.temporary, error))?;
+        self.write(bytes)
     }
 
     /// Makes the file durable under its final name, replacing any file already there.

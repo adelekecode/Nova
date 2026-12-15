@@ -10,7 +10,6 @@
 use std::{
     env,
     error::Error,
-    fs,
     process::{self, Command},
     time::{Duration, Instant},
 };
@@ -74,16 +73,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             .join(", ");
         report(&index, &format!("[{name}]"), matchers)?;
     }
-
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("index");
-    let start = Instant::now();
-    index.save(&path)?;
-    let size = fs::metadata(&path)?.len() / 1024;
-    println!("\nsnapshot: {size} KiB, saved in {:?}", start.elapsed());
-    let start = Instant::now();
-    let loaded = SeriesIndex::load(&path, limits)?;
-    println!("{} series loaded in {:?}", loaded.len(), start.elapsed());
     Ok(())
 }
 

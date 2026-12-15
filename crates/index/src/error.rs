@@ -1,7 +1,5 @@
 //! Index errors.
 
-use std::{io, path::PathBuf};
-
 use nova_types::MetricName;
 use thiserror::Error;
 
@@ -38,30 +36,6 @@ pub enum IndexError {
         /// What is wrong, on one line.
         reason: String,
     },
-    /// An I/O operation failed.
-    #[error("I/O error on index snapshot {}: {source}", .path.display())]
-    Io {
-        /// The snapshot.
-        path: PathBuf,
-        /// What went wrong.
-        source: io::Error,
-    },
-    /// A snapshot is damaged, so none of it was loaded.
-    #[error("index snapshot {} is damaged: {reason}", .path.display())]
-    Damaged {
-        /// The snapshot.
-        path: PathBuf,
-        /// What is wrong with it.
-        reason: &'static str,
-    },
-    /// An intact snapshot uses a format version this build does not know.
-    #[error("index snapshot {} uses unsupported format version {version}", .path.display())]
-    UnsupportedVersion {
-        /// The snapshot.
-        path: PathBuf,
-        /// The version in its header.
-        version: u32,
-    },
 }
 
 impl IndexError {
@@ -75,9 +49,6 @@ impl IndexError {
             Self::MetricSeriesLimit { .. } => "METRIC_SERIES_LIMIT",
             Self::LabelValuesLimit { .. } => "LABEL_VALUES_LIMIT",
             Self::InvalidRegex { .. } => "INVALID_REGEX",
-            Self::Io { .. } => "IO",
-            Self::Damaged { .. } => "CORRUPT",
-            Self::UnsupportedVersion { .. } => "UNSUPPORTED_VERSION",
         }
     }
 }

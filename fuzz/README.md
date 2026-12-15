@@ -10,14 +10,15 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `arguments` | A command that arrives as separate arguments means the same as in one line, and no argument adds words to it |
 | `timeseries` | Parsing a time series command of Redis never panics, the result keeps the rules that the server relies on, and it can be written and read again |
 | `promql` | Reading a query of Prometheus never panics or exceeds its limits, and what was read can be written and read again |
+| `http` | Lines, JSON, and other texts in HTTP requests never cause a panic, and all points that are accepted can be stored and mean the same in Nova's own protocol |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
 | `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
-| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden |
+| `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden. A copy in a backup has the same points and the same index, whatever happens to the file meanwhile |
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
+| `backup` | The list of files in a backup is read exactly as it was stored, or not at all, and names no file outside of the backup |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
-| `index_snapshot` | A snapshot loads completely or not at all, saving it again gives the same file, and the next identifier is kept |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 
 ## Running
@@ -30,8 +31,8 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, and `values` write small files for every
-input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
+All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, and `values` write small files for
+every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them much faster. On
 macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
 
 ```bash
@@ -64,9 +65,8 @@ Formats with checksums reject almost all random input at once. Give the input co
 decoder behind them is reached too. There are two ways to do it:
 
 - `write_log` in `src/lib.rs` puts a correct frame header before parts of the input.
-- `segment` and `index_snapshot` build a file that is mostly valid, change a few bytes, and only then
-  compute the checksums. This reaches much deeper. If nothing was changed, the target also knows what the
-  file has to contain.
+- `segment` builds a file that is mostly valid, changes a few bytes, and only then computes the checksums. This
+  reaches much deeper. If nothing was changed, the target also knows what the file has to contain.
 
 Text has a similar problem, since random text almost never spells a keyword. There are two ways to solve it:
 
@@ -83,6 +83,6 @@ These files build formats by hand, and have to change when the format does:
 | Log | `write_log` in `src/lib.rs` |
 | Segments and the manifest | `crates/storage/tests/storage/layout.rs`, shared with the tests there |
 | Retention rules | `fuzz_targets/rules.rs` |
+| The list of files in a backup | `fuzz_targets/backup.rs` |
 | Descriptions of series | `fuzz_targets/descriptions.rs` |
 | Deletions | `fuzz_targets/deletions.rs` |
-| Index snapshots | `fuzz_targets/index_snapshot.rs` |

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Benchmarks } from "../landing/benchmarks.tsx";
 import { Finale, Story, useStory } from "../landing/story.tsx";
 import { API_URL, type Limits } from "../lib/api.ts";
 import { bytes, count } from "../lib/format.ts";
@@ -41,6 +42,7 @@ export function Landing() {
       <div data-theme="dark" className="absolute inset-x-0 top-0 z-20"><PublicHeader /></div>
       <main>
         <Story story={story} />
+        <Benchmarks />
 
         <section className="relative border-y border-line bg-surface">
           <div className={`${wide} py-20 lg:py-28`}>

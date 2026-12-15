@@ -1,7 +1,8 @@
 # Commands
 
 What clients can send to a Nova server, and what it answers. [OPERATIONS.md](OPERATIONS.md) describes how to
-run one, and [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis.
+run one, [REDIS.md](REDIS.md) how to use Redis clients and the time-series commands of Redis, and [HTTP.md](HTTP.md) how
+to write and query over HTTP.
 
 | Command | Meaning |
 | --- | --- |
@@ -53,6 +54,13 @@ Conditions compare a label with a value (`=`, `!=`), compare its whole value wit
 - `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
   second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
+
+**The last digits of `SUM` and `AVG` can change**, because Nova adds up large amounts of data in parts, and these parts
+change when it moves points to disk or merges files. Stored points never change, and `MIN`, `MAX`, and `COUNT` are always
+exact. So are sums of whole numbers below about 9 × 10^15. For other sums, about 15 digits stay the same if all
+values are positive or all are negative. If large positive and negative values nearly cancel out, what is left is small,
+and the difference can be visible in it. It is at most 3 × 2^-52, or 7 × 10^-16, times the sum of all values without
+their signs.
 
 The response is `SERIES <count>`, and then for each series its key, its number of points, and that many
 timestamps and values, all separated by spaces:
@@ -248,8 +256,9 @@ files are merged into larger ones in the background. That needs free space for t
 can be as large as 4 GiB. A log also ends once it has 1 GiB, even if its points take less than 64 MiB in memory.
 
 Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
-20% more, and queries need memory too. **Set a lower limit if the machine or container has less than 4 GiB**, or the
-system can end Nova when many series or points arrive. Writes that reach the limit
+20% more, and queries need memory too. On Linux, Nova
+[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 6 GiB. **Elsewhere, set a lower
+limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
 wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
@@ -293,14 +302,18 @@ identifier that a client can match on without parsing the human-readable message
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
-| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
-| `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`status_listen`](OPERATIONS.md#monitoring) has an address for HTTP |
-| `REQUEST_TOO_LARGE` | A request line exceeded the configured byte limit |
+| `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
+| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
+| `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
+| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
+| `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
+| `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
+| `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |

@@ -9,6 +9,7 @@ use crate::{
     error::ApiResult,
     instances::{Instance, Instances, SYSTEM},
     time,
+    together::together,
 };
 
 pub const POINTS: &str = "console.points";
@@ -48,16 +49,16 @@ async fn store_sizes(instances: &Instances) -> anyhow::Result<()> {
     let Some(system) = instances.get(SYSTEM) else {
         return Ok(());
     };
+    let running = instances.running().into_iter();
+    let sizes = running
+        .filter(|(id, _)| *id != SYSTEM)
+        .map(|(id, instance)| async move {
+            let (disk, memory) = tokio::join!(instance.disk_bytes(), instance.memory_bytes());
+            (id, disk, memory.unwrap_or(0))
+        });
     let mut points = Vec::new();
-    for (id, instance) in instances.running() {
-        if id == SYSTEM {
-            continue;
-        }
-        let memory = instance.memory_bytes().await.unwrap_or(0);
-        for (metric, bytes) in [
-            (DISK_BYTES, instance.disk_bytes().await),
-            (MEMORY_BYTES, memory),
-        ] {
+    for (id, disk, memory) in together(8, sizes.collect()).await {
+        for (metric, bytes) in [(DISK_BYTES, disk), (MEMORY_BYTES, memory)] {
             #[allow(clippy::cast_precision_loss)]
             let point = Point::new(time::now(), bytes as f64);
             if bytes > 0 {

@@ -10,7 +10,7 @@
 ### A small, fast database for numbers that never stop arriving.
 
 [Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
-[Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[HTTP](docs/HTTP.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -25,7 +25,7 @@ time series.
 | :---: | :---: | :---: | :---: | :---: |
 | writes per second, each on disk before it is confirmed | points per second in batches, just as safe | points per second if a second of data may be lost | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
 
-<div align="center"><sub>Measured on a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
+<div align="center"><sub>Measured on a laptop, until a server replaces these. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
 
 > [!WARNING]
 > Nova is pre-alpha software and has no release yet. File formats and commands will change. Don't use it
@@ -60,7 +60,8 @@ timestamp  value
 That is the average of both hosts over the whole time. `QUERY` can also filter by regular expression, give one value for each minute, and
 compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
 [OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server. The
-[examples](examples/README.md) are complete programs in Python and Rust.
+[guides](docs/guides/README.md) go through one task each, step by step, such as installing Nova or making room on a full
+disk. The [examples](examples/README.md) are complete programs in Python and Rust.
 
 ### With Docker
 
@@ -93,7 +94,9 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
+| **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), packages for [Node.js](clients/typescript/package/README.md) and [Python](clients/python/package/README.md), and a [library for Rust](crates/client/README.md) |
+| **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
@@ -105,15 +108,18 @@ network that you trust.**
 ## What comes next
 
 1. **Installing Nova in one step,** without building it.
-2. **Deleting** points and series.
+2. **Dashboards in Grafana,** and receiving data from Prometheus.
 3. **Encrypted connections,** and users with different rights.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
 ## How fast is it?
 
-All of this was measured on an Apple M4 laptop with 16 GB of memory, with clients and server on the same machine.
-Every result can be repeated with the tools in this repository, and other hardware will give other numbers.
+**These are results from a laptop, and a server will replace them.** It is an Apple M4 with 16 GB of memory, with
+clients and server on the same machine. Nova is made for Linux servers, whose disks can be much faster or slower. A
+[comparison with other databases](benchmarks/comparison/README.md) on such a server is prepared and hasn't run yet.
+
+Every result can be repeated with the tools in this repository.
 
 ### Writing
 
@@ -219,7 +225,7 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
-├── promql          Reading and checking queries in the language of Prometheus
+├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs

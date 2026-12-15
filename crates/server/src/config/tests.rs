@@ -7,7 +7,7 @@ use nova_types::Retention;
 
 use super::{
     EngineOptions, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options, did_you_mean,
-    load_config, settings,
+    load_config, load_config_with, settings,
 };
 
 type Change = fn(&mut ServerConfig);
@@ -15,10 +15,12 @@ type Change = fn(&mut ServerConfig);
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
 /// depend on all of this**, so only add to it.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 28] = [
+const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
+    ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
+    ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
     ("password_file", "/a", "/b", |config| config.password_file = Some("/b".into())),
     ("allow_without_password", "false", "true", |config| config.allow_without_password = true),
     ("no_banner", "false", "true", |config| config.no_banner = true),
@@ -38,7 +40,7 @@ const SETTINGS: [(&str, &str, &str, Change); 28] = [
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
-    ("max_concurrent_queries", "1", "2", |config| config.limits.max_concurrent_queries = 2),
+    ("max_concurrent_queries", "1", "2", |config| config.limits.max_concurrent_queries = Some(2)),
     ("max_query_series", "1", "2", |config| config.limits.query.max_series = 2),
     ("max_query_scanned_points", "1", "2", |config| config.limits.query.max_points_scanned = 2),
     ("max_query_result_points", "1", "2", |config| config.limits.query.max_result_points = 2),
@@ -65,6 +67,16 @@ fn load_all(
     variables: &[(&str, &str)],
     options: &[&str],
 ) -> anyhow::Result<(ServerConfig, Vec<String>)> {
+    load_on(file, variables, options, None)
+}
+
+/// Does the same as [`load_all`] on a machine with this much memory.
+fn load_on(
+    file: Option<&str>,
+    variables: &[(&str, &str)],
+    options: &[&str],
+    memory: Option<u64>,
+) -> anyhow::Result<(ServerConfig, Vec<String>)> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("nova.toml");
     if let Some(file) = file {
@@ -76,7 +88,7 @@ fn load_all(
     let options = program.try_get_matches_from(options)?;
     let variables = variables.iter();
     let variables = variables.map(|(name, value)| (name.into(), value.into()));
-    load_config(file.map(|_| &*path), &variables.collect(), &options)
+    load_config_with(file.map(|_| &*path), &variables.collect(), &options, memory)
 }
 
 /// Returns the names of a setting as an environment variable and as an option.
@@ -102,6 +114,8 @@ fn defaults_stay_the_same() {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
         status_listen: None,
+        http_listen: None,
+        http_max_body_bytes: 4_194_304,
         password_file: None,
         allow_without_password: false,
         no_banner: false,
@@ -110,7 +124,7 @@ fn defaults_stay_the_same() {
             max_request_bytes: 262_144,
             client_idle_timeout: millis(60_000),
             shutdown_grace: millis(5_000),
-            max_concurrent_queries: 4,
+            max_concurrent_queries: None,
             max_new_series_per_second: 1_000,
             query: Limits {
                 max_series: 10_000,
@@ -142,9 +156,70 @@ fn defaults_stay_the_same() {
                 min_free_bytes: None,
             },
         },
+        memory_note: None,
     };
     assert_eq!(load(None, &[], &[]).unwrap(), defaults);
     assert_eq!(load(Some(""), &[], &[]).unwrap(), defaults);
+}
+
+/// Returns the two limits for memory, and the note, on a machine with this much memory.
+fn memory_limits(file: &str, memory: Option<u64>) -> (usize, u64, Option<String>) {
+    let (config, warnings) = load_on(Some(file), &[], &[], memory).unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+    let total = config.engine.limits.memory.total_bytes;
+    (
+        total,
+        config.limits.query.max_memory_bytes,
+        config.memory_note,
+    )
+}
+
+#[test]
+fn limits_for_memory_follow_a_machine_with_little() {
+    const MIB: u64 = 1 << 20;
+    let defaults = (2_147_483_648, 268_435_456, None);
+    // Nothing changes where Nova doesn't know the memory, and limits are never raised.
+    assert_eq!(memory_limits("", None), defaults);
+    assert_eq!(memory_limits("", Some(64 << 30)), defaults);
+    assert_eq!(memory_limits("", Some(6 << 30)), defaults);
+
+    let note = |text: &str| Some(format!("Nova lowered {text}"));
+    assert_eq!(
+        memory_limits("", Some(1 << 30)),
+        (
+            357_913_941,
+            64 * MIB,
+            note(
+                "max_memory_bytes to 341 MiB and max_query_memory_bytes to 64 MiB, because this process can use 1024 MiB of memory"
+            )
+        )
+    );
+    // 4 GiB are enough for queries, but not for points and series.
+    assert_eq!(
+        memory_limits("", Some(4 << 30)),
+        (
+            1_431_655_765,
+            256 * MIB,
+            note("max_memory_bytes to 1365 MiB, because this process can use 4096 MiB of memory")
+        )
+    );
+    // Never below 16 MiB, which can hardly work.
+    let (total, query, _) = memory_limits("", Some(32 * MIB));
+    assert_eq!((total, query), (16 << 20, 16 * MIB));
+
+    // A number that was set always counts, also if it is the default.
+    assert_eq!(
+        memory_limits("max_memory_bytes = \"2GiB\"", Some(1 << 30)),
+        (
+            2_147_483_648,
+            64 * MIB,
+            note(
+                "max_query_memory_bytes to 64 MiB, because this process can use 1024 MiB of memory"
+            )
+        )
+    );
+    let file = "max_memory_bytes = \"4GiB\"\nmax_query_memory_bytes = \"1GiB\"";
+    assert_eq!(memory_limits(file, Some(1 << 30)), (4 << 30, 1 << 30, None));
 }
 
 /// Options win over the environment, which wins over the file.

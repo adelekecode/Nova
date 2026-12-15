@@ -19,6 +19,19 @@ Python 3.9 or newer and the version of Rust in `rust-toolchain.toml`.
 `python3 scripts/readme_charts.py` draws `docs/images/writes-*.svg` and `storage-*.svg` again from the published
 results that it names. It only needs Python.
 
+## Guides
+
+`follow_guides.py` types what the [guides](../docs/guides/README.md) say, against a real server, and compares the
+answers. CI does this for every change. It needs `redis-cli`, and the ports 7422 and 7423 have to be free:
+
+```bash
+cargo build -p nova-server -p nova-cli
+python3 scripts/follow_guides.py target/debug
+```
+
+Add names of guides, such as `expiry`, to follow only those. The workflow for the container image also runs the commands
+for Docker, which it gets with `--show`.
+
 ## Profiling
 
 Both scripts build Nova with debugging symbols in `target/profiling`, put it under load with
@@ -58,8 +71,9 @@ its copies no extra disk space where the file system can share it, as with APFS 
 
 ## Slow disks
 
-`slow_disk.sh` shows what moving points to disk and merging segments cost writes. It puts the same load on three
-servers in turns: one that does neither, one that only moves points, and one that does both.
+`slow_disk.sh` shows what merging large segments costs writes. It first prepares a database with many segments that are
+not merged yet. Then it puts the same load on two servers in turns, each with a copy of that database: one that only
+moves points to disk (B), and one that also merges (C).
 
 ```bash
 scripts/slow_disk.sh /mnt/data            # the disk as it is
@@ -67,14 +81,20 @@ scripts/slow_disk.sh /mnt/data 125M 3000  # 125 MB/s and 3,000 operations per se
 scripts/slow_disk.sh /mnt/data 20M 200
 ```
 
-The databases are created in the given directory, and are deleted again. Results are saved in `target/slow-disk`:
-latencies, the longest wait of every second, the server's metrics, and its log with the time of every segment.
+The databases are created in the given directory, and are deleted again. They need up to 6 GB. Results are saved in
+`target/slow-disk`: latencies, the longest wait of every second, the server's metrics, and its log with the time of every
+segment. The last lines of `results.txt` have the middle one of the runs for each server.
+
+With a speed, the script first checks that the limit works, and stops if it doesn't. `README.txt` next to the results
+says so.
 
 Limiting the disk needs Linux with systemd, version 2 of control groups, and a file system whose delayed writes are
 counted, such as ext4. The script uses `sudo` for this, and only to start the server, which then runs as
 the current user. Without a limit, it also runs on macOS.
 
-These variables change the load. It should be about half of what the disk can take, and long enough for several merges.
+The workflow [Slow disks](../.github/workflows/slow-disk.yml) runs all three on GitHub's machines. It only starts by hand.
+
+These variables change the load. It should be about half of what the disk can take, and long enough for the largest merge.
 If `nova-bench` warns that requests were never sent, the results only show that the load is too high.
 
 | Variable | Default | |
@@ -83,7 +103,10 @@ If `nova-bench` warns that requests were never sent, the results only show that 
 | `DATASET` | iot | Data to write, as for `nova-bench`. Data that compresses well leaves little to merge |
 | `BATCH_SIZE` | 20 | Points in each request |
 | `CLIENTS` | 64 | Connections |
-| `SECONDS_PER_RUN` | 600 | There are nine runs |
+| `SECONDS_PER_RUN` | 300 | There are six runs |
 | `REPEATS` | 3 | How often each server is measured |
 | `SEGMENT_POINTS` | 100000 | Points after which a segment is moved to disk |
+| `PREPARED_SEGMENTS` | 64 | Segments of the prepared database, at least 8 |
+| `PREPARED_POINTS` | 10000000 | Points in each of them |
+| `PREPARE_SECONDS` | 1800 | The script stops if preparing takes longer |
 | `PORT`, `STATUS_PORT` | 17422, 17423 | Ports on this machine |

@@ -1,16 +1,22 @@
 //! Shared domain types used across Nova.
 
+mod marker;
 mod retention;
 mod series;
+mod sum;
 
 use std::{borrow::Borrow, fmt};
 
+pub use marker::is_stale_marker;
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
-    Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter, LabelMatcher, LabelSet,
-    Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MatchKind, NameKind,
-    RESERVED_LABEL, Selector, SeriesId, SeriesKey, is_valid_label_name, quote, unquote,
+    ADDED_SERIES_BYTES, Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter,
+    LabelMatcher, LabelSet, Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
+    MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, NameKind,
+    RESERVED_LABEL, STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, is_valid_label_name, quote,
+    unquote,
 };
+pub use sum::Sum;
 
 /// Maximum accepted metric-name length, in bytes.
 pub const MAX_METRIC_NAME_BYTES: usize = 255;
@@ -45,15 +51,16 @@ impl MetricName {
     /// unsupported characters.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidMetricName> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > MAX_METRIC_NAME_BYTES
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
-        {
+        if value.len() > MAX_METRIC_NAME_BYTES || !Self::has_valid_characters(&value) {
             return Err(InvalidMetricName);
         }
         Ok(Self(value))
+    }
+
+    fn has_valid_characters(name: &str) -> bool {
+        let mut bytes = name.bytes();
+        !name.is_empty()
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
     }
 
     /// Returns the metric name as a string slice.

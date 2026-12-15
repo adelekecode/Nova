@@ -459,7 +459,7 @@ fn write_labels(formatter: &mut Formatter<'_>, labels: &[String]) -> fmt::Result
 }
 
 /// Writes a text in quotes, with the escapes of Prometheus.
-fn write_text(formatter: &mut Formatter<'_>, text: &str) -> fmt::Result {
+pub fn write_text(formatter: &mut Formatter<'_>, text: &str) -> fmt::Result {
     formatter.write_char('"')?;
     for character in text.chars() {
         match character {

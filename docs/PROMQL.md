@@ -3,8 +3,8 @@
 PromQL is the query language of Prometheus, which Grafana and many dashboards use. Nova understands a part of it, and
 follows the rules of Prometheus 3.17.0.
 
-**The server doesn't answer PromQL yet.** So far, Nova can only read such queries and check them. [RFC
-0018](rfcs/0018-promql.md) has the plan. Until then, use [`QUERY`](COMMANDS.md).
+**The server doesn't answer PromQL yet.** Nova can read, check, and compute such queries, but there is no way to send
+them to the server. [RFC 0018](rfcs/0018-promql.md) has the plan. Until then, use [`QUERY`](COMMANDS.md).
 
 Everything that isn't supported is an error, which names it and its place in the query. Nova never answers only a part
 of a query, or a similar one:
@@ -56,6 +56,8 @@ A few rules are easy to miss. They are the same in Prometheus:
 - A missing label is the same as an empty one. A selector needs a name, or a condition that isn't true for a missing
   label, so `{host=~".*"}` is refused.
 - A pattern has to match the whole value. `\d`, `\w`, `\s`, and `\b` only know ASCII.
+- Functions, arithmetic, and aggregations drop the name of the metric, and the labels `__type__` and `__unit__` with it.
+  Series that then have the same labels become one. If two of them have a value at the same time, the query fails.
 - A comparison between two numbers needs `bool`, as in `1 < bool 2`.
 - `^` binds most tightly, so `-2 ^ 2` is −4.
 - A number that starts with `0` is octal if it can be: `010` is 8.
@@ -89,6 +91,8 @@ A few rules are easy to miss. They are the same in Prometheus:
 | Strings as values | Such as `"abc"` alone |
 | Patterns with \Q | `\Q…\E` around plain text. Write `\\.` for a dot instead |
 | Patterns with \p | Classes of Unicode, such as `\p{Greek}` |
+
+The result of a query can't be a window, such as `x[5m]` alone. Use a function such as `last_over_time(x[5m])`.
 
 Texts in quotes have to be UTF-8. Prometheus also accepts `"\xff"`, which is a single byte.
 

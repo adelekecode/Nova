@@ -111,7 +111,8 @@ the end. The values 1, 10^100, 1, and −10^100 add up to 2. The order of additi
 
 The same data in the same chunks always gives the same bits. Storing the data in other chunks can
 change the last bits, because the sum in a chunk's statistics has been rounded once. As long as totals
-are finite, the error is about as large as rounding each of these sums once.
+are finite, the error is about as large as rounding each of these sums once. The owner accepted this on
+14 December 2026, within the bound in [RFC 0014](0014-segment-format-2.md#sum-and-last-value).
 
 If the total exceeds the largest `f64` at any step, it becomes infinite and stays so, even if later
 values would bring it back. That can also depend on the chunks. An average is then infinite as well.
@@ -174,8 +175,8 @@ these are true:
 A rate always reads the points, because statistics do not show whether a counter restarted within the
 chunk. Storing the increase of each chunk would change that.
 
-Blocks on disk (RFC 0001) do not store a sum or a last value, so `sum`, `avg`, and the last point read
-them for now. If a sum is added, it should be computed as described above.
+Blocks on disk have all of these except the first value ([RFC 0014](0014-segment-format-2.md)). Those in segments of
+version 1 have no sum and no last value either, so `sum`, `avg`, and the last point read them.
 
 ## Limits
 
@@ -271,7 +272,5 @@ partial sum looks like a real one.
 
 ## Unresolved questions
 
-- Whether sums have to be identical before and after compaction. The last bits can differ today if
-  statistics include a sum.
 - The default limits are starting values that have not been measured.
 - Explaining a query without running it, which would help with one that exceeds its limits.

@@ -5,20 +5,28 @@
 //! of the log they replace. `docs/rfcs/0001-segment-storage.md` specifies the file formats and the
 //! order of steps that keeps data safe between the two.
 
+mod backup;
+mod backup_check;
+mod backup_writer;
 mod deletions;
 mod descriptions;
 mod error;
 mod files;
 mod format;
 mod index;
+mod index_v2;
 mod manifest;
 mod merge;
 mod repair;
 mod rules;
 mod segment;
+mod segment_copy;
 mod segment_writer;
 mod store;
 
+pub use backup::{Backup, BackupEntry, BackupFile};
+pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
+pub use backup_writer::{BackupState, BackupWriter};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
 };
@@ -40,5 +48,6 @@ pub use repair::{
 };
 pub use rules::{StoredRule, load_rules, rules_path, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
+pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, segment_number};

@@ -83,7 +83,18 @@ fn settings_can_be_checked_without_starting() {
         (output.status.code(), text(&output))
     };
     let good = "The settings are valid.\n";
-    assert_eq!(check("max_series = 5", &[]), (Some(0), good.to_owned()));
+    let (code, text) = check("max_series = 5", &[]);
+    assert_eq!(code, Some(0));
+    // How many depends on the machine.
+    let (queries, end) = text.split_once('\n').unwrap();
+    assert!(queries.starts_with("Up to "), "{text}");
+    assert_eq!(end, good);
+    let (code, text) = check("max_concurrent_queries = 7", &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        text,
+        format!("Up to 7 queries run at once, as set with max_concurrent_queries.\n{good}")
+    );
 
     let (code, text) = check("max_segment_points = 1", &[("NOVA_MAX_SERIE", "hunter2")]);
     assert_eq!(code, Some(0));
@@ -122,6 +133,20 @@ fn settings_can_be_checked_without_starting() {
             "status_listen can't be used",
         ),
         ("listen = \"0.0.0.0:7422\"", &[], "has no password"),
+        #[cfg(feature = "http")]
+        ("http_listen = \"0.0.0.0:7424\"", &[], "has no password"),
+        #[cfg(feature = "http")]
+        (
+            "listen = \"127.0.0.1:7424\"\nhttp_listen = \"127.0.0.1:7424\"",
+            &[],
+            "http_listen can't be used: 127.0.0.1:7424 is also the address of another setting",
+        ),
+        #[cfg(not(feature = "http"))]
+        (
+            "http_listen = \"127.0.0.1:7424\"",
+            &[],
+            "this program was built without HTTP",
+        ),
         (
             "password_file = \"/hunter2\"",
             &[],

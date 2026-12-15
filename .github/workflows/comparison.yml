@@ -1,0 +1,59 @@
+# Shows that the scripts in benchmarks/comparison work, by starting every database and measuring Nova for a few seconds.
+# No number from here counts, because these machines are shared. Only runs when someone starts it.
+name: Comparison
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  trial:
+    name: Start every database
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare the machine
+        run: |
+          sudo benchmarks/comparison/prepare.sh server
+          sudo benchmarks/comparison/prepare.sh clients
+
+      - name: Measure the disk
+        run: python3 benchmarks/comparison/disk.py "$RUNNER_TEMP/disk" --seconds 1
+
+      - name: Start, stop, and kill every database
+        run: |
+          servers() { sudo python3 benchmarks/comparison/servers.py "$@" < /dev/null; }
+          failed=0
+          trial() {
+            servers start "$1" "$2" --data "$RUNNER_TEMP/bench" --cpus 0-1 --memory-gb 6 &&
+              servers usage "$1" && servers restart "$1" && servers restart "$1" --kill
+          }
+          while read -r database setup; do
+            echo "::group::$database, $setup"
+            if ! trial "$database" "$setup"; then
+              echo "::error::$database doesn't work with the settings '$setup'"
+              failed=1
+            fi
+            servers stop "$database" --delete-data || true
+            echo "::endgroup::"
+          done < <(python3 benchmarks/comparison/run.py plan | awk '$3 ~ /^[0-9]+$/ && $4 == "runs" {print $1, $2}')
+          exit "$failed"
+
+      - name: Measure Nova and Redis, and write the report
+        run: |
+          run() { sudo python3 benchmarks/comparison/run.py "$@"; }
+          measure() {
+            run run --server local --address 127.0.0.1 --repeat 1 --seconds 3 --warmup-seconds 1 --client-threads 2 \
+              --cpus 0-1 --memory-gb 6 --data "$RUNNER_TEMP/bench" --results "$RUNNER_TEMP/results" "$@"
+          }
+          measure --only nova --tests late,reads
+          measure --only nova,redis --tests pipeline
+          run report "$RUNNER_TEMP/results"

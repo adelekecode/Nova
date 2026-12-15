@@ -18,8 +18,10 @@ use crate::{
     command::{self, Access},
     databases::{check_name, find, find_running},
     error::{ApiError, ApiResult, Body},
+    instances::{Instance, QUERIES_AT_ONCE},
     limits::LIMITS,
     time::{self, DAY, MINUTE},
+    together::together,
 };
 
 /// More can't be seen in a chart, and all charts of a page come in one answer.
@@ -237,26 +239,25 @@ pub async fn answers(
     let row = client.query_opt(query, &[&dashboard, &id]).await?;
     drop(client);
     let charts = read_charts(row.ok_or_else(ApiError::not_found)?.get(0))?;
-    let mut answers = Vec::new();
-    for chart in &charts {
-        let asked = match length {
-            Some(length) => command::with_period(&chart.command, length),
-            None => chart.command.clone(),
-        };
-        let found = match command::run(&instance, &asked, Access::Read).await {
-            Ok(answer) if answer.points() > MAX_POINTS => Err(
-                "These are too many points for a chart. Add steps to the query, such as AVG EVERY 5m."
-                    .to_owned(),
-            ),
-            Ok(answer) => Ok(answer),
-            Err(error) => Err(error.message),
-        };
-        answers.push(match found {
-            Ok(answer) => json!({ "command": chart.command, "answer": answer }),
-            Err(error) => json!({ "command": chart.command, "error": error }),
-        });
-    }
+    let answers = charts.iter().map(|chart| answer(&instance, chart, length));
+    let answers = together(QUERIES_AT_ONCE, answers.collect()).await;
     Ok(Json(Value::Array(answers)))
+}
+
+async fn answer(instance: &Instance, chart: &Chart, length: Option<i64>) -> Value {
+    let asked = match length {
+        Some(length) => command::with_period(&chart.command, length),
+        None => chart.command.clone(),
+    };
+    let problem = match command::run(instance, &asked, Access::Read).await {
+        Ok(answer) if answer.points() > MAX_POINTS => {
+            "These are too many points for a chart. Add steps to the query, such as AVG EVERY 5m."
+                .to_owned()
+        }
+        Ok(answer) => return json!({ "command": chart.command, "answer": answer }),
+        Err(error) => error.message,
+    };
+    json!({ "command": chart.command, "error": problem })
 }
 
 /// Counting only works if nothing is added to the same database at the same time.

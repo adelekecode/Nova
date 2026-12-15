@@ -3,7 +3,10 @@
 //! Nova's own parser reads every command before it is sent. So what is allowed is decided by what a command
 //! means, not by how it is written.
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Instant,
+};
 
 use axum::http::StatusCode;
 use nova_protocol::{Command, RetentionCommand};
@@ -573,7 +576,7 @@ pub fn check_label(name: &str) -> ApiResult<()> {
 pub struct NewPoint {
     metric: String,
     #[serde(default)]
-    labels: std::collections::BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
     /// The time of arrival if it is left out.
     time: Option<TimeInput>,
     value: f64,
@@ -581,20 +584,69 @@ pub struct NewPoint {
 
 impl NewPoint {
     pub fn read(self, now: i64) -> ApiResult<(SeriesKey, Point)> {
-        let metric = MetricName::new(self.metric.as_str()).map_err(|error| {
-            ApiError::refused(
-                "INVALID_METRIC",
-                &format!("{error}: use letters, digits, and _ - . :"),
-            )
-        })?;
-        let labels = LabelSet::new(self.labels)
-            .map_err(|error| ApiError::refused("INVALID_LABELS", &error.to_string()))?;
-        labels
-            .check_writable()
-            .map_err(|error| ApiError::refused("INVALID_LABELS", &error.to_string()))?;
+        let series = read_series(&self.metric, self.labels)?;
         let time = self.time.map_or(Ok(now), |time| time.resolve(now))?;
-        Ok((SeriesKey { metric, labels }, Point::new(time, self.value)))
+        Ok((series, Point::new(time, self.value)))
     }
+}
+
+fn read_series(metric: &str, labels: BTreeMap<String, String>) -> ApiResult<SeriesKey> {
+    let metric = MetricName::new(metric).map_err(|error| {
+        ApiError::refused(
+            "INVALID_METRIC",
+            &format!("{error}: use letters, digits, and _ - . :"),
+        )
+    })?;
+    let labels = LabelSet::new(labels)
+        .map_err(|error| ApiError::refused("INVALID_LABELS", &error.to_string()))?;
+    labels
+        .check_writable()
+        .map_err(|error| ApiError::refused("INVALID_LABELS", &error.to_string()))?;
+    Ok(SeriesKey { metric, labels })
+}
+
+/// Points of a file. Each series is only there once, because large files have few series with many points.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Import {
+    series: Vec<ImportedSeries>,
+    /// The place of the series in that list, the time in milliseconds, and the value.
+    points: Vec<(usize, i64, f64)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedSeries {
+    metric: String,
+    labels: BTreeMap<String, String>,
+}
+
+impl Import {
+    pub fn read(self) -> ApiResult<Vec<(SeriesKey, Point)>> {
+        if self.points.len() > LIMITS.points_per_import {
+            return Err(too_many_points(LIMITS.points_per_import));
+        }
+        let series = self
+            .series
+            .into_iter()
+            .map(|series| read_series(&series.metric, series.labels))
+            .collect::<ApiResult<Vec<_>>>()?;
+        let points = self.points.into_iter().map(|(place, time, value)| {
+            let series = series
+                .get(place)
+                .ok_or_else(|| ApiError::invalid(format!("There is no series {place}.")))?;
+            Ok((series.clone(), Point::new(time, value)))
+        });
+        points.collect()
+    }
+}
+
+fn too_many_points(limit: usize) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "TOO_MANY_POINTS",
+        format!("Send at most {limit} points in a request."),
+    )
 }
 
 /// Reads one point, a list of them, or an object with the list in `points`.
@@ -613,14 +665,7 @@ pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
         ))
     })?;
     if points.len() > LIMITS.points_per_request {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "TOO_MANY_POINTS",
-            format!(
-                "Send at most {} points in a request.",
-                LIMITS.points_per_request
-            ),
-        ));
+        return Err(too_many_points(LIMITS.points_per_request));
     }
     let now = time::now();
     points.into_iter().map(|point| point.read(now)).collect()
