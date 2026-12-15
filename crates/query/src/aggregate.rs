@@ -103,7 +103,8 @@ impl Partial {
                     count, statistics, ..
                 },
             ) => summary.merge(&Summary {
-                count: *count,
+                // The planning makes sure that this is known.
+                count: count.saturating_sub(statistics.ends.unwrap_or(0)),
                 min: statistics.min,
                 max: statistics.max,
                 // A missing sum is planned only for functions that do not use it.

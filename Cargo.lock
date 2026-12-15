@@ -636,6 +636,7 @@ dependencies = [
 name = "nova-engine"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "nova-index",
  "nova-metrics",
  "nova-query",

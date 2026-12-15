@@ -249,9 +249,12 @@ A marker is a note about a series, and not a measurement. If `COUNT` included it
 leave out markers, and each block says how many it has. So a query can still use them, and only reads a block for the
 last value if that is a marker.
 
-Blocks of version 1 don't say whether they have markers, so their count can't be used as it is. But nothing sent markers
-to Nova while it wrote version 1, so such a block counts as having none. **Therefore version 2 has to be in use before
-this RFC is built.**
+Blocks of version 1 don't say whether they have markers, so `COUNT` reads them, as `SUM` and `AVG` always did. That ends for
+each of them once it is merged, because merges write version 2. `MIN` and `MAX` don't have to read them.
+
+This replaces an earlier sentence of this RFC, by which such a block counted as having no markers. `COUNT` could then have
+given another answer for the same points in an old file than in a new one. That matters more than the speed of old files,
+which only databases from before the first release have.
 
 All other NaN values stay what they are today.
 
