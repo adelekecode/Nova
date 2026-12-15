@@ -236,6 +236,22 @@ Anything that isn't a text or a number is refused, such as the objects that some
 such text into `matches`, `queryLine`, or `command`.** It also shouldn't choose the name of a metric or label, because
 someone could then ask for any.
 
+### Rollups and backups
+
+These need the right `admin`. [COMMANDS.md](../../../docs/COMMANDS.md#rollups) describes them.
+
+```ts
+await nova.setRollup("temperature", "1m", { functions: ["MAX", "COUNT"], keep: "1y" }); // The largest value of each minute, for a year
+console.log(await nova.rollups());
+await nova.removeRollup("temperature:1m");
+
+console.log(await nova.backup("2026-12-15")); // Waits until it is complete, at most 24 hours unless you give a timeout
+console.log((await nova.backupStatus())["newest"]);
+```
+
+The server needs a directory for backups, as [OPERATIONS.md](../../../docs/OPERATIONS.md#backups) describes. If the connection is
+lost, the backup goes on, and `backupStatus()` tells how it ended.
+
 ### The commands of Nova
 
 `nova-cli` and this package ask in the same language. `String(query)` shows the line that is sent, and these take one:

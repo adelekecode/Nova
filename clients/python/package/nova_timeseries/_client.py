@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import redis
 
+from collections.abc import Iterable
+
 from ._answers import (
+    Backup,
+    MalformedAnswer,
     Point,
     QueryAnswer,
     Retention,
+    Rollup,
     Series,
+    is_ok,
+    parse_backup,
+    parse_backup_status,
     parse_list,
     parse_points,
     parse_query,
     parse_retention,
+    parse_rollups,
     quoted,
+    to_text,
 )
 from ._writer import Writer
 
@@ -21,9 +31,9 @@ from ._writer import Writer
 class Nova:
     """Nova's own commands, with the connections of a ``redis.Redis``.
 
-    It only reads, and redis-py repeats a command whose answer was lost, which is safe for reading. An error of the
-    server is a ``redis.ResponseError``, and a lost connection a ``redis.ConnectionError``. Times are in milliseconds
-    since 1970, and ranges include both ends.
+    Apart from rollups and backups, it only reads. redis-py repeats a command whose answer was lost, so the commands
+    that change something are those that can be sent twice. An error of the server is a ``redis.ResponseError``, and a
+    lost connection a ``redis.ConnectionError``. Times are in milliseconds since 1970, and ranges include both ends.
     """
 
     def __init__(self, connections: redis.Redis) -> None:
@@ -80,6 +90,57 @@ class Nova:
     def retention(self) -> Retention:
         """Returns how long points are kept."""
         return parse_retention(self._redis.execute_command("RETENTION"))
+
+    def rollups(self) -> list[Rollup]:
+        """Returns every rollup, and how far it is."""
+        return parse_rollups(self._redis.execute_command("ROLLUP"))
+
+    def set_rollup(
+        self,
+        selector: str,
+        every: str,
+        *,
+        functions: Iterable[str] = (),
+        keep: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Adds a rollup, or changes how long the values of one are kept: ``set_rollup("cpu", "1m", keep="1y")``.
+
+        The width is such as ``1m``, the functions are those of ``MIN``, ``MAX``, ``SUM``, and ``COUNT`` (all of them
+        if there are none), and the limit is such as ``30d``. COMMANDS.md describes them. Needs the right ``admin``.
+        """
+        words = ["ROLLUP", "SET", selector, "EVERY", every]
+        functions = list(functions)
+        if functions:
+            words += ["OF", ",".join(functions)]
+        if keep is not None:
+            words += ["KEEP", keep]
+        if name is not None:
+            words += ["AS", name]
+        self._expect_ok(self._redis.execute_command(*words))
+
+    def remove_rollup(self, name: str) -> None:
+        """Stops a rollup. Its values stay, as ordinary series. Needs the right ``admin``."""
+        self._expect_ok(self._redis.execute_command("ROLLUP", "REMOVE", name))
+
+    def backup(self, name: str) -> Backup:
+        """Makes a backup with this name in the server's directory for backups. Needs the right ``admin``.
+
+        It returns once the backup is complete, which can take hours, so ``socket_timeout`` of the connections must be
+        long enough, or ``None``. If the connection is lost, the backup goes on, and ``backup_status()`` tells how it
+        ended. Since it has a name, a command that redis-py sends again can't make a second backup: it is refused.
+        """
+        return parse_backup(self._redis.execute_command("BACKUP", "START", name))
+
+    def backup_status(self) -> dict[str, str]:
+        """Returns whether a backup is being made, how the last one ended, and which is the newest, with the fields
+        that COMMANDS.md lists. Needs the right ``admin``."""
+        return parse_backup_status(self._redis.execute_command("BACKUP", "STATUS"))
+
+    @staticmethod
+    def _expect_ok(answer: object) -> None:
+        if not is_ok(answer):
+            raise MalformedAnswer(f"unexpected answer: {to_text(answer)[:100]!r}")
 
     def _list(self, *words: str, quote: bool = True) -> list[str]:
         """Reads a list to its end, in as many parts as the server makes of it."""
