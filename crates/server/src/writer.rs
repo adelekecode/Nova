@@ -189,7 +189,8 @@ impl WriteQueue {
     }
 
     /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
-    /// this returned.
+    /// this returned. Connections use a [`Collector`] instead.
+    #[cfg(any(feature = "http", test))]
     pub async fn submit(
         &self,
         parts: Parts,
@@ -383,8 +384,10 @@ fn max_units(total_bytes: usize) -> u32 {
 }
 
 /// A write that is being stored.
+#[cfg(any(feature = "http", test))]
 pub struct Commit(oneshot::Receiver<Result<(), CommitError>>);
 
+#[cfg(any(feature = "http", test))]
 impl Commit {
     /// Waits until the write is visible, and durable unless the mode is [`Durability::Unsafe`].
     pub async fn wait(self) -> Result<(), CommitError> {

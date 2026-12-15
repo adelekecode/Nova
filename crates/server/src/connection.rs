@@ -500,8 +500,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
 
     /// Hands over the writes so far, and reads what has arrived since, if anything, so that the next writes join
     /// them instead of waiting until these are stored. Returns whether something was read.
+    ///
+    /// Only after a read that took as much as it could. Otherwise, the client most likely waits for these answers, and
+    /// trying to read would only find nothing, and the next read would have to wait to be told that something came.
     async fn read_on(&mut self) -> anyhow::Result<bool> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || !self.input.was_full {
             return Ok(false);
         }
         self.collector.hand_over().await;
@@ -1271,6 +1274,8 @@ struct Input<R> {
     /// How long that part must be before it can contain a complete request, as far as is known.
     needed: usize,
     read_bytes: usize,
+    /// Whether the last read took as much as it could, so that more is likely to wait.
+    was_full: bool,
 }
 
 impl<R: AsyncRead + Unpin> Input<R> {
@@ -1282,6 +1287,7 @@ impl<R: AsyncRead + Unpin> Input<R> {
             searched: 0,
             needed: 0,
             read_bytes: MIN_READ_BYTES,
+            was_full: false,
         }
     }
 
@@ -1321,7 +1327,8 @@ impl<R: AsyncRead + Unpin> Input<R> {
         self.bytes.reserve(self.read_bytes);
         let mut limited = (&mut self.reader).take(self.read_bytes as u64);
         let read = limited.read_buf(&mut self.bytes).await?;
-        self.read_bytes = if read == self.read_bytes {
+        self.was_full = read == self.read_bytes;
+        self.read_bytes = if self.was_full {
             (self.read_bytes * 2).min(MAX_READ_BYTES)
         } else {
             MIN_READ_BYTES
