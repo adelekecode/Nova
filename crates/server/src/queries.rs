@@ -382,9 +382,9 @@ pub(crate) mod tests {
         assert!(stopped < full / 2, "{stopped:?} of {full:?}");
     }
 
-    /// Returns a database whose series `cpu` has the value 1 at each time from 0 to 199, in two segments, with the
-    /// one from 0 to 99 damaged.
-    pub(crate) async fn with_damaged_block() -> (TempDir, Arc<Engine>) {
+    /// Returns a database whose series `cpu` has the value 1 at each time from 0 to 199, in two segments: from 0 to 99,
+    /// and from 100 to 199. The block in the one at position `damaged` is damaged.
+    pub(crate) async fn with_damaged_block(damaged: usize) -> (TempDir, Arc<Engine>) {
         let directory = tempdir().unwrap();
         let limits = EngineLimits {
             memory: MemoryLimits {
@@ -410,7 +410,7 @@ pub(crate) mod tests {
             .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
             .collect();
         segments.sort();
-        let path = &segments[0];
+        let path = &segments[damaged];
         let segment = Segment::open(path).unwrap();
         let series = segment.series().next().unwrap();
         let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
@@ -423,7 +423,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn answers_say_which_points_they_lack() {
-        let (_directory, engine) = with_damaged_block().await;
+        let (_directory, engine) = with_damaged_block(0).await;
         let cpu: SeriesKey = "cpu".parse().unwrap();
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = || command("QUERY cpu 0 1000");
@@ -441,5 +441,32 @@ pub(crate) mod tests {
         let refusal = refusing.answer(query(), Answer::Result).await.unwrap_err();
         assert_eq!(refusal.code, "INCOMPLETE");
         assert_eq!(queries.monitor.metrics.incomplete_answers.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_newest_points_say_that_newer_ones_are_missing() {
+        let (_directory, engine) = with_damaged_block(1).await;
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
+        let answer = queries
+            .answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result)
+            .await
+            .unwrap();
+        let parsed = parse_result(&answer).unwrap();
+        let times: Vec<_> = parsed.series[0]
+            .points
+            .iter()
+            .map(|point| point.timestamp)
+            .collect();
+        assert_eq!(times, [98, 99], "{answer}");
+        let [missing] = &parsed.incomplete[..] else {
+            panic!("{answer}");
+        };
+        assert_eq!((missing.range.start(), missing.range.end()), (100, 199));
+        let refusing = queries.with_incomplete_answers(IncompleteAnswers::Refuse);
+        let refusal = refusing
+            .answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "INCOMPLETE");
     }
 }

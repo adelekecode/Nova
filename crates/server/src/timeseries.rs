@@ -466,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn buckets_with_missing_points_are_left_out() {
-        let (_directory, engine) = with_damaged_block().await;
+        let (_directory, engine) = with_damaged_block(0).await;
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let answer = queries
             .answer(command("QUERY cpu 0 199"), Answer::Result)

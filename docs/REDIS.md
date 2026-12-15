@@ -80,7 +80,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
 | **`COUNT` with `AGGREGATION`** | Returns the first buckets | The same, but all buckets in the range count towards the [limits on queries](COMMANDS.md#formats-and-limits) |
 | **`FILTER_BY_VALUE` with `AGGREGATION`** | Filters before it aggregates | Refused |
-| **Points that can't be read** | | Left out. With `AGGREGATION`, so is each bucket that lacks some of them, since its sum or maximum could be wrong. [`QUERY`](COMMANDS.md#queries) says which points are missing |
+| **Points that can't be read** | | Left out. With `AGGREGATION`, so is each bucket that lacks some of them, since its sum or maximum could be wrong. If the newest points of a series can't be read, `TS.GET` and `TS.MGET` answer the newest one that can, without saying so. [`QUERY`](COMMANDS.md#queries), also with `LAST`, says which points are missing |
 | **`ALIGN`** | Any time | Only 0, the default. Buckets start at multiples of their width |
 | **`EMPTY`, `FILTER_BY_TS`, `GROUPBY`, `IGNORE`** | Supported | Refused. [`QUERY ... BY`](COMMANDS.md#queries) can replace `GROUPBY` |
 | **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands. [`DELETE`](COMMANDS.md#deleting-points) can replace `TS.DEL`. |
