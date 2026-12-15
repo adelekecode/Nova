@@ -496,7 +496,7 @@ impl<'a> SegmentBlock<'a> {
             decode_block(bytes, entry, false).map_err(|fault| self.damaged(fault).into())
         };
         damaged::read_part_again(
-            &self.series.segment.path,
+            self.series.segment.path(),
             file,
             entry.bytes(),
             pauses,
