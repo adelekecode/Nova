@@ -7,13 +7,17 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     net::{IpAddr, Ipv6Addr},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::Duration,
 };
 
+use anyhow::ensure;
 use nova_protocol::Login;
 use sha2::{Digest as _, Sha256};
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, sleep_until},
+};
 use tracing::warn;
 
 use crate::{
@@ -75,14 +79,50 @@ pub struct Logins {
     /// about which users there are.
     key: [u8; 32],
     /// What each user and password may do.
-    rights: HashMap<Digest, Rights>,
+    rights: RwLock<HashMap<Digest, Rights>>,
+    /// Says that these are others now.
+    changes: watch::Sender<()>,
     state: Mutex<State>,
+}
+
+/// Who may connect to a server. All copies of this change together.
+#[derive(Clone)]
+pub struct Access(pub(crate) Option<Arc<Logins>>);
+
+impl Access {
+    /// Lets these users connect, or everyone if there are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system has no random numbers.
+    pub fn new(users: &Users) -> anyhow::Result<Self> {
+        Ok(Self(if users.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Logins::new(users)?))
+        }))
+    }
+
+    /// Lets others connect from now on. Whoever isn't among them anymore is disconnected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a login is needed only before or only after this. Only a restart can change that.
+    pub fn replace(&self, users: &Users) -> anyhow::Result<()> {
+        ensure!(
+            self.0.is_some() != users.is_empty(),
+            "only a restart can add the first password or remove the last one"
+        );
+        if let Some(logins) = &self.0 {
+            logins.replace(users);
+        }
+        Ok(())
+    }
 }
 
 type Digest = [u8; 32];
 
 /// Stands for a user and a password, and says nothing about them.
-#[cfg(feature = "http")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Fingerprint(Digest);
 
@@ -173,19 +213,47 @@ enum Decision {
 
 impl Logins {
     pub fn new(users: &Users) -> anyhow::Result<Self> {
-        let key = random_bytes()?;
-        let passwords = users.passwords();
-        Ok(Self {
-            key,
-            rights: passwords
-                .map(|(user, hash, rights)| (digest(&key, user, hash), rights))
-                .collect(),
+        let logins = Self {
+            key: random_bytes()?,
+            rights: RwLock::default(),
+            changes: watch::Sender::default(),
             state: Mutex::default(),
-        })
+        };
+        logins.replace(users);
+        Ok(logins)
+    }
+
+    /// Accepts the passwords of these users from now on, and no others.
+    fn replace(&self, users: &Users) {
+        let rights = users
+            .passwords()
+            .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
+            .collect();
+        *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
+        // A password that was wrong can be right now.
+        let mut state = self.lock();
+        let State {
+            origins, others, ..
+        } = &mut *state;
+        for attempts in origins.values_mut().chain(others) {
+            attempts.remembered.clear();
+        }
+        drop(state);
+        self.changes.send_replace(());
+    }
+
+    /// Returns what a user may do who has logged in before, or nothing if that isn't possible anymore.
+    pub fn rights(&self, Fingerprint(digest): Fingerprint) -> Option<Rights> {
+        let rights = self.rights.read().unwrap_or_else(PoisonError::into_inner);
+        rights.get(&digest).copied()
+    }
+
+    /// Tells when [`Self::rights`] could have another answer.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Two logins have the same fingerprint only if they are the same.
-    #[cfg(feature = "http")]
     pub fn fingerprint(&self, login: &Login) -> Fingerprint {
         Fingerprint(digest(&self.key, &login.user, &hash(&login.password)))
     }
@@ -202,8 +270,8 @@ impl Logins {
             Decision::Refuse => {}
             Decision::Wait(wait) => {
                 sleep_until(Instant::now() + wait).await;
-                if let Some(rights) = self.rights.get(&digest) {
-                    return Ok(*rights);
+                if let Some(rights) = self.rights(Fingerprint(digest)) {
+                    return Ok(rights);
                 }
                 let now = Instant::now();
                 self.with_attempts(origin, now, |attempts| attempts.remember(digest));
@@ -215,14 +283,14 @@ impl Logins {
     }
 
     fn decide(&self, origin: Origin, digest: Digest, now: Instant) -> Decision {
-        let rights = self.rights.get(&digest);
+        let rights = self.rights(Fingerprint(digest));
         let decision = self.with_attempts(origin, now, |attempts| {
             if attempts.remembered.contains(&digest) {
                 return Decision::Refuse;
             }
             if attempts.has_budget(now) {
                 if let Some(rights) = rights {
-                    return Decision::Accept(*rights);
+                    return Decision::Accept(rights);
                 }
                 attempts.remember(digest);
                 attempts.spend(now);

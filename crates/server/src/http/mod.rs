@@ -250,9 +250,9 @@ struct Session<'a> {
     slot: &'a Slot,
     /// Set as long as nobody has logged in.
     guest: Mutex<Option<Guest<'a>>>,
-    /// The login of the last request that was allowed, and what its user may do. Another with the same is allowed
-    /// without using up the attempts of its address, which someone else can do who guesses passwords there.
-    known: Mutex<Option<(Fingerprint, Rights)>>,
+    /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts of
+    /// its address, which someone else can do who guesses passwords there.
+    known: Mutex<Option<Fingerprint>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -565,17 +565,17 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("NOAUTH", message).into());
         };
         let fingerprint = logins.fingerprint(&login);
-        if let Some((known, rights)) = *self.known()
-            && known == fingerprint
-        {
+        let is_known = *self.known() == Some(fingerprint);
+        // The user can be gone since then.
+        if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
             return Ok(rights);
         }
         let rights = self.check_login(logins, &login).await?;
-        *self.known() = Some((fingerprint, rights));
+        *self.known() = Some(fingerprint);
         Ok(rights)
     }
 
-    fn known(&self) -> MutexGuard<'_, Option<(Fingerprint, Rights)>> {
+    fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -762,7 +762,9 @@ mod tests {
     };
 
     use super::{STATUSES, status};
-    use crate::{Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve};
+    use crate::{
+        Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
+    };
 
     /// Documented codes that mean that something is wrong in the server.
     const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
@@ -822,7 +824,7 @@ mod tests {
                 addresses,
                 Arc::clone(&engine),
                 limits,
-                Box::leak(Box::<Users>::default()),
+                Access::new(&Users::default()).unwrap(),
                 Arc::clone(&monitor),
                 future::pending(),
             ));

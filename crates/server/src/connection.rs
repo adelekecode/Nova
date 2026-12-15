@@ -40,7 +40,7 @@ use tokio::{
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE,
     commands::{self, Prepared, Refusal},
-    logins::LoginError,
+    logins::{Fingerprint, LoginError},
     monitor::RequestKind,
     redis::{self, Connection},
     slots::Slot,
@@ -269,6 +269,12 @@ pub async fn serve(
                     break;
                 }
             }
+            () = until_changed(session.known.as_mut()) => {
+                if !session.update_rights() {
+                    session.send().await?;
+                    break;
+                }
+            }
         }
     }
     // This can also have something to send.
@@ -276,6 +282,16 @@ pub async fn serve(
         .await
         .map_err(|_| stalled(limits.client_idle_timeout))??;
     Ok(())
+}
+
+/// Waits until the users of the server change. This only matters to a client that has logged in.
+async fn until_changed(known: Option<&mut (Fingerprint, watch::Receiver<()>)>) {
+    if let Some((_, changes)) = known
+        && changes.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 /// What a client speaks, which its first byte decides.
@@ -313,6 +329,8 @@ struct Session<'a, R, W> {
     guest: Option<Guest<'a>>,
     /// What the client may do. It has none of these until it has logged in.
     rights: Rights,
+    /// How the client logged in, and what tells whether it still may. Not set without a login.
+    known: Option<(Fingerprint, watch::Receiver<()>)>,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
 }
@@ -393,6 +411,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             guest: None,
             rights: Rights::ALL,
+            known: None,
             wrong_passwords: 0,
             shutdown,
         }
@@ -415,6 +434,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             if !self.slot.begin() {
                 self.say_goodbye();
                 return Ok(true);
+            }
+            let has_changed =
+                |(_, changes): &(_, watch::Receiver<()>)| changes.has_changed().unwrap_or(true);
+            if self.known.as_ref().is_some_and(has_changed) {
+                self.finish_writes().await;
+                if !self.update_rights() {
+                    return Ok(true);
+                }
             }
             self.input.consume(request.length);
             if self.carry_out(request.command).await? {
@@ -889,6 +916,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             let message = "AUTH was sent, but this server has no password";
             return Ok(LoginResult::Refused(Refusal::new(code, message)));
         };
+        // Before the check, so that no change after it is missed.
+        let known = (logins.fingerprint(login), logins.changes());
         // This can take a while, and the answers before it are ready.
         self.send_some()?;
         let before = time::Instant::now();
@@ -908,6 +937,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 }
                 self.guest = None;
                 self.rights = rights;
+                self.known = Some(known);
                 Ok(LoginResult::Done)
             }
             Err(error) => {
@@ -935,6 +965,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
         self.slot.join_guests();
         self.rights = Rights::default();
+        self.known = None;
         self.guest = Some(Guest {
             until: start + LOGIN_TIMEOUT,
             _counted: self
@@ -944,6 +975,31 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 .connections_before_login
                 .enter(),
         });
+    }
+
+    /// Looks again at what the client may do, because the users have changed. Returns false if the connection has to
+    /// end, because its user or the password is gone.
+    fn update_rights(&mut self) -> bool {
+        let (Some(logins), Some((fingerprint, changes))) = (&self.services.logins, &mut self.known)
+        else {
+            return true;
+        };
+        changes.mark_unchanged();
+        if let Some(rights) = logins.rights(*fingerprint) {
+            self.rights = rights;
+            return true;
+        }
+        let refusal = Refusal::new(
+            "NOAUTH",
+            "your user or its password was removed; log in again",
+        );
+        let metrics = &self.services.monitor.metrics;
+        metrics.count_connection_error(refusal.code);
+        // A client of Redis would take this for the answer to its next request.
+        if !matches!(self.protocol, Some(Protocol::Resp(_))) {
+            self.answer(Err(refusal));
+        }
+        false
     }
 
     /// Answers a request that can't be carried out.

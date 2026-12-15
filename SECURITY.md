@@ -7,9 +7,8 @@ production or sensitive data.
 
 - Only connections to `tls_listen`, and over HTTP with `http_tls`, are encrypted. Anyone between a client and another
   address can read the password and all data, so keep that on `127.0.0.1` or a network that you trust.
-- A new certificate needs a restart.
-- The rights of users are for the whole database. Whoever can read or write one series can do so with all. Users, rights,
-  and passwords only change with a restart, so a user that you removed can still log in until then.
+- The rights of users are for the whole database. Whoever can read or write one series can do so with all. A user
+  that you removed can still log in for up to 20 seconds.
 - The status address has no password. It shows no points and no names of series.
 - Files are not encrypted. Protect the data directory with file permissions.
 

@@ -6,7 +6,7 @@ mod support;
 use std::{fs, future::pending, net::SocketAddr, process::Command, sync::Arc};
 
 use nova_engine::Engine;
-use nova_server::{Addresses, Certificate, Monitor, Password, ServerLimits, Users, serve};
+use nova_server::{Access, Addresses, Certificate, Monitor, Password, ServerLimits, Users, serve};
 use rcgen::generate_simple_self_signed;
 use support::nova_cli;
 use tempfile::tempdir;
@@ -49,9 +49,16 @@ fn sends_commands_over_an_encrypted_connection() {
         };
         let users = Users::new(Some(&Password::new(PASSWORD.to_owned()).unwrap()));
         let (limits, monitor) = (ServerLimits::default(), Arc::new(Monitor::default()));
-        serve(addresses, engine, limits, &users, monitor, pending())
-            .await
-            .unwrap();
+        serve(
+            addresses,
+            engine,
+            limits,
+            Access::new(&users).unwrap(),
+            monitor,
+            pending(),
+        )
+        .await
+        .unwrap();
     });
 
     let client = |address: SocketAddr, trusted: Option<&str>| {

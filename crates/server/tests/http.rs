@@ -5,7 +5,8 @@ use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};
 use nova_server::{
-    Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user, serve,
+    Access, Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user,
+    serve,
 };
 use nova_types::SeriesKey;
 use serde_json::{Value, json};
@@ -81,9 +82,16 @@ impl Server {
                 http: Some(http),
                 ..Addresses::default()
             };
-            serve(addresses, shared, settings.limits, &users, monitor, until)
-                .await
-                .unwrap();
+            serve(
+                addresses,
+                shared,
+                settings.limits,
+                Access::new(&users).unwrap(),
+                monitor,
+                until,
+            )
+            .await
+            .unwrap();
         });
         Self {
             address,

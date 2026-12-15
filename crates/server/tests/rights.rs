@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::Engine;
-use nova_server::{Monitor, Password, Right, ServerLimits, Users, describe_user, serve};
+use nova_server::{Access, Monitor, Password, Right, ServerLimits, Users, describe_user, serve};
 use tempfile::{TempDir, tempdir};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -59,6 +59,7 @@ const REDIS_COMMANDS: [(&str, Option<Right>); 15] = [
 struct Server {
     address: SocketAddr,
     engine: Arc<Engine>,
+    access: Access,
     _directory: TempDir,
 }
 
@@ -69,30 +70,27 @@ impl Server {
         let owner = owner.map(|password| Password::new(password.to_owned()).unwrap());
         let mut known = Users::new(owner.as_ref());
         if !users.is_empty() {
-            let entries = users.iter().map(|(name, rights)| {
-                let password = Password::new(password_of(name)).unwrap();
-                describe_user(name, rights, &password).unwrap()
-            });
-            let file = directory.path().join("users.toml");
-            std::fs::write(&file, entries.collect::<String>()).unwrap();
-            known = known.with_file(&file).unwrap();
+            known = with_users(known, users);
         }
         let data = directory.path().join("data");
         let engine = Arc::new(Engine::open(data).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shared = Arc::clone(&engine);
+        let access = Access::new(&known).unwrap();
+        let used = access.clone();
         tokio::spawn(async move {
             let monitor = Arc::new(Monitor::default());
             let forever = std::future::pending();
             let limits = ServerLimits::default();
-            serve(listener.into(), shared, limits, &known, monitor, forever)
+            serve(listener.into(), shared, limits, used, monitor, forever)
                 .await
                 .unwrap();
         });
         Self {
             address,
             engine,
+            access,
             _directory: directory,
         }
     }
@@ -109,6 +107,18 @@ impl Server {
         assert_eq!(client.ask(&login).await, "OK");
         client
     }
+}
+
+/// Adds users, whose password is the same as the name.
+fn with_users(known: Users, users: &[(&str, &[Right])]) -> Users {
+    let entries = users.iter().map(|(name, rights)| {
+        let password = Password::new(password_of(name)).unwrap();
+        describe_user(name, rights, &password).unwrap()
+    });
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    std::fs::write(&file, entries.collect::<String>()).unwrap();
+    known.with_file(&file).unwrap()
 }
 
 fn password_of(user: &str) -> String {
@@ -310,4 +320,71 @@ async fn writing_never_shortens_how_long_points_are_kept() {
     // Both points are from 1970, so a limit of any length would hide them.
     let cpu = "cpu".parse().unwrap();
     assert_eq!(server.engine.range(&cpu, 0, 9).unwrap().len(), 2);
+}
+
+/// This is what happens if the file with the users changes while the server runs.
+#[tokio::test]
+async fn changed_users_count_at_once() {
+    let before: &[(&str, &[Right])] = &[
+        ("stays", &[Right::Write]),
+        ("loses", &[Right::Read, Right::Write]),
+        ("goes", &[Right::Write]),
+        ("idle", &[Right::Write]),
+    ];
+    let server = Server::start(before, None).await;
+    let mut stays = server.log_in("stays").await;
+    let mut loses = server.log_in("loses").await;
+    let mut goes = server.log_in("goes").await;
+    let mut idle = server.log_in("idle").await;
+    let mut redis = server.connect().await;
+    let login = format!(
+        "*3\r\n$4\r\nAUTH\r\n$4\r\nidle\r\n$20\r\n{}\r\n",
+        password_of("idle")
+    );
+    redis.send(&login).await;
+    assert_eq!(redis.line().await, "+OK");
+    for client in [&mut stays, &mut loses, &mut goes] {
+        assert_eq!(client.ask("WRITE cpu 1 2").await, "OK");
+    }
+    assert_eq!(loses.ask("RANGE cpu 0 9").await, "POINTS 1 1 2");
+
+    let after: &[(&str, &[Right])] = &[
+        ("stays", &[Right::Write]),
+        ("loses", &[Right::Write]),
+        ("comes", &[Right::Read]),
+    ];
+    server
+        .access
+        .replace(&with_users(Users::new(None), after))
+        .unwrap();
+
+    // Who is gone is told so, also without asking for anything, and is disconnected.
+    for client in [&mut goes, &mut idle] {
+        assert!(
+            client
+                .line()
+                .await
+                .starts_with("ERR NOAUTH your user or its password was removed")
+        );
+        assert_eq!(client.line().await, "");
+    }
+    // A client of Redis would take that for the answer to its next request.
+    assert_eq!(redis.line().await, "");
+    assert_eq!(stays.ask("WRITE cpu 2 2").await, "OK");
+    assert_eq!(loses.ask("WRITE cpu 3 2").await, "OK");
+    assert!(loses.ask("RANGE cpu 0 9").await.starts_with("ERR NOPERM "));
+    server.log_in("comes").await;
+    let login = format!("AUTH goes {}", password_of("goes"));
+    assert!(
+        server
+            .connect()
+            .await
+            .ask(&login)
+            .await
+            .starts_with("ERR WRONGPASS ")
+    );
+
+    // Otherwise, everyone could connect, or nobody could who does now.
+    assert!(server.access.replace(&Users::new(None)).is_err());
+    assert_eq!(stays.ask("WRITE cpu 4 2").await, "OK");
 }

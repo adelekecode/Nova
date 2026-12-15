@@ -16,6 +16,7 @@ mod password;
 mod problems;
 mod queries;
 mod redis;
+mod reload;
 mod slots;
 mod status;
 mod timeseries;
@@ -33,6 +34,7 @@ use anyhow::Context;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
+pub use logins::Access;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
 use monitor::ShownAddresses;
@@ -41,6 +43,7 @@ use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
 use queries::Queries;
+pub use reload::Files;
 use slots::{Slot, Slots};
 pub use status::serve_status;
 pub use tls::Certificate;
@@ -261,8 +264,8 @@ pub async fn serve_monitored(
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let users = Users::new(password);
-    serve(listener.into(), engine, limits, &users, monitor, shutdown).await
+    let access = Access::new(&Users::new(password))?;
+    serve(listener.into(), engine, limits, access, monitor, shutdown).await
 }
 
 /// Does the same as [`serve_monitored`], but with several users, and at all addresses that are given.
@@ -275,7 +278,7 @@ pub async fn serve(
     addresses: Addresses,
     engine: SharedEngine,
     limits: ServerLimits,
-    users: &Users,
+    Access(logins): Access,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -297,11 +300,6 @@ pub async fn serve(
         .map(|http| http::Http::new(http.max_body_bytes, http.allow_any_host));
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let logins = if users.is_empty() {
-        None
-    } else {
-        Some(Arc::new(Logins::new(users)?))
-    };
     let slots = Slots::new(
         limits.max_connections,
         limits.client_idle_timeout,

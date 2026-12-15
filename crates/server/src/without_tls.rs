@@ -28,6 +28,11 @@ impl Certificate {
         )
     }
 
+    /// Never does anything.
+    pub const fn replace(&self, _other: &Self) {
+        match *self {}
+    }
+
     /// Never has anything to say.
     #[must_use]
     pub const fn problem(&self) -> Option<String> {

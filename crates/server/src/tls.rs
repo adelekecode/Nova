@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind},
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -38,18 +38,23 @@ const MAX_UNSENT_BYTES: usize = 16 * 1024;
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The certificate of the server with its key, which is needed for encrypted connections.
+///
+/// All copies of this change together when there is a new one.
+#[derive(Clone, Debug)]
+pub struct Certificate(Arc<RwLock<Current>>);
+
 #[derive(Clone)]
-pub struct Certificate {
+struct Current {
     nova: TlsAcceptor,
     http: TlsAcceptor,
     /// Since when and until when clients accept it, in seconds since 1970. It can be unknown.
     valid: (Option<u64>, Option<u64>),
 }
 
-impl fmt::Debug for Certificate {
+impl fmt::Debug for Current {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Certificate")
+            .debug_struct("Current")
             .field("valid", &self.valid)
             .finish_non_exhaustive()
     }
@@ -89,11 +94,22 @@ impl Certificate {
         let nova = TlsAcceptor::from(Arc::new(config.clone()));
         // Otherwise, some clients would expect another version of HTTP.
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Self {
+        Ok(Self(Arc::new(RwLock::new(Current {
             nova,
             http: TlsAcceptor::from(Arc::new(config)),
             valid,
-        })
+        }))))
+    }
+
+    fn current(&self) -> Current {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        current.clone()
+    }
+
+    /// Uses another one from now on. Connections that exist keep the one that they began with.
+    pub fn replace(&self, other: &Self) {
+        let other = other.current();
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = other;
     }
 
     /// Says what is wrong if clients don't accept this at the moment, or soon won't.
@@ -103,7 +119,7 @@ impl Certificate {
         const DAY: u64 = 24 * 60 * 60;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.unwrap_or_default().as_secs();
-        match self.valid {
+        match self.current().valid {
             (Some(from), _) if from > now => Some(
                 "the certificate isn't valid yet, so clients refuse it. Check the clock of this machine"
                     .to_owned(),
@@ -124,8 +140,8 @@ impl Certificate {
 
     /// Returns until when clients accept this, in seconds since 1970, if that is known.
     #[must_use]
-    pub const fn valid_until(&self) -> Option<u64> {
-        self.valid.1
+    pub fn valid_until(&self) -> Option<u64> {
+        self.current().valid.1
     }
 }
 
@@ -228,11 +244,8 @@ pub async fn accept(
                 "the client doesn't encrypt anything",
             ));
         }
-        let acceptor = if is_http {
-            &certificate.http
-        } else {
-            &certificate.nova
-        };
+        let Current { nova, http, .. } = certificate.current();
+        let acceptor = if is_http { http } else { nova };
         let limit = |connection: &mut rustls::ServerConnection| {
             connection.set_buffer_limit(Some(MAX_UNSENT_BYTES));
         };

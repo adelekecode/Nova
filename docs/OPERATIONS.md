@@ -143,8 +143,8 @@ with it:
 cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
-With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The server reads it once,
-so changing it needs a restart. The data doesn't depend on it, so a lost password can simply be replaced.
+With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The data doesn't depend on it,
+so a lost password can simply be replaced, also [while the server runs](#changes-without-a-restart).
 
 | Setting | Environment | |
 | --- | --- | --- |
@@ -181,7 +181,7 @@ Each command makes a password and prints it in a comment, with what the server n
 ```toml
 # The password of this user is shown only now:
 # 3f1c...
-# Add the rest to the file in users_file, and restart the server.
+# Add the rest to the file in users_file. A running server uses it after 20 seconds.
 [users.sensors]
 rights = ["write"]
 password_sha256 = ["9d2e..."]
@@ -201,10 +201,8 @@ nobody can find the password with it.
 - **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
   points that exist, and find out with `TS.CREATE` whether a series exists.
 - **Only use passwords that `nova-server password` made.** The hash of one that people can remember is guessed quickly.
-- A user can have two passwords. To change one without an interruption, add the new hash to the list, restart the
-  server, change the programs, and remove the old hash.
-- The server reads the file once, so a change needs a restart. A mistake keeps it from starting, and the error names the
-  line.
+- A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
+  programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.
 - A file can have 1,000 users. Their names have 1 to 64 letters, digits, `_`, `-`, or `.`.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
@@ -248,9 +246,8 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 `redis-cli --tls --cacert cert.pem -h nova.example -p 7425`. Keep `key.pem` on the server, and only let its user read it.
 
 - Nova uses TLS 1.3 and 1.2, with what the library `rustls` regards as safe. There are no settings for that.
-- The server reads the files once, so **a new certificate needs a restart.** At the start, it warns if the certificate
-  has expired or will in the next 14 days. `/status` and the metric `nova_certificate_expiry_timestamp_seconds` show
-  until when it is valid.
+- The server warns if the certificate has expired or will in the next 14 days. `/status` and the metric
+  `nova_certificate_expiry_timestamp_seconds` show until when it is valid.
 - A client has 10 seconds to agree on the encryption and to log in.
 - A client that doesn't encrypt its connection to `tls_listen` gets the error `TLS_NEEDED`. If a connection can't be
   encrypted for another reason, the log says why, at most once a minute, and `nova_errors_total` counts it with the code
@@ -258,6 +255,18 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 
 Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
 `--no-default-features --features http`.
+
+## Changes without a restart
+
+The server looks every 10 seconds at the files in `password_file`, `users_file`, `tls_cert_file`, and `tls_key_file`. If
+one changed and is still the same at the next look, it is used, so after 20 seconds at most. The log says so.
+
+- **A connection is closed if its user was removed or the password that it logged in with isn't valid anymore.** Changed
+  rights apply from the next command on.
+- A new certificate is used for new connections.
+- **If something can't be used, everything stays as it was,** such as when a file is missing or the key doesn't belong to
+  the certificate. The log and `/status` say why, and `nova_failing{task="reload"}` is 1.
+- Only a restart can add the first password or remove the last one. `NOVA_PASSWORD` and all other settings also need one.
 
 ## Monitoring
 

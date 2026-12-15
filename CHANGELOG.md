@@ -32,6 +32,8 @@ Nova has not had a release yet.
 - **Encrypted connections**, on an address of their own in `tls_listen`, for Nova's own protocol and Redis clients.
   `http_tls` encrypts HTTP. Nova needs a certificate for that. `nova-cli` has `--tls` and
   `--tls-ca`, and the Rust client `Options::encryption` with the feature `tls`. [How to use it](docs/OPERATIONS.md#encryption)
+- Changed passwords, users, and certificates are used without a restart.
+  [How it works](docs/OPERATIONS.md#changes-without-a-restart)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
   asks for it. [How it works](docs/COMMANDS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and

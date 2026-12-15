@@ -12,7 +12,7 @@ use std::{
 
 use nova_engine::Engine;
 use nova_server::{
-    Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, Users, serve,
+    Access, Addresses, Certificate, HttpAddress, Monitor, Password, ServerLimits, Users, serve,
 };
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use rustls::{
@@ -60,6 +60,7 @@ struct Server {
     encrypted: SocketAddr,
     http: Option<SocketAddr>,
     certificate: PathBuf,
+    used: Certificate,
     engine: Arc<Engine>,
     monitor: Arc<Monitor>,
     stop: Option<oneshot::Sender<()>>,
@@ -89,7 +90,8 @@ impl Server {
             allow_any_host: false,
         });
         let password = password.map(|password| Password::new(password.to_owned()).unwrap());
-        let users = Users::new(password.as_ref());
+        let access = Access::new(&Users::new(password.as_ref())).unwrap();
+        let used = certificate.clone();
         let monitor = Arc::new(Monitor::default());
         let (stop, stopped) = oneshot::channel();
         let http_address = http.is_some().then_some(http_address);
@@ -104,7 +106,7 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            serve(addresses, shared, limits, &users, observer, until)
+            serve(addresses, shared, limits, access, observer, until)
                 .await
                 .unwrap();
         });
@@ -113,6 +115,7 @@ impl Server {
             encrypted: encrypted_address,
             http: http_address,
             certificate: files.certificate,
+            used,
             engine,
             monitor,
             stop: Some(stop),
@@ -429,5 +432,29 @@ fn says_if_clients_will_refuse_the_certificate() {
                 .unwrap_or_default()
                 .starts_with(expected.unwrap_or(""))
         );
+    }
+}
+
+/// Who is connected goes on with the old one.
+#[tokio::test]
+async fn uses_a_new_certificate_for_new_connections() {
+    let server = Server::start(None, ServerLimits::default()).await;
+    let mut before = server.connect().await;
+    before.ask("PING\n", "PONG\n").await;
+
+    let directory = tempdir().unwrap();
+    let files = make_certificate(directory.path(), "next", 2020, 2100);
+    let next = Certificate::read(&files.certificate, &files.key).unwrap();
+    server.used.replace(&next);
+    before.ask("PING\n", "PONG\n").await;
+    for address in [Some(server.encrypted), server.http].into_iter().flatten() {
+        let name = || ServerName::try_from("localhost").unwrap();
+        let connect = |certificate: PathBuf| async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let connecting = connector(&certificate).connect(name(), stream);
+            timeout(PATIENCE, connecting).await.expect("a handshake")
+        };
+        assert!(connect(files.certificate.clone()).await.is_ok());
+        assert!(connect(server.certificate.clone()).await.is_err());
     }
 }

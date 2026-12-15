@@ -14,9 +14,9 @@ use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
-    Addresses, Certificate, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password, Right,
-    ServerConfig, Users, add_options, check_exposure, check_http, describe_user, is_reachable,
-    load_config, print_banner, read_password, serve, serve_status, start_runtime,
+    Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
+    Right, ServerConfig, Users, add_options, check_exposure, check_http, describe_user,
+    is_reachable, load_config, print_banner, serve, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -116,7 +116,9 @@ fn main() -> anyhow::Result<ExitCode> {
             let entry = describe_user(&user, &rights, &password)?;
             println!("# The password of this user is shown only now:");
             println!("# {}", password.reveal());
-            println!("# Add the rest to the file in users_file, and restart the server.");
+            println!(
+                "# Add the rest to the file in users_file. A running server uses it after 20 seconds."
+            );
             print!("{entry}");
         } else {
             println!("{}", password.reveal());
@@ -175,6 +177,7 @@ async fn execute(
 
 /// What the server needs before it opens the database.
 struct Prepared {
+    files: Files,
     users: Users,
     certificate: Option<Certificate>,
     plain: Option<Place>,
@@ -185,15 +188,14 @@ struct Prepared {
 
 /// Checks everything that can be checked without changing anything.
 async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
-    let password = read_password(
-        config.password_file.as_deref(),
+    let files = Files::new(
+        config.password_file.clone(),
         std::env::var(PASSWORD_VARIABLE),
+        config.users_file.clone(),
+        certificate_files(config)?,
     )?;
-    let mut users = Users::new(password.as_ref());
-    if let Some(file) = &config.users_file {
-        users = users.with_file(file)?;
-    }
-    let certificate = read_certificate(config)?;
+    let users = files.users()?;
+    let certificate = files.certificate()?;
     check_http(config.http_listen.is_some())?;
 
     let plain = (config.listen != OFF).then_some(config.listen.as_str());
@@ -257,6 +259,7 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
         );
     }
     Ok(Prepared {
+        files,
         users,
         certificate,
         plain,
@@ -266,11 +269,11 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     })
 }
 
-/// Reads the certificate, if the settings name one, and warns if clients don't accept it.
-fn read_certificate(config: &ServerConfig) -> anyhow::Result<Option<Certificate>> {
+/// Returns where the certificate and its key are, if the settings name them.
+fn certificate_files(config: &ServerConfig) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
     let is_needed = config.tls_listen.is_some() || config.http_tls;
-    let (certificate, key) = match (&config.tls_cert_file, &config.tls_key_file) {
-        (Some(certificate), Some(key)) => (certificate, key),
+    let files = match (&config.tls_cert_file, &config.tls_key_file) {
+        (Some(certificate), Some(key)) => (certificate.clone(), key.clone()),
         (None, None) => {
             ensure!(
                 !is_needed,
@@ -281,14 +284,10 @@ fn read_certificate(config: &ServerConfig) -> anyhow::Result<Option<Certificate>
         (Some(_), None) => bail!("tls_cert_file also needs tls_key_file"),
         (None, Some(_)) => bail!("tls_key_file also needs tls_cert_file"),
     };
-    let read = Certificate::read(certificate, key)?;
-    if let Some(problem) = read.problem() {
-        warn!(tls_cert_file = %certificate.display(), "{problem}");
-    }
     if !is_needed {
         warn!("nothing is encrypted with the certificate. Set tls_listen or http_tls to use it");
     }
-    Ok(Some(read))
+    Ok(Some(files))
 }
 
 /// An address to listen on that was looked up.
@@ -355,6 +354,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // The database stays untouched if this fails.
     let prepared = prepare(&config).await?;
     let Prepared {
+        files,
         users,
         certificate,
         plain,
@@ -366,6 +366,8 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
     let monitor = Arc::new(Monitor::default());
+    let access = Access::new(&users)?;
+    tokio::spawn(files.watch(access.clone(), certificate.clone(), Arc::clone(&monitor)));
     // Before opening the engine, since replaying logs can take a while.
     if let Some(place) = &status {
         let listener = place.bind().await?;
@@ -422,7 +424,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     let limits = config.limits;
     info!("{}", limits.concurrent_queries());
-    serve(addresses, engine, limits, &users, monitor, shutdown).await
+    serve(addresses, engine, limits, access, monitor, shutdown).await
 }
 
 /// Returns all addresses that a name with a port stands for.

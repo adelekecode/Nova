@@ -30,6 +30,8 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
+    /// Why changed files with passwords or certificates can't be used.
+    reload_failure: Mutex<Option<String>>,
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
@@ -69,6 +71,7 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
+            reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
         }
@@ -93,6 +96,21 @@ impl Monitor {
 
     pub(crate) fn stop(&self) {
         *self.lock_phase() = Phase::Stopping;
+    }
+
+    /// Says why changed files with passwords or certificates can't be used, or that they are.
+    pub(crate) fn report_reload(&self, failure: Option<String>) {
+        *self.lock_reload() = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_failure(&self) -> Option<String> {
+        self.lock_reload().clone()
+    }
+
+    fn lock_reload(&self) -> MutexGuard<'_, Option<String>> {
+        let failure = self.reload_failure.lock();
+        failure.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn report_writer_stopped(&self) {
@@ -239,6 +257,13 @@ impl Monitor {
         if let Some((problem, text)) = self.fatal_problem() {
             problems.push((problem, text.to_owned()));
         }
+        if let Some(failure) = &*self.lock_reload() {
+            let text = format!(
+                "changed passwords or certificates can't be used, so the old ones still are: {}",
+                failure.replace('\n', " ")
+            );
+            problems.push((Problem::ReloadFailed, text));
+        }
         for (problem, what, failure) in [
             (
                 Problem::WriteFailed,
@@ -337,7 +362,7 @@ impl Monitor {
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
-            write_engine_status(&engine, &mut text);
+            write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
         }
         text.finish()
     }
@@ -698,7 +723,7 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, text: &mut Exposition) {
+fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Exposition) {
     let status = engine.status();
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
@@ -756,6 +781,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
+        ("reload", has_reload_failed),
     ];
     let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
     text.gauges(
