@@ -275,7 +275,7 @@ fn check_candidates(index: &SeriesIndex, matcher: &Matcher, selected: &[&SeriesK
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 48 }))]
 
     #[test]
     fn index_agrees_with_checking_every_series(

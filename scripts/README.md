@@ -92,7 +92,7 @@ Limiting the disk needs Linux with systemd, version 2 of control groups, and a f
 counted, such as ext4. The script uses `sudo` for this, and only to start the server, which then runs as
 the current user. Without a limit, it also runs on macOS.
 
-The workflow [Slow disks](../.github/workflows/slow-disk.yml) runs all three on GitHub's machines. It only starts by hand.
+The workflow [Slow disks](../.github/workflows/slow-disk.yml) runs all three on GitHub's machines, every Monday and when started by hand.
 
 These variables change the load. It should be about half of what the disk can take, and long enough for the largest merge.
 If `nova-bench` warns that requests were never sent, the results only show that the load is too high.
