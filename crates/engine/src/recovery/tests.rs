@@ -341,9 +341,10 @@ fn a_start_touches_nothing_that_a_newer_version_wrote() {
 }
 
 /// Only a damaged start counts as damage. A new log would leave this one without its end, so that a later start kept it.
+/// Here the log can be read but not written.
 #[cfg(unix)]
 #[test]
-fn a_log_that_cant_be_read_at_the_moment_stops_the_start() {
+fn a_log_that_cant_be_written_at_the_moment_stops_the_start() {
     use std::os::unix::fs::PermissionsExt;
 
     let (directory, _) = written(Durability::Group, 3);
@@ -353,9 +354,10 @@ fn a_log_that_cant_be_read_at_the_moment_stops_the_start() {
         let names = entries.map(|entry| entry.unwrap().file_name());
         names.collect::<std::collections::BTreeSet<_>>()
     };
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    // Someone who may read every file can't test this.
-    if fs::File::open(&path).is_err() {
+    // It can be read, so the start reads it, but nothing can be added to it.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // Someone who may write every file can't test this.
+    if fs::OpenOptions::new().append(true).open(&path).is_err() {
         let before = names();
         assert!(Engine::open(directory.path()).is_err());
         assert_eq!(names(), before);
