@@ -96,7 +96,9 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             Command::Write { .. } | Command::Batch { .. } => Some(Right::Write),
             // Keeping points for a millisecond deletes them too.
             Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
-            | Command::Delete(_) => Some(Right::Admin),
+            | Command::Delete(_)
+            // A backup has all data, and fills a disk.
+            | Command::Backup(_) => Some(Right::Admin),
         },
         Request::TimeSeries(command) => match command {
             TimeSeriesCommand::Get(_)
