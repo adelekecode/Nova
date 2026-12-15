@@ -41,9 +41,10 @@ changed. If the settings are wrong, it stops before the restart, so a Nova that 
 
 The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
 without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
-a kill, systemd starts it again after 2 seconds, and Nova [recovers by itself](#durability). A stop with `systemctl
-stop` waits until Nova has written what is in memory. After 5 failures within a minute, such as with a mistake in the
-settings, systemd stops trying.
+a kill, systemd starts it again after 5 seconds, and Nova [recovers by itself](#durability). If a start fails, such as
+on a disk that doesn't answer for a while, systemd tries again every 5 seconds and never gives up, so Nova runs again
+once the cause is gone. A mistake in the settings is retried too, and `journalctl` shows it. A stop with `systemctl
+stop` waits until Nova has written what is in memory.
 
 ```bash
 systemctl status nova-server        # whether it runs
