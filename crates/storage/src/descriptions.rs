@@ -21,7 +21,6 @@ use nova_wal::sync;
 
 use crate::{
     StorageError, copies,
-    copies::Healed,
     damaged::AT_START,
     format::{self, ByteReader, HEADER_BYTES},
 };
@@ -102,6 +101,9 @@ pub(crate) fn read(
     copies::read(path, u64::MAX, decode, is_newer)
 }
 
+/// Why a start stops when a copy that differs from the other couldn't be written again.
+const UNHEALED: &str = "a copy that differs from the other can't be written again";
+
 impl DescriptionFile {
     /// Opens the file and returns what it holds, from oldest to newest. A copy that is missing, damaged, or has fewer
     /// records is written again from the other one. An incomplete record at the end is removed, and its length is
@@ -114,13 +116,8 @@ impl DescriptionFile {
         let path = descriptions_path(directory);
         // Usually, [`crate::heal_copies`] has done this already. Both copies are appended to, so they must be the same.
         let (found, healed) = read(&path)?.heal(directory, AT_START);
-        if let Some(Healed { path, .. }) =
-            healed.into_iter().find(|healed| healed.failure.is_some())
-        {
-            return Err(StorageError::damaged(
-                &path,
-                "a copy that differs from the other can't be written again",
-            ));
+        if let Some(unhealed) = healed.iter().find(|healed| healed.failure.is_some()) {
+            return Err(StorageError::damaged(&unhealed.path, UNHEALED));
         }
         let Some((descriptions, length)) = found else {
             let file = Self {

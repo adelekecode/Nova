@@ -226,16 +226,6 @@ pub fn read<T: 'static>(
     })
 }
 
-impl<T: fmt::Debug> fmt::Debug for Copies<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Copies")
-            .field("value", &self.value)
-            .field("faults", &self.faults)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<T> Copies<T> {
     /// Returns whether a copy has to be written again.
     #[cfg(test)]
@@ -299,7 +289,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{Copies, Fault, publish, read, second};
+    use super::{Copies, Fault, Healed, publish, read, second};
     use crate::StorageError;
 
     /// A file with one byte for its version, which must be at most 2, and one for its generation.
@@ -374,9 +364,8 @@ mod tests {
             match fault {
                 None => assert!(healed.is_empty(), "{healed:?}"),
                 Some((is_first, kind)) => {
-                    let [healed] = &healed[..] else {
-                        panic!("{healed:?}")
-                    };
+                    assert_eq!(healed.len(), 1, "{healed:?}");
+                    let healed = &healed[0];
                     let wanted = if is_first {
                         path.clone()
                     } else {
@@ -425,7 +414,7 @@ mod tests {
                     fs::write(path, bytes).unwrap();
                 }
             }
-            let error = read_test(&path).unwrap_err();
+            let error = read_test(&path).map(|_| ()).unwrap_err();
             assert_eq!(
                 matches!(error, StorageError::UnsupportedVersion { .. }),
                 is_newer,
@@ -438,6 +427,53 @@ mod tests {
                 usize::from(first.is_some()) + usize::from(other.is_some())
             );
         }
+    }
+
+    /// A read that found damage only once, such as from a loose cable, changes nothing.
+    #[test]
+    fn a_copy_that_was_damaged_for_a_moment_is_left_alone() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("FILE");
+        fs::write(&path, [1, 5]).unwrap();
+        fs::write(second(&path), [9]).unwrap();
+        let copies = read_test(&path).unwrap();
+        fs::write(second(&path), [1, 5]).unwrap();
+        let (value, healed) = copies.heal(directory.path(), &[]);
+        assert_eq!((value, healed), (Some(5), Vec::new()));
+        assert!(!directory.path().join("damaged").exists());
+    }
+
+    /// Longer files are never read whole, since a damaged length could need any memory.
+    #[test]
+    fn a_copy_that_is_too_long_is_damaged() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("FILE");
+        fs::write(&path, [1; 101]).unwrap();
+        fs::write(second(&path), [1, 5]).unwrap();
+        let (value, healed) = read_test(&path).unwrap().heal(directory.path(), &[]);
+        assert_eq!(value, Some(5));
+        assert!(matches!(
+            &healed[..],
+            [Healed {
+                fault: Fault::Damaged { .. },
+                failure: None,
+                ..
+            }]
+        ));
+        assert_eq!(fs::read(&path).unwrap(), [1, 5]);
+    }
+
+    #[test]
+    fn faults_say_what_was_wrong() {
+        let damaged = |kept: Option<&str>| Fault::Damaged {
+            problem: "checksum mismatch".to_owned(),
+            kept: kept.map(Into::into),
+        };
+        assert_eq!(damaged(None).to_string(), "checksum mismatch");
+        let kept = damaged(Some("damaged/RULES.1")).to_string();
+        assert_eq!(kept, "checksum mismatch; it is kept as damaged/RULES.1");
+        assert_eq!(Fault::Missing.to_string(), "it was missing");
+        assert_eq!(Fault::Older.to_string(), "it held an older version");
     }
 
     #[test]
