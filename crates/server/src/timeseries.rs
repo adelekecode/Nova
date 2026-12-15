@@ -477,7 +477,7 @@ mod tests {
             panic!("{answer}");
         };
 
-        let words = ["cpu", "0", "199", "AGGREGATION", "sum", "75"].map(str::to_owned);
+        let words = ["cpu", "0", "199", "AGGREGATION", "sum", "75"];
         let command = timeseries::parse("TS.RANGE", &words).unwrap();
         let Ok(Prepared::Read(command)) = Prepared::new(command) else {
             unreachable!()

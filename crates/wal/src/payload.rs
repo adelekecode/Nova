@@ -82,29 +82,47 @@ impl Labels {
 }
 
 /// Encodes one point.
+#[cfg(test)]
 pub fn encode_point(series: &SeriesKey, point: &Point) -> Result<Vec<u8>, WalError> {
     let mut payload = Vec::new();
+    add_point(&mut payload, series, point)?;
+    Ok(payload)
+}
+
+/// Adds the payload of one point to `payload`.
+pub fn add_point(payload: &mut Vec<u8>, series: &SeriesKey, point: &Point) -> Result<(), WalError> {
     let labels = Labels::of(series);
     if labels != Labels::None {
         payload.extend_from_slice(&labels.marker());
         payload.extend_from_slice(&1_u16.to_le_bytes());
     }
-    encode_record(&mut payload, series, point, labels)?;
+    encode_record(payload, series, point, labels)
+}
+
+/// The bytes that [`add_point`] adds at most.
+pub fn point_size(series: &SeriesKey) -> usize {
+    4 + record_size(series)
+}
+
+#[cfg(test)]
+pub fn encode_batch(records: &[WalRecord]) -> Result<Vec<u8>, WalError> {
+    let mut payload = Vec::new();
+    add_batch(&mut payload, records)?;
     Ok(payload)
 }
 
-/// Encodes a batch. One long label makes the lengths in all records longer, so it only happens if it has to.
-pub fn encode_batch(records: &[WalRecord]) -> Result<Vec<u8>, WalError> {
+/// Adds the payload of a batch to `payload`. One long label makes the lengths in all records longer, so it only
+/// happens if it has to.
+pub fn add_batch(payload: &mut Vec<u8>, records: &[WalRecord]) -> Result<(), WalError> {
     let count = u16::try_from(records.len()).map_err(|_| WalError::BatchTooLarge)?;
     let labels = records.iter().map(|record| Labels::of(&record.series));
     let labels = labels.max().unwrap_or(Labels::None);
-    let mut payload = Vec::new();
     payload.extend_from_slice(&labels.marker());
     payload.extend_from_slice(&count.to_le_bytes());
     for record in records {
-        encode_record(&mut payload, &record.series, &record.point, labels)?;
+        encode_record(payload, &record.series, &record.point, labels)?;
     }
-    Ok(payload)
+    Ok(())
 }
 
 fn encode_record(

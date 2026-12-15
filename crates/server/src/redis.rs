@@ -87,19 +87,25 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
         }
         _ => {}
     }
-    let text = |argument: &&[u8]| String::from_utf8(argument.to_vec());
-    let arguments: Vec<_> = arguments
-        .iter()
-        .map(text)
-        .collect::<Result<_, _>>()
-        .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
-    let (name, arguments) = arguments
+    let mut words = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        let word = std::str::from_utf8(argument)
+            .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
+        words.push(word);
+    }
+    let (&name, arguments) = words
         .split_first()
         .ok_or_else(|| Refusal::new("ERR", "unknown command ''"))?;
-    let upper = name.to_ascii_uppercase();
-    if upper.starts_with("TS.") {
+    // Writes of time series are most requests. Their words aren't copied.
+    if name
+        .get(..3)
+        .is_some_and(|start| start.eq_ignore_ascii_case("TS."))
+    {
         return Ok(Request::TimeSeries(timeseries::parse(name, arguments)?));
     }
+    let upper = name.to_ascii_uppercase();
+    let arguments: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+    let arguments = arguments.as_slice();
     let connection = match (upper.as_str(), arguments) {
         ("PING", []) => Connection::Ping(None),
         ("HELLO", arguments) => {
@@ -132,8 +138,6 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
             return Err(Refusal::new("ERR", message));
         }
         _ => {
-            let words = std::iter::once(name).chain(arguments);
-            let words: Vec<_> = words.map(String::as_str).collect();
             return match parse_arguments(&words) {
                 Ok(command) => Ok(Request::Nova(command)),
                 Err(ParseError::UnknownCommand(form)) => {

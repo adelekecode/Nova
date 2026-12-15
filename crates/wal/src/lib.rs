@@ -137,7 +137,8 @@ impl WalFrame {
     ///
     /// Returns an error if the record cannot be encoded.
     pub fn record(series: &SeriesKey, point: &Point) -> Result<Self, WalError> {
-        Self::new(&payload::encode_point(series, point)?)
+        let size = payload::point_size(series);
+        Self::encode(size, |payload| payload::add_point(payload, series, point))
     }
 
     /// Encodes multiple points as one atomic frame.
@@ -146,7 +147,11 @@ impl WalFrame {
     ///
     /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame.
     pub fn batch(records: &[WalRecord]) -> Result<Self, WalError> {
-        Self::new(&payload::encode_batch(records)?)
+        let size = 4 + records
+            .iter()
+            .map(|record| payload::record_size(&record.series))
+            .sum::<usize>();
+        Self::encode(size, |payload| payload::add_batch(payload, records))
     }
 
     /// How many bytes the points of a batch can take. A batch also says what it is and how many points it has.
@@ -184,15 +189,29 @@ impl WalFrame {
     }
 
     fn new(payload: &[u8]) -> Result<Self, WalError> {
+        Self::encode(payload.len(), |frame| {
+            frame.extend_from_slice(payload);
+            Ok(())
+        })
+    }
+
+    /// Makes a frame whose payload `add` writes after the room for the header, so that it isn't copied. `size` is how
+    /// many bytes that takes at most.
+    fn encode(
+        size: usize,
+        add: impl FnOnce(&mut Vec<u8>) -> Result<(), WalError>,
+    ) -> Result<Self, WalError> {
+        let mut frame = Vec::with_capacity(HEADER_BYTES + size);
+        frame.resize(HEADER_BYTES, 0);
+        add(&mut frame)?;
+        let payload = &frame[HEADER_BYTES..];
         // A single record always fits, so only a batch can exceed the limit.
         let payload_len = u32::try_from(payload.len())
             .ok()
             .filter(|&len| len <= MAX_PAYLOAD_BYTES)
             .ok_or(WalError::BatchTooLarge)?;
-
-        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&Format::Plain.header(payload_len, crc32fast::hash(payload)));
-        frame.extend_from_slice(payload);
+        let header = Format::Plain.header(payload_len, crc32fast::hash(payload));
+        frame[..HEADER_BYTES].copy_from_slice(&header);
         Ok(Self(frame))
     }
 }

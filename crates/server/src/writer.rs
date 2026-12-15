@@ -106,8 +106,8 @@ impl Parts {
     }
 
     /// Returns what each needs of the memory for writes while it is stored.
+    #[cfg(any(feature = "http", test))]
     fn units(&self) -> Vec<u32> {
-        let units = |bytes: usize| u32::try_from(bytes.div_ceil(MEMORY_UNIT)).unwrap_or(u32::MAX);
         match self {
             Self::Ready(writes) => {
                 let bytes = writes.iter().map(PreparedWrite::memory_bytes);
@@ -119,6 +119,25 @@ impl Parts {
             }
         }
     }
+
+    /// Returns what they need of the memory for writes together.
+    fn total_units(&self) -> u32 {
+        match self {
+            Self::Ready(writes) => writes
+                .iter()
+                .map(|write| units(write.memory_bytes()))
+                .fold(0, u32::saturating_add),
+            Self::Packed(writes) => writes
+                .iter()
+                .map(|write| units(write.prepared_bytes()))
+                .fold(0, u32::saturating_add),
+        }
+    }
+}
+
+/// Returns how many units of the memory for writes so many bytes take.
+fn units(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(MEMORY_UNIT)).unwrap_or(u32::MAX)
 }
 
 /// A handle for submitting writes. The writer stops once every handle is dropped.
@@ -323,7 +342,8 @@ impl WriteQueue {
         if self.is_stopped() {
             return units.iter().map(|_| Err(CommitError::Stopped)).collect();
         }
-        let (writes, mut memory) = match self.reserve(parts, &units, || {}).await {
+        let all = self.units_of_all(units.iter().copied().fold(0, u32::saturating_add));
+        let (writes, mut memory) = match self.reserve(parts, all, || {}).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
@@ -345,9 +365,9 @@ impl WriteQueue {
     fn try_reserve(
         &self,
         parts: Parts,
-        units: &[u32],
+        all: u32,
     ) -> Result<Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError>, Parts> {
-        let memory = Arc::clone(&self.memory).try_acquire_many_owned(self.units_of_all(units));
+        let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
         match memory {
             Ok(memory) => Ok(parts.unpack().map(|writes| (writes, memory))),
             Err(_) => Err(parts),
@@ -356,12 +376,8 @@ impl WriteQueue {
 
     /// Returns how much of the memory writes take together. One that takes more than there is has to wait until it is
     /// alone.
-    fn units_of_all(&self, units: &[u32]) -> u32 {
-        units
-            .iter()
-            .copied()
-            .fold(0, u32::saturating_add)
-            .min(self.max_units)
+    fn units_of_all(&self, units: u32) -> u32 {
+        units.min(self.max_units)
     }
 
     /// Takes the memory that writes need until they are stored. Before waiting for it, `before_waiting` runs, and the
@@ -369,10 +385,9 @@ impl WriteQueue {
     async fn reserve(
         &self,
         parts: Parts,
-        units: &[u32],
+        all: u32,
         before_waiting: impl FnOnce(),
     ) -> Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError> {
-        let all = self.units_of_all(units);
         let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
         let (parts, memory) = if let Ok(memory) = memory {
             (parts, memory)
@@ -427,21 +442,22 @@ impl Collector {
 
     /// Adds the writes of a request. What became of each comes from [`Collector::next`], unless it fails at once.
     pub async fn add(&mut self, parts: Parts) -> Vec<Result<Collected, CommitError>> {
-        let units = parts.units();
+        let count = parts.len();
         if self.queue.is_stopped() {
-            return units.iter().map(|_| Err(CommitError::Stopped)).collect();
+            return (0..count).map(|_| Err(CommitError::Stopped)).collect();
         }
-        let ready = match self.queue.try_reserve(parts, &units) {
+        let all = self.queue.units_of_all(parts.total_units());
+        let ready = match self.queue.try_reserve(parts, all) {
             Ok(ready) => ready,
             Err(parts) => {
                 let queue = self.queue.clone();
                 // Those collected so far must not hold memory that this one waits for.
-                queue.reserve(parts, &units, || self.hand_over()).await
+                queue.reserve(parts, all, || self.hand_over()).await
             }
         };
         let (writes, memory) = match ready {
             Ok(ready) => ready,
-            Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
+            Err(error) => return (0..count).map(|_| Err(error.clone())).collect(),
         };
         let count = writes.len();
         // Mostly, there is nothing yet, and they need not be copied.
