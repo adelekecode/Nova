@@ -75,8 +75,11 @@ pub struct EngineStatus {
     pub series_warning: Option<String>,
     /// Segments in memory that wait to be moved to disk.
     pub sealed_segments: usize,
-    /// Segments on disk.
+    /// Segments on disk that can be read.
     pub disk_segments: usize,
+    /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
+    /// hour.
+    pub unusable_segments: usize,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.

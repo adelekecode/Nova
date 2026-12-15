@@ -4,6 +4,7 @@ mod backup;
 mod backup_writer;
 mod descriptions;
 mod golden;
+mod index_copy;
 mod layout;
 mod manifest;
 mod merge;

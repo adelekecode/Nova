@@ -264,12 +264,54 @@ fn a_block_that_is_only_described_wrongly_is_kept() {
 }
 
 #[test]
+fn a_segment_read_from_the_copy_of_its_index_is_written_again() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let mut contents = fs::read(&path).unwrap();
+    contents.pop();
+    fs::write(&path, &contents).unwrap();
+
+    let list = run(directory.path(), &["segments"]);
+    assert_eq!(list.status.code(), Some(0), "{}", text(&list));
+    assert!(
+        text(&list).contains("Damaged, so its copy is used"),
+        "{}",
+        text(&list)
+    );
+    let check = run(directory.path(), &["repair"]);
+    let output = text(&check);
+    assert_eq!(check.status.code(), Some(2), "{output}");
+    for expected in [
+        "2, of which 1 damaged",
+        "Damaged, so its copy was read",
+        "Damaged         1 block",
+        "Nothing was changed",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+
+    let repair = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repair.status.code(), Some(0), "{}", text(&repair));
+    let list = run(directory.path(), &["segments"]);
+    assert!(!text(&list).contains("copy is used"), "{}", text(&list));
+    assert_eq!(run(directory.path(), &["repair"]).status.code(), Some(0));
+    let engine = Engine::open(directory.path()).unwrap();
+    let mem = "mem".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&mem, 0, 400).unwrap(), [Point::new(200, 2.5)]);
+}
+
+#[test]
 fn a_segment_without_a_readable_index_is_reported_and_left_alone() {
     let _alone = run_alone();
     let (directory, path) = database_with_damaged_segment();
     let mut contents = fs::read(&path).unwrap();
     contents.pop();
     fs::write(&path, &contents).unwrap();
+    // Neither the index in the file nor its copy can be read.
+    let copy = path.with_extension("index");
+    let mut copy_contents = fs::read(&copy).unwrap();
+    copy_contents.pop();
+    fs::write(&copy, copy_contents).unwrap();
 
     let list = run(directory.path(), &["segments"]);
     assert_eq!(list.status.code(), Some(2), "{}", text(&list));

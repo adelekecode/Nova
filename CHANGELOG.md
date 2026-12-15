@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
+  next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
+  damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
+  says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
+- **The server starts even if a segment is missing or can't be read.** Reads that may need its points fail with
+  `CORRUPT`, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
+  `/metrics` has `nova_unusable_segments`.
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words.

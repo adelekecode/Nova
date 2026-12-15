@@ -591,7 +591,12 @@ fn rewriting_leaves_half_of_the_space_below_the_limit() {
     wait_until("the segment", || engine.disk_segment_count() == 1);
     let_it_run(&engine);
     let before = size();
-    let bytes = engine.shared.lock_files().store.segments()[0].file_bytes();
+    let bytes = {
+        let files = engine.shared.lock_files();
+        let segment = &files.store.segments()[0];
+        // The new segment comes with a copy of its index.
+        segment.file_bytes() + segment.index_copy_bytes()
+    };
 
     let set_free = |free: u64| {
         *start.lock().unwrap() = Some((free, before));

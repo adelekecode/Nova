@@ -273,6 +273,7 @@ impl Monitor {
             line("points", &status.points);
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
+            line("segments_unusable", &status.unusable_segments);
             line("segment_file_bytes", &status.disk_bytes);
             if let Some(disk) = &status.disk {
                 line("log_file_bytes", &disk.log_bytes);
@@ -841,6 +842,11 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
         status.sealed_segments,
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
+    text.gauge(
+        "nova_unusable_segments",
+        "Segments on disk that can't be read. Reads that may need them fail.",
+        status.unusable_segments,
+    );
     text.gauge(
         "nova_segment_file_bytes",
         "Size of the segments on disk.",

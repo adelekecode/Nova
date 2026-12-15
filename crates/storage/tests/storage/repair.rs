@@ -323,9 +323,10 @@ fn an_interrupted_repair_can_be_repeated() {
     assert!(repair(directory, check(directory)).is_err());
     fs::remove_dir(&blocker).unwrap();
 
-    // The next start removes the new segment, but neither the original nor its second name.
+    // The next start removes the new segment and the copy of its index, but neither the original nor its second
+    // name.
     let mut store = SegmentStore::open(directory).unwrap();
-    assert_eq!(store.orphans().len(), 1);
+    assert_eq!(store.orphans().len(), 2);
     store.remove_orphans().unwrap();
     drop(store);
     for number in [1, 2] {

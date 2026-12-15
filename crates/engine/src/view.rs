@@ -169,6 +169,9 @@ impl View {
             if start > end {
                 continue;
             }
+            memory
+                .check_unusable(&key, start, end)
+                .map_err(storage_error)?;
             deletions.add_since(earlier, &key, &mut visible.deletions);
             // Nothing is ever deleted from the active segment.
             let bytes = recent.copy_last(memory.active(), id, start, end, last);

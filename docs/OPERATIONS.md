@@ -410,9 +410,21 @@ If a damaged write had replaced an earlier value, the earlier value becomes visi
 
 ## Repairing damaged segments
 
-Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
-starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
-Stop the server first:
+**Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
+`<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
+Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
+The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
+the start.
+
+**A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
+place, and the log names it. Reads that may need its points fail with `CORRUPT`: if the copy of its index can still be
+read, only those of the series and times it holds, and otherwise all reads of points on disk. Writes go on. Nova tries
+the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
+nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
+`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+
+If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
+name the file. The same command finds and repairs this. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
@@ -459,9 +471,11 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.
-- **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
-  missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
-  `repair` names the file and changes no segment. Restore the data directory from a backup.
+- **A damaged index is repaired from its copy.** If the start, the index, or the end of a segment is damaged, or the
+  file was cut short, the report says that the copy of the index was read. `--apply` writes the segment again, so that
+  it has an intact index of its own.
+- **Some damage can't be repaired.** If the copy of the index can't be read either, or the file is missing, nothing
+  shows reliably what the segment held. `repair` names the file and changes no segment. Restore it from a backup.
 - **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
   for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
   In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.

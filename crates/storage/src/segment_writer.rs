@@ -9,6 +9,7 @@ use crate::{
     BlockStats, MAX_BLOCK_POINTS, Segment, StorageError,
     files::UnpublishedFile,
     index::{BlockEntry, Checksums},
+    index_copy::{self, Image},
     index_v2::{HEADER_BYTES, IndexBuilder},
 };
 
@@ -135,7 +136,8 @@ impl SegmentWriter {
             "the segment has too many series, names, or blocks",
         ))?;
         self.file.write(&sections)?;
-        self.file.write_start(&header.encode())?;
+        let header = header.encode();
+        self.file.write_start(&header)?;
 
         let path = self.file.path().to_owned();
         // Replacing a live segment would destroy data, so refuse even though stores never reuse a
@@ -146,6 +148,11 @@ impl SegmentWriter {
         {
             return Err(StorageError::InvalidInput("the segment already exists"));
         }
+        // The copy comes first, so that a live segment never lacks it. One without a segment is an orphan.
+        let len = self.offset + sections.len() as u64;
+        let image = Image::new(len, header.to_vec(), sections);
+        let image = image.ok_or(StorageError::InvalidInput("the index overlaps the header"))?;
+        index_copy::write(&path, &image)?;
         self.file.publish()?;
         // What was written is read back, so these are the same keys in the same order.
         let mut keys = self.keys.into_iter();
