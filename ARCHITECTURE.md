@@ -8,7 +8,8 @@ This document separates what Nova does **today** from the architecture it is **w
 
 ## Design principles
 
-1. Keep foreground command execution small and predictable.
+1. Do as little as possible for each request and each point, and keep foreground command execution small and
+   predictable. Nova should be fast by itself on any machine, so this comes before tuning for a disk.
 2. Acknowledge writes only after the configured durability boundary is satisfied.
 3. Bound memory, queues, requests, and background work.
 4. Optimize layouts for time-ordered numerical data.
