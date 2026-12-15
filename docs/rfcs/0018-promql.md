@@ -1,7 +1,7 @@
 # RFC 0018: Answer PromQL queries
 
-- Status: accepted on 14 December 2026. The [first step](#rollout), reading and checking queries, is implemented, and
-  the server doesn't use it yet. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. The first three [steps](#rollout) and the routes are implemented. The tests
+  with Grafana and with a real Prometheus are missing. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 9 (issue N-29)
 
 ## Problem
@@ -378,9 +378,9 @@ user enters `http://<nova>:7424/prometheus`. A password is entered under *Basic 
 | `/api/v1/label/<name>/values` | Variables and completion. With `__name__`, the names of metrics | Values |
 | `/api/v1/series` | Variables and completion | The labels of each series |
 | `/api/v1/status/buildinfo` | Finding out which server this is | `version` is `3.17.0`, the Prometheus whose rules Nova follows, because programs decide by it what they may send. `revision` says that it is Nova, and its version |
-| `/api/v1/metadata` | Types and descriptions of metrics | An empty list, because Nova doesn't store them |
+| `/api/v1/metadata` | Types and descriptions of metrics | An empty object, because Nova doesn't store them |
 | `/api/v1/rules` | Recording rules | An empty list |
-| `/api/v1/query_exemplars` | Links to traces | An error. Grafana asks once, and then doesn't offer them |
+| `/api/v1/query_exemplars` | Links to traces | `404`. Grafana asks once, and then doesn't offer them |
 
 Everything else is answered with `404`, in the same form.
 
@@ -411,7 +411,8 @@ Everything else is answered with `404`, in the same form.
 ```
 
 Times are seconds, with up to three decimals. Values are text, also if they are finite, and the special ones are
-`"NaN"`, `"+Inf"`, and `"-Inf"`. A query for one time has `vector` with `value`, or `scalar` without labels.
+`"NaN"`, `"+Inf"`, and `"-Inf"`. A query for one time has `vector` with `value`, or `scalar` without labels. With `start`
+and `end`, a number is a series without labels.
 
 ### Errors
 
@@ -425,7 +426,8 @@ answer. So queries use only these, except for data that can't be read.
 | 503 | `timeout` | The time is over |
 | 500 | `internal` | Data is damaged or can't be read |
 
-The text starts with Nova's own code where there is one, such as `SCAN_LIMIT`. `401`, `403`, and `429` are answered
+The text starts with Nova's own code where there is one, such as `SCAN_LIMIT`. A text that is too long also gets 400.
+If there is no room for the request or its answer, it gets 503 with `unavailable`. `401`, `403`, and `429` are answered
 before a route is reached, as the RFC for HTTP says, and also have this form below `/prometheus`.
 
 ### Lists

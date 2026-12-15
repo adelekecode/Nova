@@ -61,6 +61,9 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Requests wait once this many bytes of answers were not taken by the client. Many clients send all
 /// requests of a pipeline before they read the first answer, so this decides how long one can be.
 const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
+/// From this length on, an answer takes the place of the empty output instead of being copied into it. Shorter ones
+/// are copied, so that the output keeps its room for the next.
+const LONG_ANSWER_BYTES: usize = 64 * 1024;
 
 /// How long a client can accept no bytes of an answer before it has logged in.
 const GUEST_STALL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1081,6 +1084,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
             Some(Protocol::Text) | None => {
                 match result {
+                    // A long answer that comes first doesn't have to be copied.
+                    Ok(Reply::Simple(text) | Reply::Bulk(text))
+                        if self.output.is_empty() && text.len() >= LONG_ANSWER_BYTES =>
+                    {
+                        self.output = text.into_bytes();
+                    }
                     Ok(Reply::Simple(text) | Reply::Bulk(text)) => {
                         self.output.extend_from_slice(text.as_bytes());
                     }

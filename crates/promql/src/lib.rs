@@ -20,19 +20,22 @@ mod parser;
 mod pattern;
 mod query;
 mod row;
+mod selection;
 mod steps;
 mod tree;
 
 pub use data::Data;
 pub use error::{ParseError, Position, Problem};
 pub use evaluate::{Answer, EvaluationError, Series, Side, evaluate};
-pub use labels::Labels;
+pub use labels::{Labels, NAME};
+pub use lexer::parse_duration;
 pub use names::{KNOWN, Kind, Known, PROMETHEUS_VERSION};
 pub use parser::{Limits, parse};
 pub use pattern::{
     CompiledPattern, MAX_COMPILED_PATTERN_BYTES, MAX_PATTERN_BYTES, MAX_PATTERNS, Pattern,
 };
 pub use query::{LOOK_BACK_MS, Query, Wanted, WindowWithoutFunction};
+pub use selection::CompiledSelector;
 pub use steps::{InvalidSteps, MAX_STEPS, Steps};
 pub use tree::{
     Aggregation, Condition, Expression, Function, Grouping, Matching, Node, Operator, Selector,

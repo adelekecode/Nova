@@ -103,9 +103,9 @@ impl Window<'_> {
     pub fn compute(&self, function: Function, quantile: f64) -> Option<f64> {
         let points = self.points;
         Some(match function {
-            Function::Rate => self.extrapolate(true)? / seconds(i128::from(self.milliseconds)),
-            Function::Increase => self.extrapolate(true)?,
-            Function::Delta => self.extrapolate(false)?,
+            Function::Rate => self.extrapolate(true, seconds(i128::from(self.milliseconds)))?,
+            Function::Increase => self.extrapolate(true, 1.0)?,
+            Function::Delta => self.extrapolate(false, 1.0)?,
             Function::Irate => rate_of_last_two(points)?,
             Function::AvgOverTime => total(Aggregation::Avg, points)?,
             Function::MinOverTime => total(Aggregation::Min, points)?,
@@ -123,8 +123,9 @@ impl Window<'_> {
         })
     }
 
-    /// The difference between the last and the first point, extended to the edges of the window if they are near.
-    fn extrapolate(&self, is_counter: bool) -> Option<f64> {
+    /// The difference between the last and the first point, extended to the edges of the window if they are near, and
+    /// divided by a number. The last digit depends on dividing before the multiplication.
+    fn extrapolate(&self, is_counter: bool, divisor: f64) -> Option<f64> {
         let (first, last) = (self.points.first()?, self.points.last()?);
         let between = self.points.len() - 1;
         if between == 0 {
@@ -161,7 +162,7 @@ impl Window<'_> {
         if is_far(to_end) {
             to_end = average / 2.0;
         }
-        Some(difference * ((sampled + to_start + to_end) / sampled))
+        Some(difference * ((sampled + to_start + to_end) / sampled / divisor))
     }
 }
 

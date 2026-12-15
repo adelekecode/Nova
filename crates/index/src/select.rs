@@ -203,6 +203,19 @@ impl SeriesIndex {
         self.label_postings(name, value).map_or(0, Postings::live)
     }
 
+    /// Returns the series of a metric, in ascending order of identifier. Some can have been removed.
+    #[must_use]
+    pub fn ids_of_metric(&self, name: &str) -> &[SeriesId] {
+        ids(self.metrics.get(name))
+    }
+
+    /// Returns the series of any metric that have a label with a value, in ascending order of identifier. Some can
+    /// have been removed.
+    #[must_use]
+    pub fn ids_with_label(&self, name: &str, value: &str) -> &[SeriesId] {
+        ids(self.label_postings(name, value))
+    }
+
     fn label_postings(&self, name: &str, value: &str) -> Option<&Postings> {
         self.labels.get(name)?.values.get(value)
     }
