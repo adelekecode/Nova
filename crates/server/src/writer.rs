@@ -14,10 +14,21 @@
 //!
 //! A connection hands over all writes of a pipeline that have arrived together as one message (see [`Collector`]), so
 //! that they are stored in one group, with one synchronization, and its thread wakes the writer only once.
+//!
+//! With [`Durability::Fast`], a connection that hands over a single write while no other write is waiting or being
+//! stored doesn't need the writer. It stores the write itself, if the engine can do that without waiting, which saves
+//! waking the writer and being woken by it. Under load, writes still queue and form groups.
 
-use std::{collections::VecDeque, fmt, mem, sync::Arc};
+use std::{
+    collections::VecDeque,
+    fmt, mem,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
-use nova_engine::{Durability, EngineError, PackedWrite, PreparedWrite};
+use nova_engine::{DirectCommit, Durability, EngineError, PackedWrite, PreparedWrite};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{self, JoinHandle},
@@ -31,7 +42,8 @@ use crate::{Monitor, SharedEngine};
 const MAX_QUEUED_UNITS: u32 = 64 * 1024;
 const MEMORY_UNIT: usize = 1024;
 
-/// Writes that are stored one after the other, in the same group unless it is full.
+/// Writes that are stored one after the other, in the same group unless it is full. Without writes, it asks the writer
+/// to start a new log if memory or the log is full, which a write stored without the writer can leave so.
 struct QueuedWrites {
     writes: Vec<PreparedWrite>,
     /// Their part of the memory, until they are stored.
@@ -116,6 +128,52 @@ pub struct WriteQueue {
     memory: Arc<Semaphore>,
     /// How much there is of it in all.
     max_units: u32,
+    flow: Arc<Flow>,
+    /// Only with [`Durability::Fast`].
+    direct: Option<Arc<Direct>>,
+}
+
+/// What the writer and the connections that store writes themselves share.
+#[derive(Default)]
+struct Flow {
+    /// Messages with writes that were sent to the writer and not answered yet. Only a write that finds none may be
+    /// stored without the writer, so that writes still take effect in the order in which they were handed over.
+    in_flight: AtomicUsize,
+    /// Set when storing a write failed halfway, so that memory may not match the log. Every later write is refused.
+    stopped: AtomicBool,
+}
+
+/// Stores a write at once, or gives it back unchanged if that would have to wait, as
+/// [`Engine::try_commit`](nova_engine::Engine::try_commit) does.
+pub type TryCommit =
+    Box<dyn Fn(PreparedWrite) -> Result<DirectCommit, PreparedWrite> + Send + Sync>;
+
+/// Stores single writes that arrive while no other write is in flight.
+struct Direct {
+    try_commit: TryCommit,
+    monitor: Arc<Monitor>,
+}
+
+/// Stops all writes if storing one ends halfway, as when the writer stops.
+struct Halfway<'a> {
+    flow: &'a Flow,
+    monitor: &'a Monitor,
+    is_finished: bool,
+}
+
+impl Halfway<'_> {
+    fn finished(mut self) {
+        self.is_finished = true;
+    }
+}
+
+impl Drop for Halfway<'_> {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            self.flow.stopped.store(true, Ordering::Release);
+            self.monitor.report_writer_stopped();
+        }
+    }
 }
 
 /// Why a write was not committed.
@@ -154,23 +212,107 @@ impl fmt::Display for CommitError {
 impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
     pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
+        let direct = Arc::clone(&engine);
+        let try_commit: TryCommit = Box::new(move |write| direct.try_commit(write));
+        Self::start_with(engine, monitor, try_commit)
+    }
+
+    /// Does the same as [`WriteQueue::start`]. With [`Durability::Fast`], a single write that is handed over alone is
+    /// stored with `try_commit` if that doesn't have to wait.
+    fn start_with(
+        engine: SharedEngine,
+        monitor: Arc<Monitor>,
+        try_commit: TryCommit,
+    ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let max_units = max_units(engine.limits().memory.total_bytes);
-        let max_writes = match engine.durability() {
+        let durability = engine.durability();
+        let max_writes = match durability {
             Durability::Always => 1,
             Durability::Group | Durability::Fast => usize::MAX,
         };
+        let direct = (durability == Durability::Fast).then(|| {
+            Arc::new(Direct {
+                try_commit,
+                monitor: Arc::clone(&monitor),
+            })
+        });
+        let flow = Arc::new(Flow::default());
+        let writer_flow = Arc::clone(&flow);
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
             let _stopped = ReportStopped(&monitor);
-            commit_groups(receiver, max_writes, |writes| engine.commit(writes));
+            commit_groups(receiver, max_writes, &writer_flow, |writes| {
+                engine.commit(writes)
+            });
         });
         let queue = Self {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
+            flow,
+            direct,
         };
         (queue, writer)
+    }
+
+    /// Sends a message to the writer, and counts it as in flight if it has writes, until the writer has answered it.
+    fn send(&self, queued: QueuedWrites) -> Result<(), CommitError> {
+        let has_writes = !queued.writes.is_empty();
+        if has_writes {
+            self.flow.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+        let sent = self.sender.send(queued);
+        if sent.is_err() && has_writes {
+            self.flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+        sent.map_err(|_| CommitError::Stopped)
+    }
+
+    /// Whether a write stored halfway stopped all writes.
+    fn is_stopped(&self) -> bool {
+        self.flow.stopped.load(Ordering::Acquire)
+    }
+
+    /// Stores a single write without the writer, if no other write is in flight and the engine can do it without
+    /// waiting. Otherwise gives it back, and says whether the count of writes in flight is still held up for it, so
+    /// that no other write can go first until it is queued.
+    fn commit_at_once(
+        &self,
+        direct: &Direct,
+        write: PreparedWrite,
+    ) -> Result<Result<(), CommitError>, (PreparedWrite, bool)> {
+        let flow = &*self.flow;
+        let is_alone = flow
+            .in_flight
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+        if is_alone.is_err() {
+            return Err((write, false));
+        }
+        let halfway = Halfway {
+            flow,
+            monitor: &direct.monitor,
+            is_finished: false,
+        };
+        let DirectCommit { result, is_full } = match (direct.try_commit)(write) {
+            Ok(commit) => commit,
+            Err(write) => {
+                halfway.finished();
+                return Err((write, true));
+            }
+        };
+        halfway.finished();
+        flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+        direct.monitor.metrics.writes_without_writer.increment();
+        if is_full {
+            let chore = QueuedWrites {
+                writes: Vec::new(),
+                memory: None,
+                reply: Reply::Nobody,
+            };
+            let _ = self.send(chore);
+        }
+        Ok(result.map_err(CommitError::from))
     }
 
     /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
@@ -178,6 +320,9 @@ impl WriteQueue {
     #[cfg(any(feature = "http", test))]
     pub async fn submit(&self, parts: Parts) -> Vec<Result<Commit, CommitError>> {
         let units = parts.units();
+        if self.is_stopped() {
+            return units.iter().map(|_| Err(CommitError::Stopped)).collect();
+        }
         let (writes, mut memory) = match self.reserve(parts, &units, || {}).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
@@ -190,11 +335,7 @@ impl WriteQueue {
                 memory: memory.split(memory.num_permits().min(units as usize)),
                 reply: Reply::One(reply),
             };
-            let sent = self.sender.send(queued);
-            commits.push(
-                sent.map(|()| Commit(result))
-                    .map_err(|_| CommitError::Stopped),
-            );
+            commits.push(self.send(queued).map(|()| Commit(result)));
         }
         commits
     }
@@ -251,6 +392,8 @@ enum Results {
     One(oneshot::Receiver<Result<(), CommitError>>),
     /// Of each, in order, and how many there are.
     All(usize, oneshot::Receiver<Vec<Result<(), CommitError>>>),
+    /// Of its only one, which was stored without the writer.
+    Done(Result<(), CommitError>),
 }
 
 /// A write that a [`Collector`] has. [`Collector::next`] says what became of it.
@@ -285,6 +428,9 @@ impl Collector {
     /// Adds the writes of a request. What became of each comes from [`Collector::next`], unless it fails at once.
     pub async fn add(&mut self, parts: Parts) -> Vec<Result<Collected, CommitError>> {
         let units = parts.units();
+        if self.queue.is_stopped() {
+            return units.iter().map(|_| Err(CommitError::Stopped)).collect();
+        }
         let ready = match self.queue.try_reserve(parts, &units) {
             Ok(ready) => ready,
             Err(parts) => {
@@ -317,6 +463,20 @@ impl Collector {
             return;
         }
         let count = self.writes.len();
+        let mut is_held = false;
+        if count == 1
+            && let Some(direct) = &self.queue.direct
+            && let Some(write) = self.writes.pop()
+        {
+            match self.queue.commit_at_once(direct, write) {
+                Ok(result) => {
+                    self.memory = None;
+                    self.handed_over.push_back(Results::Done(result));
+                    return;
+                }
+                Err((write, held)) => (self.writes, is_held) = (vec![write], held),
+            }
+        }
         let (queued, results) = if count == 1 {
             let (reply, result) = oneshot::channel();
             (self.take(Reply::One(reply)), Results::One(result))
@@ -325,7 +485,10 @@ impl Collector {
             (self.take(Reply::All(reply)), Results::All(count, result))
         };
         // If the writer has stopped, the reply never comes, which says so.
-        let _ = self.queue.sender.send(queued);
+        let _ = self.queue.send(queued);
+        if is_held {
+            self.queue.flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
         self.handed_over.push_back(results);
     }
 
@@ -341,6 +504,7 @@ impl Collector {
                 Some(Results::One(result)) => {
                     return result.await.unwrap_or(Err(CommitError::Stopped));
                 }
+                Some(Results::Done(result)) => return result,
                 Some(Results::All(count, result)) => {
                     let results = result.await.unwrap_or_default();
                     self.results = results.into();
@@ -369,7 +533,7 @@ impl Drop for Collector {
     fn drop(&mut self) {
         if !self.writes.is_empty() {
             let queued = self.take(Reply::Nobody);
-            let _ = self.queue.sender.send(queued);
+            let _ = self.queue.send(queued);
         }
     }
 }
@@ -407,6 +571,7 @@ impl Drop for ReportStopped<'_> {
 fn commit_groups(
     mut queue: mpsc::UnboundedReceiver<QueuedWrites>,
     max_writes: usize,
+    flow: &Flow,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
     let mut next = None;
@@ -431,6 +596,20 @@ fn commit_groups(
             }
             count += queued.writes.len();
             group.push(queued);
+        }
+        // Writes that a connection stored halfway may not have reached memory.
+        if flow.stopped.load(Ordering::Acquire) {
+            for queued in group.drain(..) {
+                let refused = queued.writes.iter().map(|_| Err(CommitError::Stopped));
+                answer(queued.reply, refused, flow, !queued.writes.is_empty());
+            }
+            continue;
+        }
+        // Committing writes starts a new log if needed, and so does committing none.
+        if count == 0 {
+            group.clear();
+            let _ = commit(Vec::new());
+            continue;
         }
         let mut writes = Vec::new();
         for queued in group.drain(..) {
@@ -459,26 +638,43 @@ fn commit_groups(
         }
         let mut stored = results.drain(..);
         for (size, reply, _memory) in replies.drain(..) {
-            let mut answers = stored.by_ref().take(size).map(|result| result.map(drop));
-            // The client may have disconnected while its write was in progress.
-            match reply {
-                Reply::One(reply) => {
-                    let _ = reply.send(answers.next().unwrap_or(Err(CommitError::Stopped)));
-                }
-                Reply::All(reply) => {
-                    let _ = reply.send(answers.collect());
-                }
-                Reply::Nobody => {}
-            }
+            let answers = stored.by_ref().take(size).map(|result| result.map(drop));
+            answer(reply, answers, flow, size > 0);
         }
+    }
+}
+
+/// Answers a message, which no longer counts as in flight if it had writes.
+fn answer(
+    reply: Reply,
+    mut answers: impl Iterator<Item = Result<(), CommitError>>,
+    flow: &Flow,
+    has_writes: bool,
+) {
+    // They took effect already, so a write without the writer may follow before the client hears of them.
+    if has_writes {
+        flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+    // The client may have disconnected while its write was in progress.
+    match reply {
+        Reply::One(reply) => {
+            let _ = reply.send(answers.next().unwrap_or(Err(CommitError::Stopped)));
+        }
+        Reply::All(reply) => {
+            let _ = reply.send(answers.collect());
+        }
+        Reply::Nobody => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex, atomic::Ordering},
+        time::Duration,
+    };
 
-    use nova_engine::{EngineError, PreparedWrite};
+    use nova_engine::{DirectCommit, EngineError, PreparedWrite};
     use nova_types::Point;
     use tokio::{
         sync::{Semaphore, mpsc, oneshot},
@@ -486,9 +682,10 @@ mod tests {
     };
 
     use super::{
-        Collector, Commit, CommitError, MEMORY_UNIT, Parts, QueuedWrites, Reply, WriteQueue,
-        commit_groups, max_units,
+        Collector, Commit, CommitError, Direct, Flow, MEMORY_UNIT, Parts, QueuedWrites, Reply,
+        TryCommit, WriteQueue, commit_groups, max_units,
     };
+    use crate::{Monitor, ServerLimits};
 
     type Answer = oneshot::Receiver<Result<(), CommitError>>;
 
@@ -540,6 +737,8 @@ mod tests {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
+            flow: Arc::default(),
+            direct: None,
         };
         let one = |write| queue.submit(Parts::Ready(vec![write]));
         let first = one(large).await;
@@ -550,7 +749,7 @@ mod tests {
 
         let writer = task::spawn_blocking(move || {
             let mut found = Vec::new();
-            commit_groups(receiver, LIMIT, |writes| {
+            commit_groups(receiver, LIMIT, &Flow::default(), |writes| {
                 found.extend(writes.iter().map(|write| (write.points(), name(write))));
                 Ok(writes.iter().map(|_| Ok(0)).collect())
             });
@@ -631,7 +830,7 @@ mod tests {
         let (queue, replies) = queue_writes(LIMIT + 10);
         let mut groups = Vec::new();
 
-        commit_groups(queue, LIMIT, |writes| {
+        commit_groups(queue, LIMIT, &Flow::default(), |writes| {
             groups.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -647,7 +846,7 @@ mod tests {
         let (queue, mut replies) = queue_writes(LIMIT + 10);
         let mut failures = 1;
 
-        commit_groups(queue, LIMIT, |writes| {
+        commit_groups(queue, LIMIT, &Flow::default(), |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
@@ -664,7 +863,7 @@ mod tests {
     #[test]
     fn a_refused_write_does_not_affect_the_rest_of_its_group() {
         let (queue, mut replies) = queue_writes(3);
-        commit_groups(queue, LIMIT, |_| {
+        commit_groups(queue, LIMIT, &Flow::default(), |_| {
             Ok(vec![Ok(0), Err(EngineError::InvalidRange), Ok(0)])
         });
         let refused = replies
@@ -691,6 +890,8 @@ mod tests {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
+            flow: Arc::default(),
+            direct: None,
         };
         (queue, receiver)
     }
@@ -700,10 +901,11 @@ mod tests {
         receiver: mpsc::UnboundedReceiver<QueuedWrites>,
         max_writes: usize,
         refused: &'static [i64],
+        flow: Arc<Flow>,
     ) -> task::JoinHandle<Vec<Vec<i64>>> {
         task::spawn_blocking(move || {
             let mut groups = Vec::new();
-            commit_groups(receiver, max_writes, |writes| {
+            commit_groups(receiver, max_writes, &flow, |writes| {
                 let timestamps: Vec<_> = writes.iter().map(number).collect();
                 let results = timestamps.iter().map(|timestamp| {
                     if refused.contains(timestamp) {
@@ -730,7 +932,7 @@ mod tests {
         }
         assert!(collected.iter().all(Result::is_ok));
         // Nothing reaches the writer before it is handed over.
-        let writer = writer(receiver, LIMIT, &[3]);
+        let writer = writer(receiver, LIMIT, &[3], Arc::clone(&queue.flow));
         let mut results = Vec::new();
         for _ in 0..4 {
             results.push(collector.next().await.is_ok());
@@ -747,7 +949,7 @@ mod tests {
         let (queue, receiver) = test_queue(1024);
         let mut collector = Collector::new(&queue);
         collector.add(Parts::Ready(vec![write(1), write(2)])).await;
-        let writer = writer(receiver, LIMIT, &[]);
+        let writer = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
         drop((collector, queue));
         assert_eq!(writer.await.unwrap(), [vec![1, 2]]);
     }
@@ -763,7 +965,7 @@ mod tests {
         };
         let units = u32::try_from(large(1).memory_bytes().div_ceil(MEMORY_UNIT)).unwrap();
         let (queue, receiver) = test_queue(units);
-        let writer = writer(receiver, LIMIT, &[]);
+        let writer = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
         let mut collector = Collector::new(&queue);
         collector.add(Parts::Ready(vec![large(1)])).await;
         let next = collector.add(Parts::Ready(vec![large(2)]));
@@ -799,7 +1001,7 @@ mod tests {
         message(1530..2130);
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, LIMIT, |writes| {
+        commit_groups(receiver, LIMIT, &Flow::default(), |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -819,7 +1021,7 @@ mod tests {
         }
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, usize::MAX, |writes| {
+        commit_groups(receiver, usize::MAX, &Flow::default(), |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -836,10 +1038,225 @@ mod tests {
         assert!(sender.send(queued).is_ok());
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, 1, |writes| {
+        commit_groups(receiver, 1, &Flow::default(), |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
         assert_eq!(sizes, [1, 1, 1]);
+    }
+
+    #[derive(Default)]
+    struct TryCommits {
+        /// The number of each write that it stored.
+        stored: Vec<i64>,
+        /// How often it was asked.
+        asked: usize,
+    }
+
+    /// Gives back so many writes, stores the others, and says whether that filled memory.
+    fn try_commit(give_back: usize, is_full: bool) -> (TryCommit, Arc<Mutex<TryCommits>>) {
+        let found = Arc::new(Mutex::new(TryCommits::default()));
+        let seen = Arc::clone(&found);
+        let try_commit: TryCommit = Box::new(move |write: PreparedWrite| {
+            let mut seen = seen.lock().unwrap();
+            seen.asked += 1;
+            if seen.asked <= give_back {
+                return Err(write);
+            }
+            seen.stored.push(number(&write));
+            Ok(DirectCommit {
+                result: Ok(()),
+                is_full,
+            })
+        });
+        (try_commit, found)
+    }
+
+    /// A queue of the mode fast, whose writer doesn't run until the test starts it.
+    fn direct_queue(
+        try_commit: TryCommit,
+    ) -> (
+        WriteQueue,
+        mpsc::UnboundedReceiver<QueuedWrites>,
+        Arc<Monitor>,
+    ) {
+        let (mut queue, receiver) = test_queue(1024);
+        let monitor = Arc::new(Monitor::default());
+        queue.direct = Some(Arc::new(Direct {
+            try_commit,
+            monitor: Arc::clone(&monitor),
+        }));
+        (queue, receiver, monitor)
+    }
+
+    #[tokio::test]
+    async fn a_write_handed_over_alone_does_not_wait_for_the_writer() {
+        let (try_commit, found) = try_commit(0, false);
+        let (queue, receiver, monitor) = direct_queue(try_commit);
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![write(1)])).await;
+        // Nothing runs the writer, so a queued write would never be stored.
+        let stored = time::timeout(Duration::from_secs(5), collector.next()).await;
+        assert!(stored.unwrap().is_ok());
+        assert_eq!(found.lock().unwrap().stored, [1]);
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 1);
+        assert_eq!(queue.flow.in_flight.load(Ordering::Acquire), 0);
+        // Its memory is free again.
+        assert_eq!(queue.memory.available_permits(), 1024);
+        let flow = Arc::clone(&queue.flow);
+        drop((collector, queue));
+        assert!(writer(receiver, LIMIT, &[], flow).await.unwrap().is_empty());
+    }
+
+    /// A write that was given back waits for the writer, and so does every later one until it has been stored.
+    #[tokio::test]
+    async fn writes_never_overtake_those_that_wait_for_the_writer() {
+        let (try_commit, found) = try_commit(1, false);
+        let (queue, receiver, monitor) = direct_queue(try_commit);
+        let (mut first, mut second) = (Collector::new(&queue), Collector::new(&queue));
+        first.add(Parts::Ready(vec![write(1)])).await;
+        first.hand_over();
+        second.add(Parts::Ready(vec![write(2)])).await;
+        second.hand_over();
+        // The second wasn't even offered, as the first was in flight.
+        assert_eq!(found.lock().unwrap().asked, 1);
+        assert_eq!(queue.flow.in_flight.load(Ordering::Acquire), 2);
+
+        let groups = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
+        assert!(first.next().await.is_ok());
+        assert!(second.next().await.is_ok());
+        assert_eq!(queue.flow.in_flight.load(Ordering::Acquire), 0);
+        // Once they are stored, the next one is alone again.
+        second.add(Parts::Ready(vec![write(3)])).await;
+        assert!(second.next().await.is_ok());
+        assert_eq!(found.lock().unwrap().stored, [3]);
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 1);
+        drop((first, second, queue));
+        assert_eq!(groups.await.unwrap().concat(), [1, 2]);
+    }
+
+    /// Only the engine's own grouping keeps several writes together.
+    #[tokio::test]
+    async fn writes_handed_over_together_wait_for_the_writer() {
+        let (try_commit, found) = try_commit(0, false);
+        let (queue, receiver, monitor) = direct_queue(try_commit);
+        let groups = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![write(1), write(2)])).await;
+        assert!(collector.next().await.is_ok());
+        assert!(collector.next().await.is_ok());
+        assert_eq!(found.lock().unwrap().asked, 0);
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 0);
+        drop((collector, queue));
+        assert_eq!(groups.await.unwrap(), [vec![1, 2]]);
+    }
+
+    /// The writer starts a new log, as it does after its own groups, by committing nothing.
+    #[tokio::test]
+    async fn a_write_that_fills_memory_wakes_the_writer() {
+        let (try_commit, _found) = try_commit(0, true);
+        let (queue, receiver, _monitor) = direct_queue(try_commit);
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![write(1)])).await;
+        assert!(collector.next().await.is_ok());
+        let flow = Arc::clone(&queue.flow);
+        drop((collector, queue));
+        let groups = writer(receiver, LIMIT, &[], flow).await.unwrap();
+        assert_eq!(groups, [Vec::<i64>::new()]);
+    }
+
+    /// Memory may not match the log then, as when the writer stops halfway.
+    #[tokio::test]
+    async fn a_write_stored_halfway_stops_all_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Arc::new(nova_engine::Engine::open(directory.path()).unwrap());
+        let try_commit: TryCommit = Box::new(|_| panic!("a planted failure"));
+        let (queue, receiver, monitor) = direct_queue(try_commit);
+        monitor.start(&engine, ServerLimits::default(), None);
+        assert!(monitor.health().is_ok());
+        let halfway = queue.clone();
+        let stopped = task::spawn(async move {
+            let mut collector = Collector::new(&halfway);
+            collector.add(Parts::Ready(vec![write(1)])).await;
+            collector.next().await
+        });
+        assert!(stopped.await.is_err_and(|error| error.is_panic()));
+        assert!(monitor.health().is_err());
+        let mut collector = Collector::new(&queue);
+        let refused = collector.add(Parts::Ready(vec![write(2)])).await;
+        assert!(matches!(refused[..], [Err(CommitError::Stopped)]));
+
+        // A write that was already queued is refused by the writer.
+        let (reply, mut result) = oneshot::channel();
+        let queued = QueuedWrites {
+            writes: vec![write(3)],
+            memory: None,
+            reply: Reply::One(reply),
+        };
+        assert!(queue.send(queued).is_ok());
+        let flow = Arc::clone(&queue.flow);
+        drop((collector, queue));
+        let groups = writer(receiver, LIMIT, &[], Arc::clone(&flow)).await;
+        assert!(groups.unwrap().is_empty());
+        assert!(matches!(result.try_recv(), Ok(Err(CommitError::Stopped))));
+        // Only the write that stopped halfway is still counted, which keeps every later one from the engine.
+        assert_eq!(flow.in_flight.load(Ordering::Acquire), 1);
+    }
+
+    fn engine_with(
+        durability: nova_engine::Durability,
+    ) -> (tempfile::TempDir, Arc<nova_engine::Engine>) {
+        let directory = tempfile::tempdir().unwrap();
+        let options = nova_engine::EngineOptions {
+            durability,
+            ..nova_engine::EngineOptions::default()
+        };
+        let engine = nova_engine::Engine::open_with_options(directory.path(), options);
+        (directory, Arc::new(engine.unwrap()))
+    }
+
+    /// With the engine's own `try_commit`.
+    #[tokio::test]
+    async fn the_engine_stores_a_lone_write_without_the_writer() {
+        let (_directory, engine) = engine_with(nova_engine::Durability::Fast);
+        let monitor = Arc::new(Monitor::default());
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+        let mut collector = Collector::new(&queue);
+        for time in 1..=3 {
+            let write = PreparedWrite::point("cpu".parse().unwrap(), Point::new(time, 1.5));
+            collector.add(Parts::Ready(vec![write.unwrap()])).await;
+            assert!(collector.next().await.is_ok());
+        }
+        // The first creates the series, which only the writer does.
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 2);
+        let points = engine.range(&"cpu".parse().unwrap(), 0, 9).unwrap();
+        assert_eq!(points.len(), 3);
+        drop((collector, queue));
+        task.await.unwrap();
+    }
+
+    /// Only with `fast`. Otherwise a connection would synchronize the log alone, instead of a group.
+    #[tokio::test]
+    async fn only_fast_writes_go_without_the_writer() {
+        for (durability, without_writer) in [
+            (nova_engine::Durability::Fast, 1),
+            (nova_engine::Durability::Group, 0),
+            (nova_engine::Durability::Always, 0),
+        ] {
+            let (_directory, engine) = engine_with(durability);
+            let monitor = Arc::new(Monitor::default());
+            let (try_commit, found) = try_commit(0, false);
+            let (queue, task) =
+                WriteQueue::start_with(Arc::clone(&engine), Arc::clone(&monitor), try_commit);
+            let mut collector = Collector::new(&queue);
+            collector.add(Parts::Ready(vec![write(1)])).await;
+            assert!(collector.next().await.is_ok());
+            let stored = found.lock().unwrap().stored.len();
+            assert_eq!(stored, without_writer, "{durability:?}");
+            let written = monitor.metrics.writes_without_writer.get();
+            assert_eq!(written, without_writer as u64, "{durability:?}");
+            drop((collector, queue));
+            task.await.unwrap();
+        }
     }
 }
