@@ -44,6 +44,35 @@ export interface Series extends SeriesName {
   points: Point[];
 }
 
+/** A rollup, as `ROLLUP` lists it. Times are in milliseconds since 1970, and missing if they aren't set yet. */
+export interface Rollup {
+  name: string;
+  selector: string;
+  /** Such as `1m`. */
+  width: string;
+  /** Those of `MIN`, `MAX`, `SUM`, and `COUNT` whose values are kept. */
+  functions: string[];
+  /** How long the values are kept, such as `365d` or `forever`. The server writes years in days. */
+  limit: string;
+  /** Every point before this time is in the values. */
+  complete?: number;
+  /** Values before this time can't change anymore. */
+  frozen?: number;
+  /** How many files still have points that may not be in the values. */
+  waitingSegments: number;
+}
+
+/** A complete backup, as `BACKUP START` describes it. */
+export interface Backup {
+  name: string;
+  points: number;
+  bytes: number;
+  /** Blocks of points that were damaged in the database, and so are in the backup. */
+  damagedBlocks: number;
+  /** Files of the database so damaged that it couldn't be opened again. Only a backup finds them while Nova runs. */
+  unusableSegments: number;
+}
+
 /** How long points are kept. Limits are texts such as `30d` or `forever`. */
 export interface Retention {
   default: string;

@@ -34,6 +34,37 @@ class Retention(NamedTuple):
     """The limit for each selector that has one."""
 
 
+class Rollup(NamedTuple):
+    """A rollup, as ``ROLLUP`` lists it. Times are in milliseconds since 1970, and ``None`` if they aren't set yet."""
+
+    name: str
+    selector: str
+    width: str
+    """Such as ``1m``."""
+    functions: list[str]
+    """Those of ``MIN``, ``MAX``, ``SUM``, and ``COUNT`` whose values are kept."""
+    limit: str
+    """How long the values are kept, such as ``365d`` or ``forever``. The server writes years in days."""
+    complete: int | None
+    """Every point before this time is in the values."""
+    frozen: int | None
+    """Values before this time can't change anymore."""
+    waiting_segments: int
+    """How many files still have points that may not be in the values."""
+
+
+class Backup(NamedTuple):
+    """A complete backup, as ``BACKUP START`` describes it."""
+
+    name: str
+    points: int
+    bytes: int
+    damaged_blocks: int
+    """Blocks of points that were damaged in the database, and so are in the backup."""
+    unusable_segments: int
+    """Files of the database so damaged that it couldn't be opened again. Only a backup finds them while Nova runs."""
+
+
 _METRIC = re.compile(r"[A-Za-z0-9_.:-]{1,255}")
 _LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _QUOTED = r'"(?:[^"\\]|\\["\\])*"'
@@ -159,6 +190,69 @@ def parse_retention(answer: object) -> Retention:
     if len(words) < 3 or words[0] != "RETENTION" or len(words) % 2 == 0 or words[2] != str((len(words) - 3) // 2):
         raise _malformed(text)
     return Retention(words[1], dict(zip(words[3::2], words[4::2])))
+
+
+# How many words describe a rollup. Later versions can add more.
+_ROLLUP_WORDS = 8
+
+
+def parse_rollups(answer: object) -> list[Rollup]:
+    """Reads the answer to ``ROLLUP``."""
+    text = to_text(answer)
+    words = _words(text)
+    try:
+        if words[0] != "ROLLUPS":
+            raise _malformed(text)
+        count, rest = int(words[1]), words[2:]
+        if count == 0 and not rest:
+            return []
+        size = len(rest) // count if count > 0 else 0
+        if size < _ROLLUP_WORDS or size * count != len(rest):
+            raise _malformed(text)
+        rollups = []
+        for start in range(0, len(rest), size):
+            name, selector, width, functions, limit, complete, frozen, waiting = rest[start : start + _ROLLUP_WORDS]
+            rollups.append(
+                Rollup(name, selector, width, functions.split(","), limit, _time(complete), _time(frozen), int(waiting))
+            )
+    except (ValueError, IndexError):
+        raise _malformed(text) from None
+    return rollups
+
+
+def _time(word: str) -> int | None:
+    return None if word == "-" else int(word)
+
+
+def parse_backup(answer: object) -> Backup:
+    """Reads the answer to ``BACKUP START``."""
+    text = to_text(answer)
+    words = text.split(" ")
+    try:
+        if words[0] != "BACKUP" or len(words) < 6:
+            raise _malformed(text)
+        return Backup(words[1], *(int(word) for word in words[2:6]))
+    except ValueError:
+        raise _malformed(text) from None
+
+
+def parse_backup_status(answer: object) -> dict[str, str]:
+    """Reads the answer to ``BACKUP STATUS``."""
+    text = to_text(answer)
+    # The message is the last field, and can have spaces.
+    head, has_message, message = text.partition(" message=")
+    kind, *fields = head.split(" ")
+    if kind != "BACKUPS" or not all("=" in field for field in fields):
+        raise _malformed(text)
+    status = dict(field.split("=", 1) for field in fields)
+    if has_message:
+        status["message"] = message
+    return status
+
+
+def is_ok(answer: object) -> bool:
+    """Whether the server answered ``OK``, which redis-py can turn into ``True``."""
+    return answer is True or (isinstance(answer, (bytes, str)) and to_text(answer) == "OK")
 
 
 def _words(text: str) -> list[str]:

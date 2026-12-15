@@ -1,12 +1,15 @@
 import random
 import unittest
 
-from nova_timeseries import MalformedAnswer, Point, Retention, Series, series_name
+from nova_timeseries import Backup, MalformedAnswer, Point, Retention, Rollup, Series, series_name
 from nova_timeseries._answers import (
+    parse_backup,
+    parse_backup_status,
     parse_list,
     parse_points,
     parse_query,
     parse_retention,
+    parse_rollups,
     parse_series,
 )
 
@@ -85,6 +88,29 @@ class Answers(unittest.TestCase):
         rules = parse_retention('RETENTION 30d 2 cpu 1d cpu{env="a b",!host} 12h')
         self.assertEqual(rules, Retention("30d", {"cpu": "1d", 'cpu{env="a b",!host}': "12h"}))
 
+    def test_rollups(self):
+        self.assertEqual(parse_rollups("ROLLUPS 0"), [])
+        listed = parse_rollups(
+            'ROLLUPS 2 cpu:1m cpu{env="a b"} 1m MIN,MAX 1y 1765800000000 - 0 mem:1h mem 1h COUNT forever - - 3'
+        )
+        self.assertEqual(
+            listed,
+            [
+                Rollup("cpu:1m", 'cpu{env="a b"}', "1m", ["MIN", "MAX"], "1y", 1765800000000, None, 0),
+                Rollup("mem:1h", "mem", "1h", ["COUNT"], "forever", None, None, 3),
+            ],
+        )
+        # Later versions can say more about each.
+        self.assertEqual(parse_rollups(b"ROLLUPS 1 a:1s a 1s SUM 1d - - 0 more")[0].name, "a:1s")
+
+    def test_backups(self):
+        self.assertEqual(parse_backup("BACKUP first 10 2048 1 0"), Backup("first", 10, 2048, 1, 0))
+        self.assertEqual(parse_backup(b"BACKUP first 10 2048 1 0 more").bytes, 2048)
+        status = parse_backup_status("BACKUPS running=none last=first last_result=IO message=no room: 0 bytes free")
+        expected = {"running": "none", "last": "first", "last_result": "IO", "message": "no room: 0 bytes free"}
+        self.assertEqual(status, expected)
+        self.assertEqual(parse_backup_status(b"BACKUPS running=none"), {"running": "none"})
+
     def test_nothing_else_is_accepted(self):
         for parse, texts in {
             parse_points: ["", "POINTS", "POINTS 1 ", "POINTS 2 1 2", "POINTS 1 1", "POINTS 1 a 2", "OK", "POINTS 1 1 2 3"],
@@ -94,6 +120,12 @@ class Answers(unittest.TestCase):
             ],
             parse_list: ["", "LIST", "LIST 0", "LIST 1 END", "LIST 0 END a", 'LIST 1 END "a', "LIST 0 end"],
             parse_retention: ["", "RETENTION", "RETENTION 1d", "RETENTION 1d 1 cpu", "RETENTION 1d 0 cpu 1d"],
+            parse_rollups: [
+                "", "ROLLUPS", "ROLLUPS 1", "ROLLUPS 0 a", "ROLLUPS 1 a:1s a 1s SUM 1d - - x",
+                "ROLLUPS 2 a:1s a 1s SUM 1d - - 0",
+            ],
+            parse_backup: ["", "BACKUP", "BACKUP a 1 2 3", "BACKUP a 1 2 x 0", "OK"],
+            parse_backup_status: ["", "BACKUP running=none", "BACKUPS running"],
         }.items():  # fmt: skip
             for answer in [*texts, None, 1, [b"a"]]:
                 with self.subTest(parse=parse.__name__, answer=answer), self.assertRaises(MalformedAnswer):

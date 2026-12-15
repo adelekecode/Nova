@@ -11,6 +11,8 @@ finds series by conditions
 takes the lines of nova-cli
 lists metrics, labels, values, and series
 shows the retention
+keeps rollups
+makes backups
 reports points that the server refuses, and stores the others
 hands back points when the server is away
 stores points that were written while the server restarted

@@ -102,6 +102,25 @@ there twice. This is why the writer repeats batches, and you can write `error.po
 if another program writes a different value for the same series and time meanwhile, or deletes it, then repeating
 brings back yours. This can't happen if every series has one source, as with most measurements.
 
+## Rollups and backups
+
+These need the right `admin`. [COMMANDS.md](../../../docs/COMMANDS.md#rollups) describes them.
+
+```py
+# Keep the largest value and the number of points of each minute for a year.
+nova.set_rollup("temperature", "1m", functions=["MAX", "COUNT"], keep="1y")
+print(nova.rollups())
+nova.remove_rollup("temperature:1m")
+
+# Returns once the backup is complete, which can take hours.
+slow = Nova(redis.Redis(host="localhost", port=7422, socket_timeout=None))
+print(slow.backup("2026-12-15"))
+print(nova.backup_status()["newest"])
+```
+
+The server needs a directory for backups, as [OPERATIONS.md](../../../docs/OPERATIONS.md#backups) describes. If the
+connection is lost, the backup goes on, and `backup_status()` tells how it ended.
+
 ## Good to know
 
 - **Passwords** and other settings of the connection are those of redis-py, such as `redis.Redis(..., password=...)`.
