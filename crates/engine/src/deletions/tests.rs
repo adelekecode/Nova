@@ -1586,7 +1586,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    // A quarter of them, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 96 } else { 24 }))]
 
     /// Whatever happens, and even if every few steps fail:
     ///

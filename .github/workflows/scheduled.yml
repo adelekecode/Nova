@@ -111,9 +111,10 @@ jobs:
           -p nova-engine -p nova-metrics -p nova-server -p nova-storage
           --lib --test storage --test status --test tcp
 
-  # The tests of crashes and power loss check every state here. In other runs, they check one of each kind.
+  # The tests of crashes and power loss check every state here, and the random tests that take longest run all their
+  # cases. In other runs, they check one state of each kind and fewer cases.
   long-tests:
-    name: Long tests of crashes and power loss
+    name: Long tests of crashes, power loss, and random cases
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -121,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
-      - run: "cargo test --locked -p nova-engine --lib -- power_loss:: a_crash_at_any_"
+      - run: cargo test --locked -p nova-engine -p nova-promql
 
   advisories:
     name: New dependency advisories
