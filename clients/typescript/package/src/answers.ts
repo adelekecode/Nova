@@ -2,10 +2,13 @@
 
 import { UnexpectedAnswer } from "./errors.ts";
 import { MAX_TIME, readSeries, shown, unquoted } from "./names.ts";
-import type { Backup, Point, Retention, Rollup, Series, SeriesName } from "./types.ts";
+import type { Backup, Missing, Point, QueryAnswer, Retention, Rollup, Series, SeriesName } from "./types.ts";
+
+/** How many times with missing points an answer lists at most. */
+const MAX_INCOMPLETE = 100;
 
 /** Reads the answer to `QUERY`. */
-export function readQuery(answer: string): Series[] {
+export function readQuery(answer: string): QueryAnswer {
   const words = split(answer);
   const result: Series[] = [];
   let position = 2;
@@ -21,8 +24,31 @@ export function readQuery(answer: string): Series[] {
     result.push({ ...name, points });
     position = end;
   }
+  const incomplete: Missing[] = [];
+  if (position < words.length) {
+    if (words[position] !== "INCOMPLETE") throw unexpected(answer);
+    const listed = count(words[position + 1], answer);
+    if (listed === 0 || listed > MAX_INCOMPLETE) throw unexpected(answer);
+    position += 2;
+    for (let left = listed; left > 0; left--) {
+      const name = readSeries(words[position] ?? "");
+      const [start, end, points] = [words[position + 1], words[position + 2], words[position + 3]];
+      if (!name || start === undefined || end === undefined || points === undefined) throw unexpected(answer);
+      const times = [readMissingTime(start, answer), readMissingTime(end, answer)] as const;
+      if (times[0] > times[1]) throw unexpected(answer);
+      incomplete.push({ ...name, start: times[0], end: times[1], points: points === "-" ? null : count(points, answer) });
+      position += 4;
+    }
+  }
   if (position !== words.length) throw unexpected(answer);
-  return result;
+  // Not enumerable, so that the answer still compares as a list of series.
+  return Object.defineProperty(result, "incomplete", { value: incomplete }) as QueryAnswer;
+}
+
+/** Reads a time in which points are missing. It can be beyond what a `Date` can have, and then becomes its limit. */
+function readMissingTime(word: string, answer: string): number {
+  if (!/^-?[0-9]{1,19}$/.test(word)) throw unexpected(answer);
+  return Math.max(-MAX_TIME, Math.min(MAX_TIME, Number(word)));
 }
 
 /** Reads the answer to `LIST`, and whether there are more names. */

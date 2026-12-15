@@ -38,8 +38,8 @@ fn describe_durability(settings: Option<ServerSettings>) -> String {
     match settings.durability {
         Durability::Always => "synchronized separately before every acknowledgment".to_owned(),
         Durability::Group => "synchronized before every acknowledgment".to_owned(),
-        Durability::Unsafe => format!(
-            "unsafe: acknowledged up to {} ms before synchronization",
+        Durability::Fast => format!(
+            "fast: acknowledged up to {} ms before synchronization",
             settings.max_unsynced_ms
         ),
     }

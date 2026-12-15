@@ -79,6 +79,8 @@
   --color-*: initial;
   --color-transparent: transparent;
   --color-current: currentColor;
+  /* For text and glass on the few dark panels that look the same in both themes. */
+  --color-white: #fff;
   --color-ground: var(--ground);
   --color-surface: var(--surface);
   --color-sunken: var(--sunken);

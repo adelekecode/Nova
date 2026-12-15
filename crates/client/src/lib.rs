@@ -85,8 +85,8 @@ pub use batch::Batch;
 #[cfg(feature = "tls")]
 pub use encryption::Encryption;
 pub use error::Error;
-pub use nova_protocol::RetentionList;
-pub use nova_query::{Aggregation, Function, Operation, SeriesResult};
+pub use nova_protocol::{MAX_INCOMPLETE, QueryAnswer, RetentionList};
+pub use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 pub use nova_types::{
     LabelMatcher, LabelSet, MatchKind, MetricName, Point, Retention, Selector, SeriesKey,
 };
@@ -272,7 +272,11 @@ impl Client {
         parse_points(&answer).ok_or_else(|| Error::unexpected(&answer))
     }
 
-    /// Reads or aggregates every series that matches a selector.
+    /// Reads or aggregates every series that matches a selector. Iterating over the answer gives its series.
+    ///
+    /// If points that the answer needs can't be read on the server, it comes without them, and
+    /// [`QueryAnswer::incomplete`] says for which series and times. A server can be set to refuse such queries with
+    /// the error `INCOMPLETE` instead.
     ///
     /// ```no_run
     /// # async fn example(client: nova_client::Client) -> Result<(), Box<dyn std::error::Error>> {
@@ -301,7 +305,7 @@ impl Client {
         selector: &Selector,
         timestamps: RangeInclusive<i64>,
         operation: Operation,
-    ) -> Result<Vec<SeriesResult>, Error> {
+    ) -> Result<QueryAnswer, Error> {
         let (start, end) = timestamps.into_inner();
         let text = format!("QUERY {selector} {start} {end}{}", words_of(&operation));
         let command = Command::Query(QueryCommand {

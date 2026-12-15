@@ -93,6 +93,9 @@ jobs:
           mkdir "$PACKAGE"
           cp target/release/nova-server target/release/nova-cli README.md CHANGELOG.md "$PACKAGE"
           cp LICENSE THIRD-PARTY-LICENSES.txt "$PACKAGE"
+          if [[ $PACKAGE == *-linux-* ]]; then
+            cp scripts/install.sh deploy/nova-server.service "$PACKAGE"
+          fi
           tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
           rm -r "$PACKAGE"
       - name: Start the packed server and ask for its version

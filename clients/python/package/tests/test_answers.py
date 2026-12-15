@@ -1,7 +1,16 @@
 import random
 import unittest
 
-from nova_timeseries import Backup, MalformedAnswer, Point, Retention, Rollup, Series, series_name
+from nova_timeseries import (
+    Backup,
+    MalformedAnswer,
+    Missing,
+    Point,
+    Retention,
+    Rollup,
+    Series,
+    series_name,
+)
 from nova_timeseries._answers import (
     parse_backup,
     parse_backup_status,
@@ -76,6 +85,23 @@ class Answers(unittest.TestCase):
                 Series('cpu{a="é } 2",b="x"}', "cpu", {"a": "é } 2", "b": "x"}, [Point(0, 20), Point(60000, 21.5)]),
             ],
         )
+
+    def test_answers_say_which_points_they_lack(self):
+        self.assertEqual(parse_query("SERIES 0").incomplete, [])
+        found = parse_query('SERIES 1 cpu 1 5 1.5 INCOMPLETE 2 cpu 1 9 3 mem{a="b c"} -5 -5 -')
+        self.assertEqual(found, [Series("cpu", "cpu", {}, [Point(5, 1.5)])])
+        self.assertEqual(
+            found.incomplete,
+            [Missing("cpu", "cpu", {}, 1, 9, 3), Missing('mem{a="b c"}', "mem", {"a": "b c"}, -5, -5, None)],
+        )
+        many = " ".join(["cpu 1 2 -"] * 101)
+        for text in (
+            "SERIES 0 INCOMPLETE", "SERIES 0 INCOMPLETE 0", f"SERIES 0 INCOMPLETE 101 {many}", "SERIES 0 INCOMPLETE 1 cpu 1 2",
+            "SERIES 0 INCOMPLETE 1 cpu 2 1 -", "SERIES 0 INCOMPLETE 1 cpu 1 2 x", "SERIES 0 INCOMPLETE 1 cpu 1 2 - x",
+            "SERIES 0 WARNING 1 cpu 1 2 -", "SERIES 0 INCOMPLETE 1 cpu 1 2 -3",
+        ):  # fmt: skip
+            with self.subTest(text), self.assertRaises(MalformedAnswer):
+                parse_query(text)
 
     def test_lists(self):
         self.assertEqual(parse_list("LIST 0 END"), ([], False))

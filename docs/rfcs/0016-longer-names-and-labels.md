@@ -50,8 +50,8 @@ them with the key would refuse descriptions that are possible today.
 
 1. **No existing series may break.** Today's longest has 255 + 32 × (64 + 255 + 2) = 10,527 bytes. So 8,192 isn't
    enough.
-2. **One point has to fit into the log.** A frame there holds 16,384 bytes, and 16 KiB of names would leave no room
-   for the rest.
+2. **One point has to fit into the log.** A frame there held 16,384 bytes when this was decided, and 16 KiB of names would
+   have left no room for the rest.
 3. It leaves room for what Nova itself adds, see below.
 
 ### What readers accept
@@ -169,13 +169,15 @@ new kind of record.** It must
 
 - have room for 256 labels, and for lengths up to 12,800 bytes,
 - hold one point of the longest series together with its time and value,
-- be one that older builds report as being from a newer version, and not as damage. [RFC
-  0003](0003-labels.md#log-format) has reserved kinds for this.
+- be one that older builds report as being from a newer version, and not as damage.
 
-**It is only used if a batch has something that an older build would refuse.** That isn't only what doesn't fit
-into one byte. An older build also calls a log damaged if a short value has a line break, or the name of a metric
-has 256 bytes. So the writer has one question for each key: is it valid by the old rules? Everything else keeps its
-layout.
+The kind is `FC FF` ([RFC 0003](0003-labels.md#salted-logs)). **It is only used if a label, or the number of labels, doesn't fit
+into one byte.** Everything else keeps its layout, so the batches of today's clients need no more room.
+
+Other names that the old rules don't allow, such as a short value with a line break, need no kind of their own: older builds refuse
+the whole log, because it has the new format. That format came after this RFC was accepted, and it also raised the limit of a frame to
+32,768 bytes. So a batch of up to 16,384 bytes by the count of today's clients always fits, even if one long name makes all lengths in
+it longer.
 
 ### Segments
 
@@ -280,8 +282,7 @@ characters there are rare, and a metric without quotes is what starts a selector
 | Direction | What happens |
 | --- | --- |
 | New build, old database | Needs no steps. Everything is valid by the new rule |
-| Older build, new database without such names | Nothing about this RFC is in its way |
-| Older build, log with the new kind of record | It doesn't start, and says that the log has records from a newer version. Its repair refuses as well |
+| Older build, new database | It doesn't start, and says that the log is from a newer version. Its repair refuses as well. The [format of the log](0003-labels.md#salted-logs) causes this, also without such names |
 | Older build, segment of version 2 | It doesn't start, with `UNSUPPORTED_VERSION`. Its repair leaves the file alone |
 | Older client, new server | Works until an answer has a new escape, or a name over the old limits. It then reports an answer that it can't read |
 | New client, older server | The server refuses the series with `INVALID_LABELS` |

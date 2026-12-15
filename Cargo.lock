@@ -679,8 +679,10 @@ dependencies = [
  "crc32fast",
  "criterion",
  "nova-client",
+ "nova-compression",
  "nova-engine",
  "nova-protocol",
+ "nova-query",
  "nova-server",
  "nova-storage",
  "nova-types",
@@ -785,6 +787,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-prometheus-api"
+version = "0.1.0"
+dependencies = [
+ "nova-engine",
+ "nova-promql",
+ "nova-query",
+ "nova-storage",
+ "nova-types",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nova-promql"
 version = "0.1.0"
 dependencies = [
@@ -828,10 +843,14 @@ dependencies = [
  "nova-engine",
  "nova-metrics",
  "nova-prometheus",
+ "nova-prometheus-api",
  "nova-protocol",
  "nova-query",
+ "nova-storage",
  "nova-types",
+ "nova-wal",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -867,6 +886,7 @@ name = "nova-wal"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "getrandom 0.4.3",
  "nova-types",
  "proptest",
  "tempfile",

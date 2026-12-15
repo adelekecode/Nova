@@ -2,6 +2,8 @@
 //!
 //! What isn't supported is refused and never ignored, unless it makes no difference in Nova.
 
+use std::borrow::Cow;
+
 use nova_query::Function;
 use nova_types::{LabelFilter, Retention, SeriesKey};
 use thiserror::Error;
@@ -180,8 +182,8 @@ fn unsupported<T>(what: impl Into<String>) -> Parsed<T> {
 /// # Errors
 ///
 /// Returns an error if the command or one of its options is unknown, malformed, or not supported.
-pub fn parse(name: &str, arguments: &[String]) -> Parsed<TimeSeriesCommand> {
-    match name.to_ascii_uppercase().as_str() {
+pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
+    match &*upper(name) {
         "TS.CREATE" => match arguments {
             [series, options @ ..] => Ok(TimeSeriesCommand::Create {
                 series: key(series)?,
@@ -272,7 +274,7 @@ fn point(series: &str, timestamp: &str, value: &str) -> Parsed<NewPoint> {
 }
 
 /// Options that were not read yet.
-struct Options<'a>(&'a [String]);
+struct Options<'a>(&'a [&'a str]);
 
 impl<'a> Options<'a> {
     /// Returns the next word.
@@ -283,8 +285,8 @@ impl<'a> Options<'a> {
     }
 
     /// Returns the name of the next option in capital letters.
-    fn next(&mut self) -> Option<String> {
-        self.word().map(str::to_ascii_uppercase)
+    fn next(&mut self) -> Option<Cow<'a, str>> {
+        self.word().map(upper)
     }
 
     /// Returns the next word as a number.
@@ -294,11 +296,20 @@ impl<'a> Options<'a> {
     }
 }
 
-fn create_options(words: &[String]) -> Parsed<CreateOptions> {
+/// Returns a word in capital letters. Clients mostly send them so, and then it isn't copied.
+fn upper(word: &str) -> Cow<'_, str> {
+    if word.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        Cow::Owned(word.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(word)
+    }
+}
+
+fn create_options(words: &[&str]) -> Parsed<CreateOptions> {
     let mut found = CreateOptions::default();
     let mut options = Options(words);
     while let Some(option) = options.next() {
-        match option.as_str() {
+        match &*option {
             "RETENTION" => {
                 let millis = options.number("Couldn't parse RETENTION")?;
                 found.retention = Some(Retention::from_millis(millis));
@@ -330,7 +341,7 @@ fn create_options(words: &[String]) -> Parsed<CreateOptions> {
                 }
                 let labels = labels.iter();
                 found.labels = labels
-                    .map(|[name, value]| (name.clone(), value.clone()))
+                    .map(|[name, value]| ((*name).to_owned(), (*value).to_owned()))
                     .collect();
                 break;
             }
@@ -345,7 +356,7 @@ fn create_options(words: &[String]) -> Parsed<CreateOptions> {
 fn range_options(
     start: &str,
     end: &str,
-    words: &[String],
+    words: &[&str],
 ) -> Parsed<(RangeOptions, Option<PartialSearch>)> {
     let mut range = RangeOptions {
         start: match start {
@@ -364,7 +375,7 @@ fn range_options(
     let mut bucket_timestamp = None;
     let mut options = Options(words);
     while let Some(option) = options.next() {
-        match option.as_str() {
+        match &*option {
             // This only concerns rollups.
             "LATEST" => {}
             "COUNT" => {
@@ -498,11 +509,11 @@ const RANGE_OPTIONS: [&str; 9] = [
 
 /// Returns all words before one that is one of `ends`.
 fn take_until(options: &mut Options, ends: &[&str]) -> Vec<String> {
-    let is_end = |word: &String| ends.iter().any(|end| word.eq_ignore_ascii_case(end));
+    let is_end = |word: &&str| ends.iter().any(|end| word.eq_ignore_ascii_case(end));
     let count = options.0.iter().position(is_end);
     let (taken, rest) = options.0.split_at(count.unwrap_or(options.0.len()));
     options.0 = rest;
-    taken.to_vec()
+    taken.iter().map(|word| (*word).to_owned()).collect()
 }
 
 /// Parses a condition such as `name=value`, `name!=(a,b)`, or `name=`.
@@ -586,7 +597,8 @@ mod tests {
                 if is_option { name } else { word }
             })
             .collect();
-        parse(&words[0], &words[1..]).map_err(|error| error.to_string())
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        parse(words[0], &words[1..]).map_err(|error| error.to_string())
     }
 
     fn range(start: i64, end: i64) -> RangeOptions {

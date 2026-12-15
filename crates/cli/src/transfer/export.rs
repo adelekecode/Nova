@@ -12,7 +12,7 @@ use super::{STANDARD, jsonl, progress::Progress};
 use crate::{
     connection::Client,
     data::{Answer, Value, csv_field},
-    output::without_controls,
+    output::{describe_incomplete, without_controls},
     times::now,
 };
 
@@ -138,7 +138,16 @@ async fn query(
 ) -> anyhow::Result<Option<Vec<SeriesResult>>> {
     let answer = client.send(command).await?;
     match Answer::parse(&answer) {
-        Answer::Series(series) => Ok(Some(series)),
+        Answer::Series(answer) => {
+            // The file gets what there is, and the person learns what it lacks.
+            if answer.is_incomplete() {
+                eprintln!(
+                    "{}",
+                    without_controls(&describe_incomplete(&answer.incomplete))
+                );
+            }
+            Ok(Some(answer.series))
+        }
         Answer::Error {
             code: "SCAN_LIMIT" | "RESULT_LIMIT" | "MEMORY_LIMIT" | "DEADLINE_EXCEEDED",
             ..

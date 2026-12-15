@@ -3,6 +3,8 @@
 //! Clients send every request as an array of strings. The server answers in the version that the
 //! client chose with `HELLO`, which is 2 until then.
 
+use std::io::Write as _;
+
 use thiserror::Error;
 
 /// Most arguments in one request. A request is also limited in bytes, but each argument costs memory
@@ -86,7 +88,9 @@ pub fn read_request(input: &[u8], max_bytes: usize) -> Result<Start<'_>, Malform
     }
     // Every argument takes at least the six bytes of an empty one.
     reader.require(count.saturating_mul(6), max_bytes)?;
-    let mut arguments = Vec::new();
+    // Room for those whose bytes can be there already, so that an unfinished request reserves no more than it sent.
+    let present = (reader.input.len() - reader.position) / 6;
+    let mut arguments = Vec::with_capacity(count.min(present));
     for remaining in (0..count).rev() {
         let Some(length) = reader.header(b'$')? else {
             return reader.incomplete((remaining + 1) * 6, max_bytes);
@@ -209,24 +213,24 @@ impl Reply {
         match (self, version) {
             (Self::Simple(text), _) => push_line(output, '+', text),
             (Self::Error(text), _) => push_line(output, '-', text),
-            (Self::Integer(number), _) => push_line(output, ':', &number.to_string()),
+            (Self::Integer(number), _) => push_number(output, b':', number),
             (Self::Bulk(text), _) => push_bytes(output, text.as_bytes()),
             (Self::Bytes(bytes), _) => push_bytes(output, bytes),
             (Self::Null, Version::Two) => output.extend_from_slice(b"$-1\r\n"),
             (Self::Null, Version::Three) => output.extend_from_slice(b"_\r\n"),
             // As Redis writes values of time series in version 2.
-            (Self::Double(value), Version::Two) => push_line(output, '+', &number(*value)),
-            (Self::Double(value), Version::Three) => push_line(output, ',', &number(*value)),
+            (Self::Double(value), Version::Two) => push_double(output, b'+', *value),
+            (Self::Double(value), Version::Three) => push_double(output, b',', *value),
             (Self::Array(items), _) => {
-                push_line(output, '*', &items.len().to_string());
+                push_number(output, b'*', items.len());
                 for item in items {
                     item.write(version, output);
                 }
             }
             (Self::Map(entries), _) => {
                 match version {
-                    Version::Two => push_line(output, '*', &(entries.len() * 2).to_string()),
-                    Version::Three => push_line(output, '%', &entries.len().to_string()),
+                    Version::Two => push_number(output, b'*', entries.len() * 2),
+                    Version::Three => push_number(output, b'%', entries.len()),
                 }
                 for (name, value) in entries {
                     name.write(version, output);
@@ -248,19 +252,27 @@ fn push_line(output: &mut Vec<u8>, kind: char, text: &str) {
 }
 
 fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    push_line(output, '$', &bytes.len().to_string());
+    push_number(output, b'$', bytes.len());
     output.extend_from_slice(bytes);
     output.extend_from_slice(b"\r\n");
 }
 
-/// Writes a value with as few digits as are needed to read it back.
-fn number(value: f64) -> String {
+/// Adds a line with a whole number. Numbers have no line breaks, so they are written as they are, without a
+/// string of their own.
+fn push_number(output: &mut Vec<u8>, kind: u8, number: impl std::fmt::Display) {
+    output.push(kind);
+    // Writing to a list of bytes never fails.
+    let _ = write!(output, "{number}\r\n");
+}
+
+/// Adds a line with a value, with as few digits as are needed to read it back.
+fn push_double(output: &mut Vec<u8>, kind: u8, value: f64) {
     if value.is_nan() {
-        "nan".to_owned()
+        push_number(output, kind, "nan");
     } else if value.is_infinite() {
-        if value > 0.0 { "inf" } else { "-inf" }.to_owned()
+        push_number(output, kind, if value > 0.0 { "inf" } else { "-inf" });
     } else {
-        value.to_string()
+        push_number(output, kind, value);
     }
 }
 
@@ -386,6 +398,38 @@ mod tests {
             (-0.0, ",-0\r\n"),
         ] {
             assert_eq!(written(&Reply::Double(value), Version::Three), text);
+        }
+    }
+
+    #[test]
+    fn numbers_and_lengths_are_written_exactly() {
+        for (reply, version, text) in [
+            (
+                Reply::Integer(i64::MIN),
+                Version::Two,
+                ":-9223372036854775808\r\n",
+            ),
+            (
+                Reply::Double(0.1 + 0.2),
+                Version::Two,
+                "+0.30000000000000004\r\n",
+            ),
+            (
+                Reply::Double(1e300),
+                Version::Three,
+                &format!(",{}\r\n", 1e300),
+            ),
+            (Reply::Double(-f64::INFINITY), Version::Two, "+-inf\r\n"),
+            (Reply::Array(Vec::new()), Version::Two, "*0\r\n"),
+            (Reply::Map(Vec::new()), Version::Two, "*0\r\n"),
+            (Reply::Map(Vec::new()), Version::Three, "%0\r\n"),
+            (
+                Reply::Bulk("é".repeat(6)),
+                Version::Two,
+                &format!("$12\r\n{}\r\n", "é".repeat(6)),
+            ),
+        ] {
+            assert_eq!(written(&reply, version), text);
         }
     }
 

@@ -9,6 +9,7 @@ use nova_types::SeriesKey;
 use crate::{
     Aggregation, Explain, Function, Incomplete, Limits, Operation, Query, QueryError, Selection,
     Source, TimeRange,
+    aggregate::Needs,
     bucket::Bucket,
     budget::Budget,
     execute::{add_series, find, key_bytes},
@@ -54,7 +55,8 @@ pub fn whole_periods(
     touched: TimeRange,
     width: i64,
 ) -> Result<Query, QueryError> {
-    // An average needs the sum and the count, and the smallest and largest values are always there.
+    // An average plans chunk statistics only where they have the sum and the count, and the smallest and
+    // largest values are always there. `summarize` keeps all of them as it adds points.
     let operation = Operation::Aggregate(Aggregation {
         function: Function::Avg,
         bucket_width: Some(width),
@@ -81,7 +83,15 @@ pub fn summarize<S: Source>(
     let mut results = Vec::new();
     for series in &found {
         let mut rows = BTreeMap::new();
-        add_series(query, aggregation, source, series, &mut rows, &mut budget)?;
+        add_series(
+            query,
+            aggregation,
+            Needs::ALL,
+            source,
+            series,
+            &mut rows,
+            &mut budget,
+        )?;
         if rows.is_empty() {
             continue;
         }

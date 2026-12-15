@@ -3,7 +3,7 @@ import type { Command } from "./connection.ts";
 import {
   checkCount, checkDuration, checkLabelName, checkLabelValue, checkMetric, checkText, checkTime, entries, MAX_TIME, quoted, shown,
 } from "./names.ts";
-import type { Duration, Point, Series, Time } from "./types.ts";
+import type { Duration, Point, QueryAnswer, Time } from "./types.ts";
 
 /** A condition on a label that is more than "has this value". Made by `not`, `oneOf`, and `matches`, and `exists` is one. */
 export class Condition {
@@ -85,7 +85,7 @@ interface Parts {
  * Each method returns a new query and leaves the old one as it is. Awaiting a query again asks again, and `last("5m")` then
  * means the 5 minutes before that.
  */
-export class Query implements PromiseLike<Series[]> {
+export class Query implements PromiseLike<QueryAnswer> {
   readonly #read: (command: Command) => Promise<string>;
   readonly #parts: Parts;
 
@@ -184,18 +184,18 @@ export class Query implements PromiseLike<Series[]> {
   }
 
   /** Asks. This is what `await` calls. */
-  then<Result = Series[], Failure = never>(
-    fulfilled?: ((series: Series[]) => Result | PromiseLike<Result>) | null,
+  then<Result = QueryAnswer, Failure = never>(
+    fulfilled?: ((series: QueryAnswer) => Result | PromiseLike<Result>) | null,
     rejected?: ((reason: any) => Failure | PromiseLike<Failure>) | null,
   ): Promise<Result | Failure> {
     return this.#ask().then(fulfilled, rejected);
   }
 
-  catch<Failure = never>(rejected?: ((reason: any) => Failure | PromiseLike<Failure>) | null): Promise<Series[] | Failure> {
+  catch<Failure = never>(rejected?: ((reason: any) => Failure | PromiseLike<Failure>) | null): Promise<QueryAnswer | Failure> {
     return this.#ask().catch(rejected);
   }
 
-  async #ask(): Promise<Series[]> {
+  async #ask(): Promise<QueryAnswer> {
     return readQuery(await this.#read(this.#command()));
   }
 

@@ -49,6 +49,11 @@ for series in nova.query("temperature", day, end, "MAX"):
 for start, value in nova.query("clicks", day, end, "SUM", "EVERY", 30 * minute)[0].points:
     print("clicks from minute", (start - day) // minute, value)
 
+# If points can't be read on the server, an answer comes without them and says which.
+answer = nova.query("temperature", day, end, "AVG")
+for missing in answer.incomplete:
+    print("lacks", missing.name, "from", missing.start, "to", missing.end)
+
 # See what is there, and how long it is kept.
 print("rooms", nova.values("room"))
 print("kept", nova.retention().default)

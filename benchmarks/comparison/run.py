@@ -24,6 +24,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import time
 import tomllib
 
 HERE = pathlib.Path(__file__).parent
@@ -110,31 +111,47 @@ def port(database):
 
 
 def measure_pipeline(options, database, test):
-    """Sends TS.ADD with Redis's own tool, first for a moment to find out how many it takes to fill the time.
+    """Sends TS.ADD with Redis's own tool, with as many as it takes to fill the time.
 
     Times come from the server, and there are 100,000 series. Two points of one series in the same millisecond become
     one in both databases, which is the same work.
     """
+    # With more threads than clients, or a last pipeline that isn't full, redis-benchmark stops with "All clients
+    # disconnected". So each thread has a client, and every count is whole pipelines of every client.
+    threads = min(options.client_threads, test.clients)
     command = ["redis-benchmark", "-h", options.address, "-p", port(database), "-c", test.clients, "-P", test.batch]
-    command += ["--threads", options.client_threads, "-r", 100_000, "--csv"]
+    command += ["--threads", threads, "-r", 100_000, "--csv"]
     write = ["TS.ADD", "bench:__rand_int__", "*", "42.5", "ON_DUPLICATE", "LAST"]
+    whole = test.clients * test.batch
 
     def send(count):
         arguments = [str(part) for part in (*command, "-n", count, *write)]
-        done = subprocess.run(arguments, capture_output=True, text=True, check=True)
+        start = time.monotonic()
+        done = subprocess.run(arguments, capture_output=True, text=True, check=False)
+        seconds = time.monotonic() - start
         lines = done.stdout.splitlines()
         # It also prints errors, and then goes on.
         header = next((number for number, line in enumerate(lines) if line.startswith('"test"')), None)
-        if header is None or len(lines) < header + 2 or "rror" in done.stdout + done.stderr:
-            raise RuntimeError(f"redis-benchmark failed:\n{done.stdout}{done.stderr}")
-        return next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        if done.returncode or header is None or len(lines) < header + 2 or "rror" in done.stdout + done.stderr:
+            raise RuntimeError(f"redis-benchmark failed with status {done.returncode}:\n{done.stdout}{done.stderr}")
+        row = next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        # redis-benchmark's own rate is off by up to 250 ms of time: with threads, it only sees the end of a run on a
+        # tick of 250 ms, so a run of 640,000 writes was always 2.504 s for both databases. The time is taken here.
+        return row | {"rps": count / seconds}
 
-    trial = 20 * test.clients * test.batch
-    count = max(trial, int(float(send(trial)["rps"]) * options.seconds))
-    row = send(count)
-    result = {"clients": test.clients, "batch_size": test.batch, "points_per_second": float(row["rps"])}
+    # A short run makes it look slower than it is, above all with threads, so the count grows until a run fills most
+    # of the time.
+    count, sent = 20 * whole, 0
+    for _ in range(5):
+        row = send(count)
+        sent += count
+        rate = float(row["rps"])
+        if count >= 0.8 * rate * options.seconds:
+            break
+        count = max(4 * count, -(-int(rate * options.seconds) // whole) * whole)
+    result = {"clients": test.clients, "batch_size": test.batch, "points_per_second": rate}
     result |= {name: float(row[f"{name[:3]}_latency_ms"]) for name in ("p50_ms", "p99_ms")}
-    return {"results": [result | {"points_total": trial + count}]}
+    return {"results": [result | {"points_total": sent}]}
 
 
 def measure_load(options, database, test, path):

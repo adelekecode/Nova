@@ -14,7 +14,10 @@ use tempfile::{TempDir, tempdir};
 use super::{AppliedLimit, RestoreOptions, RestoreReport, Step, StillExpired, restore_at};
 use crate::{
     Description, DiskLimits, Engine, EngineError,
-    checkpoint::{Stage, tests::damage_block},
+    checkpoint::{
+        Stage,
+        tests::{damage_block, remove_both},
+    },
     find_missing, inspect_segments,
     required::LimitFile,
     retention::tests::{
@@ -339,8 +342,8 @@ fn the_limit_before_applies_if_no_other_is_set() {
     assert_eq!(report.default_retention, "2d".parse().unwrap());
     assert_eq!(default(&again, None).0, "2d");
 
-    // Without the file, it isn't known anymore.
-    fs::remove_file(again.join("RULES")).unwrap();
+    // Without the file, neither copy, it isn't known anymore.
+    remove_both(&again.join("RULES"));
     let missing = find_missing(&again, LimitFile::Rules).unwrap().unwrap();
     assert_eq!(missing.default_retention(None).unwrap(), Retention::FOREVER);
 }

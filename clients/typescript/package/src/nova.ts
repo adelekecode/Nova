@@ -16,7 +16,7 @@ import { checkCount, checkDuration, checkText, quoted, shown } from "./names.ts"
 import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
-import type { Backup, Duration, Labels, Measurement, NewMeasurement, Retention, Rollup, Series, SeriesName, Time } from "./types.ts";
+import type { Backup, Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Rollup, SeriesName, Time } from "./types.ts";
 import { measurementOf, refusedError, Writer } from "./writer.ts";
 
 const DEFAULT_PORT = 7422;
@@ -201,7 +201,7 @@ export class Nova {
    * Sends a query as it would be written in `nova-cli`, such as `QUERY temperature 0 1800000000000 MAX BY room`. Times are in
    * milliseconds. Don't put text from somebody else into the line: `query()` is there for that.
    */
-  async queryLine(line: string): Promise<Series[]> {
+  async queryLine(line: string): Promise<QueryAnswer> {
     const command = lineWords(line);
     if (command[0]?.toUpperCase() !== "QUERY") throw new RangeError("queryLine() needs a line that starts with QUERY. command() takes any other");
     return readQuery(await this.#read(command));

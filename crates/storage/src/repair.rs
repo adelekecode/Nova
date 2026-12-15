@@ -81,13 +81,16 @@ pub struct SegmentCheck {
     pub misdescribed: Vec<MisdescribedBlock>,
     /// The damaged blocks, in file order.
     pub lost: Vec<LostBlock>,
+    /// Whether the index in the file is damaged, so that its copy was read. A repair writes the segment again, so
+    /// that it doesn't depend on the copy alone.
+    pub index_from_copy: bool,
 }
 
 impl SegmentCheck {
     /// Returns whether there is anything to repair.
     #[must_use]
     pub fn is_damaged(&self) -> bool {
-        !(self.misdescribed.is_empty() && self.lost.is_empty())
+        self.index_from_copy || !(self.misdescribed.is_empty() && self.lost.is_empty())
     }
 }
 
@@ -220,7 +223,10 @@ fn check_segment<'a>(
     deleted: DeletedPoints,
     files: &mut OpenFiles<'a>,
 ) -> Result<SegmentCheck, StorageError> {
-    let mut check = SegmentCheck::default();
+    let mut check = SegmentCheck {
+        index_from_copy: segment.uses_index_copy(),
+        ..SegmentCheck::default()
+    };
     for series in segment.series() {
         for block in series.blocks(i64::MIN, i64::MAX) {
             check.blocks += 1;

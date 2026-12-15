@@ -14,7 +14,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `remote_write` | A message from Prometheus is read the same twice, nothing in it disappears without being counted, and every series that is accepted can be written as text and read again |
 | `remote_write_body` | A compressed body never takes more memory than it announces, and is expanded or refused without panicking |
 | `wal_replay` | Replay is repeatable, removes only an unfinished end, and never changes a damaged log |
-| `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up |
+| `wal_repair` | A repaired log replays, keeps every intact write, and the original is backed up. Records from a newer version are only dropped on request |
 | `segment` | A segment returns the points that were put into it, every way of reading it agrees, merging keeps every point that isn't too old, and damage is named and never hidden. A copy in a backup has the same points and the same index, whatever happens to the file meanwhile |
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |

@@ -7,7 +7,8 @@ use nova_types::{Point, SeriesKey};
 
 use crate::Error;
 
-/// Most bytes that a batch can take in the server's log.
+/// Most bytes that a batch can take in the server's log, with one byte for the length of each label. A server accepts
+/// more since it can store longer labels, but earlier ones don't.
 pub const MAX_BATCH_BYTES: usize = 16 * 1024;
 /// What a batch takes there without any points: a marker and the number of points.
 const EMPTY_BATCH_BYTES: usize = 4;
@@ -242,7 +243,8 @@ mod tests {
 
     #[test]
     fn batches_are_as_large_as_the_limits_allow() {
-        assert_eq!(MAX_BATCH_BYTES, MAX_PAYLOAD_BYTES as usize);
+        // So there is room for longer lengths, too.
+        assert_eq!(2 * MAX_BATCH_BYTES, MAX_PAYLOAD_BYTES as usize);
         let point =
             |timestamp| EncodedPoint::new(&"cpu".parse().unwrap(), &Point::new(timestamp, 1.5));
         // " cpu 0 1.5" has ten characters, so two of them and the rest need 26.

@@ -17,10 +17,10 @@ use uuid::Uuid;
 use crate::{
     App,
     auth::User,
+    cache,
     command::{self, Access, Answer, Question},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
-    limits::LIMITS,
     secret, time,
     together::together,
 };
@@ -96,8 +96,16 @@ pub async fn find(app: &App, user: &User, id: Uuid) -> ApiResult<Row> {
     row.ok_or_else(ApiError::not_found)
 }
 
+/// The same as `find`, from memory, for those that only need to know.
+pub async fn check_owner(app: &App, user: &User, id: Uuid) -> ApiResult<()> {
+    match app.cache.owns(&app.postgres, user.id, id).await? {
+        true => Ok(()),
+        false => Err(ApiError::not_found()),
+    }
+}
+
 pub async fn find_running(app: &App, user: &User, id: Uuid) -> ApiResult<Arc<Instance>> {
-    find(app, user, id).await?;
+    check_owner(app, user, id).await?;
     app.instances
         .get(id)
         .ok_or_else(|| ApiError::unavailable("The database isn't running."))
@@ -109,7 +117,7 @@ pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec
     let rows = client.query(&query, &[&user.id]).await?;
     drop(client);
     let databases = rows.iter().map(|row| describe(&app, row)).collect();
-    Ok(Json(together(LIMITS.databases, databases).await))
+    Ok(Json(together(8, databases).await))
 }
 
 #[derive(Deserialize)]
@@ -139,29 +147,36 @@ pub async fn create(
         )
         .await?
         .get(0);
-    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.databases {
+    let most = app.cache.plan(user.id).limits().databases;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= most {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "TOO_MANY_DATABASES",
-            format!(
-                "You can have {} databases. Delete one to make room.",
-                LIMITS.databases
-            ),
+            format!("Your plan has {most} databases. Delete one to make room, or upgrade."),
         ));
     }
     let query =
         format!("INSERT INTO databases (user_id, name) VALUES ($1, $2) RETURNING {COLUMNS}");
     let row = transaction.query_one(&query, &[&user.id, &name]).await?;
     let id: Uuid = row.get("id");
-    transaction
-        .execute(
+    let key_id: Uuid = transaction
+        .query_one(
             "INSERT INTO api_keys (database_id, name, key_hash, hint, can_read, can_write)
-             VALUES ($1, 'First key', $2, $3, true, true)",
+             VALUES ($1, 'First key', $2, $3, true, true) RETURNING id",
             &[&id, &secret::hash(&key), &hint(&key)],
         )
-        .await?;
+        .await?
+        .get(0);
     transaction.commit().await?;
     drop(client);
+    app.cache.add_database(id, user.id);
+    let first = cache::Key {
+        id: key_id,
+        database: id,
+        can_read: true,
+        can_write: true,
+    };
+    app.cache.add_key(secret::hash(&key), first);
     let instance = app.instances.start(id).await?;
     if new.with_sample {
         app.samples.start(id, instance);
@@ -193,7 +208,7 @@ pub async fn rename(
     Path(id): Path<Uuid>,
     Body(new): Body<NewName>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let name = check_name(&new.name)?;
     let client = app.postgres.get().await?;
     client
@@ -230,7 +245,7 @@ pub async fn stop(
 }
 
 async fn set_running(app: &App, user: &User, id: Uuid, is_running: bool) -> ApiResult<()> {
-    find(app, user, id).await?;
+    check_owner(app, user, id).await?;
     let client = app.postgres.get().await?;
     client
         .execute(
@@ -246,13 +261,14 @@ pub async fn delete(
     user: User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     // First here, so that its keys stop working before anything else happens.
     client
         .execute("DELETE FROM databases WHERE id = $1", &[&id])
         .await?;
     drop(client);
+    app.cache.remove_database(id);
     app.samples.stop(id);
     app.instances.delete(id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -315,7 +331,7 @@ async fn course_of(
         group_by: Some(Vec::new()),
     });
     let results = instance.client.query(&selector, range, operation).await;
-    let points = results.ok()?.pop()?.points;
+    let points = results.ok()?.series.pop()?.points;
     let points = points.iter().map(|point| (point.timestamp, point.value));
     Some(points.collect())
 }
@@ -407,7 +423,7 @@ pub async fn import(
 ) -> ApiResult<Json<Value>> {
     let instance = find_running(&app, &user, id).await?;
     instance.writes.check()?;
-    let written = command::write(&instance, body.read()?).await?;
+    let written = command::write(&instance, body.read(instance.limits)?).await?;
     Ok(Json(json!({ "written": written })))
 }
 
@@ -416,7 +432,7 @@ pub async fn keys(
     user: User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let rows = client
         .query(
@@ -454,7 +470,7 @@ pub async fn create_key(
     Path(id): Path<Uuid>,
     Body(new): Body<NewKey>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let name = check_name(&new.name)?;
     if !new.can_read && !new.can_write {
         return Err(ApiError::invalid(
@@ -474,20 +490,20 @@ pub async fn create_key(
         )
         .await?
         .get(0);
-    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.keys {
+    let most = app.cache.plan(user.id).limits().keys;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= most {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "TOO_MANY_KEYS",
             format!(
-                "A database can have {} keys. Delete one to make room.",
-                LIMITS.keys
+                "A database on your plan can have {most} keys. Delete one to make room, or upgrade."
             ),
         ));
     }
-    transaction
-        .execute(
+    let key_id: Uuid = transaction
+        .query_one(
             "INSERT INTO api_keys (database_id, name, key_hash, hint, can_read, can_write)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
             &[
                 &id,
                 &name,
@@ -497,8 +513,16 @@ pub async fn create_key(
                 &new.can_write,
             ],
         )
-        .await?;
+        .await?
+        .get(0);
     transaction.commit().await?;
+    let added = cache::Key {
+        id: key_id,
+        database: id,
+        can_read: new.can_read,
+        can_write: new.can_write,
+    };
+    app.cache.add_key(secret::hash(&key), added);
     Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
 }
 
@@ -507,12 +531,15 @@ pub async fn delete_key(
     user: User,
     Path((id, key)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2";
     match client.execute(query, &[&key, &id]).await? {
         0 => Err(ApiError::not_found()),
-        _ => Ok(StatusCode::NO_CONTENT),
+        _ => {
+            app.cache.remove_key(key);
+            Ok(StatusCode::NO_CONTENT)
+        }
     }
 }
 

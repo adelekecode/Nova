@@ -232,6 +232,23 @@ test("other answers", () => {
   });
 });
 
+test("answers say which points they lack", () => {
+  deepStrictEqual(readQuery("SERIES 0").incomplete, []);
+  const answer = readQuery('SERIES 1 cpu 1 5 1.5 INCOMPLETE 2 cpu 1 9 3 mem{a="b c"} -9223372036854775808 9223372036854775807 -');
+  deepStrictEqual(answer, [{ metric: "cpu", labels: {}, points: [{ timestamp: 5, value: 1.5 }] }]);
+  deepStrictEqual(answer.incomplete, [
+    { metric: "cpu", labels: {}, start: 1, end: 9, points: 3 },
+    { metric: "mem", labels: { a: "b c" }, start: -8.64e15, end: 8.64e15, points: null },
+  ]);
+  const missing = Array.from({ length: 101 }, () => "cpu 1 2 -").join(" ");
+  for (const text of [
+    "SERIES 0 INCOMPLETE", "SERIES 0 INCOMPLETE 0", `SERIES 0 INCOMPLETE 101 ${missing}`, "SERIES 0 INCOMPLETE 1 cpu 1 2",
+    "SERIES 0 INCOMPLETE 1 cpu 2 1 -", "SERIES 0 INCOMPLETE 1 cpu 1 2 x", "SERIES 0 INCOMPLETE 1 cpu 1 2 - x", "SERIES 0 WARNING 1 cpu 1 2 -",
+  ]) {
+    throws(() => readQuery(text), UnexpectedAnswer, text);
+  }
+});
+
 test("nothing else is accepted", () => {
   const series = [
     "", "SERIES", "SERIES 1", "SERIES 1 cpu 1 1", "SERIES 1 cpu 2 1 2", "SERIES 1 cpu 1 1 2 3", "SERIES 0 cpu", "SERIES 1 cpu -1", 'SERIES 1 cpu{a="} 0',

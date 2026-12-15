@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
+    fmt,
     ops::RangeInclusive,
     path::Path,
     sync::{Arc, MutexGuard},
@@ -17,7 +17,7 @@ use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
     DeletedValues, RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion,
-    StoredTarget, WalError, load_deletions, segment_number, store_deletions,
+    StoredTarget, Wal, load_deletions, segment_number, store_deletions,
 };
 use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
 use tracing::info;
@@ -701,8 +701,7 @@ impl Shared {
     pub fn start_empty_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let path = logs::path(&self.directory, log.number);
         // The log can have writes that memory lacks, if it was replayed or if undoing a failed write failed.
-        let is_unused = self.read_memory().active().is_empty()
-            && fs::metadata(path).map_err(WalError::from)?.len() == 0;
+        let is_unused = self.read_memory().active().is_empty() && !Wal::has_frames(path)?;
         if is_unused {
             return Ok(());
         }

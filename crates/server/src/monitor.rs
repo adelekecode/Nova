@@ -11,7 +11,7 @@ use std::{
 };
 
 use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
-use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
+use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
@@ -66,7 +66,6 @@ struct Serving {
     logins: Option<Arc<Logins>>,
 }
 
-/// Says how short memory is, for the status.
 /// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
@@ -91,6 +90,7 @@ fn describe_addresses(
     line("http", &http);
 }
 
+/// Says how short memory is, for the status.
 const fn memory_level(level: u8) -> &'static str {
     match level {
         0 => "no",
@@ -260,7 +260,7 @@ impl Monitor {
             );
             line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
-            if engine.durability() == Durability::Unsafe {
+            if engine.durability() == Durability::Fast {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
                 line(
                     "unsynced_ms",
@@ -288,7 +288,15 @@ impl Monitor {
         line("points", &status.points);
         line("segments_waiting", &status.sealed_segments);
         line("segments_on_disk", &status.disk_segments);
+        line("segments_unusable", &status.unusable_segments);
+        line("gaps", &status.gaps);
+        line("points_missing", &status.missing_points);
         line("segment_file_bytes", &status.disk_bytes);
+        if !status.damaged_logs.is_empty() {
+            let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
+            line("damaged_logs", &status.damaged_logs.len());
+            line("damaged_log_file_bytes", &kept);
+        }
         if let Some(disk) = &status.disk {
             line("log_file_bytes", &disk.log_bytes);
             line(
@@ -368,6 +376,19 @@ impl Monitor {
         }
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
+        }
+        for log in &status.damaged_logs {
+            // A missing log has nothing that could be kept.
+            let text = if log.writes == 0 && log.kept_bytes == 0 {
+                format!("the writes in {} are lost, because {}", log.log, log.reason)
+            } else {
+                format!(
+                    "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the \
+                     database, and its files are kept with {} bytes",
+                    log.log, log.reason, log.writes, log.points, log.kept_bytes
+                )
+            };
+            problems.push((Problem::DamagedLog, text));
         }
         let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
         let certificate = certificate.and_then(Certificate::problem);
@@ -507,11 +528,17 @@ pub enum RequestKind {
     HttpQuery,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     PrometheusWrite,
+    /// A query in the language of Prometheus.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlQuery,
+    /// What programs for Prometheus ask besides queries.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlList,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 23] = [
         "ping",
         "write",
         "batch",
@@ -533,6 +560,8 @@ impl RequestKind {
         "http_write",
         "http_query",
         "prometheus_write",
+        "promql_query",
+        "promql_list",
     ];
 
     const fn name(self) -> &'static str {
@@ -574,19 +603,23 @@ pub struct ServerMetrics {
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
+    /// Writes that their connection stored, because no other write was waiting.
+    pub writes_without_writer: Counter,
     #[cfg(feature = "tls")]
     pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,
-    /// Time that writes waited because their address creates many series.
-    pub new_series_wait: Stopwatch,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
+    /// Queries whose answers lack points that can't be read, also if they were refused because of that.
+    pub incomplete_answers: Counter,
     /// Indexed by [`RequestKind`].
     requests: [RequestMetrics; RequestKind::NAMES.len()],
     /// By the name of the request and the error's code, which both have few different values.
     errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    /// What was used in queries of Prometheus and isn't supported. The names are from a fixed list.
+    unsupported: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -608,6 +641,18 @@ impl ServerMetrics {
     /// Counts an error response that ended a connection.
     pub fn count_connection_error(&self, code: &'static str) {
         self.count("none", code);
+    }
+
+    /// Counts a query that was refused because Nova doesn't support something in it.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub fn count_unsupported(&self, name: &'static str) {
+        *self.lock_unsupported().entry(name).or_default() += 1;
+    }
+
+    fn lock_unsupported(&self) -> MutexGuard<'_, BTreeMap<&'static str, u64>> {
+        self.unsupported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn count(&self, request: &'static str, code: &'static str) {
@@ -646,6 +691,11 @@ impl ServerMetrics {
             "Client connections that were accepted.",
             self.connections_accepted.get(),
         );
+        text.counter(
+            "nova_writes_without_writer",
+            "Writes that their connection stored, because no other write was waiting.",
+            self.writes_without_writer.get(),
+        );
 
         let labels = RequestKind::NAMES.map(|name| [("command", name)]);
         let requests = || labels.iter().map(|label| &label[..]).zip(&self.requests);
@@ -659,11 +709,6 @@ impl ServerMetrics {
             "Commands being executed, including those that wait.",
             requests().map(|(labels, request)| (labels, request.running.get())),
         );
-        text.counter(
-            "nova_new_series_wait_seconds",
-            "Time that writes waited because their address creates many series.",
-            self.new_series_wait.total().as_secs_f64(),
-        );
         let errors = self.lock_errors().clone();
         let errors: Vec<_> = errors
             .into_iter()
@@ -673,6 +718,19 @@ impl ServerMetrics {
             "nova_errors",
             "Error responses.",
             errors
+                .iter()
+                .map(|(labels, count)| (labels as Labels, count)),
+        );
+
+        let unsupported = self.lock_unsupported().clone();
+        let unsupported: Vec<_> = unsupported
+            .into_iter()
+            .map(|(name, count)| ([("name", name)], count))
+            .collect();
+        text.counters(
+            "nova_promql_unsupported",
+            "Queries in PromQL that were refused because Nova doesn't support something in them.",
+            unsupported
                 .iter()
                 .map(|(labels, count)| (labels as Labels, count)),
         );
@@ -692,6 +750,11 @@ impl ServerMetrics {
             "Points that successful queries read.",
             self.query_points_scanned.get(),
         );
+        text.counter(
+            "nova_incomplete_answers",
+            "Queries whose answers lack points that can't be read, also if they were refused because of that.",
+            self.incomplete_answers.get(),
+        );
     }
 }
 
@@ -703,7 +766,7 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
     text.histogram(
         "nova_log_append_duration_seconds",
-        "Time to write each group to the log, and to synchronize it unless the durability is unsafe.",
+        "Time to write each group to the log, and to synchronize it unless the durability is fast.",
         &metrics.log_append_seconds,
     );
     text.histogram(
@@ -730,6 +793,21 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_log_sync_failures",
         "Failed attempts to synchronize writes that were acknowledged before.",
         metrics.log_sync_failures.get(),
+    );
+    text.counter(
+        "nova_copies_healed",
+        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
+        metrics.copies_healed.get(),
+    );
+    text.counter(
+        "nova_log_cut_bytes",
+        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
+        metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
     );
     text.counter(
         "nova_memory_wait_seconds",
@@ -772,10 +850,19 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.merge_failures.get(),
     );
     write_removal_metrics(metrics, text);
+    write_read_metrics(metrics, text);
+}
+
+fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_blocks_read",
         "Blocks that reads needed from segments on disk.",
         metrics.blocks_read.get(),
+    );
+    text.counter(
+        "nova_reads_repeated",
+        "Blocks that were damaged when read, and were read again after the system forgot its cached copy.",
+        metrics.reads_repeated.get(),
     );
 }
 
@@ -857,9 +944,38 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
     text.gauge(
+        "nova_unusable_segments",
+        "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
+        status.unusable_segments,
+    );
+    text.gauge(
+        "nova_gaps",
+        "Blocks of points that can't be read, and that answers which need them leave out.",
+        status.gaps,
+    );
+    text.gauge(
+        "nova_points_missing",
+        "Points in blocks that can't be read, as far as the indexes say.",
+        status.missing_points,
+    );
+    text.gauge(
         "nova_segment_file_bytes",
         "Size of the segments on disk.",
         status.disk_bytes,
+    );
+    text.gauge(
+        "nova_damaged_logs",
+        "Logs in which writes can be missing. Nova keeps them until someone deletes them.",
+        status.damaged_logs.len(),
+    );
+    text.gauge(
+        "nova_damaged_log_file_bytes",
+        "Size of the files that are kept for damaged logs.",
+        status
+            .damaged_logs
+            .iter()
+            .map(|log| log.kept_bytes)
+            .sum::<u64>(),
     );
     text.gauge(
         "nova_deletions_waiting",
@@ -937,9 +1053,7 @@ mod tests {
     use super::{BACKGROUND_STOPPED, Monitor, RequestKind, WRITER_STOPPED};
     use crate::{
         ServerLimits,
-        logins::Origin,
-        new_series::NewSeries,
-        writer::{Parts, Payment, WriteQueue},
+        writer::{Parts, WriteQueue},
     };
 
     #[test]
@@ -1007,18 +1121,10 @@ mod tests {
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
         monitor.start(&engine, ServerLimits::default(), None);
-        let (queue, task) = WriteQueue::start(
-            Arc::clone(&engine),
-            Arc::clone(&monitor),
-            Arc::new(NewSeries::new(0)),
-        );
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        let payment = Payment {
-            origin: Origin::new([10, 0, 0, 1].into()),
-            series: 1,
-        };
         let parts = Parts::Ready(vec![write.unwrap()]);
-        for commit in queue.submit(parts, vec![payment]).await {
+        for commit in queue.submit(parts).await {
             commit.unwrap().wait().await.unwrap();
         }
         assert!(monitor.health().is_ok());

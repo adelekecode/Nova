@@ -715,6 +715,22 @@ mod tests {
         }
     }
 
+    /// Series are sorted, which is how a reader finds one. A file in another order is damaged.
+    #[test]
+    fn series_in_the_wrong_order_are_refused() {
+        let names: Vec<Box<str>> = ["a", "b"].into_iter().map(Into::into).collect();
+        for (order, expected) in [([0, 1], Ok(2)), ([1, 0], Err("series are out of order"))] {
+            let mut section = Parts::default();
+            for metric in order {
+                // The metric, no labels, and one block.
+                let row: [u64; 3] = [metric, 0, 1];
+                section.add(|part| row.iter().for_each(|number| write_varint(*number, part)));
+            }
+            let found = decode_series(&header(2), &section.finish(), &names, Arc::new);
+            assert_eq!(found.map(|series| series.len()), expected, "{order:?}");
+        }
+    }
+
     fn block() -> BlockEntry {
         let stats = BlockStats {
             start: 1,
