@@ -426,14 +426,14 @@ pub fn segment_number(segment: &Segment) -> Option<u64> {
 }
 
 /// A file named like a segment, whether or not it is live.
-struct SegmentFile {
+struct ListedFile {
     path: PathBuf,
     number: u64,
     temporary: bool,
 }
 
 /// Lists segment files by name. Other files are left alone.
-fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError> {
+fn list_segment_files(directory: &Path) -> Result<Vec<ListedFile>, StorageError> {
     let read_error = |error| StorageError::io(directory, error);
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).map_err(read_error)? {
@@ -443,7 +443,7 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
         let complete = name.strip_suffix(TEMPORARY_SUFFIX);
         let number = parse_segment_name(complete.unwrap_or(name));
         if let Some(number) = number {
-            files.push(SegmentFile {
+            files.push(ListedFile {
                 path: entry.path(),
                 number,
                 temporary: complete.is_some(),

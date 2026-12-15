@@ -47,7 +47,9 @@ pub use repair::{
     RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
 pub use rules::{StoredRule, load_rules, rules_path, store_rules};
-pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
+pub use segment::{
+    OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, verify_segment,
+};
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, segment_number};

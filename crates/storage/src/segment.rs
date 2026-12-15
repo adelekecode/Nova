@@ -39,16 +39,52 @@ const MAX_OPEN_FILES: usize = 16;
 /// segment.
 #[derive(Debug)]
 pub struct Segment {
-    path: PathBuf,
+    file: Arc<SegmentFile>,
     series: Vec<SeriesEntry>,
     points: u64,
     /// The first and the last timestamp, or `None` if there are no points.
     span: Option<(i64, i64)>,
-    file_bytes: u64,
+}
+
+/// The file of a segment. Keeping this takes up far less memory than the index does.
+#[derive(Debug)]
+pub struct SegmentFile {
+    path: PathBuf,
+    bytes: u64,
     is_replaced: AtomicBool,
 }
 
-impl Drop for Segment {
+impl SegmentFile {
+    /// Returns where the file is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the size of the file.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Returns whether the file is only there until nothing uses it anymore, because a store has others in its place.
+    #[must_use]
+    pub fn is_replaced(&self) -> bool {
+        self.is_replaced.load(Ordering::Relaxed)
+    }
+
+    /// Reads the index again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Segment::open`].
+    pub fn open(self: &Arc<Self>) -> Result<Segment, StorageError> {
+        let (series, _) = read_index(&self.path, &open_file(&self.path)?, Arc::new)?;
+        Ok(Segment::new(Arc::clone(self), series))
+    }
+}
+
+impl Drop for SegmentFile {
     fn drop(&mut self) {
         if *self.is_replaced.get_mut() {
             // If this fails, the file is an orphan that the next start removes.
@@ -74,25 +110,38 @@ impl Segment {
         share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
     ) -> Result<Self, StorageError> {
         let file = open_file(&path)?;
-        let (series, file_bytes) = read_index(&path, &file, share)?;
+        let (series, bytes) = read_index(&path, &file, share)?;
+        let file = SegmentFile {
+            path,
+            bytes,
+            is_replaced: AtomicBool::new(false),
+        };
+        Ok(Self::new(Arc::new(file), series))
+    }
+
+    fn new(file: Arc<SegmentFile>, series: Vec<SeriesEntry>) -> Self {
         let blocks = || series.iter().flat_map(|entry| &entry.blocks);
         let points = blocks().map(|block| u64::from(block.count())).sum();
         let first = blocks().map(BlockEntry::start).min();
         let last = blocks().map(BlockEntry::end).max();
-        Ok(Self {
-            path,
+        Self {
+            file,
             series,
             points,
             span: first.zip(last),
-            file_bytes,
-            is_replaced: AtomicBool::new(false),
-        })
+        }
     }
 
     /// The file this segment is stored in.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.file.path
+    }
+
+    /// Returns the file, which stays for as long as this is kept, even without the segment.
+    #[must_use]
+    pub const fn file(&self) -> &Arc<SegmentFile> {
+        &self.file
     }
 
     /// Returns the first and the last timestamp of all series, or `None` if there are no points.
@@ -109,14 +158,14 @@ impl Segment {
 
     /// Returns the size of the file.
     #[must_use]
-    pub const fn file_bytes(&self) -> u64 {
-        self.file_bytes
+    pub fn file_bytes(&self) -> u64 {
+        self.file.bytes
     }
 
-    /// Deletes the file once nothing uses this segment anymore, so that reads which already started
+    /// Deletes the file once nothing uses it anymore, so that reads which already started
     /// can finish.
     pub(crate) fn remove_when_unused(&self) {
-        self.is_replaced.store(true, Ordering::Relaxed);
+        self.file.is_replaced.store(true, Ordering::Relaxed);
     }
 
     /// Returns the whole index.
@@ -272,7 +321,7 @@ impl<'a> SegmentSeries<'a> {
         if blocks.len() == 0 {
             return Ok(points);
         }
-        let file = open_file(&self.segment.path)?;
+        let file = open_file(self.segment.path())?;
         for block in blocks {
             points.extend(
                 block
@@ -319,7 +368,7 @@ impl<'a> SegmentBlock<'a> {
     /// Returns [`StorageError::DamagedBlock`] if the block fails its checksum or does not hold what
     /// the index says, or another error if it cannot be read.
     pub fn read(&self) -> Result<Vec<Point>, StorageError> {
-        self.read_from(&open_file(&self.series.segment.path)?)
+        self.read_from(&open_file(self.series.segment.path())?)
     }
 
     /// Reads all points of the block as separate columns of timestamps and values, in time order.
@@ -349,7 +398,7 @@ impl<'a> SegmentBlock<'a> {
     }
 
     fn read_columns_from(&self, file: &File, compare_sum: bool) -> Result<Columns, StorageError> {
-        let path = &self.series.segment.path;
+        let path = self.series.segment.path();
         let entry = self.entry();
         let range = entry.bytes();
         let bytes = read_bytes(path, file, range.start, range.end)?;
@@ -366,7 +415,7 @@ impl<'a> SegmentBlock<'a> {
         &self,
         files: &mut OpenFiles<'a>,
     ) -> Result<Option<Columns>, StorageError> {
-        let path = &self.series.segment.path;
+        let path = self.series.segment.path();
         let entry = self.entry();
         let file = files.get(self.series.segment)?;
         let range = entry.bytes();
@@ -398,7 +447,7 @@ impl<'a> SegmentBlock<'a> {
     /// Describes this block as damaged.
     pub(crate) fn damaged(&self, fault: BlockFault) -> DamagedBlock {
         DamagedBlock {
-            path: self.series.segment.path.clone(),
+            path: self.series.segment.path().to_owned(),
             series: self.series.key().clone(),
             block: self.position,
             bytes: self.entry().bytes(),
@@ -426,7 +475,7 @@ impl<'a> OpenFiles<'a> {
         let position = if let Some(position) = found {
             position
         } else {
-            let file = open_file(&segment.path)?;
+            let file = open_file(segment.path())?;
             if self.0.len() == MAX_OPEN_FILES {
                 self.0.remove(0);
             }
