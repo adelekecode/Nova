@@ -4,6 +4,8 @@ mod checkpoint;
 mod counting;
 mod deletions;
 mod descriptions;
+#[cfg(test)]
+mod direct_tests;
 mod discovery;
 mod disk;
 mod durability;
@@ -286,6 +288,16 @@ impl Resolved {
             refused: None,
         })
     }
+}
+
+/// A write that [`Engine::try_commit`] committed.
+#[derive(Debug)]
+pub struct DirectCommit {
+    /// The same as the result of [`Engine::commit`] for it.
+    pub result: Result<(), EngineError>,
+    /// Whether memory or the log is full now. A call of [`Engine::commit`] without writes then starts a new log, which
+    /// takes several synchronizations.
+    pub is_full: bool,
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -742,7 +754,71 @@ impl Engine {
             let commit_one = |write| self.commit_group(vec![write])?.into_iter().sum();
             return Ok(writes.into_iter().map(commit_one).collect());
         }
+        #[cfg(test)]
+        let writes = match <[PreparedWrite; 1]>::try_from(writes) {
+            Ok([write]) if tests::commits_directly() => match self.try_commit(write) {
+                Ok(commit) => {
+                    // As the server does: the writer starts a new log.
+                    if commit.is_full {
+                        self.commit_group(Vec::new())?;
+                    }
+                    return Ok(vec![commit.result.map(|()| 0)]);
+                }
+                Err(write) => vec![write],
+            },
+            Ok(writes) => writes.into(),
+            Err(writes) => writes,
+        };
         self.commit_group(writes)
+    }
+
+    /// Commits a write right away if that needs no waiting, no synchronization and no new log, or gives it back
+    /// unchanged. Only in [`Durability::Fast`], and only for series that exist.
+    ///
+    /// It changes nothing before it decides, so a write that comes back can go to [`Engine::commit`] as it is. The
+    /// order of writes is the order in which they took the log, as with [`Engine::commit`].
+    ///
+    /// # Errors
+    ///
+    /// Gives the write back if it has to wait for [`Engine::commit`].
+    pub fn try_commit(&self, write: PreparedWrite) -> Result<DirectCommit, PreparedWrite> {
+        let shared = &self.shared;
+        if shared.durability != Durability::Fast {
+            return Err(write);
+        }
+        // Every check of `commit_group` that can wait, synchronize or start a new log comes first.
+        let Some(mut log) = shared.try_lock_log() else {
+            return Err(write);
+        };
+        let is_ready = !shared.is_sync_due(&log)
+            && shared.disk_shortage().is_none()
+            && log.wal.takes_writes()
+            && log.bytes < MAX_LOG_BYTES;
+        if !is_ready {
+            return Err(write);
+        }
+        let Some(memory) = shared.try_read_memory() else {
+            return Err(write);
+        };
+        let writes = [write];
+        // Only for series that exist and room that is free. The memory isn't changed.
+        let resolved = (!memory.is_full())
+            .then(|| Resolved::existing(&memory, &writes))
+            .flatten();
+        let [write] = writes;
+        let Some(resolved) = resolved else {
+            drop(memory);
+            return Err(write);
+        };
+
+        memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
+        drop(memory);
+        let frames = [write.frame];
+        let result = shared.store(&mut log, &frames, resolved.accepted, Vec::new());
+        Ok(DirectCommit {
+            is_full: result.as_ref().is_ok_and(|is_full| *is_full),
+            result: result.map(drop),
+        })
     }
 
     fn commit_group(
@@ -800,7 +876,6 @@ impl Engine {
             mut results,
             refused,
         } = resolved;
-        let accepted_points: usize = accepted.iter().map(Vec::len).sum();
         let is_accepted = writes.into_iter().zip(&results);
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
@@ -815,28 +890,7 @@ impl Engine {
             new_keys.extend(keys);
         }
 
-        let appended = shared.append(&mut log, &frames);
-        let mut memory = shared.write_memory();
-        memory.finish_storing();
-        if let Err(error) = appended {
-            memory.forget(created);
-            // Those that existed were kept for this write, even if all of their points expired meanwhile.
-            let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
-            memory.forget_unused(series);
-            let error = EngineError::from(error);
-            if error.is_disk_full() {
-                let points = accepted.iter().flatten();
-                shared.note_refused(points.map(|(_, point)| point.timestamp));
-            }
-            return Err(error);
-        }
-        shared.metrics.points_written.add(accepted_points as u64);
-        memory.insert(accepted.into_iter().flatten());
-        if !created.is_empty() {
-            memory.warn_of_series();
-        }
-        let is_full = memory.is_full() || log.bytes >= MAX_LOG_BYTES;
-        drop(memory);
+        let is_full = shared.store(&mut log, &frames, accepted, created)?;
         if is_full {
             shared.replace_log(&mut log);
         }
@@ -1502,6 +1556,39 @@ impl Shared {
         })
     }
 
+    /// Appends the frames of writes whose series are found and that take part in [`Memory::start_storing`], and then
+    /// adds their points to memory. Returns whether memory or the log is full now, so that a new log should start.
+    fn store(
+        &self,
+        log: &mut ActiveLog,
+        frames: &[WalFrame],
+        accepted: Vec<Vec<(SeriesId, Point)>>,
+        created: Vec<SeriesId>,
+    ) -> Result<bool, EngineError> {
+        let appended = self.append(log, frames);
+        let mut memory = self.write_memory();
+        memory.finish_storing();
+        if let Err(error) = appended {
+            memory.forget(created);
+            // Those that existed were kept for this write, even if all of their points expired meanwhile.
+            let series: HashSet<_> = accepted.iter().flatten().map(|(id, _)| *id).collect();
+            memory.forget_unused(series);
+            let error = EngineError::from(error);
+            if error.is_disk_full() {
+                let points = accepted.iter().flatten();
+                self.note_refused(points.map(|(_, point)| point.timestamp));
+            }
+            return Err(error);
+        }
+        let points: usize = accepted.iter().map(Vec::len).sum();
+        self.metrics.points_written.add(points as u64);
+        memory.insert(accepted.into_iter().flatten());
+        if !created.is_empty() {
+            memory.warn_of_series();
+        }
+        Ok(memory.is_full() || log.bytes >= MAX_LOG_BYTES)
+    }
+
     /// Stores frames, and makes them durable unless the mode is fast.
     fn append(&self, log: &mut ActiveLog, frames: &[WalFrame]) -> Result<(), WalError> {
         if frames.is_empty() {
@@ -1741,6 +1828,15 @@ impl Shared {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns `None` if another thread holds the log.
+    fn try_lock_log(&self) -> Option<MutexGuard<'_, ActiveLog>> {
+        match self.log.try_lock() {
+            Ok(log) => Some(log),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     // Files are only changed as a whole, and what is in memory only afterwards.
     fn lock_files(&self) -> MutexGuard<'_, Files> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1757,6 +1853,15 @@ impl Shared {
 
     fn read_memory(&self) -> RwLockReadGuard<'_, Memory> {
         self.memory.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns `None` if another thread changes the memory.
+    fn try_read_memory(&self) -> Option<RwLockReadGuard<'_, Memory>> {
+        match self.memory.try_read() {
+            Ok(memory) => Some(memory),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn write_memory(&self) -> RwLockWriteGuard<'_, Memory> {
@@ -1980,6 +2085,13 @@ fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    /// Whether [`super::Engine::commit`] tries [`super::Engine::try_commit`] first in tests, so that they also run on the
+    /// path that a connection takes when nothing else is written. Set with `NOVA_TEST_DIRECT_COMMITS`.
+    pub fn commits_directly() -> bool {
+        static IS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_SET.get_or_init(|| std::env::var_os("NOVA_TEST_DIRECT_COMMITS").is_some())
+    }
+
     use std::{
         fs::{self, OpenOptions},
         io::{self, Write},
