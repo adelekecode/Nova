@@ -11,9 +11,15 @@ repository.workspace = true
 name = "nova-cli"
 path = "src/main.rs"
 
+[features]
+default = ["tls"]
+# Encrypted connections. This needs a C compiler.
+tls = ["dep:nova-client"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+nova-client = { workspace = true, features = ["tls"], optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
@@ -27,6 +33,7 @@ tokio.workspace = true
 [dev-dependencies]
 nova-engine.workspace = true
 nova-server.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 
 [lints]

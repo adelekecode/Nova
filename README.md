@@ -83,9 +83,10 @@ The data is in a volume, so it is still there after `docker compose down` and th
 `NOVA_COMMIT="$(git rev-parse HEAD)" docker compose build`.
 
 > [!CAUTION]
-> Connections aren't encrypted yet, so others on the network could read the password and the data on their way. That
-> is why [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
-> Don't remove that address: Docker opens ports past firewalls such as `ufw`.
+> Connections to this port aren't encrypted, so others on the network could read the password and the data on their way.
+> That is why [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
+> Don't remove that address: Docker opens ports past firewalls such as `ufw`. To reach Nova from other machines,
+> [encrypt the connections](docs/OPERATIONS.md#on-a-network-that-you-dont-control).
 
 ## What works today
 
@@ -100,16 +101,15 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
-| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
+| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** encrypted connections, users with different rights, backups, and more than one server. **Keep Nova on a
-network that you trust.**
+**Not yet:** users with different rights, backups, and more than one server.
 
 ## What comes next
 
 1. **Installing Nova in one step,** without building it.
 2. **Dashboards in Grafana,** and receiving data from Prometheus.
-3. **Encrypted connections,** and users with different rights.
+3. **Users with different rights.**
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 

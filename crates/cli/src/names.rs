@@ -557,7 +557,11 @@ mod tests {
         });
         let mut names = Names::new();
         let login = None;
-        names.start_command(Some(Access { address, login }));
+        names.start_command(Some(Access {
+            address,
+            login,
+            encryption: None,
+        }));
         let start = Instant::now();
         assert_eq!(found(&names, "RANGE c"), None);
         assert!(start.elapsed() < ANSWER_TIMEOUT / 2);

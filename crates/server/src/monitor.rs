@@ -15,7 +15,8 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -29,9 +30,20 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
-    /// Set if there is an address for HTTP.
-    pub(crate) has_http: AtomicBool,
+    /// What the server listens on. Nothing until it does.
+    addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+}
+
+/// Which addresses there are, and whether connections to them are encrypted.
+#[derive(Debug)]
+pub struct ShownAddresses {
+    pub is_plain: bool,
+    pub is_encrypted: bool,
+    /// Whether HTTP is encrypted, if there is an address for it.
+    pub http: Option<bool>,
+    /// The certificate for all that are encrypted.
+    pub certificate: Option<Certificate>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,7 +69,7 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
-            has_http: AtomicBool::new(false),
+            addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
         }
     }
@@ -73,6 +85,10 @@ impl Monitor {
             has_password,
         });
         *self.lock_phase() = Phase::Running;
+    }
+
+    pub(crate) fn show_addresses(&self, addresses: ShownAddresses) {
+        let _ = self.addresses.set(addresses);
     }
 
     pub(crate) fn stop(&self) {
@@ -153,12 +169,25 @@ impl Monitor {
                 "none"
             };
             line("password", &password);
-            let http = if self.has_http.load(Relaxed) {
-                "on, not encrypted"
-            } else {
-                "off"
-            };
-            line("http", &http);
+            if let Some(addresses) = self.addresses.get() {
+                let encryption = match (addresses.is_plain, addresses.is_encrypted) {
+                    (true, true) => "on one of two addresses",
+                    (false, true) => "always",
+                    (_, false) => "none",
+                };
+                line("encryption", &encryption);
+                let certificate = addresses.certificate.as_ref();
+                if let Some(until) = certificate.and_then(Certificate::valid_until) {
+                    let days = days_until(until);
+                    line("certificate", &format_args!("valid for {days} more days"));
+                }
+                let http = match addresses.http {
+                    Some(true) => "on, encrypted",
+                    Some(false) => "on, not encrypted",
+                    None => "off",
+                };
+                line("http", &http);
+            }
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -253,6 +282,9 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        let certificate = certificate.and_then(Certificate::problem);
+        problems.extend(certificate.map(|text| (Problem::Certificate, text)));
         if status.is_waiting_for_room {
             problems.push((Problem::WaitingForRoom, WAITING_FOR_ROOM.to_owned()));
         }
@@ -294,6 +326,14 @@ impl Monitor {
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
         );
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        if let Some(until) = certificate.and_then(Certificate::valid_until) {
+            text.gauge(
+                "nova_certificate_expiry_timestamp_seconds",
+                "Until when clients accept the certificate of the server, as a Unix timestamp.",
+                until,
+            );
+        }
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
@@ -301,6 +341,12 @@ impl Monitor {
         }
         text.finish()
     }
+}
+
+/// Returns how many whole days are left until a time in seconds since 1970.
+fn days_until(time: u64) -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -421,6 +467,8 @@ pub struct ServerMetrics {
     /// Memory that is reserved for the bodies of their requests.
     pub http_body_bytes: Gauge,
     pub connections_accepted: Counter,
+    #[cfg(feature = "tls")]
+    pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,

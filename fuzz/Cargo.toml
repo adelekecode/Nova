@@ -15,7 +15,7 @@ libfuzzer-sys = "0.4"
 nova-compression = { path = "../crates/compression" }
 nova-promql = { path = "../crates/promql" }
 nova-protocol = { path = "../crates/protocol" }
-nova-server = { path = "../crates/server" }
+nova-server = { path = "../crates/server", default-features = false, features = ["http"] }
 nova-storage = { path = "../crates/storage" }
 nova-types = { path = "../crates/types" }
 nova-wal = { path = "../crates/wal" }

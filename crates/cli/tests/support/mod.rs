@@ -15,6 +15,7 @@ use nova_engine::{Engine, EngineError};
 use nova_server::{Monitor, Password, ServerLimits, serve_monitored};
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
 
+#[allow(dead_code, reason = "not every test uses it")]
 pub struct Server {
     runtime: Runtime,
     pub address: SocketAddr,
@@ -77,6 +78,7 @@ impl Server {
     }
 
     /// Stops the server like a signal does, and returns when its port and files are free.
+    #[allow(dead_code, reason = "not every test uses it")]
     pub fn stop(self) {
         self.shutdown.send(()).unwrap();
         self.runtime.block_on(self.task).unwrap();

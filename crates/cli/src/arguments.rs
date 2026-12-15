@@ -43,6 +43,14 @@ pub struct Arguments {
         hide_env_values = true
     )]
     pub password_file: Option<PathBuf>,
+    /// Encrypt the connection, and trust the servers that this system trusts, such as those with a certificate from a
+    /// well-known issuer.
+    #[arg(long)]
+    pub tls: bool,
+    /// Encrypt the connection, and only trust a server with a certificate in this PEM file, or with one that was issued
+    /// with them.
+    #[arg(long, value_name = "FILE", env = "NOVA_TLS_CA")]
+    pub tls_ca: Option<PathBuf>,
     /// Print raw server responses without terminal formatting.
     #[arg(long, group = "format")]
     pub raw: bool,
@@ -119,6 +127,8 @@ mod tests {
             host: "localhost".to_owned(),
             port: 9999,
             password_file: None,
+            tls: false,
+            tls_ca: None,
             raw: false,
             json: false,
             csv: false,
@@ -141,6 +151,8 @@ mod tests {
             host: "localhost".to_owned(),
             port: 9999,
             password_file: None,
+            tls: false,
+            tls_ca: None,
             raw: false,
             json: false,
             csv: false,
