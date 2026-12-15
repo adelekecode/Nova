@@ -215,7 +215,8 @@ file can't contain it either.
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
   clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
-- A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+- A client has 10 seconds to log in. At most 128 connections, and half of those that Nova allows (`max_connections`),
+  can be waiting for that.
 
 ### Users
 
@@ -392,7 +393,9 @@ of these then work: storing the list of files, moving points from memory to disk
 starting the server again. This can't be promised if another program takes the space before Nova does.
 
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
-for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+for each connection. At startup, Nova raises its limit for open files to make room for `max_connections` and its own
+files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
+the log says how many.
 
 ## A damaged log
 
@@ -609,13 +612,12 @@ the directory, or write `./~/` to use it.
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
 | `warn_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
 | `min_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk |
-| `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
+| `max_connections` | `10000` | a whole number of at least 1 | Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit for open files if it is lower, or allows fewer connections if the system doesn't let it |
 | `max_request_bytes` | `256KiB` | a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
 | `max_series` | `1000000` | a whole number of at least 1 | Maximum number of series. Writes that would create more are refused |
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
-| `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |

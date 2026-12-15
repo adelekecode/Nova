@@ -175,6 +175,14 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
+  startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
+  that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or
+  `LimitNOFILE` for systemd).
+- **Writes that create series no longer wait**, however many a client creates. The memory that series take is still
+  limited by `max_memory_bytes` and `max_series`, and new series are refused when memory runs short.
+  `max_new_series_per_second` and `NOVA_MAX_NEW_SERIES_PER_SECOND` have no effect anymore, and Nova starts with a
+  warning if they are set. `/metrics` no longer has `nova_new_series_wait_seconds`.
 - **If Nova has a password and other machines can reach the address in `status_listen`, `/metrics` and `/status` need a
   login** with the right `read`. If Prometheus or another program reads them from another machine, give it a user with
   `basic_auth`, or set `status_allow_without_password` to keep them open. Nothing changes where `status_listen` isn't
@@ -202,9 +210,6 @@ Nova has not had a release yet.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
 - `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
-- One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
-  others don't. A series with long labels counts several times. `max_new_series_per_second` changes the limit, and 0
-  turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is

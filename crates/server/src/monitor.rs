@@ -11,7 +11,7 @@ use std::{
 };
 
 use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
-use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
+use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
@@ -570,8 +570,6 @@ pub struct ServerMetrics {
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,
-    /// Time that writes waited because their address creates many series.
-    pub new_series_wait: Stopwatch,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
     /// Indexed by [`RequestKind`].
@@ -663,11 +661,6 @@ impl ServerMetrics {
             "nova_commands_in_progress",
             "Commands being executed, including those that wait.",
             requests().map(|(labels, request)| (labels, request.running.get())),
-        );
-        text.counter(
-            "nova_new_series_wait_seconds",
-            "Time that writes waited because their address creates many series.",
-            self.new_series_wait.total().as_secs_f64(),
         );
         let errors = self.lock_errors().clone();
         let errors: Vec<_> = errors
@@ -969,9 +962,7 @@ mod tests {
     use super::{BACKGROUND_STOPPED, Monitor, RequestKind, WRITER_STOPPED};
     use crate::{
         ServerLimits,
-        logins::Origin,
-        new_series::NewSeries,
-        writer::{Parts, Payment, WriteQueue},
+        writer::{Parts, WriteQueue},
     };
 
     #[test]
@@ -1039,18 +1030,10 @@ mod tests {
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
         monitor.start(&engine, ServerLimits::default(), None);
-        let (queue, task) = WriteQueue::start(
-            Arc::clone(&engine),
-            Arc::clone(&monitor),
-            Arc::new(NewSeries::new(0)),
-        );
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        let payment = Payment {
-            origin: Origin::new([10, 0, 0, 1].into()),
-            series: 1,
-        };
         let parts = Parts::Ready(vec![write.unwrap()]);
-        for commit in queue.submit(parts, vec![payment]).await {
+        for commit in queue.submit(parts).await {
             commit.unwrap().wait().await.unwrap();
         }
         assert!(monitor.health().is_ok());

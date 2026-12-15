@@ -13,9 +13,10 @@ use super::{
 type Change = fn(&mut ServerConfig);
 
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
-/// depend on all of this**, so only add to it.
+/// depend on all of this**, so only add to it. A setting that no longer has an effect moves to `RETIRED`, so that
+/// files and environments with it still work.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 30] = [
+const SETTINGS: [(&str, &str, &str, Change); 29] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
@@ -36,7 +37,6 @@ const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("max_series", "1", "2", |config| config.engine.limits.series.series = 2),
     ("max_series_per_metric", "1", "2", |config| config.engine.limits.series.series_per_metric = 2),
     ("max_values_per_label", "1", "2", |config| config.engine.limits.series.values_per_label = 2),
-    ("max_new_series_per_second", "1", "2", |config| config.limits.max_new_series_per_second = 2),
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
@@ -127,12 +127,11 @@ fn defaults_stay_the_same() {
         status_allow_without_password: false,
         no_banner: false,
         limits: ServerLimits {
-            max_connections: 1_024,
+            max_connections: 10_000,
             max_request_bytes: 262_144,
             client_idle_timeout: millis(60_000),
             shutdown_grace: millis(5_000),
             max_concurrent_queries: None,
-            max_new_series_per_second: 1_000,
             query: Limits {
                 max_series: 10_000,
                 max_points_scanned: 50_000_000,
@@ -443,8 +442,8 @@ NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: K
 }
 
 /// Many programs take 0 for "no limit", but Nova would refuse everything. Those that are left out have a use
-/// for it: expired points are deleted without a delay, the disk isn't watched, idle clients make room for
-/// others at once, and nobody waits for creating many series.
+/// for it: expired points are deleted without a delay, the disk isn't watched, and idle clients make room for
+/// others at once.
 #[test]
 fn zero_is_only_accepted_where_it_has_a_meaning() {
     let settings = settings();
@@ -461,8 +460,7 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "expiry_delay_ms",
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
-            "client_idle_timeout_ms",
-            "max_new_series_per_second"
+            "client_idle_timeout_ms"
         ]
     );
 }
@@ -540,6 +538,43 @@ fn probable_mistakes_are_reported() {
             "--client-idle-timeout-ms is very low: clients with a slow connection can lose it",
             "NOVA_MAX_MEMORY_BYTES is very low: writes can be refused because there is no room for them",
             "the environment variable NOVA_PASWORD has no effect, because there is no such setting",
+        ]
+    );
+}
+
+/// Scripts that also start older versions of Nova still set them.
+#[test]
+fn settings_that_no_longer_have_an_effect_are_only_a_warning() {
+    let file = "listen = \"a:1\"\nmax_new_series_per_second = 0";
+    let (config, warnings) = load_all(Some(file), &[], &[]).unwrap();
+    assert_eq!(config.listen, "a:1");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // Without the directory, which is another one each time.
+    let (place, reason) = warnings[0]
+        .split_once(" no longer has an effect: ")
+        .unwrap();
+    assert!(
+        place.starts_with("max_new_series_per_second in line 2 of "),
+        "{place}"
+    );
+    assert!(place.ends_with("/nova.toml"), "{place}");
+    assert_eq!(
+        reason,
+        "Nova doesn't limit how fast series are created, only the memory that they take (max_memory_bytes, \
+         max_series)"
+    );
+}
+
+#[test]
+fn variables_that_no_longer_have_an_effect_are_only_a_warning() {
+    let variables = [("NOVA_MAX_NEW_SERIES_PER_SECOND", "0")];
+    let (config, warnings) = load_all(None, &variables, &[]).unwrap();
+    assert_eq!(config, ServerConfig::default());
+    assert_eq!(
+        warnings,
+        [
+            "the environment variable NOVA_MAX_NEW_SERIES_PER_SECOND no longer has an effect: Nova doesn't limit \
+             how fast series are created, only the memory that they take (max_memory_bytes, max_series)"
         ]
     );
 }

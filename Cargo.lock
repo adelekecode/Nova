@@ -849,6 +849,7 @@ dependencies = [
  "nova-types",
  "nova-wal",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

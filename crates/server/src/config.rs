@@ -224,7 +224,8 @@ fn settings() -> Vec<Setting> {
         .in_bytes(),
         setting(
             "max_connections",
-            "Maximum number of concurrently active TCP connections",
+            "Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit \
+             for open files if it is lower, or allows fewer connections if the system doesn't let it",
             |config| &mut config.limits.max_connections,
         )
         .at_least(1),
@@ -262,12 +263,6 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.limits.series.values_per_label,
         )
         .at_least(1),
-        setting(
-            "max_new_series_per_second",
-            "How many series one client address can create per second once it has created 100000 at once. Writes \
-             that create more wait, and others don't. 0 turns this off, for example for a large import",
-            |config| &mut config.limits.max_new_series_per_second,
-        ),
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
@@ -334,6 +329,13 @@ fn settings() -> Vec<Setting> {
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
 }
+
+/// Settings that no longer have an effect, with the reason. Files and environments that still have them work, with a
+/// warning, because they may also be used to start older versions of Nova.
+const RETIRED: [(&str, &str); 1] = [(
+    "max_new_series_per_second",
+    "Nova doesn't limit how fast series are created, only the memory that they take (max_memory_bytes, max_series)",
+)];
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
@@ -788,6 +790,12 @@ impl Loader {
             let line = before.matches('\n').count() + 1;
             let name = name.get_ref();
             let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                if let Some((_, reason)) = RETIRED.iter().find(|(retired, _)| *retired == name) {
+                    self.warnings.push(format!(
+                        "{name} in line {line} of {path} no longer has an effect: {reason}"
+                    ));
+                    continue;
+                }
                 let hint = if matches!(value.get_ref(), DeValue::Table(_)) {
                     ". Settings don't belong to a section, so write them without one".to_owned()
                 } else {
@@ -924,7 +932,15 @@ impl Loader {
             let is_known = settings.iter().any(|setting| setting.variable() == name)
                 || OTHER_VARIABLES.contains(&&*name)
                 || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
-            if name.starts_with("NOVA_") && !is_known {
+            let retired = RETIRED
+                .iter()
+                .find(|(setting, _)| format!("NOVA_{}", setting.to_ascii_uppercase()) == name);
+            if let Some((_, reason)) = retired {
+                let name = name.escape_debug();
+                self.warnings.push(format!(
+                    "the environment variable {name} no longer has an effect: {reason}"
+                ));
+            } else if name.starts_with("NOVA_") && !is_known {
                 let hint = did_you_mean(&name["NOVA_".len()..], settings, Setting::variable);
                 let name = name.escape_debug();
                 self.warnings.push(format!(
