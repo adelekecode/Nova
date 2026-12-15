@@ -629,22 +629,37 @@ async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     assert_eq!(count, format!("SERIES 1 cpu 1 0 {stored}"));
 }
 
+/// Each connection needs a file handle. With 300, Nova keeps 256 for its own files and allows 44 connections, so the
+/// others are refused instead of running out of handles.
 #[cfg(unix)]
 #[tokio::test]
-async fn running_out_of_file_handles_does_not_stop_the_server() {
+async fn a_low_limit_for_open_files_lowers_the_number_of_connections() {
     let directory = tempdir().unwrap();
-    let mut process = support::ServerProcess::spawn_limited("ulimit -n 40", directory.path(), &[]);
+    let arguments = ["--status-listen=127.0.0.1:0"];
+    let mut process =
+        support::ServerProcess::spawn_limited("ulimit -n 300", directory.path(), &arguments);
+    let status = process.wait_for_status_address();
     let address = process.wait_until_ready();
+    let connections = async |expected: &str| {
+        let expected = format!("\nconnections: {expected}\n");
+        let shown = async {
+            while !get(status, "/status").await.1.contains(&expected) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(PATIENCE, shown).await.expect(&expected);
+    };
     let mut first = Client::open(address).await;
     assert_eq!(first.send("WRITE cpu 1 1").await, "OK");
-    // The operating system accepts them, but the server has no handles for all of them.
+    connections("1 of 44").await;
     let mut others = Vec::new();
     for _ in 0..60 {
         others.push(TcpStream::connect(address).await.unwrap());
     }
-    sleep(Duration::from_millis(700)).await;
+    connections("44 of 44").await;
     assert_eq!(first.send("WRITE cpu 2 2").await, "OK");
     drop(others);
+    connections("1 of 44").await;
     let mut later = Client::open(address).await;
     assert_eq!(later.send("RANGE cpu 0 9").await, "POINTS 2 1 1;2 2");
 }

@@ -19,7 +19,7 @@ use tokio::{
     task::{self, JoinHandle},
 };
 
-use crate::{Monitor, SharedEngine, logins::Origin, new_series::NewSeries};
+use crate::{Monitor, SharedEngine};
 
 /// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
 /// the log space one group uses. Connections wait for queue space beyond it.
@@ -33,8 +33,6 @@ const MEMORY_UNIT: usize = 1024;
 /// Writes that are stored one after the other, in the same group unless it is full.
 struct QueuedWrites {
     writes: Vec<PreparedWrite>,
-    /// One for each write.
-    payments: Vec<Payment>,
     /// Their part of the memory, until they are stored.
     memory: Option<OwnedSemaphorePermit>,
     reply: Reply,
@@ -44,13 +42,6 @@ enum Reply {
     One(oneshot::Sender<Result<(), CommitError>>),
     /// What became of each, in order.
     All(oneshot::Sender<Vec<Result<(), CommitError>>>),
-}
-
-/// Series that were taken from the budget of an address, because a write could create them.
-#[derive(Clone, Copy)]
-pub struct Payment {
-    pub origin: Origin,
-    pub series: usize,
 }
 
 /// The writes of one request, in order.
@@ -121,8 +112,6 @@ pub struct WriteQueue {
     memory: Arc<Semaphore>,
     /// How much there is of it in all.
     max_units: u32,
-    /// Gets back what writes that are never stored took from the budget of their address.
-    new_series: Arc<NewSeries>,
 }
 
 /// Why a write was not committed.
@@ -160,30 +149,22 @@ impl fmt::Display for CommitError {
 
 impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
-    pub fn start(
-        engine: SharedEngine,
-        monitor: Arc<Monitor>,
-        new_series: Arc<NewSeries>,
-    ) -> (Self, JoinHandle<()>) {
+    pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
         let max_units = max_units(engine.limits().memory.total_bytes);
         let max_writes = match engine.durability() {
             Durability::Always => 1,
             Durability::Group | Durability::Unsafe => MAX_GROUP_WRITES,
         };
-        let settles = Arc::clone(&new_series);
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
             let _stopped = ReportStopped(&monitor);
-            commit_groups(receiver, max_writes, &settles, |writes| {
-                engine.commit(writes)
-            });
+            commit_groups(receiver, max_writes, |writes| engine.commit(writes));
         });
         let queue = Self {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
-            new_series,
         };
         (queue, writer)
     }
@@ -191,22 +172,17 @@ impl WriteQueue {
     /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
     /// this returned. Connections use a [`Collector`] instead.
     #[cfg(any(feature = "http", test))]
-    pub async fn submit(
-        &self,
-        parts: Parts,
-        payments: Vec<Payment>,
-    ) -> Vec<Result<Commit, CommitError>> {
+    pub async fn submit(&self, parts: Parts) -> Vec<Result<Commit, CommitError>> {
         let units = parts.units();
         let (writes, mut memory) = match self.reserve(parts, &units, || async {}).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
         let mut commits = Vec::with_capacity(writes.len());
-        for ((write, payment), units) in writes.into_iter().zip(payments).zip(units) {
+        for (write, units) in writes.into_iter().zip(units) {
             let (reply, result) = oneshot::channel();
             let queued = QueuedWrites {
                 writes: vec![write],
-                payments: vec![payment],
                 memory: memory.split(memory.num_permits().min(units as usize)),
                 reply: Reply::One(reply),
             };
@@ -257,7 +233,6 @@ pub struct Collected;
 pub struct Collector {
     queue: WriteQueue,
     writes: Vec<PreparedWrite>,
-    payments: Vec<Payment>,
     memory: Option<OwnedSemaphorePermit>,
     /// What became of the writes that were handed over, for each message, in order, with how many writes it has.
     handed_over: VecDeque<(usize, Results)>,
@@ -270,7 +245,6 @@ impl Collector {
         Self {
             queue: queue.clone(),
             writes: Vec::new(),
-            payments: Vec::new(),
             memory: None,
             handed_over: VecDeque::new(),
             results: VecDeque::new(),
@@ -278,11 +252,7 @@ impl Collector {
     }
 
     /// Adds the writes of a request. What became of each comes from [`Collector::next`], unless it fails at once.
-    pub async fn add(
-        &mut self,
-        parts: Parts,
-        payments: Vec<Payment>,
-    ) -> Vec<Result<Collected, CommitError>> {
+    pub async fn add(&mut self, parts: Parts) -> Vec<Result<Collected, CommitError>> {
         let units = parts.units();
         let queue = self.queue.clone();
         // Those collected so far must not hold memory that this one waits for.
@@ -293,7 +263,6 @@ impl Collector {
         };
         let count = writes.len();
         self.writes.extend(writes);
-        self.payments.extend(payments);
         match &mut self.memory {
             Some(held) => held.merge(memory),
             None => self.memory = Some(memory),
@@ -347,7 +316,6 @@ impl Collector {
         let (reply, _) = oneshot::channel();
         Some(QueuedWrites {
             writes: mem::take(&mut self.writes),
-            payments: mem::take(&mut self.payments),
             memory: self.memory.take(),
             reply: Reply::One(reply),
         })
@@ -356,21 +324,10 @@ impl Collector {
 
 impl Drop for Collector {
     /// The client sent these writes, and the server has accepted them, so they are stored even if nobody waits for
-    /// the answer anymore. Only if the writer can't take them, their address gets back what they paid.
+    /// the answer anymore.
     fn drop(&mut self) {
-        let Some(queued) = self.take() else {
-            return;
-        };
-        if let Err(error) = self.queue.sender.try_send(queued) {
-            let queued = match error {
-                mpsc::error::TrySendError::Full(queued)
-                | mpsc::error::TrySendError::Closed(queued) => queued,
-            };
-            for payment in queued.payments {
-                self.queue
-                    .new_series
-                    .settle(payment.origin, payment.series, 0);
-            }
+        if let Some(queued) = self.take() {
+            let _ = self.queue.sender.try_send(queued);
         }
     }
 }
@@ -408,7 +365,6 @@ impl Drop for ReportStopped<'_> {
 fn commit_groups(
     mut queue: mpsc::Receiver<QueuedWrites>,
     max_writes: usize,
-    new_series: &NewSeries,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
     let mut next = None;
@@ -433,12 +389,7 @@ fn commit_groups(
         let mut writes = Vec::with_capacity(count);
         let mut replies = Vec::with_capacity(group.len());
         for queued in group {
-            replies.push((
-                queued.writes.len(),
-                queued.payments,
-                queued.reply,
-                queued.memory,
-            ));
+            replies.push((queued.writes.len(), queued.reply, queued.memory));
             writes.extend(queued.writes);
         }
         let mut results = Vec::with_capacity(count);
@@ -455,13 +406,12 @@ fn commit_groups(
             }
         }
         let mut results = results.into_iter();
-        for (size, payments, reply, _memory) in replies {
-            let mut answers = Vec::with_capacity(size);
-            for (payment, result) in payments.into_iter().zip(results.by_ref().take(size)) {
-                let created = result.as_ref().copied().unwrap_or(0);
-                new_series.settle(payment.origin, payment.series, created);
-                answers.push(result.map(drop));
-            }
+        for (size, reply, _memory) in replies {
+            let mut answers: Vec<_> = results
+                .by_ref()
+                .take(size)
+                .map(|result| result.map(drop))
+                .collect();
             // The client may have disconnected while its write was in progress.
             match reply {
                 Reply::One(reply) => {
@@ -487,16 +437,11 @@ mod tests {
     };
 
     use super::{
-        Collector, Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, Payment,
-        QueuedWrites, Reply, WriteQueue, commit_groups, max_units,
+        Collector, Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, QueuedWrites, Reply,
+        WriteQueue, commit_groups, max_units,
     };
-    use crate::{logins::Origin, new_series::NewSeries};
 
     type Answer = oneshot::Receiver<Result<(), CommitError>>;
-
-    fn origin() -> Origin {
-        Origin::new([10, 0, 0, 1].into())
-    }
 
     fn queue_writes(count: usize) -> (mpsc::Receiver<QueuedWrites>, Vec<Answer>) {
         let (sender, receiver) = mpsc::channel(count);
@@ -505,14 +450,9 @@ mod tests {
                 let series = "cpu".parse().unwrap();
                 let write = PreparedWrite::point(series, Point::new(100, 1.5)).unwrap();
                 let (reply, result) = oneshot::channel();
-                let payment = Payment {
-                    origin: origin(),
-                    series: 1,
-                };
                 let memory = Arc::new(Semaphore::new(1)).try_acquire_owned();
                 let queued = QueuedWrites {
                     writes: vec![write],
-                    payments: vec![payment],
                     memory: memory.ok(),
                     reply: Reply::One(reply),
                 };
@@ -538,10 +478,6 @@ mod tests {
             let series = format!("cpu{{{}}}", labels.join(",")).parse().unwrap();
             PreparedWrite::point(series, Point::new(100, 1.5)).unwrap()
         };
-        let payment = Payment {
-            origin: origin(),
-            series: 0,
-        };
         // Short labels take far more memory than in the log.
         let large = write(32);
         assert!(large.memory_bytes() > 2048, "{}", large.memory_bytes());
@@ -552,9 +488,8 @@ mod tests {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
-            new_series: Arc::new(NewSeries::new(1)),
         };
-        let one = |write| queue.submit(Parts::Ready(vec![write]), vec![payment]);
+        let one = |write| queue.submit(Parts::Ready(vec![write]));
         let first = one(large).await;
         // There is a lot of room in the queue, but no memory.
         let mut second = Box::pin(one(write(3)));
@@ -563,7 +498,7 @@ mod tests {
 
         let writer = task::spawn_blocking(move || {
             let mut found = Vec::new();
-            commit_groups(receiver, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+            commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
                 found.extend(writes.iter().map(|write| (write.points(), name(write))));
                 Ok(writes.iter().map(|_| Ok(0)).collect())
             });
@@ -578,7 +513,7 @@ mod tests {
         };
         let parts = Parts::Ready(vec![batch(101), batch(102), batch(103)]);
         assert!(parts.memory_bytes() > max_units as usize * MEMORY_UNIT);
-        let commits = queue.submit(parts, vec![payment; 3]).await;
+        let commits = queue.submit(parts).await;
         assert_eq!(stored(commits).await, 3);
         assert_eq!(queue.memory.available_permits(), max_units as usize);
 
@@ -644,7 +579,7 @@ mod tests {
         let (queue, replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut groups = Vec::new();
 
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             groups.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -660,7 +595,7 @@ mod tests {
         let (queue, mut replies) = queue_writes(MAX_GROUP_WRITES + 10);
         let mut failures = 1;
 
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
@@ -677,7 +612,7 @@ mod tests {
     #[test]
     fn a_refused_write_does_not_affect_the_rest_of_its_group() {
         let (queue, mut replies) = queue_writes(3);
-        commit_groups(queue, MAX_GROUP_WRITES, &NewSeries::new(1), |_| {
+        commit_groups(queue, MAX_GROUP_WRITES, |_| {
             Ok(vec![Ok(0), Err(EngineError::InvalidRange), Ok(0)])
         });
         let refused = replies
@@ -704,7 +639,6 @@ mod tests {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
-            new_series: Arc::new(NewSeries::new(1)),
         };
         (queue, receiver)
     }
@@ -717,7 +651,7 @@ mod tests {
     ) -> task::JoinHandle<Vec<Vec<i64>>> {
         task::spawn_blocking(move || {
             let mut groups = Vec::new();
-            commit_groups(receiver, max_writes, &NewSeries::new(1), |writes| {
+            commit_groups(receiver, max_writes, |writes| {
                 let timestamps: Vec<_> = writes.iter().map(number).collect();
                 let results = timestamps.iter().map(|timestamp| {
                     if refused.contains(timestamp) {
@@ -734,22 +668,13 @@ mod tests {
         })
     }
 
-    fn payments(count: usize) -> Vec<Payment> {
-        let payment = Payment {
-            origin: origin(),
-            series: 0,
-        };
-        vec![payment; count]
-    }
-
     #[tokio::test]
     async fn the_writes_of_a_pipeline_are_stored_together_and_answered_in_order() {
         let (queue, receiver) = test_queue(1024);
         let mut collector = Collector::new(&queue);
         let mut collected = Vec::new();
         for writes in [vec![write(1)], vec![write(2), write(3)], vec![write(4)]] {
-            let count = writes.len();
-            collected.extend(collector.add(Parts::Ready(writes), payments(count)).await);
+            collected.extend(collector.add(Parts::Ready(writes)).await);
         }
         assert!(collected.iter().all(Result::is_ok));
         // Nothing reaches the writer before it is handed over.
@@ -759,9 +684,7 @@ mod tests {
             results.push(collector.next().await.is_ok());
         }
         assert_eq!(results, [true, true, false, true]);
-        collector
-            .add(Parts::Ready(vec![write(5)]), payments(1))
-            .await;
+        collector.add(Parts::Ready(vec![write(5)])).await;
         assert!(collector.next().await.is_ok());
         drop((collector, queue));
         assert_eq!(writer.await.unwrap(), [vec![1, 2, 3, 4], vec![5]]);
@@ -771,9 +694,7 @@ mod tests {
     async fn writes_that_were_collected_are_stored_without_anyone_waiting() {
         let (queue, receiver) = test_queue(1024);
         let mut collector = Collector::new(&queue);
-        collector
-            .add(Parts::Ready(vec![write(1), write(2)]), payments(2))
-            .await;
+        collector.add(Parts::Ready(vec![write(1), write(2)])).await;
         let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
         drop((collector, queue));
         assert_eq!(writer.await.unwrap(), [vec![1, 2]]);
@@ -792,10 +713,8 @@ mod tests {
         let (queue, receiver) = test_queue(units);
         let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
         let mut collector = Collector::new(&queue);
-        collector
-            .add(Parts::Ready(vec![large(1)]), payments(1))
-            .await;
-        let next = collector.add(Parts::Ready(vec![large(2)]), payments(1));
+        collector.add(Parts::Ready(vec![large(1)])).await;
+        let next = collector.add(Parts::Ready(vec![large(2)]));
         let added = time::timeout(Duration::from_secs(10), next).await;
         assert!(
             added
@@ -816,7 +735,6 @@ mod tests {
             let writes: Vec<_> = timestamps.map(write).collect();
             let (reply, _) = oneshot::channel();
             let queued = QueuedWrites {
-                payments: payments(writes.len()),
                 writes,
                 memory: None,
                 reply: Reply::All(reply),
@@ -829,7 +747,7 @@ mod tests {
         message(1530..2130);
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, MAX_GROUP_WRITES, &NewSeries::new(1), |writes| {
+        commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
@@ -840,14 +758,13 @@ mod tests {
         let (reply, _) = oneshot::channel();
         let queued = QueuedWrites {
             writes: vec![write(1), write(2), write(3)],
-            payments: payments(3),
             memory: None,
             reply: Reply::All(reply),
         };
         assert!(sender.try_send(queued).is_ok());
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, 1, &NewSeries::new(1), |writes| {
+        commit_groups(receiver, 1, |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
