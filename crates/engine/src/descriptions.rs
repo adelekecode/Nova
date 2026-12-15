@@ -371,6 +371,11 @@ impl Descriptions {
         series.skip(skipped).take(count).cloned().collect()
     }
 
+    /// Returns whether a series of a metric was described.
+    pub fn has_metric(&self, metric: &MetricName) -> bool {
+        self.read().by_metric.contains_key(metric)
+    }
+
     /// Returns whether a series satisfies all filters, with the labels of its key or its description.
     pub fn matches(&self, series: &SeriesKey, filters: &[LabelFilter]) -> bool {
         let description = self.get(series);

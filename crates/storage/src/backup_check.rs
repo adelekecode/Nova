@@ -26,6 +26,8 @@ pub struct CheckedBackup {
     pub backup: Backup,
     /// How many limits it has for some series, without those in descriptions.
     pub rules: usize,
+    /// How many rollups it has.
+    pub rollups: usize,
     /// How many deletions still apply to points in its segments.
     pub deletions: usize,
     /// How many descriptions of series it has.
@@ -112,17 +114,23 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
     let mut checked = CheckedBackup {
         backup,
         rules: 0,
+        rollups: 0,
         deletions: 0,
         descriptions: 0,
         faults: Vec::new(),
     };
     let mut buffer = vec![0; PART_BYTES];
     let mut manifest = None;
+    let mut rollups = Vec::new();
     for entry in &checked.backup.files {
         let path = entry.file.path(directory);
         let found = compare(&path, entry, &mut buffer).and_then(|()| {
             match entry.file {
-                BackupFile::Rules => checked.rules = load_rules(directory)?.limits.len(),
+                BackupFile::Rules => {
+                    let rules = load_rules(directory)?;
+                    checked.rules = rules.limits.len();
+                    rollups = rules.rollups;
+                }
                 BackupFile::Deletions => {
                     checked.deletions = load_deletions(directory)?.map_or(0, |found| found.len());
                 }
@@ -140,7 +148,15 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
             checked.faults.push(BackupFault { path, reason });
         }
     }
-    if let Some(problem) = manifest.and_then(|manifest| difference(&checked.backup, manifest)) {
+    checked.rollups = rollups.iter().filter(|rollup| !rollup.is_removed).count();
+    let problem = manifest.and_then(|manifest| {
+        let has_rule = |number| rollups.iter().any(|rollup| rollup.number == number);
+        if checked.is_intact() && !manifest.rollups.iter().all(|found| has_rule(found.number)) {
+            return Some("it lacks the rule of a rollup");
+        }
+        difference(&checked.backup, manifest)
+    });
+    if let Some(problem) = problem {
         let path = directory.join(FILE_NAME);
         let reason = FaultReason::Unusable(StorageError::damaged(&path, problem));
         checked.faults.push(BackupFault { path, reason });

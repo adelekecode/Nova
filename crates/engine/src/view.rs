@@ -47,6 +47,8 @@ pub struct VisibleSeries {
     key: Arc<SeriesKey>,
     id: SeriesId,
     start: i64,
+    /// The last timestamp that the query can see.
+    end: i64,
     /// What was deleted from it.
     deletions: Vec<Arc<Deletion>>,
 }
@@ -56,6 +58,8 @@ pub struct VisibleSeries {
 pub struct Visible {
     /// The first timestamp that has not expired.
     pub start: i64,
+    /// The last timestamp that can be seen. Values of rollups are hidden until their period is complete.
+    pub end: i64,
     /// What was deleted from it.
     pub deletions: Vec<Arc<Deletion>>,
 }
@@ -64,6 +68,7 @@ impl Visible {
     pub fn new(key: &SeriesKey, cutoffs: &Cutoffs, deletions: &Deletions) -> Self {
         Self {
             start: cutoffs.of(key),
+            end: cutoffs.last_visible(key),
             deletions: deletions.of(key),
         }
     }
@@ -168,7 +173,8 @@ impl View {
             range,
         } in found
         {
-            let (start, end) = (range.start().max(visible.start), range.end());
+            let start = range.start().max(visible.start);
+            let end = range.end().min(visible.end);
             if start > end {
                 continue;
             }
@@ -180,6 +186,7 @@ impl View {
                 key,
                 id,
                 start,
+                end,
                 deletions: visible.deletions,
             });
         }
@@ -303,8 +310,9 @@ impl<'a> Source for Reader<'a> {
 
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
         let start = series.start.max(range.start());
-        // Series that expired before the end of the range are not part of the view.
-        TimeRange::new(start, range.end()).unwrap_or(range)
+        // Series that expired before the end of the range are not part of the view, and neither are those of which
+        // nothing can be seen yet.
+        TimeRange::new(start, range.end().min(series.end)).unwrap_or(range)
     }
 
     fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {

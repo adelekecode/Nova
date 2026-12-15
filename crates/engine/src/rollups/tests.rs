@@ -1,0 +1,1046 @@
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use nova_types::{Point, Retention, STALE_MARKER};
+use proptest::{collection::vec, prelude::*, sample::select};
+use tempfile::{TempDir, tempdir};
+
+use super::{
+    MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, roller::SEGMENTS_PER_ROUND,
+};
+use crate::{
+    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, RestoreOptions,
+    checkpoint::{Stage, tests::copy_at_one_moment},
+    disk::tests::LIMITS,
+    merge_policy::FAN_OUT,
+    retention::tests::{
+        DAY, HOUR, START, Setup, files, key, key_selector, let_it_run, read, wait_until, write,
+    },
+};
+
+const MINUTE: i64 = 60_000;
+const ALL: (i64, i64) = (i64::MIN, i64::MAX);
+
+fn rollup(selector: &str, width_ms: i64) -> Rollup {
+    let selector = key_selector(selector);
+    Rollup {
+        name: Rollup::default_name(&selector.metric, width_ms),
+        selector,
+        width_ms,
+        functions: RollupFunctions::ALL,
+        retention: Retention::FOREVER,
+    }
+}
+
+fn forever() -> Setup {
+    Setup {
+        retention: "forever",
+        ..Setup::default()
+    }
+}
+
+/// Waits until the rollups have everything that they can have now.
+fn roll(engine: &Engine) {
+    // Values take the same way as other writes, which can lead to more segments and merges.
+    for _ in 0..3 {
+        let_it_run(engine);
+        let signals = &engine.shared.rollup_signals;
+        signals.request();
+        wait_until("the rollups", || signals.is_idle());
+    }
+}
+
+/// Lets enough time pass for all points to move to disk, and then to the rollups.
+fn settle(setup: &Setup, engine: &Engine) {
+    let_it_run(engine);
+    setup.clock.advance(10 * MINUTE);
+    roll(engine);
+}
+
+fn write_values(engine: &Engine, series: &str, points: impl IntoIterator<Item = (i64, f64)>) {
+    let points = points.into_iter();
+    let points = points.map(|(time, value)| (key(series), Point::new(time, value)));
+    engine.write_batch(points.collect::<Vec<_>>()).unwrap();
+}
+
+fn values(engine: &Engine, series: &str) -> Vec<(i64, f64)> {
+    let points = engine.range(&key(series), ALL.0, ALL.1).unwrap();
+    let points = points.iter().map(|point| (point.timestamp, point.value));
+    points.collect()
+}
+
+/// Returns all four values for each period of `cpu:1m` with some labels.
+fn minutes(engine: &Engine, labels: &str) -> Vec<(i64, [f64; 4])> {
+    let of = |function| values(engine, &format!("cpu:1m:{function}{labels}"));
+    let (min, max, sum, count) = (of("min"), of("max"), of("sum"), of("count"));
+    assert!(
+        [&max, &sum, &count]
+            .iter()
+            .all(|other| other.len() == min.len())
+    );
+    let periods = min.iter().zip(max).zip(sum).zip(count);
+    periods
+        .map(|(((min, max), sum), count)| {
+            assert!([max.0, sum.0, count.0].iter().all(|time| *time == min.0));
+            (min.0, [min.1, max.1, sum.1, count.1])
+        })
+        .collect()
+}
+
+fn status(engine: &Engine) -> RollupStatus {
+    let mut rollups = engine.rollups();
+    assert_eq!(rollups.len(), 1);
+    rollups.remove(0)
+}
+
+#[test]
+fn periods_are_aligned_to_zero_and_never_leave_the_possible_times() {
+    let rule = RollupRule::new(rollup("cpu", MINUTE), 0).unwrap();
+    for (time, start, end) in [
+        (0, 0, MINUTE - 1),
+        (MINUTE - 1, 0, MINUTE - 1),
+        (MINUTE, MINUTE, 2 * MINUTE - 1),
+        (-1, -MINUTE, -1),
+        (-MINUTE, -MINUTE, -1),
+    ] {
+        assert_eq!((rule.period(time), rule.period_end(time)), (start, end));
+        let whole = if time == start { start } else { end + 1 };
+        assert_eq!(rule.first_whole_period(time), whole);
+    }
+    assert_eq!(rule.period(i64::MIN), i64::MIN);
+    assert_eq!(rule.period_end(i64::MAX), i64::MAX);
+    assert_eq!(rule.first_whole_period(i64::MIN), i64::MIN);
+}
+
+#[test]
+fn values_are_those_of_whole_periods() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    // Some points are there before the rollup.
+    write_values(&engine, "cpu", [(START, 3.0), (START + 10, 5.0)]);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    assert!(minutes(&engine, "").is_empty());
+    write_values(&engine, "cpu", [(START + 20, 1.0), (START + MINUTE, 7.0)]);
+    let late = START + 2 * MINUTE;
+    write_values(&engine, r#"cpu{host="a"}"#, [(START + 1, 2.0), (late, 4.0)]);
+    write_values(&engine, "other", [(START + 9, 1.0), (late + MINUTE, 1.0)]);
+    settle(&setup, &engine);
+
+    let first = (START, [1.0, 5.0, 9.0, 3.0]);
+    let second = (START + MINUTE, [7.0, 7.0, 7.0, 1.0]);
+    assert_eq!(minutes(&engine, ""), [first, second]);
+    let labeled = [(START, [2.0, 2.0, 2.0, 1.0]), (late, [4.0, 4.0, 4.0, 1.0])];
+    assert_eq!(minutes(&engine, r#"{host="a"}"#), labeled);
+    assert!(read(&engine, "other:1m:min").is_empty());
+    let status = status(&engine);
+    assert_eq!((status.frozen, status.waiting_segments), (None, 0));
+    assert_eq!(status.complete, Some(setup.clock.now().wall));
+    assert_eq!(engine.status().rollup_failure, None);
+}
+
+#[test]
+fn a_period_is_hidden_until_it_is_complete() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0), (START + MINUTE, 1.0)]);
+    settle(&setup, &engine);
+    // Nobody knows whether the last one has ended, because nothing is newer.
+    assert_eq!(minutes(&engine, "").len(), 1);
+    assert!(engine.point_count() >= 2 + 2 * 4);
+    write(&engine, "other", [START + 2 * MINUTE]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, "").len(), 2);
+}
+
+#[test]
+fn a_late_or_replaced_point_corrects_its_period() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0), (START + 5, 2.0)]);
+    write(&engine, "other", [START + HOUR]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, ""), [(START, [1.0, 2.0, 3.0, 2.0])]);
+    write_values(&engine, "cpu", [(START + 5, 9.0)]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, ""), [(START, [1.0, 9.0, 10.0, 2.0])]);
+    write_values(&engine, "cpu", [(START + 3, 0.0)]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, ""), [(START, [0.0, 9.0, 10.0, 3.0])]);
+    assert_eq!(engine.metrics().rollup_late_points.get(), 0);
+}
+
+#[test]
+fn points_expire_only_once_they_are_in_the_rollup() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    write_values(
+        &engine,
+        "cpu",
+        (0..8).map(|point| (START + point * HOUR / 2, 1.0)),
+    );
+    settle(&setup, &engine);
+    setup.clock.advance(DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    settle(&setup, &engine);
+    // The limit is in the first period, from which nothing is removed yet.
+    let expired = read(&engine, "cpu").len();
+    assert!(expired < 8);
+    let sums = |engine: &Engine| values(engine, "cpu:1h:sum");
+    let expected: Vec<_> = (0..4).map(|hour| (START + hour * HOUR, 2.0)).collect();
+    assert_eq!(sums(&engine), expected);
+
+    setup.clock.advance(DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    settle(&setup, &engine);
+    wait_until("the points to go", || {
+        let_it_run(&engine);
+        let segments = engine.shared.lock_files().store.segments().to_vec();
+        segments
+            .iter()
+            .all(|segment| segment.get(&key("cpu")).is_none())
+    });
+    assert_eq!(sums(&engine), expected);
+    let frozen = status(&engine).frozen.unwrap();
+    assert!(frozen >= START + 4 * HOUR, "{frozen}");
+    assert_eq!(frozen % HOUR, 0);
+
+    // It is too late for this one.
+    write_values(&engine, "cpu", [(START + 1, 100.0)]);
+    settle(&setup, &engine);
+    assert_eq!(sums(&engine), expected);
+    assert_eq!(engine.metrics().rollup_late_points.get(), 1);
+
+    // This stays so after a restart.
+    drop(engine);
+    let engine = setup.open(directory.path());
+    roll(&engine);
+    assert_eq!(sums(&engine), expected);
+}
+
+/// Holds up the thread at a stage while this is set.
+fn failing_at(
+    stage: Stage,
+    is_failing: &Arc<AtomicBool>,
+) -> impl Fn(Stage) -> io::Result<()> + use<> {
+    let is_failing = Arc::clone(is_failing);
+    move |reached| {
+        if reached == stage && is_failing.load(Ordering::SeqCst) {
+            return Err(io::Error::other("held up"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn points_wait_while_the_rollup_is_held_up() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let call = failing_at(Stage::RollupWritten, &is_failing);
+    let engine = setup.open_with(directory.path(), call);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", (0..4).map(|point| START + point));
+    write(&engine, "other", (0..4).map(|point| START + point));
+    settle(&setup, &engine);
+    setup.clock.advance(3 * DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    settle(&setup, &engine);
+    let has = |series: &str| {
+        let segments = engine.shared.lock_files().store.segments().to_vec();
+        segments.iter().any(|segment| {
+            segment
+                .get(&key(series))
+                .is_some_and(|series| series.blocks(START, START + 3).len() > 0)
+        })
+    };
+    wait_until("the other points to go", || !has("other"));
+    assert!(has("cpu"));
+    assert!(engine.status().rollup_failure.unwrap().contains("held up"));
+    assert_eq!(status(&engine).frozen, None);
+
+    is_failing.store(false, Ordering::SeqCst);
+    engine.shared.rollup_signals.request();
+    wait_until("the points to go", || !has("cpu"));
+    assert_eq!(values(&engine, "cpu:1m:count"), [(START, 4.0)]);
+    roll(&engine);
+    assert_eq!(engine.status().rollup_failure, None);
+}
+
+#[test]
+fn clients_cannot_change_values() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", [START]);
+    write(&engine, "cpu", [START + HOUR]);
+    settle(&setup, &engine);
+    let series = key("cpu:1m:max");
+    let is_refused = |result: Result<(), EngineError>| {
+        assert_eq!(result.unwrap_err().code(), "ROLLUP_OUTPUT");
+    };
+    is_refused(engine.write(series.clone(), &Point::new(1, 1.0)));
+    let both = [
+        (key("a"), Point::new(1, 1.0)),
+        (series.clone(), Point::new(1, 1.0)),
+    ];
+    is_refused(engine.write_batch(both));
+    assert!(read(&engine, "a").is_empty());
+    is_refused(engine.delete_series(series.clone(), ALL.0, ALL.1));
+    is_refused(engine.delete_matching(key_selector("cpu:1m:max"), ALL.0, ALL.1));
+    is_refused(engine.set_retention(key_selector("cpu:1m:max"), Retention::FOREVER));
+    assert_eq!(minutes(&engine, "").len(), 1);
+    // Others with similar names are nobody's values.
+    write(&engine, "cpu:1m:avg", [1]);
+    write(&engine, "cpu:5m:max", [1]);
+
+    engine.remove_rollup("cpu:1m").unwrap();
+    write(&engine, "cpu:1m:max", [1]);
+    assert_eq!(read(&engine, "cpu:1m:max"), [1, START, START + HOUR]);
+}
+
+#[test]
+fn a_removed_rollup_keeps_its_values_and_their_limit() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    let rule = Rollup {
+        retention: "3d".parse().unwrap(),
+        ..rollup("cpu", MINUTE)
+    };
+    engine.set_rollup(rule).unwrap();
+    write(&engine, "cpu", [START, START + HOUR]);
+    settle(&setup, &engine);
+    setup.clock.advance(2 * DAY);
+    roll(&engine);
+    assert!(read(&engine, "cpu").is_empty());
+    assert_eq!(minutes(&engine, "").len(), 1);
+
+    engine.remove_rollup("cpu:1m").unwrap();
+    assert_eq!(
+        engine.remove_rollup("cpu:1m").unwrap_err().code(),
+        "UNKNOWN_ROLLUP"
+    );
+    assert!(engine.rollups().is_empty());
+    let limits = engine.retention_rules();
+    assert_eq!(limits.len(), 4);
+    assert!(
+        limits
+            .iter()
+            .all(|limit| limit.retention == "3d".parse().unwrap())
+    );
+    let left = || read(&engine, "cpu:1m:sum");
+    assert_eq!(left(), [START, START + HOUR]);
+    // It doesn't come back for new points.
+    write(
+        &engine,
+        "cpu",
+        [setup.clock.now().wall, setup.clock.now().wall + HOUR],
+    );
+    settle(&setup, &engine);
+    assert_eq!(left(), [START, START + HOUR]);
+    assert!(engine.shared.lock_files().store.rollups().is_empty());
+    // The second value is an hour younger.
+    setup.clock.advance(DAY + HOUR);
+    assert!(left().is_empty());
+}
+
+#[test]
+fn rollups_that_make_no_sense_or_have_no_room_are_refused() {
+    let directory = tempdir().unwrap();
+    let engine = forever().open(directory.path());
+    let code = |rollup: Rollup| engine.set_rollup(rollup).unwrap_err().code();
+    let cpu = || rollup("cpu", MINUTE);
+    for width_ms in [0, -1, 999, 31 * DAY + 1] {
+        let rule = Rollup { width_ms, ..cpu() };
+        assert_eq!(code(rule), "INVALID_ROLLUP");
+    }
+    let nothing = Rollup {
+        functions: RollupFunctions::default(),
+        ..cpu()
+    };
+    assert_eq!(code(nothing), "INVALID_ROLLUP");
+    let name = |name: &str| Rollup {
+        name: name.to_owned(),
+        ..cpu()
+    };
+    for invalid in ["", "a b", &"a".repeat(255)] {
+        assert_eq!(code(name(invalid)), "ROLLUP_NAME", "{invalid}");
+    }
+    write(&engine, "taken:sum", [1]);
+    assert_eq!(code(name("taken")), "ROLLUP_NAME");
+
+    engine.set_rollup(cpu()).unwrap();
+    engine.set_rollup(cpu()).unwrap();
+    assert_eq!(engine.rollups().len(), 1);
+    let other = Rollup {
+        selector: key_selector(r#"cpu{a="b"}"#),
+        ..cpu()
+    };
+    assert_eq!(code(other), "ROLLUP_EXISTS");
+    let fewer = Rollup {
+        functions: RollupFunctions::MAX,
+        ..cpu()
+    };
+    assert_eq!(code(fewer), "ROLLUP_EXISTS");
+    let limited = Rollup {
+        retention: "30d".parse().unwrap(),
+        ..cpu()
+    };
+    engine.set_rollup(limited.clone()).unwrap();
+    assert_eq!(status(&engine).rollup, limited);
+    // Values can't have a rollup of their own.
+    assert_ne!(code(rollup("cpu:1m:max", HOUR)), "");
+
+    for number in 1..MAX_ROLLUPS {
+        engine
+            .set_rollup(rollup(&format!("m{number}"), MINUTE))
+            .unwrap();
+    }
+    assert_eq!(code(rollup("more", MINUTE)), "RULE_LIMIT");
+}
+
+#[test]
+fn values_without_room_in_the_index_hold_up_only_their_own_points() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let open = |series: usize| {
+        let options = EngineOptions {
+            limits: EngineLimits {
+                series: IndexLimits {
+                    series,
+                    ..IndexLimits::default()
+                },
+                ..crate::checkpoint::tests::limits(4)
+            },
+            retention: Some("1d".parse().unwrap()),
+            expiry_delay: Duration::ZERO,
+            ..EngineOptions::default()
+        };
+        let clock = setup.clock.clone();
+        let hook = crate::Hook {
+            clock: Some(Box::new(move || clock.now())),
+            ..crate::Hook::default()
+        };
+        Engine::open_with_hook(directory.path(), options, hook).unwrap()
+    };
+    let engine = open(8);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, r#"cpu{n="1"}"#, [START, START + HOUR]);
+    write(&engine, r#"cpu{n="2"}"#, [START, START + HOUR]);
+    settle(&setup, &engine);
+    // There is room for four more series and the two, which is one less than the other needs.
+    let (first, second) = (
+        minutes(&engine, r#"{n="1"}"#),
+        minutes(&engine, r#"{n="2"}"#),
+    );
+    assert_eq!((first.len(), second.len()), (1, 0));
+    let failure = engine.status().rollup_failure.unwrap();
+    assert!(
+        failure.contains("1 series") && failure.contains("cpu:1m"),
+        "{failure}"
+    );
+    // It was set before the points arrived, and stays there while values are missing.
+    assert!(
+        status(&engine)
+            .complete
+            .is_none_or(|complete| complete <= START)
+    );
+    setup.clock.advance(3 * DAY);
+    roll(&engine);
+    assert!(files(directory.path()) > 0);
+    let (done, has_points) = {
+        let store = &engine.shared.lock_files().store;
+        let mut series = store.segments().iter().flat_map(|segment| segment.series());
+        let has_points = series.any(|series| series.key().metric.as_str() == "cpu");
+        (store.rollups()[0].done_segments, has_points)
+    };
+    assert_eq!((done, has_points), (0, true));
+    drop(engine);
+
+    let engine = open(100);
+    roll(&engine);
+    let of = |n: u8| values(&engine, &format!(r#"cpu:1m:count{{n="{n}"}}"#)).len();
+    assert_eq!((of(1), of(2)), (1, 1));
+    assert_eq!(engine.status().rollup_failure, None);
+    // Points expire relative to the newest one.
+    write(&engine, "other", [setup.clock.now().wall]);
+    wait_until("the points to go", || {
+        let_it_run(&engine);
+        let segments = engine.shared.lock_files().store.segments().to_vec();
+        let mut series = segments.iter().flat_map(|segment| segment.series());
+        !series.any(|series| series.key().metric.as_str() == "cpu")
+    });
+}
+
+#[test]
+fn a_full_disk_recovers_although_points_wait_for_a_rollup() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    // The period is much longer than the limit.
+    engine.set_rollup(rollup("cpu", 31 * DAY)).unwrap();
+    for hour in 0..48 {
+        write(
+            &engine,
+            "cpu",
+            (0..4).map(|point| START + hour * HOUR + point),
+        );
+        setup.clock.advance(HOUR);
+    }
+    let_it_run(&engine);
+    let points = engine.point_count();
+    // Too little for writes, but enough for values.
+    // The engine looks at the disk from time to time.
+    let set_free = |free: u64| {
+        setup.disk.set_free(free);
+        wait_until("a look at the disk", || {
+            engine.status().disk.unwrap().free_bytes == free
+        });
+    };
+    set_free(LIMITS.min_free_bytes.unwrap() - 1);
+    let mut refused = engine.write(key("cpu"), &Point::new(setup.clock.now().wall, 1.0));
+    assert_eq!(refused.unwrap_err().code(), "DISK_FULL");
+    setup.clock.advance(31 * DAY);
+    refused = engine.write(key("cpu"), &Point::new(setup.clock.now().wall, 1.0));
+    assert_eq!(refused.unwrap_err().code(), "DISK_FULL");
+    wait_until("points to go", || {
+        roll(&engine);
+        engine.point_count() < points / 2
+    });
+    set_free(u64::MAX);
+    write(&engine, "cpu", [setup.clock.now().wall]);
+}
+
+fn delete(engine: &Engine, range: (i64, i64)) -> Result<(), EngineError> {
+    engine.delete_series(key("cpu"), range.0, range.1)
+}
+
+#[test]
+fn deleted_points_leave_the_values_too() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    let half = MINUTE / 2;
+    write_values(
+        &engine,
+        "cpu",
+        (0..8_i32).map(|n| (START + i64::from(n) * half, f64::from(n))),
+    );
+    write_values(
+        &engine,
+        r#"cpu{host="a"}"#,
+        (0..8).map(|n| (START + n * half, 1.0)),
+    );
+    write(&engine, "other", [START + HOUR]);
+    settle(&setup, &engine);
+    let sums = || values(&engine, "cpu:1m:sum");
+    let at = |minute: i64| START + minute * MINUTE;
+    assert_eq!(
+        sums(),
+        [(at(0), 1.0), (at(1), 5.0), (at(2), 9.0), (at(3), 13.0)]
+    );
+
+    // The end of the first period, the second, and the start of the third.
+    delete(&engine, (at(0) + 1, at(2))).unwrap();
+    assert!(
+        sums()
+            .iter()
+            .all(|(time, _)| *time == at(3) || *time == at(0) || *time == at(2))
+    );
+    roll(&engine);
+    assert_eq!(sums(), [(at(0), 0.0), (at(2), 5.0), (at(3), 13.0)]);
+    assert_eq!(values(&engine, "cpu:1m:count").len(), 3);
+    assert_eq!(values(&engine, r#"cpu:1m:sum{host="a"}"#).len(), 4);
+    assert!(engine.shared.deletions().waiting().next().is_none());
+
+    // A part of one period.
+    delete(&engine, (at(3) + 1, at(3) + half)).unwrap();
+    roll(&engine);
+    assert_eq!(sums(), [(at(0), 0.0), (at(2), 5.0), (at(3), 6.0)]);
+    // Everything that is left in one.
+    delete(&engine, (at(3), at(3))).unwrap();
+    roll(&engine);
+    assert_eq!(sums(), [(at(0), 0.0), (at(2), 5.0)]);
+
+    engine
+        .delete_matching(key_selector(r#"cpu{host="a"}"#), ALL.0, ALL.1)
+        .unwrap();
+    assert!(read(&engine, r#"cpu:1m:sum{host="a"}"#).is_empty());
+    assert_eq!(sums(), [(at(0), 0.0), (at(2), 5.0)]);
+
+    // It stays so, and the values go from the files as well.
+    drop(engine);
+    let engine = setup.open(directory.path());
+    roll(&engine);
+    setup.clock.advance(DAY);
+    wait_until("the deletions to be finished", || {
+        roll(&engine);
+        engine.shared.deletions().is_empty()
+    });
+    assert_eq!(values(&engine, "cpu:1m:sum"), [(at(0), 0.0), (at(2), 5.0)]);
+    assert!(read(&engine, r#"cpu:1m:sum{host="a"}"#).is_empty());
+}
+
+#[test]
+fn a_deletion_that_cuts_a_frozen_period_is_refused() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    let day = Rollup {
+        name: "daily".into(),
+        ..rollup("cpu", 2 * HOUR)
+    };
+    engine.set_rollup(day).unwrap();
+    write(&engine, "cpu", (0..8).map(|point| START + point * HOUR / 2));
+    settle(&setup, &engine);
+    setup.clock.advance(3 * DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    wait_until("the points to go", || {
+        roll(&engine);
+        engine
+            .rollups()
+            .iter()
+            .all(|rollup| rollup.frozen.is_some())
+    });
+
+    let before = values(&engine, "cpu:1h:sum");
+    assert_eq!(before.len(), 4);
+    let error = delete(&engine, (START + HOUR, START + 2 * HOUR)).unwrap_err();
+    assert_eq!(error.code(), "ROLLUP_FROZEN");
+    let EngineError::RollupFrozen { range, .. } = error else {
+        panic!("another error");
+    };
+    assert_eq!(range, Some((START, START + 4 * HOUR - 1)));
+    assert_eq!(values(&engine, "cpu:1h:sum"), before);
+    delete(&engine, range.unwrap()).unwrap();
+    assert!(read(&engine, "cpu:1h:sum").is_empty());
+    assert!(read(&engine, "daily:sum").is_empty());
+    // All of it always works.
+    delete(&engine, ALL).unwrap();
+}
+
+#[test]
+fn a_deletion_while_values_are_calculated_applies_to_them() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = Arc::new(Mutex::new(None::<Arc<Engine>>));
+    let calls = Arc::new(AtomicUsize::new(0));
+    // The values of the first round are in the log, and the segment isn't done yet.
+    let call = {
+        let (engine, calls) = (Arc::clone(&engine), Arc::clone(&calls));
+        move |stage| {
+            if stage == Stage::RollupWritten && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let engine = engine.lock().unwrap().clone().unwrap();
+                delete(&engine, (START, START + 1)).unwrap();
+            }
+            Ok(())
+        }
+    };
+    let opened = Arc::new(setup.open_with(directory.path(), call));
+    *engine.lock().unwrap() = Some(Arc::clone(&opened));
+    opened.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&opened, "cpu", (0..4).map(|point| START + point));
+    write(&opened, "other", [START + HOUR]);
+    settle(&setup, &opened);
+    assert!(calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(minutes(&opened, ""), [(START, [1.0, 1.0, 2.0, 2.0])]);
+    engine.lock().unwrap().take();
+}
+
+#[test]
+fn a_restart_goes_on_where_the_rollup_was() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", (0..8).map(|point| START + point * MINUTE));
+    settle(&setup, &engine);
+    let before = (minutes(&engine, ""), status(&engine).rollup);
+    assert_eq!(before.0.len(), 7);
+    let written = engine.metrics().rollup_points.get();
+    assert!(written >= 8 * 4);
+    drop(engine);
+    let engine = setup.open(directory.path());
+    roll(&engine);
+    assert_eq!((minutes(&engine, ""), status(&engine).rollup), before);
+    assert_eq!(engine.metrics().rollup_points.get(), 0);
+}
+
+#[test]
+fn a_restored_backup_goes_on_with_its_rollups() {
+    let (directory, backups, restored) =
+        (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", (0..8).map(|point| START + point * MINUTE));
+    settle(&setup, &engine);
+    let values = minutes(&engine, "");
+    engine.back_up(backups.path(), Some("now")).unwrap();
+    drop(engine);
+    let target = restored.path().join("data");
+    crate::restore(
+        &backups.path().join("now"),
+        &target,
+        RestoreOptions::default(),
+    )
+    .unwrap();
+    let engine = setup.open(&target);
+    roll(&engine);
+    assert_eq!(minutes(&engine, ""), values);
+    write(&engine, "cpu", [START + 20 * MINUTE, START + 21 * MINUTE]);
+    // Periods after the clock could still get points.
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, "").len(), values.len() + 2);
+}
+
+/// What a crash at some stage would leave.
+struct Image {
+    stage: Stage,
+    directory: TempDir,
+}
+
+#[test]
+fn a_crash_at_any_step_leads_to_the_same_values() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let call = {
+        let (images, path) = (Arc::clone(&images), directory.path().to_owned());
+        move |stage| {
+            if matches!(stage, Stage::RollupWritten | Stage::RollupRecorded) {
+                let directory = copy_files(&path);
+                images.lock().unwrap().push(Image { stage, directory });
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    for round in 0..4 {
+        // So that the points of each round are in the past.
+        setup.clock.advance(HOUR);
+        let points = (0..6).map(|point| START + round * HOUR + point * MINUTE / 2);
+        write(&engine, "cpu", points);
+        // A point that changes an earlier period.
+        write_values(&engine, "cpu", [(START + round * 7, 5.0)]);
+        if round == 2 {
+            delete(&engine, (START + MINUTE / 2, START + HOUR)).unwrap();
+        }
+        settle(&setup, &engine);
+    }
+    write(&engine, "other", [START + DAY]);
+    settle(&setup, &engine);
+    let points = |engine: &Engine| values(engine, "cpu");
+    drop(engine);
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    assert!(
+        images
+            .iter()
+            .any(|image| image.stage == Stage::RollupRecorded)
+    );
+    assert!(images.len() >= 8);
+    for Image { stage, directory } in images {
+        let engine = setup.open(directory.path());
+        write(&engine, "other", [START + 2 * DAY]);
+        settle(&setup, &engine);
+        let expected = summarize(&points(&engine), MINUTE);
+        assert_eq!(minutes(&engine, ""), expected, "after {stage:?}");
+    }
+}
+
+fn copy_files(from: &Path) -> TempDir {
+    let copy = copy_at_one_moment(from);
+    // The reserve is only there for a disk that gets full.
+    let _ = fs::remove_file(copy.path().join("RESERVE"));
+    copy
+}
+
+/// Returns what a rollup must have for some points.
+fn summarize(points: &[(i64, f64)], width: i64) -> Vec<(i64, [f64; 4])> {
+    let mut periods = BTreeMap::<i64, Vec<f64>>::new();
+    for (time, value) in points {
+        let start = time - time.rem_euclid(width);
+        periods.entry(start).or_default().push(*value);
+    }
+    let summary = |values: Vec<f64>| {
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let count = f64::from(u32::try_from(values.len()).unwrap());
+        [min, max, values.iter().sum(), count]
+    };
+    let periods = periods.into_iter();
+    periods
+        .map(|(start, values)| (start, summary(values)))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    /// Points of a series that are some milliseconds old, with a small number as their value.
+    Write(u8, Vec<(i64, u8)>),
+    /// From and to so many milliseconds ago. Some of it can have expired.
+    Delete(Option<u8>, i64, i64),
+    Advance(i64),
+    Settle,
+    Reopen,
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let age = || 0..3 * HOUR;
+    let points = vec((age(), any::<u8>()), 1..6);
+    let step = prop_oneof![
+        8 => (0_u8..3, points).prop_map(|(series, points)| Step::Write(series, points)),
+        2 => (prop::option::of(0_u8..3), 0..9 * HOUR, 0..4 * HOUR)
+            .prop_map(|(series, end, length)| Step::Delete(series, end + length, end)),
+        2 => select(vec![MINUTE, 20 * MINUTE, 2 * HOUR]).prop_map(Step::Advance),
+        3 => Just(Step::Settle),
+        1 => Just(Step::Reopen),
+    ];
+    vec(step, 1..40)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The model keeps every point forever. A period must have the values that they give, also long after they have
+    /// expired in the database.
+    #[test]
+    fn agrees_with_a_model(steps in steps(), width in select(vec![MINUTE, 7 * MINUTE, HOUR])) {
+        let directory = tempdir().unwrap();
+        let setup = Setup { retention: "3h", ..Setup::default() };
+        let mut engine = setup.open(directory.path());
+        let rule = Rollup { name: "r".into(), ..rollup("cpu", width) };
+        engine.set_rollup(rule).unwrap();
+        let series = |index: u8| format!(r#"cpu{{n="{index}"}}"#);
+        let mut model = vec![BTreeMap::<i64, f64>::new(); 3];
+        for step in steps.into_iter().chain([Step::Settle]) {
+            let now = setup.clock.now().wall;
+            match step {
+                Step::Write(index, points) => {
+                    let points = points.iter().map(|&(age, value)| (now - age, f64::from(value)));
+                    let points: Vec<_> = points.collect();
+                    write_values(&engine, &series(index), points.clone());
+                    model[usize::from(index)].extend(points);
+                }
+                Step::Delete(index, from, to) => {
+                    let delete = |(start, end)| match index {
+                        Some(index) => engine.delete_series(key(&series(index)), start, end),
+                        None => engine.delete_matching(key_selector("cpu"), start, end),
+                    };
+                    let mut range = (now - from, now - to);
+                    match delete(range) {
+                        Err(EngineError::RollupFrozen { range: suggested, .. }) => {
+                            // Only for periods that aren't entirely within the limit.
+                            prop_assert!(now - from < now - 3 * HOUR);
+                            range = suggested.unwrap();
+                            prop_assert!(range.0 <= now - from && range.1 >= now - to);
+                            delete(range).unwrap();
+                        }
+                        result => result.unwrap(),
+                    }
+                    for (number, points) in (0_u8..).zip(&mut model) {
+                        if index.is_none_or(|index| index == number) {
+                            points.retain(|time, _| !(range.0..=range.1).contains(time));
+                        }
+                    }
+                }
+                Step::Advance(millis) => setup.clock.advance(millis),
+                Step::Reopen => {
+                    drop(engine);
+                    engine = setup.open(directory.path());
+                }
+                Step::Settle => {
+                    // So that every earlier period is over.
+                    write(&engine, "other", [now]);
+                    // A late point corrects its period in the next round, which can be a period later.
+                    setup.clock.advance(width);
+                    settle(&setup, &engine);
+                    prop_assert_eq!(engine.status().rollup_failure, None);
+                    let last = now - now.rem_euclid(width);
+                    for (index, points) in (0_u8..).zip(&model) {
+                        let points: Vec<_> = points.iter().map(|(time, value)| (*time, *value)).collect();
+                        let expected = summarize(&points, width);
+                        let expected: Vec<_> = expected.into_iter().filter(|period| period.0 < last).collect();
+                        for (position, function) in ["min", "max", "sum", "count"].iter().enumerate() {
+                            let found = values(&engine, &format!(r#"r:{function}{{n="{index}"}}"#));
+                            let found: Vec<_> = found.into_iter().filter(|value| value.0 < last).collect();
+                            let expected: Vec<_> = expected
+                                .iter()
+                                .map(|(start, values)| (*start, values[position]))
+                                .collect();
+                            prop_assert_eq!(&found, &expected, "{} of {}", function, index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn merges_keep_segments_apart_that_a_rollup_has_not_done() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let call = failing_at(Stage::RollupWritten, &is_failing);
+    let engine = setup.open_with(directory.path(), call);
+    let write_segments = |from: i64, count: i64| {
+        for segment in from..from + count {
+            write(
+                &engine,
+                "cpu",
+                (0..4).map(|point| START + (segment * 4 + point) * MINUTE),
+            );
+        }
+        let_it_run(&engine);
+    };
+    let count = i64::try_from(FAN_OUT).unwrap() - 1;
+    write_segments(0, count);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    is_failing.store(false, Ordering::SeqCst);
+    settle(&setup, &engine);
+    let done = |engine: &Engine| engine.shared.lock_files().store.rollups()[0].done_segments;
+    assert!(done(&engine) > 0);
+    write_segments(count, 3 * count);
+    settle(&setup, &engine);
+    write(&engine, "other", [START + DAY]);
+    // Periods after the clock could still get points.
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    let (done, live) = (done(&engine), engine.disk_segment_count());
+    // Those with only values, or other points, wait for more before the manifest records them.
+    assert!(
+        live as u64 - done < SEGMENTS_PER_ROUND as u64,
+        "{done} of {live}"
+    );
+    assert!(live < usize::try_from(4 * count).unwrap(), "{live}");
+    let points = usize::try_from(16 * count).unwrap();
+    assert_eq!(read(&engine, "cpu").len(), points);
+    assert_eq!(minutes(&engine, "").len(), points);
+}
+
+#[test]
+fn nothing_is_shown_before_all_points_are_in_a_new_rollup() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let call = failing_at(Stage::RollupWritten, &is_failing);
+    let engine = setup.open_with(directory.path(), call);
+    for segment in 0..12 {
+        write(
+            &engine,
+            "cpu",
+            (0..4).map(|point| START + (segment * 4 + point) * MINUTE),
+        );
+    }
+    let_it_run(&engine);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    wait_until("the first values", || {
+        engine.metrics().rollup_points.get() > 0
+    });
+    assert!(minutes(&engine, "").is_empty());
+    assert_eq!(status(&engine).complete, None);
+    is_failing.store(false, Ordering::SeqCst);
+    // Periods after the clock could still get points.
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, "").len(), 47);
+}
+
+#[test]
+fn a_damaged_block_leaves_out_only_the_periods_that_need_it() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    // The damaged block spans two minutes, so its values have to be read. The first minute also has points in the
+    // other segment.
+    write(
+        &engine,
+        "cpu",
+        [START, START + 1, START + MINUTE, START + MINUTE + 1],
+    );
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    write(
+        &engine,
+        "cpu",
+        [
+            START + 2,
+            START + 3,
+            START + 5 * MINUTE,
+            START + 5 * MINUTE + 1,
+        ],
+    );
+    wait_until("two segments", || engine.disk_segment_count() == 2);
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    crate::checkpoint::tests::damage_block(&path, 0);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    // So that the last minute is over.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    // The first two minutes would miss points, whether a query fails on the block or leaves it out and says so.
+    assert_eq!(
+        minutes(&engine, ""),
+        [(START + 5 * MINUTE, [1.0, 1.0, 2.0, 2.0])]
+    );
+    assert!(engine.metrics().rollup_skipped_periods.get() >= 2);
+    assert_eq!(engine.status().rollup_failure, None);
+}
+
+#[test]
+fn markers_dont_count() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    let end = f64::from_bits(STALE_MARKER);
+    write_values(
+        &engine,
+        "cpu",
+        [
+            (START, 2.0),
+            (START + MINUTE, 3.0),
+            (START + MINUTE + 1, end),
+            (START + 2 * MINUTE, end),
+            (START + 3 * MINUTE, 4.0),
+        ],
+    );
+    // So that the last minute is over.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    let before = minutes(&engine, "");
+    assert_eq!(
+        before,
+        [
+            (START, [2.0, 2.0, 2.0, 1.0]),
+            (START + MINUTE, [3.0, 3.0, 3.0, 1.0]),
+            (START + 3 * MINUTE, [4.0, 4.0, 4.0, 1.0]),
+        ]
+    );
+
+    // A marker replaces the only point of the first minute, which then has no value anymore.
+    write_values(&engine, "cpu", [(START, end)]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, ""), before[1..]);
+}

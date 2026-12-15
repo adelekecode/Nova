@@ -16,7 +16,7 @@ const OWNER: &str = "the-password-of-the-owner";
 const ALL: [Right; 3] = [Right::Read, Right::Write, Right::Admin];
 
 /// Commands in Nova's own protocol, with the right that each needs.
-const COMMANDS: [(&str, Option<Right>); 20] = [
+const COMMANDS: [(&str, Option<Right>); 23] = [
     ("PING", None),
     ("RANGE cpu 0 9", Some(Right::Read)),
     ("QUERY cpu 0 9", Some(Right::Read)),
@@ -37,6 +37,9 @@ const COMMANDS: [(&str, Option<Right>); 20] = [
     ("DELETE MATCHING cpu ALL", Some(Right::Admin)),
     ("BACKUP START", Some(Right::Admin)),
     ("BACKUP STATUS", Some(Right::Admin)),
+    ("ROLLUP", Some(Right::Read)),
+    ("ROLLUP SET cpu EVERY 1h", Some(Right::Admin)),
+    ("ROLLUP REMOVE cpu:1h", Some(Right::Admin)),
 ];
 
 /// Those that only clients of Redis have.

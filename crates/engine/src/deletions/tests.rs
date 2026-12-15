@@ -60,11 +60,13 @@ fn deletion(text: &str, start: i64, end: i64) -> Deletion {
         start,
         end,
         target: target(text),
+        values: Vec::new(),
+        of_values: Vec::new(),
     }
 }
 
 fn list(deletions: Vec<Deletion>) -> Deletions {
-    let add = |list: Deletions, deletion| list.with(deletion);
+    let add = |list: Deletions, deletion| list.with(deletion).unwrap();
     deletions.into_iter().fold(Deletions::default(), add)
 }
 
@@ -93,8 +95,8 @@ fn deletions_are_found_by_series_and_by_selector() {
     assert!(starts("disk").is_empty());
 
     // Only what a later version added.
-    let mut more = all.with(deletion("cpu", 6, 6));
-    more = more.with(deletion("mem", 7, 7));
+    let mut more = all.with(deletion("cpu", 6, 6)).unwrap();
+    more = more.with(deletion("mem", 7, 7)).unwrap();
     let since = |series: &str| {
         let mut found = Vec::new();
         more.add_since(&all, &key(series), &mut found);
@@ -104,7 +106,7 @@ fn deletions_are_found_by_series_and_by_selector() {
     assert!(since("disk").is_empty());
     // Numbers are not used again for others.
     let more = more.without(&HashSet::from([6, 7]));
-    assert_eq!(more.with(deletion("cpu", 8, 8)).last_id, 8);
+    assert_eq!(more.with(deletion("cpu", 8, 8)).unwrap().last_id, 8);
 }
 
 #[test]
@@ -1377,6 +1379,7 @@ fn a_database_is_not_opened_without_its_deletions() {
         start: 0,
         end: 0,
         target: nova_storage::StoredTarget::Series("cpu".into()),
+        rollups: Vec::new(),
     });
     nova_storage::store_deletions(directory.path(), &later).unwrap();
     // The log of the deletion is missing. The start notes that, and new writes go to a later one.

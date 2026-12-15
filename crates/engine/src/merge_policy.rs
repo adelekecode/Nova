@@ -1,6 +1,6 @@
 //! Chooses which segments on disk to merge.
 
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// How many segments are merged into one. More would mean that points are rewritten less often, but
 /// also that reads have more segments to look at.
@@ -72,13 +72,74 @@ pub fn next_relief(sizes: &[u64], freed: &[usize], least: usize) -> Option<Range
     best.map(|(range, ..)| range)
 }
 
+/// Sizes of segments with places between them that no merge can cross.
+pub struct Divided {
+    /// Something that is never merged stands for each place.
+    pub sizes: Vec<u64>,
+    /// For each of these, the position of the segment, or `None`.
+    positions: Vec<Option<usize>>,
+}
+
+impl Divided {
+    /// Divides a list before each of some positions.
+    pub fn new(sizes: &[u64], places: &BTreeSet<usize>) -> Self {
+        let mut divided = Self {
+            sizes: Vec::with_capacity(sizes.len() + places.len()),
+            positions: Vec::with_capacity(sizes.len() + places.len()),
+        };
+        for (position, &size) in sizes.iter().enumerate() {
+            if places.contains(&position) {
+                divided.sizes.push(FINISHED_BYTES);
+                divided.positions.push(None);
+            }
+            divided.sizes.push(size);
+            divided.positions.push(Some(position));
+        }
+        divided
+    }
+
+    /// Returns the positions of the segments on both sides of each place between sizes, unless it is one that no merge
+    /// can cross.
+    pub fn neighbors(&self) -> impl Iterator<Item = Option<(usize, usize)>> {
+        self.positions.windows(2).map(|pair| pair[0].zip(pair[1]))
+    }
+
+    /// Returns the positions of the segments that some sizes belong to.
+    pub fn segments(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let first = self.positions[range.start]?;
+        Some(first..first + range.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::{FAN_OUT, FINISHED_BYTES, next_merge, next_relief};
+    use std::collections::BTreeSet;
+
+    use super::{Divided, FAN_OUT, FINISHED_BYTES, next_merge, next_relief};
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn no_merge_crosses_a_division() {
+        let sizes = [MIB; 2 * FAN_OUT];
+        assert_eq!(next_merge(&sizes), Some(0..FAN_OUT));
+        let divided = |places: &[usize]| {
+            let divided = Divided::new(&sizes, &places.iter().copied().collect::<BTreeSet<_>>());
+            let merge = next_merge(&divided.sizes);
+            let relief = next_relief(&divided.sizes, &vec![1; divided.sizes.len()], 1);
+            let segments = |range: Option<_>| range.and_then(|range| divided.segments(&range));
+            (segments(merge), segments(relief))
+        };
+        assert_eq!(divided(&[]).0, Some(0..FAN_OUT));
+        assert_eq!(divided(&[1]).0, Some(1..1 + FAN_OUT));
+        assert_eq!(divided(&[FAN_OUT]).0, Some(FAN_OUT..2 * FAN_OUT));
+        assert_eq!(divided(&[FAN_OUT - 1, 2 * FAN_OUT - 2]).0, None);
+        let each: Vec<_> = (0..sizes.len()).collect();
+        assert_eq!(divided(&each), (None, None));
+        assert_eq!(divided(&each[2..]).1, Some(0..2));
+    }
 
     /// Merges until nothing is left to do. Returns how many bytes that wrote.
     fn merge_all(sizes: &mut Vec<u64>) -> u64 {

@@ -6,11 +6,12 @@ use nova_types::{Point, SeriesKey, is_stale_marker};
 
 use crate::{
     Aggregation, Cancellation, Clock, Explain, Incomplete, Limits, Operation, Query, QueryError,
-    Source,
-    aggregate::{Partial, Summary},
+    Selection, Source, Summaries, TimeRange,
+    aggregate::{Needs, Partial, Summary},
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
+    summarize::{summarize, whole_periods},
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
@@ -128,6 +129,26 @@ impl<'a> Execution<'a> {
     pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
         run(query, source, self.limits, self.budget)
     }
+
+    /// Computes every function that can be combined, for whole periods of `width` milliseconds and in one
+    /// pass over the points.
+    ///
+    /// This covers every period that has a timestamp in `touched`, and each from its start to its end. So no
+    /// result is ever about only a part of a period. Periods without points don't appear.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the width isn't positive, and otherwise the same errors as [`execute`].
+    pub fn summarize<S: Source>(
+        self,
+        selection: impl Into<Selection>,
+        touched: TimeRange,
+        width: i64,
+        source: &S,
+    ) -> Result<Summaries, QueryError> {
+        let query = whole_periods(selection.into(), touched, width)?;
+        summarize(&query, source, self.limits, self.budget)
+    }
 }
 
 /// Runs a query to completion on the current thread.
@@ -152,6 +173,29 @@ fn run<S: Source>(
     limits: &Limits,
     mut budget: Budget,
 ) -> Result<QueryResult, QueryError> {
+    let found = find(query, source, limits, &mut budget)?;
+    let series = match query.operation() {
+        Operation::Points | Operation::First(_) | Operation::Last(_) => {
+            select(query, source, &found, &mut budget)?
+        }
+        Operation::Aggregate(aggregation) => {
+            aggregate(query, aggregation, source, &found, &mut budget)?
+        }
+    };
+    Ok(QueryResult {
+        series,
+        explain: budget.explain,
+        incomplete: budget.incomplete,
+    })
+}
+
+/// Finds the series to read, in ascending order of their keys.
+pub fn find<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<(SeriesKey, S::Series)>, QueryError> {
     budget.check()?;
     // One more than allowed shows that there are too many.
     let mut found = source.find_series(query.selection(), limits.max_series.saturating_add(1))?;
@@ -169,20 +213,7 @@ fn run<S: Source>(
             problem: "series is listed more than once",
         });
     }
-
-    let series = match query.operation() {
-        Operation::Points | Operation::First(_) | Operation::Last(_) => {
-            select(query, source, &found, &mut budget)?
-        }
-        Operation::Aggregate(aggregation) => {
-            aggregate(query, aggregation, source, &found, &mut budget)?
-        }
-    };
-    Ok(QueryResult {
-        series,
-        explain: budget.explain,
-        incomplete: budget.incomplete,
-    })
+    Ok(found)
 }
 
 /// Returns the points of each series, or only the first or last ones.
@@ -270,40 +301,8 @@ fn aggregate<S: Source>(
                 group.insert(BTreeMap::new())
             }
         };
-        let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
-        let mut buckets = Buckets {
-            query,
-            aggregation,
-            current: None,
-            rows,
-        };
-        while let Some(run) = merge.next_run(budget)? {
-            match run {
-                Run::Statistics {
-                    first_timestamp,
-                    count,
-                    statistics,
-                } => {
-                    // A chunk that only says that the series ended has no bucket.
-                    if statistics.ends == Some(count) {
-                        continue;
-                    }
-                    let (_, partial) = buckets.enter(first_timestamp, budget)?;
-                    partial.add_statistics(count, &statistics)?;
-                }
-                Run::Points(mut timestamps, mut values) => {
-                    // The notes that the series ended aren't measurements. They are rare, so the points between them
-                    // are added at once.
-                    while let Some(end) = values.iter().position(|value| is_stale_marker(*value)) {
-                        buckets.add_points(&timestamps[..end], &values[..end], budget)?;
-                        (timestamps, values) = (&timestamps[end + 1..], &values[end + 1..]);
-                    }
-                    buckets.add_points(timestamps, values, budget)?;
-                }
-            }
-        }
-        buckets.finish(budget)?;
-        merge.close(budget);
+        let needs = Needs::of(aggregation.function);
+        add_series(query, aggregation, needs, source, series, rows, budget)?;
     }
 
     Ok(groups
@@ -319,10 +318,60 @@ fn aggregate<S: Source>(
         .collect())
 }
 
+/// Aggregates one series by bucket, and adds the results to the rows of its group. Only what `needs` asks
+/// for, and the count, are correct in them.
+pub fn add_series<S: Source>(
+    query: &Query,
+    aggregation: &Aggregation,
+    needs: Needs,
+    source: &S,
+    series: &(SeriesKey, S::Series),
+    rows: &mut BTreeMap<i64, Summary>,
+    budget: &mut Budget,
+) -> Result<(), QueryError> {
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
+    let mut buckets = Buckets {
+        query,
+        aggregation,
+        needs,
+        current: None,
+        rows,
+    };
+    while let Some(run) = merge.next_run(budget)? {
+        match run {
+            Run::Statistics {
+                first_timestamp,
+                count,
+                statistics,
+            } => {
+                // A chunk that only says that the series ended has no bucket.
+                if statistics.ends == Some(count) {
+                    continue;
+                }
+                let (_, partial) = buckets.enter(first_timestamp, budget)?;
+                partial.add_statistics(count, &statistics)?;
+            }
+            Run::Points(mut timestamps, mut values) => {
+                // The notes that the series ended aren't measurements. They are rare, so the points between them
+                // are added at once.
+                while let Some(end) = values.iter().position(|value| is_stale_marker(*value)) {
+                    buckets.add_points(&timestamps[..end], &values[..end], budget)?;
+                    (timestamps, values) = (&timestamps[end + 1..], &values[end + 1..]);
+                }
+                buckets.add_points(timestamps, values, budget)?;
+            }
+        }
+    }
+    buckets.finish(budget)?;
+    merge.close(budget);
+    Ok(())
+}
+
 /// The buckets of one series, one after the other.
 struct Buckets<'a> {
     query: &'a Query,
     aggregation: &'a Aggregation,
+    needs: Needs,
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
@@ -343,7 +392,7 @@ impl Buckets<'_> {
         let (width, range) = (self.aggregation.bucket_width, self.query.range());
         Ok(self.current.get_or_insert_with(|| {
             let bucket = Bucket::containing(timestamp, width, range);
-            (bucket, Partial::new(self.aggregation.function))
+            (bucket, Partial::new(self.aggregation.function, self.needs))
         }))
     }
 
@@ -408,7 +457,7 @@ fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
 }
 
 /// Estimates the memory a key takes.
-fn key_bytes(key: &SeriesKey) -> u64 {
+pub fn key_bytes(key: &SeriesKey) -> u64 {
     let labels: usize = key
         .labels
         .iter()

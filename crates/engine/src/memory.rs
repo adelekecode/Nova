@@ -156,6 +156,9 @@ pub struct Sealed {
     pub next_log: Option<u64>,
     /// When it was sealed.
     pub since: Instant,
+    /// Every point that arrived before this time is in this segment or an earlier one. Not set if the points are from a
+    /// log that was replayed.
+    pub closed: Option<i64>,
 }
 
 /// A live segment that can't be read.
@@ -512,8 +515,8 @@ impl Memory {
         self.active.points > 0 && self.active.bytes() >= self.limits.total_bytes / 8
     }
 
-    /// Seals the active segment, even if it is empty. See [`Sealed::next_log`].
-    pub fn seal(&mut self, next_log: Option<u64>) {
+    /// Seals the active segment, even if it is empty. See [`Sealed::next_log`] and [`Sealed::closed`].
+    pub fn seal(&mut self, next_log: Option<u64>, closed: Option<i64>) {
         let next = Segment {
             log: next_log.unwrap_or(self.active.log),
             ..Segment::default()
@@ -524,7 +527,14 @@ impl Memory {
             segment: Arc::new(segment),
             next_log,
             since: Instant::now(),
+            closed,
         });
+    }
+
+    /// Returns whether one of some series has points that aren't on disk yet.
+    pub fn has_points(&self, series: &[SeriesId]) -> bool {
+        let mut segments = self.segments().filter(|segment| !segment.is_empty());
+        segments.any(|segment| series.iter().any(|id| segment.series.contains_key(id)))
     }
 
     /// Returns the sealed segments, oldest first.
@@ -912,7 +922,7 @@ mod tests {
     fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
         memory.insert([(id, Point::new(timestamp, value))]);
         if memory.is_full() {
-            memory.seal(None);
+            memory.seal(None, None);
         }
     }
 
@@ -1090,7 +1100,7 @@ mod tests {
         for id in 0..100 {
             insert(&mut memory, SeriesId(id), 0, 1.0);
         }
-        memory.seal(None);
+        memory.seal(None, None);
         let with_points = memory.counted_bytes();
         // A query holds the sealed segment while it is moved to disk.
         let read = memory.sealed();
@@ -1102,7 +1112,7 @@ mod tests {
 
         // Without a query, it leaves at once.
         insert(&mut memory, SeriesId(0), 1, 1.0);
-        memory.seal(None);
+        memory.seal(None, None);
         memory.release_oldest(None);
         assert_eq!(memory.counted_bytes(), memory.bytes());
     }

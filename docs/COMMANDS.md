@@ -191,6 +191,58 @@ them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's set
 RETENTION forever 2 cpu.usage 30d cpu.usage{env="test"} 12h
 ```
 
+## Rollups
+
+A rollup keeps a value per period, such as the largest one each minute, for longer than the points themselves. This
+keeps points for a week, a value per minute for a year, and a value per hour forever:
+
+```text
+ROLLUP SET cpu EVERY 1m KEEP 1y
+ROLLUP SET cpu EVERY 1h
+RETENTION SET cpu 7d
+ROLLUP REMOVE cpu:1h
+```
+
+`ROLLUP SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]` takes the options in any order:
+
+- **The width** is from `1s` to `31d`, with the unit `s`, `m`, `h`, `d`, or `w`. Periods are aligned to timestamp zero,
+  like the buckets of [queries](#queries).
+- **The functions** are `MIN`, `MAX`, `SUM`, and `COUNT`, such as `OF MAX,COUNT`. All four are kept if none are given.
+  An average is the sum divided by the count.
+- **The limit** is how long the values are kept, `forever` if it isn't given. Neither the default limit nor a rule
+  of [`RETENTION`](#retention) applies to them. **Who has to delete data after some time needs `KEEP`.**
+- **The name** is the metric and the width if it isn't given, such as `cpu:1m`.
+
+The values are ordinary series, which queries read like all others. Their metric is the name and the function, and
+they have the labels of the series they come from: `cpu:1m:max{host="web-01"}`. The timestamp is the start of the
+period. Only Nova writes them: `WRITE`, `DELETE`, and `RETENTION SET` for them are refused with `ROLLUP_OUTPUT`.
+
+A new rollup also covers the points that exist already. Until it has caught up, its values are hidden. Points wait
+for every rollup that selects them before they are deleted, so a rollup that falls behind keeps them on disk for
+longer. With the same name, `ROLLUP SET` can only change the limit. `ROLLUP REMOVE` keeps the values: they become
+ordinary series, and rules of `RETENTION` with their limit are added for them.
+
+Each function is a series of its own, and counts towards the limits of the index. With all four, a rollup turns
+1,000 series into 5,000, so `ROLLUP SET` refuses one whose values wouldn't fit with the code of the limit. A period
+should have at least about 30 points, or a rollup saves little.
+
+| Refused | Code |
+| --- | --- |
+| There are series already with the name, or the name and a function | `ROLLUP_NAME` |
+| The selector is for the values of another rollup, or the width is out of range | `INVALID_ROLLUP` |
+| A rollup has the name, and differs in more than the limit | `ROLLUP_EXISTS` |
+| More than 100 rollups, or more than 100 regular expressions in all rules | `RULE_LIMIT` |
+| `ROLLUP REMOVE` for a name that no rollup has | `UNKNOWN_ROLLUP` |
+| `DELETE` of part of a period whose points are partly gone already | `ROLLUP_FROZEN`, with a range that works |
+
+`ROLLUP` answers with the number of rollups and, for each, its name, selector, width, functions, limit, the time
+before which every point is in it, the time before which its values can't change anymore, and how many segments
+still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days:
+
+```text
+ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0
+```
+
 ## Deleting points
 
 `DELETE` removes points for good. **It can't be undone**, so look at them with the same series and range first:
@@ -358,6 +410,9 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_OPERATION`, `INVALID_LAST`, `INVALID_BUCKET`, `INVALID_GROUPING` | What a query should compute is malformed |
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
+| `INVALID_ROLLUP`, `ROLLUP_NAME`, `ROLLUP_EXISTS`, `UNKNOWN_ROLLUP` | A [rollup](#rollups) can't be added or removed like this |
+| `ROLLUP_OUTPUT` | Only Nova writes the values of a [rollup](#rollups); nothing was changed |
+| `ROLLUP_FROZEN` | A deletion would split a period of a [rollup](#rollups) whose points are partly gone already |
 | `DELETION_LIMIT` | Too many deletions wait for their points to be removed, or points can't be moved to disk, for example because it is failing; nothing was deleted |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |

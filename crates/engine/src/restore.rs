@@ -25,6 +25,7 @@ use crate::{
     files::{Bytes, at},
     is_hidden, lock_directory, logs,
     retention::{Cutoffs, SharedRules},
+    rollups::{Frozen, Needs},
     system_time,
 };
 
@@ -83,6 +84,8 @@ pub enum AppliedLimit {
     Rule(Selector),
     /// The limit that the series itself was given. All of these series count together.
     Series,
+    /// The limit of the rollup with this name, whose values these are.
+    Rollup(String),
 }
 
 /// Why a backup can't be restored.
@@ -319,6 +322,7 @@ impl<'a> Restore<'a> {
             newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
         }
         let cutoffs = Cutoffs::new(rules.get(), now.min(newest));
+        let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions);
         Ok(Self {
             backup,
             checked,
@@ -327,7 +331,7 @@ impl<'a> Restore<'a> {
             deletions,
             rules,
             keep: Keep {
-                cutoffs: (!keep_expired).then(|| cutoffs.clone()),
+                cutoffs: (!keep_expired).then(|| cutoffs.clone().with_needs(needs)),
                 older: Vec::new(),
             },
             cutoffs,
@@ -380,14 +384,15 @@ impl<'a> Restore<'a> {
     }
 
     /// Returns whether a segment has expired points that can go.
-    fn has_points_to_leave_out(&self, segment: &DiskSegment) -> bool {
+    fn has_points_to_leave_out(&self, segment: &Arc<DiskSegment>) -> bool {
         // Most segments are too new.
         let latest = self.cutoffs.latest();
         self.keep.cutoffs.is_some()
             && segment.span().is_some_and(|(first, _)| first < latest)
             && segment.series().any(|series| {
                 let first = series.blocks(i64::MIN, i64::MAX).next();
-                first.is_some_and(|block| block.stats().start < self.keep.from(series.key()))
+                let from = self.keep.from(series.key(), std::slice::from_ref(segment));
+                first.is_some_and(|block| block.stats().start < from)
             })
     }
 
@@ -403,6 +408,14 @@ impl<'a> Restore<'a> {
         while merge.step(|key| self.keep.points(key, inputs, &self.deletions))? {}
         let (expired, deleted) = (merge.expired(), merge.deleted());
         let rewritten = merge.finish()?;
+        if expired > 0 {
+            let mut frozen = Frozen::default();
+            let from = |key: &SeriesKey| self.keep.from(key, inputs);
+            frozen.add(self.cutoffs.rollups(), segment, from);
+            for (number, frozen) in frozen.iter() {
+                self.writer.freeze_rollup(number, frozen);
+            }
+        }
         if let Some(segment) = &rewritten {
             self.writer.add(segment)?;
         }

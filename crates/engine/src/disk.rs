@@ -241,6 +241,13 @@ impl DiskWatch {
         (minimum.is_reached || free < minimum.bytes).then_some(free)
     }
 
+    /// Returns how many bytes are left if they are too few for values that points wait for before they can expire. They
+    /// may use half of the space below the limit.
+    pub fn shortage_for_values(&self) -> Option<u64> {
+        let (free, minimum) = self.free()?;
+        (free < minimum.bytes / 2).then_some(free)
+    }
+
     /// Returns whether a file of some size can be written without reaching the limit. If it replaces a larger one,
     /// it may use half of the space below the limit. Otherwise deleted points could never make room for writes again.
     pub fn has_room_for(&self, bytes: u64, frees_space: bool) -> bool {

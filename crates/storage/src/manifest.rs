@@ -8,7 +8,9 @@ use std::{
 use crate::{
     StorageError, copies, deletions, descriptions,
     format::{self, ByteReader, HEADER_BYTES},
-    gaps, rules,
+    gaps,
+    rollups::RollupProgress,
+    rules,
 };
 
 pub const FILE_NAME: &str = "MANIFEST";
@@ -17,10 +19,14 @@ const VERSION: u32 = 1;
 /// Starts with the files that the database needs. Builds that only know the first version would show deleted points, or
 /// delete some too early, so they must not open it.
 const VERSION_WITH_REQUIRED_FILES: u32 = 2;
+/// Ends with how far each rollup is. Other builds would delete points that a rollup still needs.
+const VERSION_WITH_ROLLUPS: u32 = 3;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
-/// Length of the longest manifest that lists no segments.
-const FIXED_BYTES: usize = HEADER_BYTES + 24;
+/// Most rollups, for the same reason.
+const MAX_ROLLUPS: usize = 1 << 12;
+/// Length of the longest manifest.
+const MAX_BYTES: usize = HEADER_BYTES + 32 + MAX_SEGMENTS * 8 + MAX_ROLLUPS * RollupProgress::BYTES;
 
 /// Files next to the segments without which a database must not be opened, because it would show or delete
 /// the wrong points.
@@ -98,6 +104,8 @@ pub struct Manifest {
     pub segments: Vec<u64>,
     /// The files that must exist.
     pub required: RequiredFiles,
+    /// How far each rollup is, in the order of their numbers. If there are any, the file of rules is required.
+    pub rollups: Vec<RollupProgress>,
 }
 
 impl Manifest {
@@ -113,21 +121,57 @@ impl Manifest {
         if self.segments.len() > MAX_SEGMENTS {
             return Err(StorageError::InvalidInput("too many live segments"));
         }
+        self.check_rollups().map_err(StorageError::InvalidInput)?;
         copies::publish(&path(directory), &self.encode())
     }
 
+    /// Returns what is wrong with the list of rollups.
+    fn check_rollups(&self) -> Result<(), &'static str> {
+        if self.rollups.is_empty() {
+            return Ok(());
+        }
+        let live = self.segments.len() as u64;
+        if self.rollups.len() > MAX_ROLLUPS {
+            Err("too many rollups")
+        } else if !self.required.contains(RequiredFiles::RULES) {
+            Err("the rules of the rollups aren't required")
+        } else if !self.rollups.is_sorted_by(|a, b| a.number < b.number) {
+            Err("the rollups are out of order")
+        } else if self
+            .rollups
+            .iter()
+            .any(|rollup| rollup.done_segments > live)
+        {
+            Err("a rollup is done with more segments than there are")
+        } else {
+            Ok(())
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
+        let has_rollups = !self.rollups.is_empty();
         let mut bytes = if self.required.is_empty() {
             // Every build can read this.
             format::header(MAGIC, VERSION).to_vec()
         } else {
-            let header = format::header(MAGIC, VERSION_WITH_REQUIRED_FILES);
+            let version = if has_rollups {
+                VERSION_WITH_ROLLUPS
+            } else {
+                VERSION_WITH_REQUIRED_FILES
+            };
+            let header = format::header(MAGIC, version);
             [&header[..], &self.required.0.to_le_bytes()].concat()
         };
         bytes.extend_from_slice(&self.generation.to_le_bytes());
         bytes.extend_from_slice(&self.first_log.to_le_bytes());
+        if has_rollups {
+            bytes.extend_from_slice(&(self.segments.len() as u64).to_le_bytes());
+        }
         for segment in &self.segments {
             bytes.extend_from_slice(&segment.to_le_bytes());
+        }
+        for rollup in &self.rollups {
+            rollup.encode(&mut bytes);
         }
         let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -140,7 +184,7 @@ fn path(directory: &Path) -> PathBuf {
 }
 
 pub(crate) fn read(directory: &Path) -> Result<copies::Copies<Manifest>, StorageError> {
-    let max_bytes = (FIXED_BYTES + MAX_SEGMENTS * 8) as u64;
+    let max_bytes = MAX_BYTES as u64;
     let is_newer = |new: &Manifest, old: &Manifest| new.generation > old.generation;
     copies::read(&path(directory), max_bytes, decode, is_newer)
 }
@@ -150,9 +194,8 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
-    let versions = [VERSION, VERSION_WITH_REQUIRED_FILES];
+    let versions = [VERSION, VERSION_WITH_REQUIRED_FILES, VERSION_WITH_ROLLUPS];
     let version = format::check_header(path, *header, MAGIC, &versions)?;
-    let has_required_files = version == VERSION_WITH_REQUIRED_FILES;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to be a manifest"))?;
@@ -161,7 +204,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
     }
     let mut reader = ByteReader::new(body);
     let mut required = RequiredFiles::default();
-    if has_required_files {
+    if version != VERSION {
         required = RequiredFiles(reader.u32().map_err(damaged)?);
         if required.is_empty() {
             return Err(damaged("no file is required"));
@@ -174,27 +217,39 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
             });
         }
     }
-    let manifest = decode_body(reader).map_err(damaged)?;
-    Ok(Manifest {
+    let manifest = decode_body(reader, version == VERSION_WITH_ROLLUPS).map_err(damaged)?;
+    let manifest = Manifest {
         required,
         ..manifest
-    })
+    };
+    manifest.check_rollups().map_err(damaged)?;
+    Ok(manifest)
 }
 
-fn decode_body(mut reader: ByteReader<'_>) -> Result<Manifest, &'static str> {
+fn decode_body(mut reader: ByteReader<'_>, has_rollups: bool) -> Result<Manifest, &'static str> {
     let mut manifest = Manifest {
         generation: reader.u64()?,
         first_log: reader.u64()?,
         segments: Vec::new(),
-        required: RequiredFiles::default(),
+        ..Manifest::default()
     };
+    let mut left = if has_rollups { reader.u64()? } else { u64::MAX };
     let mut seen = HashSet::new();
-    while !reader.is_empty() {
+    while left > 0 && !reader.is_empty() {
         let segment = reader.u64()?;
         if !seen.insert(segment) {
             return Err("a segment is listed twice");
         }
         manifest.segments.push(segment);
+        left -= 1;
+    }
+    if has_rollups {
+        if reader.is_empty() {
+            return Err("there are no rollups");
+        }
+        while !reader.is_empty() {
+            manifest.rollups.push(RollupProgress::decode(&mut reader)?);
+        }
     }
     Ok(manifest)
 }

@@ -25,6 +25,11 @@ pub(crate) mod forms {
         "RETENTION, RETENTION SET <selector> <limit>, or RETENTION REMOVE <selector>";
     pub const RETENTION_SET: &str = "RETENTION SET <selector> <limit>";
     pub const RETENTION_REMOVE: &str = "RETENTION REMOVE <selector>";
+    pub const ROLLUP: &str = "ROLLUP, ROLLUP SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] \
+         [AS <name>], or ROLLUP REMOVE <name>";
+    pub const ROLLUP_SET: &str =
+        "ROLLUP SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]";
+    pub const ROLLUP_REMOVE: &str = "ROLLUP REMOVE <name>";
     pub const DELETE: &str = "DELETE <series> <start-ms> <end-ms>, or DELETE MATCHING <selector> <start-ms> <end-ms>, \
          with ALL in place of both times to delete all points";
     pub const LIST: &str = "LIST METRICS, LIST LABELS [<selector>], LIST VALUES <label> [<selector>], or \

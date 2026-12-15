@@ -13,7 +13,7 @@ use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
-    Segment, SegmentMerge, SegmentWriter, StorageError,
+    RollupProgress, Segment, SegmentMerge, SegmentWriter, StorageError,
     files::TEMPORARY_SUFFIX,
     index_copy,
     manifest::{Manifest, RequiredFiles},
@@ -41,6 +41,8 @@ pub struct SegmentStore {
     next_number: u64,
     /// What the next manifest needs, besides what this one does.
     required_next: RequiredFiles,
+    /// How far the rollups are. Times can be later than in the manifest, until another change replaces it.
+    rollups: Vec<RollupProgress>,
     /// The last attempt to replace the manifest failed, so the one on disk may be that one.
     is_uncertain: bool,
 }
@@ -150,6 +152,7 @@ impl SegmentStore {
             .collect();
         Ok(Self {
             directory,
+            rollups: manifest.rollups.clone(),
             manifest,
             segments,
             unusable,
@@ -292,7 +295,7 @@ impl SegmentStore {
         if self.manifest.required.contains(files) {
             return Ok(());
         }
-        self.store_manifest(self.manifest.first_log, self.manifest.segments.clone())
+        self.store_again()
     }
 
     /// Does the same as [`SegmentStore::require`], but only once another change replaces the manifest.
@@ -354,7 +357,7 @@ impl SegmentStore {
             }
             numbers.push(number);
         }
-        self.store_manifest(first_log, numbers)?;
+        self.store_manifest(first_log, numbers, self.rollups.clone())?;
         self.segments.extend(segments.iter().cloned());
         self.adopt(segments);
         Ok(())
@@ -381,7 +384,7 @@ impl SegmentStore {
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidInput`] unless the replaced segments are live and follow each
-    /// other, and the new one is not live but from this store. Otherwise returns an error if the
+    /// other, every rollup is done with all or none of them, and the new one is not live but from this store. Otherwise returns an error if the
     /// manifest cannot be written. This store is then unchanged and the call can be repeated, but
     /// after a restart either side might turn out to be live, so every file has to be kept.
     pub fn replace(
@@ -402,7 +405,18 @@ impl SegmentStore {
         if live.contains(&number) {
             return Err(StorageError::InvalidInput("the segment is already live"));
         }
-        live.splice(start..start + numbers.len(), [number]);
+        let range = start..start + numbers.len();
+        let mut rollups = self.rollups.clone();
+        for rollup in &mut rollups {
+            if rollup.done_segments >= range.end as u64 {
+                rollup.done_segments -= numbers.len() as u64 - 1;
+            } else if rollup.done_segments > range.start as u64 {
+                return Err(StorageError::InvalidInput(
+                    "a rollup is done with only some of the replaced segments",
+                ));
+            }
+        }
+        live.splice(range, [number]);
         // Where they are among the segments that can be read. They follow each other there too.
         let first = self
             .segments
@@ -411,7 +425,7 @@ impl SegmentStore {
         let first = first.ok_or(StorageError::InvalidInput(
             "the replaced segments are not live",
         ))?;
-        self.store_manifest(self.manifest.first_log, live)?;
+        self.store_manifest(self.manifest.first_log, live, rollups)?;
         for segment in self
             .segments
             .splice(first..first + numbers.len(), [Arc::clone(merged)])
@@ -439,7 +453,13 @@ impl SegmentStore {
                 "the removed segments are not live or not distinct",
             ));
         }
-        self.store_manifest(self.manifest.first_log, live)?;
+        let mut rollups = self.rollups.clone();
+        for rollup in &mut rollups {
+            let done = self.manifest.segments.iter().zip(0..rollup.done_segments);
+            let removed = done.filter(|(number, _)| numbers.contains(number)).count();
+            rollup.done_segments -= removed as u64;
+        }
+        self.store_manifest(self.manifest.first_log, live, rollups)?;
         let paths: HashSet<_> = removed.iter().map(|segment| segment.path()).collect();
         for segment in self
             .segments
@@ -464,7 +484,7 @@ impl SegmentStore {
             return Err(StorageError::InvalidInput("the segment is live"));
         }
         if self.is_uncertain {
-            self.store_manifest(self.manifest.first_log, self.manifest.segments.clone())?;
+            self.store_again()?;
         }
         if let Some(merged) = merged {
             merged.remove_when_unused();
@@ -472,8 +492,159 @@ impl SegmentStore {
         Ok(())
     }
 
+    /// Returns how far each rollup is, in the order of their numbers.
+    #[must_use]
+    pub fn rollups(&self) -> &[RollupProgress] {
+        &self.rollups
+    }
+
+    /// Returns how far each rollup is among the segments that can be read, as [`SegmentStore::numbers`] lists them.
+    /// [`RollupProgress::done_segments`] then only counts those of them that it is done with.
+    #[must_use]
+    pub fn readable_rollups(&self) -> Vec<RollupProgress> {
+        let mut rollups = self.rollups.clone();
+        for rollup in &mut rollups {
+            rollup.done_segments = self.readable_before(rollup.done_segments) as u64;
+        }
+        rollups
+    }
+
+    /// Returns how many of the first `position` live segments can be read. Those that can't keep their places among
+    /// the live segments, and [`RollupProgress::done_segments`] counts them too.
+    #[must_use]
+    pub fn readable_before(&self, position: u64) -> usize {
+        let live = self.manifest.segments.iter().zip(0..position);
+        live.filter(|(number, _)| !self.is_unusable(**number))
+            .count()
+    }
+
+    /// Returns the segments that can be read and follow the first `position` live segments, up to the first that can't
+    /// be read. A rollup that is done with `position` segments can only be done with these next.
+    #[must_use]
+    pub fn readable_after(&self, position: u64) -> &[Arc<Segment>] {
+        let start = self.readable_before(position);
+        let skipped = usize::try_from(position).unwrap_or(usize::MAX);
+        let next = self.manifest.segments.iter().skip(skipped);
+        let len = next
+            .take_while(|number| !self.is_unusable(**number))
+            .count();
+        self.segments.get(start..start + len).unwrap_or_default()
+    }
+
+    fn is_unusable(&self, number: u64) -> bool {
+        self.unusable.iter().any(|segment| segment.number == number)
+    }
+
+    /// Adds a rollup that isn't done with any segment. The manifest gets it with the next change, so its rule must be
+    /// durable already, and the file of rules is required from then on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if there is one with this number.
+    pub fn add_rollup(&mut self, number: u64) -> Result<(), StorageError> {
+        let position = self.position_of_rollup(number);
+        let Err(position) = position else {
+            return Err(StorageError::InvalidInput("the rollup exists already"));
+        };
+        self.rollups.insert(position, RollupProgress::new(number));
+        self.require_next(RequiredFiles::RULES);
+        Ok(())
+    }
+
+    /// Notes the time before which every point is in a rollup, and the time before which its values never change
+    /// anymore. Neither can go back. The manifest gets them with the next change.
+    ///
+    /// Before points are removed that a rollup would need to calculate a value again, the second one has to be noted.
+    /// The change that removes them then records it, so a crash can't lead to one without the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if there is no such rollup.
+    pub fn note_rollup_times(
+        &mut self,
+        number: u64,
+        complete: i64,
+        frozen: i64,
+    ) -> Result<(), StorageError> {
+        let position = self.find_rollup(number)?;
+        let rollup = &mut self.rollups[position];
+        rollup.complete = rollup.complete.max(complete);
+        rollup.frozen = rollup.frozen.max(frozen);
+        Ok(())
+    }
+
+    /// Records that a rollup is done with more segments, which must be the first that it wasn't done with. Its values
+    /// must be durable already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if there is no such rollup, or the segments are others. Otherwise returns
+    /// an error if the manifest cannot be written. The call can then be repeated. After a restart, the rollup might be
+    /// done with the segments or not.
+    pub fn finish_rollup_round(
+        &mut self,
+        number: u64,
+        segments: &[Arc<Segment>],
+    ) -> Result<(), StorageError> {
+        let position = self.find_rollup(number)?;
+        let numbers = self.numbers_of(segments)?;
+        let mut rollups = self.rollups.clone();
+        let done = &mut rollups[position].done_segments;
+        let live = self.manifest.segments.iter().zip(0..);
+        let mut next = live
+            .filter(|(_, index)| index >= done)
+            .map(|(next, _)| next);
+        if !numbers.iter().all(|number| next.next() == Some(number)) {
+            return Err(StorageError::InvalidInput(
+                "these are not the next segments of the rollup",
+            ));
+        }
+        *done += numbers.len() as u64;
+        let segments = self.manifest.segments.clone();
+        self.store_manifest(self.manifest.first_log, segments, rollups)
+    }
+
+    /// Forgets how far a rollup is. Its rule can be removed afterwards, but not before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be written. The call can then be repeated. After a restart, the rollup
+    /// might be there or not.
+    pub fn remove_rollup(&mut self, number: u64) -> Result<(), StorageError> {
+        let is_recorded = |rollup: &RollupProgress| rollup.number == number;
+        if !self.is_uncertain && !self.manifest.rollups.iter().any(is_recorded) {
+            self.rollups.retain(|rollup| !is_recorded(rollup));
+            return Ok(());
+        }
+        let mut rollups = self.rollups.clone();
+        rollups.retain(|rollup| !is_recorded(rollup));
+        let segments = self.manifest.segments.clone();
+        self.store_manifest(self.manifest.first_log, segments, rollups)
+    }
+
+    fn position_of_rollup(&self, number: u64) -> Result<usize, usize> {
+        self.rollups
+            .binary_search_by_key(&number, |rollup| rollup.number)
+    }
+
+    fn find_rollup(&self, number: u64) -> Result<usize, StorageError> {
+        self.position_of_rollup(number)
+            .map_err(|_| StorageError::InvalidInput("there is no such rollup"))
+    }
+
+    /// Replaces the manifest with one that has the same segments.
+    fn store_again(&mut self) -> Result<(), StorageError> {
+        let segments = self.manifest.segments.clone();
+        self.store_manifest(self.manifest.first_log, segments, self.rollups.clone())
+    }
+
     /// Replaces the manifest, here only if that succeeds on disk.
-    fn store_manifest(&mut self, first_log: u64, segments: Vec<u64>) -> Result<(), StorageError> {
+    fn store_manifest(
+        &mut self,
+        first_log: u64,
+        segments: Vec<u64>,
+        rollups: Vec<RollupProgress>,
+    ) -> Result<(), StorageError> {
         let manifest = Manifest {
             generation: self
                 .manifest
@@ -483,10 +654,12 @@ impl SegmentStore {
             first_log,
             segments,
             required: self.manifest.required.with(self.required_next),
+            rollups,
         };
         self.is_uncertain = true;
         manifest.store(&self.directory)?;
         self.is_uncertain = false;
+        self.rollups.clone_from(&manifest.rollups);
         self.manifest = manifest;
         Ok(())
     }

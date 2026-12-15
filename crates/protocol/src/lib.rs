@@ -11,6 +11,7 @@ mod properties;
 mod query;
 pub mod resp;
 mod retention;
+mod rollup;
 mod size;
 pub mod times;
 pub mod timeseries;
@@ -35,6 +36,10 @@ pub use query::{
 pub use retention::{
     MalformedRetentionList, RetentionCommand, RetentionList, parse_retention_list,
     write_retention_list,
+};
+pub use rollup::{
+    ListedRollup, MalformedRollupList, RollupCommand, RollupDefinition, parse_rollup_list,
+    write_functions, write_rollup_list,
 };
 pub use size::{MalformedTop, TopCommand, parse_top_answer, write_top};
 use thiserror::Error;
@@ -84,6 +89,8 @@ pub enum Command {
     Explain(QueryCommand),
     /// Show or change how long points are kept.
     Retention(RetentionCommand),
+    /// Show, add, or remove values that are kept for each period.
+    Rollup(RollupCommand),
     /// List metrics, labels, their values, or series.
     List(ListCommand),
     /// Show the metrics, labels, or values that most series have.
@@ -139,6 +146,9 @@ pub enum ParseError {
     /// The time to keep points for is malformed.
     #[error("{0}")]
     InvalidRetention(InvalidRetention),
+    /// A rollup is malformed. The message says how.
+    #[error("{0}")]
+    InvalidRollup(&'static str),
 }
 
 impl ParseError {
@@ -158,6 +168,7 @@ impl ParseError {
             Self::InvalidName => "INVALID_NAME",
             Self::InvalidNumber(_) => "INVALID_NUMBER",
             Self::InvalidRetention(_) => "INVALID_RETENTION",
+            Self::InvalidRollup(_) => "INVALID_ROLLUP",
         }
     }
 }
@@ -233,6 +244,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::UnknownCommand(Some(forms::EXPLAIN))),
         },
         "RETENTION" => retention::parse(arguments).map(Command::Retention),
+        "ROLLUP" => rollup::parse(arguments).map(Command::Rollup),
         "LIST" => list::parse(arguments).map(Command::List),
         "TOP" => size::parse_top(arguments).map(Command::Top),
         "MEMORY" => size::parse_memory(arguments).map(Command::Memory),

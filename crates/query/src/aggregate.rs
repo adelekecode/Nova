@@ -7,7 +7,7 @@ use crate::{Function, QueryError, Statistics};
 /// Everything needed to compute any function except a rate.
 #[derive(Clone, Copy)]
 pub struct Summary {
-    count: u64,
+    pub count: u64,
     pub min: f64,
     pub max: f64,
     pub sum: Sum,
@@ -45,21 +45,18 @@ impl Summary {
         Ok(())
     }
 
-    /// Adds values in their order. Only what the function needs is correct afterwards.
-    fn add_values(&mut self, function: Function, values: &[f64]) -> Result<(), QueryError> {
+    /// Adds values in their order. Only what `needs` asks for is correct afterwards, besides the count.
+    fn add_values(&mut self, needs: Needs, values: &[f64]) -> Result<(), QueryError> {
         let count = self.count.checked_add(values.len() as u64);
         self.count = count.ok_or(QueryError::CountOverflow)?;
-        match function {
-            Function::Min | Function::Max => {
-                if let Some((min, max)) = Bounds::of(values).range {
-                    self.min = smaller(self.min, min);
-                    self.max = -smaller(-self.max, -max);
-                }
-            }
-            Function::Sum | Function::Avg | Function::Rate => {
-                self.sum.extend(values.iter().copied());
-            }
-            Function::Count => (),
+        if needs.bounds
+            && let Some((min, max)) = Bounds::of(values).range
+        {
+            self.min = smaller(self.min, min);
+            self.max = -smaller(-self.max, -max);
+        }
+        if needs.sum {
+            self.sum.extend(values.iter().copied());
         }
         Ok(())
     }
@@ -97,24 +94,58 @@ const fn to_f64(number: u64) -> f64 {
     number as f64
 }
 
+/// Which parts of a [`Summary`] are kept as points are added. The count always is.
+#[derive(Clone, Copy)]
+pub struct Needs {
+    /// The smallest and largest values.
+    pub bounds: bool,
+    pub sum: bool,
+}
+
+impl Needs {
+    /// Everything, for summaries that are kept and combined later with any function.
+    pub const ALL: Self = Self {
+        bounds: true,
+        sum: true,
+    };
+
+    /// Only what a function uses.
+    pub const fn of(function: Function) -> Self {
+        match function {
+            Function::Min | Function::Max => Self {
+                bounds: true,
+                sum: false,
+            },
+            Function::Sum | Function::Avg | Function::Rate => Self {
+                bounds: false,
+                sum: true,
+            },
+            Function::Count => Self {
+                bounds: false,
+                sum: false,
+            },
+        }
+    }
+}
+
 /// The aggregate of one series within one bucket, built from its points in ascending order.
 pub enum Partial {
-    Summary(Function, Summary),
+    Summary(Needs, Summary),
     Rate(Option<Counter>),
 }
 
 impl Partial {
-    pub fn new(function: Function) -> Self {
+    pub fn new(function: Function, needs: Needs) -> Self {
         match function {
             Function::Rate => Self::Rate(None),
-            _ => Self::Summary(function, Summary::default()),
+            _ => Self::Summary(needs, Summary::default()),
         }
     }
 
     /// Adds points that follow those before.
     pub fn add_points(&mut self, timestamps: &[i64], values: &[f64]) -> Result<(), QueryError> {
         match self {
-            Self::Summary(function, summary) => summary.add_values(*function, values),
+            Self::Summary(needs, summary) => summary.add_values(*needs, values),
             Self::Rate(counter) => {
                 for (timestamp, value) in timestamps.iter().zip(values) {
                     let point = Point::new(*timestamp, *value);

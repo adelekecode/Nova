@@ -8,8 +8,8 @@ use std::{
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
     BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, QueryCommand,
-    RetentionCommand, RetentionList, TopCommand, resp::Reply, timeseries::TimeSeriesError,
-    write_retention_list,
+    RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
+    timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
 use tokio::task;
@@ -18,6 +18,7 @@ use crate::{
     GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, backups,
     connection::Held,
     queries::Answer,
+    rollups,
     timeseries::{WriteAnswer, Writes},
     writer::{CommitError, Parts},
 };
@@ -94,6 +95,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Query(query) => Prepared::Read(Read::Query(query, Answer::Result)),
         Command::Explain(query) => Prepared::Read(Read::Query(query, Answer::Explanation)),
         Command::Retention(command) => Prepared::Read(Read::Retention(command)),
+        Command::Rollup(command) => Prepared::Read(Read::Rollup(command)),
         Command::List(list) => Prepared::Read(Read::List(list)),
         Command::Top(top) => Prepared::Read(Read::Top(top)),
         Command::Memory(selector) => Prepared::Read(Read::Memory(selector)),
@@ -129,6 +131,7 @@ pub enum Read {
     },
     Query(QueryCommand, Answer),
     Retention(RetentionCommand),
+    Rollup(RollupCommand),
     List(ListCommand),
     Top(TopCommand),
     Memory(Option<Selector>),
@@ -148,6 +151,7 @@ pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Optio
         Read::Range { series, start, end } => queries.range(series, start, end).await?,
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Retention(command) => return Ok((execute_retention(command, engine).await?, None)),
+        Read::Rollup(command) => return Ok((rollups::execute(command, engine).await?, None)),
         Read::List(list) => queries.list(list).await?,
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,

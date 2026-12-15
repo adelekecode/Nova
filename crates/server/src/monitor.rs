@@ -16,7 +16,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
-    logins::Logins, pressure::Pressure, problems::Problem,
+    logins::Logins, pressure::Pressure, problems::Problem, rollups,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -281,6 +281,9 @@ impl Monitor {
     ) {
         line("retention", &engine.default_retention());
         line("retention_rules", &engine.retention_rules().len());
+        for rollup in rollups::describe(engine) {
+            line("rollup", &rollup);
+        }
         line("deletions_waiting", &status.waiting_deletions);
         line("points", &status.points);
         line("segments_waiting", &status.sealed_segments);
@@ -346,6 +349,11 @@ impl Monitor {
                 Problem::MergeFailed,
                 "segments cannot be merged, or expired or deleted points cannot be removed",
                 &status.merge_failure,
+            ),
+            (
+                Problem::RollupFailed,
+                "the values of rollups cannot be calculated or stored, so the points that they need don't expire",
+                &status.rollup_failure,
             ),
             (
                 Problem::DiskUnknown,
@@ -443,6 +451,7 @@ impl Monitor {
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
             write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
+            rollups::write_metrics(&engine, &mut text);
             if engine.backup_directory().is_some() {
                 write_backup_metrics(&engine, &mut text);
             }
@@ -502,6 +511,7 @@ pub enum RequestKind {
     Memory,
     Delete,
     Backup,
+    Rollup,
     Info,
     /// A series was created without points.
     Create,
@@ -528,7 +538,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         "ping",
         "write",
         "batch",
@@ -541,6 +551,7 @@ impl RequestKind {
         "memory",
         "delete",
         "backup",
+        "rollup",
         "info",
         "create",
         "connection",
@@ -568,6 +579,7 @@ impl From<&Command> for RequestKind {
             Command::Query(_) => Self::Query,
             Command::Explain(_) => Self::Explain,
             Command::Retention(_) => Self::Retention,
+            Command::Rollup(_) => Self::Rollup,
             Command::List(_) => Self::List,
             Command::Top(_) => Self::Top,
             Command::Memory(_) => Self::Memory,
@@ -984,6 +996,7 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
         ("reload", has_reload_failed),
+        ("rollup", status.rollup_failure.is_some()),
     ];
     let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
     text.gauges(

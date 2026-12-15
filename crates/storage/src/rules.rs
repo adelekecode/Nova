@@ -3,15 +3,17 @@
 //! After the header, version 1 holds for each rule the retention in milliseconds as a `u64`, and the length
 //! of the selector as a `u32` followed by its text. A checksum of all rules ends the file.
 //!
-//! Version 2 is only used if there is something that the first one can't hold. The header is followed by a `u64`, which
-//! is zero, and each entry starts with its kind: 1 for a rule as above, and 3 for the default limit in milliseconds as
-//! a `u64`, which comes last. `docs/rfcs/0019-rollups.md` describes the others.
+//! Version 2 is only used if there is something that the first one can't hold. The header is followed by the number of
+//! the next rollup as a `u64`, or zero if there are no rollups. Each entry starts with its kind, and they are in this
+//! order: 1 for a rule as above, 2 for a rollup, see [`StoredRollup`], and 3 for the default limit in milliseconds as a
+//! `u64`, of which there is at most one. `docs/rfcs/0019-rollups.md` describes them.
 
 use std::path::{Path, PathBuf};
 
 use crate::{
     StorageError, copies,
     format::{self, ByteReader, HEADER_BYTES},
+    rollups::{StoredRollup, Unreadable},
 };
 
 pub const FILE_NAME: &str = "RULES";
@@ -19,6 +21,7 @@ const MAGIC: [u8; 4] = *b"NVRL";
 const VERSION: u32 = 1;
 const VERSION_WITH_KINDS: u32 = 2;
 const LIMIT: u8 = 1;
+const ROLLUP: u8 = 2;
 const DEFAULT_LIMIT: u8 = 3;
 /// Longest file that is read, which bounds the memory that this can use.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,6 +40,10 @@ pub struct StoredRule {
 pub struct StoredRules {
     /// The limits for some series.
     pub limits: Vec<StoredRule>,
+    /// The rollups, in the order of their numbers.
+    pub rollups: Vec<StoredRollup>,
+    /// The number for the next rollup, higher than all that are in use. It is zero exactly if there are no rollups.
+    pub next_rollup: u64,
     /// The limit of all others in milliseconds, or zero to keep points forever. It is only known here if the database
     /// was restored from a backup.
     pub default_ms: Option<u64>,
@@ -46,7 +53,7 @@ impl From<Vec<StoredRule>> for StoredRules {
     fn from(limits: Vec<StoredRule>) -> Self {
         Self {
             limits,
-            default_ms: None,
+            ..Self::default()
         }
     }
 }
@@ -71,9 +78,15 @@ pub(crate) fn read(directory: &Path) -> Result<copies::Copies<StoredRules>, Stor
 ///
 /// # Errors
 ///
-/// Returns an error if the rules are too large or cannot be written. The earlier rules are then still in
+/// Returns [`StorageError::InvalidInput`] if the rules are too large, or the numbers of the rollups are not in order or
+/// not below the next one. Otherwise returns an error if they cannot be written. The earlier rules are then still in
 /// place, unless only the last step failed. In that case, either may be found after a restart.
 pub fn store_rules(directory: &Path, rules: &StoredRules) -> Result<(), StorageError> {
+    if !has_valid_numbers(rules) {
+        return Err(StorageError::InvalidInput(
+            "the numbers of the rollups are wrong",
+        ));
+    }
     let bytes = encode(rules)
         .filter(|bytes| bytes.len() as u64 <= MAX_FILE_BYTES)
         .ok_or(StorageError::InvalidInput("the rules are too large"))?;
@@ -86,11 +99,20 @@ pub fn rules_path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
+/// A number that is used twice, or again for another rule, would give a rule the progress of the other.
+fn has_valid_numbers(rules: &StoredRules) -> bool {
+    let numbers = || rules.rollups.iter().map(|rollup| rollup.number);
+    match numbers().next_back() {
+        Some(last) => last < rules.next_rollup && numbers().is_sorted_by(|a, b| a < b),
+        None => rules.next_rollup == 0,
+    }
+}
+
 fn encode(rules: &StoredRules) -> Option<Vec<u8>> {
-    let has_kinds = rules.default_ms.is_some();
+    let has_kinds = rules.default_ms.is_some() || !rules.rollups.is_empty();
     let mut bytes = if has_kinds {
         let header = format::header(MAGIC, VERSION_WITH_KINDS);
-        [&header[..], &0_u64.to_le_bytes()].concat()
+        [&header[..], &rules.next_rollup.to_le_bytes()].concat()
     } else {
         // Every build can read this.
         format::header(MAGIC, VERSION).to_vec()
@@ -102,6 +124,10 @@ fn encode(rules: &StoredRules) -> Option<Vec<u8>> {
         bytes.extend_from_slice(&rule.retention_ms.to_le_bytes());
         bytes.extend_from_slice(&u32::try_from(rule.selector.len()).ok()?.to_le_bytes());
         bytes.extend_from_slice(rule.selector.as_bytes());
+    }
+    for rollup in &rules.rollups {
+        bytes.push(ROLLUP);
+        rollup.encode(&mut bytes)?;
     }
     if let Some(default_ms) = rules.default_ms {
         bytes.push(DEFAULT_LIMIT);
@@ -134,15 +160,12 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<StoredRules, StorageError> {
     let rules = if has_kinds {
         decode_kinds(&mut reader)
     } else {
-        decode_limits(&mut reader).map(|limits| Some(limits.into()))
+        decode_limits(&mut reader)
+            .map(Into::into)
+            .map_err(Into::into)
     };
     // Whoever guessed what the rest means could delete data.
-    rules
-        .map_err(damaged)?
-        .ok_or_else(|| StorageError::UnsupportedVersion {
-            path: path.to_owned(),
-            version,
-        })
+    rules.map_err(|error| error.in_file(path, version))
 }
 
 fn decode_limits(reader: &mut ByteReader<'_>) -> Result<Vec<StoredRule>, &'static str> {
@@ -153,28 +176,37 @@ fn decode_limits(reader: &mut ByteReader<'_>) -> Result<Vec<StoredRule>, &'stati
     Ok(rules)
 }
 
-/// Returns `None` if there is something that only newer builds know.
-fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<Option<StoredRules>, &'static str> {
-    let mut rules = StoredRules::default();
-    if reader.u64()? != 0 {
-        return Ok(None);
-    }
+fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<StoredRules, Unreadable> {
+    let mut rules = StoredRules {
+        next_rollup: reader.u64()?,
+        ..StoredRules::default()
+    };
+    let mut last_kind = 0;
     while !reader.is_empty() {
-        match reader.bytes(1)? {
-            [LIMIT] => rules.limits.push(decode_limit(reader)?),
-            [DEFAULT_LIMIT] => {
-                rules.default_ms = Some(reader.u64()?);
-                if !reader.is_empty() {
-                    return Err("the default limit is not the last entry");
+        let [kind] = reader.array()?;
+        match kind {
+            LIMIT => rules.limits.push(decode_limit(reader)?),
+            ROLLUP => rules.rollups.push(StoredRollup::decode(reader)?),
+            DEFAULT_LIMIT => {
+                if rules.default_ms.replace(reader.u64()?).is_some() {
+                    return Err(Unreadable::Damaged("there are two default limits"));
                 }
             }
-            _ => return Ok(None),
+            _ => return Err(Unreadable::Unknown),
         }
+        // The same rules are always stored in the same way.
+        if kind < last_kind {
+            return Err(Unreadable::Damaged("the entries are out of order"));
+        }
+        last_kind = kind;
     }
-    if rules.default_ms.is_none() {
-        return Err("version 2 holds nothing that needs it");
+    if last_kind <= LIMIT {
+        return Err(Unreadable::Damaged("version 2 holds nothing that needs it"));
     }
-    Ok(Some(rules))
+    if !has_valid_numbers(&rules) {
+        return Err(Unreadable::Damaged("the numbers of the rollups are wrong"));
+    }
+    Ok(rules)
 }
 
 fn decode_limit(reader: &mut ByteReader<'_>) -> Result<StoredRule, &'static str> {
@@ -194,7 +226,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{FILE_NAME, HEADER_BYTES, StoredRule, StoredRules, load_rules, read, store_rules};
-    use crate::{StorageError, copies::second, format};
+    use crate::{RollupFunctions, StorageError, StoredRollup, copies::second, format};
 
     fn rules() -> Vec<StoredRule> {
         [("cpu", 1000), (r#"cpu{host="wéb 1"}"#, 0), ("", u64::MAX)]
@@ -203,6 +235,28 @@ mod tests {
                 retention_ms,
             })
             .to_vec()
+    }
+
+    fn rollup(number: u64) -> StoredRollup {
+        StoredRollup {
+            number,
+            is_removed: number == 4,
+            width_ms: 60_000,
+            retention_ms: 5 * number,
+            created: -2,
+            functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
+            selector: "cpu".to_owned(),
+            name: "wéb".to_owned(),
+        }
+    }
+
+    fn all_kinds() -> StoredRules {
+        StoredRules {
+            limits: rules(),
+            rollups: vec![rollup(0), rollup(4)],
+            next_rollup: 7,
+            default_ms: Some(7),
+        }
     }
 
     #[test]
@@ -215,9 +269,16 @@ mod tests {
         let with_default = |default_ms| StoredRules {
             limits: rules(),
             default_ms: Some(default_ms),
+            ..StoredRules::default()
+        };
+        let without_default = StoredRules {
+            default_ms: None,
+            ..all_kinds()
         };
         for rules in [
             rules().into(),
+            all_kinds(),
+            without_default,
             with_default(5),
             with_default(0),
             rules()[..1].to_vec().into(),
@@ -252,6 +313,21 @@ mod tests {
         assert_eq!(&bytes[36..45], b"\x03\xd0\x07\0\0\0\0\0\0");
         assert_eq!(bytes.len(), 49);
         assert_eq!(fs::read(second(&path)).unwrap(), bytes);
+
+        rules.rollups = vec![rollup(4)];
+        rules.next_rollup = 9;
+        store_rules(directory.path(), &rules).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"NVRL\x02\0\0\0");
+        assert_eq!(&bytes[12..20], b"\x09\0\0\0\0\0\0\0");
+        assert_eq!(&bytes[36..46], b"\x02\x04\0\0\0\0\0\0\0\x01");
+        assert_eq!(&bytes[46..62], b"\x60\xea\0\0\0\0\0\0\x14\0\0\0\0\0\0\0");
+        assert_eq!(&bytes[62..70], (-2_i64).to_le_bytes());
+        assert_eq!(&bytes[70..75], b"\x09\0\0\0\0");
+        assert_eq!(&bytes[75..90], "\x03\0\0\0cpu\x04\0\0\0wéb".as_bytes());
+        assert_eq!(&bytes[90..99], b"\x03\xd0\x07\0\0\0\0\0\0");
+        assert_eq!(bytes.len(), 103);
+        assert_eq!(fs::read(second(&path)).unwrap(), bytes);
     }
 
     /// Kinds that are added later don't need another version, and this build must not ignore them.
@@ -259,31 +335,84 @@ mod tests {
     fn entries_of_newer_builds_are_not_ignored() {
         let directory = tempdir().unwrap();
         let default = b"\x03\x01\0\0\0\0\0\0\0";
-        for (start, entries, code) in [
-            (0_u64, &default[..], None),
-            (1, &default[..], Some("UNSUPPORTED_VERSION")),
-            (0, b"\x02", Some("UNSUPPORTED_VERSION")),
-            (0, b"", Some("CORRUPT")),
-            (0, &[&default[..], default].concat(), Some("CORRUPT")),
+        let limit = b"\x01\x01\0\0\0\0\0\0\0\0\0\0\0";
+        // Its functions are at 34, its output at 38.
+        let mut rollup = [0; 47];
+        (rollup[0], rollup[10], rollup[34]) = (2, 1, 15);
+        let changed = |position: usize, value| {
+            let mut rollup = rollup;
+            rollup[position] = value;
+            rollup.to_vec()
+        };
+        for (next, entries, code) in [
+            (0_u64, default.to_vec(), None),
+            (1, default.to_vec(), Some("CORRUPT")),
+            (0, b"\x04".to_vec(), Some("UNSUPPORTED_VERSION")),
+            (
+                0,
+                [&default[..], b"\x04"].concat(),
+                Some("UNSUPPORTED_VERSION"),
+            ),
+            (0, Vec::new(), Some("CORRUPT")),
+            (0, limit.to_vec(), Some("CORRUPT")),
+            (0, [&default[..], default].concat(), Some("CORRUPT")),
+            (0, [&default[..], limit].concat(), Some("CORRUPT")),
+            (1, rollup.to_vec(), None),
+            (0, rollup.to_vec(), Some("CORRUPT")),
+            (1, [&limit[..], &rollup, default].concat(), None),
+            (1, [&rollup[..], limit].concat(), Some("CORRUPT")),
+            (2, [rollup, rollup].concat(), Some("CORRUPT")),
+            (2, [&rollup[..], &changed(1, 1)].concat(), None),
+            (2, [&changed(1, 1)[..], &rollup].concat(), Some("CORRUPT")),
+            (1, changed(9, 1), None),
+            (1, changed(9, 2), Some("UNSUPPORTED_VERSION")),
+            (1, changed(10, 0), Some("CORRUPT")),
+            (1, changed(34, 0), Some("CORRUPT")),
+            (1, changed(34, 16), Some("UNSUPPORTED_VERSION")),
+            (1, changed(38, 1), Some("UNSUPPORTED_VERSION")),
+            (1, changed(39, 1), Some("CORRUPT")),
         ] {
             let mut bytes = format::header(*b"NVRL", 2).to_vec();
-            bytes.extend([&start.to_le_bytes()[..], entries].concat());
+            bytes.extend([&next.to_le_bytes()[..], &entries].concat());
             let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
             bytes.extend(checksum.to_le_bytes());
             fs::write(directory.path().join(FILE_NAME), bytes).unwrap();
             let found = load_rules(directory.path());
-            assert_eq!(found.err().map(|error| error.code()), code);
+            assert_eq!(
+                found.err().map(|error| error.code()),
+                code,
+                "{next} {entries:?}"
+            );
+        }
+    }
+
+    /// Otherwise, a rule could take over the progress of another one.
+    #[test]
+    fn numbers_of_rollups_are_never_stored_if_they_are_wrong() {
+        let directory = tempdir().unwrap();
+        store_rules(directory.path(), &all_kinds()).unwrap();
+        for (numbers, next_rollup) in [
+            (&[][..], 1),
+            (&[0], 0),
+            (&[4], 4),
+            (&[3, 3], 5),
+            (&[3, 2], 5),
+        ] {
+            let rules = StoredRules {
+                rollups: numbers.iter().copied().map(rollup).collect(),
+                next_rollup,
+                ..all_kinds()
+            };
+            let error = store_rules(directory.path(), &rules).unwrap_err();
+            assert_eq!(error.code(), "INVALID_INPUT");
+            assert_eq!(load_rules(directory.path()).unwrap(), all_kinds());
         }
     }
 
     #[test]
     fn any_damage_is_found_and_the_other_copy_used() {
         let directory = tempdir().unwrap();
-        let rules = StoredRules {
-            limits: rules(),
-            default_ms: Some(7),
-        };
-        store_rules(directory.path(), &rules).unwrap();
+        store_rules(directory.path(), &all_kinds()).unwrap();
         let path = directory.path().join(FILE_NAME);
         let intact = fs::read(&path).unwrap();
         for position in 0..intact.len() {
@@ -291,7 +420,8 @@ mod tests {
             bytes[position] ^= 1;
             for damaged in [&bytes[..], &intact[..position]] {
                 fs::write(&path, damaged).unwrap();
-                assert_eq!(load_rules(directory.path()).unwrap(), rules, "{position}");
+                let found = load_rules(directory.path()).unwrap();
+                assert_eq!(found, all_kinds(), "{position}");
                 fs::write(second(&path), damaged).unwrap();
                 let error = load_rules(directory.path()).unwrap_err();
                 // A damaged version number is found by the checksum of the header.

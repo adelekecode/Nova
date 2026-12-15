@@ -468,12 +468,35 @@ pub fn manifest_requiring(
     first_log: u64,
     segments: &[u64],
 ) -> Vec<u8> {
-    let (version, mut body) = match files {
-        0 => (1, Vec::new()),
-        _ => (2, files.to_le_bytes().to_vec()),
+    manifest_with_rollups(files, generation, first_log, segments, &[])
+}
+
+/// The number of a rollup, with how many segments it is done, its complete time, and its frozen time.
+pub type Rollup = (u64, u64, i64, i64);
+
+/// Builds a manifest file. Version 3 also has the number of segments, and ends with the rollups. It is only written
+/// if there are any.
+pub fn manifest_with_rollups(
+    files: u32,
+    generation: u64,
+    first_log: u64,
+    segments: &[u64],
+    rollups: &[Rollup],
+) -> Vec<u8> {
+    let (version, mut body) = match (files, rollups) {
+        (0, []) => (1, Vec::new()),
+        (_, []) => (2, files.to_le_bytes().to_vec()),
+        _ => (3, files.to_le_bytes().to_vec()),
     };
     body.extend([generation.to_le_bytes(), first_log.to_le_bytes()].concat());
+    if version == 3 {
+        body.extend((segments.len() as u64).to_le_bytes());
+    }
     body.extend(segments.iter().flat_map(|segment| segment.to_le_bytes()));
+    for (number, done, complete, frozen) in rollups {
+        body.extend([number, done].map(|field| field.to_le_bytes()).concat());
+        body.extend([complete, frozen].map(|field| field.to_le_bytes()).concat());
+    }
     let checksum = crc32fast::hash(&body);
     [
         &header(*b"NVMF", version)[..],

@@ -23,6 +23,7 @@ mod manifest;
 mod merge;
 mod repair;
 mod restore;
+mod rollups;
 mod rules;
 mod segment;
 mod segment_copy;
@@ -55,6 +56,7 @@ pub use repair::{
     RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
 pub use restore::RestoreWriter;
+pub use rollups::{DeletedValues, RollupFunctions, RollupProgress, StoredRollup};
 pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
     OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, verify_segment,

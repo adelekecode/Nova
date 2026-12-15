@@ -61,6 +61,12 @@ pub struct EngineMetrics {
     pub backup_bytes: Counter,
     /// Backups that failed.
     pub backup_failures: Counter,
+    /// Values of rollups that were stored, also if they were the same as before.
+    pub rollup_points: Counter,
+    /// Points that arrived after the values of their period could still change.
+    pub rollup_late_points: Counter,
+    /// Periods that a rollup left as they are because a block of their points is damaged.
+    pub rollup_skipped_periods: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
     /// Blocks that were read again because they looked damaged.
@@ -117,6 +123,8 @@ pub struct EngineStatus {
     /// Why segments could not be merged, or cleaned of expired or deleted points, until that succeeds. Damage to a
     /// segment stays here until the engine is opened again.
     pub merge_failure: Option<String>,
+    /// Why the values of rollups could not be calculated or stored, until that succeeds. Points can't expire until then.
+    pub rollup_failure: Option<String>,
     /// The space on the disk, unless the system doesn't tell.
     pub disk: Option<DiskStatus>,
     /// Why the disk could not be looked at again since then.
@@ -153,6 +161,7 @@ pub struct Failures {
     pub sync: Option<String>,
     pub checkpoint: Option<String>,
     pub merge: Option<String>,
+    pub rollup: Option<String>,
     /// Not a failure, but also a reason why the number of segments grows.
     pub is_waiting_for_room: bool,
 }

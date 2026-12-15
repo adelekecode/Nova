@@ -1,0 +1,543 @@
+//! The thread that keeps the values of rollups up to date.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use nova_query::Cancellation;
+use nova_storage::{Segment, WalError};
+use nova_types::{Selector, SeriesKey};
+use tracing::{debug, warn};
+
+use super::{RollupRule, SERIES_PER_LOCK, round::Halt, round::Round};
+use crate::{EngineError, Shared, checkpoint::Stage, deletions::Deletion};
+
+/// How often to look whether there is something to do, if there are rollups.
+const PERIOD: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(10)
+};
+/// How long to wait before trying again to create series for which there was no room.
+const REFUSED_PERIOD: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(60)
+};
+/// Most segments whose points are calculated together.
+pub const SEGMENTS_PER_ROUND: usize = if cfg!(test) { 3 } else { 16 };
+
+/// Wakes and stops the thread.
+#[derive(Default)]
+pub struct RollupSignals {
+    state: Mutex<State>,
+    changed: Condvar,
+    /// Ends calculations that are running.
+    pub stop: Cancellation,
+}
+
+#[derive(Default)]
+struct State {
+    requested: bool,
+    stopping: bool,
+    /// How often the thread found nothing to do since the last request.
+    #[cfg(test)]
+    quiet: u64,
+}
+
+impl RollupSignals {
+    /// Asks the thread to look for something to do now.
+    pub fn request(&self) {
+        let mut state = self.lock();
+        state.requested = true;
+        #[cfg(test)]
+        {
+            state.quiet = 0;
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn stop(&self) {
+        self.stop.cancel();
+        self.lock().stopping = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits for a request, or for some time if there is one. Returns false when the engine closes.
+    fn wait(&self, time: Option<Duration>) -> bool {
+        let is_quiet = |state: &mut State| !state.stopping && !state.requested;
+        let state = self.lock();
+        let mut state = if let Some(time) = time {
+            let waited = self.changed.wait_timeout_while(state, time, is_quiet);
+            waited.unwrap_or_else(PoisonError::into_inner).0
+        } else {
+            let waited = self.changed.wait_while(state, is_quiet);
+            waited.unwrap_or_else(PoisonError::into_inner)
+        };
+        state.requested = false;
+        !state.stopping
+    }
+
+    /// Waits for some time, unless the engine closes.
+    pub fn rest(&self, time: Duration) {
+        let is_running = |state: &mut State| !state.stopping;
+        let _ = self
+            .changed
+            .wait_timeout_while(self.lock(), time, is_running);
+    }
+
+    /// Notes that the thread found nothing to do, for tests that wait for that.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only tests count this")
+    )]
+    fn note_quiet(&self) {
+        #[cfg(test)]
+        {
+            self.lock().quiet += 1;
+        }
+    }
+
+    /// Returns whether the thread has looked at everything since the last request, and found nothing to do.
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        let state = self.lock();
+        !state.requested && state.quiet >= 2
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the thread knows about a rollup.
+struct Work {
+    /// Like [`RollupProgress::complete`](nova_storage::RollupProgress::complete), but without the series for which
+    /// there is no room.
+    complete: i64,
+    /// Series whose values could not be created, because a limit is reached.
+    refused: BTreeSet<SeriesKey>,
+    /// When they were last tried.
+    refused_at: Instant,
+    /// Whether there are new values that the manifest doesn't know yet.
+    is_unrecorded: bool,
+    /// When the last round started, on the clock that never jumps.
+    last_round: Duration,
+}
+
+/// The segments that a rollup isn't done with, at one moment.
+struct Left {
+    segments: Vec<LeftSegment>,
+    /// Every point that arrived before this time is in a segment on disk. Not set if nobody knows.
+    arrived: Option<i64>,
+}
+
+struct LeftSegment {
+    segment: Arc<Segment>,
+    closed: Option<i64>,
+    is_covered: bool,
+    is_in_merge: bool,
+}
+
+/// The thread's state.
+pub struct Roller {
+    shared: Arc<Shared>,
+    work: HashMap<u64, Work>,
+    /// The rollup with values that a deletion removed, and for which there was no room afterwards.
+    missing: Option<String>,
+}
+
+impl Roller {
+    /// Makes sure that the store knows every rollup, and starts to calculate them.
+    pub fn start(shared: Arc<Shared>) -> Result<JoinHandle<()>, EngineError> {
+        shared.add_rollups_to_store()?;
+        let roller = Self {
+            shared,
+            work: HashMap::new(),
+            missing: None,
+        };
+        thread::Builder::new()
+            .name("nova-rollup".into())
+            .spawn(move || roller.run())
+            .map_err(|error| WalError::from(error).into())
+    }
+
+    fn run(mut self) {
+        let shared = Arc::clone(&self.shared);
+        loop {
+            let failure = match self.work() {
+                Ok(is_busy) if is_busy => None,
+                Ok(_) => {
+                    shared.rollup_signals.note_quiet();
+                    self.refusal()
+                }
+                Err(Halt::Stopped) => return,
+                // Its rule was changed in between.
+                Err(Halt::Changed) => {
+                    shared.rollup_signals.request();
+                    None
+                }
+                Err(Halt::Failed(failure)) => {
+                    // Nothing else can be done before the next attempt.
+                    shared.rollup_signals.note_quiet();
+                    Some(failure)
+                }
+            };
+            let mut failures = shared.lock_failures();
+            if failure.is_some() && failure != failures.rollup {
+                warn!(failure, "failed to calculate a rollup");
+            }
+            failures.rollup = failure;
+            drop(failures);
+            let has_rollups = shared.rules.get().rollups().has_any();
+            if !has_rollups {
+                // Nothing happens before the next request.
+                shared.rollup_signals.note_quiet();
+                shared.rollup_signals.note_quiet();
+            }
+            if !shared.rollup_signals.wait(has_rollups.then_some(PERIOD)) {
+                return;
+            }
+        }
+    }
+
+    /// Returns what is wrong if there is no room for some values.
+    fn refusal(&self) -> Option<String> {
+        if let Some(name) = &self.missing {
+            return Some(format!(
+                "a limit on series leaves no room for values of the rollup `{name}` that have to be calculated again \
+                 after a deletion. Raise the limit"
+            ));
+        }
+        let rules = self.shared.rules.get();
+        rules.rollups().active().find_map(|rule| {
+            let refused = &self.work.get(&rule.number)?.refused;
+            (!refused.is_empty()).then(|| {
+                format!(
+                    "a limit on series leaves no room for the values of {} series in the rollup `{}`, so their points \
+                     can't expire. Raise the limit, let values expire with KEEP, or use ROLLUP REMOVE",
+                    refused.len(),
+                    rule.rollup.name
+                )
+            })
+        })
+    }
+
+    /// Does everything that can be done now. Returns whether there was something.
+    fn work(&mut self) -> Result<bool, Halt> {
+        let shared = Arc::clone(&self.shared);
+        let rules = shared.rules.get();
+        if !rules.rollups().has_any() && shared.deletions().waiting().next().is_none() {
+            return Ok(false);
+        }
+        shared.finish_removing_rollups()?;
+        shared.add_rollups_to_store()?;
+        self.recalculate()?;
+        let rules = shared.rules.get();
+        self.work.retain(|&number, _| {
+            let rule = rules.rollups().get(number);
+            rule.is_some_and(|rule| !rule.is_removed)
+        });
+        let mut was_busy = false;
+        loop {
+            let mut is_busy = false;
+            let mut failure = None;
+            // One that fails must not keep the others from going on.
+            for rule in rules.rollups().active() {
+                match self.advance(rule) {
+                    Ok(has_worked) => is_busy |= has_worked,
+                    Err(halt @ Halt::Failed(_)) => failure = failure.or(Some(halt)),
+                    Err(halt) => return Err(halt),
+                }
+            }
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            if !is_busy {
+                return Ok(was_busy);
+            }
+            was_busy = true;
+            self.recalculate()?;
+        }
+    }
+
+    /// Calculates the values from some more segments if it is time for that. Returns whether there may be more to do.
+    fn advance(&mut self, rule: &Arc<RollupRule>) -> Result<bool, Halt> {
+        let shared = Arc::clone(&self.shared);
+        let Some(left) = shared.segments_left(rule) else {
+            return Ok(false);
+        };
+        let now = shared.now();
+        let work = self.work.entry(rule.number).or_insert_with(|| Work {
+            complete: shared.complete_time(rule.number),
+            refused: BTreeSet::new(),
+            refused_at: Instant::now(),
+            is_unrecorded: false,
+            last_round: now.steady,
+        });
+        let is_open = |left: &LeftSegment| !left.is_covered;
+        let Some(first) = left.segments.iter().position(is_open) else {
+            if !work.refused.is_empty() && work.refused_at.elapsed() >= REFUSED_PERIOD {
+                let segments = left.segments.iter().map(|left| Arc::clone(&left.segment));
+                let refused = std::mem::take(&mut work.refused);
+                let mut round = Round::new(&shared, rule, work.complete == i64::MIN);
+                let result = round.calculate(&segments.collect::<Vec<_>>(), Some(&refused));
+                work.refused = if result.is_ok() {
+                    std::mem::take(&mut round.refused)
+                } else {
+                    refused
+                };
+                work.refused_at = Instant::now();
+                work.is_unrecorded = true;
+                result?;
+            }
+            work.finish(&shared, rule, left.arrived)?;
+            return Ok(false);
+        };
+
+        let is_catching_up = work.complete == i64::MIN;
+        let has_ended = |time| rule.period(time) > rule.period(work.complete);
+        let width = Duration::from_millis(rule.rollup.width_ms.unsigned_abs());
+        let is_low = shared.disk_shortage().is_some();
+        let is_due = is_catching_up
+            || is_low
+            || left.arrived.is_none_or(has_ended)
+            // In case that the clock was set back.
+            || now.steady.saturating_sub(work.last_round) >= width;
+        // Moving points to disk needs the same space, and frees memory.
+        let has_to_wait = is_low && shared.read_memory().sealed_count() > 0;
+        let next = left.segments[first..].iter();
+        let next = next.take_while(|left| is_open(left) && !left.is_in_merge);
+        let next: Vec<_> = next
+            .take(SEGMENTS_PER_ROUND)
+            .map(|left| Arc::clone(&left.segment))
+            .collect();
+        if !is_due || has_to_wait || next.is_empty() || !shared.claim(&next) {
+            return Ok(false);
+        }
+
+        work.last_round = now.steady;
+        let mut round = Round::new(&shared, rule, is_catching_up);
+        let result = round.calculate(&next, None);
+        work.refused.append(&mut round.refused);
+        let mut files = shared.lock_files();
+        files.notes.start_round(&[]);
+        if result.is_ok() {
+            for segment in &next {
+                files.notes.cover(segment, rule.number);
+            }
+            work.is_unrecorded = true;
+        }
+        drop(files);
+        // A merge may have waited for it.
+        shared.signals.request();
+        result?;
+        debug!(
+            rollup = rule.rollup.name,
+            segments = next.len(),
+            "calculated the values of a rollup"
+        );
+        let rest = &left.segments[first + next.len()..];
+        let complete = match rest.iter().find(|left| is_open(left)) {
+            None => left.arrived,
+            // Nothing is shown before there is everything.
+            Some(_) if is_catching_up => None,
+            Some(_) => left.segments[first + next.len() - 1].closed,
+        };
+        work.finish(&shared, rule, complete)?;
+        Ok(true)
+    }
+
+    /// Calculates values again that a deletion has removed although some of their points are left.
+    fn recalculate(&mut self) -> Result<(), Halt> {
+        self.missing = None;
+        let shared = &self.shared;
+        let deletions = shared.deletions();
+        let waiting = deletions.waiting().flat_map(|deletion| {
+            let values = deletion.waiting_values();
+            values.map(move |values| (deletion, values))
+        });
+        for (deletion, values) in waiting {
+            let rules = shared.rules.get();
+            let mut rollups = rules.rollups().active();
+            // If it was removed, its values are ordinary series, and stay as they are.
+            if let Some(rule) = rollups.find(|rule| rule.rollup.name == values.name) {
+                let mut periods = Vec::new();
+                if values.recalculate_first {
+                    periods.push((values.start, values.start));
+                }
+                if values.recalculate_last {
+                    periods.push((values.end, values.end));
+                }
+                let mut round = Round::new(shared, rule, false);
+                round.calculate_again(&shared.selected(rule, deletion), &periods)?;
+                if !round.refused.is_empty() {
+                    self.missing = Some(values.name.clone());
+                    continue;
+                }
+                shared.sync_values()?;
+            }
+            let mut files = shared.settled_files()?;
+            if files.notes.is_backup_starting {
+                return Ok(());
+            }
+            shared.finish_recalculation(&mut files, deletion.id(), &values.name)?;
+            drop(files);
+            // Points may have waited for this before they can expire.
+            shared.signals.request();
+        }
+        Ok(())
+    }
+}
+
+impl Work {
+    /// Records that the rollup is done with more segments, if it is, and that it is complete up to some time.
+    fn finish(
+        &mut self,
+        shared: &Shared,
+        rule: &RollupRule,
+        complete: Option<i64>,
+    ) -> Result<(), Halt> {
+        if self.refused.is_empty() && shared.record_round(rule.number, self.is_unrecorded)? {
+            self.is_unrecorded = false;
+        }
+        let Some(complete) = complete else {
+            return Ok(());
+        };
+        self.complete = self.complete.max(complete);
+        if let Some(newest) = shared.newest() {
+            // The clock can be ahead.
+            let last = rule.period(self.complete.min(newest)).saturating_sub(1);
+            rule.times.show_until(last);
+        }
+        if self.refused.is_empty() && !self.is_unrecorded {
+            let store = &mut shared.lock_files().store;
+            // If there is no such rollup anymore, this doesn't matter.
+            let _ = store.note_rollup_times(rule.number, self.complete, i64::MIN);
+        }
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Returns the segments that a rollup isn't done with, oldest first, or `None` if it was removed.
+    fn segments_left(&self, rule: &RollupRule) -> Option<Left> {
+        // In this order. Whatever isn't in memory afterwards, but arrived before, is on disk.
+        let now = self.now().wall;
+        let is_in_memory = self.has_points_in_memory(rule);
+        let files = self.lock_files();
+        let (store, notes) = (&files.store, &files.notes);
+        let mut progress = store.rollups().iter();
+        let progress = progress.find(|progress| progress.number == rule.number)?;
+        let (live, last) = (store.segments(), self.read_memory().disk().last().cloned());
+        // One that was just written can be missing.
+        let is_listed =
+            live.last().map(|last| last.path()) == last.as_ref().map(|last| last.path());
+        let arrived = if is_listed && !is_in_memory {
+            Some(now)
+        } else {
+            live.last().and_then(|last| notes.closed(last))
+        };
+        // Live segments that can't be read count among those that it is done with, but they aren't in `live`.
+        let done = store.readable_before(progress.done_segments);
+        let mut segments: Vec<_> = live[done..]
+            .iter()
+            .map(|segment| LeftSegment {
+                closed: notes.closed(segment),
+                is_covered: notes.is_covered(segment, rule.number),
+                is_in_merge: notes.is_in_merge(segment),
+                segment: Arc::clone(segment),
+            })
+            .collect();
+        drop(files);
+        // Those that have no points for it are done already. Looking at all series can take long.
+        for left in segments.iter_mut().filter(|left| !left.is_covered) {
+            let mut series = left.segment.series();
+            if !series.any(|series| rule.selects(series.key())) {
+                left.is_covered = true;
+                let notes = &mut self.lock_files().notes;
+                notes.cover(&left.segment, rule.number);
+            }
+        }
+        Some(Left { segments, arrived })
+    }
+
+    fn complete_time(&self, number: u64) -> i64 {
+        let files = self.lock_files();
+        let mut progress = files.store.rollups().iter();
+        let progress = progress.find(|progress| progress.number == number);
+        progress.map_or(i64::MIN, |progress| progress.complete)
+    }
+
+    /// Prevents that some segments are replaced. Returns false if that happens already.
+    fn claim(&self, segments: &[Arc<Segment>]) -> bool {
+        let mut files = self.lock_files();
+        let live = files.store.segments();
+        let is_free = |segment: &Arc<Segment>| {
+            live.iter().any(|live| Arc::ptr_eq(live, segment)) && !files.notes.is_in_merge(segment)
+        };
+        let are_free = segments.iter().all(is_free);
+        if are_free {
+            files.notes.start_round(segments);
+        }
+        are_free
+    }
+
+    /// Makes the values durable that were written so far.
+    fn sync_values(&self) -> Result<(), Halt> {
+        Ok(self.sync_log(&mut self.lock_log())?)
+    }
+
+    /// Records with which segments a rollup is done. Returns false if that isn't possible now, or not worthwhile because
+    /// there are no new values.
+    fn record_round(&self, number: u64, has_values: bool) -> Result<bool, Halt> {
+        let covered = |files: &crate::deletions::Files| {
+            let mut progress = files.store.rollups().iter();
+            let done = progress.find(|progress| progress.number == number)?;
+            // It can't be done with a segment that can't be read, nor with any after it.
+            let next = files.store.readable_after(done.done_segments).iter();
+            let next = next.take_while(|segment| {
+                files.notes.is_covered(segment, number) && !files.notes.is_in_merge(segment)
+            });
+            Some(next.cloned().collect::<Vec<_>>())
+        };
+        let found = covered(&self.lock_files()).unwrap_or_default();
+        if !has_values && found.len() < SEGMENTS_PER_ROUND {
+            return Ok(false);
+        }
+        // First, since the manifest must not know about values that could still be lost.
+        self.sync_values()?;
+        self.reach(Stage::RollupWritten)?;
+        let mut files = self.settled_files()?;
+        if files.notes.is_backup_starting {
+            return Ok(false);
+        }
+        let segments = covered(&files).unwrap_or_default();
+        if !segments.is_empty() {
+            let files = &mut *files;
+            self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
+            self.reach(Stage::RollupRecorded)?;
+        }
+        Ok(true)
+    }
+
+    /// Returns the series that a rollup selects and a deletion includes.
+    fn selected(&self, rule: &RollupRule, deletion: &Deletion) -> Vec<Arc<SeriesKey>> {
+        let selector: &Selector = &rule.rollup.selector;
+        let ids = self.read_memory().index.select_without_patterns(selector);
+        let mut selected = Vec::new();
+        for ids in ids.chunks(SERIES_PER_LOCK) {
+            let memory = self.read_memory();
+            let keys = ids.iter().filter_map(|&id| memory.index.shared_key(id));
+            let keys: Vec<_> = keys.collect();
+            drop(memory);
+            let includes =
+                |key: &Arc<SeriesKey>| rule.selects(key) && deletion.target().includes(key);
+            selected.extend(keys.into_iter().filter(includes));
+        }
+        selected
+    }
+}

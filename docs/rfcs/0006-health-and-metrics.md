@@ -97,6 +97,10 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_backup_duration_seconds` | gauge | How long the last one took. Missing after a restart, or if it failed |
 | `nova_backup_bytes_total` | counter | Bytes of complete backups |
 | `nova_backup_failures_total` | counter | Backups that failed |
+| `nova_rollup_lag_seconds{rollup}` | gauge | Age of the time before which every point is in a [rollup](0019-rollups.md). Missing while it catches up |
+| `nova_rollup_points_total` | counter | Values of rollups that were stored |
+| `nova_rollup_late_points_total` | counter | Points that arrived after something of their period was deleted, so that no rollup has them |
+| `nova_rollup_skipped_periods_total` | counter | Periods that a rollup left as they were, because a block of their points is damaged |
 | `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
@@ -108,7 +112,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |
-| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, `merge`, or `reload` |
+| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, `merge`, `reload`, or `rollup` |
 | `nova_certificate_expiry_timestamp_seconds` | gauge | Until when clients accept the certificate. Missing without one |
 
 Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue
