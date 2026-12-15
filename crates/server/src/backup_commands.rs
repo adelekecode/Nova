@@ -145,6 +145,7 @@ fn reason(limit: &AppliedLimit) -> String {
         AppliedLimit::Default => "the default limit".to_owned(),
         AppliedLimit::Rule(selector) => format!("the limit for {selector}"),
         AppliedLimit::Series => "the limits that clients gave to single series".to_owned(),
+        AppliedLimit::Rollup(name) => format!("the limit for the values of the rollup {name}"),
     }
 }
 
@@ -162,6 +163,9 @@ fn advice(limit: &AppliedLimit) -> String {
              server keeps them for longer"
                 .to_owned()
         }
+        AppliedLimit::Rollup(name) => format!(
+            "Right after the start, run ROLLUP SET for {name} again with a longer limit after KEEP"
+        ),
     }
 }
 

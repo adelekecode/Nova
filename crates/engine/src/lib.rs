@@ -20,6 +20,7 @@ mod required;
 mod reserve;
 mod restore;
 mod retention;
+mod rollups;
 mod segments;
 mod utc;
 mod view;
@@ -78,6 +79,8 @@ pub use restore::{
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
+pub use rollups::{MAX_ROLLUPS, Rollup, RollupFunctions, RollupStatus};
+use rollups::{Roller, RollupSignals, Rollups};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 use thiserror::Error;
 use tracing::warn;
@@ -107,6 +110,8 @@ pub struct Engine {
     checkpointer: Option<JoinHandle<()>>,
     /// Only runs if writes are acknowledged before they are synchronized.
     syncer: Option<JoinHandle<()>>,
+    /// Calculates rollups.
+    roller: Option<JoinHandle<()>>,
 }
 
 /// What the engine shares with its background threads.
@@ -130,6 +135,9 @@ struct Shared {
     unsynced: Mutex<Unsynced>,
     directory: PathBuf,
     signals: Arc<Signals>,
+    rollup_signals: RollupSignals,
+    /// See [`EngineOptions::max_new_series_per_second`].
+    max_new_series_per_second: usize,
     /// Missing on systems that don't tell how much space is left.
     disk: Option<DiskWatch>,
     /// They also apply to the disk with the backups.
@@ -210,6 +218,9 @@ pub struct EngineOptions {
     pub expiry_delay: Duration,
     /// When the disk counts as almost full.
     pub disk: DiskLimits,
+    /// How many series the values of rollups can create in a second, so that a new rollup doesn't fill the memory before
+    /// anybody notices. 0 turns this off. Writes have no such limit here.
+    pub max_new_series_per_second: usize,
 }
 
 impl Default for EngineOptions {
@@ -221,6 +232,7 @@ impl Default for EngineOptions {
             retention: None,
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
+            max_new_series_per_second: 1000,
         }
     }
 }
@@ -454,9 +466,45 @@ pub enum EngineError {
     /// A rule is malformed. The message says how.
     #[error("invalid retention rule: {0}")]
     InvalidRule(String),
-    /// There would be too many rules.
-    #[error("the limit on retention rules, or on regular expressions in them, is reached")]
+    /// There would be too many rules or rollups.
+    #[error(
+        "the limit on retention rules, on rollups, or on regular expressions in them, is reached"
+    )]
     RuleLimit,
+    /// A rollup makes no sense. The message says why.
+    #[error("invalid rollup: {0}")]
+    InvalidRollup(String),
+    /// A rollup can't have this name. The message says why.
+    #[error("{0}")]
+    RollupName(String),
+    /// There is a rollup with this name, and it isn't the same except for how long values are kept.
+    #[error(
+        "there is a rollup `{0}` already, and only its limit can be changed. Use another name with AS, or remove that \
+         one first"
+    )]
+    RollupExists(String),
+    /// There is no rollup with this name.
+    #[error("there is no rollup `{0}`")]
+    UnknownRollup(String),
+    /// Clients can't change the values of this rollup. Nothing was changed.
+    #[error("the series has values of the rollup `{0}`, which only Nova itself can change")]
+    RollupOutput(String),
+    /// The values of this rollup for the periods at the edges of a deletion can't be calculated again, because some of
+    /// their points are gone already. Nothing was deleted.
+    #[error(
+        "the rollup `{name}` can't be corrected, because some of the points that its values come from are gone \
+         already. Nothing was deleted. {}",
+        .range.map_or_else(
+            || "Delete all points of the series with ALL".to_owned(),
+            |(start, end)| format!("Delete whole periods, for example from {start} to {end}")
+        )
+    )]
+    RollupFrozen {
+        /// The rollup.
+        name: String,
+        /// The smallest range that works and includes the one that was given, unless that is everything.
+        range: Option<(i64, i64)>,
+    },
     /// A series was described that exists already.
     #[error("the series already exists")]
     SeriesExists,
@@ -556,6 +604,12 @@ impl EngineError {
             Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
+            Self::InvalidRollup(_) => "INVALID_ROLLUP",
+            Self::RollupName(_) => "ROLLUP_NAME",
+            Self::RollupExists(_) => "ROLLUP_EXISTS",
+            Self::UnknownRollup(_) => "UNKNOWN_ROLLUP",
+            Self::RollupOutput(_) => "ROLLUP_OUTPUT",
+            Self::RollupFrozen { .. } => "ROLLUP_FROZEN",
             Self::SeriesExists => "SERIES_EXISTS",
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
@@ -642,6 +696,7 @@ impl Engine {
             retention,
             expiry_delay,
             disk: disk_limits,
+            max_new_series_per_second,
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
@@ -659,6 +714,7 @@ impl Engine {
         let segments = directory.join(SEGMENTS_DIRECTORY_NAME);
         let mut store = SegmentStore::open_sharing(segments, |key| memory.index.share(key))?;
         store.require_next(existing);
+        rules.get().rollups().check_progress(directory, &store)?;
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
@@ -671,14 +727,7 @@ impl Engine {
             memory.add_disk_segment(Arc::clone(segment));
         }
         let logs = logs::live(directory, store.first_log())?;
-        let (number, wal, bytes) = match logs.last() {
-            Some(last) => {
-                let wal = Wal::open(&last.path)?;
-                let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
-                (last.number, wal, bytes)
-            }
-            None => (0, Wal::create(logs::path(directory, 0))?, 0),
-        };
+        let (number, wal, bytes) = open_newest_log(directory, logs.last())?;
         if let Some(missing) = last_deletion.filter(|&last| last > number) {
             // New writes would go to a log that counts as older than the deletion.
             return Err(EngineError::MissingLog(logs::path(directory, missing)));
@@ -716,6 +765,8 @@ impl Engine {
             unsynced: Mutex::default(),
             directory: directory.to_owned(),
             signals,
+            rollup_signals: RollupSignals::default(),
+            max_new_series_per_second,
             disk,
             disk_limits,
             backups: Backups::default(),
@@ -731,9 +782,12 @@ impl Engine {
             shared,
             checkpointer: Some(checkpointer),
             syncer: None,
+            roller: None,
         };
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().limit_series(limits.series);
+        engine.shared.add_rollups_to_store()?;
+        engine.roller = Some(Roller::start(Arc::clone(&engine.shared)).map_err(WalError::from)?);
         if durability == Durability::Unsafe {
             let syncer = durability::start_syncer(Arc::clone(&engine.shared));
             engine.syncer = Some(syncer.map_err(WalError::from)?);
@@ -810,10 +864,84 @@ impl Engine {
         writes: Vec<PreparedWrite>,
     ) -> Result<Vec<Result<usize, EngineError>>, EngineError> {
         let shared = &self.shared;
+        // Clients can't change the values of rollups.
+        let rules = shared.rules.get();
+        let refused = writes.iter().map(|write| {
+            let mut metrics = write.series().map(|series| &series.metric);
+            let output = metrics.find_map(|metric| rules.rollups().with_output(metric));
+            output.map(|rule| EngineError::RollupOutput(rule.rollup.name.clone()))
+        });
+        let refused: Vec<_> = refused.collect();
+        let writes = writes.into_iter().zip(&refused);
+        let writes = writes.filter_map(|(write, refused)| refused.is_none().then_some(write));
+        let writes: Vec<_> = writes.collect();
         let mut log = shared.lock_log();
+        let (stored, new_keys) = shared.store(&mut log, writes, Origin::Client)?;
+        drop(log);
+        let mut stored = stored.into_iter();
+        let results = refused.into_iter().map(|refused| match refused {
+            Some(error) => Err(error),
+            None => stored
+                .next()
+                .expect("one result for each write that was stored"),
+        });
+        let mut results: Vec<_> = results.collect();
+        // Those that were described have been counted already.
+        let mut new_keys = new_keys.into_iter();
+        for created in results.iter_mut().flatten() {
+            let keys = new_keys.by_ref().take(*created).flatten();
+            *created = keys
+                .filter(|key| shared.descriptions.get(key).is_none())
+                .map(|key| self.counted(&key))
+                .sum();
+        }
+        Ok(results)
+    }
+}
+
+/// How many series each write created, or why it was refused, and which they are.
+type Stored = (Vec<Result<usize, EngineError>>, Vec<Option<Arc<SeriesKey>>>);
+
+/// Opens the newest log, or creates the first one if there is none. Returns its number, and its size.
+fn open_newest_log(
+    directory: &Path,
+    newest: Option<&logs::LiveLog>,
+) -> Result<(u64, Wal, u64), EngineError> {
+    Ok(match newest {
+        Some(last) => {
+            let wal = Wal::open(&last.path)?;
+            let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
+            (last.number, wal, bytes)
+        }
+        None => (0, Wal::create(logs::path(directory, 0))?, 0),
+    })
+}
+
+/// Who writes points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Origin {
+    Client,
+    /// Nova itself, to the values of a rollup. Points wait for them before they can expire, so they can use some of the
+    /// space that clients can't.
+    Rollup,
+}
+
+impl Shared {
+    /// Stores several writes, as [`Engine::commit`] describes.
+    fn store(
+        &self,
+        log: &mut ActiveLog,
+        writes: Vec<PreparedWrite>,
+        origin: Origin,
+    ) -> Result<Stored, EngineError> {
+        let shared = self;
         let points: usize = writes.iter().map(|write| write.records.len()).sum();
-        shared.sync_if_due(&mut log)?;
-        if let Some(free) = shared.disk_shortage() {
+        shared.sync_if_due(log)?;
+        if origin == Origin::Rollup {
+            if let Some(free) = shared.disk_shortage_for_values() {
+                return Err(EngineError::DiskFull(free));
+            }
+        } else if let Some(free) = shared.disk_shortage() {
             let records = writes.iter().flat_map(|write| &write.records);
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
@@ -826,7 +954,7 @@ impl Engine {
         // keeps queries out. Only a commit adds points or series, and it holds the log, so what is found stays
         // true. Merges remove series that have no points, but not those that are being stored.
         let (memory, resolved) = loop {
-            let had_room = shared.make_room(&mut log, needed)?;
+            let had_room = shared.make_room(log, needed)?;
             #[cfg(test)]
             if let Some(call) = &shared.hook.made_room {
                 call();
@@ -861,7 +989,7 @@ impl Engine {
         let Resolved {
             accepted,
             created,
-            mut results,
+            results,
             refused,
         } = resolved;
         let accepted_points: usize = accepted.iter().map(Vec::len).sum();
@@ -879,7 +1007,7 @@ impl Engine {
             new_keys.extend(keys);
         }
 
-        let appended = shared.append(&mut log, &frames);
+        let appended = shared.append(log, &frames);
         let mut memory = shared.write_memory();
         memory.finish_storing();
         if let Err(error) = appended {
@@ -902,21 +1030,13 @@ impl Engine {
         let is_full = memory.is_full() || log.bytes >= MAX_LOG_BYTES;
         drop(memory);
         if is_full {
-            shared.replace_log(&mut log);
+            shared.replace_log(log);
         }
-        drop(log);
-        // Those that were described have been counted already.
-        let mut new_keys = new_keys.into_iter();
-        for created in results.iter_mut().flatten() {
-            let keys = new_keys.by_ref().take(*created).flatten();
-            *created = keys
-                .filter(|key| shared.descriptions.get(key).is_none())
-                .map(|key| self.counted(&key))
-                .sum();
-        }
-        Ok(results)
+        Ok((results, new_keys))
     }
+}
 
+impl Engine {
     /// Makes all acknowledged writes durable, whatever the mode is.
     ///
     /// # Errors
@@ -975,7 +1095,9 @@ impl Engine {
             return Err(EngineError::InvalidRange);
         }
         // If everything in the range has expired, it is as if the series did not exist.
-        let start = start.max(self.shared.visible().of(series));
+        let visible = self.shared.visible();
+        let start = start.max(visible.of(series));
+        let end = end.min(visible.last_visible(series));
         let mut deletions = earlier.of(series);
         let memory = self.shared.read_memory();
         memory
@@ -1079,13 +1201,16 @@ impl Engine {
         retention: Retention,
     ) -> Result<(), EngineError> {
         let selector = selector.normalized();
-        self.change_rules(|rules| {
+        self.shared.change_rules(|rules, rollups| {
+            if let Some(rule) = rollups.with_output(&selector.metric) {
+                return Err(EngineError::RollupOutput(rule.rollup.name.clone()));
+            }
             rules.retain(|rule| rule.selector != selector);
             rules.push(RetentionRule {
                 selector,
                 retention,
             });
-            true
+            Ok(true)
         })?;
         Ok(())
     }
@@ -1097,28 +1222,11 @@ impl Engine {
     /// Returns an error if the change can't be stored.
     pub fn remove_retention(&self, selector: Selector) -> Result<bool, EngineError> {
         let selector = selector.normalized();
-        self.change_rules(|rules| {
+        self.shared.change_rules(|rules, _| {
             let before = rules.len();
             rules.retain(|rule| rule.selector != selector);
-            rules.len() < before
+            Ok(rules.len() < before)
         })
-    }
-
-    fn change_rules(
-        &self,
-        change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
-    ) -> Result<bool, EngineError> {
-        let store = |rules: &StoredRules| {
-            let store = || Ok(store_rules(&self.shared.directory, rules)?);
-            self.shared.with_reserve(store)
-        };
-        let is_changed = self.shared.rules.change(store, change)?;
-        if is_changed {
-            self.shared.require(RequiredFiles::RULES);
-        }
-        // There can be something to remove for the first time.
-        self.shared.signals.request();
-        Ok(is_changed)
     }
 
     /// Creates a series without any points, with labels to find it by and a limit for its points. This is
@@ -1149,6 +1257,16 @@ impl Engine {
         if let Some(free) = self.shared.disk_shortage() {
             let refuse = |_| Err(EngineError::DiskFull(free));
             return series.into_iter().map(refuse).collect();
+        }
+        let is_output = |series: &SeriesKey| self.shared.check_no_output(&series.metric).is_err();
+        if series.iter().any(|(series, _)| is_output(series)) {
+            // This is rare, so the others can take the long way.
+            let create = |(series, description): (SeriesKey, Description)| {
+                self.shared.check_no_output(&series.metric)?;
+                let results = self.create_many_series(vec![(series, description)]);
+                results.into_iter().collect()
+            };
+            return series.into_iter().map(create).collect();
         }
         let could_expire = self.shared.rules.get().can_expire();
         let has_points = |series: &SeriesKey| {
@@ -1317,11 +1435,13 @@ impl Engine {
             unsynced_for: self.shared.unsynced_for(),
             is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
                 && self.syncer.as_ref().is_none_or(is_running)
+                && self.roller.as_ref().is_none_or(is_running)
                 && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
             merge_failure: failures.merge,
+            rollup_failure: failures.rollup,
             disk: disk_status,
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
@@ -1370,8 +1490,13 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.shared.rollup_signals.stop();
         self.shared.signals.stop();
-        for thread in [self.syncer.take(), self.checkpointer.take()] {
+        for thread in [
+            self.roller.take(),
+            self.syncer.take(),
+            self.checkpointer.take(),
+        ] {
             // A panic there was already reported, and the logs still have everything.
             let _ = thread.map(JoinHandle::join);
         }
@@ -1411,7 +1536,7 @@ impl Shared {
                     Err(error) => index_error = Some(error),
                 }
                 if memory.is_full() {
-                    memory.seal(None);
+                    memory.seal(None, None);
                     drop(memory);
                     is_split = true;
                     self.signals.request();
@@ -1422,7 +1547,7 @@ impl Shared {
                 return Err(error.into());
             }
             if position + 1 < logs.len() {
-                self.write_memory().seal(Some(log.number + 1));
+                self.write_memory().seal(Some(log.number + 1), None);
                 self.signals.request();
             } else if is_split {
                 // Otherwise every restart would replay this log in full until the next checkpoint.
@@ -1491,6 +1616,8 @@ impl Shared {
         self.sync_contents(log)?;
         let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
         self.reach(Stage::LogCreated)?;
+        // Nothing can be written while the log is locked.
+        let closed = self.now().wall;
         *log = ActiveLog {
             number,
             wal,
@@ -1498,7 +1625,7 @@ impl Shared {
             is_stuck: false,
             is_suspect: false,
         };
-        self.write_memory().seal(Some(number));
+        self.write_memory().seal(Some(number), Some(closed));
         self.signals.request();
         Ok(())
     }
@@ -1575,6 +1702,11 @@ impl Shared {
         self.disk.as_ref()?.shortage()
     }
 
+    /// Does the same for the values of rollups.
+    fn disk_shortage_for_values(&self) -> Option<u64> {
+        self.disk.as_ref()?.shortage_for_values()
+    }
+
     /// Returns whether the disk has room for a file of some size that isn't urgent. `frees_space` says whether it
     /// replaces a larger one.
     fn has_room_for_file(&self, bytes: u64, frees_space: bool) -> bool {
@@ -1599,6 +1731,23 @@ impl Shared {
             Err(error) if error.is_disk_full() && (self.reserve.release() || was_kept) => attempt(),
             result => result,
         }
+    }
+
+    fn change_rules(
+        &self,
+        change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+    ) -> Result<bool, EngineError> {
+        let store = |rules: &StoredRules| {
+            let store = || Ok(store_rules(&self.directory, rules)?);
+            self.with_reserve(store)
+        };
+        let is_changed = self.rules.change(store, change)?;
+        if is_changed {
+            self.require(RequiredFiles::RULES);
+        }
+        // There can be something to remove for the first time.
+        self.signals.request();
+        Ok(is_changed)
     }
 
     /// Records that the database can't be opened anymore without a file, which is durable already. Something that has

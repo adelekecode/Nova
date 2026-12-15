@@ -44,6 +44,8 @@ pub struct VisibleSeries {
     key: Arc<SeriesKey>,
     id: SeriesId,
     start: i64,
+    /// The last timestamp that the query can see.
+    end: i64,
     /// What was deleted from it.
     deletions: Vec<Arc<Deletion>>,
 }
@@ -52,6 +54,7 @@ pub struct VisibleSeries {
 #[derive(Clone)]
 struct Visible {
     start: i64,
+    end: i64,
     deletions: Vec<Arc<Deletion>>,
 }
 
@@ -72,6 +75,7 @@ impl View {
         execution.check()?;
         let visible = |key: &SeriesKey| Visible {
             start: cutoffs.of(key),
+            end: cutoffs.last_visible(key),
             deletions: earlier.of(key),
         };
         let (memory, ids) = match query.selection() {
@@ -125,7 +129,7 @@ impl View {
         let mut series = Vec::with_capacity(ids.len());
         let deletions = memory.deletions();
         for (id, key, mut visible) in ids {
-            let start = start.max(visible.start);
+            let (start, end) = (start.max(visible.start), end.min(visible.end));
             if start > end {
                 continue;
             }
@@ -137,6 +141,7 @@ impl View {
                 key,
                 id,
                 start,
+                end,
                 deletions: visible.deletions,
             });
         }
@@ -224,8 +229,9 @@ impl<'a> Source for Reader<'a> {
 
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
         let start = series.start.max(range.start());
-        // Series that expired before the end of the range are not part of the view.
-        TimeRange::new(start, range.end()).unwrap_or(range)
+        // Series that expired before the end of the range are not part of the view, and neither are those of which
+        // nothing can be seen yet.
+        TimeRange::new(start, range.end().min(series.end)).unwrap_or(range)
     }
 
     fn chunks(

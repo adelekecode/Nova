@@ -1,0 +1,541 @@
+//! Calculating the values of a rollup from points, and storing them.
+
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use nova_metrics::Counter;
+use nova_query::{
+    Aggregation, Execution, Function, Limits, Operation, PeriodSummary, Query, QueryError,
+    Selection, SystemClock, TimeRange,
+};
+use nova_storage::{OpenFiles, RollupFunctions, Segment, SegmentBlock, StorageError};
+use nova_types::{Point, SeriesKey};
+use tracing::warn;
+
+use super::RollupRule;
+use crate::{
+    EngineError, Origin, PreparedWrite, Shared, deletions::Deletions, retention::Cutoffs,
+    view::View,
+};
+
+/// Most periods of a series to calculate at once.
+const PERIODS_PER_VIEW: u64 = 4096;
+/// Values to collect before they are stored. Those of one view can be more.
+const VALUES_PER_WRITE: usize = 4096;
+/// Values take about this much in a frame of the log, next to the names of their series.
+const VALUE_BYTES: usize = 32;
+/// Values to put into one frame. It can be more if the names are long, but a single value always fits.
+const MAX_FRAME_BYTES: usize = 8 * 1024;
+/// If a block has points in more periods than this, its timestamps are read to find out which ones.
+const MAX_GUESSED_PERIODS: u64 = 16;
+/// How often to try again while memory has no room for more points, and how long to wait in between.
+const ATTEMPTS: u32 = 50;
+const ATTEMPT_DELAY: Duration = Duration::from_millis(100);
+/// Values are calculated for as long as it takes, and only until the engine closes.
+const LIMITS: Limits = Limits {
+    max_series: usize::MAX,
+    max_points_scanned: u64::MAX,
+    max_result_points: u64::MAX,
+    max_memory_bytes: u64::MAX,
+    timeout: Duration::MAX,
+};
+
+/// Why no more values can be calculated now.
+#[derive(Debug)]
+pub enum Halt {
+    /// The engine closes.
+    Stopped,
+    /// The rollup was removed.
+    Changed,
+    Failed(String),
+}
+
+impl From<EngineError> for Halt {
+    fn from(error: EngineError) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<nova_storage::WalError> for Halt {
+    fn from(error: nova_storage::WalError) -> Self {
+        EngineError::from(error).into()
+    }
+}
+
+/// Periods that follow each other, by the starts of the first and the last one.
+type Run = (i64, i64);
+
+/// Values of one series that aren't stored yet.
+struct Calculated {
+    key: Arc<SeriesKey>,
+    /// What they were calculated for. Some of these periods may have no points.
+    runs: Vec<Run>,
+    periods: Vec<PeriodSummary>,
+}
+
+/// Calculates values from some segments, or for some periods.
+pub struct Round<'a> {
+    shared: &'a Shared,
+    rule: &'a RollupRule,
+    /// Whether this rests as long as it works.
+    is_catching_up: bool,
+    waiting: Vec<Calculated>,
+    waiting_values: usize,
+    /// The deletions that all of these know.
+    seen: Arc<Deletions>,
+    /// When the last values were stored.
+    since: Instant,
+    /// Series whose values could not be created, because a limit is reached.
+    pub refused: BTreeSet<SeriesKey>,
+}
+
+impl<'a> Round<'a> {
+    /// While a rollup is catching up, this rests as long as it works, so that others can use the disk and the processor.
+    pub fn new(shared: &'a Shared, rule: &'a RollupRule, is_catching_up: bool) -> Self {
+        Self {
+            shared,
+            rule,
+            is_catching_up,
+            waiting: Vec::new(),
+            waiting_values: 0,
+            seen: shared.deletions(),
+            since: Instant::now(),
+            refused: BTreeSet::new(),
+        }
+    }
+
+    /// Calculates the values of all periods that have points in some segments, and stores them. With `only`, other
+    /// series are left out.
+    pub fn calculate(
+        &mut self,
+        segments: &[Arc<Segment>],
+        only: Option<&BTreeSet<SeriesKey>>,
+    ) -> Result<(), Halt> {
+        let series = segments.iter().flat_map(|segment| segment.series());
+        let mut keys: Vec<&SeriesKey> = series.map(|series| series.key()).collect();
+        keys.retain(|key| key.metric == self.rule.rollup.selector.metric);
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            self.check()?;
+            let is_included = only.is_none_or(|only| only.contains(key));
+            if is_included && self.rule.selects(key) {
+                let runs = self.touched(segments, key, only.is_none())?;
+                self.add(&Arc::new(key.clone()), &runs)?;
+            }
+        }
+        self.store()
+    }
+
+    /// Calculates the values of some periods again, and stores them.
+    pub fn calculate_again(&mut self, keys: &[Arc<SeriesKey>], runs: &[Run]) -> Result<(), Halt> {
+        for key in keys {
+            self.check()?;
+            self.add(key, runs)?;
+        }
+        self.store()
+    }
+
+    fn check(&self) -> Result<(), Halt> {
+        if self.shared.rollup_signals.stop.is_cancelled() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Returns the periods in which a series has points in some segments, as runs in order with gaps between them. There
+    /// can be a few more.
+    fn touched(
+        &self,
+        segments: &[Arc<Segment>],
+        key: &SeriesKey,
+        count_late: bool,
+    ) -> Result<Vec<Run>, Halt> {
+        let frozen = self.shared.frozen_time(self.rule.number);
+        let mut files = OpenFiles::default();
+        let mut runs = Vec::new();
+        for segment in segments {
+            let Some(series) = segment.get(key) else {
+                continue;
+            };
+            for block in series.blocks(i64::MIN, i64::MAX) {
+                if count_late && block.stats().start < frozen {
+                    self.count_late(&block, frozen, &mut files);
+                }
+                self.add_touched(&block, &mut files, &mut runs)?;
+            }
+        }
+        runs.sort_unstable();
+        let width = self.rule.rollup.width_ms;
+        let mut joined: Vec<Run> = Vec::with_capacity(runs.len());
+        for (first, last) in runs {
+            match joined.last_mut() {
+                Some((_, end)) if first <= end.saturating_add(width) => *end = last.max(*end),
+                _ => joined.push((first, last)),
+            }
+        }
+        Ok(joined)
+    }
+
+    fn add_touched<'b>(
+        &self,
+        block: &SegmentBlock<'b>,
+        files: &mut OpenFiles<'b>,
+        runs: &mut Vec<Run>,
+    ) -> Result<(), Halt> {
+        let stats = block.stats();
+        let run = (self.rule.period(stats.start), self.rule.period(stats.end));
+        if self.count(run) <= MAX_GUESSED_PERIODS.max(u64::from(stats.count)) {
+            runs.push(run);
+            return Ok(());
+        }
+        match block.read_columns(files) {
+            Ok((timestamps, _)) => {
+                let periods = timestamps.iter().map(|&time| self.rule.period(time));
+                for period in periods {
+                    if runs.last().is_none_or(|(_, last)| *last != period) {
+                        runs.push((period, period));
+                    }
+                }
+                Ok(())
+            }
+            Err(StorageError::DamagedBlock(damage)) => {
+                warn!(
+                    rollup = self.rule.rollup.name,
+                    %damage,
+                    "skipped a damaged block, so values of a rollup are missing"
+                );
+                self.shared.metrics.rollup_skipped_periods.increment();
+                Ok(())
+            }
+            Err(error) => Err(EngineError::from(error).into()),
+        }
+    }
+
+    /// Returns how many periods a run has.
+    fn count(&self, (first, last): Run) -> u64 {
+        last.abs_diff(first) / self.rule.rollup.width_ms.unsigned_abs() + 1
+    }
+
+    /// Returns how long some periods are together.
+    fn length(&self, periods: u64) -> i64 {
+        let periods = i64::try_from(periods).unwrap_or(i64::MAX);
+        periods.saturating_mul(self.rule.rollup.width_ms)
+    }
+
+    /// Counts the points of a block whose values can't change anymore.
+    fn count_late<'b>(&self, block: &SegmentBlock<'b>, frozen: i64, files: &mut OpenFiles<'b>) {
+        let stats = block.stats();
+        let late = if stats.end < frozen {
+            u64::from(stats.count)
+        } else {
+            // If it is damaged, this is noticed later.
+            let timestamps = block.read_columns(files).map(|columns| columns.0);
+            timestamps.map_or(0, |timestamps| {
+                timestamps.partition_point(|&time| time < frozen) as u64
+            })
+        };
+        self.shared.metrics.rollup_late_points.add(late);
+    }
+
+    /// Calculates the values of a series for some periods.
+    fn add(&mut self, key: &Arc<SeriesKey>, runs: &[Run]) -> Result<(), Halt> {
+        for runs in self.pieces(runs) {
+            self.calculate_piece(Arc::clone(key), runs)?;
+            if self.waiting_values >= VALUES_PER_WRITE {
+                self.store()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Divides runs so that each group has few enough periods for one view.
+    fn pieces(&self, runs: &[Run]) -> Vec<Vec<Run>> {
+        let width = self.rule.rollup.width_ms;
+        let mut pieces = Vec::new();
+        let (mut piece, mut room) = (Vec::new(), PERIODS_PER_VIEW);
+        for &run in runs {
+            let mut rest = Some(run);
+            while let Some((first, last)) = rest {
+                let count = self.count((first, last)).min(room);
+                // This is at most `last`, so it can't overflow.
+                let end = first + self.length(count - 1);
+                piece.push((first, end));
+                rest = (end < last).then(|| (end + width, last));
+                room -= count;
+                if room == 0 {
+                    pieces.push(std::mem::take(&mut piece));
+                    room = PERIODS_PER_VIEW;
+                }
+            }
+        }
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
+        pieces
+    }
+
+    fn calculate_piece(&mut self, key: Arc<SeriesKey>, runs: Vec<Run>) -> Result<(), Halt> {
+        if self.waiting.is_empty() {
+            self.seen = self.shared.deletions();
+        }
+        let periods = self.summarize(&key, &runs)?;
+        if periods.is_empty() {
+            return Ok(());
+        }
+        self.waiting_values += periods.len() * self.rule.outputs.len();
+        self.waiting.push(Calculated { key, runs, periods });
+        Ok(())
+    }
+
+    /// Calculates the values from the points as they are now.
+    fn summarize(&self, key: &SeriesKey, runs: &[Run]) -> Result<Vec<PeriodSummary>, Halt> {
+        let (Some(&(first, _)), Some(&(_, last))) = (runs.first(), runs.last()) else {
+            return Ok(Vec::new());
+        };
+        let selection = || Selection::Series(vec![key.clone()]);
+        let stop = &self.shared.rollup_signals.stop;
+        let range = TimeRange::new(first, self.rule.period_end(last)).map_err(failed)?;
+        let operation = Operation::Aggregate(Aggregation {
+            function: Function::Avg,
+            bucket_width: Some(self.rule.rollup.width_ms),
+            group_by: None,
+        });
+        let query = Query::new(selection(), range, operation).map_err(failed)?;
+        // Points that have expired count as long as they are there.
+        let rules = self.shared.rules.get();
+        let limit = rules.of(key);
+        let cutoffs = Cutoffs::none(rules);
+        let mut execution = Execution::new(&LIMITS, &SystemClock, stop);
+        let read_memory = || self.shared.read_memory();
+        let view = View::open(
+            &query,
+            &mut execution,
+            &cutoffs,
+            &self.shared.deletions(),
+            read_memory,
+        )
+        .map_err(failed)?;
+        // After the view. So whatever is removed from now on is still in it, and whatever was removed before is noticed.
+        let frozen = self.shared.frozen_time(self.rule.number);
+        let start = frozen.max(limit.cutoff(self.rule.created));
+        let start = self.rule.first_whole_period(start);
+
+        let blocks_read = Counter::default();
+        let reader = view.reader(&blocks_read);
+        let mut periods = Vec::new();
+        let mut skipped = 0;
+        // Those that are left, the next one last.
+        let mut left: Vec<Run> = runs.iter().rev().copied().collect();
+        while let Some((first, last)) = left.pop() {
+            let first = first.max(start);
+            if first > last {
+                continue;
+            }
+            let range = TimeRange::new(first, last).map_err(failed)?;
+            let execution = Execution::new(&LIMITS, &SystemClock, stop);
+            let width = self.rule.rollup.width_ms;
+            match execution.summarize(selection(), range, width, &reader) {
+                Ok(summaries) => {
+                    // Periods that miss points which can't be read keep the values that they had.
+                    let missing = summaries.incomplete;
+                    let is_complete = |start: i64| {
+                        let end = self.rule.period_end(start);
+                        let mut gaps = missing.iter().map(|missing| missing.range);
+                        gaps.all(|gap| gap.end() < start || gap.start() > end)
+                    };
+                    let found = summaries.series.into_iter();
+                    for period in found.flat_map(|series| series.periods) {
+                        if is_complete(period.start) {
+                            periods.push(period);
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                }
+                Err(error) if is_damage(&error) => {
+                    let count = self.count((first, last));
+                    if count == 1 {
+                        skipped += 1;
+                        continue;
+                    }
+                    // Only the periods that need the damaged block are skipped.
+                    let middle = first + self.length(count / 2);
+                    left.push((middle, last));
+                    left.push((first, middle - width));
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        if skipped > 0 {
+            warn!(
+                rollup = self.rule.rollup.name,
+                series = %key,
+                periods = skipped,
+                "skipped values of a rollup because of a damaged block"
+            );
+            self.shared.metrics.rollup_skipped_periods.add(skipped);
+        }
+        Ok(periods)
+    }
+
+    /// Stores what was calculated. If some of the points were deleted in the meantime, it is calculated again first.
+    fn store(&mut self) -> Result<(), Halt> {
+        let mut attempts = 0;
+        while !self.waiting.is_empty() {
+            self.check()?;
+            let written = {
+                let mut log = self.shared.lock_log();
+                // No deletion is accepted while the log is locked.
+                let deletions = self.shared.deletions();
+                let metric = &self.rule.rollup.selector.metric;
+                if deletions.concern_since(&self.seen, metric) {
+                    None
+                } else {
+                    let rules = self.shared.rules.get();
+                    let rule = rules.rollups().get(self.rule.number);
+                    if rule.is_none_or(|rule| rule.is_removed) {
+                        return Err(Halt::Changed);
+                    }
+                    let (writes, owners) = self.prepare()?;
+                    let points: Vec<_> = writes.iter().map(PreparedWrite::points).collect();
+                    let (results, _) = self.shared.store(&mut log, writes, Origin::Rollup)?;
+                    Some((results, owners, points))
+                }
+            };
+            let Some((results, owners, points)) = written else {
+                for Calculated { key, runs, .. } in self.take_waiting() {
+                    self.calculate_piece(key, runs)?;
+                }
+                continue;
+            };
+
+            let (mut created, mut again) = (0, BTreeSet::new());
+            let mut shortage = None;
+            for ((result, owner), points) in results.into_iter().zip(owners).zip(points) {
+                match result {
+                    Ok(series) => {
+                        created += series;
+                        self.shared.metrics.rollup_points.add(points as u64);
+                    }
+                    Err(error @ EngineError::MemoryLimit(_)) => {
+                        shortage = Some(error);
+                        again.insert(owner);
+                    }
+                    Err(EngineError::SeriesMemoryLimit { .. } | EngineError::Index(_)) => {
+                        self.refused
+                            .insert(SeriesKey::clone(&self.waiting[owner].key));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let waiting = self.take_waiting().into_iter().enumerate();
+            let waiting = waiting.filter(|(position, _)| again.contains(position));
+            self.waiting = waiting.map(|(_, calculated)| calculated).collect();
+            self.rest(created);
+            if let Some(shortage) = shortage {
+                attempts += 1;
+                if attempts == ATTEMPTS {
+                    return Err(shortage.into());
+                }
+                self.shared.rollup_signals.rest(ATTEMPT_DELAY);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_waiting(&mut self) -> Vec<Calculated> {
+        self.waiting_values = 0;
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// Makes writes of what was calculated, and tells for each of them where its values are from. None has values of
+    /// several series, since it is refused as a whole.
+    fn prepare(&self) -> Result<(Vec<PreparedWrite>, Vec<usize>), Halt> {
+        let (mut writes, mut owners) = (Vec::new(), Vec::new());
+        for (owner, calculated) in self.waiting.iter().enumerate() {
+            let outputs = self.rule.outputs(&calculated.key.labels);
+            let bytes: usize = outputs
+                .iter()
+                .map(|(_, key)| key.to_string().len() + VALUE_BYTES)
+                .sum();
+            // With very long names, not even one value of each function fits into a frame.
+            let functions = if bytes > MAX_FRAME_BYTES {
+                1
+            } else {
+                outputs.len()
+            };
+            let periods = (MAX_FRAME_BYTES / bytes).max(1);
+            for outputs in outputs.chunks(functions) {
+                for periods in calculated.periods.chunks(periods) {
+                    let values = periods.iter().flat_map(|period| {
+                        outputs.iter().map(|(function, key)| {
+                            let value = value(period, *function);
+                            (key.clone(), Point::new(period.start, value))
+                        })
+                    });
+                    writes.push(PreparedWrite::batch(values)?);
+                    owners.push(owner);
+                }
+            }
+        }
+        Ok((writes, owners))
+    }
+
+    /// Waits if this has created series too fast, or worked for too long.
+    fn rest(&mut self, created: usize) {
+        let worked = self.since.elapsed();
+        let created = u64::try_from(created).unwrap_or(u64::MAX);
+        let expected = match u64::try_from(self.shared.max_new_series_per_second) {
+            Ok(0) | Err(_) => Duration::ZERO,
+            Ok(most) => Duration::from_micros(created.saturating_mul(1_000_000) / most),
+        };
+        let mut rest = expected.saturating_sub(worked);
+        if self.is_catching_up {
+            rest = rest.max(worked);
+        }
+        if !rest.is_zero() {
+            self.shared.rollup_signals.rest(rest);
+        }
+        self.since = Instant::now();
+    }
+}
+
+impl Shared {
+    /// Returns the time before which values of a rollup can't change anymore.
+    fn frozen_time(&self, number: u64) -> i64 {
+        let files = self.lock_files();
+        let mut progress = files.store.rollups().iter();
+        let progress = progress.find(|progress| progress.number == number);
+        progress.map_or(i64::MIN, |progress| progress.frozen)
+    }
+}
+
+fn value(period: &PeriodSummary, function: RollupFunctions) -> f64 {
+    match function {
+        RollupFunctions::MIN => period.min,
+        RollupFunctions::MAX => period.max,
+        RollupFunctions::SUM => period.sum,
+        #[expect(clippy::cast_precision_loss, reason = "a period never has 2^52 points")]
+        _ => period.count as f64,
+    }
+}
+
+/// Returns whether trying again can't help.
+fn is_damage(error: &QueryError) -> bool {
+    match error {
+        QueryError::Corrupt { .. } => true,
+        QueryError::Source(error) => error.code() == "CORRUPT",
+        _ => false,
+    }
+}
+
+fn failed(error: QueryError) -> Halt {
+    match error {
+        QueryError::Cancelled => Halt::Stopped,
+        error => Halt::Failed(error.to_string()),
+    }
+}

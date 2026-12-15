@@ -30,7 +30,7 @@ use crate::{
 fn rules_of(default: Retention, rules: Vec<RetentionRule>) -> Result<Rules, EngineError> {
     let directory = tempdir().unwrap();
     let descriptions = Descriptions::load(directory.path(), 10, 10_000).unwrap();
-    Rules::new(default, rules, Arc::new(descriptions))
+    Rules::new(default, rules, Arc::default(), Arc::new(descriptions))
 }
 
 fn no_rules() -> Rules {
@@ -249,7 +249,9 @@ pub fn let_it_run(engine: &Engine) {
     let signals = &engine.shared.signals;
     let before = signals.sweeps();
     wait_until("the background thread", || {
-        if engine.shared.rules.get().can_expire() || !engine.shared.deletions().is_empty() {
+        let rules = engine.shared.rules.get();
+        let has_rollups = !rules.rollups().is_empty();
+        if rules.can_expire() || has_rollups || !engine.shared.deletions().is_empty() {
             // The first one after this started in time, and has ended once there is another.
             signals.sweeps() >= before + 2
         } else {

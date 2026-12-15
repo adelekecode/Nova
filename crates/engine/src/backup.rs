@@ -405,6 +405,9 @@ impl Shared {
             logs::total_bytes(&self.directory).map_err(|error| at(&self.directory, error))?;
         self.check_room_for_backup(directory, segments.saturating_add(logs))?;
 
+        // Values of rollups that go to the new log won't be in the backup, so it must not say that they exist.
+        let no_records = NoRecords::start(self);
+
         // Cut.
         let (log, timestamp) = {
             let mut log = self.lock_log();
@@ -414,6 +417,7 @@ impl Shared {
         self.reach(Stage::BackupCut)?;
         self.wait_for_segments(log)?;
         let mut captured = self.capture(timestamp)?;
+        drop(no_records);
         self.reach(Stage::BackupCaptured)?;
 
         if let Some(rules) = &captured.rules {
@@ -527,7 +531,7 @@ impl Shared {
             index: Arc::downgrade(segment),
         });
         let needs = |file| store.required_files().contains(file);
-        let stored_rules = self.rules.to_stored(&rules.list());
+        let stored_rules = self.rules.to_stored(&rules.list(), rules.rollups());
         let mut captured = Captured {
             segments: segments.collect(),
             rules: (stored_rules != StoredRules::default() || needs(RequiredFiles::RULES))
@@ -643,6 +647,23 @@ impl Shared {
             )));
         }
         Ok(())
+    }
+}
+
+/// Prevents that progress of rollups is recorded, until it is dropped.
+struct NoRecords<'a>(&'a Shared);
+
+impl<'a> NoRecords<'a> {
+    fn start(shared: &'a Shared) -> Self {
+        shared.lock_files().notes.is_backup_starting = true;
+        Self(shared)
+    }
+}
+
+impl Drop for NoRecords<'_> {
+    fn drop(&mut self) {
+        self.0.lock_files().notes.is_backup_starting = false;
+        self.0.rollup_signals.request();
     }
 }
 

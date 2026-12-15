@@ -164,6 +164,7 @@ fn defaults_stay_the_same() {
                 warn_free_bytes: None,
                 min_free_bytes: None,
             },
+            max_new_series_per_second: 1_000,
         },
         memory_note: None,
     };
