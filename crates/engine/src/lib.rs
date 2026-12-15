@@ -68,7 +68,9 @@ use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
     StoredRules, Wal, WalError, WalFrame, WalRecord, store_rules, sync,
 };
-use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
+use nova_types::{
+    InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
+};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
@@ -894,6 +896,7 @@ impl Engine {
     }
 
     /// Returns the points of one series inclusively between `start` and `end`, ordered by timestamp.
+    /// Those that only say that the series ended are left out ([`nova_types::STALE_MARKER`]).
     ///
     /// A series without labels is distinct from those of the same metric that have labels.
     ///
@@ -1695,6 +1698,8 @@ impl RangeRead {
         }
         points.append(&mut self.recent);
         memory::merge(&mut points);
+        // These only say that the series ended. Earlier, they can still replace another value.
+        points.retain(|point| !is_stale_marker(point.value));
         Ok(points)
     }
 }

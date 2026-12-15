@@ -55,6 +55,8 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_connections` | gauge | Open connections |
 | `nova_http_connections` | gauge | Those of them that use [HTTP](../HTTP.md) |
 | `nova_http_body_bytes` | gauge | Memory that is reserved for the bodies of their requests, and for the points in them |
+| `nova_prometheus_samples_total` | counter | Samples that [Prometheus](../PROMETHEUS.md) sent, by `result`: `stored` or `refused` |
+| `nova_prometheus_refused_total` | counter | What Nova couldn't store of that, by `reason`. Also counts native histograms and exemplars |
 | `nova_connections_accepted_total` | counter | Accepted connections |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
