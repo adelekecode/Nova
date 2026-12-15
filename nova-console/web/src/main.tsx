@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Route, Routes, useLocation } from "react-router";
 import "./app.css";
 import { SessionProvider } from "./lib/session.tsx";
+import { CrashGuard } from "./ui/crash.tsx";
 import { Landing } from "./pages/landing.tsx";
 import { NotFound } from "./pages/not-found.tsx";
 import { SignIn } from "./pages/sign-in.tsx";
@@ -22,6 +23,7 @@ createRoot(document.getElementById("root")!).render(
     <BrowserRouter>
       <SessionProvider>
         <ScrollToStart />
+        <CrashGuard>
         <Suspense>
           <Routes>
             <Route index element={<Landing />} />
@@ -31,6 +33,7 @@ createRoot(document.getElementById("root")!).render(
             <Route path="*" element={<NotFound />} />
           </Routes>
         </Suspense>
+        </CrashGuard>
       </SessionProvider>
     </BrowserRouter>
   </StrictMode>,
