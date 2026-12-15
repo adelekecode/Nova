@@ -302,10 +302,11 @@ fn settings() -> Vec<Setting> {
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
-const OTHER_VARIABLES: [&str; 6] = [
+const OTHER_VARIABLES: [&str; 7] = [
     "NOVA_CONFIG",
     PASSWORD_VARIABLE,
     "NOVA_ADDRESS",
+    "NOVA_TLS_CA",
     "NOVA_HOST",
     "NOVA_CLI_HISTORY",
     "NOVA_COMMIT",
