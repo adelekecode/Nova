@@ -8,6 +8,7 @@ mod descriptions;
 mod discovery;
 mod disk;
 mod durability;
+mod files;
 mod logs;
 mod memory;
 mod merge_policy;
@@ -17,6 +18,7 @@ mod power_loss;
 mod removal_policy;
 mod required;
 mod reserve;
+mod restore;
 mod retention;
 mod segments;
 mod utc;
@@ -68,6 +70,9 @@ use nova_storage::{
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
+pub use restore::{
+    AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
+};
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
@@ -484,6 +489,25 @@ pub enum EngineError {
     /// A backup was given up because of [`Engine::stop_backups`].
     #[error("the backup was given up and removed, because the server is stopping")]
     BackupStopped,
+    /// Files of a backup are not as they were, or this build doesn't know them. Nothing was written.
+    #[error("{0}")]
+    DamagedBackup(Box<DamagedBackup>),
+    /// A backup can't be restored to the directory that was given, for which the message says why. Nothing was written.
+    #[error("{0}")]
+    RestoreRefused(String),
+    /// A backup was not restored completely, so the directory lacks points.
+    #[error(
+        "{} doesn't have everything from the backup, because the restore didn't finish. Delete the directory, and \
+         restore the backup again",
+        .0.display()
+    )]
+    UnfinishedRestore(PathBuf),
+    /// A backup was given as data directory. Using it would change it.
+    #[error(
+        "{} is a backup and not a data directory. Create a database from it with `nova-server restore`",
+        .0.display()
+    )]
+    IsBackup(PathBuf),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -521,6 +545,10 @@ impl EngineError {
             Self::BackupDiskFull(_) => "BACKUP_DISK_FULL",
             Self::BackupFailed(_) => "BACKUP_FAILED",
             Self::BackupStopped => "BACKUP_STOPPED",
+            Self::DamagedBackup(_) => "DAMAGED_BACKUP",
+            Self::RestoreRefused(_) => "RESTORE_REFUSED",
+            Self::UnfinishedRestore(_) => "UNFINISHED_RESTORE",
+            Self::IsBackup(_) => "IS_BACKUP",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -1733,8 +1761,14 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
 /// Takes an exclusive lock on a data directory, creating the directory if needed.
 ///
 /// The operating system releases the lock when the returned file closes, including after a crash,
-/// so a leftover lock file never blocks a restart.
+/// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
+    restore::refuse_unusable(directory)?;
+    lock_directory(directory)
+}
+
+/// Does the same for a directory that a backup is being restored to.
+fn lock_directory(directory: &Path) -> Result<File, EngineError> {
     sync::create_directory(directory, LOCK_FILE_NAME).map_err(WalError::from)?;
     let file = OpenOptions::new()
         .create(true)

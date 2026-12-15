@@ -3,7 +3,7 @@
 //! `docs/rfcs/0020-backup-and-restore.md` describes the steps, and why nothing that was confirmed is missing.
 
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use crate::{
     Engine, EngineError, Shared, UtcTime,
     checkpoint::{MAX_CHECKPOINT_RETRY, Stage},
+    files::{Bytes, at},
     logs,
     retention::Cutoffs,
 };
@@ -644,16 +645,6 @@ impl Shared {
     }
 }
 
-/// An error with the directory that it is about.
-fn at(path: &Path, error: io::Error) -> EngineError {
-    let path = path.to_owned();
-    StorageError::Io {
-        path,
-        source: error,
-    }
-    .into()
-}
-
 /// Turns the error of a step that only writes to the backup into one that can't be taken for a full database.
 fn on_backup_disk(error: StorageError) -> EngineError {
     let error = EngineError::from(error);
@@ -663,22 +654,6 @@ fn on_backup_disk(error: StorageError) -> EngineError {
         ));
     }
     error
-}
-
-/// A size for people.
-struct Bytes(u64);
-
-impl std::fmt::Display for Bytes {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let units = [("GiB", 30), ("MiB", 20), ("KiB", 10)];
-        let unit = units.into_iter().find(|(_, shift)| self.0 >> shift > 0);
-        let Some((unit, shift)) = unit else {
-            return write!(formatter, "{} bytes", self.0);
-        };
-        // Rounding up could say that something fits that doesn't.
-        let tenths = (self.0 >> (shift - 10)) * 10 / 1024;
-        write!(formatter, "{}.{} {unit}", tenths / 10, tenths % 10)
-    }
 }
 
 /// Returns the name of a backup that started at some time in Unix milliseconds, such as `2026-12-14T021500Z`. The names

@@ -347,16 +347,16 @@ struct Merged {
 }
 
 /// Which points a merge can leave out.
-struct Keep {
+pub struct Keep {
     /// Not set if nothing can be removed now.
-    cutoffs: Option<Cutoffs>,
+    pub cutoffs: Option<Cutoffs>,
     /// The segments before the inputs.
-    older: Vec<Arc<DiskSegment>>,
+    pub older: Vec<Arc<DiskSegment>>,
 }
 
 impl Keep {
     /// Returns which points to keep of a series. The deletions must be those from when the new segment was started.
-    fn points(
+    pub fn points(
         &self,
         key: &SeriesKey,
         inputs: &[Arc<DiskSegment>],
@@ -379,7 +379,7 @@ impl Keep {
     ///
     /// An older segment may hold earlier values of its expired points, which must be removed first. See
     /// [`Plan`].
-    fn from(&self, key: &SeriesKey) -> i64 {
+    pub fn from(&self, key: &SeriesKey) -> i64 {
         let Some(cutoffs) = &self.cutoffs else {
             return i64::MIN;
         };

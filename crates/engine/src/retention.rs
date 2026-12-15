@@ -11,7 +11,7 @@ use nova_index::Matcher;
 use nova_storage::{StoredRule, StoredRules, load_rules};
 use nova_types::{MatchKind, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
-use crate::{EngineError, descriptions::Descriptions};
+use crate::{AppliedLimit, EngineError, descriptions::Descriptions};
 
 /// Most rules in one database, since each can be compared with every series of its metric.
 pub const MAX_RETENTION_RULES: usize = 1000;
@@ -98,12 +98,26 @@ impl Rules {
 
     /// Returns how long the points of a series are kept.
     fn of(&self, key: &SeriesKey) -> Retention {
-        if let Some(retention) = self.descriptions.retention(key) {
-            return retention;
-        }
+        let described = self.descriptions.retention(key);
+        described.unwrap_or_else(|| self.rule_for(key).map_or(self.default, |rule| rule.1))
+    }
+
+    /// Returns the rule that applies to a series without a limit of its own.
+    fn rule_for(&self, key: &SeriesKey) -> Option<&(Matcher, Retention)> {
         let rules = self.by_metric.get(&key.metric).into_iter().flatten();
         let mut matching = rules.filter(|(matcher, _)| matcher.matches(key));
-        matching.next().map_or(self.default, |rule| rule.1)
+        matching.next()
+    }
+
+    /// Returns where the limit of a series comes from.
+    pub fn applied_to(&self, key: &SeriesKey) -> AppliedLimit {
+        if self.descriptions.retention(key).is_some() {
+            return AppliedLimit::Series;
+        }
+        let rule = self.rule_for(key);
+        rule.map_or(AppliedLimit::Default, |(matcher, _)| {
+            AppliedLimit::Rule(matcher.selector().clone())
+        })
     }
 
     pub const fn default_retention(&self) -> Retention {

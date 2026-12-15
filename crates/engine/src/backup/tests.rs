@@ -14,7 +14,7 @@ use nova_storage::{BackupFile, DiskSpace, Wal, check_backup};
 use nova_types::Point;
 use tempfile::{TempDir, tempdir};
 
-use super::{Bytes, name_at};
+use super::name_at;
 use crate::{
     Description, DiskSegment, Engine, EngineError, EngineOptions, Hook, UtcTime,
     checkpoint::{
@@ -146,21 +146,6 @@ fn names_come_from_the_time_in_utc() {
         UtcTime::from_millis(1_765_678_503_999).to_string(),
         "2025-12-14 02:15:03 UTC"
     );
-}
-
-#[test]
-fn sizes_are_never_rounded_up() {
-    for (bytes, expected) in [
-        (0, "0 bytes"),
-        (1023, "1023 bytes"),
-        (1024, "1.0 KiB"),
-        (1024 * 1024 - 1, "1023.9 KiB"),
-        (48 << 30, "48.0 GiB"),
-        (1_610_612_736, "1.5 GiB"),
-        (u64::MAX, "17179869183.9 GiB"),
-    ] {
-        assert_eq!(Bytes(bytes).to_string(), expected);
-    }
 }
 
 #[test]
