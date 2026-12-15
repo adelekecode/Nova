@@ -62,7 +62,8 @@ pub use nova_storage::{
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
-    StoredRule, Wal, WalError, WalFrame, WalRecord, read_for_start, store_rules, sync,
+    StoredRule, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
+    store_rules, sync,
 };
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
@@ -610,6 +611,7 @@ impl Engine {
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        let healed = heal_small_files(directory)?;
         let existing = required::check(directory)?;
         let descriptions = Arc::new(Descriptions::load(
             directory,
@@ -680,6 +682,7 @@ impl Engine {
             hook,
             _directory_lock: directory_lock,
         });
+        shared.metrics.copies_healed.add(healed);
         let checkpointer = Checkpointer::start(Arc::clone(&shared)).map_err(WalError::from)?;
         let mut engine = Self {
             shared,
@@ -2034,6 +2037,35 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
     let lock = lock_data_directory(data_directory)?;
     let first_log = SegmentStore::read_first_log(&data_directory.join(SEGMENTS_DIRECTORY_NAME))?;
     Ok((logs::live(data_directory, first_log)?.0, lock))
+}
+
+/// Writes copies of small files again that are missing, damaged, or older than the other copy, and says so. Returns how
+/// many.
+fn heal_small_files(directory: &Path) -> Result<u64, EngineError> {
+    // A copy that only looks damaged for a moment isn't replaced. Waiting for that happens only with real damage, which
+    // tests make often.
+    let pauses = if cfg!(test) {
+        damaged::AT_START
+    } else {
+        damaged::IN_BACKGROUND
+    };
+    let segments = directory.join(SEGMENTS_DIRECTORY_NAME);
+    let healed = heal_copies(directory, &segments, pauses)?;
+    for healed in &healed {
+        let file = healed.path.display();
+        match &healed.failure {
+            None => {
+                warn!(%file, problem = %healed.fault, "wrote a copy of a file again from the other one");
+            }
+            Some(failure) => warn!(
+                %file,
+                problem = %healed.fault,
+                %failure,
+                "could not write a copy of a file again; the other one is used"
+            ),
+        }
+    }
+    Ok(healed.len() as u64)
 }
 
 /// Takes an exclusive lock on a data directory, creating the directory if needed.

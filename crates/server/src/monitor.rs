@@ -750,6 +750,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.log_sync_failures.get(),
     );
     text.counter(
+        "nova_copies_healed",
+        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
+        metrics.copies_healed.get(),
+    );
+    text.counter(
         "nova_log_cut_bytes",
         "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
         metrics.log_bytes_cut.get(),

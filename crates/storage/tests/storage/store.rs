@@ -207,7 +207,10 @@ fn missing_files() {
     assert_eq!((store.segments().len(), store.numbers()), (1, vec![1]));
     drop(store);
 
+    // The other copy of the manifest is used.
     fs::remove_file(directory.path().join("MANIFEST")).unwrap();
+    drop(SegmentStore::open(directory.path()).unwrap());
+    fs::remove_file(directory.path().join("MANIFEST.2")).unwrap();
     let error = SegmentStore::open(directory.path()).unwrap_err();
     assert_eq!(error.code(), "MISSING_MANIFEST");
     assert_eq!(

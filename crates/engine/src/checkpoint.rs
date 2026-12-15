@@ -1461,7 +1461,7 @@ pub mod tests {
     }
 
     /// Waits until the background thread has nothing left to do. Only the active log is left then, next
-    /// to the marker for log 0, and every segment has the copy of its index.
+    /// to the marker for log 0, and every segment has the copy of its index, next to both copies of the manifest.
     pub fn wait_until_idle(engine: &Engine) {
         let directory = &engine.shared.directory;
         wait_until("the background thread", || engine.shared.signals.is_idle());
@@ -1471,8 +1471,8 @@ pub mod tests {
         assert!(active == 0 || nova_storage::Wal::is_moved(logs::path(directory, 0)).unwrap());
         let segments = engine.shared.read_memory().disk();
         let files = list_files(&directory.join("segments")).unwrap();
-        // Each segment with the copy of its index, and the manifest.
-        assert_eq!(files.len(), 2 * segments.len() + 1, "{files:?}");
+        // Each segment with the copy of its index, and both copies of the manifest.
+        assert_eq!(files.len(), 2 * segments.len() + 2, "{files:?}");
         assert_keys_are_shared(engine);
     }
 
@@ -1489,6 +1489,25 @@ pub mod tests {
             }
         }
         Ok(files)
+    }
+
+    /// Returns the second copy of a small file, such as `RULES`.
+    pub fn second_copy(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(nova_storage::SECOND_SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// Writes both copies of a small file, as if both were damaged in the same way.
+    pub fn write_both(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::write(second_copy(path), bytes).unwrap();
+    }
+
+    /// Removes both copies of a small file.
+    pub fn remove_both(path: &Path) {
+        fs::remove_file(path).unwrap();
+        fs::remove_file(second_copy(path)).unwrap();
     }
 
     /// Returns whether the long versions of the tests of crashes and power loss run, as the scheduled checks do with

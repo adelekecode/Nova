@@ -156,6 +156,7 @@ Beyond that, a deletion is refused with `DELETION_LIMIT`, and nothing changes.
 | 4 | CRC-32 of all deletions |
 
 It is replaced like the manifest: written under another name, synchronized, renamed, and the directory synchronized.
+Then the same happens to its [second copy](0001-segment-storage.md#second-copies) `DELETIONS.2`.
 The numbers of logs and segments never decrease from one deletion to the next. Anything else is damage.
 
 **The manifest gets [version 2](0001-segment-storage.md#manifest)** when a database has its first deletion. It names the
