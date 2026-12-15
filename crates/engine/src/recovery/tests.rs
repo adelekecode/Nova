@@ -416,6 +416,7 @@ fn the_oldest_kept_files_go_when_the_disk_is_full() {
         fs::write(kept(number), b"damaged").unwrap();
         let mut note = Note::missing(&logs::path(directory.path(), number), found_ms);
         note.reason = "a part that was synchronized is damaged".to_owned();
+        note.bytes = 7;
         note.store(directory.path()).unwrap();
     }
     let disk = FakeDisk::default();
@@ -433,6 +434,9 @@ fn the_oldest_kept_files_go_when_the_disk_is_full() {
     assert!(kept(7).exists(), "nothing goes while there is space");
 
     disk.set_free(0);
+    // Deleting expired points may make room first.
+    thread::sleep(Duration::from_millis(300));
+    assert!(kept(7).exists(), "deleted at once");
     // It counts once the files and the note are gone. The next one waits a second.
     let started = Instant::now();
     while engine.metrics().damaged_logs_removed.get() == 0 {
@@ -465,7 +469,19 @@ fn a_log_that_is_still_read_is_never_deleted_for_room() {
     renamed.bytes = 7;
     renamed.store(directory.path()).unwrap();
     fs::write(kept(2), b"damaged").unwrap();
+    // A crash took its files, but not the note yet.
+    let mut left = Note::missing(&logs::path(directory.path(), 1), 0);
+    left.bytes = 7;
+    left.store(directory.path()).unwrap();
+    // Nothing of a missing log is kept.
+    let missing = Note::missing(&logs::path(directory.path(), 4), 0);
+    missing.store(directory.path()).unwrap();
 
+    let removed = super::remove_oldest_kept(directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.log, left.log);
+    assert!(!has_note(&logs::path(directory.path(), 1)));
     let removed = super::remove_oldest_kept(directory.path())
         .unwrap()
         .unwrap();
@@ -477,4 +493,5 @@ fn a_log_that_is_still_read_is_never_deleted_for_room() {
             .unwrap()
             .is_none()
     );
+    assert!(has_note(&logs::path(directory.path(), 4)));
 }

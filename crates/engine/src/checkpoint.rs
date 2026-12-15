@@ -60,7 +60,8 @@ const ROOM_PERIOD: Duration = if cfg!(test) {
 };
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
-/// How long to wait after deleting kept files on a full disk before deleting more, so that the disk is looked at again.
+/// How long a full disk waits before kept files are deleted, and again before more are, so that other ways to make room
+/// go first, and the disk is looked at again in between.
 const KEPT_PERIOD: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -452,6 +453,8 @@ pub struct Checkpointer {
     memory_since: Option<(u64, Duration)>,
     /// When kept files were last deleted because the disk was full.
     kept_removed_at: Option<Instant>,
+    /// Since when the disk is too full for writes, as far as this thread has seen.
+    shortage_since: Option<Instant>,
 }
 
 impl Checkpointer {
@@ -479,6 +482,7 @@ impl Checkpointer {
             settling,
             memory_since: None,
             kept_removed_at: None,
+            shortage_since: None,
         };
         thread::Builder::new()
             .name("nova-checkpoint".into())
@@ -493,13 +497,14 @@ impl Checkpointer {
             let is_early = shared.signals.take_merge_early();
             let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
-            self.remove_kept_logs();
             self.keep_reserve();
             self.was_short = shared.read_memory().is_short();
             // Also after a failure. Deleting expired segments can make the room that was missing.
             if is_merge_due {
                 self.try_merge();
             }
+            // Only what nothing else could make room for.
+            self.remove_kept_logs();
             if self.is_failing() && self.has_made_room && self.try_checkpoint() {
                 // Nothing could be merged before that, and writes may need it.
                 shared.signals.request();
@@ -518,6 +523,7 @@ impl Checkpointer {
         let expiry_at = self.can_remove_points().then_some(self.expiry_at);
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
+        let next = [next, self.kept_due()].into_iter().flatten().min();
         next.map_or(Wait::Request, Wait::RequestUntil)
     }
 
@@ -590,10 +596,12 @@ impl Checkpointer {
     /// Deletes the oldest files that a start kept for a damaged log, while the disk is so full that writes are refused.
     /// The oldest copies of damaged data go first, and only once the disk was looked at again after the last ones.
     fn remove_kept_logs(&mut self) {
-        let is_due = self
-            .kept_removed_at
-            .is_none_or(|time| time.elapsed() >= KEPT_PERIOD);
-        if !is_due || self.shared.disk_shortage().is_none() {
+        if self.shared.disk_shortage().is_none() {
+            self.shortage_since = None;
+            return;
+        }
+        self.shortage_since.get_or_insert_with(Instant::now);
+        if self.kept_due().is_some_and(|due| due > Instant::now()) {
             return;
         }
         match recovery::remove_oldest_kept(&self.shared.directory) {
@@ -612,6 +620,15 @@ impl Checkpointer {
                 warn!(%error, "failed to delete the files kept for a damaged log on a full disk");
             }
         }
+    }
+
+    /// When kept files can be deleted next, while the disk is too full for writes.
+    fn kept_due(&self) -> Option<Instant> {
+        let since = self.shortage_since?;
+        let last = self
+            .kept_removed_at
+            .map_or(since, |removed| removed.max(since));
+        Some(last + KEPT_PERIOD)
     }
 
     /// Keeps space for this thread while the disk still has some. If that fails, it is tried again when there
