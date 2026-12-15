@@ -45,12 +45,11 @@ export async function call<T>(
       "Can't reach the console. Check your connection.",
     );
   }
-  if (response.ok)
-    return (
-      response.status === 204 || response.status === 202
-        ? undefined
-        : await response.json()
-    ) as T;
+  if (response.ok) {
+    // Some answers have no body, such as 204, and 202 when there is nothing to wait for.
+    const text = response.status === 204 ? "" : await response.text();
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
   const error = await response.json().then(
     (body) => body.error,
     () => null,
