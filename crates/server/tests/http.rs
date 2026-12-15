@@ -1,6 +1,9 @@
 //! Writing and querying over HTTP, as clients see it.
 #![cfg(feature = "http")]
 
+#[path = "http/prometheus.rs"]
+mod prometheus;
+
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};
@@ -414,7 +417,7 @@ async fn paths_and_methods_are_checked() {
         "/v1",
         "/v1/write/",
         "/v1/Write",
-        "/prometheus/api/v1/write",
+        "/prometheus/api/v1/read",
     ] {
         let answer = client.post(path, "", "cpu 1 2").await;
         assert_eq!(

@@ -95,6 +95,17 @@ influence.
 as in IEEE 754. An aggregation that results in NaN returns the same NaN on every platform. Raw points
 keep the exact bits that were written.
 
+### Series that ended
+
+A client can store that a series ended: as a value with exactly the bits `0x7ff0000000000002`, which isn't a number. It is a
+note about the series, and not a measurement. **All functions leave such points out**, also `count`, and so do raw
+points and the first or last ones. If there is nothing else in a bucket, it has no result. Otherwise, one note would make the
+sum of its bucket NaN, and a sum divided by a count wouldn't be the average.
+
+A note can replace another value at the same time, and be replaced, like any point. All other NaN values follow the table
+above. [RFC 0017](0017-receive-data-from-prometheus.md#series-that-ended) explains where these notes come from. Whoever
+needs them, such as PromQL, reads through the same merge of chunks, which keeps them.
+
 ### Count
 
 Counts are kept as 64-bit integers, and one that does not fit is an error (`COUNT_OVERFLOW`). A result
@@ -170,13 +181,15 @@ these are true:
 - No other chunk in the range overlaps its time span. Otherwise one of its points may have been
   overwritten, or be an overwrite, and would be counted twice.
 - They contain what the query needs: the sum for `sum` and `avg`, or the last value for the last point.
-  `min`, `max`, and `count` need nothing more.
+- They say how many points are [notes that the series ended](#series-that-ended). `min` and `max` don't need this if there
+  is any number in the chunk.
 
 A rate always reads the points, because statistics do not show whether a counter restarted within the
 chunk. Storing the increase of each chunk would change that.
 
 Blocks on disk have all of these except the first value ([RFC 0014](0014-segment-format-2.md)). Those in segments of
-version 1 have no sum and no last value either, so `sum`, `avg`, and the last point read them.
+version 1 have no sum and no last value, and don't say how many notes there are. So `sum`, `avg`, `count`, and the last
+point read them.
 
 ## Limits
 

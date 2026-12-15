@@ -188,6 +188,14 @@ impl Monitor {
                 };
                 line("http", &http);
             }
+            #[cfg(feature = "http")]
+            if let Some((ago, refused)) = metrics.prometheus.describe() {
+                let ago = ago.as_secs();
+                line(
+                    "prometheus",
+                    &format_args!("last request {ago} seconds ago, {refused} samples refused"),
+                );
+            }
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -419,11 +427,13 @@ pub enum RequestKind {
     HttpWrite,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     HttpQuery,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PrometheusWrite,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 20] = [
         "ping",
         "write",
         "batch",
@@ -443,6 +453,7 @@ impl RequestKind {
         "invalid",
         "http_write",
         "http_query",
+        "prometheus_write",
     ];
 
     const fn name(self) -> &'static str {
@@ -480,6 +491,8 @@ pub struct ServerMetrics {
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
     pub http_body_bytes: Gauge,
+    #[cfg(feature = "http")]
+    pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
     #[cfg(feature = "tls")]
     pub tls_failures: crate::tls::Failures,
@@ -546,6 +559,8 @@ impl ServerMetrics {
             "Memory that is reserved for the bodies of HTTP requests, and for their points.",
             self.http_body_bytes.get(),
         );
+        #[cfg(feature = "http")]
+        self.prometheus.write(text);
         text.counter(
             "nova_connections_accepted",
             "Client connections that were accepted.",
