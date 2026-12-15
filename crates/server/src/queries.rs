@@ -600,6 +600,33 @@ mod tests {
         (directory, Arc::new(engine))
     }
 
+    /// Each value is written so that it reads back the same, however small, large, or odd it is.
+    #[tokio::test]
+    async fn a_range_writes_every_value_exactly() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let values = [-0.0, 1e300, f64::NAN, 0.1 + 0.2, -5e-324];
+        let points = values
+            .iter()
+            .zip(-2..)
+            .map(|(&value, time)| ("cpu".parse().unwrap(), Point::new(time, value)));
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        let queries = Queries::new(Arc::new(engine), 1, Limits::default(), Arc::default());
+        let answer = queries
+            .range("cpu".parse().unwrap(), i64::MIN, i64::MAX)
+            .await;
+        assert_eq!(
+            answer.unwrap().answer,
+            // Very large and very small values are written with all their digits.
+            format!(
+                "POINTS 5 -2 -0;-1 {};0 NaN;1 0.30000000000000004;2 {}",
+                1e300, -5e-324
+            )
+        );
+    }
+
     #[tokio::test]
     async fn a_range_has_the_limits_of_a_query() {
         let (_directory, engine) = with_points(10);
