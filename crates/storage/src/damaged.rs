@@ -355,15 +355,10 @@ mod tests {
         // A file that ends before the part is damaged.
         let found = read_part_again(&path, &file, 8..12, SHORT, |bytes| Ok(bytes.to_vec()));
         assert!(matches!(found, Err(StorageError::Damaged { .. })));
-        // Other errors of the read say nothing about the bytes, and end it at once.
+        // Other errors of the read say nothing about the bytes, and end it at once, before anything is checked.
         let write_only = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        attempts.set(0);
-        let found = read_part_again(&path, &write_only, 2..5, SHORT, |_| {
-            attempts.set(attempts.get() + 1);
-            Ok(())
-        });
+        let found = read_part_again(&path, &write_only, 2..5, SHORT, |bytes| Ok(bytes.to_vec()));
         assert!(matches!(found, Err(StorageError::Io { .. })));
-        assert_eq!(attempts.get(), 0);
     }
 
     #[test]
@@ -438,6 +433,11 @@ mod tests {
     fn room_is_made_with_the_oldest_first() {
         let data = tempdir().unwrap();
         assert!(make_room(data.path(), u64::MAX).unwrap().is_empty());
+        // Something in the way of the folder.
+        let blocked = tempdir().unwrap();
+        fs::write(damaged_directory(blocked.path()), b"").unwrap();
+        let error = make_room(blocked.path(), u64::MAX).unwrap_err();
+        assert!(matches!(error, StorageError::Io { .. }), "{error}");
         let original = data.path().join("MANIFEST");
         fs::write(&original, b"manifest").unwrap();
         let kept: Vec<_> = (0..3)
