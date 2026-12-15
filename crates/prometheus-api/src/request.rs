@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use nova_engine::{Engine, Reading};
 use nova_promql::{Expression, LOOK_BACK_MS, PROMETHEUS_VERSION, Query, Steps, evaluate, parse};
-use nova_query::{Cancellation, Execution, Limits, SystemClock, TimeRange};
+use nova_query::{Cancellation, Execution, Incomplete, Limits, SystemClock, TimeRange};
 use nova_types::{RESERVED_LABEL, SeriesKey};
 
 use crate::{
@@ -91,6 +91,8 @@ pub struct Answer {
     pub body: String,
     /// How many points were read for it.
     pub points_scanned: u64,
+    /// Points that could be in the answer, but can't be read. Its warnings name them.
+    pub incomplete: Vec<Incomplete>,
 }
 
 /// A request with parameters that were checked. The text of a query isn't, because that can take longer.
@@ -176,6 +178,7 @@ impl Request {
     pub fn answer(&self, context: &Context) -> Result<Answer, Failure> {
         let mut body = json::START.to_owned();
         let mut points_scanned = 0;
+        let mut incomplete = Vec::new();
         let is_truncated = match &self.work {
             Work::Constant(data) => {
                 body.push_str(data);
@@ -191,8 +194,9 @@ impl Request {
             } => {
                 let limits = parse_limits(context);
                 let expression = parse(text, &limits)?;
-                let (answer, scanned) = run(&expression, *steps, *look_back_ms, context)?;
+                let (answer, scanned, missing) = run(&expression, *steps, *look_back_ms, context)?;
                 points_scanned = scanned;
+                incomplete = missing;
                 if *is_range {
                     json::write_range(&mut body, &answer, *limit, steps);
                 } else {
@@ -201,10 +205,11 @@ impl Request {
                 matches!(&answer, nova_promql::Answer::Series(series) if series.len() > *limit)
             }
         };
-        json::finish(&mut body, is_truncated);
+        json::finish(&mut body, is_truncated, &incomplete);
         Ok(Answer {
             body,
             points_scanned,
+            incomplete,
         })
     }
 }
@@ -234,7 +239,7 @@ fn run(
     steps: Steps,
     look_back_ms: i64,
     context: &Context,
-) -> Result<(nova_promql::Answer, u64), Failure> {
+) -> Result<(nova_promql::Answer, u64, Vec<Incomplete>), Failure> {
     let query = Query::new(expression, steps, look_back_ms)?;
     let mut execution = Execution::new(context.limits, &SystemClock, context.cancellation);
     let selectors: Vec<_> = query
@@ -265,7 +270,8 @@ fn run(
         &query,
         &mut EngineData::new(&snapshot, &reader, &mut execution),
     )?;
-    Ok((answer, execution.explain().points_scanned))
+    let incomplete = execution.incomplete().to_vec();
+    Ok((answer, execution.explain().points_scanned, incomplete))
 }
 
 /// Whether a series was stored before this name was reserved.

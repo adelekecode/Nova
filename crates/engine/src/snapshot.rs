@@ -10,12 +10,11 @@ use std::{
     sync::Arc,
 };
 
-use nova_metrics::Counter;
 use nova_query::{Execution, QueryError, SeriesPoints, TimeRange};
 use nova_types::{NameKind, Point, SeriesId, SeriesKey};
 
 use crate::{
-    Engine,
+    Engine, Shared,
     deletions::Deletions,
     memory::Memory,
     retention::Cutoffs,
@@ -65,7 +64,7 @@ pub struct Reading<'a> {
 pub struct Snapshot<'a> {
     view: View,
     sets: Vec<Set>,
-    blocks_read: &'a Counter,
+    shared: &'a Shared,
 }
 
 /// Series, and where each of them is in the view.
@@ -139,7 +138,7 @@ impl Engine {
             sets: sets
                 .map(|(series, reading)| Set::new(series, reading.range))
                 .collect(),
-            blocks_read: &self.shared.metrics.blocks_read,
+            shared: &self.shared,
         })
     }
 
@@ -381,12 +380,19 @@ impl Snapshot<'_> {
         &self.sets[set].keys
     }
 
-    /// Returns something that reads points, and keeps files open for that.
+    /// Returns something that reads points, and keeps files open for that. It leaves out blocks that can't be read,
+    /// as other queries do, and [`Execution::incomplete`] names them.
     #[must_use]
     pub fn reader(&self) -> SnapshotReader<'_> {
+        let metrics = &self.shared.metrics;
+        let reader = self.view.reader(&metrics.blocks_read).with_gaps(
+            &self.shared.gaps,
+            &metrics.reads_repeated,
+            self.shared.now().wall,
+        );
         SnapshotReader {
             snapshot: self,
-            reader: self.view.reader(self.blocks_read),
+            reader,
         }
     }
 }
@@ -395,6 +401,13 @@ impl Snapshot<'_> {
 pub struct SnapshotReader<'a> {
     snapshot: &'a Snapshot<'a>,
     reader: Reader<'a>,
+}
+
+impl Drop for SnapshotReader<'_> {
+    /// Wakes the background thread for blocks that it doesn't know can't be read.
+    fn drop(&mut self) {
+        self.snapshot.shared.report_new_gaps();
+    }
 }
 
 impl<'a> SnapshotReader<'a> {

@@ -118,6 +118,7 @@ impl Session<'_> {
             });
             if let Ok(answer) = &answer {
                 runner.count_scanned(answer.points_scanned);
+                runner.check_incomplete(&answer.incomplete)?;
             }
             Ok(answer)
         });
