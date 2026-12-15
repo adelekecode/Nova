@@ -69,8 +69,12 @@ struct Found {
 
 /// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
 ///
-/// `retention` is the limit of series that no stored rule matches.
-pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<ExitCode> {
+/// `retention` is the setting for series that no stored rule matches.
+pub fn run(
+    data_directory: &Path,
+    retention: Option<Retention>,
+    apply: bool,
+) -> anyhow::Result<ExitCode> {
     // Neither needs the other, so an error in one doesn't prevent saving what is in the other.
     let logs = run_logs(data_directory, apply);
     println!();
@@ -103,10 +107,10 @@ pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::
 
 /// Reports what is lost with a missing file of limits and, with `apply`, puts an empty one in its place.
 ///
-/// `retention` is the limit of series that no other one applies to.
+/// `retention` is the setting for series that no other limit applies to.
 pub fn run_without(
     data_directory: &Path,
-    retention: Retention,
+    retention: Option<Retention>,
     file: LimitFile,
     apply: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -133,13 +137,14 @@ pub fn run_without(
         println!("Nothing was changed.");
         return Ok(ExitCode::from(DAMAGE_FOUND));
     }
+    let retention = missing.default_retention(retention)?;
     missing
         .give_up()
         .with_context(|| format!("failed to write an empty {file}"))?;
     println!("There is an empty one now. This gave up {lost}.");
     println!();
     println!(
-        "The setting `retention` applies instead, which is {retention} here. Check that it is long enough"
+        "The default limit applies instead, which is {retention} here. Check that it is long enough"
     );
     println!(
         "before you start the server, since it deletes older points, and then set the limits again."
@@ -181,7 +186,11 @@ fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<Found> {
     Ok(found(was_damaged))
 }
 
-fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<Found> {
+fn run_segments(
+    data_directory: &Path,
+    retention: Option<Retention>,
+    apply: bool,
+) -> anyhow::Result<Found> {
     let inspection = inspect_segments(data_directory, retention).with_context(|| {
         format!(
             "failed to check the segments in {}; they were not changed",

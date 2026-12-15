@@ -63,7 +63,7 @@ pub use nova_storage::{
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
-    StoredRule, Wal, WalError, WalFrame, WalRecord, store_rules, sync,
+    StoredRules, Wal, WalError, WalFrame, WalRecord, store_rules, sync,
 };
 use nova_types::{InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey};
 pub use required::{LimitFile, MissingFile, find_missing};
@@ -194,8 +194,9 @@ pub struct EngineOptions {
     /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
     /// is [`Durability::Unsafe`]. Writes wait for the disk when it is too slow for this.
     pub max_unsynced: Duration,
-    /// How long to keep the points of series that no [`RetentionRule`] matches.
-    pub retention: Retention,
+    /// How long to keep the points of series that no [`RetentionRule`] matches. Without it, they are kept forever, or
+    /// for as long as they were before if the database was restored from a backup.
+    pub retention: Option<Retention>,
     /// Reads never return expired points, but they are only deleted once the system's clock and the
     /// limits haven't been changed for this long. Until then, a mistake can be undone.
     pub expiry_delay: Duration,
@@ -209,7 +210,7 @@ impl Default for EngineOptions {
             limits: EngineLimits::default(),
             durability: Durability::default(),
             max_unsynced: Duration::from_secs(1),
-            retention: Retention::FOREVER,
+            retention: None,
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
         }
@@ -1041,7 +1042,7 @@ impl Engine {
         &self,
         change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
     ) -> Result<bool, EngineError> {
-        let store = |rules: &[StoredRule]| {
+        let store = |rules: &StoredRules| {
             let store = || Ok(store_rules(&self.shared.directory, rules)?);
             self.shared.with_reserve(store)
         };

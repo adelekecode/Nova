@@ -64,7 +64,7 @@ fn backup() -> (TempDir, Backup) {
         selector: selector.to_owned(),
         retention_ms: 1000,
     };
-    store_rules(path, &[rule("cpu"), rule("mem")]).unwrap();
+    store_rules(path, &vec![rule("cpu"), rule("mem")].into()).unwrap();
     store_deletions(path, &[deletion("cpu"), deletion("mem"), deletion("disk")]).unwrap();
     let (mut descriptions, _, _) = DescriptionFile::open(path).unwrap();
     let described = StoredDescription {

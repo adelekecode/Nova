@@ -66,7 +66,7 @@ fn open_with_backup_disk(
 ) -> Engine {
     let options = EngineOptions {
         limits: limits(setup.segment_points),
-        retention: setup.retention.parse().unwrap(),
+        retention: Some(setup.retention.parse().unwrap()),
         expiry_delay: setup.delay,
         disk: LIMITS,
         ..EngineOptions::default()

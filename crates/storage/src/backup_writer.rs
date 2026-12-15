@@ -12,7 +12,7 @@ use nova_wal::sync;
 
 use crate::{
     Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Segment, StorageError,
-    StoredDeletion, StoredDescription, StoredRule,
+    StoredDeletion, StoredDescription, StoredRules,
     backup::{self, SEGMENTS_DIRECTORY},
     copy_segment, deletions, descriptions,
     files::{TEMPORARY_SUFFIX, sync_parent},
@@ -141,7 +141,7 @@ impl BackupWriter {
     /// # Errors
     ///
     /// Returns an error if they can't be written.
-    pub fn add_rules(&mut self, rules: &[StoredRule]) -> Result<(), StorageError> {
+    pub fn add_rules(&mut self, rules: &StoredRules) -> Result<(), StorageError> {
         store_rules(&self.partial, rules)?;
         self.list(BackupFile::Rules)
     }

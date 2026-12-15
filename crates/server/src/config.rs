@@ -127,7 +127,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "retention",
             "How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, \
-             s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series",
+             s, m, h, d, w, and y. The default is forever, or in a restored database the limit that it had before. The \
+             command RETENTION sets other limits for some series",
             |config| &mut config.engine.retention,
         )
         .also_after_subcommands(),
@@ -533,16 +534,16 @@ impl Value for Durability {
     }
 }
 
-impl Value for Retention {
+impl Value for Option<Retention> {
     const KIND: Kind =
         Kind::Text("forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y");
 
     fn read(text: &OsStr) -> Option<Self> {
-        text.to_str()?.parse().ok()
+        text.to_str()?.parse().ok().map(Some)
     }
 
     fn show(&self) -> String {
-        self.to_string()
+        self.unwrap_or(Retention::FOREVER).to_string()
     }
 }
 

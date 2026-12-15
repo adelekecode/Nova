@@ -26,7 +26,7 @@ const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("no_banner", "false", "true", |config| config.no_banner = true),
     ("durability", "always", "unsafe", |config| config.engine.durability = Durability::Unsafe),
     ("max_unsynced_ms", "1", "2", |config| config.engine.max_unsynced = millis(2)),
-    ("retention", "1d", "2s", |config| config.engine.retention = Retention::from_millis(2_000)),
+    ("retention", "1d", "2s", |config| config.engine.retention = Some(Retention::from_millis(2_000))),
     ("expiry_delay_ms", "1", "2", |config| config.engine.expiry_delay = millis(2)),
     ("warn_free_disk_bytes", "1", "2", |config| config.engine.disk.warn_free_bytes = Some(2)),
     ("min_free_disk_bytes", "1", "2", |config| config.engine.disk.min_free_bytes = Some(2)),
@@ -149,7 +149,7 @@ fn defaults_stay_the_same() {
             },
             durability: Durability::Group,
             max_unsynced: millis(1_000),
-            retention: Retention::FOREVER,
+            retention: None,
             expiry_delay: millis(600_000),
             disk: DiskLimits {
                 warn_free_bytes: None,
@@ -279,7 +279,7 @@ fn values_can_be_written_in_the_usual_ways() {
         assert_eq!(found.engine.expiry_delay, millis(value), "{text}");
     }
     let found = load(None, &[("NOVA_RETENTION", "Forever")], &[]).unwrap();
-    assert_eq!(found.engine.retention, Retention::FOREVER);
+    assert_eq!(found.engine.retention, Some(Retention::FOREVER));
 }
 
 #[test]

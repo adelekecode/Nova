@@ -7,9 +7,10 @@ use std::{
 };
 
 use nova_storage::{
-    RequiredFiles, SegmentStore, deletions_path, descriptions_path, rules_path,
-    store_no_descriptions, store_rules,
+    RequiredFiles, SegmentStore, StoredRules, deletions_path, descriptions_path, load_rules,
+    rules_path, store_no_descriptions, store_rules,
 };
+use nova_types::Retention;
 
 use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, segments::lock_existing};
 
@@ -95,6 +96,23 @@ pub fn find_missing(
 }
 
 impl MissingFile {
+    /// Returns the limit of the series that no other one applies to once the file was given up, where `setting` is
+    /// [`EngineOptions::retention`](crate::EngineOptions::retention).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the rules are needed for this and can't be read.
+    pub fn default_retention(&self, setting: Option<Retention>) -> Result<Retention, EngineError> {
+        let stored = || match self.file {
+            LimitFile::Rules => Ok(None),
+            LimitFile::Descriptions => load_rules(&self.directory).map(|rules| rules.default_ms),
+        };
+        Ok(match setting {
+            Some(retention) => retention,
+            None => stored()?.map_or(Retention::FOREVER, Retention::from_millis),
+        })
+    }
+
     /// Creates the file without anything in it, so that the database can be opened again. All limits that were in the
     /// lost one are given up, so that points can be deleted that it would have kept.
     ///
@@ -103,7 +121,7 @@ impl MissingFile {
     /// Returns an error if the file can't be written. The database then still needs it, or has it already.
     pub fn give_up(self) -> Result<(), EngineError> {
         match self.file {
-            LimitFile::Rules => store_rules(&self.directory, &[])?,
+            LimitFile::Rules => store_rules(&self.directory, &StoredRules::default())?,
             LimitFile::Descriptions => store_no_descriptions(&self.directory)?,
         }
         Ok(())

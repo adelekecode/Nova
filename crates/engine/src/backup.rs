@@ -14,7 +14,7 @@ use std::{
 
 use nova_storage::{
     Backup, BackupState, BackupWriter, RequiredFiles, Segment as DiskSegment, SegmentFile,
-    StorageError, StoredDeletion, StoredRule, disk_space, is_backup_name,
+    StorageError, StoredDeletion, StoredRules, disk_space, is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -22,7 +22,7 @@ use crate::{
     Engine, EngineError, Shared, UtcTime,
     checkpoint::{MAX_CHECKPOINT_RETRY, Stage},
     logs,
-    retention::{Cutoffs, to_stored},
+    retention::Cutoffs,
 };
 
 /// How long moving points to disk can fail until the backup is given up. After many failures, the next attempt can be
@@ -191,7 +191,7 @@ struct Captured {
     /// In the order of the store.
     segments: Vec<CapturedSegment>,
     /// Missing if the database has none and doesn't need the file. The same goes for the two below.
-    rules: Option<Vec<StoredRule>>,
+    rules: Option<StoredRules>,
     deletions: Option<Vec<StoredDeletion>>,
     /// The first ones that were added.
     descriptions: Option<usize>,
@@ -526,10 +526,10 @@ impl Shared {
             index: Arc::downgrade(segment),
         });
         let needs = |file| store.required_files().contains(file);
-        let stored_rules = to_stored(&rules.list());
+        let stored_rules = self.rules.to_stored(&rules.list());
         let mut captured = Captured {
             segments: segments.collect(),
-            rules: (!stored_rules.is_empty() || needs(RequiredFiles::RULES))
+            rules: (stored_rules != StoredRules::default() || needs(RequiredFiles::RULES))
                 .then_some(stored_rules),
             deletions: (!deletions.is_empty() || needs(RequiredFiles::DELETIONS))
                 .then(|| deletions.to_stored()),

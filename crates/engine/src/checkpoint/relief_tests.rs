@@ -772,7 +772,7 @@ fn open_with_retention(
     now: &Arc<AtomicI64>,
 ) -> Engine {
     let mut options = EngineOptions::from(limits);
-    options.retention = retention.parse().unwrap();
+    options.retention = Some(retention.parse().unwrap());
     options.expiry_delay = Duration::ZERO;
     let now = Arc::clone(now);
     let hook = Hook {

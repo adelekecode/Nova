@@ -45,7 +45,8 @@ pub struct SegmentInspection {
 /// Reads every live segment of a closed database and finds what is damaged, without changing anything.
 ///
 /// Points that were deleted or have expired don't count as lost. This uses the stored limits of series, the
-/// stored rules, and `retention` for series that have neither.
+/// stored rules, and `retention` for series that have neither, see
+/// [`EngineOptions::retention`](crate::EngineOptions::retention).
 ///
 /// # Errors
 ///
@@ -53,7 +54,7 @@ pub struct SegmentInspection {
 /// damaged or missing. A segment that cannot be repaired is part of the result.
 pub fn inspect_segments(
     data_directory: impl AsRef<Path>,
-    retention: Retention,
+    retention: Option<Retention>,
 ) -> Result<SegmentInspection, EngineError> {
     let data_directory = data_directory.as_ref();
     let (directory, lock) = lock_existing(data_directory)?;
@@ -131,7 +132,7 @@ mod tests {
         system_time,
     };
 
-    const FOREVER: Retention = Retention::FOREVER;
+    const FOREVER: Option<Retention> = Some(Retention::FOREVER);
 
     fn cpu() -> SeriesKey {
         "cpu".parse().unwrap()
@@ -261,7 +262,7 @@ mod tests {
         };
         assert_eq!(spans(FOREVER), [Some((1, recent)), Some((1, 2))]);
         let hour = Retention::from_millis(60 * 60 * 1000);
-        let [Some((start, end)), None] = spans(hour)[..] else {
+        let [Some((start, end)), None] = spans(Some(hour))[..] else {
             panic!("only the recent point counts as lost");
         };
         assert!(start > 2 && end == recent);

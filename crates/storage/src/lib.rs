@@ -46,7 +46,7 @@ pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
     RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
-pub use rules::{StoredRule, load_rules, rules_path, store_rules};
+pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
     OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, verify_segment,
 };
