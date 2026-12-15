@@ -84,7 +84,7 @@ struct Reading {
     /// The share of time in which some programs, or all, waited for memory over the last 10 seconds, in percent.
     some: Option<f64>,
     full: Option<f64>,
-    /// Whether the group reached its limit, or the kernel ended a process in it, since the last reading.
+    /// Whether the group ran out of memory since the last reading, so that the kernel had to end a process or would have.
     hit_limit: bool,
 }
 
@@ -92,12 +92,12 @@ impl Reading {
     /// The level that this reading needs at least.
     fn needs(&self) -> u8 {
         let room = self.room.unwrap_or(1.0);
-        if room < 0.05 || self.full.unwrap_or(0.0) > 5.0 || self.hit_limit {
+        if room < 0.10 || self.full.unwrap_or(0.0) > 5.0 || self.hit_limit {
             3
-        } else if room < 0.10 || self.some.unwrap_or(0.0) > 10.0 {
+        } else if room < 0.20 || self.some.unwrap_or(0.0) > 10.0 {
             2
         } else {
-            u8::from(room < 0.25)
+            u8::from(room < 0.35)
         }
     }
 
@@ -106,9 +106,9 @@ impl Reading {
         let room = self.room.unwrap_or(1.0);
         match level {
             0 => false,
-            1 => room >= 0.35,
-            2 => room >= 0.20 && self.some.unwrap_or(0.0) < 2.0,
-            _ => room >= 0.10 && self.full.unwrap_or(0.0) <= 5.0 && !self.hit_limit,
+            1 => room >= 0.45,
+            2 => room >= 0.30 && self.some.unwrap_or(0.0) < 2.0,
+            _ => room >= 0.15 && self.full.unwrap_or(0.0) <= 5.0 && !self.hit_limit,
         }
     }
 }
@@ -193,7 +193,8 @@ impl Signals {
         let events = (self.group.as_deref())
             .and_then(|group| fs::read_to_string(group.join("memory.events")).ok())
             .map(|events| {
-                ["max", "oom_kill"]
+                // Not "max": the kernel also counts that when it drops files to make room, which is usual.
+                ["oom", "oom_kill"]
                     .iter()
                     .filter_map(|name| field(&events, name))
                     .sum()
@@ -431,7 +432,13 @@ mod tests {
         write(
             root,
             "sys/fs/cgroup/nova/memory.events",
-            "low 0\nhigh 0\nmax 3\noom 0\noom_kill 0\n",
+            "low 0\nhigh 0\nmax 9\noom 0\noom_kill 0\n",
+        );
+        assert!(!signals.read().hit_limit, "dropping files is usual");
+        write(
+            root,
+            "sys/fs/cgroup/nova/memory.events",
+            "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n",
         );
         assert!(signals.read().hit_limit);
         assert!(!signals.read().hit_limit);
@@ -441,7 +448,7 @@ mod tests {
         write(
             other.path(),
             "proc/meminfo",
-            "MemTotal: 1048576 kB\nMemAvailable: 104857 kB\n",
+            "MemTotal: 1048576 kB\nMemAvailable: 157286 kB\n",
         );
         let reading = Signals::new(other.path()).read();
         assert_eq!(
