@@ -106,6 +106,27 @@ impl Engine {
         Ok(found.finish())
     }
 
+    /// Lists the first `limit` names that series with points have in their keys. Unlike [`Engine::list`], this leaves
+    /// out what only descriptions have.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the answer needs more memory than a query may use, it takes too long, or it is cancelled.
+    pub fn stored_names(
+        &self,
+        kind: &NameKind,
+        limit: usize,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<Names, QueryError> {
+        let execution = Execution::new(limits, &SystemClock, cancellation);
+        let mut found = Smallest::new(None, limit, limits);
+        add_names(&mut found, &execution, |after, count| {
+            self.indexed_names(kind, after, count)
+        })?;
+        Ok(found.finish())
+    }
+
     /// Returns the `limit` names that most series have, and of those with equally many the ones with the most
     /// values, starting with the largest.
     ///

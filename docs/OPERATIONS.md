@@ -16,6 +16,55 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+### As a service
+
+On Linux with systemd, `scripts/install.sh` installs Nova as a service that starts with the machine. It is in the
+packages of each release for Linux, next to the programs, and it downloads nothing itself:
+
+```bash
+tar -xzf nova-*-linux-amd64.tar.gz
+cd nova-*-linux-amd64
+sudo ./install.sh ./nova-server ./nova-cli
+```
+
+From the repository, give it what `cargo build --release` made: `sudo scripts/install.sh target/release/nova-server
+target/release/nova-cli`. It does this, and waits until Nova answers:
+
+- It adds the user `nova`, and copies the programs to `/usr/local/bin`.
+- It writes `/etc/nova/nova.toml`, which listens on `127.0.0.1:7422` and keeps data in `/var/lib/nova`. That file is
+  yours: the script never writes it again. The [settings below](#configuration-file) go there.
+- It checks the settings as the user `nova`, puts the unit
+  [`deploy/nova-server.service`](../deploy/nova-server.service) in `/etc/systemd/system`, and starts Nova.
+
+**Run it again** for a newer version. It changes only what differs, and restarts Nova only if its program or its unit
+changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
+
+The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
+without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
+a kill, systemd starts it again after 2 seconds, and Nova [recovers by itself](#durability). A stop with `systemctl
+stop` waits until Nova has written what is in memory. After 5 failures within a minute, such as with a mistake in the
+settings, systemd stops trying.
+
+```bash
+systemctl status nova-server        # whether it runs
+journalctl -u nova-server -f        # what it writes
+sudo systemctl restart nova-server  # after a change of /etc/nova/nova.toml
+sudo systemctl edit nova-server     # changes of the unit, which a newer version keeps
+```
+
+With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by itself](#when-memory-gets-short). For a
+`data_dir` elsewhere, add that directory as `ReadWritePaths=`, and let it belong to `nova`. Files that the settings name,
+such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
+belong to `root:nova` with mode `0640`.
+
+To remove Nova, stop the service, and delete the unit and the programs. The data stays in `/var/lib/nova`:
+
+```bash
+sudo systemctl disable --now nova-server
+sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
+sudo systemctl daemon-reload
+```
+
 ## Durability
 
 `--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.
@@ -361,9 +410,21 @@ If a damaged write had replaced an earlier value, the earlier value becomes visi
 
 ## Repairing damaged segments
 
-Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
-starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
-Stop the server first:
+**Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
+`<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
+Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
+The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
+the start.
+
+**A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
+place, and the log names it. Reads that may need its points fail with `CORRUPT`: if the copy of its index can still be
+read, only those of the series and times it holds, and otherwise all reads of points on disk. Writes go on. Nova tries
+the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
+nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
+`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+
+If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
+name the file. The same command finds and repairs this. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
@@ -410,9 +471,11 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.
-- **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
-  missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
-  `repair` names the file and changes no segment. Restore the data directory from a backup.
+- **A damaged index is repaired from its copy.** If the start, the index, or the end of a segment is damaged, or the
+  file was cut short, the report says that the copy of the index was read. `--apply` writes the segment again, so that
+  it has an intact index of its own.
+- **Some damage can't be repaired.** If the copy of the index can't be read either, or the file is missing, nothing
+  shows reliably what the segment held. `repair` names the file and changes no segment. Restore it from a backup.
 - **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
   for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
   In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.

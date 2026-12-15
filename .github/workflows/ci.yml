@@ -39,7 +39,7 @@ jobs:
       - name: Check that the engine doesn't use PromQL
         run: |
           tree=$(cargo tree --locked --package nova-engine --all-features --edges all --prefix none)
-          ! grep nova-promql <<< "$tree"
+          ! grep -E 'nova-prom(ql|etheus)' <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
@@ -65,6 +65,10 @@ jobs:
             --data-urlencode 'q=cpu.usage{host=~"web-.*"} 0 1800000000000 LAST 1')
           echo "$answer"
           test "$(jq -c '[.series[].points[0][1]]' <<< "$answer")" = '[42.5,17]'
+          answer=$(curl --fail-with-body --silent --show-error http://127.0.0.1:7424/prometheus/api/v1/query \
+            --data-urlencode 'query=sum({"cpu.usage"})' --data time=1700000060)
+          echo "$answer"
+          test "$(jq -c '.data.result[0].value' <<< "$answer")" = '[1700000060,"59.5"]'
       - name: Encrypt connections, as the documentation does
         run: |
           cargo build -p nova-server -p nova-cli
@@ -89,6 +93,12 @@ jobs:
           fi
           redis-cli --version > /dev/null 2>&1 || sudo apt-get install --yes redis-tools
           test "$(redis-cli --tls --cacert cert.pem -p 7425 PING)" = PONG
+      # Always the same data and queries, so that a change can't fail because of something else. Others run each week.
+      - name: Compare PromQL with Prometheus
+        run: |
+          scripts/get_prometheus.sh "$RUNNER_TEMP/prometheus"
+          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus" --nova target/debug/nova-server \
+            --seed 1 --databases 3 --queries 500
       - name: Test on a full disk
         run: |
           mkdir "$RUNNER_TEMP/small-disk"
@@ -154,6 +164,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo build --release --locked -p nova-server
       # Nova and the other program share 1 GiB, and the other one takes up to 700 MiB of it.
       - run: sudo python3 scripts/memory_pressure.py target/release/nova-server --work "$RUNNER_TEMP/memory"
@@ -163,6 +175,58 @@ jobs:
         with:
           name: memory-pressure
           path: ${{ runner.temp }}/memory/nova.log
+
+  service:
+    name: Install as a service of systemd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p nova-server -p nova-cli
+      # The unit can only be checked where its program and user exist, so after installing.
+      - name: Install, start, and check the unit
+        run: |
+          sudo scripts/install.sh target/debug/nova-server target/debug/nova-cli
+          systemd-analyze verify /etc/systemd/system/nova-server.service
+          systemd-analyze security --no-pager nova-server
+      - name: Install again, which changes nothing
+        run: |
+          pid=$(systemctl show --property MainPID --value nova-server)
+          output=$(sudo scripts/install.sh target/debug/nova-server target/debug/nova-cli)
+          echo "$output"
+          grep --quiet "nothing changed, and Nova runs" <<<"$output"
+          [[ $(systemctl show --property MainPID --value nova-server) == "$pid" ]]
+      - name: Start again by itself after a kill, with every confirmed point
+        run: |
+          [[ $(nova-cli --raw WRITE cpu.usage 1000 1.5) == OK ]]
+          pid=$(systemctl show --property MainPID --value nova-server)
+          sudo systemctl kill --signal SIGKILL nova-server
+          for _ in {1..60}; do
+            new=$(systemctl show --property MainPID --value nova-server)
+            if [[ $new != 0 && $new != "$pid" ]] && nova-cli PING >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          [[ $(systemctl show --property NRestarts --value nova-server) == 1 ]]
+          [[ $(nova-cli --raw RANGE cpu.usage 0 2000) == "POINTS 1 1000 1.5" ]]
+      - name: Write nowhere but in /var/lib/nova
+        run: |
+          pid=$(systemctl show --property MainPID --value nova-server)
+          sudo find /var/lib/nova -maxdepth 1 | sort
+          [[ $(sudo stat --format %U /var/lib/nova) == nova ]]
+          # In the server's view of the files, /etc is read-only, even for root. A failing `!` wouldn't fail the step.
+          if sudo nsenter --target "$pid" --mount touch /etc/nova-was-here 2>/dev/null; then
+            echo "The server could write in /etc"
+            exit 1
+          fi
+      - name: Stop cleanly
+        run: |
+          sudo systemctl stop nova-server
+          [[ $(systemctl show --property Result --value nova-server) == success ]]
+      - name: Show what the service wrote
+        if: failure()
+        run: sudo journalctl --unit nova-server --no-pager
 
   minimum-rust:
     name: Minimum supported Rust version

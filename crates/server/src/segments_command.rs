@@ -49,6 +49,9 @@ fn print_segment(live: &LiveSegment, series: bool) {
     println!("Size            {} bytes", segment.file_bytes());
     println!("Series          {}", segment.series().len());
     println!("Points          {}", segment.points());
+    if segment.uses_index_copy() {
+        println!("Index           Damaged, so its copy is used");
+    }
     if let Some((start, end)) = segment.span() {
         println!("Times           {start} to {end}");
     }

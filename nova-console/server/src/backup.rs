@@ -596,6 +596,42 @@ mod tests {
         folder
     }
 
+    /// Sends a backup to the real storage and reads it back, with the settings in `nova-console/deploy/.env`:
+    /// `cargo test real_storage -- --ignored --nocapture`. It leaves the file under `checks/`, which no lock holds.
+    #[tokio::test]
+    #[ignore = "needs the BACKUP_ settings and the internet"]
+    async fn real_storage() {
+        let _ = dotenvy::from_path("../deploy/.env");
+        let setting = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        };
+        let backups = Backups::load(setting).unwrap().expect("BACKUP_URL is set");
+        let source = folder("real-source");
+        let large: Vec<u8> = (0..3 * PART + 17)
+            .map(|index| (index * 13 % 251) as u8)
+            .collect();
+        fs::write(source.join("segment"), &large).unwrap();
+        let work = folder("real-work");
+        let (packed, fetched, back) = (
+            work.join("up.nbk"),
+            work.join("down.nbk"),
+            work.join("back"),
+        );
+        pack(&source, &packed, &backups.key).unwrap();
+        let name = format!("checks/server-test-{}.nbk", Uuid::new_v4());
+        let http = reqwest::Client::new();
+        let bytes = upload(&http, &backups, &name, &packed).await.unwrap();
+        download(&http, &backups, &name, &fetched).await.unwrap();
+        assert_eq!(fs::read(&fetched).unwrap(), fs::read(&packed).unwrap());
+        unpack(&fetched, &back, &backups.key).unwrap();
+        assert_eq!(fs::read(back.join("segment")).unwrap(), large);
+        println!("stored and read back {bytes} bytes as {name}");
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(work);
+    }
+
     #[test]
     fn times_are_written_in_utc() {
         assert_eq!(stamp(1_797_287_400_000), "2026-12-14T22-30-00Z");

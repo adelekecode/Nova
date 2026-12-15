@@ -38,7 +38,7 @@ fn state(store: &SegmentStore) -> BackupState {
         version: "0.1.0".to_owned(),
         generation: store.generation(),
         first_log: store.first_log(),
-        segments: store.numbers().to_vec(),
+        segments: store.numbers(),
         required: store.required_files(),
     }
 }

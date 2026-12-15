@@ -187,13 +187,21 @@ proptest! {
         }
 
         if !segments.is_empty() {
-            let missing = path.join(file_name(*missing.get(&segments)));
+            let number = *missing.get(&segments);
+            let missing = path.join(file_name(number));
             fs::remove_file(&missing).unwrap();
-            let error = SegmentStore::open(path).unwrap_err();
+            // It keeps its place, and the start goes on without it.
+            let store = SegmentStore::open(path).unwrap();
+            let [unusable] = store.unusable() else {
+                panic!("{:?}", store.unusable());
+            };
+            prop_assert_eq!(unusable.number, number);
             prop_assert!(
-                matches!(&error, StorageError::MissingSegment(path) if *path == missing),
-                "{}", error
+                matches!(&unusable.error, StorageError::MissingSegment(path) if *path == missing),
+                "{}", unusable.error
             );
+            let usable: Vec<_> = segments.iter().copied().filter(|&live| live != number).collect();
+            prop_assert_eq!(store.numbers(), usable);
         }
     }
 
