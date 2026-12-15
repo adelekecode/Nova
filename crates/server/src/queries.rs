@@ -266,36 +266,8 @@ impl Queries {
             let error = EngineError::InvalidRange;
             return Err(Refusal::new(error.code(), error));
         }
-        self.run(move |runner| {
-            let refuse = |error: QueryError| Refusal::new(error.code(), error);
-            let max_points = runner.limits.max_result_points;
-            let read = runner.engine.start_range(&series, start, end);
-            let read = read.map_err(|error| Refusal::new(error.code(), error))?;
-            let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
-            let points = points.map_err(|error| Refusal::new(error.code(), error))?;
-            let points = points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
-            // Values are written in full, so a point can take hundreds of bytes. They are counted as they are written.
-            let max_bytes = runner.limits.max_memory_bytes;
-            let result_bytes = (points.len() as u64).saturating_mul(RESULT_POINT_BYTES);
-            let capacity = points
-                .len()
-                .saturating_mul(24)
-                .min(usize::try_from(max_bytes).unwrap_or(0));
-            let mut answer = String::with_capacity(capacity + 32);
-            let _ = write!(answer, "POINTS {}", points.len());
-            for (number, Point { timestamp, value }) in points.iter().enumerate() {
-                let separator = if number == 0 { ' ' } else { ';' };
-                let _ = write!(answer, "{separator}{timestamp} {value}");
-                if result_bytes.saturating_add(answer.len() as u64) > max_bytes {
-                    return Err(refuse(QueryError::MemoryLimit(max_bytes)));
-                }
-            }
-            if points.is_empty() {
-                answer.push(' ');
-            }
-            Ok(answer)
-        })
-        .await
+        self.run(move |runner| runner.range(&series, start, end))
+            .await
     }
 
     /// Returns the response to a request for a list. Dropping the future stops the work.
@@ -429,6 +401,40 @@ pub struct QueryRunner {
 }
 
 impl QueryRunner {
+    /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
+    fn range(&self, series: &SeriesKey, start: i64, end: i64) -> Result<String, Refusal> {
+        let refuse = |error: QueryError| Refusal::new(error.code(), error);
+        let max_points = self.limits.max_result_points;
+        let read = self.engine.start_range(series, start, end);
+        let read = read.map_err(|error| Refusal::new(error.code(), error))?;
+        let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
+        let points = points.map_err(|error| Refusal::new(error.code(), error))?;
+        let points = points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        // Values are written in full, so a point can take hundreds of bytes. They are counted as they are written.
+        let max_bytes = self.limits.max_memory_bytes;
+        let result_bytes = (points.len() as u64).saturating_mul(RESULT_POINT_BYTES);
+        let capacity = points
+            .len()
+            .saturating_mul(24)
+            .min(usize::try_from(max_bytes).unwrap_or(0));
+        // So that a read of one series isn't stopped first while memory is short, when others hold more.
+        self.cancellation
+            .show_memory(result_bytes.saturating_add(capacity as u64));
+        let mut answer = String::with_capacity(capacity + 32);
+        let _ = write!(answer, "POINTS {}", points.len());
+        for (number, Point { timestamp, value }) in points.iter().enumerate() {
+            let separator = if number == 0 { ' ' } else { ';' };
+            let _ = write!(answer, "{separator}{timestamp} {value}");
+            if result_bytes.saturating_add(answer.len() as u64) > max_bytes {
+                return Err(refuse(QueryError::MemoryLimit(max_bytes)));
+            }
+        }
+        if points.is_empty() {
+            answer.push(' ');
+        }
+        Ok(answer)
+    }
+
     /// Returns how many names to answer with at most.
     fn names(&self, asked: Option<NonZeroUsize>, default: usize) -> usize {
         let limit = asked.map_or(default, NonZeroUsize::get);
@@ -734,6 +740,35 @@ mod tests {
         queries.stop_largest();
         let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
         assert_eq!(cancelled, [true, true, false]);
+    }
+
+    #[test]
+    fn a_read_of_one_series_shows_what_it_holds() {
+        let (_directory, engine) = with_points(1000);
+        let queries = Queries::new(Arc::clone(&engine), 4, Limits::default(), Arc::default());
+        let runner = |cancellation: &Cancellation| QueryRunner {
+            engine: Arc::clone(&engine),
+            limits: Limits::default(),
+            cancellation: cancellation.clone(),
+            monitor: Arc::default(),
+        };
+        let (range, query) = (Cancellation::new(), Cancellation::new());
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let answer = runner(&range).range(&cpu, 0, 999).unwrap();
+        assert!(answer.starts_with("POINTS 1000 "));
+        let few = validate(command("QUERY cpu 0 9")).unwrap();
+        runner(&query).query(&few).unwrap();
+        assert!(range.memory_bytes() > query.memory_bytes());
+        // So the read is stopped first, not the query that started before it and holds less.
+        for (id, cancellation) in [&query, &range].into_iter().enumerate() {
+            queries.running.lock().unwrap().push(Running {
+                id: id as u64,
+                cancellation: cancellation.clone(),
+                stopped: Arc::default(),
+            });
+        }
+        queries.stop_largest();
+        assert_eq!([query.is_cancelled(), range.is_cancelled()], [false, true]);
     }
 
     #[tokio::test]

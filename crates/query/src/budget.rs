@@ -92,6 +92,11 @@ impl Cancellation {
     pub fn memory_bytes(&self) -> u64 {
         self.0.memory_bytes.load(Ordering::Relaxed)
     }
+
+    /// Shows the memory that the query holds now, for work that doesn't count it with a [`Budget`].
+    pub fn show_memory(&self, bytes: u64) {
+        self.0.memory_bytes.store(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Tracks what a running query uses. Anything that would exceed a limit is refused before it
@@ -194,9 +199,6 @@ impl<'a> Budget<'a> {
 
     /// Lets others see through the cancellation how much the query holds.
     fn show_memory(&self) {
-        self.cancellation
-            .0
-            .memory_bytes
-            .store(self.memory_bytes, Ordering::Relaxed);
+        self.cancellation.show_memory(self.memory_bytes);
     }
 }
