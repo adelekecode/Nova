@@ -602,7 +602,8 @@ proptest! {
             Err(ParseError::SeveralWords(_)) => prop_assert!(!is_one_each),
             command => {
                 prop_assert!(is_one_each || matches!(command, Err(ParseError::UnknownCommand(_))));
-                prop_assert_eq!(command, expected);
+                // Compared as text, since a value of NaN is never equal to itself.
+                prop_assert_eq!(format!("{command:?}"), format!("{expected:?}"));
             }
         }
     }

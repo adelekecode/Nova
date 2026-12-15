@@ -75,7 +75,8 @@ pub struct EngineStatus {
     /// See [`crate::Engine::point_count`]. Expired and deleted points count until they are removed from the
     /// disk.
     pub points: usize,
-    /// Estimated memory for series, points, and the indexes of segments on disk.
+    /// Estimated memory for series, points, the indexes of segments on disk, segments that are written or merged, and
+    /// those that queries still read.
     pub memory_bytes: usize,
     /// What takes up the memory, if series and the indexes of segments leave so little for points that writes are
     /// refused or may be soon, and merging segments doesn't help.

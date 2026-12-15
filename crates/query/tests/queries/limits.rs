@@ -7,6 +7,7 @@ use nova_query::{
 use crate::support::{
     TestChunk, TestClock, TestSource, aggregation, grouped, key, query, run_with,
 };
+use nova_types::Point;
 
 /// Two series with two chunks of two points each.
 fn source() -> TestSource {
@@ -187,4 +188,56 @@ fn cancelled_queries_do_not_start() {
     );
 
     assert_eq!(result.unwrap_err().code(), "CANCELLED");
+}
+
+/// A list of points grows by doubling. What it takes counts before it grows, not only the points in it.
+#[test]
+fn a_list_of_points_counts_what_it_takes() {
+    // Many small chunks, as on disk, so that the list is larger than what is read at once.
+    let peak = |count: i64| {
+        let chunks = (0..count)
+            .map(|time| TestChunk::new(&[(time, 1.0)]))
+            .collect();
+        let source = TestSource::single(chunks);
+        let range = (0, count);
+        let result = run_with(
+            &query(range, Operation::Points),
+            &source,
+            &Limits::default(),
+        )
+        .unwrap();
+        result.explain.peak_memory_bytes
+    };
+    let point = size_of::<Point>() as u64;
+    // The 1,025th point doubles the list from 1,024 to 2,048 points.
+    let grown = peak(1025) - peak(1024);
+    assert!(grown >= 1023 * point, "{grown}");
+    assert!(grown < 1100 * point, "{grown}");
+}
+
+/// Others can see how much a running query holds, to stop the largest when memory is short.
+#[test]
+fn a_cancellation_shows_the_memory_of_its_query() {
+    let cancellation = Cancellation::new();
+    let peak = {
+        let source = TestSource::single(
+            (0..100)
+                .map(|time| TestChunk::new(&[(time, 1.0)]))
+                .collect(),
+        );
+        let query = query((0, 100), Operation::Points);
+        let result = execute(
+            &query,
+            &source,
+            &Limits::default(),
+            &SystemClock,
+            &cancellation,
+        )
+        .unwrap();
+        result.explain.peak_memory_bytes
+    };
+    // What the result holds at the end, which is part of the peak.
+    let held = cancellation.memory_bytes();
+    assert!(held > 0 && held <= peak, "{held} of {peak}");
+    assert_eq!(Cancellation::new().memory_bytes(), 0);
 }

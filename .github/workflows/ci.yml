@@ -1,9 +1,16 @@
 name: CI
 
 on:
+  # Runs on dev save the caches that pull requests start from, since they can only use those of the branch they go
+  # into or of main.
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
+
+# A new push to a pull request makes the checks of the one before pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,6 +31,8 @@ jobs:
         with:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
       # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
@@ -113,6 +122,7 @@ jobs:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           workspaces: nova-console/server
       - run: cargo fmt --manifest-path nova-console/server/Cargo.toml -- --check
       - run: cargo clippy --manifest-path nova-console/server/Cargo.toml --all-targets --locked -- -D warnings
@@ -126,7 +136,27 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo test --workspace --all-features
+
+  memory:
+    name: Little memory and another program that takes more
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p nova-server
+      # Nova and the other program share 1 GiB, and the other one takes up to 700 MiB of it.
+      - run: sudo python3 scripts/memory_pressure.py target/release/nova-server --work "$RUNNER_TEMP/memory"
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-pressure
+          path: ${{ runner.temp }}/memory/nova.log
 
   minimum-rust:
     name: Minimum supported Rust version
@@ -141,6 +171,8 @@ jobs:
           rustup toolchain install "$version" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo check --workspace --all-features --locked
 
   dependencies:
@@ -161,6 +193,8 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov

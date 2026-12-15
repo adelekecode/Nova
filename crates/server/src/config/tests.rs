@@ -142,6 +142,7 @@ fn defaults_stay_the_same() {
                 max_memory_bytes: 268_435_456,
                 timeout: millis(30_000),
             },
+            max_waiting_bytes: 134_217_728,
         },
         engine: EngineOptions {
             limits: EngineLimits {
@@ -191,40 +192,55 @@ fn limits_for_memory_follow_a_machine_with_little() {
     // Nothing changes where Nova doesn't know the memory, and limits are never raised.
     assert_eq!(memory_limits("", None), defaults);
     assert_eq!(memory_limits("", Some(64 << 30)), defaults);
-    assert_eq!(memory_limits("", Some(6 << 30)), defaults);
+    assert_eq!(memory_limits("", Some(8 << 30)), defaults);
 
     let note = |text: &str| Some(format!("Nova lowered {text}"));
     assert_eq!(
         memory_limits("", Some(1 << 30)),
         (
-            357_913_941,
-            64 * MIB,
+            268_435_456,
+            32 * MIB,
             note(
-                "max_memory_bytes to 341 MiB and max_query_memory_bytes to 64 MiB, because this process can use 1024 MiB of memory"
+                "max_memory_bytes to 256 MiB and max_query_memory_bytes to 32 MiB, because this process can use 1024 MiB of memory"
             )
         )
     );
-    // 4 GiB are enough for queries, but not for points and series.
+    // Below 8 GiB, both are lowered, so that all limits together stay within half of the memory.
     assert_eq!(
-        memory_limits("", Some(4 << 30)),
+        memory_limits("", Some(6 << 30)),
         (
-            1_431_655_765,
-            256 * MIB,
-            note("max_memory_bytes to 1365 MiB, because this process can use 4096 MiB of memory")
+            1_610_612_736,
+            192 * MIB,
+            note(
+                "max_memory_bytes to 1536 MiB and max_query_memory_bytes to 192 MiB, because this process can use 6144 MiB of memory"
+            )
         )
     );
     // Never below 16 MiB, which can hardly work.
     let (total, query, _) = memory_limits("", Some(32 * MIB));
     assert_eq!((total, query), (16 << 20, 16 * MIB));
 
+    // Answers that wait for clients, and requests over HTTP, follow too.
+    let waiting = |memory| {
+        load_on(None, &[], &[], memory)
+            .unwrap()
+            .0
+            .limits
+            .max_waiting_bytes
+    };
+    assert_eq!(waiting(None), 128 << 20);
+    assert_eq!(waiting(Some(64 << 30)), 128 << 20);
+    assert_eq!(waiting(Some(1 << 30)), 64 << 20);
+    assert_eq!(waiting(Some(32 * MIB)), 16 << 20);
+
     // A number that was set always counts, also if it is the default.
     assert_eq!(
         memory_limits("max_memory_bytes = \"2GiB\"", Some(1 << 30)),
         (
             2_147_483_648,
-            64 * MIB,
+            32 * MIB,
             note(
-                "max_query_memory_bytes to 64 MiB, because this process can use 1024 MiB of memory"
+                "max_query_memory_bytes to 32 MiB, because this process can use 1024 MiB of memory"
             )
         )
     );

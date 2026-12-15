@@ -75,6 +75,7 @@ impl LocalServer {
         let server = |&address| Server {
             address,
             password: None,
+            encryption: None,
         };
         addresses.map(server).collect()
     }

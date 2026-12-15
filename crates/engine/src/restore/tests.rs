@@ -14,7 +14,7 @@ use tempfile::{TempDir, tempdir};
 use super::{AppliedLimit, RestoreOptions, RestoreReport, Step, StillExpired, restore_at};
 use crate::{
     Description, DiskLimits, Engine, EngineError,
-    checkpoint::tests::damage_block,
+    checkpoint::{Stage, tests::damage_block},
     find_missing, inspect_segments,
     required::LimitFile,
     retention::tests::{
@@ -162,7 +162,12 @@ fn an_empty_database_can_be_restored() {
 fn points_that_have_expired_do_not_come_back() {
     let places = Places::new();
     let setup = setup("1d");
-    let engine = setup.open(&places.data());
+    // Three segments of the same size would be merged into one, sooner or later, so that the backup could have
+    // one or three.
+    let engine = setup.open_with(&places.data(), |stage| match stage {
+        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
+        _ => Ok(()),
+    });
     let old = START - DAY;
     write_segment(&engine, "cpu", &[old, old + 1, old + 2, old + 3]);
     write_segment(&engine, "cpu", &[old + 4, old + 5, START, START + 1]);
@@ -173,6 +178,7 @@ fn points_that_have_expired_do_not_come_back() {
     );
     engine.delete_series(key("cpu"), START, START).unwrap();
     let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert_eq!(files(&places.data()), 3);
     drop(engine);
 
     setup.clock.advance(10);

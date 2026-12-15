@@ -90,8 +90,8 @@ jobs:
       # Not quoted, because it holds several options.
       - run: cargo +nightly miri test -p "$CRATE" $TESTS -- $SKIP
 
-  # Reports threads that use the same memory without synchronizing. Covers the tests that run Nova's
-  # threads in their own process. Those that start a server as a separate process are left out.
+  # Reports threads that use the same memory without synchronizing, also in the servers that the tests
+  # start as separate processes.
   threads:
     name: ThreadSanitizer
     runs-on: ubuntu-latest
@@ -104,12 +104,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
+      # Without this program, reports only have addresses instead of the names of functions.
+      - run: |
+          symbolizer=$(command -v llvm-symbolizer || ls /usr/lib/llvm-*/bin/llvm-symbolizer | sort -V | tail -n 1)
+          test -x "$symbolizer"
+          echo "TSAN_OPTIONS=$TSAN_OPTIONS external_symbolizer_path=$symbolizer" >> "$GITHUB_ENV"
       # The standard library is built too. Otherwise, its own synchronization would look like a mistake.
-      # A failure in one crate must not keep the others from being checked.
-      - run: >
+      # A failure in one crate must not keep the others from being checked. With this shell, a failed test
+      # fails the step although its output goes through tee.
+      - shell: bash
+        run: >
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --no-fail-fast
           -p nova-engine -p nova-metrics -p nova-server -p nova-storage
-          --lib --test storage --test status --test tcp
+          --lib --test storage --test status --test tcp 2>&1 | tee threads.txt
+      # A server that the tests start as a separate process can report a race after its test has passed.
+      - if: always()
+        run: "! grep -A 40 'WARNING: ThreadSanitizer' threads.txt"
+
+  # The tests of crashes and power loss check every state here, and the random tests that take longest run all their
+  # cases. In other runs, they check one state of each kind and fewer cases.
+  long-tests:
+    name: Long tests of crashes, power loss, and random cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NOVA_LONG_TESTS: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo test --locked -p nova-engine -p nova-promql
 
   advisories:
     name: New dependency advisories
