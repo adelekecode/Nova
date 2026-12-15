@@ -6,6 +6,7 @@ import redis
 
 from ._answers import (
     Point,
+    QueryAnswer,
     Retention,
     Series,
     parse_list,
@@ -51,8 +52,9 @@ class Nova:
         """Returns the points of one series. There are none if it doesn't exist."""
         return parse_points(self._redis.execute_command("RANGE", series, start, end))
 
-    def query(self, selector: str, start: int, end: int, *operation: str | int) -> list[Series]:
-        """Returns every series that matches, or what the operation makes of them.
+    def query(self, selector: str, start: int, end: int, *operation: str | int) -> QueryAnswer:
+        """Returns every series that matches, or what the operation makes of them. If points that the answer needs
+        can't be read on the server, it comes without them, and its ``incomplete`` says which.
 
         The operation is written as in COMMANDS.md, with each word as an argument:
         ``query("temperature", start, end, "MAX", "EVERY", 60_000, "BY", "room")``.

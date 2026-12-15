@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_storage::{Keep as KeptPoints, Segment as DiskSegment, StorageError};
+use nova_storage::{
+    Gap, Keep as KeptPoints, RequiredFiles, Segment as DiskSegment, StorageError, segment_number,
+    store_gaps,
+};
 use nova_types::SeriesKey;
 use tracing::{debug, info, warn};
 
@@ -23,6 +26,7 @@ use crate::{
     EngineError, Shared,
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
+    gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
     merge_policy::{FINISHED_BYTES, next_merge, next_relief},
@@ -69,6 +73,8 @@ const KEPT_PERIOD: Duration = if cfg!(test) {
 };
 /// How many copies of indexes are written in one round, so that other work doesn't wait long.
 const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+/// How often notes about lost points are checked again.
+const NOTES_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// When segments that can't be read are tried again, after the start or the last attempt. The last pause repeats.
 const UNUSABLE_RETRIES: [Duration; 3] = if cfg!(test) {
     [Duration::from_millis(10); 3]
@@ -466,6 +472,8 @@ pub struct Checkpointer {
     unusable_at: Option<Instant>,
     /// How often that was tried.
     unusable_tries: usize,
+    /// When to check the notes about lost points again.
+    notes_at: Instant,
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
@@ -519,6 +527,7 @@ impl Checkpointer {
             without_index_copy,
             unusable_at,
             unusable_tries: 0,
+            notes_at: Instant::now(),
             settling,
             memory_since: None,
             kept_removed_at: None,
@@ -538,6 +547,7 @@ impl Checkpointer {
             let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
             self.retry_unusable();
+            self.check_gaps();
             self.keep_reserve();
             self.was_short = shared.read_memory().is_short();
             // Also after a failure. Deleting expired segments can make the room that was missing.
@@ -573,6 +583,101 @@ impl Checkpointer {
         }
         if !self.without_index_copy.is_empty() {
             self.shared.signals.request();
+        }
+    }
+
+    /// Reads blocks that may be lost again when that is due, and writes notes about those that stay damaged. Once a
+    /// day, and after the start, notes are checked as well, and those of blocks that can be read again are removed.
+    fn check_gaps(&mut self) {
+        let now = Instant::now();
+        let gaps = &self.shared.gaps;
+        let mut due = gaps.due(now);
+        let is_notes_due = self.notes_at <= now;
+        if is_notes_due {
+            self.notes_at = now + NOTES_PERIOD;
+            let noted = gaps.notes().into_iter().filter(|gap| gap.block.is_some());
+            due.extend(noted.map(|gap| Suspect {
+                gap,
+                checks: 0,
+                due: now,
+            }));
+        }
+        if due.is_empty() {
+            return;
+        }
+        let memory = self.shared.read_memory();
+        let disk = memory.disk();
+        let unusable: Vec<_> = due
+            .iter()
+            .map(|suspect| memory.is_unusable(suspect.place().0))
+            .collect();
+        drop(memory);
+        let mut changed = None;
+        for (suspect, is_unusable) in due.into_iter().zip(unusable) {
+            let (number, offset) = suspect.place();
+            let segment = disk
+                .iter()
+                .find(|segment| segment_number(segment) == Some(number));
+            let result = match segment {
+                Some(segment) => gaps::read_again(segment, &suspect).map(Some),
+                // Nothing of it can be read.
+                None if is_unusable => Ok(Some(true)),
+                None => Ok(None),
+            };
+            match result {
+                // It was merged or removed since.
+                Ok(None) => {
+                    if gaps.clear(number, offset) {
+                        changed = Some(gaps.notes());
+                    }
+                }
+                Ok(Some(false)) => {
+                    info!(
+                        segment = number,
+                        offset, "a block that couldn't be read can be read again"
+                    );
+                    if gaps.clear(number, offset) {
+                        changed = Some(gaps.notes());
+                    }
+                }
+                Ok(Some(true)) | Err(_) => {
+                    if let Err(error) = &result {
+                        warn!(%error, "failed to read again a block that can't be read");
+                    }
+                    let gap = &suspect.gap;
+                    if let Some(notes) = gaps.still_damaged(number, offset) {
+                        warn!(
+                            series = gap.series.as_ref().map(ToString::to_string),
+                            start = gap.start,
+                            end = gap.end,
+                            points = gap.points,
+                            segment = number,
+                            offset,
+                            fault = gap.fault.as_str(),
+                            "points can't be read, so answers that need them say so"
+                        );
+                        changed = Some(notes);
+                    }
+                }
+            }
+        }
+        if let Some(notes) = changed {
+            self.store_gaps(&notes);
+        }
+    }
+
+    /// Writes the notes about lost points, and makes the manifest require them.
+    fn store_gaps(&self, notes: &[Gap]) {
+        let shared = &self.shared;
+        let generation = shared.gaps.next_generation();
+        let stored = shared.with_reserve(|| Ok(store_gaps(&shared.directory, generation, notes)?));
+        match stored {
+            Ok(()) if !notes.is_empty() => shared.require(RequiredFiles::GAPS),
+            Ok(()) => {}
+            // Queries still go on without the blocks, and it is tried again with the next change.
+            Err(error) => {
+                warn!(%error, "failed to store the notes about points that can't be read");
+            }
         }
     }
 
@@ -624,10 +729,13 @@ impl Checkpointer {
         let expiry_at = self.can_remove_points().then_some(self.expiry_at);
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
+        let notes_at = self.shared.gaps.has_any().then_some(self.notes_at);
+        let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
         let next = next
             .into_iter()
             .chain(self.unusable_at)
             .chain(self.kept_due())
+            .chain(gaps_at)
             .min();
         next.map_or(Wait::Request, Wait::RequestUntil)
     }
@@ -1357,19 +1465,24 @@ pub mod tests {
         hash::Hash,
         io::Error,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex, mpsc},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::{Duration, Instant, SystemTime},
     };
 
+    use nova_query::{Cancellation, Limits, Query, Selection, TimeRange};
     use nova_types::{Point, SeriesKey};
     use proptest::prelude::*;
     use tempfile::{TempDir, tempdir};
 
     use super::{DiskSegment, Stage};
     use crate::{
-        Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions,
-        UnclearStart, inspect_logs, logs, repair_logs, retention::tests::wait_until,
+        Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions, UnclearStart,
+        inspect_logs, logs, repair_logs, retention::tests::wait_until,
     };
 
     /// The mark at the end of a complete log, with its header.
@@ -1538,11 +1651,11 @@ pub mod tests {
         copy.expect("the directory never stopped changing")
     }
 
-    /// Lets warnings be formatted from now on, in every thread, and prints nothing. Otherwise, no test would run the
-    /// code that describes a failure.
+    /// Lets warnings and information be formatted from now on, in every thread, and prints nothing. Otherwise, no test
+    /// would run the code that describes a failure or a recovery.
     pub fn format_warnings() {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(tracing::Level::INFO)
             .with_writer(std::io::sink);
         // Another test may have done this already.
         let _ = subscriber.try_init();
@@ -2084,7 +2197,8 @@ pub mod tests {
     }
 
     #[test]
-    fn a_damaged_block_fails_only_the_reads_that_need_it() {
+    fn a_damaged_block_is_left_out_noted_and_back_once_it_can_be_read() {
+        format_warnings();
         let directory = tempdir().unwrap();
         let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
         let mut model = Model::new();
@@ -2109,11 +2223,154 @@ pub mod tests {
         let failure = engine.status().merge_failure.unwrap();
         assert!(failure.contains(&first.display().to_string()), "{failure}");
 
-        let error = engine.range(&series(0), i64::MIN, i64::MAX).unwrap_err();
-        assert!(matches!(error, EngineError::Storage(_)));
-        assert_eq!(error.code(), "CORRUPT");
+        // Reads go on without the block, and the background thread notes it.
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        wait_until("a note about the block", || {
+            engine.shared.gaps.notes().len() == 1
+        });
         assert!(engine.range(&series(0), 13, 13).is_ok());
         assert!(engine.range(&series(1), i64::MIN, i64::MAX).is_ok());
+        assert_eq!(engine.status().gaps, 1);
+        drop(engine);
+
+        // The note lasts, and the manifest requires it.
+        let gaps = directory.path().join("GAPS");
+        let note = fs::read(&gaps).unwrap();
+        fs::remove_file(&gaps).unwrap();
+        let error = Engine::open_with_limits(directory.path(), limits(4))
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "MISSING_GAPS");
+        fs::write(&gaps, &note).unwrap();
+
+        // Once the block can be read, the note goes after the next start, and everything is there.
+        damage_block(&first, 0);
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        // A note was stored, and then none.
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap();
+        wait_until("the note to go", || stored() == (2, Vec::new()));
+        assert_eq!(engine.status().gaps, 0);
+        check(&engine, &model, "with the block back");
+    }
+
+    /// Writes operations until there is one segment on disk, and returns it.
+    fn one_segment(engine: &Engine, model: &mut Model) -> PathBuf {
+        for operation in operations() {
+            apply(engine, model, &operation);
+            wait_until_idle(engine);
+            if engine.disk_segment_count() == 1 {
+                break;
+            }
+        }
+        engine.shared.read_memory().disk()[0].path().to_owned()
+    }
+
+    /// Notes are checked after each start. One stays while its segment can't be read, and goes once the segment was
+    /// merged into another.
+    #[test]
+    fn a_note_stays_while_its_segment_cant_be_read_and_goes_with_it() {
+        format_warnings();
+        let directory = tempdir().unwrap();
+        let open = || Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1.len();
+        let engine = open();
+        let mut model = Model::new();
+        let first = one_segment(&engine, &mut model);
+        damage_block(&first, 0);
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        wait_until("a note about the block", || stored() == 1);
+        drop(engine);
+
+        // Without the segment and the copy of its index, nothing of it can be read, and the note stays.
+        let elsewhere = |path: &Path| directory.path().join(path.file_name().unwrap());
+        let copy = first.with_extension("index");
+        fs::rename(&first, elsewhere(&first)).unwrap();
+        fs::rename(&copy, elsewhere(&copy)).unwrap();
+        let engine = open();
+        wait_until("the notes to be checked", || {
+            engine.shared.signals.is_waiting()
+        });
+        let status = engine.status();
+        assert_eq!((status.unusable_segments, status.gaps), (1, 1));
+        assert_eq!(stored(), 1);
+
+        // Once the segment is back, it gets the copy of its index again.
+        fs::rename(elsewhere(&first), &first).unwrap();
+        wait_until("the segment to be read again", || {
+            engine.status().unusable_segments == 0
+        });
+        wait_until("the copy of its index", || copy.exists());
+
+        // The block can be read again, but the note is only checked after the next start. Until then, the segment is
+        // merged with newer ones.
+        damage_block(&first, 0);
+        let is_live = |engine: &Engine| {
+            let disk = engine.shared.read_memory().disk();
+            disk.iter().any(|segment| segment.path() == first)
+        };
+        for operation in operations().iter().cycle().take(40) {
+            apply(&engine, &mut model, operation);
+            // With a note, the background thread is never idle, since it checks notes again a day later.
+            wait_until("points on disk, and merged", || {
+                let is_on_disk = engine.shared.read_memory().oldest_sealed().is_none();
+                is_on_disk && engine.shared.signals.is_waiting()
+            });
+            if !is_live(&engine) {
+                break;
+            }
+        }
+        assert!(!is_live(&engine));
+        assert_eq!((engine.status().gaps, stored()), (1, 1));
+        drop(engine);
+
+        let engine = open();
+        wait_until("the note to go", || stored() == 0);
+        assert_eq!(engine.status().gaps, 0);
+        check(&engine, &model, "without the note");
+    }
+
+    /// A block whose segment can't be opened when it is read again is noted as one that is still damaged.
+    #[test]
+    fn a_block_is_noted_when_reading_it_again_fails() {
+        format_warnings();
+        let directory = tempdir().unwrap();
+        let (paused, is_paused) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel::<()>();
+        let is_resumed = Mutex::new(is_resumed);
+        let is_armed = Arc::new(AtomicBool::new(false));
+        let pause = {
+            let is_armed = Arc::clone(&is_armed);
+            hook(move |stage| {
+                if stage == Stage::SegmentWritten && is_armed.swap(false, Ordering::Relaxed) {
+                    paused.send(()).unwrap();
+                    is_resumed.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            })
+        };
+        let engine = Engine::open_with_hook(directory.path(), limits(4), pause).unwrap();
+        let first = one_segment(&engine, &mut Model::new());
+        damage_block(&first, 0);
+
+        // The background thread waits while it writes the next segment, so it can't read the block again before the
+        // segment's file is gone.
+        is_armed.store(true, Ordering::Relaxed);
+        let points = (100..108).map(|timestamp| (series(1), Point::new(timestamp, 1.0)));
+        engine.write_batch(points).unwrap();
+        is_paused.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        assert_eq!(engine.status().gaps, 1);
+        let elsewhere = directory.path().join(first.file_name().unwrap());
+        fs::rename(&first, &elsewhere).unwrap();
+        resume.send(()).unwrap();
+
+        wait_until("a note about the block", || {
+            engine.shared.gaps.notes().len() == 1
+        });
+        fs::rename(&elsewhere, &first).unwrap();
+        drop(engine);
+        let (_, notes) = nova_storage::load_gaps(directory.path()).unwrap();
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]
@@ -2176,7 +2433,17 @@ pub mod tests {
         let held = DiskSegment::open(&first).unwrap();
         let copy = first.with_extension("index");
         let elsewhere = |path: &Path| directory.path().join(path.file_name().unwrap());
-        let is_corrupt = |result: Result<Vec<Point>, EngineError>| matches!(result, Err(EngineError::Storage(error)) if error.code() == "CORRUPT");
+        // What a query of all points of a series says it lacks.
+        let incomplete = |engine: &Engine, index: usize, start: i64, end: i64| {
+            let range = TimeRange::new(start, end).unwrap();
+            let query = Query::new(
+                Selection::Series(vec![series(index)]),
+                range,
+                nova_query::Operation::Points,
+            );
+            let result = engine.query(&query.unwrap(), &Limits::default(), &Cancellation::new());
+            result.unwrap().incomplete
+        };
 
         // Without the copy of its index, it could have points of any series.
         fs::rename(&first, elsewhere(&first)).unwrap();
@@ -2190,11 +2457,17 @@ pub mod tests {
             (1, 1)
         );
         for index in 0..SERIES.len() {
-            assert!(is_corrupt(engine.range(&series(index), i64::MIN, i64::MAX)));
+            let [missing] = &incomplete(&engine, index, i64::MIN, i64::MAX)[..] else {
+                panic!("{index}");
+            };
+            assert_eq!(
+                (missing.range.start(), missing.range.end(), missing.points),
+                (i64::MIN, i64::MAX, None)
+            );
         }
         drop(engine);
 
-        // With it, only reads of what it has fail.
+        // With it, only answers that need what it has say that they lack it.
         fs::rename(elsewhere(&copy), &copy).unwrap();
         let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
         for operation in operations {
@@ -2208,9 +2481,13 @@ pub mod tests {
             for (start, end) in [(i64::MIN, i64::MAX), (3, 12), (7, 7), (20, 30)] {
                 let found = engine.range(&series(index), start, end);
                 let has = held.get(&series(index));
+                let lacks = incomplete(&engine, index, start, end);
                 if has.is_some_and(|series| series.blocks(start, end).len() > 0) {
-                    assert!(is_corrupt(found), "{name} {start}..{end}");
+                    assert_eq!(lacks.len(), 1, "{name} {start}..{end}");
+                    // Redis's commands have no place to say so, and get what there is.
+                    assert!(found.is_ok(), "{name} {start}..{end}");
                 } else {
+                    assert_eq!(lacks, [], "{name} {start}..{end}");
                     let expected: Vec<_> = model
                         .range((index, start)..=(index, end))
                         .map(|(&(_, timestamp), &value)| Point::new(timestamp, value))

@@ -6,8 +6,8 @@ use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options, did_you_mean,
-    load_config, load_config_with, settings,
+    EngineOptions, IncompleteAnswers, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options,
+    did_you_mean, load_config, load_config_with, settings,
 };
 
 type Change = fn(&mut ServerConfig);
@@ -139,6 +139,7 @@ fn defaults_stay_the_same() {
                 max_memory_bytes: 268_435_456,
                 timeout: millis(30_000),
             },
+            incomplete_answers: IncompleteAnswers::Answer,
             max_waiting_bytes: 134_217_728,
         },
         engine: EngineOptions {

@@ -9,6 +9,7 @@ mod direct_tests;
 mod discovery;
 mod disk;
 mod durability;
+mod gaps;
 mod logs;
 mod memory;
 mod merge_policy;
@@ -48,6 +49,7 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
+use gaps::GapBook;
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
@@ -135,6 +137,8 @@ struct Shared {
     /// [`Shared::newest`].
     newest_refused: AtomicI64,
     metrics: EngineMetrics,
+    /// Points on disk that can't be read.
+    gaps: GapBook,
     failures: Mutex<Failures>,
     hook: Hook,
     /// Held for its lock, and declared last so the log closes before the lock is released.
@@ -486,6 +490,10 @@ pub enum EngineError {
     /// The file of deletions does not exist, although there was one. Deleted points could be visible again.
     #[error("{} is missing, so deleted points could be visible again; restore it from a backup", .0.display())]
     MissingDeletions(PathBuf),
+    /// The file of notes about points that can't be read does not exist, although there was one. Answers could miss
+    /// points without saying so.
+    #[error("{} is missing, so answers could miss points without saying so; restore it from a backup", .0.display())]
+    MissingGaps(PathBuf),
     /// The file of rules does not exist, although there was one. Points that they kept for longer could be deleted.
     #[error(
         "{} is missing, so points could be deleted too early; restore it from a backup, or give up the limits in it \
@@ -537,6 +545,7 @@ impl EngineError {
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
+            Self::MissingGaps(_) => "MISSING_GAPS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
             Self::InvalidRange => "INVALID_RANGE",
@@ -613,6 +622,7 @@ impl Engine {
         let directory_lock = lock_data_directory(directory)?;
         let healed = heal_small_files(directory)?;
         let existing = required::check(directory)?;
+        let gaps = GapBook::load(directory)?;
         let descriptions = Arc::new(Descriptions::load(
             directory,
             limits.series.series,
@@ -678,6 +688,7 @@ impl Engine {
             reserve: Reserve::new(directory),
             newest_refused: AtomicI64::new(i64::MIN),
             metrics: EngineMetrics::default(),
+            gaps,
             failures: Mutex::default(),
             hook,
             _directory_lock: directory_lock,
@@ -996,9 +1007,6 @@ impl Engine {
             .deletions()
             .add_since(earlier, series, &mut deletions);
         let id = memory.index.id(series).filter(|_| start <= end);
-        if id.is_some() {
-            memory.check_unusable(series, start, end)?;
-        }
         let mut recent = Vec::new();
         let (disk, sealed) = if let Some(id) = id {
             memory.active().read(id, start, end, &mut recent);
@@ -1032,6 +1040,7 @@ impl Engine {
         };
         let sealed: Vec<_> = sealed.into_iter().map(hidden).collect();
         Ok(RangeRead {
+            shared: Arc::clone(&self.shared),
             series: series.clone(),
             start,
             end,
@@ -1063,7 +1072,16 @@ impl Engine {
         let view = View::open(query, &mut execution, &cutoffs, &deletions, || {
             self.shared.read_memory()
         })?;
-        execution.run(query, &view.reader(&self.shared.metrics.blocks_read))
+        let metrics = &self.shared.metrics;
+        let reader = view.reader(&metrics.blocks_read);
+        let reader = reader.with_gaps(
+            &self.shared.gaps,
+            &metrics.reads_repeated,
+            self.shared.now().wall,
+        );
+        let result = execution.run(query, &reader);
+        self.shared.report_new_gaps();
+        result
     }
 
     /// Returns how long points are kept in series that no rule matches.
@@ -1316,6 +1334,7 @@ impl Engine {
             None => (None, None),
         };
         let is_exhausted = self.shared.signals.is_exhausted();
+        let gap_totals = self.shared.gaps.totals();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
@@ -1329,6 +1348,8 @@ impl Engine {
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
             unusable_segments: memory.unusable_count(),
+            gaps: gap_totals.0,
+            missing_points: gap_totals.1,
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),
@@ -1777,6 +1798,13 @@ impl Shared {
         disk.is_none_or(|disk| disk.has_room_for(bytes, frees_space))
     }
 
+    /// Wakes the background thread if reads found blocks that may be lost, so that it reads them again in time.
+    fn report_new_gaps(&self) {
+        if self.gaps.take_new() {
+            self.signals.request();
+        }
+    }
+
     /// Runs a step that writes to the disk, but that Nova needs to free memory or space. If the disk is full,
     /// this gives up the space that was kept for such steps, and tries once more.
     fn with_reserve<T>(
@@ -1888,6 +1916,7 @@ impl Shared {
 
 /// A read that was started by [`Engine::start_range`].
 pub struct RangeRead {
+    shared: Arc<Shared>,
     series: SeriesKey,
     start: i64,
     end: i64,
@@ -1907,22 +1936,23 @@ impl RangeRead {
         !self.disk.is_empty()
     }
 
-    /// Returns the points ordered by timestamp.
+    /// Returns the points ordered by timestamp. Points that can't be read are left out, because the protocols that
+    /// read this have no place to say so. Segments that can't be read at all are left out as well.
     ///
     /// # Errors
     ///
-    /// Returns an error if a segment cannot be read. Points are never left out silently.
+    /// Returns an error if a segment cannot be read for another reason than damage.
     pub fn finish(self) -> Result<Vec<Point>, EngineError> {
         let points = self.finish_at_most(usize::MAX)?;
         Ok(points.unwrap_or_default())
     }
 
     /// Returns the points ordered by timestamp, or `None` if there are more than `max_points`. This stops reading
-    /// soon after there are, so that the memory it takes is bounded.
+    /// soon after there are, so that the memory it takes is bounded. Points are left out as by [`RangeRead::finish`].
     ///
     /// # Errors
     ///
-    /// Returns an error if a segment cannot be read. Points are never left out silently.
+    /// Returns an error if a segment cannot be read for another reason than damage.
     pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<Vec<Point>>, EngineError> {
         let (start, end) = (self.start, self.end);
         // Points that were written twice count twice until they are merged, so this can stop a little early.
@@ -1932,23 +1962,41 @@ impl RangeRead {
             return Ok(None);
         }
         let mut points = Vec::new();
+        let shared = &self.shared;
+        let noticed_ms = shared.now().wall;
         for (segment, hidden) in &self.disk {
             let Some(series) = segment.get(&self.series) else {
                 continue;
             };
-            if hidden.is_empty() {
-                points.append(&mut series.read_range(start, end)?);
-                if too_many(&points, self.recent.len()) {
-                    return Ok(None);
+            if hidden.is_empty() && !shared.gaps.has_any() {
+                match series.read_range(start, end) {
+                    Ok(mut read) => {
+                        points.append(&mut read);
+                        if too_many(&points, self.recent.len()) {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    // Block by block, without those that are lost.
+                    Err(error) if damaged::is_damage(&error) => {}
+                    Err(error) => return Err(error.into()),
                 }
-                continue;
             }
             let mut files = OpenFiles::default();
             for block in series.blocks(start, end) {
                 if is_hidden(hidden, &block) {
                     continue;
                 }
-                let (timestamps, values) = block.read_columns(&mut files)?;
+                let read = gaps::read_block(
+                    &shared.gaps,
+                    &shared.metrics.reads_repeated,
+                    &mut files,
+                    &block,
+                    noticed_ms,
+                );
+                let Some((timestamps, values)) = read? else {
+                    continue;
+                };
                 let block = timestamps.into_iter().zip(values);
                 let visible = block.filter(|(timestamp, _)| {
                     (start..=end).contains(timestamp) && !hidden.contains(*timestamp)
@@ -1969,6 +2017,7 @@ impl RangeRead {
                 }
             }
         }
+        shared.report_new_gaps();
         points.append(&mut self.recent);
         memory::merge(&mut points);
         // These only say that the series ended. Earlier, they can still replace another value.

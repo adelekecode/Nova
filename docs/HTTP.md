@@ -95,6 +95,18 @@ Times can be relative to now, as in `cpu.usage -1h now AVG EVERY 5m`. They count
 Each point has a time and a value. JSON has no word for values that aren't finite, so these are strings: `"NaN"`,
 `"inf"`, and `"-inf"`.
 
+**If points that the answer needs can't be read, it comes without them, and says so.** The field `incomplete` then lists,
+for at most 100 series, the time in which points are missing, and how many at most, or `null` if that isn't known:
+
+```json
+{"series": [...], "incomplete": [{"metric": "cpu.usage", "labels": {"host": "web-01"}, "start": 1699999920000, "end": 1699999980000, "points": 120}]}
+```
+
+A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
+Answers that the stored statistics of the lost points still give exactly don't get the field.
+[Damaged segments](OPERATIONS.md#repairing-damaged-segments) says where this comes from, and the setting
+`incomplete_answers` can refuse such queries with the error `INCOMPLETE` instead.
+
 ## Errors
 
 An error has this body, with one of the [codes](COMMANDS.md) that all clients get and a text for people:

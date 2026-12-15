@@ -26,6 +26,32 @@ class Series(NamedTuple):
     points: list[Point]
 
 
+class Missing(NamedTuple):
+    """Points of a series that could be in an answer, but can't be read on the server."""
+
+    name: str
+    metric: str
+    labels: dict[str, str]
+    start: int
+    """The first time in which points are missing."""
+    end: int
+    """The last time in which points are missing."""
+    points: int | None
+    """How many are missing at most, or ``None`` if that isn't known."""
+
+
+class QueryAnswer(list[Series]):
+    """The series of an answer to a query. If points that it needs can't be read on the server, it comes without them,
+    and ``incomplete`` says which. A sum or a count over that time can be too small."""
+
+    def __init__(self, series: list[Series] | None = None, incomplete: list[Missing] | None = None) -> None:
+        super().__init__(series or [])
+        self.incomplete: list[Missing] = incomplete or []
+
+
+_MAX_INCOMPLETE = 100
+
+
 class Retention(NamedTuple):
     """How long points are kept. Limits are texts such as ``30d`` or ``forever``."""
 
@@ -118,11 +144,11 @@ def parse_points(answer: object) -> list[Point]:
     return points
 
 
-def parse_query(answer: object) -> list[Series]:
+def parse_query(answer: object) -> QueryAnswer:
     """Reads the answer to ``QUERY``."""
     text = to_text(answer)
     words = _words(text)
-    result = []
+    result = QueryAnswer()
     try:
         if words[0] != "SERIES":
             raise _malformed(text)
@@ -135,6 +161,19 @@ def parse_query(answer: object) -> list[Series]:
             points = [Point(int(time), float(value)) for time, value in zip(times, values)]
             result.append(Series(name, *parse_series(name), points))
             position = end
+        if position < len(words):
+            listed = _count(words[position + 1])
+            if words[position] != "INCOMPLETE" or not 0 < listed <= _MAX_INCOMPLETE:
+                raise _malformed(text)
+            position += 2
+            for _ in range(listed):
+                name, start, end, points = words[position : position + 4]
+                times = (int(start), int(end))
+                if times[0] > times[1]:
+                    raise _malformed(text)
+                missing_points = None if points == "-" else _count(points)
+                result.incomplete.append(Missing(name, *parse_series(name), *times, missing_points))
+                position += 4
     except (ValueError, IndexError):
         raise _malformed(text) from None
     if position != len(words):
@@ -167,6 +206,12 @@ def _words(text: str) -> list[str]:
     if " ".join(words) != text:
         raise _malformed(text)
     return words
+
+
+def _count(word: str) -> int:
+    if not word.isascii() or not word.isdigit():
+        raise ValueError(word)
+    return int(word)
 
 
 def _malformed(answer: object) -> MalformedAnswer:

@@ -44,6 +44,7 @@ use monitor::ShownAddresses;
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
+pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
 use slots::{Slot, Slots};
@@ -114,6 +115,8 @@ pub struct ServerLimits {
     pub max_concurrent_queries: Option<usize>,
     /// What a single query may use.
     pub query: Limits,
+    /// What a query answers if points that it needs can't be read.
+    pub incomplete_answers: IncompleteAnswers,
     /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
     /// of requests over HTTP may take half as much together, and their points as much. Nova lowers it on machines
     /// with little memory.
@@ -129,6 +132,7 @@ impl Default for ServerLimits {
             shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
             max_concurrent_queries: None,
             query: Limits::default(),
+            incomplete_answers: IncompleteAnswers::default(),
             max_waiting_bytes: MAX_WAITING_BYTES,
         }
     }
@@ -502,7 +506,8 @@ impl Services {
             limits.query,
             Arc::clone(monitor),
         )
-        .with_answers(Arc::clone(&unsent), limits.client_idle_timeout);
+        .with_answers(Arc::clone(&unsent), limits.client_idle_timeout)
+        .with_incomplete_answers(limits.incomplete_answers);
         let watch = task::spawn(pressure::watch(pressure::Parts {
             engine: Arc::clone(engine),
             queries: queries.clone(),

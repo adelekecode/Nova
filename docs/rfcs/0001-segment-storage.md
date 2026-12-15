@@ -157,6 +157,7 @@ with one bit for each. Without one of them, the database doesn't open.
 | 0 | `DELETIONS`, see [RFC 0013](0013-deleting-points.md#files) |
 | 1 | `RULES`, see [RFC 0008](0008-data-expiry.md#a-lost-file) |
 | 2 | `DESCRIPTIONS`, see [RFC 0009](0009-redis-clients.md#the-file-descriptions) |
+| 3 | `GAPS`, notes about points that can't be read, see [Operations](../OPERATIONS.md#repairing-damaged-segments) |
 
 A file is always durable before a manifest requires it, and Nova never deletes it. So a file can exist without its bit, but a
 bit without its file means that the file was lost. Every new manifest has the bits of the one before it.

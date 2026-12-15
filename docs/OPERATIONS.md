@@ -465,14 +465,23 @@ The copy is removed together with its segment. Segments written by earlier versi
 the start.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
-place, and the log names it. Reads that may need its points fail with `CORRUPT`: if the copy of its index can still be
-read, only those of the series and times it holds, and otherwise all reads of points on disk. Writes go on. Nova tries
+place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be
+read, only those of the series and times it holds lack something, and otherwise all reads of points on disk. Writes go
+on. Nova tries
 the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
 nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
 `segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
 
-If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
-name the file. The same command finds and repairs this. Stop the server first:
+**A damaged block of points doesn't stop reads either.** A read that finds one reads it again at once, after asking the
+system to forget its cached copy, because the damage may have been in memory or in the cache. If it is still damaged,
+the read goes on without its points, and the log names the series, the times and the file. Nova reads the block again
+after a second and after ten more. If it is still damaged then, Nova writes a note about it to the file `GAPS` in the
+data directory, and from then on the database needs that file to open. Notes are checked again at each start and once a
+day, and the note of a block that can be read again goes. `/status` shows `gaps` and `points_missing`, and `/metrics` has
+`nova_gaps`, `nova_points_missing`, and `nova_reads_repeated_total`, which counts blocks that were read again. A block that
+reads well the second time points to memory or a disk that isn't reliable.
+
+The same command finds and repairs damaged blocks for good. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
@@ -627,6 +636,7 @@ the directory, or write `./~/` to use it.
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
 | `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
+| `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.

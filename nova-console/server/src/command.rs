@@ -295,6 +295,7 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
                 .query(&query.selector, range, query.operation)
                 .await?;
             let series = results
+                .series
                 .iter()
                 .map(|result| Series::new(&result.key, &result.points));
             Outcome::Series {
