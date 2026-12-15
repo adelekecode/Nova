@@ -260,7 +260,7 @@ impl Monitor {
             );
             line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
-            if engine.durability() == Durability::Unsafe {
+            if engine.durability() == Durability::Fast {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
                 line(
                     "unsynced_ms",
@@ -680,7 +680,7 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
     text.histogram(
         "nova_log_append_duration_seconds",
-        "Time to write each group to the log, and to synchronize it unless the durability is unsafe.",
+        "Time to write each group to the log, and to synchronize it unless the durability is fast.",
         &metrics.log_append_seconds,
     );
     text.histogram(

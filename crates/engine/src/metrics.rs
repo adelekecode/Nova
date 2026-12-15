@@ -85,7 +85,7 @@ pub struct EngineStatus {
     pub waiting_deletions: usize,
     /// When the oldest of these was accepted, in Unix milliseconds.
     pub oldest_deletion: Option<i64>,
-    /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Unsafe`]
+    /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Fast`]
     /// has such writes.
     pub unsynced_for: Duration,
     /// Whether the background threads are running. If the one that moves points to disk has ended,

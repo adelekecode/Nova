@@ -23,7 +23,7 @@ Nova should eventually provide:
 
 Performance claims will only be published with reproducible hardware, datasets, configurations,
 competitor versions, and methodology. Nova stores millions of points per second today only with
-`unsafe` durability, batches, and simple data. Doing so with every write synchronized is a goal to investigate.
+`fast` durability, batches, and simple data. Doing so with every write synchronized is a goal to investigate.
 
 ## Status legend
 
@@ -131,7 +131,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Segment sealing and immutable handoff
 - [x] Per-series and global memory accounting
 - [x] Backpressure rather than unbounded queues
-- [x] Configurable durability modes: always-sync, group commit, and an explicitly unsafe mode
+- [x] Configurable durability modes: always-sync, group commit, and a fast mode, which is the default
 - [x] Group commit that shares each sync without adding a delay
 - [x] Single logical command executor benchmarked against sharded alternatives
 - [ ] Background worker scheduling isolated from foreground latency

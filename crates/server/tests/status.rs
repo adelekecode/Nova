@@ -362,13 +362,13 @@ async fn unfinished_requests_do_not_block_others() {
 }
 
 #[tokio::test]
-async fn unsafe_durability_is_visible_everywhere() {
+async fn fast_durability_is_visible_everywhere() {
     let directory = tempdir().unwrap();
     let mut process = support::ServerProcess::spawn_with(
         directory.path(),
         &[
             "--status-listen=127.0.0.1:0",
-            "--durability=unsafe",
+            "--durability=fast",
             "--max-unsynced-ms=600000",
             // The disk that runs this test may be almost full.
             "--warn-free-disk-bytes=0",
@@ -377,7 +377,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     );
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    assert!(client.send("INFO").await.contains(" durability=unsafe "));
+    assert!(client.send("INFO").await.contains(" durability=fast "));
     assert_number(metric(status, "nova_unsynced_seconds").await, 0.0);
 
     assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
@@ -387,7 +387,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);
     assert_number(metric(status, r#"nova_failing{task="sync"}"#).await, 0.0);
     let (_, summary) = get(status, "/status").await;
-    assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
+    assert!(summary.contains("\ndurability: fast\n"), "{summary}");
     assert!(summary.contains(" of 600000\n"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
 }
@@ -498,7 +498,7 @@ async fn expired_points_leave_the_disk() {
 #[tokio::test]
 async fn deleted_points_stay_away_when_the_server_is_killed() {
     let directory = tempdir().unwrap();
-    let arguments = ["--status-listen=127.0.0.1:0", "--durability=unsafe"];
+    let arguments = ["--status-listen=127.0.0.1:0", "--durability=fast"];
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
@@ -597,7 +597,7 @@ async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     let mut process = support::ServerProcess::spawn_limited(
         "trap '' XFSZ; ulimit -f 8",
         directory.path(),
-        &["--durability=unsafe", "--max-unsynced-ms=600000"],
+        &["--durability=fast", "--max-unsynced-ms=600000"],
     );
     let mut client = Client::open(process.wait_until_ready()).await;
     let mut stored = 0;

@@ -217,6 +217,13 @@ async fn execute(
         warn!(%error, "Nova couldn't start again with {variable}={heaps}, so glibc keeps more memory");
     }
     info!(heaps = %heaps::describe(), "heaps of memory for threads");
+    if config.engine.durability == Durability::Fast {
+        info!(
+            max_unsynced = ?config.engine.max_unsynced,
+            "writes are confirmed before they are on the disk: if this machine loses power, those of the last moments \
+             are lost, as with Redis. If only Nova ends, none are. With durability = \"group\", writes wait for the disk"
+        );
+    }
 
     run(config).await?;
     Ok(ExitCode::SUCCESS)
@@ -305,12 +312,6 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
                 "connections to the status address aren't encrypted: everyone on the way can read the password"
             );
         }
-    }
-    if config.engine.durability == Durability::Unsafe {
-        warn!(
-            max_unsynced = ?config.engine.max_unsynced,
-            "the durability is unsafe: if this machine loses power, acknowledged writes are lost"
-        );
     }
     Ok(Prepared {
         files,

@@ -388,7 +388,7 @@ out. It also doesn't cover:
 - expiry, which rewrites and deletes segments,
 - repairs,
 - a synchronization that fails,
-- other durability modes than `group`. RFC 0007 covers `unsafe` with a simpler simulation.
+- other durability modes than `group`. RFC 0007 covers `fast` with a simpler simulation.
 
 No test cuts the power of a real machine.
 

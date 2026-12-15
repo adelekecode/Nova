@@ -19,7 +19,8 @@ use crate::{ActiveLog, Shared, checkpoint::Stage};
 /// When a write is acknowledged.
 ///
 /// The end of the process never loses an acknowledged write. The modes differ in what happens when the
-/// machine loses power or its operating system fails.
+/// machine loses power or its operating system fails. The engine defaults to [`Durability::Group`], so that a program
+/// that embeds it loses nothing unless it asks for that; the server defaults to [`Durability::Fast`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Durability {
     /// After a synchronization of its own. No acknowledged write is lost, and a failed synchronization
@@ -28,13 +29,15 @@ pub enum Durability {
     /// After a synchronization that it shares with other writes. No acknowledged write is lost.
     #[default]
     Group,
-    /// Before it is synchronized. Acknowledged writes can be lost, up to those of a period that
-    /// [`EngineOptions::max_unsynced`](crate::EngineOptions::max_unsynced) limits.
-    Unsafe,
+    /// Before it is synchronized, as Redis does. Losing power loses acknowledged writes, up to those of a period that
+    /// [`EngineOptions::max_unsynced`](crate::EngineOptions::max_unsynced) limits. The end of the process loses none.
+    Fast,
 }
 
 impl Durability {
-    const ALL: [Self; 3] = [Self::Always, Self::Group, Self::Unsafe];
+    const ALL: [Self; 3] = [Self::Always, Self::Group, Self::Fast];
+    /// What [`Durability::Fast`] was called before it became the default. [`Durability::from_str`] still accepts it.
+    pub const OLD_FAST_NAME: &'static str = "unsafe";
 
     /// Returns the name that [`Durability::from_str`] accepts.
     #[must_use]
@@ -42,7 +45,7 @@ impl Durability {
         match self {
             Self::Always => "always",
             Self::Group => "group",
-            Self::Unsafe => "unsafe",
+            Self::Fast => "fast",
         }
     }
 }
@@ -55,13 +58,16 @@ impl fmt::Display for Durability {
 
 /// The name of a durability mode was not known.
 #[derive(Debug, Error, Eq, PartialEq)]
-#[error("durability must be always, group, or unsafe")]
+#[error("durability must be always, group, or fast")]
 pub struct UnknownDurability;
 
 impl FromStr for Durability {
     type Err = UnknownDurability;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name == Self::OLD_FAST_NAME {
+            return Ok(Self::Fast);
+        }
         let mut modes = Self::ALL.into_iter();
         modes
             .find(|mode| mode.name() == name)
@@ -112,7 +118,7 @@ impl Shared {
 
     /// Synchronizes the log before more writes are added, if earlier ones must not wait any longer.
     ///
-    /// This keeps the promise of [`Durability::Unsafe`] however slow the disk is. While the disk
+    /// This keeps the promise of [`Durability::Fast`] however slow the disk is. While the disk
     /// fails, it refuses writes.
     pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), WalError> {
         if log.is_suspect || self.unsynced_for() >= self.max_unsynced {

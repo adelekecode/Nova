@@ -158,7 +158,7 @@ This doesn't help where deleting frees nothing at once, such as with snapshots.
 **One thread stays.** A checkpoint already goes first during a merge: the merge looks for one after every block. Writes
 only wait for the thread if one step takes longer than memory needs to fill up. With the
 [measured rates](../../benchmarks/results/2026-12-13-durability-modes/README.md) for batches of 37 points, and 32 bytes
-for each point in memory, 1 GiB lasts about 2 minutes with `group` and 10 seconds with `unsafe`.
+for each point in memory, 1 GiB lasts about 2 minutes with `group` and 10 seconds with `fast`.
 
 **The risk is the sync at the end of a large merge.** On Linux, a large part of a 4 GiB file can still be only in the
 system's memory then. A disk with 20 MB/s needs more than a minute for 2 GiB, and nothing can interrupt that. So this

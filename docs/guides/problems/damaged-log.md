@@ -10,7 +10,7 @@ also those after the damage, kept the damaged log as it is, and went on with a n
 logs.
 
 Damage after the last synchronization isn't this problem. A loss of power leaves that, and none of those writes were
-confirmed, unless `durability` is `unsafe`. Nova cuts it off by itself, and `nova_log_cut_bytes_total` counts the bytes.
+confirmed, unless `durability` is `fast`. Nova cuts it off by itself, and `nova_log_cut_bytes_total` counts the bytes.
 
 ## Is data at risk?
 

@@ -135,7 +135,7 @@ fn back_to_back_load_remains_the_default() {
 }
 
 #[test]
-fn unsafe_durability_and_shards_are_recorded() {
+fn fast_durability_and_shards_are_recorded() {
     let directory = tempdir().unwrap();
     let output = nova_bench(
         directory.path(),
@@ -144,7 +144,7 @@ fn unsafe_durability_and_shards_are_recorded() {
             "--batch-sizes=1",
             "--seconds=1",
             "--warmup-seconds=0",
-            "--durability=unsafe",
+            "--durability=fast",
             "--max-unsynced-ms=50",
             "--shards=2",
             "--json=result.json",
@@ -154,9 +154,9 @@ fn unsafe_durability_and_shards_are_recorded() {
     let report = read_json(&directory.path().join("result.json"));
     assert_eq!(report["shards"], 2);
     let durability = report["durability"].as_str().unwrap();
-    assert!(durability.starts_with("unsafe: acknowledged up to 50 ms"));
+    assert!(durability.starts_with("fast: acknowledged up to 50 ms"));
     let server = report["server"].as_str().unwrap();
-    assert!(server.contains("durability=unsafe"), "{server}");
+    assert!(server.contains("durability=fast"), "{server}");
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn bursts_need_a_rate() {
 #[test]
 fn a_running_server_keeps_its_own_settings() {
     let directory = tempdir().unwrap();
-    let arguments = ["--address=127.0.0.1:1", "--durability=unsafe"];
+    let arguments = ["--address=127.0.0.1:1", "--durability=fast"];
     let output = nova_bench(directory.path(), &arguments);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));

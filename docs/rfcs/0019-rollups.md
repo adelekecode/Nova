@@ -163,7 +163,7 @@ the rule selects:
    these points was accepted since step 2, the batch is refused, and the thread goes back to step 2.
 
 When all series are done, the thread makes the log durable, and the manifest records that the segments are done.
-The first step matters with the durability `unsafe`: otherwise, losing power could lose the values, but not the
+The first step matters with the durability `fast`: otherwise, losing power could lose the values, but not the
 note that they exist. Only the background thread changes the manifest, as before, so it does that for this one.
 
 A point that arrives in the meantime is in a later segment, whose turn comes later. A period that two rounds touch
@@ -487,7 +487,7 @@ Writes don't do any more work, except for a look at the metric's name to refuse 
   and which were deleted. Each period must have the value that a query over the model's points returns.
 - **Combining:** for random points, any wider `EVERY` over a rollup is compared with the same query over the
   points.
-- The data directory is copied at each step of the table about crashes, and each copy is opened. With `unsafe`,
+- The data directory is copied at each step of the table about crashes, and each copy is opened. With `fast`,
   what wasn't synchronized is removed from the copy.
 - Points expire while their rollup is held up by a full disk, a full index, or a damaged block.
 - **A really full disk recovers** with a rollup of each width, as RFC 0012 tests it without one.

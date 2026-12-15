@@ -11,7 +11,7 @@ a system that watches the server can restart it.
 ## Is data at risk?
 
 No. Everything that was confirmed is in the log, also if points don't move to segments anymore. With
-`durability = "unsafe"`, the last writes may only be in the memory of the system, so don't switch the machine off before
+`durability = "fast"`, the last writes may only be in the memory of the system, so don't switch the machine off before
 the server has stopped.
 
 ## What to do
