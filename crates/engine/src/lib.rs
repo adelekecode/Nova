@@ -779,7 +779,8 @@ impl Engine {
     }
 
     /// Commits a write right away if that needs no waiting, no synchronization and no new log, or gives it back
-    /// unchanged. Only in [`Durability::Fast`], and only for series that exist.
+    /// unchanged. Only in [`Durability::Fast`]. It creates the series of the write if there is room for them already,
+    /// and gives back a write that would be refused, so that refusals are left to [`Engine::commit`].
     ///
     /// It changes nothing before it decides, so a write that comes back can go to [`Engine::commit`] as it is. The
     /// order of writes is the order in which they took the log, as with [`Engine::commit`].
@@ -806,25 +807,46 @@ impl Engine {
         let Some(memory) = shared.try_read_memory() else {
             return Err(write);
         };
+        if memory.is_full() {
+            return Err(write);
+        }
         let writes = [write];
-        // Only for series that exist and room that is free. The memory isn't changed.
-        let resolved = (!memory.is_full())
-            .then(|| Resolved::existing(&memory, &writes))
-            .flatten();
+        // Most writes are for series that exist. Those are found while queries go on.
+        let existing = Resolved::existing(&memory, &writes);
+        if let Some(resolved) = &existing {
+            memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
+        }
+        drop(memory);
         let [write] = writes;
-        let Some(resolved) = resolved else {
-            drop(memory);
+        // Otherwise only commits create series, and this one holds the log.
+        let Some(resolved) = existing.or_else(|| Self::try_create(shared, &write)) else {
             return Err(write);
         };
-
-        memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
-        drop(memory);
         let frames = [write.frame];
-        let result = shared.store(&mut log, &frames, resolved.accepted, Vec::new());
+        let result = shared.store(&mut log, &frames, resolved.accepted, resolved.created);
         Ok(DirectCommit {
             is_full: result.as_ref().is_ok_and(|is_full| *is_full),
             result: result.map(drop),
         })
+    }
+
+    /// Creates the series of a write that [`Engine::try_commit`] takes, and starts storing it, if there is room for
+    /// them already and nothing would be refused. Otherwise changes nothing.
+    fn try_create(shared: &Shared, write: &PreparedWrite) -> Option<Resolved> {
+        let mut memory = shared.try_write_memory()?;
+        // Making room takes waiting, which is the writer's.
+        let points = write.points() * memory::POINT_BYTES;
+        let needed = points + memory.index.growth_bytes_of_all(write.series());
+        if memory.is_full() || !memory.has_room(needed) {
+            return None;
+        }
+        let resolved = Resolved::new(&mut memory, std::slice::from_ref(write), false);
+        // What it created for a write that is refused is forgotten already. The writer refuses it again, and says so.
+        if resolved.results.iter().any(Result::is_err) {
+            return None;
+        }
+        memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
+        Some(resolved)
     }
 
     fn commit_group(
@@ -1883,6 +1905,15 @@ impl Shared {
 
     fn write_memory(&self) -> RwLockWriteGuard<'_, Memory> {
         self.memory.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns `None` if another thread reads or changes the memory.
+    fn try_write_memory(&self) -> Option<RwLockWriteGuard<'_, Memory>> {
+        match self.memory.try_write() {
+            Ok(memory) => Some(memory),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 

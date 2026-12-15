@@ -1227,8 +1227,8 @@ mod tests {
             collector.add(Parts::Ready(vec![write.unwrap()])).await;
             assert!(collector.next().await.is_ok());
         }
-        // The first creates the series, which only the writer does.
-        assert_eq!(monitor.metrics.writes_without_writer.get(), 2);
+        // The first creates the series as well.
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 3);
         let points = engine.range(&"cpu".parse().unwrap(), 0, 9).unwrap();
         assert_eq!(points.len(), 3);
         drop((collector, queue));
