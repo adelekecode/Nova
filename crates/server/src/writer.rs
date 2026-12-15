@@ -7,8 +7,11 @@
 //! full group.
 //!
 //! With [`Durability::Always`], every write is a group of its own.
+//!
+//! A connection hands over all writes of a pipeline that have arrived together as one message (see [`Collector`]), so
+//! that they are stored in one group, with one synchronization, and its thread wakes the writer only once.
 
-use std::{fmt, sync::Arc};
+use std::{collections::VecDeque, fmt, mem, sync::Arc};
 
 use nova_engine::{Durability, EngineError, PackedWrite, PreparedWrite};
 use tokio::{
@@ -27,11 +30,18 @@ const MAX_GROUP_WRITES: usize = 1024;
 const MAX_QUEUED_UNITS: u32 = 64 * 1024;
 const MEMORY_UNIT: usize = 1024;
 
-struct QueuedWrite {
-    write: PreparedWrite,
-    /// Its part of the memory, until it is stored.
+/// Writes that are stored one after the other, in the same group unless it is full.
+struct QueuedWrites {
+    writes: Vec<PreparedWrite>,
+    /// Their part of the memory, until they are stored.
     memory: Option<OwnedSemaphorePermit>,
-    reply: oneshot::Sender<Result<(), CommitError>>,
+    reply: Reply,
+}
+
+enum Reply {
+    One(oneshot::Sender<Result<(), CommitError>>),
+    /// What became of each, in order.
+    All(oneshot::Sender<Vec<Result<(), CommitError>>>),
 }
 
 /// The writes of one request, in order.
@@ -98,7 +108,7 @@ impl Parts {
 /// A handle for submitting writes. The writer stops once every handle is dropped.
 #[derive(Clone)]
 pub struct WriteQueue {
-    sender: mpsc::Sender<QueuedWrite>,
+    sender: mpsc::Sender<QueuedWrites>,
     memory: Arc<Semaphore>,
     /// How much there is of it in all.
     max_units: u32,
@@ -160,32 +170,21 @@ impl WriteQueue {
     }
 
     /// Queues the writes of a request, and returns what became of each. Writes take effect in the order in which
-    /// this returned.
+    /// this returned. Connections use a [`Collector`] instead.
+    #[cfg(any(feature = "http", test))]
     pub async fn submit(&self, parts: Parts) -> Vec<Result<Commit, CommitError>> {
         let units = parts.units();
-        let all = units.iter().copied().fold(0, u32::saturating_add);
-        // A request that takes more than there is has to wait until it is alone.
-        let all = all.min(self.max_units);
-        let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
-        let (parts, memory) = if let Ok(memory) = memory {
-            (parts, Ok(memory))
-        } else {
-            let parts = parts.pack();
-            let memory = Arc::clone(&self.memory).acquire_many_owned(all).await;
-            (parts, memory.map_err(|_| CommitError::Stopped))
-        };
-        let ready = memory.and_then(|memory| Ok((parts.unpack()?, memory)));
-        let (writes, mut memory) = match ready {
+        let (writes, mut memory) = match self.reserve(parts, &units, || async {}).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
         let mut commits = Vec::with_capacity(writes.len());
         for (write, units) in writes.into_iter().zip(units) {
             let (reply, result) = oneshot::channel();
-            let queued = QueuedWrite {
-                write,
+            let queued = QueuedWrites {
+                writes: vec![write],
                 memory: memory.split(memory.num_permits().min(units as usize)),
-                reply,
+                reply: Reply::One(reply),
             };
             let sent = self.sender.send(queued).await;
             commits.push(
@@ -194,6 +193,142 @@ impl WriteQueue {
             );
         }
         commits
+    }
+
+    /// Takes the memory that writes need until they are stored. Before waiting for it, `before_waiting` runs, and the
+    /// writes are packed.
+    async fn reserve<F: Future<Output = ()>>(
+        &self,
+        parts: Parts,
+        units: &[u32],
+        before_waiting: impl FnOnce() -> F,
+    ) -> Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError> {
+        let all = units.iter().copied().fold(0, u32::saturating_add);
+        // A request that takes more than there is has to wait until it is alone.
+        let all = all.min(self.max_units);
+        let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
+        let (parts, memory) = if let Ok(memory) = memory {
+            (parts, memory)
+        } else {
+            let parts = parts.pack();
+            before_waiting().await;
+            let memory = Arc::clone(&self.memory).acquire_many_owned(all).await;
+            (parts, memory.map_err(|_| CommitError::Stopped)?)
+        };
+        Ok((parts.unpack()?, memory))
+    }
+}
+
+/// What became of each write of a message, in order.
+type Results = oneshot::Receiver<Vec<Result<(), CommitError>>>;
+
+/// A write that a [`Collector`] has. [`Collector::next`] says what became of it.
+#[derive(Debug)]
+pub struct Collected;
+
+/// Collects the writes of one connection, and hands them over to the writer together.
+///
+/// Each still succeeds or fails by itself, and they take effect in the order in which they were added. Their memory is
+/// reserved while they are collected, so a client can't take more by sending many.
+pub struct Collector {
+    queue: WriteQueue,
+    writes: Vec<PreparedWrite>,
+    memory: Option<OwnedSemaphorePermit>,
+    /// What became of the writes that were handed over, for each message, in order, with how many writes it has.
+    handed_over: VecDeque<(usize, Results)>,
+    /// What became of the writes of the first message that were not asked about yet.
+    results: VecDeque<Result<(), CommitError>>,
+}
+
+impl Collector {
+    pub fn new(queue: &WriteQueue) -> Self {
+        Self {
+            queue: queue.clone(),
+            writes: Vec::new(),
+            memory: None,
+            handed_over: VecDeque::new(),
+            results: VecDeque::new(),
+        }
+    }
+
+    /// Adds the writes of a request. What became of each comes from [`Collector::next`], unless it fails at once.
+    pub async fn add(&mut self, parts: Parts) -> Vec<Result<Collected, CommitError>> {
+        let units = parts.units();
+        let queue = self.queue.clone();
+        // Those collected so far must not hold memory that this one waits for.
+        let ready = queue.reserve(parts, &units, || self.hand_over()).await;
+        let (writes, memory) = match ready {
+            Ok(ready) => ready,
+            Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
+        };
+        let count = writes.len();
+        self.writes.extend(writes);
+        match &mut self.memory {
+            Some(held) => held.merge(memory),
+            None => self.memory = Some(memory),
+        }
+        if self.writes.len() >= MAX_GROUP_WRITES {
+            self.hand_over().await;
+        }
+        (0..count).map(|_| Ok(Collected)).collect()
+    }
+
+    /// Hands over what was collected to the writer.
+    pub async fn hand_over(&mut self) {
+        let Some(queued) = self.take() else {
+            return;
+        };
+        let count = queued.writes.len();
+        let (reply, result) = oneshot::channel();
+        let queued = QueuedWrites {
+            reply: Reply::All(reply),
+            ..queued
+        };
+        // If the writer has stopped, the reply never comes, which says so.
+        let _ = self.queue.sender.send(queued).await;
+        self.handed_over.push_back((count, result));
+    }
+
+    /// Returns what became of the next collected write, in the order in which they were added. Hands over what was
+    /// collected if that is needed.
+    pub async fn next(&mut self) -> Result<(), CommitError> {
+        if self.results.is_empty() {
+            if self.handed_over.is_empty() {
+                self.hand_over().await;
+            }
+            let Some((count, result)) = self.handed_over.pop_front() else {
+                return Err(CommitError::Stopped);
+            };
+            let results = result.await.unwrap_or_default();
+            self.results = results.into();
+            self.results.resize(count, Err(CommitError::Stopped));
+        }
+        self.results
+            .pop_front()
+            .unwrap_or(Err(CommitError::Stopped))
+    }
+
+    /// Takes what was collected, as a message for the writer without its reply.
+    fn take(&mut self) -> Option<QueuedWrites> {
+        if self.writes.is_empty() {
+            return None;
+        }
+        let (reply, _) = oneshot::channel();
+        Some(QueuedWrites {
+            writes: mem::take(&mut self.writes),
+            memory: self.memory.take(),
+            reply: Reply::One(reply),
+        })
+    }
+}
+
+impl Drop for Collector {
+    /// The client sent these writes, and the server has accepted them, so they are stored even if nobody waits for
+    /// the answer anymore.
+    fn drop(&mut self) {
+        if let Some(queued) = self.take() {
+            let _ = self.queue.sender.try_send(queued);
+        }
     }
 }
 
@@ -206,8 +341,10 @@ fn max_units(total_bytes: usize) -> u32 {
 }
 
 /// A write that is being stored.
+#[cfg(any(feature = "http", test))]
 pub struct Commit(oneshot::Receiver<Result<(), CommitError>>);
 
+#[cfg(any(feature = "http", test))]
 impl Commit {
     /// Waits until the write is visible, and durable unless the mode is [`Durability::Unsafe`].
     pub async fn wait(self) -> Result<(), CommitError> {
@@ -223,30 +360,67 @@ impl Drop for ReportStopped<'_> {
     }
 }
 
-/// Commits everything waiting in the queue in groups, until the queue is closed and empty.
+/// Commits everything waiting in the queue in groups of at most `max_writes`, until the queue is closed and empty.
+/// The writes of one message stay together unless they are more than that.
 fn commit_groups(
-    mut queue: mpsc::Receiver<QueuedWrite>,
+    mut queue: mpsc::Receiver<QueuedWrites>,
     max_writes: usize,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
-    let mut group = Vec::new();
-    while queue.blocking_recv_many(&mut group, max_writes) > 0 {
-        let (writes, replies): (Vec<_>, Vec<_>) = group
-            .drain(..)
-            .map(|queued| (queued.write, (queued.reply, queued.memory)))
-            .unzip();
-        let refused = CommitError::from;
-        let results = match commit(writes) {
-            Ok(results) => results
-                .into_iter()
-                .map(|result| result.map_err(refused))
-                .collect(),
-            Err(error) => vec![Err(refused(error)); replies.len()],
+    let mut next = None;
+    loop {
+        let Some(first) = next.take().or_else(|| queue.blocking_recv()) else {
+            break;
         };
-        for ((reply, _memory), result) in replies.into_iter().zip(results) {
-            let result = result.map(drop);
+        let mut count = first.writes.len();
+        let mut group = vec![first];
+        while count < max_writes {
+            let Ok(queued) = queue.try_recv() else {
+                break;
+            };
+            // A message that doesn't fit starts the next group, unless it is too large for any.
+            if count + queued.writes.len() > max_writes && queued.writes.len() <= max_writes {
+                next = Some(queued);
+                break;
+            }
+            count += queued.writes.len();
+            group.push(queued);
+        }
+        let mut writes = Vec::with_capacity(count);
+        let mut replies = Vec::with_capacity(group.len());
+        for queued in group {
+            replies.push((queued.writes.len(), queued.reply, queued.memory));
+            writes.extend(queued.writes);
+        }
+        let mut results = Vec::with_capacity(count);
+        while !writes.is_empty() {
+            let rest = writes.split_off(writes.len().min(max_writes));
+            let size = writes.len();
+            match commit(mem::replace(&mut writes, rest)) {
+                Ok(stored) => results.extend(
+                    stored
+                        .into_iter()
+                        .map(|result| result.map_err(CommitError::from)),
+                ),
+                Err(error) => results.extend(vec![Err(CommitError::from(error)); size]),
+            }
+        }
+        let mut results = results.into_iter();
+        for (size, reply, _memory) in replies {
+            let mut answers: Vec<_> = results
+                .by_ref()
+                .take(size)
+                .map(|result| result.map(drop))
+                .collect();
             // The client may have disconnected while its write was in progress.
-            let _ = reply.send(result);
+            match reply {
+                Reply::One(reply) => {
+                    let _ = reply.send(answers.pop().unwrap_or(Err(CommitError::Stopped)));
+                }
+                Reply::All(reply) => {
+                    let _ = reply.send(answers);
+                }
+            }
         }
     }
 }
@@ -263,13 +437,13 @@ mod tests {
     };
 
     use super::{
-        Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, QueuedWrite, WriteQueue,
-        commit_groups, max_units,
+        Collector, Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, QueuedWrites, Reply,
+        WriteQueue, commit_groups, max_units,
     };
 
-    type Reply = oneshot::Receiver<Result<(), CommitError>>;
+    type Answer = oneshot::Receiver<Result<(), CommitError>>;
 
-    fn queue_writes(count: usize) -> (mpsc::Receiver<QueuedWrite>, Vec<Reply>) {
+    fn queue_writes(count: usize) -> (mpsc::Receiver<QueuedWrites>, Vec<Answer>) {
         let (sender, receiver) = mpsc::channel(count);
         let replies = (0..count)
             .map(|_| {
@@ -277,10 +451,10 @@ mod tests {
                 let write = PreparedWrite::point(series, Point::new(100, 1.5)).unwrap();
                 let (reply, result) = oneshot::channel();
                 let memory = Arc::new(Semaphore::new(1)).try_acquire_owned();
-                let queued = QueuedWrite {
-                    write,
+                let queued = QueuedWrites {
+                    writes: vec![write],
                     memory: memory.ok(),
-                    reply,
+                    reply: Reply::One(reply),
                 };
                 assert!(sender.try_send(queued).is_ok());
                 result
@@ -445,5 +619,155 @@ mod tests {
             .iter_mut()
             .map(|reply| reply.try_recv().expect("every write gets a reply").is_err());
         assert!(refused.eq([false, true, false]));
+    }
+
+    /// A write that tells itself apart by its series.
+    fn write(number: i64) -> PreparedWrite {
+        let series = format!("s{number}").parse().unwrap();
+        PreparedWrite::point(series, Point::new(1, 1.0)).unwrap()
+    }
+
+    fn number(write: &PreparedWrite) -> i64 {
+        let name = name(write);
+        let digits = name[1..].split('{').next().unwrap();
+        digits.parse().unwrap()
+    }
+
+    fn test_queue(max_units: u32) -> (WriteQueue, mpsc::Receiver<QueuedWrites>) {
+        let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let queue = WriteQueue {
+            sender,
+            memory: Arc::new(Semaphore::new(max_units as usize)),
+            max_units,
+        };
+        (queue, receiver)
+    }
+
+    /// Stores writes as the test says, and returns the timestamps of each group.
+    fn writer(
+        receiver: mpsc::Receiver<QueuedWrites>,
+        max_writes: usize,
+        refused: &'static [i64],
+    ) -> task::JoinHandle<Vec<Vec<i64>>> {
+        task::spawn_blocking(move || {
+            let mut groups = Vec::new();
+            commit_groups(receiver, max_writes, |writes| {
+                let timestamps: Vec<_> = writes.iter().map(number).collect();
+                let results = timestamps.iter().map(|timestamp| {
+                    if refused.contains(timestamp) {
+                        Err(EngineError::InvalidRange)
+                    } else {
+                        Ok(0)
+                    }
+                });
+                let results = results.collect();
+                groups.push(timestamps);
+                Ok(results)
+            });
+            groups
+        })
+    }
+
+    #[tokio::test]
+    async fn the_writes_of_a_pipeline_are_stored_together_and_answered_in_order() {
+        let (queue, receiver) = test_queue(1024);
+        let mut collector = Collector::new(&queue);
+        let mut collected = Vec::new();
+        for writes in [vec![write(1)], vec![write(2), write(3)], vec![write(4)]] {
+            collected.extend(collector.add(Parts::Ready(writes)).await);
+        }
+        assert!(collected.iter().all(Result::is_ok));
+        // Nothing reaches the writer before it is handed over.
+        let writer = writer(receiver, MAX_GROUP_WRITES, &[3]);
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            results.push(collector.next().await.is_ok());
+        }
+        assert_eq!(results, [true, true, false, true]);
+        collector.add(Parts::Ready(vec![write(5)])).await;
+        assert!(collector.next().await.is_ok());
+        drop((collector, queue));
+        assert_eq!(writer.await.unwrap(), [vec![1, 2, 3, 4], vec![5]]);
+    }
+
+    #[tokio::test]
+    async fn writes_that_were_collected_are_stored_without_anyone_waiting() {
+        let (queue, receiver) = test_queue(1024);
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![write(1), write(2)])).await;
+        let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
+        drop((collector, queue));
+        assert_eq!(writer.await.unwrap(), [vec![1, 2]]);
+    }
+
+    #[tokio::test]
+    async fn collected_writes_do_not_hold_the_memory_that_the_next_waits_for() {
+        let large = |number| {
+            let labels: Vec<_> = (0..32).map(|label| format!("l{label}=\"1\"")).collect();
+            let series = format!("s{number}{{{}}}", labels.join(","))
+                .parse()
+                .unwrap();
+            PreparedWrite::point(series, Point::new(1, 1.0)).unwrap()
+        };
+        let units = u32::try_from(large(1).memory_bytes().div_ceil(MEMORY_UNIT)).unwrap();
+        let (queue, receiver) = test_queue(units);
+        let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![large(1)])).await;
+        let next = collector.add(Parts::Ready(vec![large(2)]));
+        let added = time::timeout(Duration::from_secs(10), next).await;
+        assert!(
+            added
+                .expect("the first is handed over")
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert!(collector.next().await.is_ok());
+        assert!(collector.next().await.is_ok());
+        drop((collector, queue));
+        assert_eq!(writer.await.unwrap(), [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn groups_keep_their_limit_whatever_the_messages() {
+        let (sender, receiver) = mpsc::channel(4);
+        let message = |timestamps: std::ops::Range<i64>| {
+            let writes: Vec<_> = timestamps.map(write).collect();
+            let (reply, _) = oneshot::channel();
+            let queued = QueuedWrites {
+                writes,
+                memory: None,
+                reply: Reply::All(reply),
+            };
+            assert!(sender.try_send(queued).is_ok());
+        };
+        // Too large for one group, then two that don't fit into one together.
+        message(0..1030);
+        message(1030..1530);
+        message(1530..2130);
+        drop(sender);
+        let mut sizes = Vec::new();
+        commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
+            sizes.push(writes.len());
+            Ok(writes.iter().map(|_| Ok(0)).collect())
+        });
+        assert_eq!(sizes, [1024, 6, 500, 600]);
+
+        // Every write by itself where each needs its own synchronization.
+        let (sender, receiver) = mpsc::channel(1);
+        let (reply, _) = oneshot::channel();
+        let queued = QueuedWrites {
+            writes: vec![write(1), write(2), write(3)],
+            memory: None,
+            reply: Reply::All(reply),
+        };
+        assert!(sender.try_send(queued).is_ok());
+        drop(sender);
+        let mut sizes = Vec::new();
+        commit_groups(receiver, 1, |writes| {
+            sizes.push(writes.len());
+            Ok(writes.iter().map(|_| Ok(0)).collect())
+        });
+        assert_eq!(sizes, [1, 1, 1]);
     }
 }
