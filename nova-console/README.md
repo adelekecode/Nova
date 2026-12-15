@@ -5,13 +5,13 @@ A place to create Nova databases, send data to them, and look at it. People sign
 | Folder | What it is | Where it runs |
 |---|---|---|
 | [`brand`](brand) | The logo, with a transparent background. `light` and `dark` say which background it is for. | |
-| [`server`](server) | Accounts, databases, and the API. Rust with Axum, and Postgres for accounts. It starts one Nova for each database. | A container, on Railway |
+| [`server`](server) | Accounts, databases, and the API. Rust with Axum, and Postgres for accounts. It starts one Nova for each database. | A container, on a VPS ([`deploy`](deploy)) |
 | [`web`](web) | The website, the docs, and the console. React, Vite, and Tailwind CSS. | Cloudflare Pages |
 
 Each has its own settings and is deployed on its own. Neither reads the other's `.env`.
 
 ```
-Browser ──► web (Cloudflare) ── /api, /auth ──► server (Railway) ──► Nova, one for each database
+Browser ──► web (Cloudflare) ── /api, /auth ──► server (VPS) ──► Nova, one for each database
 Programs ─────────────────────── /v1 ─────────► server                └► Postgres: accounts and keys
 ```
 
@@ -54,7 +54,8 @@ For work on the website, `node nova-console/server/test/local.mjs` starts the se
 
 | Name | Meaning |
 |---|---|
-| `DATABASE_URL` | Address of Postgres. `compose.yaml` sets it. |
+| `DATABASE_URL` | Address of Postgres. `compose.yaml` sets it. Add `?sslmode=require` when Postgres is elsewhere, so that the connection is always encrypted. |
+| `DATABASE_CA_FILE` | A certificate file that Postgres's certificate has to come from. Without it, the connection is encrypted without checking whose certificate it is, as `sslmode=require` does in `psql`. |
 | `WEB_URL` | Address of the website. Needs HTTPS unless it is this machine. Only this website can use the console's own API. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From the GitHub app. Without them everything works but signing in. |
 | `ANTHROPIC_API_KEY` | A key from the [Claude Console](https://platform.claude.com) for the assistant on the Query page. Without it, the assistant is hidden. A Claude subscription has no such key. |
@@ -76,7 +77,13 @@ For work on the website, `node nova-console/server/test/local.mjs` starts the se
 
 Use **another GitHub app** than the one for your machine, because an app has one callback address. Deploy the server first, as the website needs its address.
 
+### Server: a VPS
+
+[`deploy/README.md`](deploy/README.md) says how. GitHub builds the server and starts it there, with Caddy and Cloudflare in front, and Postgres can stay on Railway.
+
 ### Server: Railway
+
+This is how it ran before the VPS. Railway keeps no files between deploys unless the service has a volume at `/data`, so without one, every deploy empties every database.
 
 Everything happens in Railway's dashboard. [`server/.env.railway.example`](server/.env.railway.example) holds the variables.
 

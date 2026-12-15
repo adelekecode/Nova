@@ -561,11 +561,15 @@ async fn a_slow_server_does_not_mix_up_answers() {
         assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 1);
     }
 
-    // The same if the caller doesn't want to wait any longer.
+    // The same if the caller doesn't want to wait any longer. It gives up once the answer is held, which can take
+    // longer than writing the point on a busy machine, and the fault would otherwise hold the next answer instead.
     network.fail_after(0, Fault::Hold);
     let series = cpu();
     let write = client.write(&series, Point::new(2, 1.0));
-    assert!(timeout(limit / 4, write).await.is_err());
+    tokio::select! {
+        result = write => panic!("the answer was held, but it came: {result:?}"),
+        () = eventually(|| network.has_failed()) => {}
+    }
     assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 2);
 }
 
