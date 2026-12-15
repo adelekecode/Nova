@@ -88,7 +88,9 @@ pub fn read_request(input: &[u8], max_bytes: usize) -> Result<Start<'_>, Malform
     }
     // Every argument takes at least the six bytes of an empty one.
     reader.require(count.saturating_mul(6), max_bytes)?;
-    let mut arguments = Vec::new();
+    // Room for those whose bytes can be there already, so that an unfinished request reserves no more than it sent.
+    let present = (reader.input.len() - reader.position) / 6;
+    let mut arguments = Vec::with_capacity(count.min(present));
     for remaining in (0..count).rev() {
         let Some(length) = reader.header(b'$')? else {
             return reader.incomplete((remaining + 1) * 6, max_bytes);
