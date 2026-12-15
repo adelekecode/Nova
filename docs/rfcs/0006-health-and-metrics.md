@@ -59,6 +59,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_prometheus_refused_total` | counter | What Nova couldn't store of that, by `reason`. Also counts native histograms and exemplars |
 | `nova_promql_unsupported{name}` | counter | Queries in PromQL that were refused because Nova doesn't support this part of them |
 | `nova_connections_accepted_total` | counter | Accepted connections |
+| `nova_writes_without_writer_total` | counter | Writes that their connection stored, because no other write was waiting. Only with `fast` |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |

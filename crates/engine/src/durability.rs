@@ -121,10 +121,15 @@ impl Shared {
     /// This keeps the promise of [`Durability::Fast`] however slow the disk is. While the disk
     /// fails, it refuses writes.
     pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        if log.is_suspect || self.unsynced_for() >= self.max_unsynced {
+        if self.is_sync_due(log) {
             self.sync_log(log)?;
         }
         Ok(())
+    }
+
+    /// Returns whether [`Shared::sync_if_due`] would synchronize the log.
+    pub fn is_sync_due(&self, log: &ActiveLog) -> bool {
+        log.is_suspect || self.unsynced_for() >= self.max_unsynced
     }
 
     /// Makes everything in the log durable.
