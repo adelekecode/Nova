@@ -1407,7 +1407,7 @@ pub mod tests {
 
     /// Copies a data directory as it is at one moment, even if another thread is changing it.
     pub fn copy_at_one_moment(from: &Path) -> TempDir {
-        for _ in 0..1_000 {
+        let copy = (0..1_000).find_map(|_| {
             let copy = tempdir().unwrap();
             fs::create_dir(copy.path().join("segments")).unwrap();
             let attempt = list_files(from).and_then(|files| {
@@ -1417,11 +1417,19 @@ pub mod tests {
                 Ok(files == list_files(from)?)
             });
             // A file that disappears during the attempt is an error, and also leads to another.
-            if matches!(attempt, Ok(true)) {
-                return copy;
-            }
-        }
-        panic!("the directory never stopped changing");
+            matches!(attempt, Ok(true)).then_some(copy)
+        });
+        copy.expect("the directory never stopped changing")
+    }
+
+    /// Lets warnings be formatted from now on, in every thread, and prints nothing. Otherwise, no test would run the
+    /// code that describes a failure.
+    pub fn format_warnings() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::sink);
+        // Another test may have done this already.
+        let _ = subscriber.try_init();
     }
 
     /// A copy of a data directory as a crash at some stage would leave it.
@@ -1546,6 +1554,7 @@ pub mod tests {
 
     #[test]
     fn a_failure_at_any_stage_is_retried_and_loses_nothing() {
+        format_warnings();
         for failing in STAGES {
             let directory = tempdir().unwrap();
             let failures = Mutex::new(3);
@@ -1824,6 +1833,7 @@ pub mod tests {
 
     #[test]
     fn failing_merges_do_not_affect_writes() {
+        format_warnings();
         let directory = tempdir().unwrap();
         let (paused, is_paused) = mpsc::channel();
         let (resume, is_resumed) = mpsc::channel::<()>();

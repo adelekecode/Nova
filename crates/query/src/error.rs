@@ -86,6 +86,7 @@ impl QueryError {
 pub struct SourceError {
     code: &'static str,
     error: Box<dyn Error + Send + Sync>,
+    is_lost: bool,
 }
 
 impl SourceError {
@@ -95,7 +96,24 @@ impl SourceError {
         Self {
             code,
             error: error.into(),
+            is_lost: false,
         }
+    }
+
+    /// Says that the points of a chunk can't be read, so that the query goes on without them. The result then lists
+    /// them as [`Incomplete`](crate::Incomplete).
+    #[must_use]
+    pub fn lost(code: &'static str, error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self {
+            is_lost: true,
+            ..Self::new(code, error)
+        }
+    }
+
+    /// Returns whether the query goes on without the chunk, see [`SourceError::lost`].
+    #[must_use]
+    pub const fn is_lost(&self) -> bool {
+        self.is_lost
     }
 
     /// The code given to [`SourceError::new`].

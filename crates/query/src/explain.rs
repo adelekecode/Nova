@@ -14,6 +14,8 @@ pub struct Explain {
     pub chunks_pruned: u64,
     /// Chunks whose statistics were used instead of their points.
     pub chunks_from_statistics: u64,
+    /// Chunks that couldn't be read, so that the query went on without them.
+    pub chunks_lost: u64,
     /// Points in the chunks that were read, including those outside the range or overwritten.
     pub points_scanned: u64,
     /// Points in the result.
@@ -32,6 +34,9 @@ impl fmt::Display for Explain {
             "chunks answered from statistics: {}",
             self.chunks_from_statistics
         )?;
+        if self.chunks_lost > 0 {
+            writeln!(formatter, "chunks lost: {}", self.chunks_lost)?;
+        }
         writeln!(formatter, "points scanned: {}", self.points_scanned)?;
         writeln!(formatter, "points returned: {}", self.points_returned)?;
         write!(

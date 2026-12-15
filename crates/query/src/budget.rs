@@ -8,7 +8,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Explain, QueryError};
+use nova_types::SeriesKey;
+
+use crate::{Explain, QueryError, TimeRange};
+
+/// Points of a series that could be in an answer, but can't be read. The answer goes on without them, so a sum or a
+/// count over this time can be too small, and an earlier value of a point can show instead of the one that was lost.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Incomplete {
+    /// The series itself, also when the answer has groups.
+    pub series: SeriesKey,
+    /// The time in which points are missing, within the range of the query.
+    pub range: TimeRange,
+    /// How many points are missing at most, if that is known.
+    pub points: Option<u64>,
+}
 
 /// How many points to process between looking at the clock and the cancellation.
 const POINTS_PER_CHECK: u64 = 4096;
@@ -92,6 +106,8 @@ pub struct Budget<'a> {
     points_until_check: u64,
     memory_bytes: u64,
     pub explain: Explain,
+    /// What the answer lacks.
+    pub incomplete: Vec<Incomplete>,
 }
 
 impl<'a> Budget<'a> {
@@ -104,7 +120,29 @@ impl<'a> Budget<'a> {
             points_until_check: POINTS_PER_CHECK,
             memory_bytes: 0,
             explain: Explain::default(),
+            incomplete: Vec::new(),
         }
+    }
+
+    /// Notes that points of a series that could be in the answer can't be read.
+    pub fn add_incomplete(
+        &mut self,
+        series: &SeriesKey,
+        range: TimeRange,
+        points: Option<u64>,
+    ) -> Result<(), QueryError> {
+        let bytes = size_of::<Incomplete>() + series.metric.as_str().len();
+        let labels = series
+            .labels
+            .iter()
+            .map(|(name, value)| name.len() + value.len());
+        self.hold_memory((bytes + labels.sum::<usize>()) as u64)?;
+        self.incomplete.push(Incomplete {
+            series: series.clone(),
+            range,
+            points,
+        });
+        Ok(())
     }
 
     /// Fails if the query was cancelled or has run out of time.

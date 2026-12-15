@@ -147,7 +147,8 @@ Nova has not had a release yet.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
 - `CHART` in `nova-cli` draws a range of time in the terminal, and `LIVE` the last minutes of a metric again and
   again. `TOP` shows the server, and `LATENCY` how long answers take.
-- `nova-bench` measures write throughput and latency.
+- `nova-bench` measures write throughput and latency. It also keeps several requests in flight, sends `TS.ADD`,
+  `PING`, and reads of the newest point, and shows the processor time of each request.
 
 ### Changed
 
