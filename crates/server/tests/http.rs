@@ -420,13 +420,7 @@ async fn paths_and_methods_are_checked() {
     let answer = client.get("/v1/write", "").await;
     assert_eq!((answer.status, &*answer.code()), (405, "UNKNOWN_COMMAND"));
     assert!(answer.head.contains("\r\nallow: post\r\n"), "{answer:?}");
-    for path in [
-        "/",
-        "/v1",
-        "/v1/write/",
-        "/v1/Write",
-        "/prometheus/api/v1/read",
-    ] {
+    for path in ["/", "/v1", "/v1/write/", "/v1/Write"] {
         let answer = client.post(path, "", "cpu 1 2").await;
         assert_eq!(
             (answer.status, &*answer.code()),
@@ -434,6 +428,15 @@ async fn paths_and_methods_are_checked() {
             "{path}"
         );
     }
+    // Under /prometheus/api/, errors are as Prometheus writes them.
+    let answer = client.post("/prometheus/api/v1/read", "", "cpu 1 2").await;
+    let body = answer.json();
+    assert_eq!(
+        (answer.status, &body["errorType"]),
+        (404, &json!("not_found"))
+    );
+    let text = body["error"].as_str().unwrap();
+    assert!(text.starts_with("UNKNOWN_COMMAND "), "{text}");
     for path in ["/health", "/ready"] {
         let answer = client.get(path, "").await;
         assert_eq!(answer.status, 200, "{path}");
