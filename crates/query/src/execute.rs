@@ -7,7 +7,7 @@ use nova_types::{Point, SeriesKey, is_stale_marker};
 use crate::{
     Aggregation, Cancellation, Clock, Explain, Incomplete, Limits, Operation, Query, QueryError,
     Selection, Source, Summaries, TimeRange,
-    aggregate::{Partial, Summary},
+    aggregate::{Needs, Partial, Summary},
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
@@ -301,7 +301,8 @@ fn aggregate<S: Source>(
                 group.insert(BTreeMap::new())
             }
         };
-        add_series(query, aggregation, source, series, rows, budget)?;
+        let needs = Needs::of(aggregation.function);
+        add_series(query, aggregation, needs, source, series, rows, budget)?;
     }
 
     Ok(groups
@@ -317,10 +318,12 @@ fn aggregate<S: Source>(
         .collect())
 }
 
-/// Aggregates one series by bucket, and adds the results to the rows of its group.
+/// Aggregates one series by bucket, and adds the results to the rows of its group. Only what `needs` asks
+/// for, and the count, are correct in them.
 pub fn add_series<S: Source>(
     query: &Query,
     aggregation: &Aggregation,
+    needs: Needs,
     source: &S,
     series: &(SeriesKey, S::Series),
     rows: &mut BTreeMap<i64, Summary>,
@@ -330,6 +333,7 @@ pub fn add_series<S: Source>(
     let mut buckets = Buckets {
         query,
         aggregation,
+        needs,
         current: None,
         rows,
     };
@@ -367,6 +371,7 @@ pub fn add_series<S: Source>(
 struct Buckets<'a> {
     query: &'a Query,
     aggregation: &'a Aggregation,
+    needs: Needs,
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
@@ -387,7 +392,7 @@ impl Buckets<'_> {
         let (width, range) = (self.aggregation.bucket_width, self.query.range());
         Ok(self.current.get_or_insert_with(|| {
             let bucket = Bucket::containing(timestamp, width, range);
-            (bucket, Partial::new(self.aggregation.function))
+            (bucket, Partial::new(self.aggregation.function, self.needs))
         }))
     }
 
