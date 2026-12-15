@@ -13,7 +13,7 @@ use crate::{ServerLimits, Services, slots::Slot};
 pub struct Http;
 
 impl Http {
-    pub const fn new(_max_body_bytes: usize, _allow_any_host: bool) -> Self {
+    pub const fn new(_max_body_bytes: usize, _allow_any_host: bool, _waiting_bytes: usize) -> Self {
         Self
     }
 }
@@ -32,4 +32,9 @@ pub async fn serve<R, W>(
     _slot: &Slot,
 ) -> anyhow::Result<()> {
     Ok(())
+}
+
+#[cfg(feature = "tls")]
+pub const fn refuse_unencrypted(_refusal: &crate::commands::Refusal) -> String {
+    String::new()
 }

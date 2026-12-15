@@ -16,6 +16,7 @@ mod error;
 mod files;
 mod format;
 mod index;
+mod index_copy;
 mod index_v2;
 mod manifest;
 mod merge;
@@ -42,8 +43,9 @@ pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
-    DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
-    inspect, repair, sync,
+    DamagedRange, IntactWrite, LogEnd, LogRepair, LogReport, LogStart, LogSync, Mark,
+    RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart, UnknownRecords, Wal, WalError, WalFrame,
+    WalRecord, cut, inspect, read_for_start, repair, sync,
 };
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
@@ -53,4 +55,4 @@ pub use rules::{StoredRule, load_rules, rules_path, store_rules};
 pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
-pub use store::{SegmentStore, segment_number};
+pub use store::{SegmentStore, UnusableSegment, segment_number};

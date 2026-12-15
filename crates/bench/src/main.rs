@@ -23,6 +23,7 @@ use client::{Server, ServerInfo, server_info};
 use dataset::{Dataset, Order};
 use load::{Scenario, Totals, Workload};
 use local_server::{LocalServer, ProcessUsage, ServerSettings};
+use nova_client::Encryption;
 use nova_server::{PASSWORD_VARIABLE, read_password};
 use raw::Command as RequestCommand;
 use report::{ClientUsage, Report, ScenarioResult, ServerUsage, per_request};
@@ -72,6 +73,13 @@ struct LoadArguments {
     /// database. If it has a password, set `NOVA_PASSWORD_FILE` or `NOVA_PASSWORD`.
     #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards"])]
     address: Option<SocketAddr>,
+    /// Encrypt the connections to `--address`, and trust a server with a certificate in this PEM file.
+    #[arg(long, value_name = "FILE", requires = "address")]
+    tls_ca: Option<PathBuf>,
+    /// Begin every encrypted connection with the whole handshake, instead of resuming the session of an earlier one.
+    /// With `--command connect`, this shows what resuming saves.
+    #[arg(long, requires = "tls_ca")]
+    no_resumption: bool,
     #[command(flatten)]
     server: ServerSettings,
     /// Where to create temporary databases. Must be on the storage device being measured.
@@ -115,7 +123,8 @@ struct LoadArguments {
     /// Clients that repeatedly read recent data with `RANGE` while the others write.
     #[arg(long, default_value_t = 0)]
     readers: usize,
-    /// What each request does. `ping` shows what a request costs without any data.
+    /// What each request does. `ping` shows what a request costs without any data, `range`, `ts-range`, and
+    /// `ts-mrange` read 10,000 points at once, and `connect` opens a new connection for each request.
     #[arg(long, value_enum, default_value_t)]
     command: RequestCommand,
     /// Requests that each client keeps in flight. With more than one, or with another command than `write`, this
@@ -162,6 +171,20 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
+/// How to encrypt the connections, if at all.
+fn encryption(arguments: &LoadArguments) -> anyhow::Result<Option<Encryption>> {
+    let Some(file) = &arguments.tls_ca else {
+        return Ok(None);
+    };
+    let encryption = Encryption::trusting(file);
+    let encryption = encryption.with_context(|| format!("can't use {}", file.display()))?;
+    Ok(Some(if arguments.no_resumption {
+        encryption.without_resumption()
+    } else {
+        encryption
+    }))
+}
+
 /// Runs every combination of the requested settings and reports the results.
 async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
     let writes_batches = arguments.command == RequestCommand::Write;
@@ -174,6 +197,10 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
     }
     ensure!(arguments.seconds > 0, "--seconds must be at least 1");
     ensure!(arguments.pipeline > 0, "--pipeline must be at least 1");
+    ensure!(
+        arguments.command != RequestCommand::Connect || arguments.pipeline == 1,
+        "--command connect sends one request on each connection, so it needs --pipeline 1"
+    );
     ensure!(
         writes_batches || arguments.batch_sizes == [1],
         "only --command write sends several points in one request"
@@ -199,7 +226,11 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
         Some(address) => {
             let file = env::var_os("NOVA_PASSWORD_FILE").map(PathBuf::from);
             let password = read_password(file.as_deref(), env::var(PASSWORD_VARIABLE))?;
-            Some([Server { address, password }])
+            Some([Server {
+                address,
+                password,
+                encryption: encryption(&arguments)?,
+            }])
         }
         None => None,
     };

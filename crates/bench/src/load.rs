@@ -15,7 +15,7 @@ use tokio::{sync::watch, task::JoinSet, time};
 use crate::{
     client::Server,
     dataset::{Dataset, Generator, Order, Written},
-    raw::{Command, Connection},
+    raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
     report::{LongestWaits, Measurement, ScenarioResult},
 };
 
@@ -179,6 +179,9 @@ pub async fn run(
             Sender::Raw(connection, series) => {
                 writes.spawn(send(connection, series, generator, scenario, window));
             }
+            Sender::Connect(server) => {
+                writes.spawn(connect_again(server, window));
+            }
         }
     }
     drop(latest);
@@ -215,12 +218,7 @@ pub async fn run(
         writes: Measurement::new(
             scenario.duration,
             total.measured,
-            match command {
-                Command::Ping => 0,
-                Command::Write | Command::TsAdd | Command::Latest => {
-                    total.measured * scenario.batch_size
-                }
-            },
+            total.measured * points_per_request(command, scenario.batch_size),
             total.latencies,
         )
         .context("no request was measured")?,
@@ -258,6 +256,15 @@ async fn connect(shards: &[Server], count: usize) -> anyhow::Result<Vec<Client>>
     Ok(clients)
 }
 
+/// How many points one request writes or reads.
+const fn points_per_request(command: Command, batch_size: usize) -> usize {
+    match command {
+        Command::Ping | Command::Connect => 0,
+        Command::Range | Command::TsRange | Command::TsMrange => RANGE_POINTS,
+        Command::Write | Command::TsAdd | Command::Latest => batch_size,
+    }
+}
+
 /// Connects each client that sends requests.
 async fn open(
     shards: &[Server],
@@ -268,12 +275,25 @@ async fn open(
     for (server, generator) in shards.iter().cycle().zip(generators) {
         senders.push(if workload.uses_client() {
             Sender::Library(server.options().connect().await?)
+        } else if workload.command == Command::Connect {
+            Sender::Connect(server.clone())
         } else {
             let mut connection = Connection::open(server, workload.command).await?;
-            let series = if workload.command == Command::Latest {
-                write_once(&mut connection, generator).await?
-            } else {
-                Vec::new()
+            let series = match workload.command {
+                Command::Latest => write_once(&mut connection, generator).await?,
+                Command::Range | Command::TsRange => {
+                    let key = "nova_bench.range".parse()?;
+                    fill(&mut connection, vec![key], RANGE_POINTS).await?
+                }
+                Command::TsMrange => {
+                    let (name, value) = MRANGE_LABEL;
+                    let keys = (0..MRANGE_SERIES).map(|part| {
+                        format!("nova_bench.mrange{{{name}=\"{value}\",part=\"{part}\"}}").parse()
+                    });
+                    let keys = keys.collect::<Result<_, _>>()?;
+                    fill(&mut connection, keys, RANGE_POINTS / MRANGE_SERIES).await?
+                }
+                Command::Write | Command::TsAdd | Command::Ping | Command::Connect => Vec::new(),
             };
             Sender::Raw(connection, series)
         });
@@ -287,6 +307,65 @@ enum Sender {
     Library(Client),
     /// As this program writes them, with the series to read.
     Raw(Connection, Vec<SeriesKey>),
+    /// On a new connection each time.
+    Connect(Server),
+}
+
+/// Writes so many points to each of some series that nothing else writes, so that each read returns a large answer
+/// of the same size. Returns the series.
+async fn fill(
+    connection: &mut Connection,
+    keys: Vec<SeriesKey>,
+    each: usize,
+) -> anyhow::Result<Vec<SeriesKey>> {
+    // The same for every client and every run, so that the series never have more.
+    let first = 1_700_000_000_000;
+    let points: Vec<_> = keys
+        .iter()
+        .flat_map(|key| {
+            (0..each).map(move |offset| {
+                let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+                (key, Point::new(first + offset, 42.5))
+            })
+        })
+        .collect();
+    // A batch has to fit in one frame of the log.
+    for batch in points.chunks(100) {
+        connection.push_write(batch);
+    }
+    connection
+        .send(|_| {})
+        .await
+        .context("failed to write the points to read")?;
+    Ok(keys)
+}
+
+/// Opens a new connection for each request, one after the other, until the window ends.
+async fn connect_again(server: Server, window: Window) -> anyhow::Result<Writes> {
+    let mut result = Writes::default();
+    loop {
+        let sent = Instant::now();
+        let mut connection = Connection::open(&server, Command::Connect)
+            .await
+            .context("failed to connect")?;
+        connection.push_ping();
+        let mut last = sent;
+        connection
+            .send(|received| {
+                result.acknowledged += 1;
+                if window.contains(received) {
+                    result.measured += 1;
+                    result.add(window, sent, received - sent);
+                }
+                last = received;
+            })
+            .await
+            .context("a request failed")?;
+        if last >= window.until {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 /// Writes one point to each series of a client, so that there is something to read. Returns the series.
@@ -324,7 +403,11 @@ async fn send(
         command, pipeline, ..
     } = scenario.workload;
     let mut result = Writes {
-        points: series.len(),
+        points: match command {
+            Command::Range | Command::TsRange => series.len() * RANGE_POINTS,
+            Command::TsMrange => RANGE_POINTS,
+            _ => series.len(),
+        },
         ..Writes::default()
     };
     let mut reads = series.iter().cycle();
@@ -341,11 +424,16 @@ async fn send(
                         .collect();
                     connection.push_write(&points);
                 }
-                Command::Ping => connection.push_ping(),
+                Command::Ping | Command::Connect => connection.push_ping(),
                 Command::Latest => {
                     let series = reads.next().context("there is no series to read")?;
                     connection.push_latest(series);
                 }
+                Command::Range | Command::TsRange => {
+                    let series = reads.next().context("there is no series to read")?;
+                    connection.push_range(series);
+                }
+                Command::TsMrange => connection.push_mrange(),
             }
         }
         let sent = Instant::now();
@@ -529,7 +617,39 @@ mod tests {
     };
 
     use super::{Scenario, Workload, run, send_offset};
-    use crate::client::Server;
+    use crate::{
+        client::Server,
+        raw::{Command, RANGE_POINTS},
+    };
+
+    /// Accepts any number of connections, and answers `PING`, writes, and `RANGE` at once.
+    async fn quick_server() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut requests = BufReader::new(reader).lines();
+                    while let Ok(Some(request)) = requests.next_line().await {
+                        let answer = match request.split(' ').next() {
+                            Some("PING") => "PONG\n".to_owned(),
+                            Some("RANGE") => format!("POINTS {RANGE_POINTS} 1 2\n"),
+                            _ => "OK\n".to_owned(),
+                        };
+                        if writer.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Server {
+            address,
+            password: None,
+            encryption: None,
+        }
+    }
 
     /// Serves one client, acknowledging each request after the delay that `delay` gives for its
     /// number.
@@ -557,6 +677,7 @@ mod tests {
         Server {
             address,
             password: None,
+            encryption: None,
         }
     }
 
@@ -632,6 +753,43 @@ mod tests {
         assert!(totals.requests >= 10, "{result:?}");
         assert_eq!(totals.requests % 10, 0, "{result:?}");
         assert_eq!(totals.points, totals.requests, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn each_request_of_connect_has_a_connection_of_its_own() {
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                command: Command::Connect,
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        assert!(totals.requests >= 2, "{result:?}");
+        assert_eq!(totals.points, 0, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn every_point_that_range_reads_is_counted() {
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                command: Command::Range,
+                pipeline: 2,
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        let writes = &result.writes;
+        assert!(writes.requests >= 2, "{result:?}");
+        let points = writes.requests_per_second * f64::from(u32::try_from(RANGE_POINTS).unwrap());
+        assert!(
+            (writes.points_per_second - points).abs() < 1.0,
+            "{result:?}"
+        );
+        assert_eq!(totals.points, RANGE_POINTS, "{result:?}");
     }
 
     #[tokio::test]

@@ -12,6 +12,9 @@ use tempfile::{TempDir, tempdir};
 
 use crate::layout::{self, NEWEST, PLAIN, sample};
 
+/// The bytes of the magic number and the version, before those that the checksum covers.
+const HEADER_BYTES: usize = 12;
+
 /// Writes the list of a backup with these files, as they are now.
 fn list(directory: &Path, files: &[(BackupFile, u32)]) -> Backup {
     let files = files.iter().map(|&(file, damaged_blocks)| {
@@ -216,6 +219,35 @@ fn a_list_that_is_too_long_is_not_read() {
     file.set_len(64 * 1024 * 1024 + 1).unwrap();
     let error = check_backup(directory.path()).unwrap_err();
     assert!(error.to_string().contains("too long"), "{error}");
+}
+
+/// The list has a checksum, so only a list with the right one reaches these checks.
+#[test]
+fn a_list_with_the_right_checksum_can_still_be_wrong() {
+    let (directory, _) = backup();
+    let path = directory.path().join("BACKUP");
+    let intact = fs::read(&path).unwrap();
+    let body = &intact[HEADER_BYTES..intact.len() - 4];
+    let version = body
+        .windows(5)
+        .position(|window| window == b"0.1.0")
+        .unwrap();
+    let mut longer = body.to_vec();
+    longer.push(0);
+    let mut with_control = body.to_vec();
+    with_control[version + 1] = b'\n';
+    for (body, reason) in [
+        (longer, "there is more after the last file"),
+        (with_control, "the version of Nova has control characters"),
+    ] {
+        let mut contents = intact[..HEADER_BYTES].to_vec();
+        contents.extend_from_slice(&body);
+        contents.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        fs::write(&path, contents).unwrap();
+        let error = Backup::load(directory.path()).unwrap_err();
+        assert_eq!(error.code(), "CORRUPT");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
 #[cfg(unix)]

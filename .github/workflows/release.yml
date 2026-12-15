@@ -93,6 +93,9 @@ jobs:
           mkdir "$PACKAGE"
           cp target/release/nova-server target/release/nova-cli README.md CHANGELOG.md "$PACKAGE"
           cp LICENSE THIRD-PARTY-LICENSES.txt "$PACKAGE"
+          if [[ $PACKAGE == *-linux-* ]]; then
+            cp scripts/install.sh deploy/nova-server.service "$PACKAGE"
+          fi
           tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
           rm -r "$PACKAGE"
       - name: Start the packed server and ask for its version
@@ -109,6 +112,23 @@ jobs:
           kill -TERM "$server"
           wait "$server"
           [[ "$info" == "INFO version=$VERSION git=${NOVA_COMMIT:0:8} "* ]]
+
+          # The library for encryption has C and assembly code of its own for each of these systems.
+          # With a file, because versions of openssl don't agree on what else is in a certificate.
+          printf '%s\n' '[req]' 'prompt = no' 'distinguished_name = name' 'x509_extensions = extensions' \
+            '[name]' 'CN = nova' '[extensions]' 'subjectAltName = IP:127.0.0.1' \
+            'basicConstraints = critical, CA:FALSE' > certificate.cnf
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config certificate.cnf -keyout key.pem -out cert.pem
+          "$PACKAGE/nova-server" --data-dir "$RUNNER_TEMP/data" --listen off --tls-listen 127.0.0.1:7425 \
+            --tls-cert-file cert.pem --tls-key-file key.pem &
+          server=$!
+          for _ in {1..30}; do
+            answer=$("$PACKAGE/nova-cli" --raw --address 127.0.0.1:7425 --tls-ca cert.pem PING) && break
+            sleep 1
+          done
+          kill -TERM "$server"
+          wait "$server"
+          [[ "$answer" == PONG ]]
         env:
           VERSION: ${{ needs.version.outputs.version }}
       - uses: actions/upload-artifact@v4

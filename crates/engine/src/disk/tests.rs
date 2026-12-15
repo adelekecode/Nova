@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -174,8 +174,15 @@ fn an_engine_watches_its_disk() {
     // Opening it looks at the disk right away.
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let log = std::fs::metadata(directory.path().join("nova.wal")).unwrap();
-    assert_eq!(engine.status().disk.unwrap().log_bytes, log.len());
-    assert!(log.len() > 0);
+    // The start may add a mark after the look.
+    let looked = engine.status().disk.unwrap().log_bytes;
+    let mark = crate::checkpoint::tests::END_MARK_BYTES as u64;
+    assert!(
+        looked == log.len() || looked + mark == log.len(),
+        "{looked}"
+    );
+    // Without the point, it would have 4,108.
+    assert!(log.len() > 4108);
 }
 
 // How an engine uses the limits.
@@ -345,6 +352,29 @@ fn space_is_kept_once_the_disk_fills_up() {
 }
 
 #[test]
+fn space_that_cant_be_kept_is_kept_later() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = open(&setup, directory.path());
+    let reserve = directory.path().join("RESERVE");
+    // The reserve is written there first, and a directory can't be written.
+    let unfinished = directory.path().join("RESERVE.tmp");
+    std::fs::create_dir(&unfinished).unwrap();
+    setup.disk.set_free(11_000);
+    wait_for_look(&engine, 11_000);
+    // Once more, to be sure that it was tried after the look.
+    engine.shared.signals.request();
+    let_it_run(&engine);
+    assert!(!reserve.exists());
+    try_to_write(&engine, "cpu", START).unwrap();
+
+    std::fs::remove_dir(&unfinished).unwrap();
+    engine.shared.signals.request();
+    wait_until("the reserve", || reserve.exists());
+    assert_eq!(std::fs::metadata(&reserve).unwrap().len(), 1_000);
+}
+
+#[test]
 fn how_much_is_kept_depends_on_the_disk() {
     let reserve = |free_bytes, size_bytes, (warn, min)| {
         let limit = |bytes| DiskLimit {
@@ -408,19 +438,22 @@ fn fill_at_each_step(run: impl Fn(&Setup, &Engine, &Path)) -> usize {
         let directory = tempdir().unwrap();
         let reserve = directory.path().join("RESERVE");
         let setup = Setup::default();
-        let calls = Arc::new(AtomicUsize::new(0));
+        // The steps that went on, and whether one failed. Two threads can reach a step at once, such as a deletion
+        // that starts a log while the checkpoint writes a segment, so both are decided under one lock.
+        let calls = Arc::new(Mutex::new((0, false)));
         let engine = {
             let (reserve, calls) = (reserve.clone(), Arc::clone(&calls));
             setup.open_with(directory.path(), move |stage| {
-                let is_full = stage == Stage::SpaceNeeded
-                    && calls.load(Relaxed) == full_at
-                    && reserve.exists();
-                if stage == Stage::SpaceNeeded && !is_full {
-                    calls.fetch_add(1, Relaxed);
+                if stage != Stage::SpaceNeeded {
+                    return Ok(());
                 }
-                if is_full {
+                let mut calls = calls.lock().unwrap();
+                let (count, has_failed) = &mut *calls;
+                if *count == full_at && !*has_failed && reserve.exists() {
+                    *has_failed = true;
                     return Err(io::ErrorKind::StorageFull.into());
                 }
+                *count += 1;
                 Ok(())
             })
         };
@@ -429,7 +462,8 @@ fn fill_at_each_step(run: impl Fn(&Setup, &Engine, &Path)) -> usize {
         let metrics = engine.metrics();
         assert_eq!(metrics.checkpoint_failures.get(), 0, "step {full_at}");
         assert_eq!(metrics.merge_failures.get(), 0, "step {full_at}");
-        if calls.load(Relaxed) <= full_at {
+        let (count, _) = *calls.lock().unwrap();
+        if count <= full_at {
             assert!(reserve.exists());
             return full_at;
         }
@@ -564,7 +598,12 @@ fn rewriting_leaves_half_of_the_space_below_the_limit() {
     wait_until("the segment", || engine.disk_segment_count() == 1);
     let_it_run(&engine);
     let before = size();
-    let bytes = engine.shared.lock_files().store.segments()[0].file_bytes();
+    let bytes = {
+        let files = engine.shared.lock_files();
+        let segment = &files.store.segments()[0];
+        // The new segment comes with a copy of its index.
+        segment.file_bytes() + segment.index_copy_bytes()
+    };
 
     let set_free = |free: u64| {
         *start.lock().unwrap() = Some((free, before));

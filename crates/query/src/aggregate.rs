@@ -1,8 +1,8 @@
 //! Arithmetic of the aggregate functions.
 
-use nova_types::{Point, Sum};
+use nova_types::{Bounds, Point, Sum};
 
-use crate::{Function, QueryError, merge::Piece};
+use crate::{Function, QueryError, Statistics};
 
 /// Everything needed to compute any function except a rate.
 #[derive(Clone, Copy)]
@@ -45,6 +45,25 @@ impl Summary {
         Ok(())
     }
 
+    /// Adds values in their order. Only what the function needs is correct afterwards.
+    fn add_values(&mut self, function: Function, values: &[f64]) -> Result<(), QueryError> {
+        let count = self.count.checked_add(values.len() as u64);
+        self.count = count.ok_or(QueryError::CountOverflow)?;
+        match function {
+            Function::Min | Function::Max => {
+                if let Some((min, max)) = Bounds::of(values).range {
+                    self.min = smaller(self.min, min);
+                    self.max = -smaller(-self.max, -max);
+                }
+            }
+            Function::Sum | Function::Avg | Function::Rate => {
+                self.sum.extend(values.iter().copied());
+            }
+            Function::Count => (),
+        }
+        Ok(())
+    }
+
     /// Computes the result of a function over one or more merged summaries.
     pub fn value(&self, function: Function) -> f64 {
         let value = match function {
@@ -80,7 +99,7 @@ const fn to_f64(number: u64) -> f64 {
 
 /// The aggregate of one series within one bucket, built from its points in ascending order.
 pub enum Partial {
-    Summary(Summary),
+    Summary(Function, Summary),
     Rate(Option<Counter>),
 }
 
@@ -88,44 +107,50 @@ impl Partial {
     pub fn new(function: Function) -> Self {
         match function {
             Function::Rate => Self::Rate(None),
-            _ => Self::Summary(Summary::default()),
+            _ => Self::Summary(function, Summary::default()),
         }
     }
 
-    pub fn add(&mut self, piece: &Piece) -> Result<(), QueryError> {
-        match (self, piece) {
-            (Self::Summary(summary), Piece::Point(point)) => {
-                summary.merge(&Summary::of_value(point.value))
-            }
-            (
-                Self::Summary(summary),
-                Piece::Statistics {
-                    count, statistics, ..
-                },
-            ) => summary.merge(&Summary {
-                count: *count,
-                min: statistics.min,
-                max: statistics.max,
-                // A missing sum is planned only for functions that do not use it.
-                sum: Sum::of(statistics.sum.unwrap_or(f64::NAN)),
-            }),
-            (Self::Rate(counter), Piece::Point(point)) => {
-                match counter {
-                    Some(counter) => counter.add(point),
-                    None => *counter = Some(Counter::starting_at(point)),
+    /// Adds points that follow those before.
+    pub fn add_points(&mut self, timestamps: &[i64], values: &[f64]) -> Result<(), QueryError> {
+        match self {
+            Self::Summary(function, summary) => summary.add_values(*function, values),
+            Self::Rate(counter) => {
+                for (timestamp, value) in timestamps.iter().zip(values) {
+                    let point = Point::new(*timestamp, *value);
+                    match counter {
+                        Some(counter) => counter.add(&point),
+                        None => *counter = Some(Counter::starting_at(&point)),
+                    }
                 }
                 Ok(())
             }
-            (Self::Rate(_), Piece::Statistics { .. }) => {
-                unreachable!("planning never uses statistics for a rate")
-            }
         }
+    }
+
+    /// Adds a whole chunk that follows the points before.
+    pub fn add_statistics(
+        &mut self,
+        count: u64,
+        statistics: &Statistics,
+    ) -> Result<(), QueryError> {
+        let Self::Summary(_, summary) = self else {
+            unreachable!("planning never uses statistics for a rate")
+        };
+        summary.merge(&Summary {
+            // The planning makes sure that this is known.
+            count: count.saturating_sub(statistics.ends.unwrap_or(0)),
+            min: statistics.min,
+            max: statistics.max,
+            // A missing sum is planned only for functions that do not use it.
+            sum: Sum::of(statistics.sum.unwrap_or(f64::NAN)),
+        })
     }
 
     /// Returns what the series contributes to its group, or `None` if a rate is undefined.
     pub fn finish(self) -> Option<Summary> {
         match self {
-            Self::Summary(summary) => Some(summary),
+            Self::Summary(_, summary) => Some(summary),
             Self::Rate(counter) => counter?.rate().map(Summary::of_value),
         }
     }

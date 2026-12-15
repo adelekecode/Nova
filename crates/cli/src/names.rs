@@ -89,6 +89,11 @@ impl Names {
             let Ok(mut client) = client.try_lock() else {
                 return;
             };
+            // An earlier request may have brought the names after this one was started.
+            if let Some(names) = lock(&known).find(&list, &prefix) {
+                let _ = sender.send(names);
+                return;
+            }
             let command = command(&list, &prefix);
             let answer = timeout(ANSWER_TIMEOUT, ask(&mut client, access, &command));
             match answer.await {
@@ -557,7 +562,12 @@ mod tests {
         });
         let mut names = Names::new();
         let login = None;
-        names.start_command(Some(Access { address, login }));
+        names.start_command(Some(Access {
+            address,
+            user: None,
+            login,
+            encryption: None,
+        }));
         let start = Instant::now();
         assert_eq!(found(&names, "RANGE c"), None);
         assert!(start.elapsed() < ANSWER_TIMEOUT / 2);

@@ -7,7 +7,7 @@ use nova_protocol::{
     timeseries::{self, TimeSeriesCommand},
 };
 
-use crate::{VERSION, commands::Refusal};
+use crate::{VERSION, commands::Refusal, monitor::RequestKind, timeseries::Prepared};
 
 /// A request from a client that speaks RESP.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,19 @@ pub enum Request {
     Login(Login),
     /// Something about the connection, which needs no data.
     Connection(Connection),
+}
+
+impl Request {
+    /// Returns what this counts as in metrics.
+    pub fn kind(&self) -> RequestKind {
+        match self {
+            Self::Nova(command) => RequestKind::from(command),
+            Self::TimeSeries(command) => Prepared::kind(command),
+            Self::Info => RequestKind::Info,
+            Self::Login(_) => RequestKind::Auth,
+            Self::Connection(_) => RequestKind::Connection,
+        }
+    }
 }
 
 /// What a client can ask about its connection.

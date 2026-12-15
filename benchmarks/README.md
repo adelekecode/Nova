@@ -19,8 +19,25 @@ By default, every client sends its next write as soon as the last one is acknowl
 - `--pipeline 10` keeps 10 requests of each client in flight. It sends them together, and the next ones once all are
   answered.
 - `--command` sends other requests than `WRITE`: `ts-add` writes one point with `TS.ADD`, as clients of Redis do,
-  `latest` reads the newest point of a series with `QUERY ... LAST 1`, and `ping` sends `PING`, which shows what a
-  request costs without any data. Their batch size is 1.
+  `latest` reads the newest point of a series with `QUERY ... LAST 1`, `range` reads 10,000 points at once with
+  `RANGE`, `ts-range` reads them with `TS.RANGE`, `ts-mrange` reads 1,000 points of each of 10 series with
+  `TS.MRANGE ... FILTER`, and `ping` sends `PING`, which shows what a request costs without any data. `connect` opens a new connection
+  for each request, logs in, and sends `PING`, which shows what a handshake costs. Their batch size is 1.
+- `--tls-ca cert.pem` encrypts the connections to `--address`, which then is the server's
+  [`tls_listen`](../docs/OPERATIONS.md#encryption). `--no-resumption` begins each one with the whole handshake.
+
+**What encryption costs** shows when the same measurement runs against `listen` and against `tls_listen` of one server:
+
+```bash
+cargo run --release -p nova-bench -- --address 127.0.0.1:7422 --command write --pipeline 100
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command write --pipeline 100
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command connect
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command connect --no-resumption
+cargo run --release -p nova-bench -- --address 127.0.0.1:7425 --tls-ca cert.pem --command range
+```
+
+These are many small writes over one connection, new connections each second with and without resuming a session, and
+large reads.
 
 Results include memory, processor time, database size, and restart time when `nova-bench` starts the
 server itself. Processor time is also shown for each request, for the server and for `nova-bench`. `nova-bench compare before.json after.json --threshold 10` fails if any figure got worse
@@ -37,6 +54,12 @@ with the same version of `nova-bench`, as `--address` allows.
 
 [Everything for a comparison](comparison/README.md) with Redis, InfluxDB, TimescaleDB, QuestDB, VictoriaMetrics,
 ClickHouse, and Prometheus is prepared. It needs a dedicated Linux server and hasn't run yet.
+
+## Measurements that decide
+
+[`decisions/run.py`](decisions/README.md) makes every measurement that a change waits for before it ships, on the Linux
+server, with one command. It builds each version from its commit, takes turns between them, and writes one table with
+each threshold next to its result.
 
 ## Results
 

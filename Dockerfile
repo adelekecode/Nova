@@ -33,6 +33,10 @@ COPY --from=build --chown=65532:65532 /out/data /data
 # These come before a configuration file. Use --listen and --data-dir to change them.
 ENV NOVA_LISTEN=0.0.0.0:7422 \
     NOVA_DATA_DIR=/data
+# Two heaps of memory for Nova's threads, and large blocks given back at once, which Nova would otherwise set itself.
+# See docs/OPERATIONS.md.
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=1048576
 EXPOSE 7422
 VOLUME /data
 USER 65532:65532

@@ -27,7 +27,8 @@ There are guides for [Python](../clients/python/README.md), [TypeScript](../clie
 Other clients should work too if they support version 2 or 3 of the protocol. Please report one that doesn't.
 
 If the server [has a password](OPERATIONS.md#passwords), set it in your client as you would for Redis. The user is
-`default`, or left out. Connections aren't encrypted yet, so keep Nova on a network that you trust.
+`default`, or left out, unless the server has [others](OPERATIONS.md#users). Connections to `tls_listen` are
+[encrypted](OPERATIONS.md#encryption), for which the usual clients have a setting. On other addresses, they aren't.
 
 ## Commands
 
@@ -88,7 +89,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Users** | Many, with rights | Only `default`, who can do everything |
 | **Wrong passwords** | Answered at once | Answered after a second. The third ends the connection |
 | **Errors** | `ERR` or another code, and a text | The same. Nova's own commands also have [more codes](COMMANDS.md#formats-and-limits), such as `INVALID_NUMBER` |
-| **When a write is confirmed** | Before it is on the disk, with the usual settings | When it is on the disk, unless `durability` is `unsafe` |
+| **When a write is confirmed** | Before it is on the disk, with the usual settings | The same by default. When it is on the disk with `durability = "group"` |
 | **Size of a request** | 512 MB for each argument | 256 KiB for all arguments, set with [`max_request_bytes`](OPERATIONS.md#configuration-file). A pipeline can be larger, because this counts for each command |
 
 ### Pipelines and transactions

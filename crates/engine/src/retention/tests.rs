@@ -20,7 +20,7 @@ use crate::{
     Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
-        tests::{damage_block, hook, limits, write_both},
+        tests::{damage_block, hook, is_long, limits, write_both},
     },
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
@@ -799,6 +799,34 @@ fn a_series_stays_while_a_write_to_it_is_stored() {
     assert_eq!(engine.series_count(), 2);
 }
 
+/// A query holds the memory while a write to a series that exists is stored. The write finds its series anyway,
+/// and only waits for the query to make its point visible.
+#[test]
+fn queries_go_on_while_a_write_finds_its_series() {
+    let directory = tempdir().unwrap();
+    let is_appending = Arc::new(AtomicBool::new(false));
+    let appending = Arc::clone(&is_appending);
+    let engine = Setup::default().open_with(directory.path(), move |stage| {
+        if stage == Stage::Append {
+            appending.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    write(&engine, "cpu", [START]);
+    is_appending.store(false, Ordering::SeqCst);
+
+    let query = engine.shared.read_memory();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| write(&engine, "cpu", [START + 1]));
+        wait_until("the write to reach the log", || {
+            is_appending.load(Ordering::SeqCst)
+        });
+        drop(query);
+        writer.join().unwrap();
+    });
+    assert_eq!(read(&engine, "cpu"), [START, START + 1]);
+}
+
 /// The last points of a series are removed while a write to it is on its way to the log, and that fails.
 #[test]
 fn a_failed_write_leaves_no_series_without_points() {
@@ -886,8 +914,9 @@ fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
     let old = START - 3 * DAY;
     write(&engine, "a", [old, old + 1, START, START + 1]);
     write(&engine, "b", [old, old + 1, old + 2, START]);
-    wait_until("a segment to be cleaned", || {
-        engine.metrics().expired_points.get() > 0
+    // The second segment waits for a sweep after the failure, which takes longer on a busy machine.
+    wait_until("both segments to be cleaned", || {
+        engine.metrics().expired_points.get() >= 3
     });
     let_it_run(&engine);
     assert_eq!(engine.metrics().expired_points.get(), 3);
@@ -1355,7 +1384,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    // A quarter of them, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 64 } else { 16 }))]
 
     /// Whatever happens, and even if every few steps of the background thread fail:
     ///

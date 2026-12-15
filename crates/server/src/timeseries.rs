@@ -16,7 +16,11 @@ use nova_types::{Point, SeriesKey};
 use tokio::task;
 
 use crate::{
-    SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries, writer::Parts,
+    SharedEngine,
+    commands::Refusal,
+    monitor::RequestKind,
+    queries::{Answered, Queries, REPLY_POINT_BYTES},
+    writer::Parts,
 };
 
 /// A command that can be carried out.
@@ -219,11 +223,11 @@ impl WriteAnswer {
     }
 }
 
-/// Creates series, and returns what became of each, with how much it [counts](Engine::counted).
+/// Creates series, and returns what became of each.
 pub async fn create(
     engine: &SharedEngine,
     series: Vec<(SeriesKey, CreateOptions)>,
-) -> Vec<Result<usize, EngineError>> {
+) -> Vec<Result<(), EngineError>> {
     let engine = Arc::clone(engine);
     let series = series.into_iter().map(|(series, options)| {
         let description = Description {
@@ -234,19 +238,18 @@ pub async fn create(
     });
     let series: Vec<_> = series.collect();
     // This blocks on the disk.
-    let create = move || {
-        let keys: Vec<_> = series.iter().map(|(series, _)| series.clone()).collect();
-        let results = engine.create_many_series(series).into_iter().zip(keys);
-        let count = |(result, series): (Result<(), _>, _)| result.map(|()| engine.counted(&series));
-        results.map(count).collect()
-    };
+    let create = move || engine.create_many_series(series);
     task::spawn_blocking(create)
         .await
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
 /// Carries out a command that only reads.
-pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<Reply, Refusal> {
+pub async fn read(
+    command: Read,
+    queries: &Queries,
+    version: Version,
+) -> Result<Answered<Reply>, Refusal> {
     let answer = queries.run(move |runner| {
         let engine = &runner.engine;
         let (series, wanted, labels) = match command {
@@ -272,7 +275,9 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
         if !wanted.is_empty() {
             let query = wanted.query(series.clone());
             let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-            let series = runner.query(&query)?.series.into_iter();
+            let result = runner.query(&query)?;
+            runner.check_answer(&result, REPLY_POINT_BYTES)?;
+            let series = result.series.into_iter();
             found.extend(series.map(|found| (found.key, found.points)));
         }
         // Also series without any points.

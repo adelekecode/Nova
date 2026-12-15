@@ -6,7 +6,10 @@
 mod body;
 mod json;
 mod points;
+mod prometheus;
+mod promql;
 mod read_json;
+mod store;
 mod stream;
 mod text;
 
@@ -16,7 +19,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
 };
 
 use body::{Answer, Received, RequestBody, RequestMemory, too_large};
@@ -29,9 +31,12 @@ use hyper::{
     service::service_fn,
 };
 use nova_metrics::Entered;
+use nova_prometheus_api::Endpoint;
 use nova_protocol::{parse_query, times::now};
-use points::{Malformed, Outcome, Writer, memory_for, parse_lines};
+use points::{Malformed, memory_for, parse_lines};
+pub use prometheus::Metrics as PrometheusMetrics;
 use read_json::parse_json;
+use store::{Outcome, Writer};
 use stream::{Progress, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -41,23 +46,24 @@ use tokio::{
 };
 
 use crate::{
-    ServerLimits, Services,
+    LOGIN_TIMEOUT, ServerLimits, Services,
+    basic::parse_login,
     commands::Refusal,
+    connection::Held,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
+    queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
+    users::{Right, Rights, right_needed},
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 /// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The connection is closed after this many wrong passwords.
 const MAX_WRONG_PASSWORDS: u32 = 3;
 /// If points take more memory than this, they are read on a thread where that doesn't hold up other connections.
 const MAX_BYTES_AT_ONCE: usize = 64 * 1024;
-/// When to try again, in seconds.
-const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
 const TEXT: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
@@ -72,92 +78,115 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(max_body_bytes: usize, allow_any_host: bool) -> Self {
+    /// Bodies take up to half of `waiting_bytes` together, and their points up to all of it.
+    pub fn new(max_body_bytes: usize, allow_any_host: bool, waiting_bytes: usize) -> Self {
         Self {
             max_body_bytes,
             allow_any_host,
-            memory: RequestMemory::default(),
+            memory: RequestMemory::new(waiting_bytes),
         }
     }
 }
 
 /// What a request can ask for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Action {
     Write,
     Query,
+    Prometheus,
     Health,
     Ready,
+    Promql(Endpoint),
 }
 
-/// What a client must be allowed to do.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Right {
-    /// Everyone can ask for this, also without a login.
-    Nothing,
-    Read,
-    Write,
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Route {
     path: &'static str,
     /// What the answer says about it if another method was used.
     methods: &'static str,
-    right: Right,
+    /// What a user must be allowed to do. Without it, nobody needs a login.
+    right: Option<Right>,
     action: Action,
 }
 
-/// Everything there is. Each outside system gets paths that begin with its name, and code of its own.
-const ROUTES: [Route; 4] = [
+/// Everything there is, except for what [`find_route`] adds. Each outside system gets paths that begin with its name,
+/// and code of its own.
+const ROUTES: [Route; 5] = [
     Route {
         path: "/v1/write",
         methods: "POST",
-        right: Right::Write,
+        right: Some(Right::Write),
         action: Action::Write,
     },
     Route {
         path: "/v1/query",
         methods: "GET, POST",
-        right: Right::Read,
+        right: Some(Right::Read),
         action: Action::Query,
+    },
+    Route {
+        path: "/prometheus/api/v1/write",
+        methods: "POST",
+        right: Some(Right::Write),
+        action: Action::Prometheus,
     },
     Route {
         path: "/health",
         methods: "GET, HEAD",
-        right: Right::Nothing,
+        right: None,
         action: Action::Health,
     },
     Route {
         path: "/ready",
         methods: "GET, HEAD",
-        right: Right::Nothing,
+        right: None,
         action: Action::Ready,
     },
 ];
+
+/// Returns what is at a path. Each outside system gets paths that begin with its name, and code of its own, and this is
+/// the only place that knows them.
+fn find_route(path: &str) -> Option<Route> {
+    let mut routes = ROUTES.iter();
+    let found = routes.find(|route| route.path == path).cloned();
+    found.or_else(|| promql::find_route(path))
+}
 
 /// Reads a text in every way in which a request can have one. Panics if points were read that can't be stored.
 pub fn read_everything(text: &str) {
     for points in [parse_lines(text), parse_json(text)].into_iter().flatten() {
         points.check();
     }
-    text::parse_parameters(text);
-    text::parse_login(text);
+    if let Some(parameters) = text::parse_parameters(text) {
+        promql::read_everything(text, &parameters);
+    }
+    parse_login(text);
     text::is_fixed_host(text);
 }
 
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
     let refusal = Refusal::new("TOO_MANY_CONNECTIONS", "maximum connection limit reached");
-    let body = json::write_error(&refusal, None, None);
-    let length = body.len();
-    let answer = format!(
-        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\
-         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
-    );
+    let answer = last_answer("503 Service Unavailable\r\nRetry-After: 1", &refusal);
     stream.write_all(answer.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
+}
+
+/// Returns the answer to a client that doesn't encrypt its connection although it has to.
+#[cfg(feature = "tls")]
+pub fn refuse_unencrypted(refusal: &Refusal) -> String {
+    last_answer("400 Bad Request", refusal)
+}
+
+/// Returns a whole answer, for a connection that ends with it.
+fn last_answer(status: &str, refusal: &Refusal) -> String {
+    let body = json::write_error(refusal, None, None);
+    let length = body.len();
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: {length}\r\n\r\n{body}"
+    )
 }
 
 /// Answers requests until the client leaves, the server shuts down, or another client needs the place.
@@ -183,14 +212,13 @@ pub async fn serve(
         limits,
         slot,
         guest: Mutex::new(services.logins.as_ref().map(|_| Guest {
-            until: Instant::now() + LOGIN_TIMEOUT,
+            until: slot.accepted() + LOGIN_TIMEOUT,
             _counted: metrics.connections_before_login.enter(),
         })),
         known: Mutex::default(),
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
-        shutdown: shutdown.clone(),
     };
     let stream = Stream::new(reader, writer, slot, progress, limits.client_idle_timeout);
     let connection = http1::Builder::new()
@@ -248,14 +276,13 @@ struct Session<'a> {
     slot: &'a Slot,
     /// Set as long as nobody has logged in.
     guest: Mutex<Option<Guest<'a>>>,
-    /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts
-    /// of its address, which someone else can do who guesses passwords there.
+    /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts of
+    /// its address, which someone else can do who guesses passwords there.
     known: Mutex<Option<Fingerprint>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
     progress: Arc<Progress>,
-    shutdown: watch::Receiver<bool>,
 }
 
 /// The connection has to end without an answer.
@@ -274,28 +301,25 @@ impl std::error::Error for Evicted {}
 #[derive(Debug)]
 pub struct Failure {
     refusal: Refusal,
-    status: StatusCode,
+    /// Set if it isn't the usual one for the code.
+    status: Option<StatusCode>,
     /// The line of the body that is malformed.
     line: Option<usize>,
     /// How many points were stored anyway.
     points: Option<usize>,
-    /// The methods that the path has.
-    methods: Option<&'static str>,
+    /// Something more for the head of the answer, such as the methods that the path has.
+    header: Option<(HeaderName, HeaderValue)>,
+    /// What a program for Prometheus gets to see.
+    promql: Option<nova_prometheus_api::Failure>,
     /// Whether the connection has to end.
     is_last: bool,
 }
 
 impl Failure {
     fn new(status: StatusCode, refusal: Refusal) -> Self {
-        // What comes after these can't be understood, or isn't wanted.
-        let is_last = matches!(refusal.code, "TIMEOUT" | "TOO_MANY_ATTEMPTS");
         Self {
-            refusal,
-            status,
-            line: None,
-            points: None,
-            methods: None,
-            is_last,
+            status: Some(status),
+            ..Self::from(refusal)
         }
     }
 
@@ -304,15 +328,28 @@ impl Failure {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, refusal)
     }
 
-    /// A write that failed. Unlike a query, it can be a matter of time.
-    fn of_write(refusal: Refusal) -> Self {
-        Self::new(status(refusal.code, true), refusal)
+    /// A query that was refused. If clients of other connections don't take their answers, that passes.
+    fn from_answer(refusal: Refusal) -> Self {
+        if refusal.message == NO_ROOM {
+            return Self::unavailable(refusal);
+        }
+        Self::from(refusal)
     }
 }
 
 impl From<Refusal> for Failure {
     fn from(refusal: Refusal) -> Self {
-        Self::new(status(refusal.code, false), refusal)
+        // What comes after these can't be understood, or isn't wanted.
+        let is_last = matches!(refusal.code, "TIMEOUT" | "TOO_MANY_ATTEMPTS");
+        Self {
+            refusal,
+            status: None,
+            line: None,
+            points: None,
+            header: None,
+            promql: None,
+            is_last,
+        }
     }
 }
 
@@ -322,6 +359,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
     (
         StatusCode::BAD_REQUEST,
         &[
+            "TLS_NEEDED",
             "WRONG_ARITY",
             "INVALID_ARGUMENT",
             "INVALID_METRIC",
@@ -339,10 +377,11 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RULE",
             "INVALID_TEXT",
             "NO_PASSWORD_SET",
+            "SERIES_REFUSED",
         ],
     ),
     (StatusCode::UNAUTHORIZED, &["NOAUTH", "WRONGPASS"]),
-    (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN"]),
+    (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN", "NOPERM"]),
     (StatusCode::NOT_FOUND, &["UNKNOWN_COMMAND", "UNKNOWN_RULE"]),
     (StatusCode::REQUEST_TIMEOUT, &["TIMEOUT", "IDLE_TIMEOUT"]),
     (StatusCode::PAYLOAD_TOO_LARGE, &["REQUEST_TOO_LARGE"]),
@@ -374,9 +413,45 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
     ),
 ];
 
-fn status(code: &str, is_write: bool) -> StatusCode {
-    // A query needs too much memory, or finds damage. A write only has to wait until it works again.
-    if is_write && matches!(code, "MEMORY_LIMIT" | "IO") {
+/// Who waits for the answer of a path, and has to understand from the status whether to try again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reader {
+    Query,
+    Write,
+    /// It repeats a request only after a status from 500, and otherwise drops the data for good.
+    Prometheus,
+    /// A program that asks as it would ask Prometheus, such as Grafana. It reads errors as Prometheus writes them.
+    Promql,
+}
+
+impl Reader {
+    fn of(path: &str) -> Self {
+        match ROUTES.iter().find(|route| route.path == path) {
+            Some(route) => match route.action {
+                Action::Write => Self::Write,
+                Action::Prometheus => Self::Prometheus,
+                Action::Query | Action::Health | Action::Ready | Action::Promql(_) => Self::Query,
+            },
+            None if promql::has(path) => Self::Promql,
+            None => Self::Query,
+        }
+    }
+}
+
+fn status(code: &str, reader: Reader) -> StatusCode {
+    let can_work_later = match reader {
+        // It needs too much memory, or finds damage.
+        Reader::Query | Reader::Promql => false,
+        Reader::Write => matches!(code, "MEMORY_LIMIT" | "IO"),
+        // Nobody looked at the password, or the network is slow.
+        Reader::Prometheus => {
+            matches!(
+                code,
+                "MEMORY_LIMIT" | "IO" | "TOO_MANY_ATTEMPTS" | "TIMEOUT"
+            )
+        }
+    };
+    if can_work_later {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     let mut statuses = STATUSES.iter();
@@ -400,7 +475,7 @@ impl<'a> Session<'a> {
         let mut is_last = !body.finish().await;
         let mut response = result.unwrap_or_else(|failure| {
             is_last |= failure.is_last;
-            self.refuse(&failure)
+            self.refuse(failure, Reader::of(head.uri.path()))
         });
         let headers = response.headers_mut();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -415,28 +490,48 @@ impl<'a> Session<'a> {
         Ok(response)
     }
 
-    fn refuse(&self, failure: &Failure) -> Response<Answer> {
+    fn refuse(&self, failure: Failure, reader: Reader) -> Response<Answer> {
         let Failure {
             refusal,
             status,
             line,
             points,
-            methods,
+            header,
+            promql,
             ..
         } = failure;
-        let body = json::write_error(refusal, *line, *points);
-        let mut response = self.response(*status, JSON, body);
-        let extra: Option<(HeaderName, HeaderValue)> = match *status {
+        let status = status.unwrap_or_else(|| self::status(refusal.code, reader));
+        let (status, kind, body) = match reader {
+            // Others show the text to people, as it is.
+            Reader::Prometheus => (
+                status,
+                TEXT,
+                format!("{}: {}\n", refusal.code, refusal.message),
+            ),
+            Reader::Query | Reader::Write => {
+                (status, JSON, json::write_error(&refusal, line, points))
+            }
+            Reader::Promql => {
+                let (status, body) = promql::write_failure(promql, &refusal, status);
+                (status, JSON, body)
+            }
+        };
+        let mut response = self.response(status, kind, body);
+        let extra: Option<(HeaderName, HeaderValue)> = match status {
             StatusCode::UNAUTHORIZED => Some((
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"nova\", charset=\"UTF-8\""),
             )),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                Some((header::RETRY_AFTER, RETRY_AFTER))
+                let is_disk = matches!(refusal.code, "DISK_FULL" | "IO");
+                let seconds = if is_disk { "5" } else { "1" };
+                Some((header::RETRY_AFTER, HeaderValue::from_static(seconds)))
             }
-            _ => methods.map(|methods| (header::ALLOW, HeaderValue::from_static(methods))),
+            _ => None,
         };
-        response.headers_mut().extend(extra);
+        response
+            .headers_mut()
+            .extend(extra.into_iter().chain(header));
         response
     }
 
@@ -457,25 +552,30 @@ impl<'a> Session<'a> {
         let action = match self.route(head).await {
             Ok(action) => action,
             Err(failure) => {
-                let kind = match failure.status {
-                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => RequestKind::Auth,
+                let kind = match failure.refusal.code {
+                    "NOAUTH" | "WRONGPASS" | "TOO_MANY_ATTEMPTS" => RequestKind::Auth,
                     _ => RequestKind::Invalid,
                 };
                 metrics.count_error(kind, failure.refusal.code);
                 return Err(failure);
             }
         };
-        let kind = match action {
+        let kind = match &action {
             Action::Write => RequestKind::HttpWrite,
             Action::Query => RequestKind::HttpQuery,
+            Action::Prometheus => RequestKind::PrometheusWrite,
             Action::Health => return Ok(self.check(self.services.monitor.health(), "ok\n")),
             Action::Ready => return Ok(self.check(self.services.monitor.readiness(), "ready\n")),
+            Action::Promql(endpoint) if endpoint.is_query() => RequestKind::PromqlQuery,
+            Action::Promql(_) => RequestKind::PromqlList,
         };
         let request = metrics.request(kind);
         let _running = request.running.enter();
         let started = std::time::Instant::now();
         let result = match action {
             Action::Write => self.write(head, body).await,
+            Action::Prometheus => self.receive(head, body).await,
+            Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
             _ => self.query(head, body).await,
         };
         request.duration.record(started.elapsed());
@@ -489,23 +589,31 @@ impl<'a> Session<'a> {
     async fn route(&self, head: &Parts) -> Result<Action, Failure> {
         self.check_origin(head)?;
         let path = head.uri.path();
-        let route = ROUTES.iter().find(|route| route.path == path);
+        let route = find_route(path);
         // Nobody finds out what there is without a login.
-        if route.is_none_or(|route| route.right != Right::Nothing) {
-            self.log_in(&head.headers).await?;
-        }
+        let rights = if route.as_ref().is_some_and(|route| route.right.is_none()) {
+            Rights::default()
+        } else {
+            self.log_in(&head.headers).await?
+        };
         let Some(route) = route else {
+            if promql::has(path) {
+                return Err(promql::unknown_path().into());
+            }
             let paths = ROUTES.map(|route| route.path).join(", ");
             let message = format!("there is nothing at this path, only at {paths}");
             return Err(Refusal::new("UNKNOWN_COMMAND", message).into());
         };
         let mut methods = route.methods.split(", ");
         if !methods.any(|method| head.method.as_str() == method) {
-            let message = format!("{} only understands {}", route.path, route.methods);
+            let message = format!("{path} only understands {}", route.methods);
             let refusal = Refusal::new("UNKNOWN_COMMAND", message);
             let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
-            failure.methods = Some(route.methods);
+            failure.header = Some((header::ALLOW, HeaderValue::from_static(route.methods)));
             return Err(failure);
+        }
+        if let Some(right) = route.right.filter(|right| !rights.has(*right)) {
+            return Err(right_needed(right).into());
         }
         Ok(route.action)
     }
@@ -538,31 +646,33 @@ impl<'a> Session<'a> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks who sends a request, if the server has a password.
-    async fn log_in(&self, headers: &HeaderMap) -> Result<(), Failure> {
+    /// Checks who sends a request, if the server has a password, and returns what they may do.
+    async fn log_in(&self, headers: &HeaderMap) -> Result<Rights, Failure> {
         let header = headers.get(header::AUTHORIZATION);
         let Some(logins) = &self.services.logins else {
             if header.is_some() {
                 let message = "the request has a password, but this server has none";
                 return Err(Refusal::new("NO_PASSWORD_SET", message).into());
             }
-            return Ok(());
+            return Ok(Rights::ALL);
         };
         let Some(header) = header else {
             let message = "a password is needed, in the header `Authorization: Basic`";
             return Err(Refusal::new("NOAUTH", message).into());
         };
-        let Some(login) = header.to_str().ok().and_then(text::parse_login) else {
+        let Some(login) = header.to_str().ok().and_then(parse_login) else {
             let message = "the header `Authorization` is malformed. Only `Basic` is supported";
             return Err(Refusal::new("NOAUTH", message).into());
         };
         let fingerprint = logins.fingerprint(&login);
-        if *self.known() == Some(fingerprint) {
-            return Ok(());
+        let is_known = *self.known() == Some(fingerprint);
+        // The user can be gone since then.
+        if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
+            return Ok(rights);
         }
-        self.check_login(logins, &login).await?;
+        let rights = self.check_login(logins, &login).await?;
         *self.known() = Some(fingerprint);
-        Ok(())
+        Ok(rights)
     }
 
     fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
@@ -573,16 +683,16 @@ impl<'a> Session<'a> {
         &self,
         logins: &Logins,
         login: &nova_protocol::Login,
-    ) -> Result<(), Failure> {
+    ) -> Result<Rights, Failure> {
         let started = Instant::now();
         let result = logins.check(self.slot.origin(), login).await;
         let mut guest = self.guest();
         match result {
-            Ok(()) => {
+            Ok(rights) => {
                 if guest.take().is_some() && !self.slot.leave_guests() {
                     self.is_evicted.store(true, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(rights)
             }
             Err(error) => {
                 if let Some(guest) = &mut *guest {
@@ -668,10 +778,14 @@ impl<'a> Session<'a> {
             failure.line = Some(line);
             failure
         })?;
-        let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
-        let Outcome { stored, refusal } = points.store(&mut writer).await;
-        if let Some(refusal) = refusal {
-            let mut failure = Failure::of_write(refusal);
+        let writer = Writer::new(self.services);
+        let Outcome {
+            stored,
+            limit,
+            failure,
+        } = writer.store(&mut points.stored()).await;
+        if let Some(refusal) = failure.or(limit) {
+            let mut failure = Failure::from(refusal);
             failure.points = Some(stored);
             return Err(failure);
         }
@@ -700,21 +814,22 @@ impl<'a> Session<'a> {
         }
         let command = parse_query(text, now()).map_err(Refusal::from)?;
         let queries = &self.services.queries;
-        let answer = queries
-            .answer_with(command, |result, _| json::write_result(&result.series))
-            .await?;
-        let wait = self.limits.client_idle_timeout;
-        let Some(room) = self.services.unsent.hold(answer.len(), wait).await else {
-            let message = "there is no room for the answer, because of those that other clients don't read; \
-                           try again later";
-            let refusal = Refusal::new("MEMORY_LIMIT", message);
-            return Err(Failure::unavailable(refusal));
-        };
-        let answer = Answer::new(answer, Some(room), self.progress.clone());
-        let mut response = Response::new(answer);
-        response.headers_mut().insert(header::CONTENT_TYPE, JSON);
-        Ok(response)
+        let answered = queries
+            .answer_with(command, JSON_POINT_BYTES, |result, _| {
+                json::write_result(&result.series)
+            })
+            .await;
+        let Answered { answer, room } = answered.map_err(Failure::from_answer)?;
+        Ok(json_response(answer, room, self.progress.clone()))
     }
+}
+
+/// Returns an answer in JSON, with the memory that is taken for it until the client has it.
+fn json_response(answer: String, room: Held, progress: Arc<Progress>) -> Response<Answer> {
+    let answer = Answer::new(answer, Some(room), progress);
+    let mut response = Response::new(answer);
+    response.headers_mut().insert(header::CONTENT_TYPE, JSON);
+    response
 }
 
 /// Returns the text of a query from the parameters of an address.
@@ -751,11 +866,13 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{STATUSES, status};
-    use crate::{HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
+    use super::{Reader, STATUSES, body::MAX_BODIES_BYTES, status};
+    use crate::{
+        Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
+    };
 
     /// Documented codes that mean that something is wrong in the server.
-    const PROBLEMS: [&str; 3] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED"];
+    const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
 
     #[test]
     fn every_documented_code_has_a_status() {
@@ -769,7 +886,7 @@ mod tests {
             .collect();
         assert!(documented.len() > 30, "{documented:?}");
         for code in &documented {
-            let is_problem = status(code, false) == StatusCode::INTERNAL_SERVER_ERROR;
+            let is_problem = status(code, Reader::Query) == StatusCode::INTERNAL_SERVER_ERROR;
             assert_eq!(is_problem, PROBLEMS.contains(code), "{code} needs a status");
         }
         let known = STATUSES.iter().flat_map(|(_, codes)| codes.iter());
@@ -786,28 +903,32 @@ mod tests {
     }
 
     impl Server {
-        /// In tests, an address can create 1,000 series at once.
-        async fn start(max_new_series_per_second: usize) -> Self {
+        async fn start() -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let http = HttpAddress {
                 listener,
+                certificate: None,
                 max_body_bytes: 4 * 1024 * 1024,
                 allow_any_host: false,
             };
             let limits = ServerLimits {
-                max_new_series_per_second,
+                max_waiting_bytes: 3 * MAX_BODIES_BYTES,
                 ..ServerLimits::default()
             };
             let monitor = Arc::new(Monitor::default());
+            let addresses = Addresses {
+                plain: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
+                http: Some(http),
+                ..Addresses::default()
+            };
             tokio::spawn(serve(
-                TcpListener::bind("127.0.0.1:0").await.unwrap(),
-                Some(http),
+                addresses,
                 Arc::clone(&engine),
                 limits,
-                None,
+                Access::new(&Users::default()).unwrap(),
                 Arc::clone(&monitor),
                 future::pending(),
             ));
@@ -854,7 +975,7 @@ mod tests {
     /// In tests, a head and a body have one second instead of ten.
     #[tokio::test]
     async fn slow_clients_are_closed() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let expected = 900..4_000;
 
         // The whole head has to arrive in time, however regularly a part of it does.
@@ -910,7 +1031,7 @@ mod tests {
     /// In tests, all bodies together can take 8 MiB.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
         let started = Instant::now();
         let mut slow = Vec::new();
@@ -931,69 +1052,5 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
         assert_eq!(reserved.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn creating_many_series_takes_time() {
-        let server = Server::start(500).await;
-        let (answer, _) = server.write("a", 1_000).await;
-        assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-        // The budget is empty now. Series that exist don't need it.
-        let waiting = async {
-            let (answer, time) = server.write("b", 1_500).await;
-            assert!(answer.ends_with("{\"points\":1500}\n"), "{answer}");
-            assert!(time > Duration::from_millis(300), "{time:?}");
-        };
-        let others = async {
-            for _ in 0..5 {
-                let (answer, time) = server.write("a", 1_000).await;
-                assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-                assert!(time < Duration::from_millis(300), "{time:?}");
-            }
-        };
-        tokio::join!(waiting, others);
-    }
-
-    #[tokio::test]
-    async fn nobody_waits_for_too_many_series() {
-        let server = Server::start(1).await;
-        let (answer, time) = server.write("a", 3_000).await;
-        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
-        assert!(answer.to_lowercase().contains("\r\nretry-after: 1\r\n"));
-        assert!(
-            answer.contains("\"code\":\"DEADLINE_EXCEEDED\""),
-            "{answer}"
-        );
-        let stored = server.engine.series_count();
-        assert!(
-            answer.ends_with(&format!(",\"points\":{stored}}}\n")),
-            "{answer}"
-        );
-        assert!((1..3_000).contains(&stored), "{stored}");
-        assert!(time < Duration::from_secs(15), "{time:?}");
-    }
-
-    #[tokio::test]
-    async fn a_client_that_leaves_while_it_waits_frees_everything() {
-        let server = Server::start(100).await;
-        server.write("a", 1_000).await;
-        // The first part is stored at once. The second one waits for about four seconds because of it.
-        let waiting = server.send("b", 800).await;
-        let connections = &server.monitor.metrics.http_connections;
-        sleep(Duration::from_millis(300)).await;
-        assert_eq!(connections.get(), 1);
-        drop(waiting);
-        let closed = async {
-            while connections.get() > 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        timeout(Duration::from_secs(1), closed).await.unwrap();
-        // Whoever comes next waits for the first part, but not for series that were never created.
-        let before = server.engine.series_count();
-        let (answer, time) = server.write("c", 100).await;
-        assert!(answer.ends_with("{\"points\":100}\n"), "{answer}");
-        assert!(time < Duration::from_secs(7), "{time:?}");
-        assert!(before < 1_800, "{before}");
     }
 }

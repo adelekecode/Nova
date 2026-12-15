@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     error::{ApiError, ApiResult},
     instances::Instance,
-    limits::LIMITS,
+    limits::Limits,
     time::{self, DAY, HOUR, MINUTE, SECOND},
 };
 
@@ -53,6 +53,86 @@ enum Outcome {
 }
 
 impl Answer {
+    /// A short text of what it found, for Claude to read. A long answer is cut, and says so.
+    pub fn summary(&self) -> String {
+        use std::fmt::Write;
+        const SERIES: usize = 40;
+        const MOST: usize = 6000;
+        let mut text = format!("Command: {}\n", self.command);
+        match &self.result {
+            Outcome::Series { series } => {
+                let _ = writeln!(
+                    text,
+                    "{} series, {} points. Times are milliseconds since 1970.",
+                    series.len(),
+                    self.points()
+                );
+                for one in series.iter().take(SERIES) {
+                    let values: Vec<f64> = one
+                        .points
+                        .iter()
+                        .map(|(_, value)| *value)
+                        .filter(|value| value.is_finite())
+                        .collect();
+                    let Some(((first_time, _), (last_time, last))) =
+                        one.points.first().zip(one.points.last())
+                    else {
+                        let _ = writeln!(text, "{}: no points", one.key);
+                        continue;
+                    };
+                    if one.points.len() <= 12 {
+                        let points: Vec<String> = one
+                            .points
+                            .iter()
+                            .map(|(time, value)| format!("{time}={value}"))
+                            .collect();
+                        let _ = writeln!(text, "{}: {}", one.key, points.join(" "));
+                    } else {
+                        let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+                        let highest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        #[allow(clippy::cast_precision_loss)]
+                        let average = values.iter().sum::<f64>() / values.len().max(1) as f64;
+                        let _ = writeln!(
+                            text,
+                            "{}: {} points from {first_time} to {last_time}, lowest {lowest}, highest {highest}, average {average:.4}, latest {last}",
+                            one.key,
+                            one.points.len(),
+                        );
+                    }
+                }
+                if series.len() > SERIES {
+                    let _ = writeln!(text, "And {} more series.", series.len() - SERIES);
+                }
+            }
+            Outcome::Names { names, has_more } => {
+                let more = if *has_more { ", and more" } else { "" };
+                let _ = writeln!(text, "{}{more}", names.join(", "));
+            }
+            Outcome::Counts { columns, rows } => {
+                let _ = writeln!(text, "{}", columns.join(", "));
+                for (name, numbers) in rows.iter().take(60) {
+                    let numbers: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+                    let _ = writeln!(text, "{name}: {}", numbers.join(", "));
+                }
+            }
+            Outcome::Facts { facts } => {
+                for (name, value) in facts {
+                    let _ = writeln!(text, "{name}: {value}");
+                }
+            }
+            Outcome::Text { text: said } => text.push_str(said),
+        }
+        if text.len() > MOST {
+            let mut end = MOST;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n(cut here, as it is long)");
+        }
+        text
+    }
+
     /// How many points it has, in all series together.
     pub fn points(&self) -> usize {
         match &self.result {
@@ -284,8 +364,8 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         }
         Command::Retention(_) => {
             return Err(ApiError::invalid(format!(
-                "How long points are kept can't be changed yet. Databases here keep them for {} days.",
-                LIMITS.retention_ms / DAY
+                "How long points are kept can't be changed yet. This database keeps them for {} days.",
+                instance.limits.retention_ms / DAY
             )));
         }
         Command::Delete(_) => {
@@ -622,9 +702,9 @@ struct ImportedSeries {
 }
 
 impl Import {
-    pub fn read(self) -> ApiResult<Vec<(SeriesKey, Point)>> {
-        if self.points.len() > LIMITS.points_per_import {
-            return Err(too_many_points(LIMITS.points_per_import));
+    pub fn read(self, limits: &Limits) -> ApiResult<Vec<(SeriesKey, Point)>> {
+        if self.points.len() > limits.points_per_import {
+            return Err(too_many_points(limits.points_per_import));
         }
         let series = self
             .series
@@ -650,7 +730,7 @@ fn too_many_points(limit: usize) -> ApiError {
 }
 
 /// Reads one point, a list of them, or an object with the list in `points`.
-pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
+pub fn read_points(body: Value, limits: &Limits) -> ApiResult<Vec<(SeriesKey, Point)>> {
     let points = match body {
         Value::Object(mut body) if body.contains_key("points") => {
             body.remove("points").unwrap_or_default()
@@ -664,8 +744,8 @@ pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
              \"kitchen\"}}, \"value\": 21.5}}."
         ))
     })?;
-    if points.len() > LIMITS.points_per_request {
-        return Err(too_many_points(LIMITS.points_per_request));
+    if points.len() > limits.points_per_request {
+        return Err(too_many_points(limits.points_per_request));
     }
     let now = time::now();
     points.into_iter().map(|point| point.read(now)).collect()
@@ -674,7 +754,8 @@ pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
 /// Stores points after checking what Nova itself doesn't know: the space that a database can use, and mistakes
 /// that would make points disappear at once.
 pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiResult<usize> {
-    if instance.disk_bytes().await >= LIMITS.disk_bytes {
+    let limits = instance.limits;
+    if instance.disk_bytes().await >= limits.disk_bytes {
         return Err(ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "DATABASE_FULL",
@@ -682,7 +763,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
         ));
     }
     let now = time::now();
-    let oldest = now - LIMITS.retention_ms;
+    let oldest = now - limits.retention_ms;
     for (_, point) in &points {
         if !point.value.is_finite() {
             return Err(ApiError::invalid("A value has to be a finite number."));
@@ -695,7 +776,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
                     "The time {} is more than {} days ago, so the point would expire at once. Times are in \
                      milliseconds, not seconds.",
                     point.timestamp,
-                    LIMITS.retention_ms / DAY
+                    limits.retention_ms / DAY
                 ),
             ));
         }

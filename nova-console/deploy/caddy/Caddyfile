@@ -1,0 +1,16 @@
+# Cloudflare gives visitors HTTPS, so Caddy asks Let's Encrypt for nothing. The certificate in this folder comes from
+# Cloudflare as well. It keeps the way from Cloudflare to this machine encrypted.
+{
+	auto_https off
+	admin off
+}
+
+:{$PUBLIC_PORT} {
+	tls /etc/caddy/origin.pem /etc/caddy/origin.key
+
+	# Only Cloudflare may come in. Nobody can go around it to reach the console directly.
+	import /etc/caddy/cloudflare.caddy
+	abort @outside
+
+	reverse_proxy 127.0.0.1:4401
+}

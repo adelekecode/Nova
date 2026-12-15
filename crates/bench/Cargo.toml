@@ -16,10 +16,14 @@ path = "src/main.rs"
 name = "write_path"
 harness = false
 
+[[bench]]
+name = "read_path"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-nova-client.workspace = true
+nova-client = { workspace = true, features = ["tls"] }
 nova-engine.workspace = true
 nova-server.workspace = true
 serde.workspace = true
@@ -30,7 +34,9 @@ tokio.workspace = true
 [dev-dependencies]
 crc32fast.workspace = true
 criterion.workspace = true
+nova-compression.workspace = true
 nova-protocol.workspace = true
+nova-query.workspace = true
 nova-storage.workspace = true
 nova-types.workspace = true
 

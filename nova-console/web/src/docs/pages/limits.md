@@ -1,4 +1,4 @@
-The console is free while Nova is a preview. Limits make sure that one database can't take the room of others.
+Limits make sure that one database can't take the room of others. Free is enough to try Nova and for small projects. Pro has more databases, keeps points for a year, and has room for more of everything else: compare both on [Plan and billing](/app/billing). This page shows the limits of your own plan.
 
 ## What you can have
 

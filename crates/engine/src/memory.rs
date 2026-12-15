@@ -4,13 +4,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
-    sync::Arc,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, WalRecord};
-use nova_types::{Point, SeriesId, SeriesKey};
+use nova_storage::{Segment as DiskSegment, SegmentStore, StorageError, WalRecord};
+use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
 use crate::EngineError;
@@ -19,6 +20,9 @@ use crate::deletions::Deletions;
 
 /// What a point can add to memory while its buffer has unused space from growing.
 pub const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
+/// What writing a segment, or merging segments, takes for each series in it until it is done: the index that is
+/// built, the same encoded, and the index of the new segment once it is opened. Measured with 344,500 series.
+pub const WORK_BYTES_PER_SERIES: usize = 384;
 /// What a late point takes on average, as a tree's nodes are partly empty.
 const LATE_POINT_BYTES: usize = 32;
 /// How often the log says that writes are refused, as long as they are.
@@ -67,13 +71,24 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
+    /// What segments that are written and merges take until they are done. See [`WORK_BYTES_PER_SERIES`].
+    working_bytes: usize,
+    /// Segments that left memory or the disk while queries still read them, and what they take. They count until the
+    /// last query lets go of them.
+    lingering: Vec<(Weak<Segment>, usize)>,
+    lingering_on_disk: Vec<(Weak<DiskSegment>, usize)>,
+    /// Set while memory is short on the machine, so that no series are created.
+    refuses_series: bool,
     /// What the descriptions of series take. They are kept elsewhere.
     pub description_bytes: usize,
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
-    /// The series of writes that are being stored. They may not have any points yet.
-    storing: Vec<SeriesId>,
+    /// Live segments that can't be read, oldest first.
+    unusable: Arc<Vec<Unusable>>,
+    /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
+    /// add theirs while others read, which is why this has a lock of its own.
+    storing: Mutex<Vec<SeriesId>>,
     /// When the log last said that writes are refused.
     warned: Option<Instant>,
     /// Whether new series have to leave room for points. Those that were stored earlier don't.
@@ -125,6 +140,15 @@ const fn is_short(lasting: usize, limit: usize) -> bool {
     lasting >= limit / 4 * 3
 }
 
+/// Remembers a segment that has left, if anybody else still holds it, and forgets those that nobody holds any more.
+fn linger<T>(lingering: &mut Vec<(Weak<T>, usize)>, segment: &Arc<T>, bytes: usize) {
+    lingering.retain(|(segment, _)| segment.strong_count() > 0);
+    // The engine's own reference is the one that is let go now.
+    if Arc::strong_count(segment) > 1 {
+        lingering.push((Arc::downgrade(segment), bytes));
+    }
+}
+
 /// A segment that is waiting to be written to disk.
 #[derive(Clone)]
 pub struct Sealed {
@@ -133,6 +157,13 @@ pub struct Sealed {
     pub next_log: Option<u64>,
     /// When it was sealed.
     pub since: Instant,
+}
+
+/// A live segment that can't be read.
+struct Unusable {
+    path: PathBuf,
+    /// The copy of its index, if that can be read.
+    index: Option<Arc<DiskSegment>>,
 }
 
 impl Memory {
@@ -145,15 +176,70 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
+            working_bytes: 0,
+            lingering: Vec::new(),
+            lingering_on_disk: Vec::new(),
+            refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
-            storing: Vec::new(),
+            unusable: Arc::default(),
+            storing: Mutex::default(),
             warned: None,
             limits_series: false,
             max_series: usize::MAX,
             warned_of_series: None,
             limits,
         }
+    }
+
+    /// Learns which live segments can't be read from the store.
+    pub fn set_unusable(&mut self, store: &SegmentStore) {
+        let unusable = store.unusable().iter().map(|segment| Unusable {
+            path: segment.path.clone(),
+            index: segment.index.clone(),
+        });
+        self.unusable = Arc::new(unusable.collect());
+    }
+
+    /// Returns how many live segments can't be read.
+    pub fn unusable_count(&self) -> usize {
+        self.unusable.len()
+    }
+
+    /// Returns an error if a segment that can't be read may hold points of a series between two times. If the copy
+    /// of its index can't be read either, that is any series at any time.
+    pub fn check_unusable(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Result<(), StorageError> {
+        let may_hold = |segment: &&Unusable| {
+            segment.index.as_ref().is_none_or(|index| {
+                let series = index.get(key);
+                series.is_some_and(|series| series.blocks(start, end).len() > 0)
+            })
+        };
+        match self.unusable.iter().find(may_hold) {
+            Some(segment) => Err(StorageError::Damaged {
+                path: segment.path.clone(),
+                reason: "the segment can't be read, and may hold points that were asked for",
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds a segment on disk that could be read again, in the same place as in the store.
+    pub fn insert_disk_segment(&mut self, segment: Arc<DiskSegment>, order: &[Arc<DiskSegment>]) {
+        let position = order.iter().position(|live| Arc::ptr_eq(live, &segment));
+        let before = position.map_or(&[][..], |position| &order[..position]);
+        let disk = Arc::make_mut(&mut self.disk);
+        let after = disk
+            .iter()
+            .rposition(|known| before.iter().any(|live| Arc::ptr_eq(live, known)));
+        self.disk_points += usize::try_from(segment.points()).unwrap_or(usize::MAX);
+        self.disk_index_bytes += segment.index_bytes();
+        disk.insert(after.map_or(0, |after| after + 1), segment);
     }
 
     /// Returns the deletions that apply to some of the segments.
@@ -229,6 +315,9 @@ impl Memory {
 
     /// Does the same for when the descriptions of series take this many bytes.
     pub fn check_room_with(&self, description_bytes: usize) -> Result<(), EngineError> {
+        if self.refuses_series {
+            return Err(EngineError::MemoryShort);
+        }
         let (used, most) = self.memory_for_series(description_bytes);
         if self.limits_series && used > most {
             let limit = self.limits.total_bytes;
@@ -292,12 +381,19 @@ impl Memory {
     }
 
     /// Keeps series in the index until [`Memory::finish_storing`], even if they have no points.
-    pub fn start_storing(&mut self, series: impl IntoIterator<Item = SeriesId>) {
-        self.storing.extend(series);
+    pub fn start_storing(&self, series: impl IntoIterator<Item = SeriesId>) {
+        let mut storing = self.storing.lock().unwrap_or_else(PoisonError::into_inner);
+        storing.extend(series);
     }
 
     pub fn finish_storing(&mut self) {
-        self.storing.clear();
+        self.storing_mut().clear();
+    }
+
+    fn storing_mut(&mut self) -> &mut Vec<SeriesId> {
+        self.storing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to
@@ -316,7 +412,7 @@ impl Memory {
     /// Removes those of some series from the index that have no points in memory. The caller has made
     /// sure that they have none on disk. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
-        let storing: HashSet<_> = self.storing.iter().copied().collect();
+        let storing: HashSet<_> = self.storing_mut().iter().copied().collect();
         let mut removed = 0;
         for key in series {
             let Some(id) = self.index.id(key) else {
@@ -390,6 +486,16 @@ impl Memory {
             || (self.active.points > 0 && self.active.bytes() >= self.limits.segment_bytes)
     }
 
+    /// Returns what the points of the newest segment take.
+    pub fn active_bytes(&self) -> usize {
+        self.active.bytes()
+    }
+
+    /// Refuses to create series, or allows it again.
+    pub const fn refuse_series(&mut self, refuses: bool) {
+        self.refuses_series = refuses;
+    }
+
     /// Returns whether the active segment takes up enough of the limit for sealing it early to be
     /// worthwhile. Without this, memory that is full of series would lead to tiny segments.
     pub fn is_worth_sealing(&self) -> bool {
@@ -429,7 +535,10 @@ impl Memory {
 
     /// Drops the oldest sealed segment in favor of its copy on disk, if it had any points.
     pub fn release_oldest(&mut self, copy: Option<Arc<DiskSegment>>) {
-        self.sealed.pop_front();
+        if let Some(sealed) = self.sealed.pop_front() {
+            let bytes = sealed.segment.bytes();
+            linger(&mut self.lingering, &sealed.segment, bytes);
+        }
         if let Some(segment) = copy {
             self.add_disk_segment(segment);
         }
@@ -459,6 +568,7 @@ impl Memory {
             }
             self.disk_points -= usize::try_from(segment.points()).unwrap_or(usize::MAX);
             self.disk_index_bytes -= segment.index_bytes();
+            linger(&mut self.lingering_on_disk, segment, segment.index_bytes());
             // It takes the place of the first one.
             if let Some(merged) = merged.take() {
                 self.disk_points += usize::try_from(merged.points()).unwrap_or(usize::MAX);
@@ -494,6 +604,51 @@ impl Memory {
     /// Estimates the memory used by all series, their descriptions, points, and segment indexes, in bytes.
     pub fn bytes(&self) -> usize {
         self.series_bytes() + self.disk_index_bytes + self.point_bytes()
+    }
+
+    /// Estimates all the memory that the engine uses: [`Memory::bytes`], and what segments that are written and
+    /// merges take until they are done. That doesn't count toward the room for writes, because merges are what makes
+    /// room when series and the indexes of segments fill the memory.
+    pub fn counted_bytes(&self) -> usize {
+        self.bytes() + self.working_bytes + self.lingering_bytes()
+    }
+
+    /// What segments take that left memory or the disk while queries still read them.
+    fn lingering_bytes(&self) -> usize {
+        let held = |(segment, bytes): &(Weak<Segment>, usize)| {
+            (segment.strong_count() > 0).then_some(*bytes)
+        };
+        let held_on_disk = |(segment, bytes): &(Weak<DiskSegment>, usize)| {
+            (segment.strong_count() > 0).then_some(*bytes)
+        };
+        let in_memory: usize = self.lingering.iter().filter_map(held).sum();
+        in_memory
+            + self
+                .lingering_on_disk
+                .iter()
+                .filter_map(held_on_disk)
+                .sum::<usize>()
+    }
+
+    /// Counts what writing or merging this many series takes, until [`Memory::end_work`]. Returns the bytes.
+    pub const fn start_work(&mut self, series: usize) -> usize {
+        let bytes = series.saturating_mul(WORK_BYTES_PER_SERIES);
+        self.working_bytes += bytes;
+        bytes
+    }
+
+    /// Stops counting what [`Memory::start_work`] counted.
+    pub const fn end_work(&mut self, bytes: usize) {
+        self.working_bytes -= bytes;
+    }
+
+    /// Whether writing the points that arrived last as a segment would fit in the memory now, with the work that runs.
+    pub fn can_write_active(&self) -> bool {
+        let needed = self
+            .active
+            .series_count()
+            .saturating_mul(WORK_BYTES_PER_SERIES);
+        self.counted_bytes().saturating_add(needed) <= self.limits.total_bytes
     }
 
     /// Estimates the memory used by all series and their descriptions, in bytes.
@@ -558,6 +713,11 @@ impl Segment {
         self.series.keys().copied()
     }
 
+    /// Returns how many series have points in the segment.
+    pub fn series_count(&self) -> usize {
+        self.series.len()
+    }
+
     /// Adds the points of one series from `start` to `end` to `output`. They can be out of order,
     /// but no timestamp occurs twice.
     pub fn read(&self, id: SeriesId, start: i64, end: i64, output: &mut Vec<Point>) {
@@ -583,7 +743,8 @@ impl Segment {
     }
 
     /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`
-    /// of them are needed, and others can be left out. Returns the size of the copy.
+    /// values are needed, and older points can be left out. Notes that the series ended don't count as values, since
+    /// queries leave them out. Returns the size of the copy.
     pub fn copy_last(
         &mut self,
         from: &Self,
@@ -593,14 +754,15 @@ impl Segment {
         last: usize,
     ) -> usize {
         let (timestamps, values) = from.in_order(id, start, end);
-        let skipped = timestamps.len().saturating_sub(last);
+        let skipped = timestamps.len() - newest_needed(values.iter().rev(), last);
         let late = from.late(id, start, end);
+        let late_needed = newest_needed(late.clone().rev().map(|(_, value)| value), last);
         let copy = Buffer {
             timestamps: timestamps[skipped..].to_vec(),
             values: values[skipped..].to_vec(),
             late: late
                 .rev()
-                .take(last)
+                .take(late_needed)
                 .map(|(&time, &value)| (time, value))
                 .collect(),
         };
@@ -642,6 +804,20 @@ impl Segment {
             buffer.bytes() + self.table_bytes() / self.series.len()
         })
     }
+}
+
+/// Returns how many values, from the newest, hold the newest `last` ones that are more than a note that the series
+/// ended.
+fn newest_needed<'a>(newest_first: impl Iterator<Item = &'a f64>, last: usize) -> usize {
+    let (mut needed, mut found) = (0, 0);
+    for &value in newest_first {
+        if found == last {
+            break;
+        }
+        needed += 1;
+        found += usize::from(!is_stale_marker(value));
+    }
+    needed
 }
 
 /// The points of one series in a segment, stored as separate columns.
@@ -718,10 +894,10 @@ pub fn merge(points: &mut Vec<Point>) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nova_types::{Point, SeriesId};
+    use nova_types::{Point, STALE_MARKER, SeriesId};
     use proptest::prelude::*;
 
-    use super::{Memory, MemoryLimits, merge};
+    use super::{Memory, MemoryLimits, Segment, merge};
 
     fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
         memory.insert([(id, Point::new(timestamp, value))]);
@@ -738,6 +914,37 @@ mod tests {
         memory.active().read(id, start, end, &mut points);
         merge(&mut points);
         points
+    }
+
+    /// `LAST` leaves out the notes that a series ended, so the copy for it needs as many values without them.
+    #[test]
+    fn a_copy_for_the_last_values_goes_past_notes_that_a_series_ended() {
+        const END: f64 = f64::from_bits(STALE_MARKER);
+        let mut memory = Memory::new(MemoryLimits::default());
+        let id = SeriesId(1);
+        for (time, value) in [(10, 1.0), (11, 2.0), (12, END), (13, END), (14, 3.0)] {
+            insert(&mut memory, id, time, value);
+        }
+        // These came late.
+        for (time, value) in [(5, 4.0), (6, 5.0), (8, END), (9, END)] {
+            insert(&mut memory, id, time, value);
+        }
+        let copied = |last| {
+            let mut copy = Segment::default();
+            copy.copy_last(memory.active(), id, 0, 99, last);
+            let mut points = Vec::new();
+            copy.read(id, 0, 99, &mut points);
+            // Late points come after the others.
+            let mut times: Vec<_> = points.into_iter().map(|point| point.timestamp).collect();
+            times.sort_unstable();
+            times
+        };
+        assert_eq!(copied(0), []);
+        // Each part keeps enough by itself, since either can hold the newest values.
+        assert_eq!(copied(1), [6, 8, 9, 14]);
+        assert_eq!(copied(2), [5, 6, 8, 9, 11, 12, 13, 14]);
+        assert_eq!(copied(3), [5, 6, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(copied(usize::MAX), [5, 6, 8, 9, 10, 11, 12, 13, 14]);
     }
 
     fn timestamp() -> impl Strategy<Value = i64> {
@@ -837,5 +1044,56 @@ mod tests {
         }
         // 16 bytes for each point, and a little for each segment and the active one.
         assert!(memory.bytes() < 1_800_000, "{}", memory.bytes());
+    }
+
+    #[test]
+    fn writing_a_segment_counts_by_series_until_it_is_done() {
+        let limits = MemoryLimits {
+            total_bytes: 1 << 20,
+            ..MemoryLimits::default()
+        };
+        let mut memory = Memory::new(limits);
+        for id in 0..1000 {
+            insert(&mut memory, SeriesId(id), 0, 1.0);
+        }
+        let before = memory.bytes();
+        assert!(memory.can_write_active());
+        let working = memory.start_work(1000);
+        let work = 1000 * super::WORK_BYTES_PER_SERIES;
+        assert_eq!(memory.counted_bytes(), before + work);
+        // Writes still have the same room, since merges are what makes some.
+        assert_eq!(memory.bytes(), before);
+        memory.end_work(working);
+        assert_eq!(memory.counted_bytes(), before);
+
+        // A segment of these series no longer fits while something else takes most of the memory.
+        let other =
+            memory.start_work((limits.total_bytes - before) / super::WORK_BYTES_PER_SERIES - 100);
+        assert!(!memory.can_write_active());
+        memory.end_work(other);
+        assert!(memory.can_write_active());
+    }
+
+    #[test]
+    fn a_segment_that_a_query_reads_counts_until_the_query_ends() {
+        let mut memory = Memory::new(MemoryLimits::default());
+        for id in 0..100 {
+            insert(&mut memory, SeriesId(id), 0, 1.0);
+        }
+        memory.seal(None);
+        let with_points = memory.counted_bytes();
+        // A query holds the sealed segment while it is moved to disk.
+        let read = memory.sealed();
+        memory.release_oldest(None);
+        assert!(memory.bytes() < with_points);
+        assert_eq!(memory.counted_bytes(), with_points);
+        drop(read);
+        assert!(memory.counted_bytes() < with_points);
+
+        // Without a query, it leaves at once.
+        insert(&mut memory, SeriesId(0), 1, 1.0);
+        memory.seal(None);
+        memory.release_oldest(None);
+        assert_eq!(memory.counted_bytes(), memory.bytes());
     }
 }

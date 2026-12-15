@@ -60,7 +60,8 @@ fn a_segment_appears_only_once_it_is_finished() {
     assert_eq!(names(directory.path()), ["MANIFEST"]);
 
     write_segment(&mut store, &series);
-    assert_eq!(names(directory.path()), [SECOND, "MANIFEST"]);
+    let copy = "00000000000000000002.index";
+    assert_eq!(names(directory.path()), [copy, SECOND, "MANIFEST"]);
 }
 
 #[test]
@@ -97,7 +98,14 @@ fn traces_of_a_crash_before_the_commit_are_ignored() {
     store.commit(&[next], 2).unwrap();
     assert_eq!(
         names(directory.path()),
-        [FIRST, "00000000000000000008.seg", "MANIFEST", "notes.txt"]
+        [
+            "00000000000000000001.index",
+            FIRST,
+            "00000000000000000008.index",
+            "00000000000000000008.seg",
+            "MANIFEST",
+            "notes.txt"
+        ]
     );
     assert_eq!(
         SegmentStore::open(directory.path())
@@ -123,7 +131,8 @@ fn a_failed_commit_changes_nothing_and_can_be_repeated() {
     assert!(store.segments().is_empty());
     let reopened = SegmentStore::open(directory.path()).unwrap();
     assert!(reopened.segments().is_empty());
-    assert_eq!(reopened.orphans(), [segment.path()]);
+    let copy = segment.path().with_extension("index");
+    assert_eq!(reopened.orphans(), [copy.as_path(), segment.path()]);
 
     fs::remove_dir(&obstacle).unwrap();
     store.commit(&[segment], 1).unwrap();
@@ -162,8 +171,9 @@ fn an_existing_segment_is_never_replaced() {
     assert_eq!(names(directory.path()), [FIRST, "MANIFEST"]);
 }
 
+/// A segment that is missing keeps its place, and comes back once it is there again. A missing manifest is an error.
 #[test]
-fn missing_files_are_errors() {
+fn missing_files() {
     let directory = tempdir().unwrap();
     let mut store = SegmentStore::open(directory.path()).unwrap();
     let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
@@ -172,21 +182,41 @@ fn missing_files_are_errors() {
     let segment = directory.path().join(FIRST);
 
     fs::rename(&segment, directory.path().join("elsewhere")).unwrap();
-    let error = SegmentStore::open(directory.path()).unwrap_err();
-    assert!(
-        matches!(&error, StorageError::MissingSegment(path) if *path == segment),
-        "{error}"
-    );
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert!(store.segments().is_empty());
+    assert!(store.numbers().is_empty());
+    let [unusable] = store.unusable() else {
+        panic!("{:?}", store.unusable());
+    };
+    assert_eq!((unusable.number, &unusable.path), (1, &segment));
+    assert!(matches!(&unusable.error, StorageError::MissingSegment(path) if *path == segment));
+    // The copy of its index still says what it had.
+    let index = unusable.index.as_ref().unwrap();
+    assert_eq!(index.points(), 1);
+    assert!(store.retry_unusable(Arc::new).is_empty());
+    assert_eq!(store.unusable().len(), 1);
+    // Nothing that is in the manifest is removed.
+    store.remove_orphans().unwrap();
 
     fs::rename(directory.path().join("elsewhere"), &segment).unwrap();
+    let [back] = &store.retry_unusable(Arc::new)[..] else {
+        panic!("{:?}", store.unusable());
+    };
+    assert_eq!(back.path(), segment);
+    assert!(store.unusable().is_empty());
+    assert_eq!((store.segments().len(), store.numbers()), (1, vec![1]));
+    drop(store);
+
     // The other copy of the manifest is used.
-    let manifest = directory.path().join("MANIFEST");
-    fs::remove_file(&manifest).unwrap();
+    fs::remove_file(directory.path().join("MANIFEST")).unwrap();
     drop(SegmentStore::open(directory.path()).unwrap());
     fs::remove_file(directory.path().join("MANIFEST.2")).unwrap();
     let error = SegmentStore::open(directory.path()).unwrap_err();
     assert_eq!(error.code(), "MISSING_MANIFEST");
-    assert_eq!(names(directory.path()), [FIRST]);
+    assert_eq!(
+        names(directory.path()),
+        ["00000000000000000001.index", FIRST]
+    );
 }
 
 #[test]

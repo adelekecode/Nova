@@ -1,34 +1,13 @@
 //! Points that were sent in one request, which can be more than one record of the log holds.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt::Write as _,
-    ops::Range,
-    time::Duration,
-};
+use std::{collections::HashMap, fmt::Write as _, ops::Range};
 
 use nova_engine::PreparedWrite;
 use nova_protocol::{ParseError, parse_point};
 use nova_types::{Point, SeriesKey};
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep_until},
-};
 
-use crate::{
-    Services,
-    commands::Refusal,
-    logins::Origin,
-    new_series::NewSeries,
-    writer::{Commit, CommitError, Parts, Payment},
-};
-
-/// Most parts of one request that wait to be stored at the same time. Each is at most as large as a record.
-const MAX_WAITING: usize = 64;
-
-/// How long one request waits in all because its address creates many series. Its body takes memory that others need,
-/// and many clients don't wait much longer for an answer.
-const MAX_SERIES_WAIT: Duration = Duration::from_secs(10);
+use super::store::{Piece, Source};
+use crate::commands::Refusal;
 
 /// Most texts for which the series is remembered while lines are read. The others are read again each time.
 const MAX_KNOWN: usize = 4096;
@@ -161,99 +140,6 @@ impl Builder {
     }
 }
 
-/// Passes on the writes of one request.
-pub struct Writer<'a> {
-    services: &'a Services,
-    origin: Origin,
-    shutdown: watch::Receiver<bool>,
-    /// How much longer it can wait for new series.
-    wait_left: Duration,
-}
-
-impl<'a> Writer<'a> {
-    pub const fn new(
-        services: &'a Services,
-        origin: Origin,
-        shutdown: watch::Receiver<bool>,
-    ) -> Self {
-        Self {
-            services,
-            origin,
-            shutdown,
-            wait_left: MAX_SERIES_WAIT,
-        }
-    }
-
-    /// Queues a write, once its address can create the series in it.
-    async fn submit(&mut self, write: PreparedWrite) -> Result<Commit, Refusal> {
-        let Services {
-            engine,
-            queue,
-            new_series,
-            monitor,
-            ..
-        } = self.services;
-        let (series, due) = new_series.pay_for(engine, self.origin, &write);
-        let mut paid = Paid {
-            new_series,
-            payment: Payment {
-                origin: self.origin,
-                series,
-            },
-            is_queued: false,
-        };
-        let mut parts = Parts::Ready(vec![write]);
-        // The server only stops once this write is stored, which doesn't take long.
-        let is_stopping = *self.shutdown.borrow();
-        if let Some(due) = due.filter(|_| !is_stopping) {
-            let started = Instant::now();
-            let wait = due.saturating_duration_since(started);
-            let Some(left) = self.wait_left.checked_sub(wait) else {
-                let message = "this address creates more series than max_new_series_per_second; \
-                               send everything again later";
-                return Err(Refusal::new("DEADLINE_EXCEEDED", message));
-            };
-            self.wait_left = left;
-            parts = parts.pack();
-            tokio::select! {
-                () = sleep_until(due) => {}
-                _ = self.shutdown.wait_for(|stop| *stop) => {}
-            }
-            monitor.metrics.new_series_wait.add(started.elapsed());
-        }
-        let mut commits = queue.submit(parts, vec![paid.payment]).await;
-        let commit = commits.pop().unwrap_or(Err(CommitError::Stopped))?;
-        paid.is_queued = true;
-        Ok(commit)
-    }
-}
-
-/// Gives back what was taken from the budget of an address if the write is never queued, for example because the client
-/// leaves.
-struct Paid<'a> {
-    new_series: &'a NewSeries,
-    payment: Payment,
-    is_queued: bool,
-}
-
-impl Drop for Paid<'_> {
-    fn drop(&mut self) {
-        if !self.is_queued {
-            let Payment { origin, series } = self.payment;
-            self.new_series.settle(origin, series, 0);
-        }
-    }
-}
-
-/// What became of some points.
-#[derive(Debug, Default)]
-pub struct Outcome {
-    /// How many are stored.
-    pub stored: usize,
-    /// Why others aren't.
-    pub refusal: Option<Refusal>,
-}
-
 impl Points {
     /// Returns the name of a series.
     fn name(&self, number: u32) -> &str {
@@ -273,91 +159,12 @@ impl Points {
         all.collect()
     }
 
-    /// Stores all points, and waits for that.
-    ///
-    /// If some can't be stored because they would create too many series, all others are. After any other failure,
-    /// nothing more is tried, since the client has to send everything again anyway.
-    pub async fn store(&self, writer: &mut Writer<'_>) -> Outcome {
-        let mut outcome = Outcome::default();
-        let mut waiting: VecDeque<(Range<usize>, Commit)> = VecDeque::new();
-        let mut parts = self.parts();
-        loop {
-            if waiting.len() < MAX_WAITING
-                && let Some(part) = parts.next()
-            {
-                match self.submit(part.clone(), writer).await {
-                    Ok(commit) => waiting.push_back((part, commit)),
-                    Err(refusal) => {
-                        outcome.refusal = Some(refusal);
-                        break;
-                    }
-                }
-                continue;
-            }
-            let Some((part, commit)) = waiting.pop_front() else {
-                return outcome;
-            };
-            if !self.finish(part, commit, writer, &mut outcome).await {
-                break;
-            }
+    /// Returns the points in parts that can be stored.
+    pub fn stored(&self) -> impl Source<Part = Range<usize>> {
+        Stored {
+            points: self,
+            parts: self.parts(),
         }
-        // Those that were submitted already count if they are stored.
-        for (part, commit) in waiting {
-            if commit.wait().await.is_ok() {
-                outcome.stored += part.len();
-            }
-        }
-        outcome
-    }
-
-    /// Waits for a part. Returns whether it makes sense to go on.
-    async fn finish(
-        &self,
-        part: Range<usize>,
-        commit: Commit,
-        writer: &mut Writer<'_>,
-        outcome: &mut Outcome,
-    ) -> bool {
-        match commit.wait().await {
-            Ok(()) => {
-                outcome.stored += part.len();
-                return true;
-            }
-            Err(error) if !is_limit(&error) => {
-                outcome.refusal = Some(error.into());
-                return false;
-            }
-            Err(_) => {}
-        }
-        // Some of its series may exist already.
-        let mut commits = Vec::new();
-        let mut failure = None;
-        let mut start = part.start;
-        for series in self.all[part].chunk_by(|one, next| one.0 == next.0) {
-            let range = start..start + series.len();
-            start = range.end;
-            match self.submit(range.clone(), writer).await {
-                Ok(commit) => commits.push((range, commit)),
-                Err(refusal) => {
-                    failure = Some(refusal);
-                    break;
-                }
-            }
-        }
-        for (range, commit) in commits {
-            match commit.wait().await {
-                Ok(()) => outcome.stored += range.len(),
-                Err(error) if is_limit(&error) => {
-                    outcome.refusal.get_or_insert_with(|| error.into());
-                }
-                Err(error) => {
-                    failure.get_or_insert_with(|| error.into());
-                }
-            }
-        }
-        let is_fine = failure.is_none();
-        outcome.refusal = failure.or(outcome.refusal.take());
-        is_fine
     }
 
     /// Panics if these can't be stored, or if reading them from lines would give others.
@@ -392,10 +199,6 @@ impl Points {
         })
     }
 
-    async fn submit(&self, part: Range<usize>, writer: &mut Writer<'_>) -> Result<Commit, Refusal> {
-        writer.submit(self.prepare(part)?).await
-    }
-
     fn prepare(&self, part: Range<usize>) -> Result<PreparedWrite, Refusal> {
         let mut records = Vec::with_capacity(part.len());
         for points in self.all[part].chunk_by(|one, next| one.0 == next.0) {
@@ -407,12 +210,38 @@ impl Points {
     }
 }
 
-/// Whether a write was refused only because of the series that it would create.
-fn is_limit(error: &CommitError) -> bool {
-    matches!(
-        error.code(),
-        "SERIES_LIMIT" | "METRIC_SERIES_LIMIT" | "LABEL_VALUES_LIMIT" | "SERIES_MEMORY_LIMIT"
-    )
+struct Stored<'a, I> {
+    points: &'a Points,
+    parts: I,
+}
+
+impl<I: Iterator<Item = Range<usize>>> Source for Stored<'_, I> {
+    type Part = Range<usize>;
+
+    fn next(&mut self) -> Option<Piece<Range<usize>>> {
+        self.parts.next().map(|part| self.piece(part))
+    }
+
+    fn series(&self, part: &Range<usize>) -> Vec<Piece<Range<usize>>> {
+        let mut start = part.start;
+        let series = self.points.all[part.clone()].chunk_by(|one, next| one.0 == next.0);
+        let pieces = series.map(|series| {
+            let range = start..start + series.len();
+            start = range.end;
+            self.piece(range)
+        });
+        pieces.collect()
+    }
+}
+
+impl<I> Stored<'_, I> {
+    fn piece(&self, part: Range<usize>) -> Piece<Range<usize>> {
+        Piece {
+            points: part.len(),
+            write: self.points.prepare(part.clone()),
+            part,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -494,12 +323,12 @@ mod tests {
             .map(|name| format!("{name}=\"{long}\""))
             .collect();
         let many =
-            (0..5_000).map(|time| format!("cpu {time} 1\nm{{host=\"{}\"}} {time} 2", time % 7));
+            (0..10_000).map(|time| format!("cpu {time} 1\nm{{host=\"{}\"}} {time} 2", time % 7));
         let large = (0..9).map(|time| format!("large{{{}}} {time} 3", labels.join(",")));
         let text: Vec<_> = many.chain(large).collect();
         let points = parse_lines(&text.join("\n")).unwrap();
         points.check();
-        assert_eq!(points.all.len(), 10_009);
+        assert_eq!(points.all.len(), 20_009);
         assert!(points.parts().count() > 10);
     }
 }

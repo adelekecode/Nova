@@ -4,18 +4,19 @@ use std::{
     collections::BTreeMap,
     fmt::Write,
     sync::{
-        Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime},
 };
 
 use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
-use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
+use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    logins::Logins, pressure::Pressure, problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -29,9 +30,24 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
-    /// Set if there is an address for HTTP.
-    pub(crate) has_http: AtomicBool,
+    /// Why changed files with passwords or certificates can't be used.
+    reload_failure: Mutex<Option<String>>,
+    /// What the server listens on. Nothing until it does.
+    addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+    /// How short memory is.
+    pub(crate) pressure: Pressure,
+}
+
+/// Which addresses there are, and whether connections to them are encrypted.
+#[derive(Debug)]
+pub struct ShownAddresses {
+    pub is_plain: bool,
+    pub is_encrypted: bool,
+    /// Whether HTTP is encrypted, if there is an address for it.
+    pub http: Option<bool>,
+    /// The certificate for all that are encrypted.
+    pub certificate: Option<Certificate>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +62,42 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
-    has_password: bool,
+    /// Who may connect, if not everyone may.
+    logins: Option<Arc<Logins>>,
+}
+
+/// Says how short memory is, for the status.
+/// Describes for people how clients reach the server.
+fn describe_addresses(
+    addresses: &ShownAddresses,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    let encryption = match (addresses.is_plain, addresses.is_encrypted) {
+        (true, true) => "on one of two addresses",
+        (false, true) => "always",
+        (_, false) => "none",
+    };
+    line("encryption", &encryption);
+    let certificate = addresses.certificate.as_ref();
+    if let Some(until) = certificate.and_then(Certificate::valid_until) {
+        let days = days_until(until);
+        line("certificate", &format_args!("valid for {days} more days"));
+    }
+    let http = match addresses.http {
+        Some(true) => "on, encrypted",
+        Some(false) => "on, not encrypted",
+        None => "off",
+    };
+    line("http", &http);
+}
+
+const fn memory_level(level: u8) -> &'static str {
+    match level {
+        0 => "no",
+        1 => "a little, so queries use less",
+        2 => "yes, so no series are created and large requests are refused",
+        _ => "very, so the oldest queries are stopped and slow clients closed",
+    }
 }
 
 impl Default for Monitor {
@@ -57,26 +108,52 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
-            has_http: AtomicBool::new(false),
+            reload_failure: Mutex::default(),
+            addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
+            pressure: Pressure::default(),
         }
     }
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
+    pub(crate) fn start(
+        &self,
+        engine: &SharedEngine,
+        limits: ServerLimits,
+        logins: Option<Arc<Logins>>,
+    ) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
         let _ = self.serving.set(Serving {
             engine,
             limits,
-            has_password,
+            logins,
         });
         *self.lock_phase() = Phase::Running;
     }
 
+    pub(crate) fn show_addresses(&self, addresses: ShownAddresses) {
+        let _ = self.addresses.set(addresses);
+    }
+
     pub(crate) fn stop(&self) {
         *self.lock_phase() = Phase::Stopping;
+    }
+
+    /// Says why changed files with passwords or certificates can't be used, or that they are.
+    pub(crate) fn report_reload(&self, failure: Option<String>) {
+        *self.lock_reload() = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_failure(&self) -> Option<String> {
+        self.lock_reload().clone()
+    }
+
+    fn lock_reload(&self) -> MutexGuard<'_, Option<String>> {
+        let failure = self.reload_failure.lock();
+        failure.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn report_writer_stopped(&self) {
@@ -147,23 +224,28 @@ impl Monitor {
                 "connections_before_login",
                 &metrics.connections_before_login.get(),
             );
-            let password = if serving.has_password {
-                "needed"
-            } else {
-                "none"
-            };
+            let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
-            let http = if self.has_http.load(Relaxed) {
-                "on, not encrypted"
-            } else {
-                "off"
-            };
-            line("http", &http);
+            if let Some(logins) = &serving.logins {
+                line("users", &logins.users());
+            }
+            if let Some(addresses) = self.addresses.get() {
+                describe_addresses(addresses, &mut line);
+            }
+            #[cfg(feature = "http")]
+            if let Some((ago, refused)) = metrics.prometheus.describe() {
+                let ago = ago.as_secs();
+                line(
+                    "prometheus",
+                    &format_args!("last request {ago} seconds ago, {refused} samples refused"),
+                );
+            }
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
                 &format_args!("{queries} of {}", limits.concurrent_queries().number),
             );
+            line("memory_level", &memory_level(self.pressure.level()));
             let engine_limits = engine.limits();
             line(
                 "series",
@@ -176,8 +258,9 @@ impl Monitor {
                     status.memory_bytes, engine_limits.memory.total_bytes
                 ),
             );
+            line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
-            if engine.durability() == Durability::Unsafe {
+            if engine.durability() == Durability::Fast {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
                 line(
                     "unsynced_ms",
@@ -190,7 +273,13 @@ impl Monitor {
             line("points", &status.points);
             line("segments_waiting", &status.sealed_segments);
             line("segments_on_disk", &status.disk_segments);
+            line("segments_unusable", &status.unusable_segments);
             line("segment_file_bytes", &status.disk_bytes);
+            if !status.damaged_logs.is_empty() {
+                let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
+                line("damaged_logs", &status.damaged_logs.len());
+                line("damaged_log_file_bytes", &kept);
+            }
             if let Some(disk) = &status.disk {
                 line("log_file_bytes", &disk.log_bytes);
                 line(
@@ -209,6 +298,13 @@ impl Monitor {
         let mut problems = Vec::new();
         if let Some((problem, text)) = self.fatal_problem() {
             problems.push((problem, text.to_owned()));
+        }
+        if let Some(failure) = &*self.lock_reload() {
+            let text = format!(
+                "changed passwords or certificates can't be used, so the old ones still are: {}",
+                failure.replace('\n', " ")
+            );
+            problems.push((Problem::ReloadFailed, text));
         }
         for (problem, what, failure) in [
             (
@@ -253,6 +349,22 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        for log in &status.damaged_logs {
+            // A missing log has nothing that could be kept.
+            let text = if log.writes == 0 && log.kept_bytes == 0 {
+                format!("the writes in {} are lost, because {}", log.log, log.reason)
+            } else {
+                format!(
+                    "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the \
+                     database, and its files are kept with {} bytes",
+                    log.log, log.reason, log.writes, log.points, log.kept_bytes
+                )
+            };
+            problems.push((Problem::DamagedLog, text));
+        }
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        let certificate = certificate.and_then(Certificate::problem);
+        problems.extend(certificate.map(|text| (Problem::Certificate, text)));
         if status.is_waiting_for_room {
             problems.push((Problem::WaitingForRoom, WAITING_FOR_ROOM.to_owned()));
         }
@@ -294,13 +406,32 @@ impl Monitor {
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
         );
+        text.gauge(
+            "nova_memory_level",
+            "How short memory is on the machine: 0 if it isn't, up to 3. Nova uses less at each level.",
+            self.pressure.level(),
+        );
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        if let Some(until) = certificate.and_then(Certificate::valid_until) {
+            text.gauge(
+                "nova_certificate_expiry_timestamp_seconds",
+                "Until when clients accept the certificate of the server, as a Unix timestamp.",
+                until,
+            );
+        }
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
-            write_engine_status(&engine, &mut text);
+            write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
         }
         text.finish()
     }
+}
+
+/// Returns how many whole days are left until a time in seconds since 1970.
+fn days_until(time: u64) -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -361,11 +492,19 @@ pub enum RequestKind {
     HttpWrite,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     HttpQuery,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PrometheusWrite,
+    /// A query in the language of Prometheus.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlQuery,
+    /// What programs for Prometheus ask besides queries.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlList,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 18] = [
+    const NAMES: [&str; 21] = [
         "ping",
         "write",
         "batch",
@@ -384,6 +523,9 @@ impl RequestKind {
         "invalid",
         "http_write",
         "http_query",
+        "prometheus_write",
+        "promql_query",
+        "promql_list",
     ];
 
     const fn name(self) -> &'static str {
@@ -420,18 +562,24 @@ pub struct ServerMetrics {
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
     pub http_body_bytes: Gauge,
+    #[cfg(feature = "http")]
+    pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
+    /// Writes that their connection stored, because no other write was waiting.
+    pub writes_without_writer: Counter,
+    #[cfg(feature = "tls")]
+    pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,
-    /// Time that writes waited because their address creates many series.
-    pub new_series_wait: Stopwatch,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
     /// Indexed by [`RequestKind`].
     requests: [RequestMetrics; RequestKind::NAMES.len()],
     /// By the name of the request and the error's code, which both have few different values.
     errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    /// What was used in queries of Prometheus and isn't supported. The names are from a fixed list.
+    unsupported: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -453,6 +601,18 @@ impl ServerMetrics {
     /// Counts an error response that ended a connection.
     pub fn count_connection_error(&self, code: &'static str) {
         self.count("none", code);
+    }
+
+    /// Counts a query that was refused because Nova doesn't support something in it.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub fn count_unsupported(&self, name: &'static str) {
+        *self.lock_unsupported().entry(name).or_default() += 1;
+    }
+
+    fn lock_unsupported(&self) -> MutexGuard<'_, BTreeMap<&'static str, u64>> {
+        self.unsupported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn count(&self, request: &'static str, code: &'static str) {
@@ -484,10 +644,17 @@ impl ServerMetrics {
             "Memory that is reserved for the bodies of HTTP requests, and for their points.",
             self.http_body_bytes.get(),
         );
+        #[cfg(feature = "http")]
+        self.prometheus.write(text);
         text.counter(
             "nova_connections_accepted",
             "Client connections that were accepted.",
             self.connections_accepted.get(),
+        );
+        text.counter(
+            "nova_writes_without_writer",
+            "Writes that their connection stored, because no other write was waiting.",
+            self.writes_without_writer.get(),
         );
 
         let labels = RequestKind::NAMES.map(|name| [("command", name)]);
@@ -502,11 +669,6 @@ impl ServerMetrics {
             "Commands being executed, including those that wait.",
             requests().map(|(labels, request)| (labels, request.running.get())),
         );
-        text.counter(
-            "nova_new_series_wait_seconds",
-            "Time that writes waited because their address creates many series.",
-            self.new_series_wait.total().as_secs_f64(),
-        );
         let errors = self.lock_errors().clone();
         let errors: Vec<_> = errors
             .into_iter()
@@ -516,6 +678,19 @@ impl ServerMetrics {
             "nova_errors",
             "Error responses.",
             errors
+                .iter()
+                .map(|(labels, count)| (labels as Labels, count)),
+        );
+
+        let unsupported = self.lock_unsupported().clone();
+        let unsupported: Vec<_> = unsupported
+            .into_iter()
+            .map(|(name, count)| ([("name", name)], count))
+            .collect();
+        text.counters(
+            "nova_promql_unsupported",
+            "Queries in PromQL that were refused because Nova doesn't support something in them.",
+            unsupported
                 .iter()
                 .map(|(labels, count)| (labels as Labels, count)),
         );
@@ -546,7 +721,7 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
     text.histogram(
         "nova_log_append_duration_seconds",
-        "Time to write each group to the log, and to synchronize it unless the durability is unsafe.",
+        "Time to write each group to the log, and to synchronize it unless the durability is fast.",
         &metrics.log_append_seconds,
     );
     text.histogram(
@@ -578,6 +753,16 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_copies_healed",
         "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
         metrics.copies_healed.get(),
+    );
+    text.counter(
+        "nova_log_cut_bytes",
+        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
+        metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
     );
     text.counter(
         "nova_memory_wait_seconds",
@@ -655,7 +840,7 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, text: &mut Exposition) {
+fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Exposition) {
     let status = engine.status();
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
@@ -671,7 +856,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
     text.gauge(
         "nova_memory_bytes",
-        "Estimated memory for series, their descriptions, points, and the indexes of segments.",
+        "Estimated memory for series, their descriptions, points, the indexes of segments, and segments that are written or merged.",
         status.memory_bytes,
     );
     text.gauge(
@@ -691,9 +876,28 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
     text.gauge(
+        "nova_unusable_segments",
+        "Segments on disk that can't be read. Reads that may need them fail.",
+        status.unusable_segments,
+    );
+    text.gauge(
         "nova_segment_file_bytes",
         "Size of the segments on disk.",
         status.disk_bytes,
+    );
+    text.gauge(
+        "nova_damaged_logs",
+        "Logs in which writes can be missing. Nova keeps them until someone deletes them.",
+        status.damaged_logs.len(),
+    );
+    text.gauge(
+        "nova_damaged_log_file_bytes",
+        "Size of the files that are kept for damaged logs.",
+        status
+            .damaged_logs
+            .iter()
+            .map(|log| log.kept_bytes)
+            .sum::<u64>(),
     );
     text.gauge(
         "nova_deletions_waiting",
@@ -713,6 +917,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
+        ("reload", has_reload_failed),
     ];
     let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
     text.gauges(
@@ -769,9 +974,7 @@ mod tests {
     use super::{BACKGROUND_STOPPED, Monitor, RequestKind, WRITER_STOPPED};
     use crate::{
         ServerLimits,
-        logins::Origin,
-        new_series::NewSeries,
-        writer::{Parts, Payment, WriteQueue},
+        writer::{Parts, WriteQueue},
     };
 
     #[test]
@@ -789,7 +992,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -816,7 +1019,7 @@ mod tests {
         limits.series.series = 1;
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
@@ -838,19 +1041,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default(), false);
-        let (queue, task) = WriteQueue::start(
-            Arc::clone(&engine),
-            Arc::clone(&monitor),
-            Arc::new(NewSeries::new(0)),
-        );
+        monitor.start(&engine, ServerLimits::default(), None);
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        let payment = Payment {
-            origin: Origin::new([10, 0, 0, 1].into()),
-            series: 1,
-        };
         let parts = Parts::Ready(vec![write.unwrap()]);
-        for commit in queue.submit(parts, vec![payment]).await {
+        for commit in queue.submit(parts).await {
             commit.unwrap().wait().await.unwrap();
         }
         assert!(monitor.health().is_ok());
@@ -864,7 +1059,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());

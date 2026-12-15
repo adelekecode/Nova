@@ -10,12 +10,13 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, anyhow, ensure};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine, LimitFile};
+use anyhow::{Context, anyhow, bail, ensure};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
 use nova_server::{
-    HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure,
-    check_http, is_reachable, load_config, print_banner, read_password, serve, serve_status,
+    Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
+    Right, ServerConfig, StatusAddress, Users, add_options, check_exposure, check_http,
+    describe_user, heaps, is_reachable, load_config, print_banner, serve, serve_status,
     start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
@@ -42,7 +43,16 @@ enum Command {
     /// Exits with 0 if the settings are valid, even if there are warnings, and with 1 if not.
     CheckConfig,
     /// Print a new password that is hard to guess.
-    Password,
+    ///
+    /// With a user, also print what has to be in the file with the users. That only has a hash, so keep the password.
+    Password {
+        /// The name of a user with 1 to 64 letters, digits, _, -, or .
+        #[arg(long, requires = "rights")]
+        user: Option<String>,
+        /// What the user may do, such as read,write
+        #[arg(long, requires = "user", value_enum, value_delimiter = ',')]
+        rights: Vec<Right>,
+    },
     /// Check a stopped server's logs and segments for damage, and optionally leave out the damaged parts.
     ///
     /// Without --apply, nothing is changed. Exits with 0 if they are intact or were repaired, 2 if
@@ -51,12 +61,25 @@ enum Command {
         /// Keep everything that is intact, drop the damaged parts, and back up the original files.
         #[arg(long)]
         apply: bool,
+        /// Also drop records in the logs that only a newer version of Nova can read. Look at them first, without
+        /// --apply.
+        #[arg(long)]
+        drop_unknown_records: bool,
+        /// Read logs whose start is so damaged that their format is unclear as logs of this format. If it's the wrong
+        /// one, the result is wrong. Look at it first, without --apply.
+        #[arg(long, value_name = "FORMAT")]
+        assume_log_format: Option<LogFormat>,
         /// Only give up a lost file with limits that clients set, so that the server starts without it.
         ///
         /// With --apply, this puts an empty file in its place. Points are deleted that the limits in the lost file
         /// would have kept, so restore it from a backup if you can. A file that exists is never changed, even if it
         /// is damaged.
-        #[arg(long, value_name = "FILE", value_enum)]
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_enum,
+            conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
+        )]
         without: Option<LostFile>,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
@@ -71,7 +94,7 @@ enum Command {
 }
 
 /// A file that the server can do without, if somebody decides so.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
     /// Limits set with RETENTION SET.
@@ -89,7 +112,17 @@ impl From<LostFile> for LimitFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LogFormat {
+    /// The one that earlier versions of Nova wrote, without a start.
+    Earlier,
+    /// The one with a start.
+    Current,
+}
+
 fn main() -> anyhow::Result<ExitCode> {
+    // Before anything else, while this is the only thread.
+    let not_limited = heaps::limit();
     // Other programs and files get no colors, nor does anyone who doesn't want them.
     let has_colors = io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -101,8 +134,19 @@ fn main() -> anyhow::Result<ExitCode> {
     // Besides these, there is an option for each setting.
     let options = add_options(Arguments::command()).get_matches();
     let arguments = Arguments::from_arg_matches(&options).unwrap_or_else(|error| error.exit());
-    if let Some(Command::Password) = arguments.command {
-        println!("{}", Password::generate()?.reveal());
+    if let Some(Command::Password { user, rights }) = arguments.command {
+        let password = Password::generate()?;
+        if let Some(user) = user {
+            let entry = describe_user(&user, &rights, &password)?;
+            println!("# The password of this user is shown only now:");
+            println!("# {}", password.reveal());
+            println!(
+                "# Add the rest to the file in users_file. A running server uses it after 20 seconds."
+            );
+            print!("{entry}");
+        } else {
+            println!("{}", password.reveal());
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let (config, warnings) = load_config(
@@ -111,21 +155,39 @@ fn main() -> anyhow::Result<ExitCode> {
         &options,
     )?;
     let runtime = start_runtime(&config.limits).context("failed to start the threads")?;
-    runtime.block_on(execute(arguments.command, config, warnings))
+    runtime.block_on(execute(arguments.command, config, warnings, not_limited))
 }
 
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
     warnings: Vec<String>,
+    not_limited: Option<io::Error>,
 ) -> anyhow::Result<ExitCode> {
     match command {
-        Some(Command::Repair { apply, without }) => {
+        Some(Command::Repair {
+            apply,
+            drop_unknown_records,
+            assume_log_format,
+            without,
+        }) => {
             let (directory, retention) = (&config.data_dir, config.engine.retention);
-            return match without {
-                Some(file) => repair_command::run_without(directory, retention, file.into(), apply),
-                None => repair_command::run(directory, retention, apply),
+            if let Some(file) = without {
+                return repair_command::run_without(directory, retention, file.into(), apply);
+            }
+            let options = RepairOptions {
+                unknown: if drop_unknown_records {
+                    UnknownRecords::Drop
+                } else {
+                    UnknownRecords::Refuse
+                },
+                unclear: match assume_log_format {
+                    Some(LogFormat::Earlier) => UnclearStart::AssumeEarlierFormat,
+                    Some(LogFormat::Current) => UnclearStart::AssumeCurrentFormat,
+                    None => UnclearStart::Refuse,
+                },
             };
+            return repair_command::run(directory, retention, apply, options);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
@@ -142,13 +204,25 @@ async fn execute(
             println!("The settings are valid.");
             return Ok(ExitCode::SUCCESS);
         }
-        Some(Command::Password) | None => {}
+        Some(Command::Password { .. }) | None => {}
     }
     for warning in warnings {
         warn!("{warning}");
     }
     if let Some(note) = &config.memory_note {
         info!("{note}");
+    }
+    if let Some(error) = not_limited {
+        let (heaps, large) = (heaps::HEAPS_VARIABLE, heaps::LARGE_VARIABLE);
+        warn!(%error, "Nova couldn't start again with {heaps} and {large}, so glibc keeps more memory");
+    }
+    info!(heaps = %heaps::describe(), "how glibc keeps memory for threads");
+    if config.engine.durability == Durability::Fast {
+        info!(
+            max_unsynced = ?config.engine.max_unsynced,
+            "writes are confirmed before they are on the disk: if this machine loses power, those of the last moments \
+             are lost, as with Redis. If only Nova ends, none are. With durability = \"group\", writes wait for the disk"
+        );
     }
 
     run(config).await?;
@@ -157,105 +231,215 @@ async fn execute(
 
 /// What the server needs before it opens the database.
 struct Prepared {
-    password: Option<Password>,
-    addresses: Vec<SocketAddr>,
-    status_addresses: Vec<SocketAddr>,
-    http_addresses: Vec<SocketAddr>,
+    files: Files,
+    users: Users,
+    certificate: Option<Certificate>,
+    plain: Option<Place>,
+    encrypted: Option<Place>,
+    http: Option<Place>,
+    status: Option<Place>,
 }
 
 /// Checks everything that can be checked without changing anything.
 async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
-    let password = read_password(
-        config.password_file.as_deref(),
+    let files = Files::new(
+        config.password_file.clone(),
         std::env::var(PASSWORD_VARIABLE),
+        config.users_file.clone(),
+        certificate_files(config)?,
     )?;
-    let addresses = resolve("listen", &config.listen).await?;
-    check_exposure(
-        &addresses,
-        password.is_some(),
-        config.allow_without_password,
-    )?;
-    if password.is_none() && addresses.iter().any(is_reachable) {
-        warn!(
-            listen = config.listen,
-            "there is no password: everyone who can connect may read and change all data"
-        );
-    }
-    let status_addresses = match &config.status_listen {
-        Some(address) => resolve("status_listen", address).await?,
-        None => Vec::new(),
-    };
-    if let Some(address) = &config.status_listen
-        && status_addresses.iter().any(is_reachable)
-    {
-        warn!(
-            status_listen = address,
-            "everyone who can connect to the status address may read it"
-        );
-    }
-    let http_addresses = match &config.http_listen {
-        Some(address) => {
-            check_http(true)?;
-            let http_addresses = resolve("http_listen", address).await?;
-            // With port 0, the system chooses another one each time.
-            let is_taken = |taken: &SocketAddr| taken.port() != 0 && http_addresses.contains(taken);
+    let users = files.users()?;
+    let certificate = files.certificate()?;
+    check_http(config.http_listen.is_some())?;
+
+    let plain = (config.listen != OFF).then_some(config.listen.as_str());
+    ensure!(
+        plain.is_some() || config.tls_listen.is_some(),
+        "listen can only be {OFF} if tls_listen is set"
+    );
+    let plain = Place::look_up("listen", plain).await?;
+    let encrypted = Place::look_up("tls_listen", config.tls_listen.as_deref()).await?;
+    let http = Place::look_up("http_listen", config.http_listen.as_deref()).await?;
+    let status = Place::look_up("status_listen", config.status_listen.as_deref()).await?;
+    let places = [&plain, &encrypted, &http, &status];
+    let mut places: Vec<_> = places.into_iter().flatten().collect();
+    while let Some(place) = places.pop() {
+        for other in &places {
             ensure!(
-                !addresses.iter().chain(&status_addresses).any(is_taken),
-                "http_listen can't be used: {address} is also the address of another setting"
+                !place.overlaps(other),
+                "{} can't be used: {} is also the address in {}",
+                place.setting,
+                place.text,
+                other.setting
             );
-            check_exposure(
-                &http_addresses,
-                password.is_some(),
-                config.allow_without_password,
-            )?;
-            if http_addresses.iter().any(is_reachable) {
-                warn!(
-                    http_listen = address,
-                    "HTTP isn't encrypted: everyone on the way can read passwords and data"
-                );
-            }
-            http_addresses
         }
-        None => Vec::new(),
-    };
-    if config.engine.durability == Durability::Unsafe {
-        warn!(
-            max_unsynced = ?config.engine.max_unsynced,
-            "the durability is unsafe: if this machine loses power, acknowledged writes are lost"
-        );
+    }
+
+    let needs_login = !users.is_empty();
+    for place in [&plain, &encrypted, &http].into_iter().flatten() {
+        check_exposure(&place.addresses, needs_login, config.allow_without_password)?;
+        if !place.is_reachable() {
+            continue;
+        }
+        let (setting, address) = (place.setting, &place.text);
+        if !needs_login {
+            warn!(
+                setting,
+                address,
+                "there is no password: everyone who can connect may read and change all data"
+            );
+        }
+        let is_encrypted = setting == "tls_listen" || (setting == "http_listen" && config.http_tls);
+        if !is_encrypted {
+            warn!(
+                setting,
+                address,
+                "connections to this address aren't encrypted: everyone on the way can read passwords and data"
+            );
+        }
+    }
+    if let Some(place) = &status
+        && place.is_reachable()
+    {
+        if !needs_login || config.status_allow_without_password {
+            warn!(
+                status_listen = place.text,
+                "everyone who can connect to the status address may read it"
+            );
+        } else if !config.status_tls {
+            warn!(
+                status_listen = place.text,
+                "connections to the status address aren't encrypted: everyone on the way can read the password"
+            );
+        }
     }
     Ok(Prepared {
-        password,
-        addresses,
-        status_addresses,
-        http_addresses,
+        files,
+        users,
+        certificate,
+        plain,
+        encrypted,
+        http,
+        status,
     })
+}
+
+/// Returns where the certificate and its key are, if the settings name them.
+fn certificate_files(config: &ServerConfig) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+    let is_needed = config.tls_listen.is_some() || config.http_tls || config.status_tls;
+    let files = match (&config.tls_cert_file, &config.tls_key_file) {
+        (Some(certificate), Some(key)) => (certificate.clone(), key.clone()),
+        (None, None) => {
+            ensure!(
+                !is_needed,
+                "encrypted connections need a certificate. Set tls_cert_file and tls_key_file"
+            );
+            return Ok(None);
+        }
+        (Some(_), None) => bail!("tls_cert_file also needs tls_key_file"),
+        (None, Some(_)) => bail!("tls_key_file also needs tls_cert_file"),
+    };
+    if !is_needed {
+        warn!(
+            "nothing is encrypted with the certificate. Set tls_listen, http_tls, or status_tls to use it"
+        );
+    }
+    Ok(Some(files))
+}
+
+/// An address to listen on that was looked up.
+struct Place {
+    setting: &'static str,
+    /// The value of the setting.
+    text: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl Place {
+    /// Looks up the value of a setting, if it has one.
+    async fn look_up(setting: &'static str, text: Option<&str>) -> anyhow::Result<Option<Self>> {
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            setting,
+            text: text.to_owned(),
+            addresses: resolve(setting, text).await?,
+        }))
+    }
+
+    fn is_reachable(&self) -> bool {
+        self.addresses.iter().any(is_reachable)
+    }
+
+    /// Returns whether both can be the same address. With port 0, the system chooses another one each time.
+    fn overlaps(&self, other: &Self) -> bool {
+        let is_same =
+            |address: &SocketAddr| address.port() != 0 && other.addresses.contains(address);
+        self.addresses.iter().any(is_same)
+    }
+
+    fn try_it(&self) -> anyhow::Result<()> {
+        try_address(&self.addresses).map_err(|error| self.explain(error))
+    }
+
+    /// Listens on the first address that is free. They were looked up before, so that the name can't stand for others by
+    /// now.
+    async fn bind(&self) -> anyhow::Result<TcpListener> {
+        let bound = TcpListener::bind(&*self.addresses).await;
+        bound.map_err(|error| self.explain(error))
+    }
+
+    /// Says what to do if another program has the address, which is usually a server that runs already.
+    fn explain(&self, error: io::Error) -> anyhow::Error {
+        let address = &self.text;
+        let text = if error.kind() == ErrorKind::AddrInUse {
+            format!(
+                "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
+                 address with --{}",
+                self.setting.replace('_', "-")
+            )
+        } else {
+            format!("failed to listen on {address}")
+        };
+        anyhow::Error::new(error).context(text)
+    }
 }
 
 /// Serves the database until the process is asked to stop.
 async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // The database stays untouched if this fails.
+    let prepared = prepare(&config).await?;
     let Prepared {
-        password,
-        addresses,
-        status_addresses,
-        http_addresses,
-    } = prepare(&config).await?;
+        files,
+        users,
+        certificate,
+        plain,
+        encrypted,
+        http,
+        status,
+    } = prepared;
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
     let monitor = Arc::new(Monitor::default());
+    let access = Access::new(&users)?;
+    tokio::spawn(files.watch(access.clone(), certificate.clone(), Arc::clone(&monitor)));
     // Before opening the engine, since replaying logs can take a while.
-    if let Some(address) = &config.status_listen {
-        let listener = bind("status_listen", address, &status_addresses).await?;
+    if let Some(place) = &status {
+        let listener = place.bind().await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
-        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+        let is_open = !place.is_reachable() || config.status_allow_without_password;
+        let address = StatusAddress {
+            listener,
+            access: (!is_open).then(|| access.clone()),
+            certificate: certificate.clone().filter(|_| config.status_tls),
+        };
+        tokio::spawn(serve_status(address, Arc::clone(&monitor)));
     }
-    // If another program has the address, the database stays untouched, and nobody waits for its logs.
-    try_address(&addresses).map_err(|error| explain_bind_error(error, "listen", &config.listen))?;
-    if let Some(address) = &config.http_listen {
-        try_address(&http_addresses)
-            .map_err(|error| explain_bind_error(error, "http_listen", address))?;
+    // If another program has an address, the database stays untouched, and nobody waits for its logs.
+    for place in [&plain, &encrypted, &http].into_iter().flatten() {
+        place.try_it()?;
     }
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
@@ -275,32 +459,35 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     })?;
     let engine = Arc::new(engine);
     info!(data_dir = %config.data_dir.display(), "opened the database");
-    let listener = bind("listen", &config.listen, &addresses).await?;
-    let http = match &config.http_listen {
-        Some(address) => Some(HttpAddress {
-            listener: bind("http_listen", address, &http_addresses).await?,
+    let mut addresses = Addresses::default();
+    if let Some(place) = &plain {
+        addresses.plain = Some(place.bind().await?);
+    }
+    // Without the feature, there is never a certificate.
+    #[cfg(feature = "tls")]
+    if let (Some(place), Some(certificate)) = (&encrypted, &certificate) {
+        addresses.encrypted = Some((place.bind().await?, certificate.clone()));
+    }
+    if let Some(place) = &http {
+        addresses.http = Some(HttpAddress {
+            listener: place.bind().await?,
+            certificate: certificate.filter(|_| config.http_tls),
             max_body_bytes: config.http_max_body_bytes,
             allow_any_host: config.allow_without_password,
-        }),
-        None => None,
-    };
+        });
+    }
 
     if !config.no_banner {
-        print_banner(&config.listen, &config.data_dir);
+        let main = plain.or(encrypted);
+        print_banner(
+            &main.map_or(config.listen, |place| place.text),
+            &config.data_dir,
+        );
     }
 
     let limits = config.limits;
     info!("{}", limits.concurrent_queries());
-    serve(
-        listener,
-        http,
-        engine,
-        limits,
-        password.as_ref(),
-        monitor,
-        shutdown,
-    )
-    .await
+    serve(addresses, engine, limits, access, monitor, shutdown).await
 }
 
 /// Returns all addresses that a name with a port stands for.
@@ -353,32 +540,6 @@ fn try_one_address(address: SocketAddr) -> io::Result<()> {
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.bind(address)
-}
-
-/// Listens on the first address that is free. They were looked up before, so that the name can't stand for
-/// others by now.
-async fn bind(
-    setting: &str,
-    address: &str,
-    addresses: &[SocketAddr],
-) -> anyhow::Result<TcpListener> {
-    TcpListener::bind(addresses)
-        .await
-        .map_err(|error| explain_bind_error(error, setting, address))
-}
-
-/// Says what to do if another program has the address, which is usually a server that runs already.
-fn explain_bind_error(error: io::Error, setting: &str, address: &str) -> anyhow::Error {
-    let text = if error.kind() == ErrorKind::AddrInUse {
-        format!(
-            "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
-             address with --{}",
-            setting.replace('_', "-")
-        )
-    } else {
-        format!("failed to listen on {address}")
-    };
-    anyhow::Error::new(error).context(text)
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container

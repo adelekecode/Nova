@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use clap::{Args, value_parser};
 use nova_engine::{Durability, Engine, EngineOptions};
-use nova_server::{ServerLimits, serve_with_limits_until_shutdown};
+use nova_server::serve_until_shutdown;
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
@@ -29,10 +29,10 @@ const SERVE_COMMAND: &str = "serve";
 /// How to run a temporary server.
 #[derive(Args, Clone, Copy, Debug)]
 pub struct ServerSettings {
-    /// When the temporary server acknowledges writes: always, group, or unsafe.
-    #[arg(long, default_value_t)]
+    /// When the temporary server acknowledges writes: always, group, or fast, as the server does by default.
+    #[arg(long, default_value_t = Durability::Fast)]
     pub durability: Durability,
-    /// How long writes can stay unsynchronized if the durability is unsafe, in milliseconds.
+    /// How long writes can stay unsynchronized if the durability is fast, in milliseconds.
     #[arg(long, default_value_t = 1000, value_parser = value_parser!(u64).range(1..))]
     pub max_unsynced_ms: u64,
     /// Experimental: run this many independent databases in the temporary server, each with its own
@@ -75,6 +75,7 @@ impl LocalServer {
         let server = |&address| Server {
             address,
             password: None,
+            encryption: None,
         };
         addresses.map(server).collect()
     }
@@ -168,18 +169,11 @@ pub async fn serve(data_directory: &Path, settings: ServerSettings) -> anyhow::R
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         addresses.push(listener.local_addr()?.to_string());
         let mut shutdown_requested = shutdown_requested.clone();
-        let limits = ServerLimits {
-            // Every client has the same address, and creating series isn't what should be limited.
-            max_new_series_per_second: 0,
-            ..ServerLimits::default()
-        };
         let shutdown = async move {
             shutdown_requested.wait_for(|&requested| requested).await?;
             Ok(())
         };
-        shards.spawn(serve_with_limits_until_shutdown(
-            listener, engine, limits, shutdown,
-        ));
+        shards.spawn(serve_until_shutdown(listener, engine, shutdown));
     }
     thread::spawn(move || {
         let _ = io::copy(&mut io::stdin(), &mut io::sink());

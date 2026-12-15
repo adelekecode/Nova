@@ -223,8 +223,9 @@ AUTH 3f1c...
 OK
 ```
 
-Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The only user is
-`default`, who doesn't have to be named. The answer to a wrong password takes a second, and the third ends the connection.
+Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The user
+`default` doesn't have to be named. [Others](OPERATIONS.md#users) do, as in `AUTH grafana 3f1c...`, and may be allowed to send
+only some commands. The rest is refused with `NOPERM`. The answer to a wrong password takes a second, and the third ends the connection.
 A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
 
 ## Formats and limits
@@ -234,8 +235,8 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
-allows up to 1,024 active TCP connections, and clients are closed if they don't accept any of a pending
+frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
+allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
 all connections are in use and another client needs one.
 
@@ -244,11 +245,6 @@ values for one label name. All series together can also take at most three quart
 counts twice, because files need an index of them too. A write that would create a series beyond that is refused,
 while existing series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
-
-One client address can create 100,000 series at once, and then 1,000 per second (`max_new_series_per_second`).
-Writes that create more wait, and nothing is refused. Writes to existing series don't wait, unless they follow one
-that does on the same connection. All clients behind one proxy count as one address. Set it to 0 for a large import.
-Nearly all series count once. Those with long labels count once for each 4 KiB of memory that they take.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
 an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
@@ -263,8 +259,14 @@ wait for points to move to disk. Nova keeps an index of every file in memory, wi
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
 nothing is left to merge. The message and the log say how much each takes. Then raise `max_memory_bytes`, or
-[keep points for a shorter time](#retention). The limit doesn't cover responses being built, so reading millions of
-points at once needs extra memory.
+[keep points for a shorter time](#retention). A start reads the logs within the same limit, and moves points to disk
+on the way as writes do.
+
+Reads have [limits of their own](OPERATIONS.md#configuration-file). `RANGE` has those of a query: it returns at most
+`max_query_result_points` points, and is refused with `RESULT_LIMIT` otherwise, so read a long range in parts. The text
+of an answer counts toward `max_query_memory_bytes` together with the result. An answer that waits for its client counts
+toward the memory for such answers, and if those of other clients leave no room for it, it is refused with
+`MEMORY_LIMIT`. Try it again later then.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -273,8 +275,8 @@ timestamp order regardless of the order they were written or replayed from the W
 
 `BATCH` validates every point before execution, persists the batch in one checksummed WAL frame,
 and makes the points visible only after that frame is stored. Duplicate `(series, timestamp)` pairs
-inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
-each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
+inside a batch use the last value in command order. A batch must fit in one 32 KiB frame, where
+each point takes 18 bytes plus its metric name and labels: about 1,200 points with 9-character names.
 That is usually reached long before the limit on requests.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
@@ -298,24 +300,28 @@ identifier that a client can match on without parsing the human-readable message
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
-| `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
+| `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points, or memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
-| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
+| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
+| `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
+| `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
+| `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
+| `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
-| `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
+| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client
@@ -379,6 +385,25 @@ input is accepted and reuses one connection:
 printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 ```
 
+### Encryption
+
+If the server has [an address for encrypted connections](OPERATIONS.md#encryption), give `nova-cli` that address and say
+which certificates to trust:
+
+```bash
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
+```
+
+- `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
+- `--tls-ca` only trusts what is in a file. That is the certificate of the server itself if you made it, and otherwise that
+  of its issuer. `NOVA_TLS_CA` can name the file too.
+
+The certificate has to be for the host in the address.
+
+Before `nova-cli` sends a password to another machine without encryption, it warns you. There is no option to trust any
+server.
+
 ### Passwords
 
 If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it from the first of these that is set:
@@ -390,6 +415,9 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 ```bash
 NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 ```
+
+If the server [has several users](OPERATIONS.md#users), name yours with `--user` or `NOVA_USER`. Otherwise, the password is
+that of `default`.
 
 - There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
   line and the shell saves it.

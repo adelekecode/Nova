@@ -152,12 +152,12 @@ function Workbench() {
           ))}
           <IconButton icon="plus" label="New query" onClick={() => open()} className="m-2 shrink-0" />
         </div>
-        {hasAssistant && !isPanelOpen && <div className="flex items-center border-l border-line px-2"><Button look="quiet" size="small" icon="assistant" onClick={() => showAssistant(true)}>Ask the assistant</Button></div>}
+        {hasAssistant && !isPanelOpen && <div data-tour="ask" className="flex items-center border-l border-line px-2"><Button look="quiet" size="small" icon="assistant" onClick={() => showAssistant(true)}>Ask the assistant</Button></div>}
       </div>
       <div className="flex min-h-0 flex-1">
         <MetricTree metrics={known} hasMore={metrics.data?.has_more} onChoose={(metric) => runElsewhere(`QUERY ${metric} -1h now`)} className={isPanelOpen ? "hidden 2xl:flex" : "hidden lg:flex"} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="px-4 pt-4 pb-3"><Prompt key={tab.id} input={input} text={tab.text} onChange={(text) => change(tab.id, { text })} onRun={(text) => void run(text)} isBusy={isBusy} history={history} databaseId={database.id} metrics={known} /></div>
+          <div data-tour="prompt" className="px-4 pt-4 pb-3"><Prompt key={tab.id} input={input} text={tab.text} onChange={(text) => change(tab.id, { text })} onRun={(text) => void run(text)} isBusy={isBusy} history={history} databaseId={database.id} metrics={known} /></div>
           {entry?.answer ? <Result key={entry.id} databaseId={database.id} entry={entry} answer={entry.answer} onRun={(command) => void run(command)} />
             : entry?.error ? (
               <div className="space-y-3 px-4 py-2">

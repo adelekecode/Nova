@@ -19,16 +19,19 @@ mod view;
 use std::{
     env,
     io::{self, IsTerminal},
+    path::Path,
     process::ExitCode,
 };
 
+#[cfg(feature = "tls")]
+use anyhow::Context as _;
 use anyhow::ensure;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{
     arguments::Arguments,
     commands::{LocalCommand, parse_one_shot_local_command, run_local_command},
-    connection::{Access, Ask, Client, SendError, explain},
+    connection::{Access, Ask, Client, Encryption, SendError, explain, explain_any},
     doctor::run_doctor,
     login::{Login, PASSWORD_VARIABLE, ask, auth_arguments},
     output::{Format, OutputMode},
@@ -120,7 +123,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         } else {
             run_arguments(&mut client, &arguments.command, output).await
         }
-    }?;
+    }
+    .map_err(explain_any)?;
     Ok(match outcome {
         Outcome::Refused => ExitCode::FAILURE,
         Outcome::Done | Outcome::Quit => ExitCode::SUCCESS,
@@ -131,9 +135,37 @@ async fn main() -> anyhow::Result<ExitCode> {
 fn access(arguments: &Arguments) -> anyhow::Result<Access> {
     Ok(Access {
         address: arguments.server_address(),
+        user: arguments.user.clone(),
         login: Login::find(
+            arguments.user.as_deref(),
             arguments.password_file.as_deref(),
             env::var(PASSWORD_VARIABLE),
         )?,
+        encryption: match &arguments.tls_ca {
+            Some(file) => Some(read_certificates(file)?),
+            None if arguments.tls => Some(trust_system()?),
+            None => None,
+        },
     })
+}
+
+#[cfg(feature = "tls")]
+fn read_certificates(file: &Path) -> anyhow::Result<Encryption> {
+    Encryption::trusting(file)
+        .with_context(|| format!("--tls-ca can't be used: {}", file.display()))
+}
+
+#[cfg(feature = "tls")]
+fn trust_system() -> anyhow::Result<Encryption> {
+    Encryption::trusting_system().context("--tls can't be used, but --tls-ca can")
+}
+
+#[cfg(not(feature = "tls"))]
+fn read_certificates(_file: &Path) -> anyhow::Result<Encryption> {
+    anyhow::bail!("--tls-ca can't be used: this program was built without encryption")
+}
+
+#[cfg(not(feature = "tls"))]
+fn trust_system() -> anyhow::Result<Encryption> {
+    anyhow::bail!("--tls can't be used: this program was built without encryption")
 }

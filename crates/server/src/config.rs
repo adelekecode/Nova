@@ -20,10 +20,17 @@ use toml::de::{DeTable, DeValue};
 
 use crate::{PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
 
+/// Stands for no address in `listen`.
+pub const OFF: &str = "off";
+
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a setting of its own"
+)]
 pub struct ServerConfig {
-    /// Address on which Nova accepts TCP connections.
+    /// Address on which Nova accepts TCP connections that aren't encrypted, or [`OFF`].
     pub listen: String,
     /// Directory containing durable Nova data.
     pub data_dir: PathBuf,
@@ -35,8 +42,22 @@ pub struct ServerConfig {
     pub http_max_body_bytes: usize,
     /// A file that contains the password which clients need. See [`read_password`](crate::read_password).
     pub password_file: Option<PathBuf>,
+    /// A file with users that have passwords and rights of their own. See [`Users`](crate::Users).
+    pub users_file: Option<PathBuf>,
     /// Whether other machines can connect although there is no password. See [`check_exposure`](crate::check_exposure).
     pub allow_without_password: bool,
+    /// Address on which Nova accepts encrypted connections, if any.
+    pub tls_listen: Option<String>,
+    /// The certificate of the server, with its chain. See [`Certificate::read`](crate::Certificate::read).
+    pub tls_cert_file: Option<PathBuf>,
+    /// The key that belongs to the certificate.
+    pub tls_key_file: Option<PathBuf>,
+    /// Whether connections over HTTP have to be encrypted.
+    pub http_tls: bool,
+    /// Whether connections to the status address have to be encrypted.
+    pub status_tls: bool,
+    /// Whether everyone may read everything at the status address although there is a password.
+    pub status_allow_without_password: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -57,10 +78,21 @@ impl Default for ServerConfig {
             http_listen: None,
             http_max_body_bytes: 4 * 1024 * 1024,
             password_file: None,
+            users_file: None,
             allow_without_password: false,
+            tls_listen: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            http_tls: false,
+            status_tls: false,
+            status_allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
-            engine: EngineOptions::default(),
+            // Writes are confirmed before they are on the disk, as Redis does, since Nova recovers by itself.
+            engine: EngineOptions {
+                durability: Durability::Fast,
+                ..EngineOptions::default()
+            },
             memory_note: None,
         }
     }
@@ -72,7 +104,7 @@ fn settings() -> Vec<Setting> {
     vec![
         setting(
             "listen",
-            "Address on which Nova accepts TCP connections",
+            "Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen",
             |config| &mut config.listen,
         ),
         setting(
@@ -84,7 +116,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "status_listen",
             "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
-             default. Anyone who can reach it can read them",
+             default. If there is a password and other machines can reach it, the last two need a user with the \
+             right to read",
             |config| &mut config.status_listen,
         ),
         setting(
@@ -107,20 +140,58 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.password_file,
         ),
         setting(
+            "users_file",
+            "File with users that have passwords of their own, and each of the rights read, write, and admin only if \
+             they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there",
+            |config| &mut config.users_file,
+        ),
+        setting(
             "allow_without_password",
             "Let everyone who can connect read and change all data",
             |config| &mut config.allow_without_password,
         ),
         setting(
+            "tls_listen",
+            "Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a \
+             certificate",
+            |config| &mut config.tls_listen,
+        ),
+        setting(
+            "tls_cert_file",
+            "File with the certificate of this server and those that it was issued with, as PEM",
+            |config| &mut config.tls_cert_file,
+        ),
+        setting(
+            "tls_key_file",
+            "File with the key that belongs to the certificate, as PEM without a passphrase",
+            |config| &mut config.tls_key_file,
+        ),
+        setting(
+            "http_tls",
+            "Only accept encrypted connections on the address in http_listen, with the same certificate",
+            |config| &mut config.http_tls,
+        ),
+        setting(
+            "status_tls",
+            "Only accept encrypted connections on the address in status_listen, with the same certificate",
+            |config| &mut config.status_tls,
+        ),
+        setting(
+            "status_allow_without_password",
+            "Let everyone who can connect to the address in status_listen read /metrics and /status, although there is \
+             a password",
+            |config| &mut config.status_allow_without_password,
+        ),
+        setting(
             "durability",
             "When writes are acknowledged: after a disk synchronization each (always), after one that they share \
-             (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes",
+             (group), or before (fast, the default). With fast, losing power loses the acknowledged writes of the \
+             last moments, as with Redis; if only Nova ends, none are lost",
             |config| &mut config.engine.durability,
         ),
         setting(
             "max_unsynced_ms",
-            "How far back the writes can go that are lost with the power if the durability is unsafe, in \
-             milliseconds",
+            "How far back the writes can go that are lost with the power if the durability is fast, in milliseconds",
             |config| &mut config.engine.max_unsynced,
         )
         .at_least(1),
@@ -153,7 +224,8 @@ fn settings() -> Vec<Setting> {
         .in_bytes(),
         setting(
             "max_connections",
-            "Maximum number of concurrently active TCP connections",
+            "Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit \
+             for open files if it is lower, or allows fewer connections if the system doesn't let it",
             |config| &mut config.limits.max_connections,
         )
         .at_least(1),
@@ -192,15 +264,9 @@ fn settings() -> Vec<Setting> {
         )
         .at_least(1),
         setting(
-            "max_new_series_per_second",
-            "How many series one client address can create per second once it has created 100000 at once. Writes \
-             that create more wait, and others don't. 0 turns this off, for example for a large import",
-            |config| &mut config.limits.max_new_series_per_second,
-        ),
-        setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
-             is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less",
+             is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less",
             |config| &mut config.engine.limits.memory.total_bytes,
         )
         .in_bytes()
@@ -224,7 +290,7 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
-             cores, but at least 4, and not more than can share a quarter of the memory",
+             cores, but at least 4, and not more than can share an eighth of the memory",
             |config| &mut config.limits.max_concurrent_queries,
         )
         .at_least(1),
@@ -264,12 +330,21 @@ fn settings() -> Vec<Setting> {
     ]
 }
 
+/// Settings that no longer have an effect, with the reason. Files and environments that still have them work, with a
+/// warning, because they may also be used to start older versions of Nova.
+const RETIRED: [(&str, &str); 1] = [(
+    "max_new_series_per_second",
+    "Nova doesn't limit how fast series are created, only the memory that they take (max_memory_bytes, max_series)",
+)];
+
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
-const OTHER_VARIABLES: [&str; 6] = [
+const OTHER_VARIABLES: [&str; 8] = [
     "NOVA_CONFIG",
     PASSWORD_VARIABLE,
+    "NOVA_USER",
     "NOVA_ADDRESS",
+    "NOVA_TLS_CA",
     "NOVA_HOST",
     "NOVA_CLI_HISTORY",
     "NOVA_COMMIT",
@@ -522,7 +597,7 @@ impl Value for Duration {
 }
 
 impl Value for Durability {
-    const KIND: Kind = Kind::Text("always, group, or unsafe");
+    const KIND: Kind = Kind::Text("always, group, or fast");
 
     fn read(text: &OsStr) -> Option<Self> {
         text.to_str()?.parse().ok()
@@ -564,12 +639,15 @@ impl<T: Value> Value for Option<T> {
     }
 }
 
-/// Points and series can use one in so many bytes of the memory, if `max_memory_bytes` isn't set. The process takes about
-/// a fifth more than that, and queries can use a quarter of the memory together.
-const MEMORY_PART: u64 = 3;
+/// Points and series can use one in so many bytes of the memory, if `max_memory_bytes` isn't set. With queries, answers,
+/// and requests, Nova's limits add up to half of the memory, so that the other half is left for the rest of the process,
+/// the system, and other programs.
+const MEMORY_PART: u64 = 4;
 /// One query can use one in so many bytes of the memory, if `max_query_memory_bytes` isn't set. So the 4 queries that
-/// always run at once use a quarter of it.
-const QUERY_MEMORY_PART: u64 = 16;
+/// always run at once use an eighth of it.
+const QUERY_MEMORY_PART: u64 = 32;
+/// Answers that wait for clients can use one in so many bytes of the memory, and requests over HTTP as much.
+const WAITING_PART: u64 = 16;
 /// Nova doesn't lower a limit for memory below this by itself, since less can hardly work.
 const LEAST_FOLLOWED_BYTES: u64 = 16 << 20;
 
@@ -712,6 +790,12 @@ impl Loader {
             let line = before.matches('\n').count() + 1;
             let name = name.get_ref();
             let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                if let Some((_, reason)) = RETIRED.iter().find(|(retired, _)| *retired == name) {
+                    self.warnings.push(format!(
+                        "{name} in line {line} of {path} no longer has an effect: {reason}"
+                    ));
+                    continue;
+                }
                 let hint = if matches!(value.get_ref(), DeValue::Table(_)) {
                     ". Settings don't belong to a section, so write them without one".to_owned()
                 } else {
@@ -740,6 +824,12 @@ impl Loader {
 
     /// Sets a setting, or remembers that the place has no possible value for it.
     fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
+        if setting.name == "durability" && text == Some(OsStr::new(Durability::OLD_FAST_NAME)) {
+            self.warnings.push(format!(
+                "{origin} is {:?}, the old name of \"fast\", which means the same. Write \"fast\" instead",
+                Durability::OLD_FAST_NAME
+            ));
+        }
         if text
             .and_then(|text| setting.set(&mut self.config, text))
             .is_none()
@@ -823,6 +913,9 @@ impl Loader {
                 lowered.push(format!("max_query_memory_bytes to {} MiB", followed >> 20));
             }
         }
+        // This isn't a setting, so it isn't in the note either.
+        let waiting = &mut self.config.limits.max_waiting_bytes;
+        *waiting = (*waiting).min(usize::try_from(follow(WAITING_PART)).unwrap_or(usize::MAX));
         if !lowered.is_empty() {
             self.config.memory_note = Some(format!(
                 "Nova lowered {}, because this process can use {} MiB of memory",
@@ -839,7 +932,15 @@ impl Loader {
             let is_known = settings.iter().any(|setting| setting.variable() == name)
                 || OTHER_VARIABLES.contains(&&*name)
                 || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
-            if name.starts_with("NOVA_") && !is_known {
+            let retired = RETIRED
+                .iter()
+                .find(|(setting, _)| format!("NOVA_{}", setting.to_ascii_uppercase()) == name);
+            if let Some((_, reason)) = retired {
+                let name = name.escape_debug();
+                self.warnings.push(format!(
+                    "the environment variable {name} no longer has an effect: {reason}"
+                ));
+            } else if name.starts_with("NOVA_") && !is_known {
                 let hint = did_you_mean(&name["NOVA_".len()..], settings, Setting::variable);
                 let name = name.escape_debug();
                 self.warnings.push(format!(
@@ -909,7 +1010,10 @@ fn is_password(line: &str) -> bool {
     line.split_once('=').is_some_and(|(key, _)| {
         let key = key.trim().trim_matches(['"', '\'']);
         key.to_ascii_lowercase().contains("password")
-            && !matches!(key, "password_file" | "allow_without_password")
+            && !matches!(
+                key,
+                "password_file" | "allow_without_password" | "status_allow_without_password"
+            )
     })
 }
 

@@ -4,15 +4,16 @@ use std::{path::Path, process::ExitCode};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    CheckedSegment, LimitFile, LogReport, LostBlock, MisdescribedBlock, RepairedSegment,
-    StorageError, find_missing, inspect_logs, inspect_segments, repair_logs,
+    CheckedSegment, LimitFile, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
+    RepairedSegment, StorageError, UnclearStart, UnknownRecords, find_missing, inspect_logs,
+    inspect_segments, repair_logs,
 };
 use nova_types::Retention;
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
 /// and from errors, which exit with 1.
 pub const DAMAGE_FOUND: u8 = 2;
-/// Most damaged ranges of a log to list individually.
+/// Most damaged ranges, and most unknown records, of a log to list individually.
 const MAX_LISTED_RANGES: usize = 20;
 
 /// Why a segment can't be used, which decides what helps.
@@ -69,10 +70,15 @@ struct Found {
 
 /// Reports the state of a database's logs and segments and, with `apply`, leaves out any damaged parts.
 ///
-/// `retention` is the limit of series that no stored rule matches.
-pub fn run(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<ExitCode> {
+/// `retention` is the limit of series that no stored rule matches. `options` is for the logs.
+pub fn run(
+    data_directory: &Path,
+    retention: Retention,
+    apply: bool,
+    options: RepairOptions,
+) -> anyhow::Result<ExitCode> {
     // Neither needs the other, so an error in one doesn't prevent saving what is in the other.
-    let logs = run_logs(data_directory, apply);
+    let logs = run_logs(data_directory, apply, options);
     println!();
     let segments = run_segments(data_directory, retention, apply);
     let (logs, segments) = match (logs, segments) {
@@ -147,38 +153,92 @@ pub fn run_without(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_logs(data_directory: &Path, apply: bool) -> anyhow::Result<Found> {
-    let found = |is_damaged| Found {
-        damage: is_damaged,
-        repairable: is_damaged,
-    };
+fn run_logs(data_directory: &Path, apply: bool, options: RepairOptions) -> anyhow::Result<Found> {
+    let logs = inspect_logs(data_directory, options.unclear)
+        .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
+    // Before anything changes.
+    for (log, report) in &logs {
+        print_log(log, report);
+    }
+    let is_any = |check: fn(&LogReport) -> bool| logs.iter().any(|(_, report)| check(report));
+    let has_unknown = is_any(|report| !report.unknown.is_empty());
+    let has_unclear_start = is_any(|report| report.start == LogStart::Unclear);
+    let has_lost_start = is_any(|report| report.start == LogStart::Lost);
+    if has_unknown {
+        print_unknown_advice(options.unknown);
+    }
+    if has_unclear_start {
+        print_unclear_advice(options.unclear);
+    }
+    if has_lost_start {
+        println!();
+        println!(
+            "A log whose start is damaged in both places can't be repaired. Restore a backup."
+        );
+    }
+    let must_stay = has_lost_start
+        || has_unknown && options.unknown == UnknownRecords::Refuse
+        || has_unclear_start && options.unclear == UnclearStart::Refuse;
     if !apply {
-        let logs = inspect_logs(data_directory)
-            .with_context(|| format!("failed to check the logs in {}", data_directory.display()))?;
-        for (log, report) in &logs {
-            print_log(log, report);
-        }
-        let is_damaged = logs.iter().any(|(_, report)| !report.damage.is_empty());
-        return Ok(found(is_damaged));
+        let damage = has_unknown || has_unclear_start || is_any(|report| !report.damage.is_empty());
+        return Ok(Found {
+            damage,
+            repairable: damage && !must_stay,
+        });
+    }
+    if must_stay {
+        bail!(
+            "the logs in {} were not changed, because some of what they have can't be read",
+            data_directory.display()
+        );
     }
 
-    let logs = repair_logs(data_directory).with_context(|| {
+    let repairs = repair_logs(data_directory, options).with_context(|| {
         format!(
             "failed to repair the logs in {}; everything they held is still there",
             data_directory.display()
         )
     })?;
-    let mut was_damaged = false;
-    for (log, repair) in logs {
-        print_log(&log, &repair.report);
+    for (log, repair) in repairs {
         if let Some(backup) = repair.backup {
-            was_damaged = true;
             println!();
-            println!("Repaired. The log now holds only the intact writes.");
+            println!(
+                "Repaired. {} now holds only the intact writes.",
+                log.display()
+            );
             println!("Original log kept at {}", backup.display());
         }
     }
-    Ok(found(was_damaged))
+    Ok(Found::default())
+}
+
+/// Says what to do about records that this version can't read.
+fn print_unknown_advice(unknown: UnknownRecords) {
+    println!();
+    if unknown == UnknownRecords::Drop {
+        println!("With --drop-unknown-records, what only a newer version can read is dropped too.");
+        return;
+    }
+    println!("If a newer version of Nova has used this database, repair it with that version.");
+    println!(
+        "--drop-unknown-records drops them, and --apply changes nothing in the logs without it."
+    );
+}
+
+/// Says what to do about a log whose format is unclear.
+fn print_unclear_advice(unclear: UnclearStart) {
+    println!();
+    if unclear != UnclearStart::Refuse {
+        println!("With --assume-log-format, the result is wrong if a log has the other format.");
+        return;
+    }
+    println!(
+        "Nova can't tell which format a log has, and --apply changes nothing in the logs. Look at"
+    );
+    println!(
+        "what it has with --assume-log-format earlier, for logs that an earlier version of Nova"
+    );
+    println!("wrote, and with --assume-log-format current. Use --apply only with the right one.");
 }
 
 fn run_segments(data_directory: &Path, retention: Retention, apply: bool) -> anyhow::Result<Found> {
@@ -281,6 +341,11 @@ fn print_segment(segment: &CheckedSegment) {
         check.blocks - lost,
         counted(check.blocks, "block")
     );
+    if check.index_from_copy {
+        println!(
+            "Index           Damaged, so its copy was read. --apply writes the segment again."
+        );
+    }
     if !check.misdescribed.is_empty() {
         let blocks = check.misdescribed.len() as u64;
         println!(
@@ -382,6 +447,13 @@ fn print_lost(lost: &LostBlock) {
 fn print_log(log: &Path, report: &LogReport) {
     println!("Log             {}", log.display());
     println!("Log size        {} bytes", report.len);
+    match report.start {
+        LogStart::Known => {}
+        LogStart::Unclear => println!("Start           damaged, so the format is unclear"),
+        LogStart::Lost => {
+            println!("Start           damaged in both places, so nothing can be read");
+        }
+    }
     println!(
         "Intact          {} points in {} writes",
         report.points, report.writes
@@ -420,6 +492,19 @@ fn print_log(log: &Path, report: &LogReport) {
             "The damaged parts cannot be recovered. If one replaced an earlier value, the earlier"
         );
         println!("value becomes visible again.");
+    }
+
+    if !report.unknown.is_empty() {
+        println!(
+            "Newer version   {} that this version can't read:",
+            counted(report.unknown.len() as u64, "record")
+        );
+        for bytes in report.unknown.iter().take(MAX_LISTED_RANGES) {
+            println!("  bytes {} to {}", bytes.start, bytes.end - 1);
+        }
+        if let Some(more) = report.unknown.len().checked_sub(MAX_LISTED_RANGES + 1) {
+            println!("  and {} more", more + 1);
+        }
     }
 
     if let Some(unfinished) = &report.unfinished {

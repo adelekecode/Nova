@@ -1,10 +1,16 @@
 //! Writing and querying over HTTP, as clients see it.
 #![cfg(feature = "http")]
 
+#[path = "http/prometheus.rs"]
+mod prometheus;
+
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};
-use nova_server::{HttpAddress, Monitor, Password, ServerLimits, serve};
+use nova_server::{
+    Access, Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user,
+    serve,
+};
 use nova_types::SeriesKey;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -34,6 +40,8 @@ struct Server {
 #[derive(Default)]
 struct Settings {
     password: Option<&'static str>,
+    /// Others who can log in. Nobody needs to if there is neither this nor a password.
+    users: Option<Users>,
     allow_any_host: bool,
     max_body_bytes: Option<usize>,
     limits: ServerLimits,
@@ -48,7 +56,7 @@ impl Server {
     async fn start_with(settings: Settings) -> Self {
         let directory = tempdir().unwrap();
         let mut options = settings.engine;
-        options.durability = Durability::Unsafe;
+        options.durability = Durability::Fast;
         let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
         let nova = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -59,6 +67,7 @@ impl Server {
         let (stop, stopped) = oneshot::channel();
         let http = HttpAddress {
             listener,
+            certificate: None,
             max_body_bytes: settings.max_body_bytes.unwrap_or(4 * 1024 * 1024),
             allow_any_host: settings.allow_any_host,
         };
@@ -68,13 +77,19 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            let password = password.as_ref();
+            let users = settings
+                .users
+                .unwrap_or_else(|| Users::new(password.as_ref()));
+            let addresses = Addresses {
+                plain: Some(nova),
+                http: Some(http),
+                ..Addresses::default()
+            };
             serve(
-                nova,
-                Some(http),
+                addresses,
                 shared,
                 settings.limits,
-                password,
+                Access::new(&users).unwrap(),
                 monitor,
                 until,
             )
@@ -405,13 +420,7 @@ async fn paths_and_methods_are_checked() {
     let answer = client.get("/v1/write", "").await;
     assert_eq!((answer.status, &*answer.code()), (405, "UNKNOWN_COMMAND"));
     assert!(answer.head.contains("\r\nallow: post\r\n"), "{answer:?}");
-    for path in [
-        "/",
-        "/v1",
-        "/v1/write/",
-        "/v1/Write",
-        "/prometheus/api/v1/write",
-    ] {
+    for path in ["/", "/v1", "/v1/write/", "/v1/Write"] {
         let answer = client.post(path, "", "cpu 1 2").await;
         assert_eq!(
             (answer.status, &*answer.code()),
@@ -419,6 +428,15 @@ async fn paths_and_methods_are_checked() {
             "{path}"
         );
     }
+    // Under /prometheus/api/, errors are as Prometheus writes them.
+    let answer = client.post("/prometheus/api/v1/read", "", "cpu 1 2").await;
+    let body = answer.json();
+    assert_eq!(
+        (answer.status, &body["errorType"]),
+        (404, &json!("not_found"))
+    );
+    let text = body["error"].as_str().unwrap();
+    assert!(text.starts_with("UNKNOWN_COMMAND "), "{text}");
     for path in ["/health", "/ready"] {
         let answer = client.get(path, "").await;
         assert_eq!(answer.status, 200, "{path}");
@@ -483,6 +501,69 @@ async fn everything_needs_the_password() {
     }
     assert_eq!(client.post("/v1/query", LOGIN, "cpu 0 5").await.status, 200);
     assert_eq!(server.points(), 1);
+}
+
+#[tokio::test]
+async fn users_can_only_do_what_they_have_the_right_to() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let mut logins = Vec::new();
+    let mut entries = String::new();
+    for (name, right) in [
+        ("reader", Right::Read),
+        ("writer", Right::Write),
+        ("admin", Right::Admin),
+    ] {
+        let password = format!("the-password-of-{name}");
+        logins.push(format!(
+            "Authorization: Basic {}\r\n",
+            base64(&format!("{name}:{password}"))
+        ));
+        entries += &describe_user(name, &[right], &Password::new(password).unwrap()).unwrap();
+    }
+    std::fs::write(&file, entries).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let [reader, writer, admin] = &logins[..] else {
+        unreachable!()
+    };
+    // On the same connection, so that nobody gets the rights of whoever sent the last request.
+    let mut client = server.connect().await;
+    for _ in 0..2 {
+        for (path, login, status) in [
+            ("/v1/write", writer, 200),
+            ("/v1/write", reader, 403),
+            ("/v1/write", admin, 403),
+            ("/v1/query", reader, 200),
+            ("/v1/query", writer, 403),
+            ("/v1/query", admin, 403),
+        ] {
+            let body = if path == "/v1/write" {
+                "cpu 1 2"
+            } else {
+                "cpu 0 5"
+            };
+            let answer = client.post(path, login, body).await;
+            assert_eq!(answer.status, status, "{path}: {answer:?}");
+            if status == 403 {
+                assert_eq!(answer.code(), "NOPERM");
+            }
+        }
+        for (login, status) in [(writer, 204), (reader, 403), (admin, 403)] {
+            let answer = prometheus::send_one(&mut client, login).await;
+            assert_eq!(answer.status, status, "Prometheus: {answer:?}");
+            // Prometheus gets plain text.
+            if status == 403 {
+                assert!(answer.body.starts_with("NOPERM: "), "{answer:?}");
+            }
+        }
+        // There is no `default`.
+        assert_eq!(client.post("/v1/query", "", "cpu 0 5").await.status, 401);
+    }
+    assert_eq!(server.points(), 2);
 }
 
 #[tokio::test]
@@ -818,4 +899,116 @@ async fn a_stopping_server_finishes_its_requests() {
         .expect("an end in time")
         .unwrap();
     assert_eq!(server.points(), 1);
+}
+
+/// Returns the status, what Prometheus calls the error, and the text.
+fn prometheus_error(answer: &Answer) -> (u16, String, String) {
+    let body = answer.json();
+    assert_eq!(body["status"], "error");
+    let text = |name: &str| body[name].as_str().unwrap().to_owned();
+    (answer.status, text("errorType"), text("error"))
+}
+
+#[tokio::test]
+async fn grafana_gets_answers_like_those_of_prometheus() {
+    let server = Server::start().await;
+    let mut client = server.connect().await;
+    let query = "/prometheus/api/v1/query";
+    let answer = client.get(&format!("{query}?query=1%2B1&time=4"), "").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let expected = json!({"resultType": "scalar", "result": [4, "2"]});
+    assert_eq!(answer.json()["data"], expected);
+
+    server
+        .write("cpu{host=\"a\"} 1000 1\ncpu{host=\"b\"} 2000 3")
+        .await;
+    let form = "Content-Type: application/x-www-form-urlencoded\r\n";
+    let body = "query=sum%28cpu%29&start=1&end=2&step=1";
+    let answer = client.post("/prometheus/api/v1/query_range", form, body);
+    let expected = json!({"resultType": "matrix", "result": [
+        {"metric": {}, "values": [[1, "1"], [2, "4"]]}
+    ]});
+    assert_eq!(answer.await.json()["data"], expected);
+    // What is in the form comes before the address.
+    let address = format!("{query}?query=x&time=2");
+    let answer = client.post(&address, form, "query=cpu%3E1").await;
+    let expected = json!([{"metric": {"__name__": "cpu", "host": "b"}, "value": [2, "3"]}]);
+    assert_eq!(answer.json()["data"]["result"], expected);
+    let answer = client.get("/prometheus/api/v1/label/host/values", "").await;
+    assert_eq!(answer.json()["data"], json!(["a", "b"]));
+}
+
+#[tokio::test]
+async fn errors_below_prometheus_look_like_its_own() {
+    let settings = Settings {
+        password: Some(PASSWORD),
+        limits: ServerLimits {
+            max_request_bytes: 100,
+            ..ServerLimits::default()
+        },
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let mut client = server.connect().await;
+    let query = "/prometheus/api/v1/query";
+    for (method, path, headers, body, expected) in [
+        ("GET", query, "", "", (401, "bad_data", "NOAUTH ")),
+        ("GET", "/prometheus/x", "", "", (401, "bad_data", "NOAUTH ")),
+        (
+            "GET",
+            "/prometheus/x",
+            LOGIN,
+            "",
+            (404, "not_found", "UNKNOWN_COMMAND "),
+        ),
+        (
+            "GET",
+            "/prometheus",
+            LOGIN,
+            "",
+            (404, "not_found", "UNKNOWN_COMMAND "),
+        ),
+        (
+            "DELETE",
+            query,
+            LOGIN,
+            "",
+            (405, "bad_data", "UNKNOWN_COMMAND "),
+        ),
+        (
+            "POST",
+            query,
+            LOGIN,
+            "query=%",
+            (400, "bad_data", "INVALID_ARGUMENT "),
+        ),
+        (
+            "POST",
+            query,
+            LOGIN,
+            "query=topk%281,x%29",
+            (400, "bad_data", "at 1:1: "),
+        ),
+        (
+            "POST",
+            query,
+            LOGIN,
+            &"x".repeat(301),
+            (400, "bad_data", "REQUEST_TOO_LARGE "),
+        ),
+    ] {
+        let answer = client.request(method, path, headers, body).await;
+        let (status, kind, text) = prometheus_error(&answer);
+        assert_eq!((status, &*kind), (expected.0, expected.1), "{text}");
+        assert!(text.starts_with(expected.2), "{method} {path}: {text}");
+        if answer.is_last() {
+            client = server.connect().await;
+        }
+    }
+    // Only this area does that.
+    let answer = client.get("/prometheusx", LOGIN).await;
+    assert_eq!((answer.status, &*answer.code()), (404, "UNKNOWN_COMMAND"));
+    let headers = format!("{LOGIN}Origin: http://a.b\r\n");
+    let answer = client.get(&format!("{query}?query=1"), &headers).await;
+    assert_eq!(prometheus_error(&answer).0, 403);
 }

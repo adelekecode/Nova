@@ -10,7 +10,8 @@
 ### A small, fast database for numbers that never stop arriving.
 
 [Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
-[HTTP](docs/HTTP.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[HTTP](docs/HTTP.md) · [Prometheus](docs/PROMETHEUS.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) ·
+[Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -83,9 +84,10 @@ The data is in a volume, so it is still there after `docker compose down` and th
 `NOVA_COMMIT="$(git rev-parse HEAD)" docker compose build`.
 
 > [!CAUTION]
-> Connections aren't encrypted yet, so others on the network could read the password and the data on their way. That
-> is why [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
-> Don't remove that address: Docker opens ports past firewalls such as `ufw`.
+> Connections to this port aren't encrypted, so others on the network could read the password and the data on their way.
+> That is why [`compose.yaml`](compose.yaml) opens the port on `127.0.0.1` only, where just this computer can connect.
+> Don't remove that address: Docker opens ports past firewalls such as `ufw`. To reach Nova from other machines,
+> [encrypt the connections](docs/OPERATIONS.md#on-a-network-that-you-dont-control).
 
 ## What works today
 
@@ -97,19 +99,19 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), packages for [Node.js](clients/typescript/package/README.md) and [Python](clients/python/package/README.md), and a [library for Rust](crates/client/README.md) |
 | **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
+| **Prometheus** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
-| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
+| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** encrypted connections, users with different rights, backups, and more than one server. **Keep Nova on a
-network that you trust.**
+**Not yet:** users with different rights, backups, and more than one server.
 
 ## What comes next
 
 1. **Installing Nova in one step,** without building it.
 2. **Dashboards in Grafana,** and receiving data from Prometheus.
-3. **Encrypted connections,** and users with different rights.
+3. **Users with different rights.**
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
@@ -123,22 +125,25 @@ Every result can be repeated with the tools in this repository.
 
 ### Writing
 
-By default, a write is confirmed once it is on disk. Writes that arrive together share that work, so more clients
-are served without making anyone wait much longer:
+By default, a write is confirmed before it is on disk, as Redis does with its usual settings. If the machine loses
+power, the writes of the last second can be lost; if only Nova ends, none are, and Nova starts again by itself either
+way:
+
+| 64 clients | `fast` (default) | `group` |
+| --- | ---: | ---: |
+| One point per request | 167,209 per second | 7,846 per second |
+| 37 points per request | 3,296,907 per second | 271,898 per second |
+| Typical wait, one point | 0.4 ms | 8 ms |
+
+With `durability = "group"`, a write is confirmed once it is on disk. Writes that arrive together share that work, so
+more clients are served without making anyone wait much longer:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/writes-dark.svg">
-  <img src="docs/images/writes-light.svg" alt="With 1, 16, and 64 clients, the default mode confirms 218, 2,016, and 7,846 writes per second with a typical wait of 5, 8, and 8 ms. With a disk sync for every write, it is 204, 216, and 219 writes per second, with a wait of 5, 76, and 292 ms." width="100%">
+  <img src="docs/images/writes-light.svg" alt="With 1, 16, and 64 clients, the mode group confirms 218, 2,016, and 7,846 writes per second with a typical wait of 5, 8, and 8 ms. With a disk sync for every write, it is 204, 216, and 219 writes per second, with a wait of 5, 76, and 292 ms." width="100%">
 </picture>
 
-Sending 37 points in each request raises the default mode to 270,000 points per second. If losing the last second
-of data after a power failure is acceptable, the `unsafe` mode confirms writes before they are on disk:
-
-| 64 clients | Safe (default) | `unsafe` |
-| --- | ---: | ---: |
-| One point per request | 7,846 per second | 167,209 per second |
-| 37 points per request | 271,898 per second | 3,296,907 per second |
-| Typical wait, one point | 8 ms | 0.4 ms |
+Sending 37 points in each request raises `group` to 270,000 points per second.
 
 ### Reading
 
@@ -211,9 +216,9 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 ```
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
-encoding for values. The server, its log, and local segments exist. Except for metrics that Prometheus can
-read, the integrations at the top don't yet, and neither do downsampling, tiers, replication, and object
-storage. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design in detail.
+encoding for values. The server, its log, local segments, and the clients and integrations at the top exist.
+Downsampling, tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+design in detail.
 
 ## Workspace
 
@@ -225,6 +230,8 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
+├── prometheus      Reading what Prometheus sends
+├── prometheus-api  Answering requests as Prometheus does, so that Grafana can use Nova
 ├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery

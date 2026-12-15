@@ -11,7 +11,10 @@ use std::{
 };
 
 use nova_engine::Engine;
-use nova_server::{Monitor, ServerLimits, serve_monitored, serve_status};
+use nova_server::{
+    Access, Monitor, Password, Right, ServerLimits, StatusAddress, Users, describe_user,
+    serve_monitored, serve_status,
+};
 use tempfile::{TempDir, tempdir};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -73,7 +76,7 @@ impl Server {
         let monitor = Arc::new(Monitor::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let status = listener.local_addr().unwrap();
-        tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
+        tokio::spawn(serve_status(listener.into(), Arc::clone(&monitor)));
         Self {
             directory: tempdir().unwrap(),
             monitor,
@@ -262,6 +265,7 @@ async fn metrics_count_what_clients_do() {
     ] {
         assert!(summary.lines().any(|found| found == line), "{summary}");
     }
+    assert!(summary.contains("\nmemory_heaps: "), "{summary}");
 }
 
 #[tokio::test]
@@ -358,13 +362,13 @@ async fn unfinished_requests_do_not_block_others() {
 }
 
 #[tokio::test]
-async fn unsafe_durability_is_visible_everywhere() {
+async fn fast_durability_is_visible_everywhere() {
     let directory = tempdir().unwrap();
     let mut process = support::ServerProcess::spawn_with(
         directory.path(),
         &[
             "--status-listen=127.0.0.1:0",
-            "--durability=unsafe",
+            "--durability=fast",
             "--max-unsynced-ms=600000",
             // The disk that runs this test may be almost full.
             "--warn-free-disk-bytes=0",
@@ -373,7 +377,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     );
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    assert!(client.send("INFO").await.contains(" durability=unsafe "));
+    assert!(client.send("INFO").await.contains(" durability=fast "));
     assert_number(metric(status, "nova_unsynced_seconds").await, 0.0);
 
     assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
@@ -383,7 +387,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);
     assert_number(metric(status, r#"nova_failing{task="sync"}"#).await, 0.0);
     let (_, summary) = get(status, "/status").await;
-    assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
+    assert!(summary.contains("\ndurability: fast\n"), "{summary}");
     assert!(summary.contains(" of 600000\n"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
 }
@@ -494,7 +498,7 @@ async fn expired_points_leave_the_disk() {
 #[tokio::test]
 async fn deleted_points_stay_away_when_the_server_is_killed() {
     let directory = tempdir().unwrap();
-    let arguments = ["--status-listen=127.0.0.1:0", "--durability=unsafe"];
+    let arguments = ["--status-listen=127.0.0.1:0", "--durability=fast"];
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
@@ -551,9 +555,9 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
 #[tokio::test]
 async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
     let directory = tempdir().unwrap();
-    // Writing past 4 KiB fails, as it would on a full disk.
+    // Writing past 8 KiB fails, as it would on a full disk. The start of a log takes about 4 KiB of that.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
         &["--status-listen", "127.0.0.1:0"],
     );
@@ -590,10 +594,11 @@ async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
 #[tokio::test]
 async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     let directory = tempdir().unwrap();
+    // As above: about 4 KiB for the writes in each log.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
-        &["--durability=unsafe", "--max-unsynced-ms=600000"],
+        &["--durability=fast", "--max-unsynced-ms=600000"],
     );
     let mut client = Client::open(process.wait_until_ready()).await;
     let mut stored = 0;
@@ -625,22 +630,94 @@ async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     assert_eq!(count, format!("SERIES 1 cpu 1 0 {stored}"));
 }
 
+/// Each connection needs a file handle. With 300, Nova keeps 256 for its own files and allows 44 connections, so the
+/// others are refused instead of running out of handles.
 #[cfg(unix)]
 #[tokio::test]
-async fn running_out_of_file_handles_does_not_stop_the_server() {
+async fn a_low_limit_for_open_files_lowers_the_number_of_connections() {
     let directory = tempdir().unwrap();
-    let mut process = support::ServerProcess::spawn_limited("ulimit -n 40", directory.path(), &[]);
+    let arguments = ["--status-listen=127.0.0.1:0"];
+    let mut process =
+        support::ServerProcess::spawn_limited("ulimit -n 300", directory.path(), &arguments);
+    let status = process.wait_for_status_address();
     let address = process.wait_until_ready();
+    let connections = async |expected: &str| {
+        let expected = format!("\nconnections: {expected}\n");
+        let shown = async {
+            while !get(status, "/status").await.1.contains(&expected) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(PATIENCE, shown).await.expect(&expected);
+    };
     let mut first = Client::open(address).await;
     assert_eq!(first.send("WRITE cpu 1 1").await, "OK");
-    // The operating system accepts them, but the server has no handles for all of them.
+    connections("1 of 44").await;
     let mut others = Vec::new();
     for _ in 0..60 {
         others.push(TcpStream::connect(address).await.unwrap());
     }
-    sleep(Duration::from_millis(700)).await;
+    connections("44 of 44").await;
     assert_eq!(first.send("WRITE cpu 2 2").await, "OK");
     drop(others);
+    connections("1 of 44").await;
     let mut later = Client::open(address).await;
     assert_eq!(later.send("RANGE cpu 0 9").await, "POINTS 2 1 1;2 2");
+}
+
+/// Load balancers ask for the first two, and they say nothing that matters.
+#[tokio::test]
+async fn only_users_with_the_right_to_read_see_more_than_the_health() {
+    const PASSWORD: &str = "correct-horse-battery";
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let password = Password::new(PASSWORD.to_owned()).unwrap();
+    let entries = [("reader", Right::Read), ("writer", Right::Write)];
+    let entries = entries.map(|(name, right)| describe_user(name, &[right], &password).unwrap());
+    fs::write(&file, entries.concat()).unwrap();
+    let users = Users::new(None).with_file(&file).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let status = StatusAddress {
+        listener,
+        access: Some(Access::new(&users).unwrap()),
+        certificate: None,
+    };
+    tokio::spawn(serve_status(status, Arc::new(Monitor::default())));
+
+    assert_eq!(get(address, "/health").await.0, 200);
+    assert_eq!(get(address, "/ready").await, (503, "starting\n".to_owned()));
+    assert_eq!(get(address, "/other").await.0, 404);
+    // `reader:correct-horse-battery`, and so on.
+    let reader = "cmVhZGVyOmNvcnJlY3QtaG9yc2UtYmF0dGVyeQ==";
+    let writer = "d3JpdGVyOmNvcnJlY3QtaG9yc2UtYmF0dGVyeQ==";
+    let wrong = "cmVhZGVyOndyb25n";
+    for path in ["/metrics", "/status", "/status?x"] {
+        for (header, expected) in [
+            (String::new(), "HTTP/1.1 401 Unauthorized\r\n"),
+            (format!("Authorization: Basic {wrong}\r\n"), "HTTP/1.1 401 "),
+            (
+                format!("Authorization: Bearer {reader}\r\n"),
+                "HTTP/1.1 401 ",
+            ),
+            (
+                format!("Authorization: Basic {writer}\r\n"),
+                "HTTP/1.1 403 ",
+            ),
+            (
+                format!("Authorization: Basic {reader}\r\n"),
+                "HTTP/1.1 200 ",
+            ),
+            (format!("authorization:basic {reader}\r\n"), "HTTP/1.1 200 "),
+        ] {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: nova\r\n{header}\r\n");
+            let response = exchange(address, &request).await;
+            assert!(response.starts_with(expected), "{request}{response}");
+            let asks = response.contains("\r\nWWW-Authenticate: Basic ");
+            assert_eq!(asks, expected.contains("401"), "{response}");
+            let shows = response.contains("version") || response.contains("nova_build");
+            assert_eq!(shows, expected.contains("200"), "{response}");
+        }
+    }
 }
