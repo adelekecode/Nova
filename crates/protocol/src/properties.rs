@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use nova_query::{Aggregation, Function, Operation, SeriesResult};
+use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 use nova_types::{
     LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, NameKind, Point,
     Retention, Selector, SeriesKey, quote,
@@ -15,9 +15,10 @@ use proptest::{
 };
 
 use crate::{
-    Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError, QueryCommand,
-    RetentionCommand, RetentionList, TopCommand, WriteCommand, next_word, parse, parse_arguments,
-    parse_list, parse_result, parse_retention_list, write_list, write_result, write_retention_list,
+    Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError, QueryAnswer,
+    QueryCommand, RetentionCommand, RetentionList, TopCommand, WriteCommand, next_word, parse,
+    parse_arguments, parse_list, parse_result, parse_retention_list, write_list, write_result,
+    write_retention_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -188,13 +189,25 @@ fn query() -> impl Strategy<Value = QueryCommand> {
     )
 }
 
-fn result() -> impl Strategy<Value = Vec<SeriesResult>> {
+fn result() -> impl Strategy<Value = QueryAnswer> {
     let point = (any::<i64>(), value()).prop_map(|(time, value)| Point::new(time, value));
-    let series = (series(), vec(point, 0..5));
-    vec(
-        series.prop_map(|(key, points)| SeriesResult { key, points }),
+    let one = (series(), vec(point, 0..5));
+    let all = vec(
+        one.prop_map(|(key, points)| SeriesResult { key, points }),
         0..5,
-    )
+    );
+    let missing = (
+        series(),
+        any::<i64>(),
+        any::<i64>(),
+        proptest::option::of(any::<u64>()),
+    );
+    let missing = missing.prop_map(|(series, start, end, points)| Incomplete {
+        series,
+        range: TimeRange::new(start.min(end), start.max(end)).unwrap(),
+        points,
+    });
+    (all, vec(missing, 0..3)).prop_map(|(series, incomplete)| QueryAnswer { series, incomplete })
 }
 
 fn command() -> impl Strategy<Value = Command> {
@@ -544,7 +557,8 @@ proptest! {
 
     #[test]
     fn query_results_round_trip(result in result()) {
-        prop_assert_eq!(parse_result(&write_result(&result)), Ok(result));
+        let text = write_result(&result.series, &result.incomplete);
+        prop_assert_eq!(parse_result(&text), Ok(result));
     }
 
     #[test]

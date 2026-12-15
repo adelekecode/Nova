@@ -43,6 +43,7 @@ use new_series::NewSeries;
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
+pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
 use slots::{Slot, Slots};
@@ -116,6 +117,8 @@ pub struct ServerLimits {
     pub max_new_series_per_second: usize,
     /// What a single query may use.
     pub query: Limits,
+    /// What a query answers if points that it needs can't be read.
+    pub incomplete_answers: IncompleteAnswers,
 }
 
 impl Default for ServerLimits {
@@ -128,6 +131,7 @@ impl Default for ServerLimits {
             max_concurrent_queries: None,
             max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
+            incomplete_answers: IncompleteAnswers::default(),
         }
     }
 }
@@ -489,7 +493,8 @@ impl Services {
             limits.concurrent_queries().number,
             limits.query,
             Arc::clone(monitor),
-        );
+        )
+        .with_incomplete_answers(limits.incomplete_answers);
         let services = Self {
             engine: Arc::clone(engine),
             queue,

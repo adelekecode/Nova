@@ -769,7 +769,9 @@ impl<'a> Session<'a> {
         let command = parse_query(text, now()).map_err(Refusal::from)?;
         let queries = &self.services.queries;
         let answer = queries
-            .answer_with(command, |result, _| json::write_result(&result.series))
+            .answer_with(command, |result, _| {
+                json::write_result(&result.series, &result.incomplete)
+            })
             .await?;
         let wait = self.limits.client_idle_timeout;
         let Some(room) = self.services.unsent.hold(answer.len(), wait).await else {
@@ -825,7 +827,13 @@ mod tests {
     };
 
     /// Documented codes that mean that something is wrong in the server.
-    const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
+    const PROBLEMS: [&str; 5] = [
+        "CORRUPT",
+        "INCOMPLETE",
+        "IO",
+        "HTTP_NOT_SUPPORTED",
+        "TLS_NOT_SUPPORTED",
+    ];
 
     #[test]
     fn every_documented_code_has_a_status() {

@@ -539,6 +539,7 @@ the directory, or write `./~/` to use it.
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
 | `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
+| `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.

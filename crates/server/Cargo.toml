@@ -41,6 +41,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
+nova-storage.workspace = true
 rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

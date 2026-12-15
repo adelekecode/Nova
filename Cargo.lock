@@ -830,6 +830,7 @@ dependencies = [
  "nova-prometheus",
  "nova-protocol",
  "nova-query",
+ "nova-storage",
  "nova-types",
  "rcgen",
  "rustls",

@@ -18,7 +18,7 @@ use nova_engine::{Durability, EngineOptions};
 use nova_types::Retention;
 use toml::de::{DeTable, DeValue};
 
-use crate::{PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
+use crate::{IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
 
 /// Stands for no address in `listen`.
 pub const OFF: &str = "off";
@@ -327,6 +327,12 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.limits.query.timeout,
         )
         .at_least(1),
+        setting(
+            "incomplete_answers",
+            "What a query answers if points that it needs can't be read: what there is, and what is missing (answer, \
+             the default), or the error INCOMPLETE (refuse)",
+            |config| &mut config.limits.incomplete_answers,
+        ),
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
 }
@@ -587,6 +593,18 @@ impl Value for Duration {
 
     fn show(&self) -> String {
         self.as_millis().to_string()
+    }
+}
+
+impl Value for IncompleteAnswers {
+    const KIND: Kind = Kind::Text("answer or refuse");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
     }
 }
 

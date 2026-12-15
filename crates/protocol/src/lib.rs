@@ -24,7 +24,8 @@ pub use mistakes::{InvalidNumber, shown};
 use mistakes::{Number, forms};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
 pub use query::{
-    MalformedResult, QueryCommand, parse_query, parse_result, write_result, write_value,
+    MAX_INCOMPLETE, MalformedResult, QueryAnswer, QueryCommand, parse_query, parse_result,
+    write_result, write_value,
 };
 pub use retention::{
     MalformedRetentionList, RetentionCommand, RetentionList, parse_retention_list,

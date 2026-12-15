@@ -530,6 +530,8 @@ pub struct ServerMetrics {
     pub new_series_wait: Stopwatch,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
+    /// Queries whose answers lack points that can't be read, also if they were refused because of that.
+    pub incomplete_answers: Counter,
     /// Indexed by [`RequestKind`].
     requests: [RequestMetrics; RequestKind::NAMES.len()],
     /// By the name of the request and the error's code, which both have few different values.
@@ -638,6 +640,11 @@ impl ServerMetrics {
             "nova_query_points_scanned",
             "Points that successful queries read.",
             self.query_points_scanned.get(),
+        );
+        text.counter(
+            "nova_incomplete_answers",
+            "Queries whose answers lack points that can't be read, also if they were refused because of that.",
+            self.incomplete_answers.get(),
         );
     }
 }

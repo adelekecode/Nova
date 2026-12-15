@@ -182,14 +182,16 @@ async fn queries_select_and_aggregate() {
             .query(&all, ALL, Operation::Points)
             .await
             .unwrap()
+            .series
             .len(),
         2
     );
     let one = r#"load{host=~"a|c",region!="us",!rack}"#.parse().unwrap();
     for (operation, timestamp) in [(Operation::First(1), 0), (Operation::Last(1), 10)] {
         let result = client.query(&one, ALL, operation).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].points, [Point::new(timestamp, 1.0)]);
+        assert_eq!(result.series.len(), 1);
+        assert_eq!(result.series[0].points, [Point::new(timestamp, 1.0)]);
+        assert!(!result.is_incomplete());
     }
 
     for (function, expected) in [
@@ -206,9 +208,9 @@ async fn queries_select_and_aggregate() {
                 group_by: Some(group_by),
             });
             let result = client.query(&all, 0..=10, operation).await.unwrap();
-            assert_eq!(result.len(), 1);
+            assert_eq!(result.series.len(), 1);
             let expected = [Point::new(0, expected), Point::new(10, expected)];
-            assert_eq!(result[0].points, expected, "{function:?}");
+            assert_eq!(result.series[0].points, expected, "{function:?}");
         }
     }
     let rate = Operation::Aggregate(Aggregation {
@@ -216,7 +218,7 @@ async fn queries_select_and_aggregate() {
         bucket_width: None,
         group_by: None,
     });
-    assert_eq!(client.query(&all, ALL, rate).await.unwrap().len(), 2);
+    assert_eq!(client.query(&all, ALL, rate).await.unwrap().series.len(), 2);
 }
 
 /// Label names and values in queries can be any text, so they could hold another request.

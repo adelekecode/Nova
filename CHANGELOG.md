@@ -19,6 +19,12 @@ Nova has not had a release yet.
   is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
   which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and
   `nova_reads_repeated_total`.
+- **Answers say which points they lack.** If points that a query needs can't be read, the answer of `QUERY` ends with
+  `INCOMPLETE` and the series and times, `/v1/query` has the field `incomplete`, `nova-cli` shows a line below the
+  answer, and the Rust client has `QueryAnswer::incomplete`. Clients of earlier versions refuse such an answer. The
+  setting `incomplete_answers = "refuse"` turns these answers into the error `INCOMPLETE`. `EXPLAIN` shows
+  `chunks_lost`, and `/metrics` has `nova_incomplete_answers_total`.
+
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words.
@@ -177,6 +183,8 @@ Nova has not had a release yet.
   set, which is the default, or where only the same machine can reach it, as with Nova Console. `/health` and `/ready`
   stay open. [How to set it up](docs/OPERATIONS.md#monitoring)
 - `status_tls` encrypts that address.
+- **The Rust client's `query` returns a `QueryAnswer`.** Iterating over it gives the series as before, and its field
+  `series` has them as a list.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.

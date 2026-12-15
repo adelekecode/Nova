@@ -3,7 +3,7 @@
 //! A query can take long and use much memory. Limiting how many run at once bounds their total use
 //! of both, and leaves processor time for writes. Others wait their turn.
 
-use std::{num::NonZeroUsize, sync::Arc, time::Instant};
+use std::{fmt, num::NonZeroUsize, str::FromStr, sync::Arc, time::Instant};
 
 use nova_engine::{MemoryUse, Names};
 use nova_protocol::{
@@ -20,6 +20,37 @@ const DEFAULT_LIST_LIMIT: usize = 1_000;
 /// How many of the largest names to show if the client didn't say.
 const DEFAULT_TOP_LIMIT: usize = 10;
 
+/// What a query answers if points that it needs can't be read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IncompleteAnswers {
+    /// What there is, and what is missing.
+    #[default]
+    Answer,
+    /// The error `INCOMPLETE`.
+    Refuse,
+}
+
+impl FromStr for IncompleteAnswers {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        match text {
+            "answer" => Ok(Self::Answer),
+            "refuse" => Ok(Self::Refuse),
+            _ => Err(()),
+        }
+    }
+}
+
+impl fmt::Display for IncompleteAnswers {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Answer => "answer",
+            Self::Refuse => "refuse",
+        })
+    }
+}
+
 /// What to answer to a query.
 #[derive(Clone, Copy)]
 pub enum Answer {
@@ -35,6 +66,7 @@ pub struct Queries {
     permits: Arc<Semaphore>,
     limits: Limits,
     monitor: Arc<Monitor>,
+    incomplete: IncompleteAnswers,
 }
 
 impl Queries {
@@ -50,13 +82,20 @@ impl Queries {
             permits: Arc::new(Semaphore::new(permits)),
             limits,
             monitor,
+            incomplete: IncompleteAnswers::default(),
         }
+    }
+
+    /// Sets what queries answer if points that they need can't be read.
+    #[must_use]
+    pub fn with_incomplete_answers(self, incomplete: IncompleteAnswers) -> Self {
+        Self { incomplete, ..self }
     }
 
     /// Returns the response to a query. Dropping the future stops the query.
     pub async fn answer(&self, command: QueryCommand, answer: Answer) -> Result<String, Refusal> {
         self.answer_with(command, move |result, started| match answer {
-            Answer::Result => write_result(&result.series),
+            Answer::Result => write_result(&result.series, &result.incomplete),
             Answer::Explanation => explain(result, started),
         })
         .await
@@ -156,6 +195,7 @@ impl Queries {
             limits: self.limits,
             cancellation: cancellation.0.clone(),
             monitor: Arc::clone(&self.monitor),
+            incomplete: self.incomplete,
         };
         let response = task::spawn_blocking(move || {
             // The permit also covers formatting, while there are two copies of the result.
@@ -175,6 +215,7 @@ pub struct QueryRunner {
     pub limits: Limits,
     cancellation: Cancellation,
     monitor: Arc<Monitor>,
+    incomplete: IncompleteAnswers,
 }
 
 impl QueryRunner {
@@ -189,6 +230,18 @@ impl QueryRunner {
         let result = result.map_err(|error| Refusal::new(error.code(), error))?;
         let scanned = result.explain.points_scanned;
         self.monitor.metrics.query_points_scanned.add(scanned);
+        if let Some(first) = result.incomplete.first() {
+            self.monitor.metrics.incomplete_answers.add(1);
+            if self.incomplete == IncompleteAnswers::Refuse {
+                let message = format!(
+                    "points of {} from {} to {} can't be read, and answers aren't given without them",
+                    first.series,
+                    first.range.start(),
+                    first.range.end(),
+                );
+                return Err(Refusal::new("INCOMPLETE", message));
+            }
+        }
         Ok(result)
     }
 }
@@ -201,11 +254,12 @@ fn validate(command: QueryCommand) -> Result<Query, QueryError> {
 fn explain(result: &QueryResult, started: Instant) -> String {
     let explain = &result.explain;
     format!(
-        "EXPLAIN series_considered={} chunks_read={} chunks_pruned={} chunks_from_statistics={} points_scanned={} points_returned={} peak_memory_bytes={} duration_us={}",
+        "EXPLAIN series_considered={} chunks_read={} chunks_pruned={} chunks_from_statistics={} chunks_lost={} points_scanned={} points_returned={} peak_memory_bytes={} duration_us={}",
         explain.series_considered,
         explain.chunks_read,
         explain.chunks_pruned,
         explain.chunks_from_statistics,
+        explain.chunks_lost,
         explain.points_scanned,
         explain.points_returned,
         explain.peak_memory_bytes,
@@ -231,8 +285,9 @@ mod tests {
     };
 
     use nova_engine::{Engine, EngineLimits, MemoryLimits, PreparedWrite};
-    use nova_protocol::{Command, QueryCommand, parse};
+    use nova_protocol::{Command, QueryCommand, parse, parse_result};
     use nova_query::Limits;
+    use nova_storage::Segment;
     use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
     use tokio::{
@@ -240,7 +295,7 @@ mod tests {
         time::{sleep, timeout},
     };
 
-    use super::{Answer, Queries};
+    use super::{Answer, IncompleteAnswers, Queries};
 
     fn command(text: &str) -> QueryCommand {
         match parse(text).unwrap() {
@@ -325,5 +380,55 @@ mod tests {
         let stopped = aborted.elapsed();
         assert_eq!(gauge.get(), 0);
         assert!(stopped < full / 2, "{stopped:?} of {full:?}");
+    }
+
+    #[tokio::test]
+    async fn answers_say_which_points_they_lack() {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_points: 100,
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let points = (0..200).map(|time| (cpu.clone(), Point::new(time, 1.0)));
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        while engine.disk_segment_count() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let files = std::fs::read_dir(directory.path().join("segments")).unwrap();
+        let path = files
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+            .unwrap();
+        let segment = Segment::open(&path).unwrap();
+        let series = segment.series().next().unwrap();
+        let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+        let position = usize::try_from(block.file_range().start).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[position] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
+        let query = || command("QUERY cpu 0 1000");
+        let answer = queries.answer(query(), Answer::Result).await.unwrap();
+        let parsed = parse_result(&answer).unwrap();
+        let [missing] = &parsed.incomplete[..] else {
+            panic!("{answer}");
+        };
+        assert_eq!(missing.series, cpu);
+        let explained = queries.answer(query(), Answer::Explanation).await.unwrap();
+        assert!(explained.contains(" chunks_lost=1 "), "{explained}");
+        let refusing = queries
+            .clone()
+            .with_incomplete_answers(IncompleteAnswers::Refuse);
+        let refusal = refusing.answer(query(), Answer::Result).await.unwrap_err();
+        assert_eq!(refusal.code, "INCOMPLETE");
+        assert_eq!(queries.monitor.metrics.incomplete_answers.get(), 3);
     }
 }
