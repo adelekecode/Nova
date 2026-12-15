@@ -10,8 +10,9 @@ use std::ffi::OsStr;
 pub const VARIABLE: &str = "MALLOC_ARENA_MAX";
 /// How many heaps Nova keeps, unless `MALLOC_ARENA_MAX` says otherwise.
 pub const HEAPS: &str = "2";
-/// Set by Nova when it starts itself again, so that it does that only once.
-const DONE: &str = "NOVA_SET_MALLOC_ARENA_MAX";
+/// Set by Nova when it starts itself again, so that it does that only once. It doesn't start with `NOVA_`, which is for
+/// settings.
+const DONE: &str = "MALLOC_ARENA_MAX_SET_BY_NOVA";
 
 /// What Nova does when it starts.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
