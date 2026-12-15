@@ -247,8 +247,6 @@ async fn metrics_count_what_clients_do() {
         ("nova_series", 2.0),
         ("nova_points", 3.0),
         ("nova_segments", 0.0),
-        ("nova_gaps", 0.0),
-        ("nova_reads_repeated_total", 0.0),
         (r#"nova_failing{task="log"}"#, 0.0),
     ] {
         let found = metric(server.status, name).await;
@@ -267,6 +265,7 @@ async fn metrics_count_what_clients_do() {
     ] {
         assert!(summary.lines().any(|found| found == line), "{summary}");
     }
+    assert!(summary.contains("\nmemory_heaps: "), "{summary}");
 }
 
 #[tokio::test]
@@ -704,5 +703,18 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
             let shows = response.contains("version") || response.contains("nova_build");
             assert_eq!(shows, expected.contains("200"), "{response}");
         }
+    }
+}
+
+#[tokio::test]
+async fn an_intact_database_lacks_no_points() {
+    let server = Server::start(ServerLimits::default()).await;
+    for name in [
+        "nova_gaps",
+        "nova_points_missing",
+        "nova_reads_repeated_total",
+    ] {
+        let found = metric(server.status, name).await;
+        assert!(found.abs() < 1e-9, "{name} is {found}");
     }
 }

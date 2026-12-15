@@ -77,6 +77,10 @@ const LOCK_FILE_NAME: &str = "nova.lock";
 const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 /// Series that a search by labels takes at once while it holds a lock.
 const SERIES_PER_LOCK: usize = 1024;
+/// Points in memory that [`Engine::seal_now`] moves to disk take at least this much, so that segments aren't tiny.
+pub const LEAST_MEMORY_TARGET: usize = 1024 * 1024;
+/// A replay looks whether it has to make room each time that it has read this many points.
+const REPLAY_CHECK_POINTS: usize = 1024;
 
 /// Durable time-series engine.
 ///
@@ -494,6 +498,11 @@ pub enum EngineError {
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
+    /// Memory is short on the machine, so no series are created for now. Writes to existing series still work.
+    #[error(
+        "memory is short on this machine, so no series are created for now; writes to existing series still work"
+    )]
+    MemoryShort,
     /// Another engine already has the data directory open.
     #[error("data directory {} is already in use by another Nova instance", .0.display())]
     DataDirectoryLocked(PathBuf),
@@ -512,7 +521,7 @@ impl EngineError {
             Self::MissingLog(_) => "MISSING_LOG",
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
-            Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
+            Self::SeriesMemoryLimit { .. } | Self::MemoryShort => "SERIES_MEMORY_LIMIT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::SeriesExists => "SERIES_EXISTS",
@@ -916,6 +925,24 @@ impl Engine {
         self.start_range_after(&self.shared.deletions(), series, start, end)
     }
 
+    /// Moves the points that arrived last to disk now, if they take at least [`LEAST_MEMORY_TARGET`], and if writing
+    /// them fits in the memory now. Writes go on in the meantime.
+    pub fn seal_now(&self) {
+        let mut log = self.shared.lock_log();
+        let memory = self.shared.read_memory();
+        let is_worth_it = memory.active_bytes() >= LEAST_MEMORY_TARGET && memory.can_write_active();
+        drop(memory);
+        if is_worth_it {
+            self.shared.replace_log(&mut log);
+        }
+    }
+
+    /// Refuses writes that would create a series, with [`EngineError::MemoryShort`], or allows them again. Writes to
+    /// existing series are never refused for this.
+    pub fn refuse_new_series(&self, refuses: bool) {
+        self.shared.write_memory().refuse_series(refuses);
+    }
+
     /// Starts to read a range. This also finds deletions that are later than the `earlier` ones.
     fn start_range_after(
         &self,
@@ -1270,7 +1297,7 @@ impl Engine {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
             points: memory.points(),
-            memory_bytes: memory.bytes(),
+            memory_bytes: memory.counted_bytes(),
             memory_shortage: (is_exhausted && memory.is_short()).then(|| memory.usage()),
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
@@ -1371,13 +1398,20 @@ impl Shared {
             self.write_memory().start_log(log.number);
             let mut is_split = false;
             let mut index_error = None;
+            let mut replayed = 0_usize;
             Wal::replay_each(&log.path, log.end, |WalRecord { series, point }| {
                 let mut memory = self.write_memory();
                 match memory.index.get_or_create(&series) {
                     Ok(id) => memory.insert([(id, point)]),
                     Err(error) => index_error = Some(error),
                 }
-                if memory.is_full() {
+                // Within the limit, as writes are, but nothing is refused. Counting takes a little time, so only
+                // now and then.
+                replayed += 1;
+                let is_over = replayed.is_multiple_of(REPLAY_CHECK_POINTS)
+                    && !memory.has_room(memory::POINT_BYTES)
+                    && memory.is_worth_sealing();
+                if memory.is_full() || is_over {
                     memory.seal(None);
                     drop(memory);
                     is_split = true;
@@ -1391,6 +1425,7 @@ impl Shared {
             if position + 1 < logs.len() {
                 self.write_memory().seal(Some(log.number + 1));
                 self.signals.request();
+                self.wait_for_room(memory::POINT_BYTES, false);
             } else if is_split {
                 // Otherwise every restart would replay this log in full until the next checkpoint.
                 self.replace_log(&mut self.lock_log());
@@ -1675,8 +1710,25 @@ impl RangeRead {
     /// # Errors
     ///
     /// Returns an error if a segment cannot be read for another reason than damage.
-    pub fn finish(mut self) -> Result<Vec<Point>, EngineError> {
+    pub fn finish(self) -> Result<Vec<Point>, EngineError> {
+        let points = self.finish_at_most(usize::MAX)?;
+        Ok(points.unwrap_or_default())
+    }
+
+    /// Returns the points ordered by timestamp, or `None` if there are more than `max_points`. This stops reading
+    /// soon after there are, so that the memory it takes is bounded. Points are left out as by [`RangeRead::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment cannot be read for another reason than damage.
+    pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<Vec<Point>>, EngineError> {
         let (start, end) = (self.start, self.end);
+        // Points that were written twice count twice until they are merged, so this can stop a little early.
+        let too_many =
+            |points: &Vec<Point>, more: usize| points.len().saturating_add(more) > max_points;
+        if too_many(&self.recent, 0) {
+            return Ok(None);
+        }
         let mut points = Vec::new();
         let shared = &self.shared;
         let noticed_ms = shared.now().wall;
@@ -1688,6 +1740,9 @@ impl RangeRead {
                 match series.read_range(start, end) {
                     Ok(mut read) => {
                         points.append(&mut read);
+                        if too_many(&points, self.recent.len()) {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     // Block by block, without those that are lost.
@@ -1715,12 +1770,18 @@ impl RangeRead {
                     (start..=end).contains(timestamp) && !hidden.contains(*timestamp)
                 });
                 points.extend(visible.map(|(timestamp, value)| Point::new(timestamp, value)));
+                if too_many(&points, self.recent.len()) {
+                    return Ok(None);
+                }
             }
         }
         if let Some(id) = self.id {
             for (segment, hidden) in &self.sealed {
                 for (start, end) in hidden.around(start, end) {
                     segment.read(id, start, end, &mut points);
+                }
+                if too_many(&points, self.recent.len()) {
+                    return Ok(None);
                 }
             }
         }
@@ -1729,7 +1790,7 @@ impl RangeRead {
         memory::merge(&mut points);
         // These only say that the series ended. Earlier, they can still replace another value.
         points.retain(|point| !is_stale_marker(point.value));
-        Ok(points)
+        Ok(Some(points))
     }
 }
 
@@ -1880,6 +1941,102 @@ mod tests {
         drop(engine);
         let engine = Engine::open(directory.path()).unwrap();
         assert_eq!(engine.range(&metric, 0, 300).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_replay_stays_within_the_memory_limit() {
+        let directory = tempdir().unwrap();
+        let cpu = series("cpu");
+        let limits = |total_bytes| EngineLimits {
+            memory: MemoryLimits {
+                total_bytes,
+                segment_points: usize::MAX,
+                segment_bytes: usize::MAX,
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits(1 << 30)).unwrap();
+        let batches = (0..200).map(|batch| {
+            let times = batch * 500..(batch + 1) * 500;
+            PreparedWrite::batch(times.map(|time| (cpu.clone(), Point::new(time, 1.0)))).unwrap()
+        });
+        engine.commit(batches.collect()).unwrap();
+        let written = engine.status().memory_bytes;
+        drop(engine);
+
+        let limit = 256 << 10;
+        let engine = Engine::open_with_limits(directory.path(), limits(limit)).unwrap();
+        let replayed = engine.status().memory_bytes;
+        assert!(written > 6 * limit, "{written}");
+        assert!(replayed <= 2 * limit, "{replayed}");
+        assert_eq!(engine.range(&cpu, 0, i64::MAX).unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn points_move_to_disk_at_once_while_memory_is_short() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let write = |name: &str, count: i64| {
+            let key = series(name);
+            let batches = (0..count / 500).map(|batch| {
+                let times = batch * 500..(batch + 1) * 500;
+                PreparedWrite::batch(times.map(|time| (key.clone(), Point::new(time, 1.0))))
+                    .unwrap()
+            });
+            let results = engine.commit(batches.collect())?;
+            results
+                .into_iter()
+                .try_for_each(|result| result.map(|_| ()))
+        };
+        let active = || engine.shared.read_memory().active_bytes();
+        write("cpu", 100_000).unwrap();
+        let before = active();
+        assert!(before > super::LEAST_MEMORY_TARGET, "{before}");
+
+        engine.seal_now();
+        assert_eq!(active(), 0);
+        // Not while there is too little to be worth a segment.
+        write("cpu", 500).unwrap();
+        engine.seal_now();
+        assert!(active() > 0);
+
+        // Writes to existing series go on, but none create a series.
+        engine.refuse_new_series(true);
+        assert_eq!(write("mem", 500).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        write("cpu", 500).unwrap();
+        engine.refuse_new_series(false);
+        write("mem", 500).unwrap();
+        assert_eq!(engine.range(&series("cpu"), 0, 99).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn a_range_read_stops_once_it_has_too_many_points() {
+        let directory = tempdir().unwrap();
+        let metric = series("cpu");
+        let engine = Engine::open(directory.path()).unwrap();
+        let write = |times: std::ops::Range<i64>| {
+            let points = times.map(|time| (metric.clone(), Point::new(time, 1.0)));
+            engine.write_batch(points.collect::<Vec<_>>()).unwrap();
+        };
+        write(0..10);
+        write(10..15);
+
+        let read = |max| {
+            engine
+                .start_range(&metric, 0, 99)
+                .unwrap()
+                .finish_at_most(max)
+                .unwrap()
+        };
+        assert_eq!(read(15).unwrap().len(), 15);
+        assert_eq!(read(14), None);
+        assert_eq!(read(4), None);
+        let end = engine
+            .start_range(&metric, 12, 99)
+            .unwrap()
+            .finish_at_most(3)
+            .unwrap();
+        assert_eq!(end.unwrap().len(), 3);
     }
 
     #[test]

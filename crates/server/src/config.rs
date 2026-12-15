@@ -267,7 +267,7 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
-             is reached. If it isn't set, Nova uses less on Linux if a third of the memory is less",
+             is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less",
             |config| &mut config.engine.limits.memory.total_bytes,
         )
         .in_bytes()
@@ -291,7 +291,7 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
-             cores, but at least 4, and not more than can share a quarter of the memory",
+             cores, but at least 4, and not more than can share an eighth of the memory",
             |config| &mut config.limits.max_concurrent_queries,
         )
         .at_least(1),
@@ -651,12 +651,15 @@ impl<T: Value> Value for Option<T> {
     }
 }
 
-/// Points and series can use one in so many bytes of the memory, if `max_memory_bytes` isn't set. The process takes about
-/// a fifth more than that, and queries can use a quarter of the memory together.
-const MEMORY_PART: u64 = 3;
+/// Points and series can use one in so many bytes of the memory, if `max_memory_bytes` isn't set. With queries, answers,
+/// and requests, Nova's limits add up to half of the memory, so that the other half is left for the rest of the process,
+/// the system, and other programs.
+const MEMORY_PART: u64 = 4;
 /// One query can use one in so many bytes of the memory, if `max_query_memory_bytes` isn't set. So the 4 queries that
-/// always run at once use a quarter of it.
-const QUERY_MEMORY_PART: u64 = 16;
+/// always run at once use an eighth of it.
+const QUERY_MEMORY_PART: u64 = 32;
+/// Answers that wait for clients can use one in so many bytes of the memory, and requests over HTTP as much.
+const WAITING_PART: u64 = 16;
 /// Nova doesn't lower a limit for memory below this by itself, since less can hardly work.
 const LEAST_FOLLOWED_BYTES: u64 = 16 << 20;
 
@@ -910,6 +913,9 @@ impl Loader {
                 lowered.push(format!("max_query_memory_bytes to {} MiB", followed >> 20));
             }
         }
+        // This isn't a setting, so it isn't in the note either.
+        let waiting = &mut self.config.limits.max_waiting_bytes;
+        *waiting = (*waiting).min(usize::try_from(follow(WAITING_PART)).unwrap_or(usize::MAX));
         if !lowered.is_empty() {
             self.config.memory_note = Some(format!(
                 "Nova lowered {}, because this process can use {} MiB of memory",

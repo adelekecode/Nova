@@ -16,7 +16,11 @@ use nova_types::{Point, SeriesKey};
 use tokio::task;
 
 use crate::{
-    SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries, writer::Parts,
+    SharedEngine,
+    commands::Refusal,
+    monitor::RequestKind,
+    queries::{Answered, Queries, REPLY_POINT_BYTES},
+    writer::Parts,
 };
 
 /// A command that can be carried out.
@@ -246,7 +250,11 @@ pub async fn create(
 }
 
 /// Carries out a command that only reads.
-pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<Reply, Refusal> {
+pub async fn read(
+    command: Read,
+    queries: &Queries,
+    version: Version,
+) -> Result<Answered<Reply>, Refusal> {
     let answer = queries.run(move |runner| {
         let engine = &runner.engine;
         let (series, wanted, labels) = match command {
@@ -274,15 +282,12 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
             let query = wanted.query(series.clone());
             let query = query.map_err(|error| Refusal::new(error.code(), error))?;
             let result = runner.query(&query)?;
+            runner.check_answer(&result, REPLY_POINT_BYTES)?;
             for gap in result.incomplete {
                 missing.entry(gap.series).or_default().push(gap.range);
             }
-            found.extend(
-                result
-                    .series
-                    .into_iter()
-                    .map(|found| (found.key, found.points)),
-            );
+            let series = result.series.into_iter();
+            found.extend(series.map(|found| (found.key, found.points)));
         }
         // Also series without any points.
         let mut points = |series: &SeriesKey| {
@@ -471,7 +476,8 @@ mod tests {
         let answer = queries
             .answer(command("QUERY cpu 0 199"), Answer::Result)
             .await
-            .unwrap();
+            .unwrap()
+            .answer;
         let [missing] = &parse_result(&answer).unwrap().incomplete[..] else {
             panic!("{answer}");
         };
@@ -481,7 +487,8 @@ mod tests {
         let Ok(Prepared::Read(command)) = Prepared::new(command) else {
             unreachable!()
         };
-        let Reply::Array(buckets) = read(command, &queries, Version::Two).await.unwrap() else {
+        let Reply::Array(buckets) = read(command, &queries, Version::Two).await.unwrap().answer
+        else {
             unreachable!()
         };
         let found: Vec<_> = buckets

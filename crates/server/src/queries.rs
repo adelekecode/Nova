@@ -3,17 +3,54 @@
 //! A query can take long and use much memory. Limiting how many run at once bounds their total use
 //! of both, and leaves processor time for writes. Others wait their turn.
 
-use std::{fmt, num::NonZeroUsize, str::FromStr, sync::Arc, time::Instant};
+use std::{
+    fmt::{self, Write},
+    mem,
+    num::NonZeroUsize,
+    str::FromStr,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-use nova_engine::{MemoryUse, Names};
+use nova_engine::{EngineError, MemoryUse, Names};
 use nova_protocol::{
-    ListCommand, NameList, QueryCommand, TopCommand, write_list, write_result, write_top,
+    ListCommand, NameList, QueryCommand, TopCommand, resp::Reply, write_list, write_result,
+    write_top,
 };
 use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
-use nova_types::Selector;
-use tokio::{sync::Semaphore, task, time::timeout};
+use nova_types::{Point, Selector, SeriesKey};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task,
+    time::timeout,
+};
 
-use crate::{Monitor, SharedEngine, commands::Refusal};
+use crate::{
+    Monitor, SharedEngine,
+    commands::Refusal,
+    connection::{Held, Unsent},
+};
+
+/// The most bytes that a point takes in the answer to a query or to `RANGE`, as text. A timestamp has up to 20
+/// characters, and a value up to 24.
+pub const TEXT_POINT_BYTES: u64 = 48;
+/// The same in JSON.
+#[cfg(feature = "http")]
+pub const JSON_POINT_BYTES: u64 = 56;
+/// The same for clients of Redis, while both the reply and what is sent of it exist.
+pub const REPLY_POINT_BYTES: u64 = 160;
+/// Why a finished query was refused if the answers that other clients don't read leave no room for its answer.
+pub const NO_ROOM: &str = "there is no room for the answer, because of those that other clients don't read; try again later";
+/// Why a query was stopped while it ran.
+pub const STOPPED: &str =
+    "memory is short on this machine, so the query was stopped; try again later";
+/// What a point takes in a result.
+const RESULT_POINT_BYTES: u64 = mem::size_of::<Point>() as u64;
+/// What a series takes in an answer, without its name and its points.
+const SERIES_BYTES: u64 = 32;
 
 /// How many names to list if the client didn't say.
 const DEFAULT_LIST_LIMIT: usize = 1_000;
@@ -67,6 +104,78 @@ pub struct Queries {
     limits: Limits,
     monitor: Arc<Monitor>,
     incomplete: IncompleteAnswers,
+    /// Answers that wait for clients, of which those of queries are a part.
+    unsent: Arc<Unsent>,
+    /// How long a finished query waits for room for its answer.
+    wait: Duration,
+    /// How many can run at once while memory isn't short.
+    concurrency: usize,
+    /// Turns that are taken away while memory is short.
+    withheld: Arc<Mutex<Withheld>>,
+    /// Those that run, oldest first.
+    running: Arc<Mutex<Vec<Running>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Withheld {
+    permits: Vec<OwnedSemaphorePermit>,
+    wanted: usize,
+}
+
+struct Running {
+    id: u64,
+    cancellation: Cancellation,
+    stopped: Arc<AtomicBool>,
+}
+
+/// Forgets a query that ran.
+struct Ran<'a> {
+    running: &'a Mutex<Vec<Running>>,
+    id: u64,
+}
+
+impl Drop for Ran<'_> {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|query| query.id != self.id);
+    }
+}
+
+/// What an answer takes in memory until it is sent.
+pub trait Measured {
+    fn answer_bytes(&self) -> usize;
+}
+
+impl Measured for String {
+    fn answer_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Measured for Reply {
+    /// The reply itself, and what is sent of it, which both exist while it is written.
+    fn answer_bytes(&self) -> usize {
+        let text = |text: usize| 2 * text + 24;
+        mem::size_of::<Self>()
+            + match self {
+                Self::Simple(text_) | Self::Error(text_) | Self::Bulk(text_) => text(text_.len()),
+                Self::Bytes(bytes) => text(bytes.len()),
+                Self::Integer(_) | Self::Double(_) | Self::Null => 32,
+                Self::Array(items) => 24 + items.iter().map(Self::answer_bytes).sum::<usize>(),
+                Self::Map(entries) => {
+                    let entry =
+                        |(name, value): &(Self, Self)| name.answer_bytes() + value.answer_bytes();
+                    24 + entries.iter().map(entry).sum::<usize>()
+                }
+            }
+    }
+}
+
+/// An answer, and the memory that is taken for it until the client has it.
+pub struct Answered<T> {
+    pub answer: T,
+    pub room: Held,
 }
 
 impl Queries {
@@ -83,6 +192,67 @@ impl Queries {
             limits,
             monitor,
             incomplete: IncompleteAnswers::default(),
+            unsent: Arc::default(),
+            wait: Duration::from_secs(60),
+            concurrency: permits,
+            withheld: Arc::default(),
+            running: Arc::default(),
+            next_id: Arc::default(),
+        }
+    }
+
+    /// Lets half as many queries run at once for each step, but always one, while memory is short. Those that run
+    /// already finish. See [`Queries::keep_concurrency`].
+    pub fn set_concurrency(&self, steps: u8) {
+        let allowed = (self.concurrency >> steps).max(1);
+        let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        let wanted = self.concurrency - allowed;
+        withheld.wanted = wanted;
+        withheld.permits.truncate(wanted);
+    }
+
+    /// Takes away the turns of queries that [`Queries::set_concurrency`] wants, as those that run end.
+    pub fn keep_concurrency(&self) {
+        let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        while withheld.permits.len() < withheld.wanted {
+            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                return;
+            };
+            withheld.permits.push(permit);
+        }
+    }
+
+    /// Stops the query that holds the most memory, or the one that runs longest of those that hold the most, if it holds
+    /// more than a quarter of `max_query_memory_bytes`. It answers with `MEMORY_LIMIT`.
+    pub fn stop_largest(&self) {
+        // That is all that one query may hold while memory is shortest. Stopping one that holds less would refuse a
+        // client and free little, and those that run then keep within it.
+        let large = self.limits.max_memory_bytes / 4;
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let candidates = running.iter().filter(|query| {
+            !query.stopped.load(Ordering::Relaxed) && query.cancellation.memory_bytes() > large
+        });
+        let largest = candidates.fold(None, |largest: Option<&Running>, query| match largest {
+            Some(other)
+                if other.cancellation.memory_bytes() >= query.cancellation.memory_bytes() =>
+            {
+                Some(other)
+            }
+            _ => Some(query),
+        });
+        if let Some(query) = largest {
+            query.stopped.store(true, Ordering::Relaxed);
+            query.cancellation.cancel();
+        }
+    }
+
+    /// Counts answers in `unsent`, and lets a finished query wait for room as long as `wait`.
+    #[must_use]
+    pub fn with_answers(self, unsent: Arc<Unsent>, wait: Duration) -> Self {
+        Self {
+            unsent,
+            wait,
+            ..self
         }
     }
 
@@ -93,30 +263,58 @@ impl Queries {
     }
 
     /// Returns the response to a query. Dropping the future stops the query.
-    pub async fn answer(&self, command: QueryCommand, answer: Answer) -> Result<String, Refusal> {
-        self.answer_with(command, move |result, started| match answer {
-            Answer::Result => write_result(&result.series, &result.incomplete),
-            Answer::Explanation => explain(result, started),
-        })
+    pub async fn answer(
+        &self,
+        command: QueryCommand,
+        answer: Answer,
+    ) -> Result<Answered<String>, Refusal> {
+        self.answer_with(
+            command,
+            TEXT_POINT_BYTES,
+            move |result, started| match answer {
+                Answer::Result => write_result(&result.series, &result.incomplete),
+                Answer::Explanation => explain(result, started),
+            },
+        )
         .await
     }
 
-    /// Runs a query, and returns what becomes of its result and of when it started. Dropping the future stops the query.
-    pub async fn answer_with<T: Send + 'static>(
+    /// Runs a query, and returns what becomes of its result and of when it started. Each point of the result can
+    /// take `point_bytes` in what becomes of it. Dropping the future stops the query.
+    pub async fn answer_with<T: Measured + Send + 'static>(
         &self,
         command: QueryCommand,
+        point_bytes: u64,
         write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
-    ) -> Result<T, Refusal> {
+    ) -> Result<Answered<T>, Refusal> {
         let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
         self.run(move |reader| {
             let started = Instant::now();
-            Ok(write(&reader.query(&query)?, started))
+            let result = reader.query(&query)?;
+            reader.check_answer(&result, point_bytes)?;
+            Ok(write(&result, started))
         })
         .await
     }
 
+    /// Returns the response to `RANGE`, which has the same limits as a query. Dropping the future stops the read.
+    pub async fn range(
+        &self,
+        series: SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Result<Answered<String>, Refusal> {
+        // A mistake doesn't wait for a turn.
+        if start > end {
+            let error = EngineError::InvalidRange;
+            return Err(Refusal::new(error.code(), error));
+        }
+        self.run(move |runner| runner.range(&series, start, end))
+            .await
+    }
+
     /// Returns the response to a request for a list. Dropping the future stops the work.
-    pub async fn list(&self, command: ListCommand) -> Result<String, Refusal> {
+    pub async fn list(&self, command: ListCommand) -> Result<Answered<String>, Refusal> {
         self.run(move |runner| {
             let ListCommand {
                 listed,
@@ -137,7 +335,10 @@ impl Queries {
     }
 
     /// Returns the response to a request for the largest names. Dropping the future stops the work.
-    pub async fn top(&self, TopCommand { kind, limit }: TopCommand) -> Result<String, Refusal> {
+    pub async fn top(
+        &self,
+        TopCommand { kind, limit }: TopCommand,
+    ) -> Result<Answered<String>, Refusal> {
         self.run(move |runner| {
             let limit = runner.names(limit, DEFAULT_TOP_LIMIT);
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
@@ -149,7 +350,7 @@ impl Queries {
     }
 
     /// Returns how much memory the database or some series use. Dropping the future stops the work.
-    pub async fn memory(&self, selector: Option<Selector>) -> Result<String, Refusal> {
+    pub async fn memory(&self, selector: Option<Selector>) -> Result<Answered<String>, Refusal> {
         self.run(move |runner| {
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let used = runner
@@ -173,10 +374,13 @@ impl Queries {
     }
 
     /// Runs something that reads much data, when it is its turn. Dropping the future stops its queries.
-    pub async fn run<T: Send + 'static>(
+    ///
+    /// The turn ends once there is room for the answer among those that wait for clients, so answers that aren't
+    /// counted there are bounded by the number of queries that run at once.
+    pub async fn run<T: Measured + Send + 'static>(
         &self,
         work: impl FnOnce(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
-    ) -> Result<T, Refusal> {
+    ) -> Result<Answered<T>, Refusal> {
         let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
         let permit = timeout(self.limits.timeout, waiting).await;
@@ -190,22 +394,45 @@ impl Queries {
         };
 
         let cancellation = CancelOnDrop(Cancellation::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Running {
+                id,
+                cancellation: cancellation.0.clone(),
+                stopped: Arc::clone(&stopped),
+            });
+        let _ran = Ran {
+            running: &self.running,
+            id,
+        };
         let runner = QueryRunner {
             engine: Arc::clone(&self.engine),
-            limits: self.limits,
+            limits: self.monitor.pressure.query_limits(self.limits),
             cancellation: cancellation.0.clone(),
             monitor: Arc::clone(&self.monitor),
             incomplete: self.incomplete,
         };
         let response = task::spawn_blocking(move || {
             // The permit also covers formatting, while there are two copies of the result.
-            let _permit = permit;
             let _running = runner.monitor.metrics.queries_running.enter();
-            work(&runner)
+            (work(&runner), permit)
         });
-        response
+        let (answer, permit) = response
             .await
-            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        if stopped.load(Ordering::Relaxed) {
+            return Err(Refusal::new("MEMORY_LIMIT", STOPPED));
+        }
+        let answer = answer?;
+        let room = self.unsent.hold(answer.answer_bytes(), self.wait).await;
+        drop(permit);
+        let Some(room) = room else {
+            return Err(Refusal::new("MEMORY_LIMIT", NO_ROOM));
+        };
+        Ok(Answered { answer, room })
     }
 }
 
@@ -219,10 +446,64 @@ pub struct QueryRunner {
 }
 
 impl QueryRunner {
+    /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
+    fn range(&self, series: &SeriesKey, start: i64, end: i64) -> Result<String, Refusal> {
+        let refuse = |error: QueryError| Refusal::new(error.code(), error);
+        let max_points = self.limits.max_result_points;
+        let read = self.engine.start_range(series, start, end);
+        let read = read.map_err(|error| Refusal::new(error.code(), error))?;
+        let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
+        let points = points.map_err(|error| Refusal::new(error.code(), error))?;
+        let points = points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        // Values are written in full, so a point can take hundreds of bytes. They are counted as they are written.
+        let max_bytes = self.limits.max_memory_bytes;
+        let result_bytes = (points.len() as u64).saturating_mul(RESULT_POINT_BYTES);
+        let capacity = points
+            .len()
+            .saturating_mul(24)
+            .min(usize::try_from(max_bytes).unwrap_or(0));
+        // So that a read of one series isn't stopped first while memory is short, when others hold more.
+        self.cancellation
+            .show_memory(result_bytes.saturating_add(capacity as u64));
+        let mut answer = String::with_capacity(capacity + 32);
+        let _ = write!(answer, "POINTS {}", points.len());
+        for (number, Point { timestamp, value }) in points.iter().enumerate() {
+            let separator = if number == 0 { ' ' } else { ';' };
+            let _ = write!(answer, "{separator}{timestamp} {value}");
+            if result_bytes.saturating_add(answer.len() as u64) > max_bytes {
+                return Err(refuse(QueryError::MemoryLimit(max_bytes)));
+            }
+        }
+        if points.is_empty() {
+            answer.push(' ');
+        }
+        Ok(answer)
+    }
+
     /// Returns how many names to answer with at most.
     fn names(&self, asked: Option<NonZeroUsize>, default: usize) -> usize {
         let limit = asked.map_or(default, NonZeroUsize::get);
         limit.min(self.limits.max_series.max(1))
+    }
+
+    /// Refuses a result if it would take more memory than a query may, together with its answer, in which each
+    /// point takes `point_bytes`.
+    pub fn check_answer(&self, result: &QueryResult, point_bytes: u64) -> Result<(), Refusal> {
+        let points: u64 = result
+            .series
+            .iter()
+            .map(|series| series.points.len() as u64)
+            .sum();
+        let names: u64 = (result.series.iter())
+            .map(|series| series.key.to_string().len() as u64 + SERIES_BYTES)
+            .sum();
+        let answer = points.saturating_mul(point_bytes).saturating_add(names);
+        let max_bytes = self.limits.max_memory_bytes;
+        if result.explain.peak_memory_bytes.saturating_add(answer) > max_bytes {
+            let error = QueryError::MemoryLimit(max_bytes);
+            return Err(Refusal::new(error.code(), error));
+        }
+        Ok(())
     }
 
     pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
@@ -286,7 +567,7 @@ pub(crate) mod tests {
 
     use nova_engine::{Engine, EngineLimits, MemoryLimits, PreparedWrite};
     use nova_protocol::{Command, QueryCommand, parse, parse_result};
-    use nova_query::Limits;
+    use nova_query::{Cancellation, Limits, QueryResult};
     use nova_storage::Segment;
     use nova_types::{Point, SeriesKey};
     use tempfile::{TempDir, tempdir};
@@ -295,7 +576,12 @@ pub(crate) mod tests {
         time::{sleep, timeout},
     };
 
-    use super::{Answer, IncompleteAnswers, Queries};
+    use std::sync::Barrier;
+
+    use super::{
+        Answer, IncompleteAnswers, NO_ROOM, Queries, QueryRunner, Running, STOPPED, SharedEngine,
+        Unsent, validate,
+    };
 
     pub(crate) fn command(text: &str) -> QueryCommand {
         match parse(text).unwrap() {
@@ -316,7 +602,8 @@ pub(crate) mod tests {
         let queries = Queries::new(engine, 0, limits, Arc::default());
         let answer = async || {
             let answer = queries.answer(command("QUERY cpu 0 1"), Answer::Result);
-            answer.await.unwrap_or_else(|refusal| refusal.to_string())
+            let answer = answer.await;
+            answer.map_or_else(|refusal| refusal.to_string(), |answered| answered.answer)
         };
         assert_eq!(answer().await, "SERIES 0");
 
@@ -332,6 +619,246 @@ pub(crate) mod tests {
         });
         assert_eq!(response, "SERIES 0");
         assert_eq!(answer().await, "SERIES 0");
+    }
+
+    /// Returns the memory that a query holds when it is done.
+    fn held_by(engine: &SharedEngine, query: &str) -> u64 {
+        let runner = QueryRunner {
+            engine: Arc::clone(engine),
+            limits: Limits::default(),
+            cancellation: Cancellation::new(),
+            monitor: Arc::default(),
+            incomplete: IncompleteAnswers::Answer,
+        };
+        runner.query(&validate(command(query)).unwrap()).unwrap();
+        runner.cancellation.memory_bytes()
+    }
+
+    fn with_points(count: i64) -> (TempDir, SharedEngine) {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let batches = (0..(count + 499) / 500).map(|batch| {
+            let times = batch * 500..((batch + 1) * 500).min(count);
+            PreparedWrite::batch(times.map(|time| (cpu.clone(), Point::new(time, 1.5)))).unwrap()
+        });
+        engine.commit(batches.collect()).unwrap();
+        (directory, Arc::new(engine))
+    }
+
+    #[tokio::test]
+    async fn a_range_has_the_limits_of_a_query() {
+        let (_directory, engine) = with_points(10);
+        let limits = |max_result_points, max_memory_bytes| Limits {
+            max_result_points,
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let range = async |limits, start| {
+            let queries = Queries::new(Arc::clone(&engine), 1, limits, Arc::default());
+            let answer = queries.range("cpu".parse().unwrap(), start, 99).await;
+            answer.map_or_else(|refusal| refusal.to_string(), |answered| answered.answer)
+        };
+        assert_eq!(
+            range(limits(10, 1024), 7).await,
+            "POINTS 3 7 1.5;8 1.5;9 1.5"
+        );
+        assert_eq!(range(limits(10, 1024), 50).await, "POINTS 0 ");
+        assert_eq!(
+            range(limits(9, 1024), 0).await,
+            "ERR RESULT_LIMIT query returns more than the maximum of 9 points"
+        );
+        // 16 bytes for each point, and the 69 of the answer.
+        assert!(
+            range(limits(10, 160 + 69), 0)
+                .await
+                .starts_with("POINTS 10 0 1.5;1 1.5;")
+        );
+        assert!(
+            range(limits(10, 160 + 68), 0)
+                .await
+                .starts_with("ERR MEMORY_LIMIT")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_answer_of_a_query_counts_against_its_memory() {
+        let (_directory, engine) = with_points(1000);
+        let answer = async |max_memory_bytes, point_bytes| {
+            let limits = Limits {
+                max_memory_bytes,
+                ..Limits::default()
+            };
+            let queries = Queries::new(Arc::clone(&engine), 1, limits, Arc::default());
+            let query = command("QUERY cpu 0 99999");
+            let peak = |result: &QueryResult, _| result.explain.peak_memory_bytes.to_string();
+            let answer = queries.answer_with(query, point_bytes, peak).await;
+            answer.map_or_else(
+                |refusal| refusal.code.to_owned(),
+                |answered| answered.answer,
+            )
+        };
+        let peak: u64 = answer(1 << 20, 0).await.parse().unwrap();
+        assert_eq!(answer(peak + 999, 0).await, peak.to_string());
+        // The result fits, but not its answer with it.
+        assert_eq!(answer(peak + 999, 1).await, "MEMORY_LIMIT");
+    }
+
+    #[tokio::test]
+    async fn a_finished_query_waits_for_room_for_its_answer() {
+        let (_directory, engine) = with_points(20_000);
+        let unsent = Arc::new(Unsent::new(1 << 20));
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::default())
+            .with_answers(Arc::clone(&unsent), Duration::from_millis(50));
+        let range = async || {
+            let answer = queries.range("cpu".parse().unwrap(), 0, 99_999).await;
+            answer.map(|answered| answered.answer.len())
+        };
+        let bytes = range().await.unwrap();
+        assert!(bytes > 128 * 1024, "{bytes}");
+
+        // Others take all room, and the turn to go on without. The first 64 KiB of an answer are free.
+        let room = unsent
+            .hold((1 << 20) + (64 << 10), Duration::ZERO)
+            .await
+            .unwrap();
+        let turn = unsent.hold(1 << 20, Duration::from_secs(1)).await.unwrap();
+        let refusal = range().await.unwrap_err();
+        assert_eq!((refusal.code, &*refusal.message), ("MEMORY_LIMIT", NO_ROOM));
+        // Its turn ended, so the next query can run.
+        assert_eq!(queries.permits.available_permits(), 1);
+        drop(turn);
+        assert_eq!(range().await.unwrap(), bytes);
+        drop(room);
+    }
+
+    #[tokio::test]
+    async fn fewer_queries_run_while_memory_is_short() {
+        let (_directory, engine) = with_points(10);
+        let queries = Queries::new(engine, 4, Limits::default(), Arc::default());
+        let available = || queries.permits.available_permits();
+        queries.set_concurrency(1);
+        queries.keep_concurrency();
+        assert_eq!(available(), 2);
+        let running = Arc::clone(&queries.permits)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        queries.set_concurrency(2);
+        queries.keep_concurrency();
+        assert_eq!(available(), 0);
+        // Those that run finish, and then their turns are taken away.
+        drop(running);
+        queries.keep_concurrency();
+        assert_eq!(available(), 1);
+        queries.set_concurrency(0);
+        assert_eq!(available(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_largest_query_can_be_stopped() {
+        let (_directory, engine) = with_points(1000);
+        let held = held_by(&engine, "QUERY cpu 0 99999");
+        // So that the query holds more than a quarter of what it may.
+        let limits = Limits {
+            max_memory_bytes: 2 * held,
+            ..Limits::default()
+        };
+        let queries = Queries::new(engine, 2, limits, Arc::default());
+        let (started, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let running = {
+            let (queries, started, release) =
+                (queries.clone(), Arc::clone(&started), Arc::clone(&release));
+            task::spawn(async move {
+                let stop = move |runner: &QueryRunner| {
+                    let query = validate(command("QUERY cpu 0 99999")).unwrap();
+                    let answer = runner.query(&query).map(|_| String::new());
+                    started.wait();
+                    release.wait();
+                    answer
+                };
+                queries.run(stop).await.map(|_| ())
+            })
+        };
+        task::spawn_blocking(move || started.wait()).await.unwrap();
+        queries.stop_largest();
+        release.wait();
+        let refusal = running.await.unwrap().unwrap_err();
+        assert_eq!((refusal.code, &*refusal.message), ("MEMORY_LIMIT", STOPPED));
+        assert!(queries.running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_query_that_holds_the_most_is_stopped_first() {
+        let (_directory, engine) = with_points(1000);
+        let limits = Limits {
+            max_memory_bytes: 2 * held_by(&engine, "QUERY cpu 0 999"),
+            ..Limits::default()
+        };
+        let queries = Queries::new(Arc::clone(&engine), 4, limits, Arc::default());
+        // Each holds its result at the end, so the one with more points holds more.
+        let ran = |end: i64| {
+            let runner = QueryRunner {
+                engine: Arc::clone(&engine),
+                limits: Limits::default(),
+                cancellation: Cancellation::new(),
+                monitor: Arc::default(),
+                incomplete: IncompleteAnswers::Answer,
+            };
+            let query = validate(command(&format!("QUERY cpu 0 {end}"))).unwrap();
+            runner.query(&query).unwrap();
+            runner.cancellation
+        };
+        let (small, large, smaller) = (ran(9), ran(999), ran(0));
+        assert!(large.memory_bytes() > small.memory_bytes());
+        for (id, cancellation) in [&small, &large, &smaller].into_iter().enumerate() {
+            queries.running.lock().unwrap().push(Running {
+                id: id as u64,
+                cancellation: cancellation.clone(),
+                stopped: Arc::default(),
+            });
+        }
+        queries.stop_largest();
+        let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
+        assert_eq!(cancelled, [false, true, false]);
+        // The others hold too little to be stopped: they would free little, and their clients would get nothing.
+        queries.stop_largest();
+        let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
+        assert_eq!(cancelled, [false, true, false]);
+    }
+
+    #[test]
+    fn a_read_of_one_series_shows_what_it_holds() {
+        let (_directory, engine) = with_points(1000);
+        let limits = Limits {
+            max_memory_bytes: 64 * 1024,
+            ..Limits::default()
+        };
+        let queries = Queries::new(Arc::clone(&engine), 4, limits, Arc::default());
+        let runner = |cancellation: &Cancellation| QueryRunner {
+            engine: Arc::clone(&engine),
+            limits: Limits::default(),
+            cancellation: cancellation.clone(),
+            monitor: Arc::default(),
+            incomplete: IncompleteAnswers::Answer,
+        };
+        let (range, query) = (Cancellation::new(), Cancellation::new());
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let answer = runner(&range).range(&cpu, 0, 999).unwrap();
+        assert!(answer.starts_with("POINTS 1000 "));
+        let few = validate(command("QUERY cpu 0 9")).unwrap();
+        runner(&query).query(&few).unwrap();
+        assert!(range.memory_bytes() > query.memory_bytes());
+        // So the read is stopped first, not the query that started before it and holds less.
+        for (id, cancellation) in [&query, &range].into_iter().enumerate() {
+            queries.running.lock().unwrap().push(Running {
+                id: id as u64,
+                cancellation: cancellation.clone(),
+                stopped: Arc::default(),
+            });
+        }
+        queries.stop_largest();
+        assert_eq!([query.is_cancelled(), range.is_cancelled()], [false, true]);
     }
 
     #[tokio::test]
@@ -427,18 +954,28 @@ pub(crate) mod tests {
         let cpu: SeriesKey = "cpu".parse().unwrap();
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = || command("QUERY cpu 0 1000");
-        let answer = queries.answer(query(), Answer::Result).await.unwrap();
+        let answer = queries
+            .answer(query(), Answer::Result)
+            .await
+            .unwrap()
+            .answer;
         let parsed = parse_result(&answer).unwrap();
         let [missing] = &parsed.incomplete[..] else {
             panic!("{answer}");
         };
         assert_eq!(missing.series, cpu);
-        let explained = queries.answer(query(), Answer::Explanation).await.unwrap();
+        let explained = queries
+            .answer(query(), Answer::Explanation)
+            .await
+            .unwrap()
+            .answer;
         assert!(explained.contains(" chunks_lost=1 "), "{explained}");
         let refusing = queries
             .clone()
             .with_incomplete_answers(IncompleteAnswers::Refuse);
-        let refusal = refusing.answer(query(), Answer::Result).await.unwrap_err();
+        let Err(refusal) = refusing.answer(query(), Answer::Result).await else {
+            panic!("an incomplete answer");
+        };
         assert_eq!(refusal.code, "INCOMPLETE");
         assert_eq!(queries.monitor.metrics.incomplete_answers.get(), 3);
     }
@@ -450,7 +987,8 @@ pub(crate) mod tests {
         let answer = queries
             .answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result)
             .await
-            .unwrap();
+            .unwrap()
+            .answer;
         let parsed = parse_result(&answer).unwrap();
         let times: Vec<_> = parsed.series[0]
             .points
@@ -463,10 +1001,10 @@ pub(crate) mod tests {
         };
         assert_eq!((missing.range.start(), missing.range.end()), (100, 199));
         let refusing = queries.with_incomplete_answers(IncompleteAnswers::Refuse);
-        let refusal = refusing
-            .answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result)
-            .await
-            .unwrap_err();
+        let refused = refusing.answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result);
+        let Err(refusal) = refused.await else {
+            panic!("an incomplete answer");
+        };
         assert_eq!(refusal.code, "INCOMPLETE");
     }
 }

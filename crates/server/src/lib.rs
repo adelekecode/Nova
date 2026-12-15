@@ -5,6 +5,7 @@ mod commands;
 mod concurrency;
 mod config;
 mod connection;
+pub mod heaps;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(not(feature = "http"))]
@@ -14,6 +15,7 @@ mod logins;
 mod monitor;
 mod new_series;
 mod password;
+mod pressure;
 mod problems;
 mod queries;
 mod redis;
@@ -88,6 +90,8 @@ pub type SharedEngine = Arc<Engine>;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
+/// Default for [`ServerLimits::max_waiting_bytes`].
+pub const MAX_WAITING_BYTES: usize = 128 * 1024 * 1024;
 /// How long a client can be idle before its connection can be closed to make room for another, in
 /// milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
@@ -119,6 +123,10 @@ pub struct ServerLimits {
     pub query: Limits,
     /// What a query answers if points that it needs can't be read.
     pub incomplete_answers: IncompleteAnswers,
+    /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
+    /// of requests over HTTP may take half as much together, and their points as much. Nova lowers it on machines
+    /// with little memory.
+    pub max_waiting_bytes: usize,
 }
 
 impl Default for ServerLimits {
@@ -132,6 +140,7 @@ impl Default for ServerLimits {
             max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
             incomplete_answers: IncompleteAnswers::default(),
+            max_waiting_bytes: MAX_WAITING_BYTES,
         }
     }
 }
@@ -300,9 +309,13 @@ pub async fn serve(
     };
     let main = show_addresses(plain.as_ref(), encrypted.as_ref(), http.as_ref(), &monitor)?;
     tokio::pin!(shutdown);
-    let shared = http
-        .as_ref()
-        .map(|http| http::Http::new(http.max_body_bytes, http.allow_any_host));
+    let shared = http.as_ref().map(|http| {
+        http::Http::new(
+            http.max_body_bytes,
+            http.allow_any_host,
+            limits.max_waiting_bytes,
+        )
+    });
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
     let slots = Slots::new(
@@ -472,6 +485,17 @@ struct Services {
     new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
+    /// Watches memory as long as there are services.
+    _pressure: Arc<Stopped>,
+}
+
+/// Stops a task once it is dropped.
+struct Stopped(task::JoinHandle<()>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Services {
@@ -488,19 +512,28 @@ impl Services {
             Arc::clone(monitor),
             Arc::clone(&new_series),
         );
+        let unsent = Arc::new(Unsent::new(limits.max_waiting_bytes));
         let queries = Queries::new(
             Arc::clone(engine),
             limits.concurrent_queries().number,
             limits.query,
             Arc::clone(monitor),
         )
+        .with_answers(Arc::clone(&unsent), limits.client_idle_timeout)
         .with_incomplete_answers(limits.incomplete_answers);
+        let watch = task::spawn(pressure::watch(pressure::Parts {
+            engine: Arc::clone(engine),
+            queries: queries.clone(),
+            unsent: Arc::clone(&unsent),
+            monitor: Arc::clone(monitor),
+        }));
         let services = Self {
             engine: Arc::clone(engine),
             queue,
             queries,
             monitor: Arc::clone(monitor),
-            unsent: Arc::default(),
+            _pressure: Arc::new(Stopped(watch)),
+            unsent,
             new_series,
             logins,
         };
