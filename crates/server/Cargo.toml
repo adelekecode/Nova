@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 [features]
 default = ["http"]
-# Writing and querying over HTTP.
-http = ["dep:hyper", "dep:serde", "dep:serde_json"]
+# Writing and querying over HTTP, and receiving data from Prometheus.
+http = ["dep:hyper", "dep:nova-prometheus", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +23,7 @@ getrandom.workspace = true
 hyper = { workspace = true, optional = true }
 nova-engine.workspace = true
 nova-metrics.workspace = true
+nova-prometheus = { workspace = true, optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true

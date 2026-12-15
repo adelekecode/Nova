@@ -1,6 +1,9 @@
 //! Writing and querying over HTTP, as clients see it.
 #![cfg(feature = "http")]
 
+#[path = "http/prometheus.rs"]
+mod prometheus;
+
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};

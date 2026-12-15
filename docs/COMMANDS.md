@@ -312,6 +312,7 @@ identifier that a client can match on without parsing the human-readable message
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
+| `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |

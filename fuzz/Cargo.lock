@@ -511,6 +511,7 @@ dependencies = [
  "hyper",
  "nova-engine",
  "nova-metrics",
+ "nova-prometheus",
  "nova-protocol",
  "nova-query",
  "nova-types",

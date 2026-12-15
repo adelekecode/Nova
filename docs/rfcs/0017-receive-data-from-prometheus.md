@@ -1,6 +1,6 @@
 # RFC 0017: Receive data from Prometheus
 
-- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026, and implemented. [How to use it](../PROMETHEUS.md). The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 9 (issue N-28)
 
 ## Problem
@@ -206,9 +206,9 @@ of the log, no sample is too large for it.
 **A refused series is left out, and everything else in the request is stored.** The answer is then `400`:
 
 ```text
-Nova stored 1996 of 2000 samples, and refused 4 in 2 series. Labels: 1 series has more than 256, such as
-kube_pod_labels. Names of metrics: 1 series has one with characters that Nova doesn't allow, such as
-"http requests". See https://…
+SERIES_REFUSED: Nova stored 1996 of 2000 samples. Refused: 2 samples in 1 series, such as kube_pod_labels (more than
+256 labels); 2 samples in 1 series, such as "http requests" (a metric without a name, or with one that has other
+characters than letters, digits, and _ . - :). See https://…
 ```
 
 - Why `400`, if most was stored? The specification requires it, and it is the only way for Prometheus to notice. It
@@ -408,8 +408,8 @@ ordinary NaN values, so sums over them are NaN.
 
 - One more value of `command` in the existing metrics: `prometheus_write`.
 - **New:** `nova_prometheus_samples_total`, with `result` as `stored` or `refused`, and `nova_prometheus_refused_total`,
-  with `reason` as one of `labels`, `too_long`, `label_name`, `metric_name`, `series_limit`, `histogram`, `exemplar`, and
-  `malformed`. The list is fixed, and names of series are never labels.
+  with `reason` as one of `labels`, `too_long`, `label_name`, `label_value`, `metric_name`, `series_limit`, `histogram`,
+  `exemplar`, and `malformed`. The list is fixed, and names of series are never labels.
 - `/status` shows the time of the last request from Prometheus, and how many samples were refused.
 - The guide names the metrics on the other side: `prometheus_remote_storage_samples_failed_total` for what was dropped,
   `…_samples_pending`, and the difference between `…_queue_highest_timestamp_seconds` and
