@@ -743,6 +743,7 @@ name = "nova-wal"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "getrandom",
  "nova-types",
  "proptest",
  "tempfile",

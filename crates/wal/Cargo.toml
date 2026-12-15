@@ -13,6 +13,7 @@ watch-sync = []
 
 [dependencies]
 crc32fast.workspace = true
+getrandom.workspace = true
 nova-types.workspace = true
 thiserror.workspace = true
 

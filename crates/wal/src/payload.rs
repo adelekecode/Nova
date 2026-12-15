@@ -3,7 +3,7 @@
 
 use nova_types::{LabelSet, MetricName, Point, SeriesKey};
 
-use crate::{WalError, WalRecord};
+use crate::{WalError, WalRecord, format::START_MARKER};
 
 // A payload that starts with a marker holds a batch. Any other payload is a single point and
 // starts with the length of its metric name, which is far lower than the markers. Every value with
@@ -11,10 +11,13 @@ use crate::{WalError, WalRecord};
 const MARKER: u8 = 0xFF;
 const BATCH_MARKER: [u8; 2] = [0xFF, MARKER];
 const LABELED_BATCH_MARKER: [u8; 2] = [0xFE, MARKER];
+/// Only in salted logs: a batch with lengths of two bytes for labels.
+const LONG_BATCH_MARKER: [u8; 2] = [0xFC, MARKER];
 /// The whole payload of a log whose contents moved elsewhere.
 pub const MOVED_MARKER: [u8; 2] = [0xFD, MARKER];
 
 const ENDS_EARLY: WalError = WalError::Corrupt("payload too short");
+const MISPLACED_MARKER: WalError = WalError::Corrupt("a marker where Nova never writes it");
 
 /// Encodes one point.
 pub fn encode_point(series: &SeriesKey, point: &Point) -> Result<Vec<u8>, WalError> {
@@ -90,21 +93,33 @@ fn short_len(len: usize) -> Result<u8, WalError> {
     u8::try_from(len).map_err(|_| WalError::Corrupt("label too long"))
 }
 
-/// Decodes a whole payload.
+/// How a payload stores the labels of a series.
+#[derive(Clone, Copy)]
+enum Labels {
+    /// No series has any.
+    None,
+    /// Their number and each length take one byte.
+    Short,
+    /// Their number and each length take two bytes.
+    Long,
+}
+
+/// Decodes a whole payload of a salted log, or one that was just encoded.
 pub fn decode(payload: &[u8]) -> Result<Vec<WalRecord>, WalError> {
     let mut rest = payload;
-    let records = if let Some(batch) = payload.strip_prefix(&BATCH_MARKER) {
-        rest = batch;
-        decode_batch(&mut rest, false)?
-    } else if let Some(batch) = payload.strip_prefix(&LABELED_BATCH_MARKER) {
-        rest = batch;
-        decode_batch(&mut rest, true)?
-    } else if payload == MOVED_MARKER {
-        return Err(WalError::Moved);
-    } else if payload.get(1) == Some(&MARKER) {
-        return Err(WalError::UnsupportedRecord);
-    } else {
-        vec![decode_record(&mut rest, false)?]
+    let records = match payload.split_first_chunk::<2>() {
+        Some((marker @ &[_, MARKER], batch)) => {
+            let labels = match *marker {
+                BATCH_MARKER => Labels::None,
+                LABELED_BATCH_MARKER => Labels::Short,
+                LONG_BATCH_MARKER => Labels::Long,
+                MOVED_MARKER | START_MARKER => return Err(MISPLACED_MARKER),
+                _ => return Err(WalError::UnsupportedRecord),
+            };
+            rest = batch;
+            decode_batch(&mut rest, labels)?
+        }
+        _ => vec![decode_record(&mut rest, Labels::None)?],
     };
     if rest.is_empty() {
         Ok(records)
@@ -113,19 +128,54 @@ pub fn decode(payload: &[u8]) -> Result<Vec<WalRecord>, WalError> {
     }
 }
 
-fn decode_batch(rest: &mut &[u8], labeled: bool) -> Result<Vec<WalRecord>, WalError> {
-    let count = u16::from_le_bytes(take_array(rest)?);
-    (0..count).map(|_| decode_record(rest, labeled)).collect()
+/// Returns whether only a newer version can have written this payload at the beginning of a log.
+pub fn is_newer(payload: &[u8]) -> bool {
+    let known = [
+        BATCH_MARKER,
+        LABELED_BATCH_MARKER,
+        LONG_BATCH_MARKER,
+        MOVED_MARKER,
+        START_MARKER,
+    ];
+    payload
+        .first_chunk::<2>()
+        .is_some_and(|marker| marker[1] == MARKER && !known.contains(marker))
 }
 
-fn decode_record(rest: &mut &[u8], labeled: bool) -> Result<WalRecord, WalError> {
+/// Decodes a whole payload of a plain log. `is_first` is for the one at the beginning of the file.
+///
+/// Newer versions never add to such a log, so there are no unknown kinds of records in it. See [`is_newer`] for the
+/// first one.
+pub fn decode_plain(payload: &[u8], is_first: bool) -> Result<Vec<WalRecord>, WalError> {
+    match payload.split_first_chunk::<2>() {
+        // It replaces a whole log. Elsewhere, values happen to have the same bytes.
+        Some((&MOVED_MARKER, [])) if is_first => Err(WalError::Moved),
+        Some((marker @ &[_, MARKER], _))
+            if ![BATCH_MARKER, LABELED_BATCH_MARKER].contains(marker) =>
+        {
+            Err(MISPLACED_MARKER)
+        }
+        _ => decode(payload),
+    }
+}
+
+fn decode_batch(rest: &mut &[u8], labels: Labels) -> Result<Vec<WalRecord>, WalError> {
+    let count = u16::from_le_bytes(take_array(rest)?);
+    // This reserves no memory for a count that may be wrong.
+    (0..count).map(|_| decode_record(rest, labels)).collect()
+}
+
+fn decode_record(rest: &mut &[u8], labels: Labels) -> Result<WalRecord, WalError> {
     let metric_len = u16::from_le_bytes(take_array(rest)?);
     let metric = MetricName::new(take_text(rest, usize::from(metric_len))?)
         .map_err(|_| WalError::InvalidMetric)?;
-    let labels = if labeled {
-        decode_labels(rest)?
-    } else {
-        LabelSet::default()
+    let labels = match labels {
+        Labels::None => LabelSet::default(),
+        Labels::Short => decode_labels(rest, |rest| {
+            let [len] = take_array(rest)?;
+            Ok(u16::from(len))
+        })?,
+        Labels::Long => decode_labels(rest, |rest| Ok(u16::from_le_bytes(take_array(rest)?)))?,
     };
     let timestamp = i64::from_le_bytes(take_array(rest)?);
     let value = f64::from_bits(u64::from_le_bytes(take_array(rest)?));
@@ -135,10 +185,13 @@ fn decode_record(rest: &mut &[u8], labeled: bool) -> Result<WalRecord, WalError>
     })
 }
 
-fn decode_labels(rest: &mut &[u8]) -> Result<LabelSet, WalError> {
-    let [count] = take_array(rest)?;
+fn decode_labels(
+    rest: &mut &[u8],
+    take_len: fn(&mut &[u8]) -> Result<u16, WalError>,
+) -> Result<LabelSet, WalError> {
+    let count = take_len(rest)?;
     let mut text = || {
-        let [len] = take_array(rest)?;
+        let len = take_len(rest)?;
         take_text(rest, usize::from(len))
     };
     let labels = (0..count)

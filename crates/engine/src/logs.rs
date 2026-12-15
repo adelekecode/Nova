@@ -94,13 +94,12 @@ pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineErro
     let mut logs = Vec::with_capacity(live.len());
     for number in live.into_iter().rev() {
         let path = path(directory, number);
-        let len = fs::metadata(&path).map_err(WalError::from)?.len();
         let end = if later_are_empty {
             LogEnd::Open
         } else {
             LogEnd::Closed
         };
-        later_are_empty &= len == 0;
+        later_are_empty &= !Wal::has_frames(&path)?;
         logs.push(LiveLog { number, path, end });
     }
     logs.reverse();

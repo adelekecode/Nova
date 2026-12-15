@@ -1,5 +1,6 @@
 //! Nova's checksummed, append-only write-ahead log.
 
+mod format;
 mod frames;
 mod payload;
 mod repair;
@@ -15,20 +16,24 @@ use std::{
 use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
+use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
 pub use repair::{
-    DamagedRange, LogRepair, LogReport, UnknownRecord, UnknownRecords, inspect, repair,
+    DamagedRange, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart, UnknownRecords,
+    inspect, repair,
 };
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const HEADER_BYTES: usize = 12;
 const UNFINISHED_IN_CLOSED_LOG: WalError = WalError::Corrupt("unfinished frame in a closed log");
-/// Maximum WAL frame payload length, in bytes. A point of any valid series fits.
+const DAMAGED_START: WalError = WalError::Corrupt("damaged start of the log");
+/// Maximum length of the payload of a WAL frame that is written, in bytes. A point of any valid series fits.
 pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
     log: FrameLog<Arc<File>>,
+    format: Format,
 }
 
 /// Synchronizes a log while it takes more writes. See [`Wal::write_frames`].
@@ -67,6 +72,9 @@ pub enum LogEnd {
 }
 
 /// An encoded, checksummed unit of the log that is recovered completely or not at all.
+///
+/// This is how a plain log has it. A salted log has another header of the same size, which is only known once the log
+/// is.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalFrame(Vec<u8>);
 
@@ -121,9 +129,7 @@ impl WalFrame {
             .ok_or(WalError::BatchTooLarge)?;
 
         let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&MAGIC);
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        frame.extend_from_slice(&Format::Plain.header(payload_len, crc32fast::hash(payload)));
         frame.extend_from_slice(payload);
         Ok(Self(frame))
     }
@@ -148,6 +154,13 @@ pub enum WalError {
     /// repairing the log would lose the record.
     #[error("the log has records from a newer version of Nova; open it with that version")]
     UnsupportedRecord,
+    /// The start of the log is so damaged that it's unclear in which of two formats the rest is. [`repair`] only
+    /// assumes one if [`RepairOptions::unclear`] says so.
+    #[error("the start of the log is damaged, so its format can't be told")]
+    UnclearStart,
+    /// Both copies of what is needed to read the log are damaged.
+    #[error("the start of the log is damaged in both places, and nothing can be read without it")]
+    LostStart,
     /// The log only marks that its contents were moved. See [`Wal::mark_moved`].
     #[error("the contents of this log were moved to segments, which are missing")]
     Moved,
@@ -174,7 +187,7 @@ impl WalError {
         match self {
             Self::Io(error) if is_disk_full(error) => "DISK_FULL",
             Self::Io(_) => "IO",
-            Self::Corrupt(_) => "CORRUPT",
+            Self::Corrupt(_) | Self::UnclearStart | Self::LostStart => "CORRUPT",
             Self::BatchTooLarge => "BATCH_TOO_LARGE",
             Self::UnsupportedRecord => "UNSUPPORTED_RECORD",
             Self::Moved => "MISSING_SEGMENT",
@@ -190,11 +203,12 @@ impl WalError {
 }
 
 impl Wal {
-    /// Opens or creates a WAL file.
+    /// Opens or creates a WAL file. New writes are added in the format that it has.
     ///
     /// # Errors
     ///
-    /// Returns [`WalError::Io`] when the directory or file cannot be opened.
+    /// Returns [`WalError::Io`] when the directory or file cannot be opened, or isn't a regular file. Returns another
+    /// error when its start is damaged, or from a newer version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -205,8 +219,14 @@ impl Wal {
             .append(true)
             .read(true)
             .open(path)?;
+        if !file.metadata()?.is_file() {
+            let error = io::Error::new(io::ErrorKind::InvalidInput, "a log must be a regular file");
+            return Err(error.into());
+        }
+        let format = FrameReader::new(&file).begin()?;
         Ok(Self {
             log: FrameLog::new(Arc::new(file)),
+            format,
         })
     }
 
@@ -238,6 +258,22 @@ impl Wal {
         sync::file(&OpenOptions::new().append(true).open(path)?)?;
         sync::parent(path)?;
         Ok(())
+    }
+
+    /// Returns whether a WAL file can have writes, including an unfinished or a damaged one. It has none if it is empty,
+    /// or if it only has the intact start of a salted log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be read.
+    pub fn has_frames(path: impl AsRef<Path>) -> Result<bool, WalError> {
+        let mut reader = FrameReader::new(File::open(path)?);
+        let window = reader.window()?;
+        if window.is_empty() {
+            return Ok(false);
+        }
+        let is_salted = matches!(recognize(window), Start::Salted(_));
+        Ok(!is_salted || window.len() > START_BYTES)
     }
 
     /// Replaces a WAL file whose contents were stored elsewhere with a small marker.
@@ -335,7 +371,9 @@ impl Wal {
     ) -> Result<(), WalError> {
         let mut bytes = Vec::new();
         for frame in frames {
-            bytes.extend_from_slice(&frame.0);
+            let [len, checksum] = [4, 8].map(|position| format::field(&frame.0, position));
+            bytes.extend_from_slice(&self.format.header(len, checksum));
+            bytes.extend_from_slice(&frame.0[HEADER_BYTES..]);
         }
         if !bytes.is_empty() {
             self.log.append(&bytes, sync)?;
@@ -393,13 +431,14 @@ impl Wal {
         }
 
         let mut reader = FrameReader::new(File::open(path)?);
+        let format = reader.begin()?;
         loop {
             let offset = reader.offset();
             let window = reader.window()?;
             if window.is_empty() {
                 break;
             }
-            match parse(window, offset) {
+            match parse(format, window, offset, false) {
                 Frame::Complete { len, records } => {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
@@ -410,7 +449,7 @@ impl Wal {
                     break;
                 }
                 Frame::Unknown { .. } => return Err(WalError::UnsupportedRecord),
-                Frame::Damaged(error) => return Err(error),
+                Frame::Damaged { error, .. } => return Err(error),
             }
         }
 

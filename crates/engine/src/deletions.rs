@@ -545,8 +545,7 @@ impl Shared {
     fn start_log_for_deletion(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let path = logs::path(&self.directory, log.number);
         // The log can have writes that memory lacks, if it was replayed or if undoing a failed write failed.
-        let is_unused = self.read_memory().active().is_empty()
-            && fs::metadata(path).map_err(WalError::from)?.len() == 0;
+        let is_unused = self.read_memory().active().is_empty() && !Wal::has_frames(path)?;
         if is_unused {
             return Ok(());
         }

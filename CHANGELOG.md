@@ -195,8 +195,11 @@ Nova has not had a release yet.
   as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
-- `nova-server repair` also repairs logs that seem to have records from a newer version inside a damaged part. It lists
-  them, and only drops them with `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+- `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+- A repaired log has a new format. Each entry has a checksum over its header, so Nova always knows where it ends. Earlier
+  builds refuse to open such a log. If the start of a log is so damaged that its format is unclear, the repair changes
+  nothing, unless `--assume-log-format` says which one it is.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
   unreadable at the next startup.
 - A damaged length in the log is reported as damage. Before, it could cause that record and everything

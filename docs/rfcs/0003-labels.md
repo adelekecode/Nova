@@ -64,6 +64,43 @@ Writes without labels keep their earlier layout.
 
 The largest payload grows from 1 KiB to 16 KiB, so that a point of any valid series fits.
 
+### Salted logs
+
+*Added in December 2026.* Each entry has a checksum over its header, so Nova always knows where it ends. Nova reads logs of
+this kind, and `nova-server repair` writes them.
+
+Such a log begins with a start of 4,108 bytes. It is a frame as above with a payload of 4,096 bytes, so that earlier builds
+refuse to open the log:
+
+| Position | Size | Field |
+| ---: | ---: | --- |
+| 0 | 12 | Header of the frame. It is the same in every salted log |
+| 12 | 2 | `FB FF` |
+| 14 | 2 | Version of the format, 2 |
+| 16 | 4 | The salt, a random number that only this log has |
+| 20 | 4 | CRC-32 of the 8 bytes before |
+| 24 | 4,072 | Zeros |
+| 4,096 | 12 | The same 12 bytes as at 12, in case one of them is damaged |
+
+After that, each frame is:
+
+| Size | Field |
+| ---: | --- |
+| 4 | Length of the payload, from 1 to 32,768 |
+| 4 | CRC-32 of the payload |
+| 4 | CRC-32 of these 8 bytes, starting from the salt |
+| variable | Payload |
+
+The payload is the same as above, with one more kind. `FC FF` is a batch with labels, where the number of labels and all
+lengths take 2 bytes. `FB FF` and `FD FF` are damage in these frames.
+
+If a payload is damaged, a repair leaves out exactly this frame and goes on where it ends. So if bytes are missing in the
+middle of the file, which is rare, the write after them is lost too.
+
+If both copies of the salt are damaged, a repair changes nothing. If only the first one is
+damaged, the format is unclear, and a repair has to be told which one it is. The salt could be calculated from an intact header, but Nova
+doesn't do that yet.
+
 ## Limits
 
 Creating a series is refused beyond a limit on all series (1,000,000), on series of one metric (100,000),
@@ -81,7 +118,7 @@ was lowered since.
   **its `repair --apply` would remove the newer records**. It keeps the original log as a backup.
 - **Later versions** can add record kinds under the reserved values. This version and later ones report
   them as `UNSUPPORTED_RECORD`, and refuse to repair the log. Any change to the frame itself, including its
-  largest size, needs new magic bytes.
+  largest size, needs another version of the [start](#salted-logs).
 
 ## Failure modes
 

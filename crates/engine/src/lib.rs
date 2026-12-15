@@ -52,8 +52,9 @@ use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
-    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError, UnknownRecord, UnknownRecords,
+    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LogStart,
+    LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError,
+    UnclearStart, UnknownRecords,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -1655,7 +1656,7 @@ fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
 }
 
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that
-/// were replaced by segments are not included.
+/// were replaced by segments are not included. `unclear` says how to read a log whose format can't be told.
 ///
 /// # Errors
 ///
@@ -1663,19 +1664,19 @@ fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
 /// error if a log does not exist or cannot be read.
 pub fn inspect_logs(
     data_directory: impl AsRef<Path>,
+    unclear: UnclearStart,
 ) -> Result<Vec<(PathBuf, LogReport)>, EngineError> {
     let (logs, _lock) = lock_existing_logs(data_directory.as_ref())?;
     logs.into_iter()
         .map(|log| {
-            let report = nova_storage::inspect(&log.path, log.end)?;
+            let report = nova_storage::inspect(&log.path, log.end, unclear)?;
             Ok((log.path, report))
         })
         .collect()
 }
 
 /// Removes the damaged parts of a closed database's logs, keeping every intact write and a copy of
-/// each original log. Logs without damage are left alone. `unknown` says what happens to records that only a newer
-/// version can read.
+/// each original log. Logs without damage are left alone.
 ///
 /// # Errors
 ///
@@ -1683,12 +1684,12 @@ pub fn inspect_logs(
 /// error if a log does not exist or cannot be repaired. That original log is then still in place.
 pub fn repair_logs(
     data_directory: impl AsRef<Path>,
-    unknown: UnknownRecords,
+    options: RepairOptions,
 ) -> Result<Vec<(PathBuf, LogRepair)>, EngineError> {
     let (logs, _lock) = lock_existing_logs(data_directory.as_ref())?;
     logs.into_iter()
         .map(|log| {
-            let repair = nova_storage::repair(&log.path, log.end, unknown)?;
+            let repair = nova_storage::repair(&log.path, log.end, options)?;
             Ok((log.path, repair))
         })
         .collect()
@@ -1727,8 +1728,12 @@ fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
 mod tests {
     use std::{
         fs::{self, OpenOptions},
-        io::Write,
-        sync::mpsc,
+        io::{self, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -1738,8 +1743,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite,
-        UnknownRecords, inspect_logs, repair_logs,
+        Engine, EngineError, EngineLimits, IndexLimits, MemoryLimits, PreparedWrite, RepairOptions,
+        UnclearStart,
+        checkpoint::{Stage, tests::hook},
+        inspect_logs, repair_logs,
     };
 
     fn series(text: &str) -> SeriesKey {
@@ -1846,18 +1853,18 @@ mod tests {
     fn repair_requires_an_existing_database_that_is_not_open() {
         let directory = tempdir().unwrap();
         let missing = directory.path().join("missing");
-        assert!(repair_logs(&missing, UnknownRecords::Refuse).is_err());
-        assert!(inspect_logs(&missing).is_err());
+        assert!(repair_logs(&missing, RepairOptions::default()).is_err());
+        assert!(inspect_logs(&missing, UnclearStart::Refuse).is_err());
         assert!(!missing.exists());
 
         let engine = Engine::open(directory.path()).unwrap();
         assert!(matches!(
-            repair_logs(directory.path(), UnknownRecords::Refuse),
+            repair_logs(directory.path(), RepairOptions::default()),
             Err(EngineError::DataDirectoryLocked(_))
         ));
         drop(engine);
         assert!(
-            repair_logs(directory.path(), UnknownRecords::Refuse).unwrap()[0]
+            repair_logs(directory.path(), RepairOptions::default()).unwrap()[0]
                 .1
                 .backup
                 .is_none()
@@ -2129,18 +2136,22 @@ mod tests {
         assert!(engine.write(series("c"), &Point::new(200, 1.0)).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_commit_does_not_use_up_series_limits() {
         let directory = tempdir().unwrap();
-        let engine = Engine::open_with_limits(directory.path(), series_limit(1)).unwrap();
-        // This device accepts data but cannot be synchronized.
-        let failing = Wal::open("/dev/null").unwrap();
-        let working = std::mem::replace(&mut engine.shared.lock_log().wal, failing);
+        let is_failing = Arc::new(AtomicBool::new(true));
+        let failing = Arc::clone(&is_failing);
+        let hook = hook(move |stage| {
+            if stage == Stage::Append && failing.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), series_limit(1), hook).unwrap();
         assert!(engine.write(series("a"), &Point::new(100, 1.0)).is_err());
         assert_eq!((engine.metric_count(), engine.series_count()), (0, 0));
 
-        engine.shared.lock_log().wal = working;
+        is_failing.store(false, Ordering::Relaxed);
         engine.write(series("b"), &Point::new(100, 1.0)).unwrap();
         assert_eq!(engine.series_count(), 1);
     }

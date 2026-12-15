@@ -208,15 +208,27 @@ or was repaired, 2 if it found damage or records from a newer version and left t
 If a damaged write had replaced an earlier value, the earlier value becomes visible again.
 
 **Records from a newer version.** The check also lists records that only a newer version of Nova can read. `--apply` then
-changes no log and exits with 1. If a newer version has used this database, repair it with that one. Otherwise, such a
-record in a damaged part is usually a piece of a damaged write that only looks like a record. Read the list, which shows
-everything that would be dropped, and then leave these records out as well:
+changes no log and exits with 1. If a newer version has used this database, repair it with that one. To leave these
+records out as well, read the list first, which shows everything that would be dropped:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
 ```
 
 This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
+
+**A damaged start.** A log begins with what Nova needs to read the rest, twice. If one of the two is damaged, the repair loses
+nothing. If both are, nothing in this log can be read, and you need a backup.
+
+Logs of earlier versions have no such start. If the beginning is so damaged that it's unclear which kind of log it is,
+`--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+```
+
+For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
+but the original is kept in any case.
 
 ## Repairing damaged segments
 

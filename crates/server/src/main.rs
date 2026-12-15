@@ -11,8 +11,8 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, ensure};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine, LimitFile, UnknownRecords};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
 use nova_server::{
     HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options, check_exposure,
     check_http, is_reachable, load_config, print_banner, read_password, serve, serve_status,
@@ -55,6 +55,10 @@ enum Command {
         /// --apply.
         #[arg(long)]
         drop_unknown_records: bool,
+        /// Read logs whose start is so damaged that their format is unclear as logs of this format. If it's the wrong
+        /// one, the result is wrong. Look at it first, without --apply.
+        #[arg(long, value_name = "FORMAT")]
+        assume_log_format: Option<LogFormat>,
         /// Only give up a lost file with limits that clients set, so that the server starts without it.
         ///
         /// With --apply, this puts an empty file in its place. Points are deleted that the limits in the lost file
@@ -64,7 +68,7 @@ enum Command {
             long,
             value_name = "FILE",
             value_enum,
-            conflicts_with = "drop_unknown_records"
+            conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
         )]
         without: Option<LostFile>,
     },
@@ -80,7 +84,7 @@ enum Command {
 }
 
 /// A file that the server can do without, if somebody decides so.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
     /// Limits set with RETENTION SET.
@@ -96,6 +100,14 @@ impl From<LostFile> for LimitFile {
             LostFile::Descriptions => Self::Descriptions,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogFormat {
+    /// The one that earlier versions of Nova wrote, without a start.
+    Earlier,
+    /// The one with a start.
+    Current,
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -132,18 +144,26 @@ async fn execute(
         Some(Command::Repair {
             apply,
             drop_unknown_records,
+            assume_log_format,
             without,
         }) => {
             let (directory, retention) = (&config.data_dir, config.engine.retention);
             if let Some(file) = without {
                 return repair_command::run_without(directory, retention, file.into(), apply);
             }
-            let unknown = if drop_unknown_records {
-                UnknownRecords::Drop
-            } else {
-                UnknownRecords::Refuse
+            let options = RepairOptions {
+                unknown: if drop_unknown_records {
+                    UnknownRecords::Drop
+                } else {
+                    UnknownRecords::Refuse
+                },
+                unclear: match assume_log_format {
+                    Some(LogFormat::Earlier) => UnclearStart::AssumeEarlierFormat,
+                    Some(LogFormat::Current) => UnclearStart::AssumeCurrentFormat,
+                    None => UnclearStart::Refuse,
+                },
             };
-            return repair_command::run(directory, retention, apply, unknown);
+            return repair_command::run(directory, retention, apply, options);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);

@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, fs, ops::Range, path::Path};
 use nova_types::{
     LabelSet, MAX_LABEL_VALUE_BYTES, MAX_METRIC_NAME_BYTES, MetricName, Point, SeriesKey,
 };
-use nova_wal::{LogEnd, UnknownRecords, Wal, WalError, WalFrame, WalRecord, inspect, repair};
+use nova_wal::{
+    LogEnd, RepairOptions, UnclearStart, Wal, WalError, WalFrame, WalRecord, inspect, repair,
+};
 use proptest::{
     collection::{btree_map, vec},
     prelude::*,
@@ -59,11 +61,26 @@ fn frame(records: &[WalRecord]) -> WalFrame {
     }
 }
 
-/// Writes a log with one frame for each write, and returns where in the file each of them is.
+/// Creates a log of either format without writes, and returns its length. The bytes are from RFC 0003.
+fn create_log(path: &Path, salt: Option<u32>) -> usize {
+    let mut log = Vec::<u8>::new();
+    if let Some(salt) = salt {
+        let mut copy = [&[0xFB, 0xFF, 2, 0][..], &salt.to_le_bytes()].concat();
+        copy.extend(crc32fast::hash(&copy).to_le_bytes());
+        let payload = [&copy[..], &[0; 4072], &copy].concat();
+        log.extend(b"NVW1\0\x10\0\0");
+        log.extend(crc32fast::hash(&payload).to_le_bytes());
+        log.extend(payload);
+    }
+    fs::write(path, &log).unwrap();
+    log.len()
+}
+
+/// Adds one frame for each write to a log, and returns where in the file each of them is.
 fn write_log(path: &Path, writes: &[Vec<WalRecord>]) -> Vec<Range<usize>> {
+    let mut end = usize::try_from(fs::metadata(path).unwrap().len()).unwrap();
     let frames: Vec<_> = writes.iter().map(|records| frame(records)).collect();
     Wal::open(path).unwrap().append_frames(&frames).unwrap();
-    let mut end = 0;
     let ranges = frames.iter().map(|frame| {
         let start = end;
         end += frame.size();
@@ -93,20 +110,21 @@ proptest! {
 
     #[test]
     fn writes_are_replayed_exactly_and_in_order(
+        salt in any::<Option<u32>>(),
         appends in vec(vec(write(), 0..4), 1..5),
     ) {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
-        let mut len = 0;
+        let mut len = create_log(&path, salt);
         for writes in &appends {
             // Opening the log again each time must not disturb what is already there.
-            len += write_log(&path, writes).last().map_or(0, |range| range.end);
+            len = write_log(&path, writes).last().map_or(len, |range| range.end);
         }
 
         let writes = appends.concat();
         for end in [LogEnd::Open, LogEnd::Closed] {
             prop_assert_eq!(exact(&replay(&path, end).unwrap()), exact(writes.iter().flatten()));
-            let report = inspect(&path, end).unwrap();
+            let report = inspect(&path, end, UnclearStart::Refuse).unwrap();
             prop_assert_eq!(report.len, len as u64);
             prop_assert_eq!(report.writes, writes.len() as u64);
             prop_assert_eq!(report.points, writes.concat().len() as u64);
@@ -117,16 +135,20 @@ proptest! {
 
     #[test]
     fn an_interrupted_append_loses_only_unfinished_writes(
+        salt in any::<Option<u32>>(),
         writes in vec(write(), 1..6),
         cut in any::<Index>(),
         later in write(),
     ) {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
+        let start = create_log(&path, salt);
         let ranges = write_log(&path, &writes);
-        let cut = cut.index(ranges[ranges.len() - 1].end + 1);
+        let cut = start + cut.index(ranges[ranges.len() - 1].end - start + 1);
         let complete = ranges.iter().filter(|range| range.end <= cut).count();
-        let complete_len = ranges[..complete].last().map_or(0, |range| range.end);
+        let complete_len = ranges[..complete].last().map_or(start, |range| range.end);
+        // Nova doesn't guess what a longer log is if it only has a part of one write.
+        prop_assume!(salt.is_some() || complete > 0 || cut < 4108);
         let log = fs::read(&path).unwrap()[..cut].to_vec();
         fs::write(&path, &log).unwrap();
 
@@ -135,7 +157,7 @@ proptest! {
         prop_assert_eq!(closed.is_ok(), cut == complete_len);
         prop_assert_eq!(&fs::read(&path).unwrap(), &log);
 
-        let unfinished = inspect(&path, LogEnd::Open).unwrap().unfinished;
+        let unfinished = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap().unfinished;
         let expected = (cut > complete_len).then_some(complete_len as u64..cut as u64);
         prop_assert_eq!(unfinished, expected);
         let mut expected = exact(writes[..complete].iter().flatten());
@@ -149,11 +171,13 @@ proptest! {
 
     #[test]
     fn repair_loses_only_the_writes_that_are_damaged(
+        salt in any::<Option<u32>>(),
         writes in vec(write(), 1..8),
         damage in vec((any::<Index>(), any::<Index>(), 1_u8..), 1..4),
     ) {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
+        create_log(&path, salt);
         let ranges = write_log(&path, &writes);
         let mut log = fs::read(&path).unwrap();
         // One changed byte per write is always noticed. More could cancel each other out.
@@ -169,7 +193,12 @@ proptest! {
         prop_assert!(replay(&path, LogEnd::Open).unwrap_err().is_damage());
         prop_assert_eq!(&fs::read(&path).unwrap(), &log);
 
-        let repaired = repair(&path, LogEnd::Open, UnknownRecords::Refuse).unwrap();
+        // In a rare case, the damage makes the first write look like a start.
+        let options = RepairOptions {
+            unclear: UnclearStart::AssumeEarlierFormat,
+            ..RepairOptions::default()
+        };
+        let repaired = repair(&path, LogEnd::Open, options).unwrap();
         prop_assert_eq!(&fs::read(repaired.backup.unwrap()).unwrap(), &log);
         // Damaged writes that follow each other are reported as one range.
         let mut expected: Vec<Range<u64>> = Vec::new();

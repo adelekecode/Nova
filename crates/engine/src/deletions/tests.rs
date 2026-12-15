@@ -26,7 +26,7 @@ use super::{
     MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
 };
 use crate::{
-    Description, Engine, EngineError, EngineOptions, PreparedWrite, UnknownRecords,
+    Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
         tests::{copy_at_one_moment, damage_block},
@@ -1380,7 +1380,7 @@ fn deletions_survive_the_repair_of_a_log() {
     let path = logs::path(directory.path(), 0);
     let log = fs::read(&path).unwrap();
     fs::write(&path, &log[..log.len() - 1]).unwrap();
-    repair_logs(directory.path(), UnknownRecords::Refuse).unwrap();
+    repair_logs(directory.path(), RepairOptions::default()).unwrap();
     let engine = setup.open(directory.path());
     assert_eq!(read(&engine, "cpu"), [2]);
 }
