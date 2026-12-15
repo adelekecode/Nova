@@ -12,7 +12,8 @@ use nova_wal::sync;
 use crate::{
     BackupEntry, BackupFile, RequiredFiles, Segment, SegmentMerge, SegmentWriter, StorageError,
     backup::SEGMENTS_DIRECTORY,
-    files::UnpublishedFile,
+    copies,
+    files::{self, UnpublishedFile},
     manifest::{self, Manifest},
     segment_number, store,
 };
@@ -80,7 +81,7 @@ impl RestoreWriter {
         self.manifest.first_log
     }
 
-    /// Copies a file as it is, but not the manifest.
+    /// Copies a file as it is, but not the manifest. A small file gets its second copy as well.
     ///
     /// # Errors
     ///
@@ -115,6 +116,10 @@ impl RestoreWriter {
         output.publish()?;
         if let BackupFile::Segment(number) = entry.file {
             self.segments.push(number);
+        } else {
+            // A backup has one copy of each small file, and a database two.
+            let copied = entry.file.path(&self.directory);
+            files::copy(&copied, &copies::second(&copied))?;
         }
         Ok(())
     }

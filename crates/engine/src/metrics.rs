@@ -24,6 +24,8 @@ pub struct EngineMetrics {
     pub log_sync_seconds: Durations,
     /// Failed attempts to synchronize writes that were acknowledged before.
     pub log_sync_failures: Counter,
+    /// Copies of small files, such as the manifest, that were missing, damaged, or older at a start.
+    pub copies_healed: Counter,
     /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
     pub log_bytes_cut: Counter,
     /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.

@@ -78,8 +78,10 @@ proptest! {
             *byte ^= mask;
         }
         prop_assume!(changed != intact);
+        // The same damage in both copies.
         for damaged in [intact[..cut.index(intact.len())].to_vec(), changed] {
             fs::write(&path, &damaged).unwrap();
+            fs::write(directory.path().join("DESCRIPTIONS.2"), &damaged).unwrap();
             let is_intact = |range: Range<usize>| {
                 damaged.get(range.clone()) == Some(&intact[range])
             };

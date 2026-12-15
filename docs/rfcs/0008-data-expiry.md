@@ -116,7 +116,8 @@ The file `RULES` in the data directory, with numbers in little-endian order:
 | Each rule | The limit in milliseconds as a `u64`, where 0 means forever. The length of the selector as a `u32`, and its text |
 | End | CRC-32 of all rules as a `u32` |
 
-Every change writes a new file and swaps it in. Without the file, there are no rules. If it is damaged, the server
+Every change writes a new file and swaps it in, and then does the same for its
+[second copy](0001-segment-storage.md#second-copies) `RULES.2`. Without the file, there are no rules. If both copies are damaged, the server
 doesn't start, because guessing a rule could delete data. A file that is missing can't be noticed, so a backup has to
 include it.
 
