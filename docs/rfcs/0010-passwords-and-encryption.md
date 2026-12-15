@@ -1,7 +1,7 @@
 # RFC 0010: Passwords and encryption
 
-- Status: part 1 is implemented. Part 2 was accepted on 14 December 2026. Its encryption is implemented, and the rest
-  isn't yet. The [decisions](#decisions) were made by the owner
+- Status: implemented, except for `nova-cli --tls`, which would trust the certificates that the system trusts. Part 2
+  was accepted on 14 December 2026. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 10 (issue N-18)
 
 ## Problem
@@ -252,7 +252,7 @@ set up the server, and can't be changed through a stolen login.
 | Right | Commands |
 | --- | --- |
 | Any | `PING`, `AUTH`, `HELLO`, `CLIENT SETINFO`, `SELECT 0`, `RESET`, `QUIT` |
-| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, `RETENTION` without arguments, `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.MRANGE` |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `INFO`, `RETENTION` without arguments, `LIST`, `TOP`, `MEMORY`, `TS.GET`, `TS.MGET`, `TS.RANGE`, `TS.MRANGE` |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, `TS.CREATE` |
 | `admin` | `RETENTION SET`, `RETENTION REMOVE`, `DELETE` |
 

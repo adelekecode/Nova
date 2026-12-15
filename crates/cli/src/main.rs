@@ -134,7 +134,9 @@ async fn main() -> anyhow::Result<ExitCode> {
 fn access(arguments: &Arguments) -> anyhow::Result<Access> {
     Ok(Access {
         address: arguments.server_address(),
+        user: arguments.user.clone(),
         login: Login::find(
+            arguments.user.as_deref(),
             arguments.password_file.as_deref(),
             env::var(PASSWORD_VARIABLE),
         )?,

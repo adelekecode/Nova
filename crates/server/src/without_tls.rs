@@ -9,7 +9,7 @@ use std::path::Path;
 
 use tokio::{net::TcpStream, sync::watch};
 
-use crate::{Services, slots::Slot};
+use crate::{Language, Services, slots::Slot};
 
 /// The certificate of the server with its key, which doesn't exist without encryption.
 #[derive(Clone, Debug)]
@@ -28,6 +28,11 @@ impl Certificate {
         )
     }
 
+    /// Never does anything.
+    pub const fn replace(&self, _other: &Self) {
+        match *self {}
+    }
+
     /// Never has anything to say.
     #[must_use]
     pub const fn problem(&self) -> Option<String> {
@@ -44,10 +49,18 @@ impl Certificate {
 pub async fn accept(
     _stream: TcpStream,
     certificate: &Certificate,
-    _is_http: bool,
+    _language: Language,
     _services: &Services,
     _slot: &Slot,
     _shutdown: watch::Receiver<bool>,
 ) -> Option<TcpStream> {
+    match *certificate {}
+}
+
+pub async fn shake_hands(
+    _stream: TcpStream,
+    certificate: &Certificate,
+    _language: Language,
+) -> std::io::Result<Option<TcpStream>> {
     match *certificate {}
 }

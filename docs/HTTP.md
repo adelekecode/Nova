@@ -110,7 +110,7 @@ An error has this body, with one of the [codes](COMMANDS.md) that all clients ge
 | --- | --- |
 | 400 | The request is malformed. Sending it again doesn't help |
 | 401 | The password is missing or wrong |
-| 403 | A [web page](#web-pages) sent the request |
+| 403 | The user doesn't have the [right](OPERATIONS.md#users) `write` or `read`, or a [web page](#web-pages) sent the request |
 | 404, 405 | The path or the method doesn't exist |
 | 408 | The request took too long to arrive |
 | 413 | The body or the text of the query is too long |
@@ -125,7 +125,8 @@ If a request isn't HTTP at all or has headers that are too long, the answer has 
 ## Passwords
 
 If the server has a [password](OPERATIONS.md#passwords), every request needs it, except those for `/health` and
-`/ready`. The user is `default` or empty. Don't write the password into the command, where other users of the machine
+`/ready`. The user is `default` or empty, or one of those in [`users_file`](OPERATIONS.md#users): writing
+needs the right `write`, and queries need `read`. Don't write the password into the command, where other users of the machine
 can see it. Put it into a file that only you can read:
 
 ```text

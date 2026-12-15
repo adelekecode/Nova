@@ -1,5 +1,6 @@
 //! TCP server runtime for Nova.
 
+mod basic;
 mod commands;
 mod concurrency;
 mod config;
@@ -18,6 +19,7 @@ mod pressure;
 mod problems;
 mod queries;
 mod redis;
+mod reload;
 mod slots;
 mod status;
 mod timeseries;
@@ -26,6 +28,7 @@ mod tls;
 #[cfg(not(feature = "tls"))]
 #[path = "without_tls.rs"]
 mod tls;
+mod users;
 mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -34,6 +37,7 @@ use anyhow::Context;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
+pub use logins::Access;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
 use monitor::ShownAddresses;
@@ -42,8 +46,9 @@ use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
 use queries::Queries;
+pub use reload::Files;
 use slots::{Slot, Slots};
-pub use status::serve_status;
+pub use status::{StatusAddress, serve_status};
 pub use tls::Certificate;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -53,6 +58,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{info, warn};
+pub use users::{Right, Users, describe_user};
 use writer::WriteQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -268,10 +274,11 @@ pub async fn serve_monitored(
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    serve(listener.into(), engine, limits, password, monitor, shutdown).await
+    let access = Access::new(&Users::new(password))?;
+    serve(listener.into(), engine, limits, access, monitor, shutdown).await
 }
 
-/// Does the same as [`serve_monitored`], and also accepts connections at all addresses that are given.
+/// Does the same as [`serve_monitored`], but with several users, and at all addresses that are given.
 ///
 /// # Errors
 ///
@@ -281,7 +288,7 @@ pub async fn serve(
     addresses: Addresses,
     engine: SharedEngine,
     limits: ServerLimits,
-    password: Option<&Password>,
+    Access(logins): Access,
     monitor: Arc<Monitor>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -307,15 +314,13 @@ pub async fn serve(
     });
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let logins = password.map(Logins::new).transpose()?.map(Arc::new);
     let slots = Slots::new(
         limits.max_connections,
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let needs_login = logins.is_some();
-    let (services, write_task) = Services::start(&engine, limits, logins, &monitor);
-    monitor.start(&engine, limits, needs_login);
+    let (services, write_task) = Services::start(&engine, limits, logins.clone(), &monitor);
+    monitor.start(&engine, limits, logins);
     // Programs wait for this line, and then expect an answer, also from the status address.
     info!(address = %main, "Nova is ready");
 
@@ -338,6 +343,7 @@ pub async fn serve(
                     continue;
                 };
                 let certificate = door.certificate.cloned();
+                let language = if door.is_http { Language::Http } else { Language::Nova };
                 let shared = shared.clone().filter(|_| door.is_http);
                 let services = services.clone();
                 let stop = shutdown_receiver.clone();
@@ -350,7 +356,7 @@ pub async fn serve(
                     let accept = tls::accept(
                         stream,
                         &certificate,
-                        http.is_some(),
+                        language,
                         &services,
                         &slot,
                         stop.clone(),
@@ -551,6 +557,16 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
 #[doc(hidden)]
 pub fn fuzz_http(text: &str) {
     http::read_everything(text);
+}
+
+/// What clients speak at one of the addresses.
+#[derive(Clone, Copy)]
+enum Language {
+    /// Nova's own protocol, or that of Redis.
+    Nova,
+    Http,
+    /// HTTP too, but at the address that only tells how the server is.
+    Status,
 }
 
 /// One of the addresses, and what connections to it have to be like.

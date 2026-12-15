@@ -25,6 +25,10 @@ pub const OFF: &str = "off";
 
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a setting of its own"
+)]
 pub struct ServerConfig {
     /// Address on which Nova accepts TCP connections that aren't encrypted, or [`OFF`].
     pub listen: String,
@@ -38,6 +42,8 @@ pub struct ServerConfig {
     pub http_max_body_bytes: usize,
     /// A file that contains the password which clients need. See [`read_password`](crate::read_password).
     pub password_file: Option<PathBuf>,
+    /// A file with users that have passwords and rights of their own. See [`Users`](crate::Users).
+    pub users_file: Option<PathBuf>,
     /// Whether other machines can connect although there is no password. See [`check_exposure`](crate::check_exposure).
     pub allow_without_password: bool,
     /// Address on which Nova accepts encrypted connections, if any.
@@ -48,6 +54,10 @@ pub struct ServerConfig {
     pub tls_key_file: Option<PathBuf>,
     /// Whether connections over HTTP have to be encrypted.
     pub http_tls: bool,
+    /// Whether connections to the status address have to be encrypted.
+    pub status_tls: bool,
+    /// Whether everyone may read everything at the status address although there is a password.
+    pub status_allow_without_password: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -68,11 +78,14 @@ impl Default for ServerConfig {
             http_listen: None,
             http_max_body_bytes: 4 * 1024 * 1024,
             password_file: None,
+            users_file: None,
             allow_without_password: false,
             tls_listen: None,
             tls_cert_file: None,
             tls_key_file: None,
             http_tls: false,
+            status_tls: false,
+            status_allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
@@ -99,7 +112,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "status_listen",
             "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
-             default. Anyone who can reach it can read them",
+             default. If there is a password and other machines can reach it, the last two need a user with the \
+             right to read",
             |config| &mut config.status_listen,
         ),
         setting(
@@ -120,6 +134,12 @@ fn settings() -> Vec<Setting> {
              this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, \
              since other users of the machine can see those",
             |config| &mut config.password_file,
+        ),
+        setting(
+            "users_file",
+            "File with users that have passwords of their own, and each of the rights read, write, and admin only if \
+             they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there",
+            |config| &mut config.users_file,
         ),
         setting(
             "allow_without_password",
@@ -146,6 +166,17 @@ fn settings() -> Vec<Setting> {
             "http_tls",
             "Only accept encrypted connections on the address in http_listen, with the same certificate",
             |config| &mut config.http_tls,
+        ),
+        setting(
+            "status_tls",
+            "Only accept encrypted connections on the address in status_listen, with the same certificate",
+            |config| &mut config.status_tls,
+        ),
+        setting(
+            "status_allow_without_password",
+            "Let everyone who can connect to the address in status_listen read /metrics and /status, although there is \
+             a password",
+            |config| &mut config.status_allow_without_password,
         ),
         setting(
             "durability",
@@ -302,9 +333,10 @@ fn settings() -> Vec<Setting> {
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
-const OTHER_VARIABLES: [&str; 7] = [
+const OTHER_VARIABLES: [&str; 8] = [
     "NOVA_CONFIG",
     PASSWORD_VARIABLE,
+    "NOVA_USER",
     "NOVA_ADDRESS",
     "NOVA_TLS_CA",
     "NOVA_HOST",
@@ -952,7 +984,10 @@ fn is_password(line: &str) -> bool {
     line.split_once('=').is_some_and(|(key, _)| {
         let key = key.trim().trim_matches(['"', '\'']);
         key.to_ascii_lowercase().contains("password")
-            && !matches!(key, "password_file" | "allow_without_password")
+            && !matches!(
+                key,
+                "password_file" | "allow_without_password" | "status_allow_without_password"
+            )
     })
 }
 

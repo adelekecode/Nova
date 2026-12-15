@@ -33,6 +33,9 @@ pub struct Arguments {
     /// Nova server port.
     #[arg(short = 'p', long, default_value_t = DEFAULT_PORT, env = "NOVA_PORT")]
     pub port: u16,
+    /// The user to log in as, if the server has several.
+    #[arg(long, value_name = "NAME", env = "NOVA_USER", value_parser = user_name)]
+    pub user: Option<String>,
     /// File that contains the password, if the server has one. It can also be in the environment variable
     /// `NOVA_PASSWORD`, but not in an option, since other users could see it there.
     // The help doesn't show the value, because it could be the password by mistake.
@@ -114,6 +117,16 @@ impl Arguments {
     }
 }
 
+/// Accepts what the server accepts as a name. Anything else could be a part of another command.
+fn user_name(name: &str) -> Result<String, &'static str> {
+    let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
+    if (1..=64).contains(&name.len()) && name.bytes().all(is_allowed) {
+        Ok(name.to_owned())
+    } else {
+        Err("the name of a user has 1 to 64 letters, digits, `_`, `-`, or `.`")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Arguments, Format};
@@ -126,6 +139,7 @@ mod tests {
             address: None,
             host: "localhost".to_owned(),
             port: 9999,
+            user: None,
             password_file: None,
             tls: false,
             tls_ca: None,
@@ -150,6 +164,7 @@ mod tests {
             address: Some("10.0.0.1:7000".to_owned()),
             host: "localhost".to_owned(),
             port: 9999,
+            user: None,
             password_file: None,
             tls: false,
             tls_ca: None,
