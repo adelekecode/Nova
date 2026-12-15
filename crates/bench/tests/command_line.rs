@@ -274,7 +274,7 @@ fn redis_clients_read_many_points_at_once() {
                 "--clients=1",
                 "--seconds=1",
                 "--warmup-seconds=0",
-                "--durability=unsafe",
+                "--durability=fast",
                 &format!("--command={command}"),
                 "--json=result.json",
             ],
