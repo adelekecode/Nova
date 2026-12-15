@@ -11,6 +11,8 @@ use crate::layout::{
 
 const FIRST: &str = "00000000000000000001.seg";
 const SECOND: &str = "00000000000000000002.seg";
+const FIRST_INDEX: &str = "00000000000000000001.index";
+const SECOND_INDEX: &str = "00000000000000000002.index";
 
 fn one_point(value: f64) -> Vec<Series> {
     vec![(key("cpu.usage", &[]), vec![points(&[(1, value)])])]
@@ -289,7 +291,11 @@ fn a_file_stays_for_as_long_as_something_needs_it() {
     assert_holds(&reopened, &one_point(1.0));
     drop(file);
     assert_holds(&reopened, &one_point(1.0));
-    assert_eq!(names(directory.path()), [FIRST, SECOND, "MANIFEST"]);
+    // Each segment has a copy of its index next to it, which goes with the segment.
+    assert_eq!(
+        names(directory.path()),
+        [FIRST_INDEX, FIRST, SECOND_INDEX, SECOND, "MANIFEST"]
+    );
     drop(reopened);
-    assert_eq!(names(directory.path()), [SECOND, "MANIFEST"]);
+    assert_eq!(names(directory.path()), [SECOND_INDEX, SECOND, "MANIFEST"]);
 }
