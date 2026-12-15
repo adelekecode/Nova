@@ -3,8 +3,12 @@
 //! Synchronizing the log costs about the same however much it covers. Writes that arrive while one
 //! synchronization is running therefore wait in a queue and are all committed by the next. The
 //! writer never waits for more writes to arrive, so grouping adds no delay of its own: a write
-//! waits for at most the group in progress and then its own, unless the queue holds more than one
-//! full group.
+//! waits for at most the group in progress and then its own.
+//!
+//! A group takes everything that waits, however many writes that is. Only memory bounds it: each write reserves
+//! the memory that it takes until it is stored (see [`MAX_QUEUED_UNITS`]), and its part of the log is never larger.
+//! A limit on the number of writes would instead let the synchronizations decide how many writes there can be in a
+//! second: with 1,024 writes a group and 5 ms a synchronization, about 200,000 however many clients wait.
 //!
 //! With [`Durability::Always`], every write is a group of its own.
 //!
@@ -21,12 +25,9 @@ use tokio::{
 
 use crate::{Monitor, SharedEngine};
 
-/// Most writes committed together. Each takes at most about 32 KiB in the log, so this also bounds
-/// the log space one group uses. Connections wait for queue space beyond it.
-const MAX_GROUP_WRITES: usize = 1024;
-
 /// Most memory that the writes in the queue and those being stored take, in units of [`MEMORY_UNIT`] bytes.
-/// Connections wait for it. Ordinary writes need far less, even if the queue is full.
+/// Connections wait for it. This also bounds how many messages wait in the queue, since each holds some of it, and the
+/// log space of a group, since a write takes no more there.
 const MAX_QUEUED_UNITS: u32 = 64 * 1024;
 const MEMORY_UNIT: usize = 1024;
 
@@ -111,7 +112,7 @@ impl Parts {
 /// A handle for submitting writes. The writer stops once every handle is dropped.
 #[derive(Clone)]
 pub struct WriteQueue {
-    sender: mpsc::Sender<QueuedWrites>,
+    sender: mpsc::UnboundedSender<QueuedWrites>,
     memory: Arc<Semaphore>,
     /// How much there is of it in all.
     max_units: u32,
@@ -153,11 +154,11 @@ impl fmt::Display for CommitError {
 impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
     pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
-        let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let (sender, receiver) = mpsc::unbounded_channel();
         let max_units = max_units(engine.limits().memory.total_bytes);
         let max_writes = match engine.durability() {
             Durability::Always => 1,
-            Durability::Group | Durability::Fast => MAX_GROUP_WRITES,
+            Durability::Group | Durability::Fast => usize::MAX,
         };
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
@@ -177,7 +178,7 @@ impl WriteQueue {
     #[cfg(any(feature = "http", test))]
     pub async fn submit(&self, parts: Parts) -> Vec<Result<Commit, CommitError>> {
         let units = parts.units();
-        let (writes, mut memory) = match self.reserve(parts, &units, || async {}).await {
+        let (writes, mut memory) = match self.reserve(parts, &units, || {}).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
@@ -189,7 +190,7 @@ impl WriteQueue {
                 memory: memory.split(memory.num_permits().min(units as usize)),
                 reply: Reply::One(reply),
             };
-            let sent = self.sender.send(queued).await;
+            let sent = self.sender.send(queued);
             commits.push(
                 sent.map(|()| Commit(result))
                     .map_err(|_| CommitError::Stopped),
@@ -224,11 +225,11 @@ impl WriteQueue {
 
     /// Takes the memory that writes need until they are stored. Before waiting for it, `before_waiting` runs, and the
     /// writes are packed.
-    async fn reserve<F: Future<Output = ()>>(
+    async fn reserve(
         &self,
         parts: Parts,
         units: &[u32],
-        before_waiting: impl FnOnce() -> F,
+        before_waiting: impl FnOnce(),
     ) -> Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError> {
         let all = self.units_of_all(units);
         let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
@@ -236,7 +237,7 @@ impl WriteQueue {
             (parts, memory)
         } else {
             let parts = parts.pack();
-            before_waiting().await;
+            before_waiting();
             let memory = Arc::clone(&self.memory).acquire_many_owned(all).await;
             (parts, memory.map_err(|_| CommitError::Stopped)?)
         };
@@ -307,14 +308,11 @@ impl Collector {
             Some(held) => held.merge(memory),
             None => self.memory = Some(memory),
         }
-        if self.writes.len() >= MAX_GROUP_WRITES {
-            self.hand_over().await;
-        }
         (0..count).map(|_| Ok(Collected)).collect()
     }
 
     /// Hands over what was collected to the writer.
-    pub async fn hand_over(&mut self) {
+    pub fn hand_over(&mut self) {
         if self.writes.is_empty() {
             return;
         }
@@ -327,7 +325,7 @@ impl Collector {
             (self.take(Reply::All(reply)), Results::All(count, result))
         };
         // If the writer has stopped, the reply never comes, which says so.
-        let _ = self.queue.sender.send(queued).await;
+        let _ = self.queue.sender.send(queued);
         self.handed_over.push_back(results);
     }
 
@@ -336,7 +334,7 @@ impl Collector {
     pub async fn next(&mut self) -> Result<(), CommitError> {
         if self.results.is_empty() {
             if self.handed_over.is_empty() {
-                self.hand_over().await;
+                self.hand_over();
             }
             match self.handed_over.pop_front() {
                 None => return Err(CommitError::Stopped),
@@ -371,7 +369,7 @@ impl Drop for Collector {
     fn drop(&mut self) {
         if !self.writes.is_empty() {
             let queued = self.take(Reply::Nobody);
-            let _ = self.queue.sender.try_send(queued);
+            let _ = self.queue.sender.send(queued);
         }
     }
 }
@@ -407,7 +405,7 @@ impl Drop for ReportStopped<'_> {
 /// Commits everything waiting in the queue in groups of at most `max_writes`, until the queue is closed and empty.
 /// The writes of one message stay together unless they are more than that.
 fn commit_groups(
-    mut queue: mpsc::Receiver<QueuedWrites>,
+    mut queue: mpsc::UnboundedReceiver<QueuedWrites>,
     max_writes: usize,
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
@@ -488,14 +486,17 @@ mod tests {
     };
 
     use super::{
-        Collector, Commit, CommitError, MAX_GROUP_WRITES, MEMORY_UNIT, Parts, QueuedWrites, Reply,
-        WriteQueue, commit_groups, max_units,
+        Collector, Commit, CommitError, MEMORY_UNIT, Parts, QueuedWrites, Reply, WriteQueue,
+        commit_groups, max_units,
     };
 
     type Answer = oneshot::Receiver<Result<(), CommitError>>;
 
-    fn queue_writes(count: usize) -> (mpsc::Receiver<QueuedWrites>, Vec<Answer>) {
-        let (sender, receiver) = mpsc::channel(count);
+    /// A limit for the tests of groups that have one.
+    const LIMIT: usize = 1024;
+
+    fn queue_writes(count: usize) -> (mpsc::UnboundedReceiver<QueuedWrites>, Vec<Answer>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
         let replies = (0..count)
             .map(|_| {
                 let series = "cpu".parse().unwrap();
@@ -507,7 +508,7 @@ mod tests {
                     memory: memory.ok(),
                     reply: Reply::One(reply),
                 };
-                assert!(sender.try_send(queued).is_ok());
+                assert!(sender.send(queued).is_ok());
                 result
             })
             .collect();
@@ -534,7 +535,7 @@ mod tests {
         assert!(large.memory_bytes() > 2048, "{}", large.memory_bytes());
         let max_units = u32::try_from(large.memory_bytes().div_ceil(MEMORY_UNIT)).unwrap();
 
-        let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+        let (sender, receiver) = mpsc::unbounded_channel();
         let queue = WriteQueue {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
@@ -542,14 +543,14 @@ mod tests {
         };
         let one = |write| queue.submit(Parts::Ready(vec![write]));
         let first = one(large).await;
-        // There is a lot of room in the queue, but no memory.
+        // There is no memory left.
         let mut second = Box::pin(one(write(3)));
         let pause = Duration::from_millis(20);
         assert!(time::timeout(pause, &mut second).await.is_err());
 
         let writer = task::spawn_blocking(move || {
             let mut found = Vec::new();
-            commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
+            commit_groups(receiver, LIMIT, |writes| {
                 found.extend(writes.iter().map(|write| (write.points(), name(write))));
                 Ok(writes.iter().map(|_| Ok(0)).collect())
             });
@@ -627,15 +628,15 @@ mod tests {
 
     #[test]
     fn waiting_writes_share_commits_up_to_the_group_limit() {
-        let (queue, replies) = queue_writes(MAX_GROUP_WRITES + 10);
+        let (queue, replies) = queue_writes(LIMIT + 10);
         let mut groups = Vec::new();
 
-        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
+        commit_groups(queue, LIMIT, |writes| {
             groups.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
 
-        assert_eq!(groups, [MAX_GROUP_WRITES, 10]);
+        assert_eq!(groups, [LIMIT, 10]);
         for mut reply in replies {
             assert!(matches!(reply.try_recv(), Ok(Ok(()))));
         }
@@ -643,10 +644,10 @@ mod tests {
 
     #[test]
     fn every_write_in_a_failed_group_is_refused_and_later_groups_continue() {
-        let (queue, mut replies) = queue_writes(MAX_GROUP_WRITES + 10);
+        let (queue, mut replies) = queue_writes(LIMIT + 10);
         let mut failures = 1;
 
-        commit_groups(queue, MAX_GROUP_WRITES, |writes| {
+        commit_groups(queue, LIMIT, |writes| {
             if failures > 0 {
                 failures -= 1;
                 return Err(EngineError::InvalidRange);
@@ -656,14 +657,14 @@ mod tests {
 
         for (index, reply) in replies.iter_mut().enumerate() {
             let result = reply.try_recv().expect("every write gets a reply");
-            assert_eq!(result.is_err(), index < MAX_GROUP_WRITES, "write {index}");
+            assert_eq!(result.is_err(), index < LIMIT, "write {index}");
         }
     }
 
     #[test]
     fn a_refused_write_does_not_affect_the_rest_of_its_group() {
         let (queue, mut replies) = queue_writes(3);
-        commit_groups(queue, MAX_GROUP_WRITES, |_| {
+        commit_groups(queue, LIMIT, |_| {
             Ok(vec![Ok(0), Err(EngineError::InvalidRange), Ok(0)])
         });
         let refused = replies
@@ -684,8 +685,8 @@ mod tests {
         digits.parse().unwrap()
     }
 
-    fn test_queue(max_units: u32) -> (WriteQueue, mpsc::Receiver<QueuedWrites>) {
-        let (sender, receiver) = mpsc::channel(MAX_GROUP_WRITES);
+    fn test_queue(max_units: u32) -> (WriteQueue, mpsc::UnboundedReceiver<QueuedWrites>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
         let queue = WriteQueue {
             sender,
             memory: Arc::new(Semaphore::new(max_units as usize)),
@@ -696,7 +697,7 @@ mod tests {
 
     /// Stores writes as the test says, and returns the timestamps of each group.
     fn writer(
-        receiver: mpsc::Receiver<QueuedWrites>,
+        receiver: mpsc::UnboundedReceiver<QueuedWrites>,
         max_writes: usize,
         refused: &'static [i64],
     ) -> task::JoinHandle<Vec<Vec<i64>>> {
@@ -729,7 +730,7 @@ mod tests {
         }
         assert!(collected.iter().all(Result::is_ok));
         // Nothing reaches the writer before it is handed over.
-        let writer = writer(receiver, MAX_GROUP_WRITES, &[3]);
+        let writer = writer(receiver, LIMIT, &[3]);
         let mut results = Vec::new();
         for _ in 0..4 {
             results.push(collector.next().await.is_ok());
@@ -746,7 +747,7 @@ mod tests {
         let (queue, receiver) = test_queue(1024);
         let mut collector = Collector::new(&queue);
         collector.add(Parts::Ready(vec![write(1), write(2)])).await;
-        let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
+        let writer = writer(receiver, LIMIT, &[]);
         drop((collector, queue));
         assert_eq!(writer.await.unwrap(), [vec![1, 2]]);
     }
@@ -762,7 +763,7 @@ mod tests {
         };
         let units = u32::try_from(large(1).memory_bytes().div_ceil(MEMORY_UNIT)).unwrap();
         let (queue, receiver) = test_queue(units);
-        let writer = writer(receiver, MAX_GROUP_WRITES, &[]);
+        let writer = writer(receiver, LIMIT, &[]);
         let mut collector = Collector::new(&queue);
         collector.add(Parts::Ready(vec![large(1)])).await;
         let next = collector.add(Parts::Ready(vec![large(2)]));
@@ -781,7 +782,7 @@ mod tests {
 
     #[test]
     fn groups_keep_their_limit_whatever_the_messages() {
-        let (sender, receiver) = mpsc::channel(4);
+        let (sender, receiver) = mpsc::unbounded_channel();
         let message = |timestamps: std::ops::Range<i64>| {
             let writes: Vec<_> = timestamps.map(write).collect();
             let (reply, _) = oneshot::channel();
@@ -790,7 +791,7 @@ mod tests {
                 memory: None,
                 reply: Reply::All(reply),
             };
-            assert!(sender.try_send(queued).is_ok());
+            assert!(sender.send(queued).is_ok());
         };
         // Too large for one group, then two that don't fit into one together.
         message(0..1030);
@@ -798,21 +799,41 @@ mod tests {
         message(1530..2130);
         drop(sender);
         let mut sizes = Vec::new();
-        commit_groups(receiver, MAX_GROUP_WRITES, |writes| {
+        commit_groups(receiver, LIMIT, |writes| {
             sizes.push(writes.len());
             Ok(writes.iter().map(|_| Ok(0)).collect())
         });
         assert_eq!(sizes, [1024, 6, 500, 600]);
 
+        // Without a limit, a group takes all that waits.
+        let (sender, receiver) = mpsc::unbounded_channel();
+        for timestamps in [0..1030, 1030..1530, 1530..2130] {
+            let writes: Vec<_> = timestamps.map(write).collect();
+            let (reply, _) = oneshot::channel();
+            let queued = QueuedWrites {
+                writes,
+                memory: None,
+                reply: Reply::All(reply),
+            };
+            assert!(sender.send(queued).is_ok());
+        }
+        drop(sender);
+        let mut sizes = Vec::new();
+        commit_groups(receiver, usize::MAX, |writes| {
+            sizes.push(writes.len());
+            Ok(writes.iter().map(|_| Ok(0)).collect())
+        });
+        assert_eq!(sizes, [2130]);
+
         // Every write by itself where each needs its own synchronization.
-        let (sender, receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (reply, _) = oneshot::channel();
         let queued = QueuedWrites {
             writes: vec![write(1), write(2), write(3)],
             memory: None,
             reply: Reply::All(reply),
         };
-        assert!(sender.try_send(queued).is_ok());
+        assert!(sender.send(queued).is_ok());
         drop(sender);
         let mut sizes = Vec::new();
         commit_groups(receiver, 1, |writes| {

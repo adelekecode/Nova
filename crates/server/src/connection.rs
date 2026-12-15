@@ -49,8 +49,10 @@ use crate::{
 };
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
-/// Most writes of one connection that are stored at the same time.
-const MAX_PENDING_WRITES: usize = 1024;
+/// Requests whose writes wait to be stored take at most about this much memory in a connection, without the memory of
+/// the writes themselves, which the queue of the writer bounds. Beyond it, the connection answers them before it
+/// reads on. That is like the bound on answers that a client didn't take, and lies at over 100,000 requests.
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 /// Commands that create series are carried out once they take this many bytes of memory, even if more follow.
 const MAX_CREATION_BYTES: usize = 256 * 1024;
 /// How much is read at once at first. This doubles while a client sends more.
@@ -336,6 +338,8 @@ struct Session<'a, R, W> {
     /// Not set until something arrives.
     protocol: Option<Protocol>,
     pending: VecDeque<PendingWrite<'a>>,
+    /// Estimated memory that these take.
+    pending_bytes: usize,
     /// Has the writes of those, until it hands them over to the writer, and then what became of them.
     collector: Collector,
     /// Commands after the pending writes that create series, and writes among them. They wait for more of
@@ -376,6 +380,11 @@ struct PendingWrite<'a> {
     kind: RequestKind,
     started: Instant,
     _running: Entered<'a>,
+}
+
+/// Estimates the memory of a request whose writes wait to be stored, without the writes themselves, in bytes.
+fn pending_bytes(commits: &[Result<Collected, CommitError>]) -> usize {
+    size_of::<PendingWrite<'_>>() + size_of_val(commits)
 }
 
 /// A series to create, points to write, or both.
@@ -425,6 +434,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             input: Input::new(reader),
             protocol: None,
             pending: VecDeque::new(),
+            pending_bytes: 0,
             collector: Collector::new(&services.queue),
             creations: Vec::new(),
             creation_bytes: 0,
@@ -475,8 +485,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             if self.carry_out(request.command).await? {
                 return Ok(true);
             }
-            if self.pending.len() + self.creations.len() >= MAX_PENDING_WRITES
-                || self.creation_bytes >= MAX_CREATION_BYTES
+            if self.pending_bytes >= MAX_PENDING_BYTES || self.creation_bytes >= MAX_CREATION_BYTES
             {
                 self.finish_writes().await;
             }
@@ -507,7 +516,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         if self.pending.is_empty() || !self.input.was_full {
             return Ok(false);
         }
-        self.collector.hand_over().await;
+        self.collector.hand_over();
         // Waits for nothing. Nothing is lost if it doesn't read.
         let read = tokio::select! {
             biased;
@@ -848,6 +857,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             Ok(parts) => self.collector.add(Parts::Ready(parts)).await,
             Err(error) => (0..count).map(|_| Err(error.clone())).collect(),
         };
+        self.pending_bytes += pending_bytes(&commits);
         self.pending.push_back(PendingWrite {
             commits,
             answer: writes.answer,
@@ -1038,8 +1048,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
 
     async fn finish_pending(&mut self) {
         // The writer can store them while the answers to earlier ones are made.
-        self.collector.hand_over().await;
+        self.collector.hand_over();
         while let Some(write) = self.pending.pop_front() {
+            self.pending_bytes -= pending_bytes(&write.commits);
             let mut stored = Vec::with_capacity(write.commits.len());
             for commit in write.commits {
                 let result = match commit {
