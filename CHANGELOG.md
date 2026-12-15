@@ -16,9 +16,20 @@ Nova has not had a release yet.
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
   says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
-- **The server starts even if a segment is missing or can't be read.** Reads that may need its points fail with
-  `CORRUPT`, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
+- **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
+  them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
+- **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it
+  is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
+  which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and
+  `nova_reads_repeated_total`.
+- **Answers say which points they lack.** If points that a query needs can't be read, the answer of `QUERY` ends with
+  `INCOMPLETE` and the series and times, `/v1/query` has the field `incomplete`, `nova-cli` shows a line below the
+  answer, and the Rust client has `QueryAnswer::incomplete`. Clients of earlier versions refuse such an answer. The
+  setting `incomplete_answers = "refuse"` turns these answers into the error `INCOMPLETE`. `EXPLAIN` shows
+  `chunks_lost`, and `/metrics` has `nova_incomplete_answers_total`. `TS.RANGE` and `TS.MRANGE` with `AGGREGATION`
+  leave out buckets that lack points, rather than answer a sum that is too small.
+
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words.
@@ -192,6 +203,8 @@ Nova has not had a release yet.
   set, which is the default, or where only the same machine can reach it, as with Nova Console. `/health` and `/ready`
   stay open. [How to set it up](docs/OPERATIONS.md#monitoring)
 - `status_tls` encrypts that address.
+- **The Rust client's `query` returns a `QueryAnswer`.** Iterating over it gives the series as before, and its field
+  `series` has them as a list.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.

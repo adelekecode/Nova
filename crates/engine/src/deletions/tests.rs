@@ -1442,7 +1442,8 @@ fn damage_delays_a_deletion_but_never_undoes_it() {
     assert_eq!(engine.status().waiting_deletions, 1);
     assert!(engine.status().merge_failure.is_some());
     assert_eq!(read(&engine, "mem"), [0, 2, 3]);
-    assert!(engine.range(&key("cpu"), 0, 3).is_err());
+    // Reads go on without the damaged block.
+    assert!(engine.range(&key("cpu"), 0, 3).is_ok());
     // All of it is deleted now, so nothing has to be read.
     delete(&engine, "cpu", ALL).unwrap();
     assert!(read(&engine, "cpu").is_empty());

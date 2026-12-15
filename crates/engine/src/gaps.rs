@@ -1,0 +1,298 @@
+//! Points on disk that can't be read: blocks that may be lost, and the notes that say which are.
+//!
+//! Nova doesn't change a damaged segment. A read that finds a damaged block reads it once more at once. If that fails
+//! too, the block counts as lost, but only in memory, and reads go on without it. The background thread reads it again
+//! after one and after ten seconds, and only then writes a note into `GAPS`, which the manifest then requires. Notes
+//! are checked again after each start and once a day, and a block that can be read again is back.
+
+use std::{
+    path::Path,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use nova_metrics::Counter;
+use nova_storage::{
+    BlockFault, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles, Segment as DiskSegment,
+    SegmentBlock, StorageError, damaged, load_gaps, segment_number,
+};
+use nova_types::SeriesKey;
+use tracing::warn;
+
+use crate::EngineError;
+
+/// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
+pub const CHECKS: [Duration; 2] = if cfg!(test) {
+    [Duration::from_millis(10); 2]
+} else {
+    [Duration::from_secs(1), Duration::from_secs(10)]
+};
+
+/// The timestamps and values of a block.
+type Columns = (Vec<i64>, Vec<f64>);
+
+/// What is known about lost points.
+#[derive(Default)]
+pub struct GapBook {
+    state: Mutex<State>,
+    /// Notes and blocks that may be lost, so that reads without any don't have to lock.
+    count: AtomicUsize,
+    /// Whether reads found a block that may be lost since the background thread was last told.
+    is_new: AtomicBool,
+    /// The number of the last stored notes.
+    generation: AtomicU64,
+}
+
+#[derive(Default)]
+struct State {
+    /// What `GAPS` has.
+    notes: Vec<Gap>,
+    /// Blocks that were found damaged, but have no note yet.
+    suspects: Vec<Suspect>,
+}
+
+/// A block that a read found damaged, and that may still be read again.
+#[derive(Clone, Debug)]
+pub struct Suspect {
+    /// The note it gets if it stays damaged.
+    pub gap: Gap,
+    /// How often the background thread read it again.
+    pub checks: usize,
+    /// When to read it again.
+    pub due: Instant,
+}
+
+impl Suspect {
+    /// Returns the series and where the block starts in its segment.
+    pub fn place(&self) -> (u64, u64) {
+        (self.gap.segment, self.gap.block.unwrap_or(u64::MAX))
+    }
+}
+
+impl GapBook {
+    /// Reads the notes of a database.
+    pub fn load(directory: &Path) -> Result<Self, EngineError> {
+        let (generation, notes) = load_gaps(directory)?;
+        let book = Self::default();
+        book.generation.store(generation, Ordering::Relaxed);
+        book.count.store(notes.len(), Ordering::Relaxed);
+        book.lock().notes = notes;
+        Ok(book)
+    }
+
+    /// Returns whether a block may be lost that the background thread hasn't been told about, and forgets that.
+    pub fn take_new(&self) -> bool {
+        self.is_new.swap(false, Ordering::Relaxed)
+    }
+
+    /// Returns the number for the next notes to store.
+    pub fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Returns whether there is any note or block that may be lost.
+    pub fn has_any(&self) -> bool {
+        self.count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Returns whether the points of a block are lost, for now or for good.
+    pub fn is_lost(&self, segment: u64, offset: u64) -> bool {
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let state = self.lock();
+        let is = |gap: &Gap| gap.segment == segment && gap.block == Some(offset);
+        state.notes.iter().any(is) || state.suspects.iter().any(|suspect| is(&suspect.gap))
+    }
+
+    /// Notes that a block is lost until the background thread finds out more. Returns whether it is new.
+    pub fn suspect(&self, block: &SegmentBlock, fault: GapFault, noticed_ms: i64) -> bool {
+        let Some(gap) = gap_of(block, fault, noticed_ms) else {
+            return false;
+        };
+        let mut state = self.lock();
+        let place = (gap.segment, gap.block);
+        let is_known = |gap: &Gap| (gap.segment, gap.block) == place;
+        if state.notes.iter().any(is_known)
+            || state.suspects.iter().any(|suspect| is_known(&suspect.gap))
+        {
+            return false;
+        }
+        state.suspects.push(Suspect {
+            gap,
+            checks: 0,
+            due: Instant::now() + CHECKS[0],
+        });
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.is_new.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Returns the blocks that are due to be read again.
+    pub fn due(&self, now: Instant) -> Vec<Suspect> {
+        let state = self.lock();
+        let due = state.suspects.iter().filter(|suspect| suspect.due <= now);
+        due.cloned().collect()
+    }
+
+    /// Returns when the next block is due to be read again.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.lock().suspects.iter().map(|suspect| suspect.due).min()
+    }
+
+    /// Forgets a block that can be read again, or whose segment is gone. Returns whether it had a note, which then has
+    /// to be stored.
+    pub fn clear(&self, segment: u64, offset: u64) -> bool {
+        let mut state = self.lock();
+        let is = |gap: &Gap| gap.segment == segment && gap.block == Some(offset);
+        let (notes, suspects) = (state.notes.len(), state.suspects.len());
+        state.notes.retain(|gap| !is(gap));
+        state.suspects.retain(|suspect| !is(&suspect.gap));
+        let removed = notes + suspects - state.notes.len() - state.suspects.len();
+        self.count.fetch_sub(removed, Ordering::Relaxed);
+        state.notes.len() < notes
+    }
+
+    /// Notes that a block is still damaged. Returns the notes to store if it gets one now. It doesn't if there are as
+    /// many as can be stored, and then stays lost until the next start.
+    pub fn still_damaged(&self, segment: u64, offset: u64) -> Option<Vec<Gap>> {
+        let mut state = self.lock();
+        let is =
+            |suspect: &Suspect| suspect.gap.segment == segment && suspect.gap.block == Some(offset);
+        let position = state.suspects.iter().position(is)?;
+        let suspect = &mut state.suspects[position];
+        suspect.checks += 1;
+        if let Some(pause) = CHECKS.get(suspect.checks) {
+            suspect.due = Instant::now() + *pause;
+            return None;
+        }
+        if state.notes.len() >= MAX_GAPS {
+            // It isn't read again before the next start.
+            state.suspects[position].due =
+                Instant::now() + Duration::from_secs(u64::from(u32::MAX));
+            return None;
+        }
+        let suspect = state.suspects.swap_remove(position);
+        state.notes.push(suspect.gap);
+        Some(state.notes.clone())
+    }
+
+    /// Returns the notes.
+    pub fn notes(&self) -> Vec<Gap> {
+        self.lock().notes.clone()
+    }
+
+    /// Returns how many notes and blocks that may be lost there are, and how many points they can have at most.
+    pub fn totals(&self) -> (usize, u64) {
+        let state = self.lock();
+        let gaps = state
+            .notes
+            .iter()
+            .chain(state.suspects.iter().map(|suspect| &suspect.gap));
+        let points = gaps
+            .clone()
+            .fold(0_u64, |sum, gap| sum.saturating_add(gap.points));
+        (gaps.count(), points)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reads a block for a query, and reads it once more if it looks damaged. Returns `None` if its points are lost, for
+/// now or for good. Other errors say nothing about the data, and fail the read.
+pub fn read_block<'a>(
+    gaps: &GapBook,
+    repeated: &Counter,
+    files: &mut OpenFiles<'a>,
+    block: &SegmentBlock<'a>,
+    noticed_ms: i64,
+) -> Result<Option<Columns>, StorageError> {
+    let segment = segment_number(block.segment());
+    let offset = block.file_range().start;
+    if segment.is_some_and(|segment| gaps.is_lost(segment, offset)) {
+        return Ok(None);
+    }
+    let error = match block.read_columns(files) {
+        Ok(columns) => return Ok(Some(columns)),
+        Err(error) if damaged::is_damage(&error) => error,
+        Err(error) => return Err(error),
+    };
+    repeated.increment();
+    match block.read_columns_again(files, damaged::AT_START) {
+        Ok(columns) => {
+            warn!(
+                %error,
+                "a block that looked damaged could be read when it was read again; the disk may not be reliable"
+            );
+            Ok(Some(columns))
+        }
+        Err(again) if damaged::is_damage(&again) => {
+            if gaps.suspect(block, fault_of(&again), noticed_ms) {
+                warn!(error = %again, "a block can't be read, so reads go on without it");
+            }
+            Ok(None)
+        }
+        Err(again) => Err(again),
+    }
+}
+
+/// Reads a block that may be lost again, for the background thread. Returns whether it is still damaged.
+pub fn read_again(segment: &DiskSegment, suspect: &Suspect) -> Result<bool, StorageError> {
+    let Some(key) = &suspect.gap.series else {
+        return Ok(true);
+    };
+    let (_, offset) = suspect.place();
+    let block = segment.get(key).and_then(|series| {
+        let mut blocks = series.blocks(suspect.gap.start, suspect.gap.end);
+        blocks.find(|block| block.file_range().start == offset)
+    });
+    let Some(block) = block else {
+        // The index doesn't have it, which can't be.
+        return Ok(true);
+    };
+    match block.read_columns_again(&mut OpenFiles::default(), damaged::AT_START) {
+        Ok(_) => Ok(false),
+        Err(error) if damaged::is_damage(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Describes the points of a block as a note, or returns `None` if it isn't from a store.
+fn gap_of(block: &SegmentBlock, fault: GapFault, noticed_ms: i64) -> Option<Gap> {
+    let stats = block.stats();
+    let summary = stats.sum.zip(stats.last).map(|(sum, last)| GapSummary {
+        count: u64::from(stats.count),
+        sum,
+        min: stats.min,
+        max: stats.max,
+        last,
+    });
+    Some(Gap {
+        segment: segment_number(block.segment())?,
+        block: Some(block.file_range().start),
+        fault,
+        series: Some(SeriesKey::clone(block.key())),
+        start: stats.start,
+        end: stats.end,
+        points: u64::from(stats.count),
+        noticed_ms,
+        summary,
+    })
+}
+
+/// Returns what kind of damage an error is.
+fn fault_of(error: &StorageError) -> GapFault {
+    match error {
+        StorageError::DamagedBlock(block) if block.fault == BlockFault::Missing => {
+            GapFault::Missing
+        }
+        StorageError::Io { .. } => GapFault::Unreadable,
+        StorageError::Damaged { reason, .. } if reason.contains("ends before") => GapFault::Missing,
+        _ => GapFault::Damaged,
+    }
+}

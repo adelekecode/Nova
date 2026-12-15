@@ -822,7 +822,7 @@ impl<'a> Session<'a> {
         let queries = &self.services.queries;
         let answered = queries
             .answer_with(command, JSON_POINT_BYTES, |result, _| {
-                json::write_result(&result.series)
+                json::write_result(&result.series, &result.incomplete)
             })
             .await;
         let Answered { answer, room } = answered.map_err(Failure::from_answer)?;
@@ -878,7 +878,13 @@ mod tests {
     };
 
     /// Documented codes that mean that something is wrong in the server.
-    const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
+    const PROBLEMS: [&str; 5] = [
+        "CORRUPT",
+        "INCOMPLETE",
+        "IO",
+        "HTTP_NOT_SUPPORTED",
+        "TLS_NOT_SUPPORTED",
+    ];
 
     #[test]
     fn every_documented_code_has_a_status() {

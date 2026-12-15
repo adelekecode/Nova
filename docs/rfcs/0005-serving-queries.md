@@ -65,7 +65,7 @@ RFC 0002 defines every result exactly.
 ### Responses
 
 ```text
-SERIES <series> (<key> <points> (<timestamp> <value>)*)*
+SERIES <series> (<key> <points> (<timestamp> <value>)*)* [INCOMPLETE <times> (<key> <start> <end> <points>)*]
 ```
 
 ```text
@@ -75,6 +75,10 @@ SERIES 2 cpu{host="a"} 2 1000 1.5 2000 1.75 cpu{host="b"} 1 1000 3
 The words are separated by single spaces, and the counts say how many follow. A key can contain spaces
 between its braces, as in commands. Very large and very small values have an exponent, such as `1e300`, so
 that no value is long. `EXPLAIN` runs the query, and responds with what it cost as `name=value` pairs.
+
+The part from `INCOMPLETE` on is only there if points that the answer needs can't be read. It lists at most 100 series with
+the first and the last time in which points are missing, and how many at most, or `-` if that isn't known. Clients that
+were written before it refuse such an answer as malformed.
 
 ## Reading at one moment
 

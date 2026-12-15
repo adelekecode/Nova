@@ -71,6 +71,20 @@ timestamps and values, all separated by spaces:
 SERIES 2 cpu.usage{region="accra"} 1 0 5 cpu.usage{region="lagos"} 2 0 20 60000 21.5
 ```
 
+If points that the answer needs can't be [read](OPERATIONS.md#repairing-damaged-segments), it comes without them, and
+`INCOMPLETE <count>` follows, with the key of each series, the first and the last time in which points are missing, and
+how many at most, or `-` if that isn't known. It lists at most 100 of them:
+
+```text
+SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
+```
+
+A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
+`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
+error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
+points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
+them, rather than answer a sum that is too small.
+
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
@@ -375,6 +389,7 @@ identifier that a client can match on without parsing the human-readable message
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair |
+| `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client

@@ -63,6 +63,8 @@ pub struct EngineMetrics {
     pub backup_failures: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
+    /// Blocks that were read again because they looked damaged.
+    pub reads_repeated: Counter,
 }
 
 /// The state of an engine at one moment.
@@ -90,6 +92,10 @@ pub struct EngineStatus {
     /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
     /// hour.
     pub unusable_segments: usize,
+    /// Notes about points that can't be read, and blocks that may be lost but have no note yet.
+    pub gaps: usize,
+    /// How many points those can have at most.
+    pub missing_points: u64,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.

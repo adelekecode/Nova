@@ -721,3 +721,16 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_intact_database_lacks_no_points() {
+    let server = Server::start(ServerLimits::default()).await;
+    for name in [
+        "nova_gaps",
+        "nova_points_missing",
+        "nova_reads_repeated_total",
+    ] {
+        let found = metric(server.status, name).await;
+        assert!(found.abs() < 1e-9, "{name} is {found}");
+    }
+}

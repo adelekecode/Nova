@@ -186,7 +186,8 @@ async fn read(
     let mut results = instance
         .client
         .query(selector, from..=now, operation)
-        .await?;
+        .await?
+        .series;
     results.truncate(MOST_SERIES);
     Ok(results
         .iter()

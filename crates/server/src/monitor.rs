@@ -66,7 +66,6 @@ struct Serving {
     logins: Option<Arc<Logins>>,
 }
 
-/// Says how short memory is, for the status.
 /// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
@@ -91,6 +90,7 @@ fn describe_addresses(
     line("http", &http);
 }
 
+/// Says how short memory is, for the status.
 const fn memory_level(level: u8) -> &'static str {
     match level {
         0 => "no",
@@ -286,6 +286,8 @@ impl Monitor {
         line("segments_waiting", &status.sealed_segments);
         line("segments_on_disk", &status.disk_segments);
         line("segments_unusable", &status.unusable_segments);
+        line("gaps", &status.gaps);
+        line("points_missing", &status.missing_points);
         line("segment_file_bytes", &status.disk_bytes);
         if !status.damaged_logs.is_empty() {
             let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
@@ -598,6 +600,8 @@ pub struct ServerMetrics {
     pub query_wait: Durations,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
+    /// Queries whose answers lack points that can't be read, also if they were refused because of that.
+    pub incomplete_answers: Counter,
     /// Indexed by [`RequestKind`].
     requests: [RequestMetrics; RequestKind::NAMES.len()],
     /// By the name of the request and the error's code, which both have few different values.
@@ -734,6 +738,11 @@ impl ServerMetrics {
             "Points that successful queries read.",
             self.query_points_scanned.get(),
         );
+        text.counter(
+            "nova_incomplete_answers",
+            "Queries whose answers lack points that can't be read, also if they were refused because of that.",
+            self.incomplete_answers.get(),
+        );
     }
 }
 
@@ -829,10 +838,19 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.merge_failures.get(),
     );
     write_removal_metrics(metrics, text);
+    write_read_metrics(metrics, text);
+}
+
+fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_blocks_read",
         "Blocks that reads needed from segments on disk.",
         metrics.blocks_read.get(),
+    );
+    text.counter(
+        "nova_reads_repeated",
+        "Blocks that were damaged when read, and were read again after the system forgot its cached copy.",
+        metrics.reads_repeated.get(),
     );
 }
 
@@ -915,8 +933,18 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
     text.gauge(
         "nova_unusable_segments",
-        "Segments on disk that can't be read. Reads that may need them fail.",
+        "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
         status.unusable_segments,
+    );
+    text.gauge(
+        "nova_gaps",
+        "Blocks of points that can't be read, and that answers which need them leave out.",
+        status.gaps,
+    );
+    text.gauge(
+        "nova_points_missing",
+        "Points in blocks that can't be read, as far as the indexes say.",
+        status.missing_points,
     );
     text.gauge(
         "nova_segment_file_bytes",

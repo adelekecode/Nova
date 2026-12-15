@@ -44,6 +44,21 @@ export interface Series extends SeriesName {
   points: Point[];
 }
 
+/** Points of a series that could be in an answer, but can't be read on the server. */
+export interface Missing extends SeriesName {
+  /** The first and the last time in which points are missing, in milliseconds since 1970. */
+  start: number;
+  end: number;
+  /** How many points are missing at most, or `null` if that isn't known. */
+  points: number | null;
+}
+
+/**
+ * The series of an answer to a query. If points that it needs can't be read on the server, it comes without them, and
+ * `incomplete` says which. A sum or a count over that time can be too small.
+ */
+export type QueryAnswer = Series[] & { readonly incomplete: Missing[] };
+
 /** How long points are kept. Limits are texts such as `30d` or `forever`. */
 export interface Retention {
   default: string;

@@ -91,6 +91,7 @@ pub async fn show(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
         .await?;
     let took = started.elapsed();
     let points = results
+        .series
         .pop()
         .map(|series| series.points)
         .unwrap_or_default();

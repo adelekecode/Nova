@@ -10,13 +10,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use nova_compression::{CodecError, decode_timestamps, decode_values};
 use nova_types::{Point, SeriesKey};
 
 use crate::{
-    BlockFault, BlockStats, DamagedBlock, StorageError, files,
+    BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
     format::{self, HEADER_BYTES},
     index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
     index_copy::{self, Image},
@@ -431,6 +432,18 @@ impl<'a> SegmentBlock<'a> {
         self.entry().stats()
     }
 
+    /// Returns the segment that has the block.
+    #[must_use]
+    pub const fn segment(&self) -> &'a Segment {
+        self.series.segment
+    }
+
+    /// Returns the series that the block is part of.
+    #[must_use]
+    pub fn key(&self) -> &'a SeriesKey {
+        self.series.key()
+    }
+
     /// Returns the size of the block in the file.
     #[must_use]
     pub fn file_bytes(&self) -> u64 {
@@ -464,6 +477,31 @@ impl<'a> SegmentBlock<'a> {
     /// Returns the same errors as [`SegmentBlock::read`], except for a wrong sum.
     pub fn read_columns(&self, files: &mut OpenFiles<'a>) -> Result<Columns, StorageError> {
         self.read_columns_from(files.get(self.series.segment)?, false)
+    }
+
+    /// Like [`SegmentBlock::read_columns`], but reads the bytes as often as [`damaged::read_part_again`] does, after
+    /// asking the system to forget what it had of them. This finds out whether a block that looked damaged really is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentBlock::read_columns`], from the last attempt.
+    pub fn read_columns_again(
+        &self,
+        files: &mut OpenFiles<'a>,
+        pauses: &[Duration],
+    ) -> Result<Columns, StorageError> {
+        let file = files.get(self.series.segment)?;
+        let entry = self.entry();
+        let check = |bytes: &[u8]| {
+            decode_block(bytes, entry, false).map_err(|fault| self.damaged(fault).into())
+        };
+        damaged::read_part_again(
+            &self.series.segment.path,
+            file,
+            entry.bytes(),
+            pauses,
+            check,
+        )
     }
 
     /// Like [`SegmentBlock::read_columns`], but compares everything.

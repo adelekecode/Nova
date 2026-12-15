@@ -331,7 +331,7 @@ async fn course_of(
         group_by: Some(Vec::new()),
     });
     let results = instance.client.query(&selector, range, operation).await;
-    let points = results.ok()?.pop()?.points;
+    let points = results.ok()?.series.pop()?.points;
     let points = points.iter().map(|point| (point.timestamp, point.value));
     Some(points.collect())
 }

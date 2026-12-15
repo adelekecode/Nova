@@ -228,7 +228,10 @@ mod tests {
             let engine = Engine::open(directory.path()).unwrap();
             engine.range(&cpu(), 0, 10)
         };
-        assert_eq!(read().unwrap_err().code(), "CORRUPT");
+        // The block is left out, so the older value of its first point shows.
+        let points =
+            [(1, 1.0), (2, 2.0), (4, 40.0)].map(|(timestamp, value)| Point::new(timestamp, value));
+        assert_eq!(read().unwrap(), points);
 
         let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         let found = inspection.segments()[1].result.as_ref().unwrap();
