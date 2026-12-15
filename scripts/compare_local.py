@@ -16,6 +16,7 @@ Redis needs its time series. A Redis built without them, such as Homebrew's, can
 
 import argparse
 import csv
+import fcntl
 import io
 import json
 import os
@@ -142,13 +143,18 @@ def measure(server, clients, batch, options):
     whole = clients * batch
 
     def send(count):
+        start = time.monotonic()
         done = subprocess.run([str(part) for part in (*command, "-n", count, *WRITE)], capture_output=True, text=True)
+        seconds = time.monotonic() - start
         lines = done.stdout.splitlines()
         header = next((number for number, line in enumerate(lines) if line.startswith('"test"')), None)
         # It also prints errors, and then goes on.
         if done.returncode or header is None or len(lines) < header + 2 or "rror" in done.stdout + done.stderr:
             raise Failure(f"redis-benchmark failed with status {done.returncode}:\n{done.stdout}{done.stderr}")
-        return next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        row = next(csv.DictReader(io.StringIO("\n".join(lines[header : header + 2]))))
+        # redis-benchmark's own rate is off by up to 250 ms of time: with threads, it only sees the end of a run on a
+        # tick of 250 ms, so a run of 640,000 writes was always 2.504 s for both databases. The time is taken here.
+        return row | {"rps": count / seconds}
 
     # The first runs create the series and find how many writes fill the time. A short run looks slower than it is.
     count = 20 * whole
@@ -164,15 +170,24 @@ def measure(server, clients, batch, options):
     return {"writes_per_second": float(row["rps"]), "p50_ms": float(row["p50_latency_ms"]), "us_per_write": used * 1e6 / count}
 
 
+def busy_cores():
+    """How many cores the processes of this machine use now, from `ps`.
+
+    Not the load average: that takes a minute to fall, and so still counts the run before.
+    """
+    shares = subprocess.run(["ps", "-A", "-o", "pcpu="], capture_output=True, text=True).stdout.split()
+    return sum(float(share) for share in shares) / 100
+
+
 def wait_until_quiet(options):
-    """Waits for the machine to be less busy, and returns its load, which goes into the results."""
+    """Waits until other programs use few cores, and returns how many they used, which goes into the results."""
     deadline = time.monotonic() + options.wait_for_quiet
-    load = os.getloadavg()[0]
-    while load > options.max_load and time.monotonic() < deadline:
-        print(f"  load {load:.1f} is above {options.max_load:g}; waiting", file=sys.stderr, flush=True)
-        time.sleep(10)
-        load = os.getloadavg()[0]
-    return load
+    busy = busy_cores()
+    while busy > options.max_busy and time.monotonic() < deadline:
+        print(f"  other programs use {busy:.1f} cores, more than {options.max_busy:g}; waiting", file=sys.stderr, flush=True)
+        time.sleep(5)
+        busy = busy_cores()
+    return busy
 
 
 def main():
@@ -185,8 +200,13 @@ def main():
     parser.add_argument("--client-threads", type=int, default=2, help="threads of redis-benchmark")
     parser.add_argument("--redis-server", default="redis-server", help="the program of Redis")
     parser.add_argument("--redis-module", help="the time series of Redis, if it doesn't have them built in")
-    parser.add_argument("--max-load", type=float, default=4, help="waits while the load average is above this")
-    parser.add_argument("--wait-for-quiet", type=float, default=300, help="seconds to wait for that at most")
+    parser.add_argument("--max-busy", type=float, default=1.5, help="waits while others use more cores than this")
+    parser.add_argument("--wait-for-quiet", type=float, default=120, help="seconds to wait for that at most")
+    parser.add_argument(
+        "--lock",
+        type=Path,
+        help="a file that builds and other comparisons also lock, so that nothing else runs during one",
+    )
     parser.add_argument("--work", type=Path, default=Path("target/compare-local"), help="where to build and keep results")
     options = parser.parse_args()
     for program in ("redis-benchmark", *(["redis-server"] if "redis" in options.targets else [])):
@@ -194,6 +214,11 @@ def main():
         if not shutil.which(name):
             raise Failure(f"{name} isn't installed; on macOS: brew install redis")
     cases = [tuple(int(part) for part in case.split("x")) for case in options.cases.split(",")]
+    if options.lock:
+        # Kept until the end: two comparisons at once, or a build next to one, would measure each other.
+        held = open(options.lock, "a")
+        print(f"waiting for {options.lock}", file=sys.stderr, flush=True)
+        fcntl.flock(held, fcntl.LOCK_EX)
 
     root = Path(run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, text=True).stdout.strip())
     work = (root / options.work).resolve()
@@ -224,7 +249,7 @@ def main():
 
     loses = DURABILITY[options.durability]["loses"]
     print(f"\nWrites per second, median of {options.rounds} rounds (lowest-highest). A loss of power takes {loses}.")
-    print(f"Load average during the runs: {min(loads):.1f} to {max(loads):.1f}.\n")
+    print(f"Other programs used {min(loads):.1f} to {max(loads):.1f} cores before the runs.\n")
     print(f"{'case':<10}{'target':<22}{'writes/s':>12}{'range':>24}{'µs per write':>15}{'p50 ms':>9}")
     for clients, batch in cases:
         first = None

@@ -57,7 +57,8 @@ stage of reading a block, and whole queries; options after `--` go to Criterion,
 `compare_local.py` sends the writes of [the comparison with other databases](../benchmarks/comparison/README.md) with
 Redis's own `redis-benchmark`: TS.ADD from 1 to 500 clients, one at a time or in pipelines. It compares builds of Nova
 with each other, or with Redis, in alternating rounds, and prints writes per second, the server's processor time per
-write, and the median time of a request. It waits while the machine is busy, and stops every server it started.
+write, and the median time of a request. It waits while other programs keep the processor busy, and stops every
+server it started. With `--lock` and the file that builds lock too, nothing else builds or compares during it.
 
 ```bash
 python3 scripts/compare_local.py nova:origin/dev nova:.          # the checkout as it is, against dev

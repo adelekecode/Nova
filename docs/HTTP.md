@@ -58,10 +58,6 @@ series are still stored, and the error says how many:
 {"error": {"code": "SERIES_LIMIT", "message": "..."}, "points": 1200}
 ```
 
-One address can create 100,000 series at once, and then 1,000 [per second](OPERATIONS.md#configuration-file). A request
-that creates more waits, but for at most 10 seconds. After that, it gets the status `503` and says how many points were
-stored. Send it again until it succeeds.
-
 ### Points as JSON
 
 If the body starts with `[`, it is a list of series:
@@ -168,7 +164,7 @@ For a web application, let a server of your own ask Nova. Otherwise, the passwor
 | Time for the headers | 10 seconds | |
 | Time for a body | 10 seconds, and one more for each 16 KiB that arrived | |
 | Bodies of all clients together | 64 MiB, and 128 MiB for their points, or less on a machine with [little memory](OPERATIONS.md#queries-at-once). Others wait | |
-| Connections | 1024, together with those of the other protocols | `max_connections` |
+| Connections | 10000, together with those of the other protocols, or fewer if the system allows too few open files | `max_connections` |
 
 Queries have the same limits as those of other clients.
 
