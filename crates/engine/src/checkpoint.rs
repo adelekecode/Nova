@@ -1465,7 +1465,11 @@ pub mod tests {
         hash::Hash,
         io::Error,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex, mpsc},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::{Duration, Instant, SystemTime},
     };
@@ -1647,11 +1651,11 @@ pub mod tests {
         copy.expect("the directory never stopped changing")
     }
 
-    /// Lets warnings be formatted from now on, in every thread, and prints nothing. Otherwise, no test would run the
-    /// code that describes a failure.
+    /// Lets warnings and information be formatted from now on, in every thread, and prints nothing. Otherwise, no test
+    /// would run the code that describes a failure or a recovery.
     pub fn format_warnings() {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(tracing::Level::INFO)
             .with_writer(std::io::sink);
         // Another test may have done this already.
         let _ = subscriber.try_init();
@@ -2194,6 +2198,7 @@ pub mod tests {
 
     #[test]
     fn a_damaged_block_is_left_out_noted_and_back_once_it_can_be_read() {
+        format_warnings();
         let directory = tempdir().unwrap();
         let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
         let mut model = Model::new();
@@ -2246,6 +2251,126 @@ pub mod tests {
         wait_until("the note to go", || stored() == (2, Vec::new()));
         assert_eq!(engine.status().gaps, 0);
         check(&engine, &model, "with the block back");
+    }
+
+    /// Writes operations until there is one segment on disk, and returns it.
+    fn one_segment(engine: &Engine, model: &mut Model) -> PathBuf {
+        for operation in operations() {
+            apply(engine, model, &operation);
+            wait_until_idle(engine);
+            if engine.disk_segment_count() == 1 {
+                break;
+            }
+        }
+        engine.shared.read_memory().disk()[0].path().to_owned()
+    }
+
+    /// Notes are checked after each start. One stays while its segment can't be read, and goes once the segment was
+    /// merged into another.
+    #[test]
+    fn a_note_stays_while_its_segment_cant_be_read_and_goes_with_it() {
+        format_warnings();
+        let directory = tempdir().unwrap();
+        let open = || Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1.len();
+        let engine = open();
+        let mut model = Model::new();
+        let first = one_segment(&engine, &mut model);
+        damage_block(&first, 0);
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        wait_until("a note about the block", || stored() == 1);
+        drop(engine);
+
+        // Without the segment and the copy of its index, nothing of it can be read, and the note stays.
+        let elsewhere = |path: &Path| directory.path().join(path.file_name().unwrap());
+        let copy = first.with_extension("index");
+        fs::rename(&first, elsewhere(&first)).unwrap();
+        fs::rename(&copy, elsewhere(&copy)).unwrap();
+        let engine = open();
+        wait_until("the notes to be checked", || {
+            engine.shared.signals.is_waiting()
+        });
+        let status = engine.status();
+        assert_eq!((status.unusable_segments, status.gaps), (1, 1));
+        assert_eq!(stored(), 1);
+
+        // Once the segment is back, it gets the copy of its index again.
+        fs::rename(elsewhere(&first), &first).unwrap();
+        wait_until("the segment to be read again", || {
+            engine.status().unusable_segments == 0
+        });
+        wait_until("the copy of its index", || copy.exists());
+
+        // The block can be read again, but the note is only checked after the next start. Until then, the segment is
+        // merged with newer ones.
+        damage_block(&first, 0);
+        let is_live = |engine: &Engine| {
+            let disk = engine.shared.read_memory().disk();
+            disk.iter().any(|segment| segment.path() == first)
+        };
+        for operation in operations().iter().cycle().take(40) {
+            apply(&engine, &mut model, operation);
+            // With a note, the background thread is never idle, since it checks notes again a day later.
+            wait_until("points on disk, and merged", || {
+                let is_on_disk = engine.shared.read_memory().oldest_sealed().is_none();
+                is_on_disk && engine.shared.signals.is_waiting()
+            });
+            if !is_live(&engine) {
+                break;
+            }
+        }
+        assert!(!is_live(&engine));
+        assert_eq!((engine.status().gaps, stored()), (1, 1));
+        drop(engine);
+
+        let engine = open();
+        wait_until("the note to go", || stored() == 0);
+        assert_eq!(engine.status().gaps, 0);
+        check(&engine, &model, "without the note");
+    }
+
+    /// A block whose segment can't be opened when it is read again is noted as one that is still damaged.
+    #[test]
+    fn a_block_is_noted_when_reading_it_again_fails() {
+        format_warnings();
+        let directory = tempdir().unwrap();
+        let (paused, is_paused) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel::<()>();
+        let is_resumed = Mutex::new(is_resumed);
+        let is_armed = Arc::new(AtomicBool::new(false));
+        let pause = {
+            let is_armed = Arc::clone(&is_armed);
+            hook(move |stage| {
+                if stage == Stage::SegmentWritten && is_armed.swap(false, Ordering::Relaxed) {
+                    paused.send(()).unwrap();
+                    is_resumed.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            })
+        };
+        let engine = Engine::open_with_hook(directory.path(), limits(4), pause).unwrap();
+        let first = one_segment(&engine, &mut Model::new());
+        damage_block(&first, 0);
+
+        // The background thread waits while it writes the next segment, so it can't read the block again before the
+        // segment's file is gone.
+        is_armed.store(true, Ordering::Relaxed);
+        let points = (100..108).map(|timestamp| (series(1), Point::new(timestamp, 1.0)));
+        engine.write_batch(points).unwrap();
+        is_paused.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        assert_eq!(engine.status().gaps, 1);
+        let elsewhere = directory.path().join(first.file_name().unwrap());
+        fs::rename(&first, &elsewhere).unwrap();
+        resume.send(()).unwrap();
+
+        wait_until("a note about the block", || {
+            engine.shared.gaps.notes().len() == 1
+        });
+        fs::rename(&elsewhere, &first).unwrap();
+        drop(engine);
+        let (_, notes) = nova_storage::load_gaps(directory.path()).unwrap();
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]
