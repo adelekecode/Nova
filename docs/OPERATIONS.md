@@ -430,6 +430,11 @@ limits from the start. None of this changes the log or what a confirmed write me
 Nobody has to do anything: the log says when a level starts and ends, `/status` shows it as `memory_level`, and the
 metric `nova_memory_level` has the level.
 
+What Nova frees, the allocator of the C library can keep for later, so that the memory Nova really uses doesn't
+shrink. On Linux with glibc, Nova therefore gives such memory back to the system when a level rises, and when what it
+counts as its memory fell by an eighth of `max_memory_bytes`. The metric `nova_memory_given_back_bytes` says by how much
+Nova got smaller each time, added up.
+
 On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
 systems, it stays at level 0 and keeps the limits from the start.
 

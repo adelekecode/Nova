@@ -709,6 +709,7 @@ dependencies = [
  "nova-metrics",
  "nova-protocol",
  "nova-query",
+ "nova-trim",
  "nova-types",
  "serde",
  "serde_json",
@@ -733,6 +734,10 @@ dependencies = [
  "tempfile",
  "thiserror",
 ]
+
+[[package]]
+name = "nova-trim"
+version = "0.1.0"
 
 [[package]]
 name = "nova-types"

@@ -10,13 +10,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
 use nova_query::Limits;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::{
+    task,
+    time::{MissedTickBehavior, interval},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -40,12 +43,21 @@ pub const CRITICAL: u8 = 3;
 #[derive(Debug, Default)]
 pub struct Pressure {
     level: AtomicU8,
+    /// By how much Nova got smaller when memory that the allocator kept was given back, in bytes.
+    given_back: AtomicU64,
+    /// Set while memory is given back, so that it doesn't happen twice at once.
+    giving_back: AtomicBool,
 }
 
 impl Pressure {
     /// 0 if memory isn't short, up to [`CRITICAL`].
     pub fn level(&self) -> u8 {
         self.level.load(Relaxed)
+    }
+
+    /// By how much Nova got smaller, all together, when memory that the allocator kept was given back, in bytes.
+    pub fn given_back(&self) -> u64 {
+        self.given_back.load(Relaxed)
     }
 
     /// What one query may use: half at level 1, and a quarter from level 2 on.
@@ -265,6 +277,8 @@ pub async fn watch(parts: Parts) {
     let mut signals = Signals::new(Path::new("/"));
     let mut levels = Levels::default();
     let mut repeated: Option<Instant> = None;
+    let mut trim = Trim::default();
+    let limit = parts.engine.limits().memory.total_bytes;
     let mut ticks = interval(PERIOD);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -289,7 +303,65 @@ pub async fn watch(parts: Parts) {
             repeated = None;
         }
         parts.queries.keep_concurrency();
+        if nova_trim::AVAILABLE
+            && trim.is_due(level > before, parts.engine.memory_bytes(), limit, now)
+        {
+            give_back(&parts.monitor);
+        }
     }
+}
+
+/// Decides when memory that the allocator kept is given back to the system.
+#[derive(Debug, Default)]
+struct Trim {
+    /// The most that Nova counted since the last time, in bytes.
+    highest: usize,
+    /// When it happened last.
+    last: Option<Instant>,
+}
+
+impl Trim {
+    /// When a level rises, or when what Nova counts fell by an eighth of its limit, but not more often than every
+    /// [`REPEAT`] for the second reason.
+    fn is_due(&mut self, rose: bool, counted: usize, limit: usize, now: Instant) -> bool {
+        self.highest = self.highest.max(counted);
+        let fell = self.highest - counted >= limit / 8;
+        let rested = self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= REPEAT);
+        if !(rose || (fell && rested)) {
+            return false;
+        }
+        self.highest = counted;
+        self.last = Some(now);
+        true
+    }
+}
+
+/// Gives memory back on a thread that may wait, and counts by how much Nova got smaller.
+fn give_back(monitor: &Arc<Monitor>) {
+    if monitor.pressure.giving_back.swap(true, Relaxed) {
+        return;
+    }
+    let monitor = Arc::clone(monitor);
+    drop(task::spawn_blocking(move || {
+        let before = resident_bytes();
+        let gave = nova_trim::give_back();
+        let smaller = before.saturating_sub(resident_bytes());
+        monitor.pressure.given_back.fetch_add(smaller, Relaxed);
+        monitor.pressure.giving_back.store(false, Relaxed);
+        info!(gave, smaller, "gave memory back that the allocator kept");
+    }));
+}
+
+/// The memory that Nova really uses, from Linux, in bytes, or 0 if it can't be read.
+fn resident_bytes() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .map_or(0, |kib| kib * 1024)
 }
 
 /// Changes the limits for a level. Those of the start are those of level 0.
@@ -315,7 +387,7 @@ mod tests {
     use nova_query::Limits;
     use tempfile::tempdir;
 
-    use super::{CALM, Levels, Pressure, Reading, Signals};
+    use super::{CALM, Levels, Pressure, REPEAT, Reading, Signals, Trim};
 
     fn reading(room: f64) -> Reading {
         Reading {
@@ -448,6 +520,32 @@ mod tests {
         assert_eq!(
             Signals::new(&other.path().join("none")).read(),
             Reading::default()
+        );
+    }
+
+    #[test]
+    fn memory_is_given_back_when_a_level_rises_or_much_less_is_counted() {
+        let (mut trim, start) = (Trim::default(), Instant::now());
+        let limit = 800;
+        assert!(!trim.is_due(false, 500, limit, start));
+        assert!(trim.is_due(true, 500, limit, start), "a level rose");
+        assert!(
+            !trim.is_due(false, 401, limit, start),
+            "less than an eighth fell"
+        );
+        assert!(
+            !trim.is_due(false, 400, limit, start),
+            "too soon after the last time"
+        );
+        let later = start + REPEAT;
+        assert!(
+            trim.is_due(false, 400, limit, later),
+            "an eighth fell since the highest"
+        );
+        assert!(!trim.is_due(false, 390, limit, later + REPEAT));
+        assert!(
+            trim.is_due(true, 390, limit, later + REPEAT),
+            "a level rose, however soon"
         );
     }
 }

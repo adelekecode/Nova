@@ -314,6 +314,12 @@ impl Monitor {
             "How short memory is on the machine: 0 if it isn't, up to 3. Nova uses less at each level.",
             self.pressure.level(),
         );
+        text.counter(
+            "nova_memory_given_back_bytes",
+            "By how much Nova got smaller when memory that the allocator kept was given back to the system. Only on \
+             Linux with glibc.",
+            self.pressure.given_back(),
+        );
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);

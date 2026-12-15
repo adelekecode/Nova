@@ -225,16 +225,18 @@ def resident(process):
 
 
 def metrics():
-    """What Nova counts as its memory, and how short memory is, as Nova sees it, or "?" for each."""
-    found = {"nova_memory_bytes": "?", "nova_memory_level": "?"}
+    """What Nova counts as its memory, how short memory is as Nova sees it, and what it gave back, or "?" for each."""
+    found = {"nova_memory_bytes": "?", "nova_memory_level": "?", "nova_memory_given_back_bytes_total": "?"}
     with contextlib.suppress(OSError, ValueError):
         with urllib.request.urlopen(f"http://{STATUS}/metrics", timeout=2) as response:
             for line in response.read().decode().splitlines():
                 name, _, value = line.partition(" ")
                 if name in found:
                     found[name] = int(float(value))
-    counted = found["nova_memory_bytes"]
-    return ("?" if counted == "?" else counted // MIB), found["nova_memory_level"]
+    def mib(value):
+        return "?" if value == "?" else value // MIB
+
+    return mib(found["nova_memory_bytes"]), found["nova_memory_level"], mib(found["nova_memory_given_back_bytes_total"])
 
 
 def check(program, data, load):
@@ -324,10 +326,10 @@ def main():
                 nova_mb = resident(nova)
                 nova_mb = "?" if nova_mb is None else nova_mb // MIB
                 confirmed = sum(len(batches) for batches in load.confirmed.values())
-                counted, level = metrics()
+                counted, level, given_back = metrics()
                 print(f"{time.monotonic() - started:5.0f} s {phase:<9} group {used} MiB, Nova {nova_mb} MiB "
-                      f"(counts {counted} MiB, level {level}), {confirmed} batches confirmed, "
-                      f"{load.new_series} new series", flush=True)
+                      f"(counts {counted} MiB, level {level}, gave back {given_back} MiB), "
+                      f"{confirmed} batches confirmed, {load.new_series} new series", flush=True)
             if killed is not None:
                 break
     finally:

@@ -25,6 +25,7 @@ nova-engine.workspace = true
 nova-metrics.workspace = true
 nova-protocol.workspace = true
 nova-query.workspace = true
+nova-trim.workspace = true
 nova-types.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

@@ -13,6 +13,7 @@ members = [
     "crates/replication",
     "crates/server",
     "crates/storage",
+    "crates/trim",
     "crates/types",
     "crates/wal",
 ]
@@ -44,6 +45,7 @@ nova-query = { path = "crates/query" }
 nova-server = { path = "crates/server" }
 nova-replication = { path = "crates/replication" }
 nova-storage = { path = "crates/storage" }
+nova-trim = { path = "crates/trim" }
 nova-types = { path = "crates/types" }
 nova-wal = { path = "crates/wal" }
 proptest = { version = "1.7", default-features = false, features = ["std"] }

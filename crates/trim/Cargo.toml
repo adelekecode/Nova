@@ -1,0 +1,17 @@
+[package]
+name = "nova-trim"
+description = "Gives memory that the allocator keeps back to the system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The lints of the workspace, except that unsafe code is denied instead of forbidden, so that the one declaration
+# below can allow it. Nowhere else in Nova is it allowed.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
