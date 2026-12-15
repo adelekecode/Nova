@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 
 use nova_engine::{Engine, EngineError, EngineLimits, MemoryLimits};
 use nova_types::{Point, SeriesKey};
-use nova_wal::to_earlier_format;
+use nova_wal::{Wal, to_earlier_format};
 use tempfile::tempdir;
 
 /// The length of a mark in a log, with its header.
@@ -111,6 +111,21 @@ fn open_with_log(directory: &Path, log: &[u8]) -> Result<Engine, EngineError> {
     Engine::open(directory)
 }
 
+/// Returns the log that a start kept, if it is still there. Soon after the start, its points are moved to a segment in
+/// the background. Then the log is renamed, and `nova.wal` becomes a marker that says it was moved.
+fn kept_log(directory: &Path) -> Option<Vec<u8>> {
+    let active = directory.join("nova.wal");
+    let found = fs::read(&active);
+    // Asked after reading, so that a log moved in between is read under its new name. Neither is there for a moment,
+    // after the log was renamed and before the marker is written.
+    let is_moved = Wal::is_moved(&active).unwrap_or(true);
+    if is_moved {
+        fs::read(directory.join("nova.wal.damaged-1")).ok()
+    } else {
+        found.ok()
+    }
+}
+
 #[test]
 fn log_cut_at_every_byte_recovers_all_complete_writes() {
     let (log, checkpoints) = build_log();
@@ -183,8 +198,8 @@ fn a_log_that_was_cut_in_its_start_is_kept_as_it_is() {
         assert!(state(&engine).iter().all(Vec::is_empty), "cut at {cut}");
         // That is how long it takes to see that it's a start.
         if cut >= 14 {
-            let found = fs::read(directory.path().join("nova.wal")).unwrap();
-            assert_eq!(found, log[..cut], "cut at {cut}");
+            let found = kept_log(directory.path());
+            assert_eq!(found.as_deref(), Some(&log[..cut]), "cut at {cut}");
             assert_eq!(engine.status().damaged_logs.len(), 1, "cut at {cut}");
         }
     }
@@ -224,7 +239,10 @@ fn check_damage(log: &[u8], ends: &[usize], bytes: impl Iterator<Item = usize>) 
                 ));
             }
             // The log is kept as it is, or cut where the damage is, with a mark after it.
-            let after = fs::read(directory.path().join("nova.wal")).unwrap();
+            let Some(after) = kept_log(directory.path()) else {
+                wrong.push(format!("({byte}, {bit}): the log is gone"));
+                continue;
+            };
             let kept = [0, MARK_FRAME_BYTES].into_iter().find_map(|marks| {
                 let kept = after.len().checked_sub(marks)?;
                 (kept <= damaged.len() && after[..kept] == damaged[..kept]).then_some(kept)
