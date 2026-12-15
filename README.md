@@ -26,7 +26,7 @@ time series.
 | :---: | :---: | :---: | :---: | :---: |
 | writes per second, each on disk before it is confirmed | points per second in batches, just as safe | points per second if a second of data may be lost | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
 
-<div align="center"><sub>Measured on a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
+<div align="center"><sub>Measured on a laptop, until a server replaces these. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
 
 > [!WARNING]
 > Nova is pre-alpha software and has no release yet. File formats and commands will change. Don't use it
@@ -61,7 +61,8 @@ timestamp  value
 That is the average of both hosts over the whole time. `QUERY` can also filter by regular expression, give one value for each minute, and
 compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
 [OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server. The
-[examples](examples/README.md) are complete programs in Python and Rust.
+[guides](docs/guides/README.md) go through one task each, step by step, such as installing Nova or making room on a full
+disk. The [examples](examples/README.md) are complete programs in Python and Rust.
 
 ### With Docker
 
@@ -116,8 +117,11 @@ The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned
 
 ## How fast is it?
 
-All of this was measured on an Apple M4 laptop with 16 GB of memory, with clients and server on the same machine.
-Every result can be repeated with the tools in this repository, and other hardware will give other numbers.
+**These are results from a laptop, and a server will replace them.** It is an Apple M4 with 16 GB of memory, with
+clients and server on the same machine. Nova is made for Linux servers, whose disks can be much faster or slower. A
+[comparison with other databases](benchmarks/comparison/README.md) on such a server is prepared and hasn't run yet.
+
+Every result can be repeated with the tools in this repository.
 
 ### Writing
 

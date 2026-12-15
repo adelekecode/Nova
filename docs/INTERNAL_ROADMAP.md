@@ -75,7 +75,7 @@ N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, t
 Begun, and not merged yet: N-33, segment format 2. The designs of N-22, N-26,
 and N-28 are accepted.
 
-[The plan for the second half](SECOND_HALF_PLAN.md) divides the 80 items that were open before N-14 into issues N-14 to N-46,
+[The plan for the second half](SECOND_HALF_PLAN.md) divides the 80 items that were open before N-14 into issues N-14 to N-47,
 and says which can be built at the same time. It also covers what is left from the issues above.
 
 An issue is done when its roadmap items are implemented, covered by automated tests, and documented,

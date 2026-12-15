@@ -13,7 +13,6 @@ cargo-fuzz = true
 crc32fast = "1.4"
 libfuzzer-sys = "0.4"
 nova-compression = { path = "../crates/compression" }
-nova-index = { path = "../crates/index" }
 nova-prometheus = { path = "../crates/prometheus" }
 nova-promql = { path = "../crates/promql" }
 nova-protocol = { path = "../crates/protocol" }
@@ -110,13 +109,6 @@ bench = false
 [[bin]]
 name = "deletions"
 path = "fuzz_targets/deletions.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "index_snapshot"
-path = "fuzz_targets/index_snapshot.rs"
 test = false
 doc = false
 bench = false

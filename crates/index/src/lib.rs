@@ -1,9 +1,8 @@
 //! Finds the series that match label conditions without scanning every series.
 //!
-//! A [`SeriesIndex`] gives every [`SeriesKey`](nova_types::SeriesKey) a permanent
-//! [`SeriesId`](nova_types::SeriesId) and records which series have each metric name and label
-//! value. [`IndexLimits`] bound how many series it accepts. `FORMAT.md` describes the snapshots it
-//! is stored in.
+//! A [`SeriesIndex`] gives every [`SeriesKey`](nova_types::SeriesKey) a
+//! [`SeriesId`](nova_types::SeriesId) that never changes, and records which series have each metric name and label
+//! value. [`IndexLimits`] bound how many series it accepts. It lives only in memory.
 //!
 //! ```
 //! use nova_index::{IndexLimits, SeriesIndex};
@@ -31,7 +30,6 @@ mod memory;
 mod pattern;
 mod postings;
 mod select;
-mod snapshot;
 
 pub use discovery::Part;
 pub use error::IndexError;

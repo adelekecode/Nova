@@ -178,6 +178,8 @@ Nova has not had a release yet.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
   less. Clients wait if there are more.
 - `/status`, two metrics, and the log say when memory is short, or when most series exist that the limits allow.
+- Every problem in `/status` and most in the log name a page that says whether data is at risk and what to do.
+  [All of them](docs/guides/problems/README.md)
   [How to watch this](docs/OPERATIONS.md#monitoring)
 - With many series, files are merged earlier when their indexes take up much of `max_memory_bytes`. Writes then wait
   for that instead of being refused. If nothing helps, the `MEMORY_LIMIT` error and the log say what fills the memory.

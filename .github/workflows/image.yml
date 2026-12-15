@@ -83,6 +83,23 @@ jobs:
           docker compose down
           docker compose up --detach --wait
           expect "Read" "$(nova RANGE restart.test 0 1800000000000)" "POINTS 1 1700000000000 42.5"
+
+          # The guide says this for updates. Its own commands run here, so that they can't differ.
+          follow() {
+            python3 scripts/follow_guides.py --show installing "$1" > commands
+            bash -euxo pipefail commands
+          }
+          expect "Limit" "$(nova RETENTION SET restart.test 36500d)" OK
+          before=$(nova RETENTION)
+          follow "Copy the data with Docker" | tee files
+          grep --line-regexp --fixed-strings ./nova.wal files
+          docker compose up --detach --wait
+          expect "Write after the copy" "$(nova WRITE restart.test 1700000001000 43.5)" OK
+          follow "Go back to the copy with Docker"
+          expect "Read from the copy" "$(nova RANGE restart.test 0 1800000000000)" "POINTS 1 1700000000000 42.5"
+          expect "Limits from the copy" "$(nova RETENTION)" "$before"
+          # It can also write there, so the files still belong to the right user.
+          expect "Write to the copy" "$(nova WRITE restart.test 1700000002000 44.5)" OK
         env:
           ARCH: ${{ matrix.arch }}
 

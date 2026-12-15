@@ -294,7 +294,11 @@ impl State {
             Ok(found) => found,
             Err(error) => {
                 if last.failure.is_none() {
-                    warn!(%error, "failed to find out how much space is left on the disk");
+                    warn!(
+                        %error,
+                        see = "docs/guides/problems/disk-unknown.md",
+                        "failed to find out how much space is left on the disk"
+                    );
                 }
                 last.failure = Some(error.to_string());
                 return false;
@@ -317,15 +321,25 @@ impl State {
         last.status = Some(status);
         drop(last);
 
-        for (what, before, now) in [
-            ("the limit for warnings", warning, status.warning),
-            ("the limit for writes", minimum, status.minimum),
+        for (what, before, now, see) in [
+            (
+                "the limit for warnings",
+                warning,
+                status.warning,
+                "docs/guides/problems/disk-filling-up.md",
+            ),
+            (
+                "the limit for writes",
+                minimum,
+                status.minimum,
+                "docs/guides/problems/disk-full.md",
+            ),
         ] {
             let (free_bytes, limit_bytes) = (status.free_bytes, now.bytes);
             if now.is_reached && !before.is_reached {
                 warn!(
                     free_bytes,
-                    limit_bytes, "the disk has less space left than {what}"
+                    limit_bytes, see, "the disk has less space left than {what}"
                 );
             } else if before.is_reached && !now.is_reached {
                 info!(

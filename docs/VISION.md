@@ -14,7 +14,7 @@ people already have should work. General Redis commands and data types stay out 
 
 Nova aims to make high-volume time-series storage:
 
-- Fast for sustained ingestion and recent reads
+- Fast by itself, on any machine, for sustained ingestion and recent reads
 - Compact for long histories
 - Predictable at the tail, not only impressive at the median
 - Simple enough for a small team to operate
@@ -64,6 +64,7 @@ Nova will not try to beat every database at every workload. Each development sta
 one measurable objective, build the instrumentation required to test it, and publish results with
 enough detail to reproduce them.
 
-Early objectives focus on correctness and recovery. Performance leadership, if achieved, must be
-earned after those foundations.
+Early objectives focused on correctness and recovery. On those foundations, Nova has to be very fast
+on any machine, as Redis is. That comes from doing little work for each request and each point. Tuning
+for a certain disk or server comes second.
 

@@ -19,6 +19,19 @@ Python 3.9 or newer and the version of Rust in `rust-toolchain.toml`.
 `python3 scripts/readme_charts.py` draws `docs/images/writes-*.svg` and `storage-*.svg` again from the published
 results that it names. It only needs Python.
 
+## Guides
+
+`follow_guides.py` types what the [guides](../docs/guides/README.md) say, against a real server, and compares the
+answers. CI does this for every change. It needs `redis-cli`, and the ports 7422 and 7423 have to be free:
+
+```bash
+cargo build -p nova-server -p nova-cli
+python3 scripts/follow_guides.py target/debug
+```
+
+Add names of guides, such as `expiry`, to follow only those. The workflow for the container image also runs the commands
+for Docker, which it gets with `--show`.
+
 ## Profiling
 
 Both scripts build Nova with debugging symbols in `target/profiling`, put it under load with

@@ -53,12 +53,10 @@ impl Default for IndexLimits {
 /// # Identifiers
 ///
 /// An identifier always means the same series. It is never used for another one, not even after
-/// the series is removed or the index is loaded from a snapshot. Creating a removed series again
-/// gives it a new identifier.
+/// the series is removed. Creating a removed series again gives it a new identifier.
 ///
-/// Identifiers become permanent when [`SeriesIndex::save`] returns. Those assigned later are lost
-/// in a crash and may then go to other series, so nothing durable may refer to an identifier that
-/// is not yet in a durable snapshot.
+/// This only holds for one index. The next start creates a new one with other identifiers, so nothing that is
+/// stored or sent may refer to them.
 #[derive(Debug, Default)]
 pub struct SeriesIndex {
     pub(crate) limits: IndexLimits,
@@ -116,7 +114,7 @@ impl SeriesIndex {
         }
         self.check_limits(key)?;
         let id = SeriesId(self.next_id);
-        self.insert(id, key.clone());
+        self.insert(key.clone());
         Ok(id)
     }
 
@@ -128,7 +126,7 @@ impl SeriesIndex {
         if let Some((known, _)) = self.ids.get_key_value(&key) {
             return Arc::clone(known);
         }
-        self.insert(SeriesId(self.next_id), key)
+        self.insert(key)
     }
 
     /// Returns the identifier of a series.
@@ -207,8 +205,10 @@ impl SeriesIndex {
         self.tombstones
     }
 
-    /// Adds a series that does not exist yet, under an identifier no lower than `next_id`.
-    pub(crate) fn insert(&mut self, id: SeriesId, key: SeriesKey) -> Arc<SeriesKey> {
+    /// Adds a series that does not exist yet, under the next identifier.
+    fn insert(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
+        let id = SeriesId(self.next_id);
+        self.next_id += 1;
         self.content_bytes += self.growth_bytes(&key);
         let postings = self.metrics.entry(key.metric.clone()).or_default();
         postings.push(id);
@@ -222,8 +222,6 @@ impl SeriesIndex {
         let key = Arc::new(key);
         self.ids.insert(Arc::clone(&key), id);
         self.keys.insert(id, Arc::clone(&key));
-        // Cannot overflow in practice: snapshots with extreme identifiers are rejected.
-        self.next_id = id.0 + 1;
         key
     }
 

@@ -1,7 +1,7 @@
 # Running Nova
 
 How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients
-can send.
+can send, and the [guides](guides/README.md) go through common tasks step by step.
 
 ## Starting and stopping
 
@@ -32,8 +32,9 @@ With `unsafe`, confirmed writes that can be lost were all made within one second
 can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
 can afford to lose.
 
-On an Apple M4 laptop, one client that waits for each answer stores about 220 points per second with `group` and
-34,000 with `unsafe`. With 64 clients, it is 7,800 and 167,000
+How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
+that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
+`unsafe`. With 64 clients, it is 7,800 and 167,000
 ([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
 mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 
@@ -148,7 +149,7 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | `/health` | 200, or 503 if the server has to be restarted |
 | `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
-| `/status` | A summary, and what is wrong at the moment |
+| `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before

@@ -188,11 +188,11 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 6 — labels and indexing
 
 - [x] Canonical, immutable label sets
-- [~] Stable internal series IDs
+- [x] Internal series IDs that stay the same while Nova runs. Nothing needs them to last longer ([RFC 0025](docs/rfcs/0025-store-the-index.md))
 - [x] Inverted index from label pairs to candidate series
 - [x] Exact, negative, regular-expression, and existence matchers
 - [x] Cardinality accounting and configurable limits
-- [ ] Index persistence and recovery
+- [x] Index recovery from the segments and the log. Storing the index was measured, and isn't worth it ([RFC 0025](docs/rfcs/0025-store-the-index.md))
 - [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
