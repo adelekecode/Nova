@@ -42,7 +42,6 @@ struct QueuedWrites {
 
 enum Reply {
     /// What became of the only one.
-    #[cfg(any(feature = "http", test))]
     One(oneshot::Sender<Result<(), CommitError>>),
     /// What became of each, in order.
     All(oneshot::Sender<Vec<Result<(), CommitError>>>),
@@ -223,6 +222,30 @@ impl WriteQueue {
         commits
     }
 
+    /// Takes the memory that writes need until they are stored, if there is enough without waiting. Otherwise, returns
+    /// the writes.
+    fn try_reserve(
+        &self,
+        parts: Parts,
+        units: &[u32],
+    ) -> Result<Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError>, Parts> {
+        let memory = Arc::clone(&self.memory).try_acquire_many_owned(self.units_of_all(units));
+        match memory {
+            Ok(memory) => Ok(parts.unpack().map(|writes| (writes, memory))),
+            Err(_) => Err(parts),
+        }
+    }
+
+    /// Returns how much of the memory writes take together. One that takes more than there is has to wait until it is
+    /// alone.
+    fn units_of_all(&self, units: &[u32]) -> u32 {
+        units
+            .iter()
+            .copied()
+            .fold(0, u32::saturating_add)
+            .min(self.max_units)
+    }
+
     /// Takes the memory that writes need until they are stored. Before waiting for it, `before_waiting` runs, and the
     /// writes are packed.
     async fn reserve<F: Future<Output = ()>>(
@@ -231,9 +254,7 @@ impl WriteQueue {
         units: &[u32],
         before_waiting: impl FnOnce() -> F,
     ) -> Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError> {
-        let all = units.iter().copied().fold(0, u32::saturating_add);
-        // A request that takes more than there is has to wait until it is alone.
-        let all = all.min(self.max_units);
+        let all = self.units_of_all(units);
         let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
         let (parts, memory) = if let Ok(memory) = memory {
             (parts, memory)
@@ -247,8 +268,13 @@ impl WriteQueue {
     }
 }
 
-/// What became of each write of a message, in order.
-type Results = oneshot::Receiver<Vec<Result<(), CommitError>>>;
+/// What became of the writes of a message.
+enum Results {
+    /// Of its only one, which needs no list.
+    One(oneshot::Receiver<Result<(), CommitError>>),
+    /// Of each, in order, and how many there are.
+    All(usize, oneshot::Receiver<Vec<Result<(), CommitError>>>),
+}
 
 /// A write that a [`Collector`] has. [`Collector::next`] says what became of it.
 #[derive(Debug)]
@@ -263,8 +289,8 @@ pub struct Collector {
     writes: Vec<PreparedWrite>,
     payments: Vec<Payment>,
     memory: Option<OwnedSemaphorePermit>,
-    /// What became of the writes that were handed over, for each message, in order, with how many writes it has.
-    handed_over: VecDeque<(usize, Results)>,
+    /// What became of the writes that were handed over, for each message, in order.
+    handed_over: VecDeque<Results>,
     /// What became of the writes of the first message that were not asked about yet.
     results: VecDeque<Result<(), CommitError>>,
 }
@@ -288,16 +314,27 @@ impl Collector {
         payments: Vec<Payment>,
     ) -> Vec<Result<Collected, CommitError>> {
         let units = parts.units();
-        let queue = self.queue.clone();
-        // Those collected so far must not hold memory that this one waits for.
-        let ready = queue.reserve(parts, &units, || self.hand_over()).await;
+        let ready = match self.queue.try_reserve(parts, &units) {
+            Ok(ready) => ready,
+            Err(parts) => {
+                let queue = self.queue.clone();
+                // Those collected so far must not hold memory that this one waits for.
+                queue.reserve(parts, &units, || self.hand_over()).await
+            }
+        };
         let (writes, memory) = match ready {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
         let count = writes.len();
-        self.writes.extend(writes);
-        self.payments.extend(payments);
+        // Mostly, there is nothing yet, and they need not be copied.
+        if self.writes.is_empty() {
+            self.writes = writes;
+            self.payments = payments;
+        } else {
+            self.writes.extend(writes);
+            self.payments.extend(payments);
+        }
         match &mut self.memory {
             Some(held) => held.merge(memory),
             None => self.memory = Some(memory),
@@ -314,11 +351,16 @@ impl Collector {
             return;
         }
         let count = self.writes.len();
-        let (reply, result) = oneshot::channel();
-        let queued = self.take(Reply::All(reply));
+        let (queued, results) = if count == 1 {
+            let (reply, result) = oneshot::channel();
+            (self.take(Reply::One(reply)), Results::One(result))
+        } else {
+            let (reply, result) = oneshot::channel();
+            (self.take(Reply::All(reply)), Results::All(count, result))
+        };
         // If the writer has stopped, the reply never comes, which says so.
         let _ = self.queue.sender.send(queued).await;
-        self.handed_over.push_back((count, result));
+        self.handed_over.push_back(results);
     }
 
     /// Returns what became of the next collected write, in the order in which they were added. Hands over what was
@@ -328,12 +370,17 @@ impl Collector {
             if self.handed_over.is_empty() {
                 self.hand_over().await;
             }
-            let Some((count, result)) = self.handed_over.pop_front() else {
-                return Err(CommitError::Stopped);
-            };
-            let results = result.await.unwrap_or_default();
-            self.results = results.into();
-            self.results.resize(count, Err(CommitError::Stopped));
+            match self.handed_over.pop_front() {
+                None => return Err(CommitError::Stopped),
+                Some(Results::One(result)) => {
+                    return result.await.unwrap_or(Err(CommitError::Stopped));
+                }
+                Some(Results::All(count, result)) => {
+                    let results = result.await.unwrap_or_default();
+                    self.results = results.into();
+                    self.results.resize(count, Err(CommitError::Stopped));
+                }
+            }
         }
         self.results
             .pop_front()
@@ -410,12 +457,16 @@ fn commit_groups(
     mut commit: impl FnMut(Vec<PreparedWrite>) -> Result<Vec<Result<usize, EngineError>>, EngineError>,
 ) {
     let mut next = None;
+    // Kept from one group to the next, so that most need no memory of their own.
+    let mut group = Vec::new();
+    let mut replies = Vec::new();
+    let mut results = Vec::new();
     loop {
         let Some(first) = next.take().or_else(|| queue.blocking_recv()) else {
             break;
         };
         let mut count = first.writes.len();
-        let mut group = vec![first];
+        group.push(first);
         while count < max_writes {
             let Ok(queued) = queue.try_recv() else {
                 break;
@@ -428,18 +479,21 @@ fn commit_groups(
             count += queued.writes.len();
             group.push(queued);
         }
-        let mut writes = Vec::with_capacity(count);
-        let mut replies = Vec::with_capacity(group.len());
-        for queued in group {
+        let mut writes = Vec::new();
+        for queued in group.drain(..) {
             replies.push((
                 queued.writes.len(),
                 queued.payments,
                 queued.reply,
                 queued.memory,
             ));
-            writes.extend(queued.writes);
+            // The writes of the only message need not be copied.
+            if writes.is_empty() {
+                writes = queued.writes;
+            } else {
+                writes.extend(queued.writes);
+            }
         }
-        let mut results = Vec::with_capacity(count);
         while !writes.is_empty() {
             let rest = writes.split_off(writes.len().min(max_writes));
             let size = writes.len();
@@ -449,27 +503,34 @@ fn commit_groups(
                         .into_iter()
                         .map(|result| result.map_err(CommitError::from)),
                 ),
-                Err(error) => results.extend(vec![Err(CommitError::from(error)); size]),
+                Err(error) => {
+                    let error = CommitError::from(error);
+                    results.extend((0..size).map(|_| Err(error.clone())));
+                }
             }
         }
-        let mut results = results.into_iter();
-        for (size, payments, reply, _memory) in replies {
-            let mut answers = Vec::with_capacity(size);
-            for (payment, result) in payments.into_iter().zip(results.by_ref().take(size)) {
-                let created = result.as_ref().copied().unwrap_or(0);
-                new_series.settle(payment.origin, payment.series, created);
-                answers.push(result.map(drop));
-            }
+        let mut stored = results.drain(..);
+        for (size, payments, reply, _memory) in replies.drain(..) {
+            let mut answers =
+                payments
+                    .into_iter()
+                    .zip(stored.by_ref().take(size))
+                    .map(|(payment, result)| {
+                        let created = result.as_ref().copied().unwrap_or(0);
+                        new_series.settle(payment.origin, payment.series, created);
+                        result.map(drop)
+                    });
             // The client may have disconnected while its write was in progress.
             match reply {
-                #[cfg(any(feature = "http", test))]
                 Reply::One(reply) => {
-                    let _ = reply.send(answers.pop().unwrap_or(Err(CommitError::Stopped)));
+                    let answer = answers.next().unwrap_or(Err(CommitError::Stopped));
+                    answers.for_each(drop);
+                    let _ = reply.send(answer);
                 }
                 Reply::All(reply) => {
-                    let _ = reply.send(answers);
+                    let _ = reply.send(answers.collect());
                 }
-                Reply::Nobody => {}
+                Reply::Nobody => answers.for_each(drop),
             }
         }
     }
