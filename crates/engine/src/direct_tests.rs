@@ -217,16 +217,73 @@ fn a_write_is_given_back_while_the_log_or_memory_is_held() {
     committed(engine.try_commit(given_back));
 }
 
+/// As a command of Redis creates its key.
 #[test]
-fn a_write_that_creates_a_series_is_given_back() {
+fn a_lone_write_creates_its_series_at_once() {
     let directory = tempdir().unwrap();
     let disk = FakeDisk::default();
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
     let before = state(&engine);
-    let given_back = engine.try_commit(write(100, 1.0)).unwrap_err();
+    assert!(!committed(engine.try_commit(write(100, 1.0))).is_full);
+    let after = state(&engine);
+    assert_eq!(after.points, [(100, 1.0)]);
+    assert_eq!(after.written, before.written + 1);
+    assert!(after.bytes > before.bytes, "in the log");
+    assert_eq!(engine.status().series, 1);
+    // The next one finds it.
+    committed(engine.try_commit(write(200, 2.0)));
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+
+    // After a start, it is there with its points.
+    drop(engine);
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+}
+
+/// The writer refuses it, and says why, as for any write.
+#[test]
+fn a_write_whose_series_would_be_refused_is_given_back() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let mut limits = limits(1_000);
+    limits.series.series = 1;
+    let options = EngineOptions {
+        limits,
+        durability: Durability::Fast,
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    commit(&engine, 100, 1.0);
+    let other = || PreparedWrite::point("mem".parse().unwrap(), Point::new(100, 1.0)).unwrap();
+    let before = state(&engine);
+    let given_back = engine.try_commit(other()).unwrap_err();
     assert_eq!(state(&engine), before);
+    assert_eq!(engine.status().series, 1);
+    assert_eq!(given_back.frame, other().frame);
     let results = engine.commit_group(vec![given_back]).unwrap();
-    assert_eq!(results[0].as_ref().unwrap(), &1);
+    assert!(results[0].is_err(), "{results:?}");
+}
+
+/// Creating a series keeps queries out for a moment. A connection doesn't wait for one that reads.
+#[test]
+fn a_write_that_creates_a_series_is_given_back_while_memory_is_read() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    let before = state(&engine);
+    let reading = engine.shared.read_memory();
+    let given_back = engine.try_commit(write(100, 1.0)).unwrap_err();
+    drop(reading);
+    assert_eq!(state(&engine), before);
+    assert_eq!(engine.status().series, 0);
+    committed(engine.try_commit(given_back));
+    assert_eq!(points(&engine), [(100, 1.0)]);
 }
 
 /// A direct write may fill memory. The next one goes to the writer then, and so does a commit without writes, which
