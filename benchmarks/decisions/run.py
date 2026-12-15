@@ -15,9 +15,11 @@ import argparse
 import collections
 import datetime
 import json
+import math
 import os
 import pathlib
 import platform
+import re
 import resource
 import shlex
 import shutil
@@ -255,6 +257,149 @@ class Plan:
             check=check,
             text=True,
         )
+
+
+# PR 91 is measured with Criterion's read_path benchmark of nova-bench, by scripts/compare_benches.py, as its author
+# asked. It needs no server, and runs after the others. Its threshold is part of these options.
+AGGREGATION = "aggregation"
+AGGREGATION_PULL = 91
+AGGREGATION_OPTIONS = ["--filter", "query/", "--expect", "_by_|rate", "--rounds", "8", "--faster", "5", "--slower", "3"]
+AGGREGATION_MINUTES = 45
+
+
+def aggregation_commits(plan, replacements):
+    """PR 91's commit, and the commit of dev that it has merged, unless --commit names others."""
+    given = dict(replacement.split("=", 1) for replacement in replacements)
+    remote = plan.options.remote
+    if f"{AGGREGATION}.new" not in given or f"{AGGREGATION}.base" not in given:
+        plan.run(
+            [
+                "git",
+                "-C",
+                REPOSITORY,
+                "fetch",
+                remote,
+                f"+pull/{AGGREGATION_PULL}/head:refs/decisions/pr-{AGGREGATION_PULL}",
+                "+dev:refs/decisions/dev",
+            ]
+        )
+
+    def known(*arguments):
+        found = subprocess.run(["git", "-C", str(REPOSITORY), *arguments], capture_output=True, text=True)
+        return found.stdout.strip() if found.returncode == 0 else None
+
+    new = given.get(f"{AGGREGATION}.new") or known("rev-parse", f"refs/decisions/pr-{AGGREGATION_PULL}")
+    base = given.get(f"{AGGREGATION}.base") or (new and known("merge-base", new, "refs/decisions/dev"))
+    return base or "<dev>", new or f"<PR-{AGGREGATION_PULL}>"
+
+
+def not_ready(base, new):
+    """Why PR 91 can't be measured yet, or None."""
+    if not (REPOSITORY / "scripts" / "compare_benches.py").exists():
+        return "scripts/compare_benches.py isn't in this checkout yet. It comes with read-bench-49d1524.patch on dev."
+    for name, commit in (("dev", base), (f"PR {AGGREGATION_PULL}", new)):
+        if not has_commit(commit):
+            return f"the commit {commit} of {name} isn't in this clone"
+        if not has_commit(f"{commit}:crates/bench/benches/read_path.rs"):
+            missing = f"{name} at {commit[:12]} has no read_path benchmark"
+            return f"{missing}: PR {AGGREGATION_PULL} has to merge a dev that has it"
+    return None
+
+
+def measure_aggregation(plan, base, new):
+    """Runs compare_benches.py once, and keeps its table and its record in --results."""
+    options = plan.options
+    folder = options.results / AGGREGATION
+    if (folder / "comparison.json").exists():
+        plan.say(f"## {AGGREGATION}: done already")
+        return
+    plan.say(f"## {AGGREGATION}: PR {AGGREGATION_PULL} at {new[:12]} against dev at {base[:12]}")
+    command = [
+        sys.executable,
+        REPOSITORY / "scripts" / "compare_benches.py",
+        base,
+        new,
+        *AGGREGATION_OPTIONS,
+        "--work",
+        options.work / "compare",
+    ]
+    if plan.dry:
+        plan.say(
+            "  first check that this checkout has scripts/compare_benches.py, and both commits the read_path benchmark"
+        )
+        plan.show(command, where=REPOSITORY)
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    why = not_ready(base, new)
+    if why:
+        (folder / "not-ready.txt").write_text(why + "\n")
+        plan.say(f"  not ready, so left out: {why}")
+        return
+    (folder / "not-ready.txt").unlink(missing_ok=True)
+    plan.show(command, where=REPOSITORY)
+    done = subprocess.run([str(part) for part in command], cwd=REPOSITORY, stdout=subprocess.PIPE, text=True)
+    print(done.stdout, flush=True)
+    (folder / "table.txt").write_text(done.stdout)
+    # 0 if it ships, 1 if not, and 2 if it failed.
+    if done.returncode not in (0, 1):
+        (folder / "not-ready.txt").write_text(f"compare_benches.py failed with {done.returncode}; see above\n")
+        return
+    shutil.copy2(options.work / "compare" / "comparison.json", folder / "comparison.json")
+
+
+def report_aggregation(options):
+    """The section of summary.md for PR 91, from the record of compare_benches.py."""
+    folder = options.results / AGGREGATION
+    if not folder.exists():
+        return []
+    lines = [
+        f"## Faster aggregation (PR {AGGREGATION_PULL})",
+        "",
+        "Are aggregations by period and rates faster, without any query getting slower? Criterion's read_path "
+        "benchmark, measured by scripts/compare_benches.py, alone on the machine.",
+        "",
+    ]
+    if not (folder / "comparison.json").exists():
+        why = (folder / "not-ready.txt").read_text().strip() if (folder / "not-ready.txt").exists() else "unknown"
+        return lines + [f"Not measured: {why}", ""]
+    record = json.loads((folder / "comparison.json").read_text())
+    settings = record["arguments"]
+    expected = re.compile(settings["expect"])
+    faster, slower = float(settings["faster"]), float(settings["slower"])
+    times = record["times_ns"]
+    microseconds = Metric("", "", "µs", "lower")
+    lines += [
+        f"PR {AGGREGATION_PULL} at {record['commits']['new'][:12]} against dev at {record['commits']['base'][:12]}, "
+        f"{settings['rounds']} rounds. Thresholds from the pull request's author.",
+        "",
+        "| Benchmark | dev | PR 91 | Change | Threshold | Result |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    ratios, slowest = [], None
+    for name in sorted(set(times["base"]) & set(times["new"])):
+        base = [value / 1000 for value in times["base"][name]]
+        new = [value / 1000 for value in times["new"][name]]
+        ratio = statistics.median(new) / statistics.median(base)
+        if slowest is None or ratio > slowest[1]:
+            slowest = (name, ratio)
+        if expected.search(name):
+            ratios.append(ratio)
+            rule, result = f"together at least {faster:g}% faster", "see below"
+        else:
+            rule = f"at most {slower:g}% slower"
+            result = "met" if ratio <= 1 + slower / 100 else "**not met**"
+        lines.append(
+            f"| {name} | {cell(base, microseconds)} | {cell(new, microseconds)} | {change(base, new)} "
+            f"| {rule} | {result} |"
+        )
+    together = math.exp(statistics.fmean(math.log(ratio) for ratio in ratios)) if ratios else None
+    if together is not None:
+        met = "met" if together <= 1 - faster / 100 else "**not met**"
+        lines += ["", f"The {len(ratios)} expected ones together: {(together - 1) * 100:+.1f}% ({met})."]
+    if slowest:
+        lines.append(f"Slowest change: {slowest[0]} {(slowest[1] - 1) * 100:+.1f}% (at most +{slower:g}% allowed).")
+    lines += ["", f"All thresholds met: {'**yes**' if record['ships'] else '**no**'}.", ""]
+    return lines
 
 
 def git(*arguments):
@@ -691,7 +836,9 @@ def measure(options):
     SHOW_TASKSET = options.dry_run
     plan = Plan(options)
     chosen = [item for item in items() if not options.only or item.key in options.only]
-    replace(chosen, options.commit)
+    with_aggregation = not options.only or AGGREGATION in options.only
+    replacements = options.commit or []
+    replace(chosen, [given for given in replacements if not given.startswith(AGGREGATION + ".")])
     if not plan.dry and platform.system() != "Linux":
         sys.exit("This measures on Linux only, since it reads /proc. On other systems, use --dry-run.")
     if not plan.dry:
@@ -704,13 +851,14 @@ def measure(options):
     plan.say("# Build")
     client_commit = git("rev-parse", "HEAD")
     if (
-        not plan.dry
+        chosen
+        and not plan.dry
         and subprocess.run(
             ["git", "-C", str(REPOSITORY), "merge-base", "--is-ancestor", CLIENT_NEEDS, "HEAD"]
         ).returncode
     ):
         sys.exit(f"This checkout is older than {CLIENT_NEEDS[:7]}, whose nova-bench sends TS.RANGE. Update dev first.")
-    bench = Bench(plan, build(plan, client_commit, "nova-bench"))
+    bench = Bench(plan, build(plan, client_commit, "nova-bench")) if chosen else None
     programs, built = {}, {}
     for item in chosen:
         for index, version in enumerate(item.versions):
@@ -722,10 +870,14 @@ def measure(options):
     if any(version.encrypted for item in chosen for version in item.versions):
         make_certificate(plan)
 
-    describe_machine(plan, client_commit, chosen)
+    aggregation = aggregation_commits(plan, [given for given in replacements if given.startswith(AGGREGATION + ".")])
+    if not with_aggregation:
+        aggregation = None
+    describe_machine(plan, client_commit, chosen, aggregation)
     runs = sum(len(item.versions) * len(item.runs) for item in chosen) * options.rounds
     each = options.warmup_seconds + options.seconds + 10
-    plan.say(f"# Measure: {runs} runs, about {runs * each / 3600:.1f} hours")
+    hours = runs * each / 3600 + (AGGREGATION_MINUTES / 60 if aggregation else 0)
+    plan.say(f"# Measure: {runs} runs with servers, then PR {AGGREGATION_PULL} alone: about {hours:.1f} hours")
     for number in range(1, options.rounds + 1):
         for item in chosen:
             for version in round_order(item.versions, number):
@@ -743,6 +895,8 @@ def measure(options):
                 if not plan.dry:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps({"commit": version.commit, "numbers": numbers}, indent=2) + "\n")
+    if aggregation:
+        measure_aggregation(plan, *aggregation)
     if not plan.dry:
         report(options)
 
@@ -763,7 +917,7 @@ def replace(chosen, replacements):
             sys.exit(f"--commit {replacement}: there is no {name} among the chosen measurements")
 
 
-def describe_machine(plan, client_commit, chosen):
+def describe_machine(plan, client_commit, chosen, aggregation):
     options = plan.options
     lines = [
         f"- Date: {datetime.date.today().isoformat()}",
@@ -784,6 +938,8 @@ def describe_machine(plan, client_commit, chosen):
         lines.append(f"- Processor: {model}, {os.cpu_count()} cores")
         mount = subprocess.run(["df", "-T", str(options.data)], capture_output=True, text=True).stdout.splitlines()
         lines.append(f"- Disk: {mount[-1] if mount else 'unknown'}")
+    if aggregation:
+        lines.append(f"- {AGGREGATION}: dev {aggregation[0][:12]}, PR {AGGREGATION_PULL} {aggregation[1][:12]}")
     for item in chosen:
         lines.append(
             f"- {item.key}: " + ", ".join(f"{version.name} {version.commit[:12]}" for version in item.versions)
@@ -841,6 +997,7 @@ def report(options):
                 answer = "**yes**" if all(verdicts) else "**no**"
                 lines += ["", f"All thresholds met: {answer} ({sum(verdicts)} of {len(verdicts)})."]
             lines.append("")
+    lines += report_aggregation(options)
     text = "\n".join(lines)
     (options.results / "summary.md").write_text(text)
     print(text)
@@ -911,13 +1068,13 @@ def main():
     parser.add_argument(
         "--only",
         type=lambda text: set(text.split(",")),
-        help="answer-strings, single-write, rollups, heaps, or encryption, separated by commas",
+        help="answer-strings, single-write, rollups, heaps, encryption, or aggregation, separated by commas",
     )
     parser.add_argument(
         "--commit",
         action="append",
         metavar="ITEM.VERSION=SHA",
-        help="measure another commit, such as single-write.after=abc123 after a rebase",
+        help="measure another commit, such as single-write.after=abc123 after a rebase, or aggregation.new or .base",
     )
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--seconds", type=int, default=30)
@@ -938,8 +1095,9 @@ def main():
     if options.data is None:
         parser.error("--data is needed, except with --report")
     options.data = options.data.resolve()
-    if options.only and options.only - {item.key for item in items()}:
-        parser.error(f"unknown measurement: {', '.join(sorted(options.only - {item.key for item in items()}))}")
+    known = {item.key for item in items()} | {AGGREGATION}
+    if options.only and options.only - known:
+        parser.error(f"unknown measurement: {', '.join(sorted(options.only - known))}")
     measure(options)
 
 

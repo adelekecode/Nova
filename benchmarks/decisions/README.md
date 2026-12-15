@@ -7,7 +7,7 @@ nothing. `run.py` makes all of them with one command and writes one table, with 
 python3 benchmarks/decisions/run.py --data /mnt/nvme/decisions --results results/decisions
 ```
 
-It takes about two hours, and the builds come first. `--dry-run` prints every command without running any, and works
+It takes about three hours, and the builds come first. `--dry-run` prints every command without running any, and works
 on any system. `--only single-write,rollups` makes only some of them. A run that was interrupted goes on where it
 stopped, since rounds that exist are kept. `--report` writes the table again from the rounds that exist.
 
@@ -20,11 +20,12 @@ stopped, since rounds that exist are kept. `--report` writes the table again fro
 | Rollups, with all functions in one pass (PR 73) | PR 62 at aa1d4a3, and PR 73 at 122a3d1 | `QUERY ... AVG EVERY` of each of 200 series, and `MAX EVERY ... BY region`, over 1,000,000 points | Server processor time for each query at most 5% higher. It was 10% on 14 December |
 | Large blocks through mmap (PR 63's trial) | dev, with and without `MALLOC_MMAP_THRESHOLD_=1048576` | Writes of 100 points from 16 and from 64 clients, with 4 clients reading | Points per second, and the p99 of the reads, not worse by more than the spread. The trial saw about 12% fewer writes |
 | Two heaps against glibc's own number (PR 51) | dev, with Nova's two heaps and with `MALLOC_ARENA_MAX` at 8 per core | The same | The same, for two heaps |
+| Faster aggregation (PR 91) | The dev that PR 91 has merged, and PR 91 | Criterion's `read_path` benchmark of queries, through `scripts/compare_benches.py`, 8 rounds, alone after the others | **From its author:** `_by_` and `rate` together at least 5% faster as a geometric mean, and no query more than 3% slower |
 | Encrypted connections (PR 53) | dev, on `listen` and on `tls_listen` | Writes of 100 points from 16 clients, `LAST 1` and `RANGE` from 1 client, new connections, 1,000 open connections | Points per second at most 10% lower, the p99 of `LAST 1` at most 10% higher, and `RANGE` at most 15% more processor time. Connections are only shown |
 
-Only the thresholds of the single write were agreed, in its design note. The others are proposals, and the table says
-which is which. The **spread** is the highest round of the baseline minus its lowest: a change smaller than that can't
-be told apart from chance.
+The thresholds of the single write were agreed, in its design note, and PR 91's come from its author. The others are
+proposals, and the table says which is which. The **spread** is the highest round of the baseline minus its lowest: a
+change smaller than that can't be told apart from chance.
 
 ## How it measures
 
@@ -43,6 +44,10 @@ be told apart from chance.
   `--server-cpus` and `--client-cpus` change that.
 - **What it writes.** `summary.md` with the table, `machine.md` with the kernel, processor, disk and commits, a file
   for each round, and the server's output in `logs/`.
+
+PR 91 is measured differently, with the benchmark and the script that its author wrote for it. It needs no server and
+runs last. Until `scripts/compare_benches.py` is on dev and PR 91 has merged that dev, the table says so and leaves it
+out, and the next run tries again. `--commit aggregation.new=<commit>` and `aggregation.base=<commit>` measure others.
 
 ## Before running it
 
