@@ -1,11 +1,11 @@
 //! Backups: the list of files is read as it was written, and any change to a file is found.
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path};
 
 use nova_storage::{
-    Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, StorageError,
-    StoredDeletion, StoredDescription, StoredRule, StoredTarget, check_backup, store_deletions,
-    store_rules,
+    Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, RestoreWriter,
+    StorageError, StoredDeletion, StoredDescription, StoredRule, StoredTarget, check_backup,
+    store_deletions, store_rules,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::{TempDir, tempdir};
@@ -265,6 +265,44 @@ fn files_that_the_manifest_requires_are_listed() {
 }
 
 /// Larger than what is read at once.
+/// A restore starts from the manifest of the backup, and copies files only as they were when the backup was checked.
+#[test]
+fn a_restore_copies_files_only_as_they_were_checked() {
+    let (empty, target) = (tempdir().unwrap(), tempdir().unwrap());
+    let error = RestoreWriter::start(empty.path(), target.path(), 0).unwrap_err();
+    let is_missing =
+        matches!(&error, StorageError::Io { source, .. } if source.kind() == ErrorKind::NotFound);
+    assert!(is_missing, "{error}");
+
+    let (directory, backup) = backup();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    assert_eq!(writer.numbers(), [3, 1]);
+    let entry = |file| {
+        backup
+            .files
+            .iter()
+            .find(|entry| entry.file == file)
+            .unwrap()
+    };
+    // The new database gets a manifest of its own, once everything else is there.
+    let error = writer.copy(entry(BackupFile::Manifest)).unwrap_err();
+    assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+    let copied = |file: BackupFile| fs::read(file.path(target.path())).ok();
+    writer.copy(entry(BackupFile::Rules)).unwrap();
+    let rules = fs::read(BackupFile::Rules.path(directory.path())).unwrap();
+    assert_eq!(copied(BackupFile::Rules), Some(rules));
+
+    // A file that changed after the check is not copied.
+    let path = BackupFile::Segment(3).path(directory.path());
+    let mut contents = fs::read(&path).unwrap();
+    let last = contents.len() - 1;
+    contents[last] ^= 1;
+    fs::write(&path, contents).unwrap();
+    let error = writer.copy(entry(BackupFile::Segment(3))).unwrap_err();
+    assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    assert_eq!(copied(BackupFile::Segment(3)), None);
+}
+
 #[test]
 fn large_files_are_read_to_the_end() {
     let (directory, _) = backup();
