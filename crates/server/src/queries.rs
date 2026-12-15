@@ -222,6 +222,14 @@ impl Queries {
         }
     }
 
+    /// Returns the same queue, with less time for each query. It never has more than usual.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub fn within(&self, time: Duration) -> Self {
+        let mut queries = self.clone();
+        queries.limits.timeout = time.min(self.limits.timeout);
+        queries
+    }
+
     /// Returns the response to a query. Dropping the future stops the query.
     pub async fn answer(
         &self,
@@ -399,7 +407,7 @@ impl Queries {
 pub struct QueryRunner {
     pub engine: SharedEngine,
     pub limits: Limits,
-    cancellation: Cancellation,
+    pub cancellation: Cancellation,
     monitor: Arc<Monitor>,
 }
 
@@ -467,9 +475,13 @@ impl QueryRunner {
     pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
         let result = self.engine.query(query, &self.limits, &self.cancellation);
         let result = result.map_err(|error| Refusal::new(error.code(), error))?;
-        let scanned = result.explain.points_scanned;
-        self.monitor.metrics.query_points_scanned.add(scanned);
+        self.count_scanned(result.explain.points_scanned);
         Ok(result)
+    }
+
+    /// Counts the points that a successful query read.
+    pub fn count_scanned(&self, points: u64) {
+        self.monitor.metrics.query_points_scanned.add(points);
     }
 }
 

@@ -135,6 +135,12 @@ impl SeriesIndex {
         self.ids.get(key).copied()
     }
 
+    /// Returns the identifier that the next new series gets. All others have lower ones.
+    #[must_use]
+    pub const fn next_id(&self) -> SeriesId {
+        SeriesId(self.next_id)
+    }
+
     /// Returns the series with an identifier, unless it was removed.
     #[must_use]
     pub fn key(&self, id: SeriesId) -> Option<&SeriesKey> {

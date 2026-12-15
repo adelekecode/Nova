@@ -50,9 +50,29 @@ pub struct VisibleSeries {
 
 /// Which points of a series a query can see.
 #[derive(Clone)]
-struct Visible {
-    start: i64,
-    deletions: Vec<Arc<Deletion>>,
+pub struct Visible {
+    /// The first timestamp that has not expired.
+    pub start: i64,
+    /// What was deleted from it.
+    pub deletions: Vec<Arc<Deletion>>,
+}
+
+impl Visible {
+    pub fn new(key: &SeriesKey, cutoffs: &Cutoffs, deletions: &Deletions) -> Self {
+        Self {
+            start: cutoffs.of(key),
+            deletions: deletions.of(key),
+        }
+    }
+}
+
+/// A series that is to be read, before its points are kept for that.
+pub struct Found {
+    pub id: SeriesId,
+    pub key: Arc<SeriesKey>,
+    pub visible: Visible,
+    /// Which of its points are needed.
+    pub range: TimeRange,
 }
 
 impl View {
@@ -70,10 +90,7 @@ impl View {
         read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
     ) -> Result<Self, QueryError> {
         execution.check()?;
-        let visible = |key: &SeriesKey| Visible {
-            start: cutoffs.of(key),
-            deletions: earlier.of(key),
-        };
+        let visible = |key: &SeriesKey| Visible::new(key, cutoffs, earlier);
         let (memory, ids) = match query.selection() {
             Selection::Matching(selector) => {
                 let patterns = Patterns::compile(selector).map_err(index_error)?;
@@ -120,12 +137,35 @@ impl View {
             Operation::Last(count) => *count,
             Operation::Points | Operation::First(_) | Operation::Aggregate(_) => usize::MAX,
         };
-        let (start, end) = (query.range().start(), query.range().end());
+        let found = ids.into_iter().map(|(id, key, visible)| Found {
+            id,
+            key,
+            visible,
+            range: query.range(),
+        });
+        Self::capture(&memory, found, last, earlier, execution)
+    }
+
+    /// Keeps what the memory has of some series, of which each is there once. Those that have nothing in their range
+    /// any more are left out.
+    pub fn capture(
+        memory: &Memory,
+        found: impl ExactSizeIterator<Item = Found>,
+        last: usize,
+        earlier: &Deletions,
+        execution: &mut Execution,
+    ) -> Result<Self, QueryError> {
         let mut recent = Segment::default();
-        let mut series = Vec::with_capacity(ids.len());
+        let mut series = Vec::with_capacity(found.len());
         let deletions = memory.deletions();
-        for (id, key, mut visible) in ids {
-            let start = start.max(visible.start);
+        for Found {
+            id,
+            key,
+            mut visible,
+            range,
+        } in found
+        {
+            let (start, end) = (range.start().max(visible.start), range.end());
             if start > end {
                 continue;
             }
@@ -148,6 +188,11 @@ impl View {
             disk: memory.disk(),
             memory: segments,
         })
+    }
+
+    /// Returns the series, in the order in which they were found.
+    pub fn series(&self) -> &[VisibleSeries] {
+        &self.series
     }
 
     /// Returns a reader that counts the blocks it reads from disk.
