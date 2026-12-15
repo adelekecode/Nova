@@ -371,7 +371,9 @@ fn a_backup_starts_again_if_a_replaced_segment_is_damaged() {
         let report = scope.spawn(|| engine.back_up(backups.path(), Some("one")));
         reached.recv().unwrap();
         let end = write_until_replaced(&engine, &[index], 4);
+        // The index, and its copy, without which the segment can't be opened again.
         damage(&path, None, 20);
+        fs::remove_file(path.with_extension("index")).unwrap();
         resume.send(()).unwrap();
         let end = end.expect("the segment was never merged");
         (report.join().unwrap().unwrap(), end)
