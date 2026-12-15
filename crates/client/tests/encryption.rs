@@ -5,7 +5,7 @@ use std::{fs, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use nova_client::{Encryption, Error, Options, Point, SeriesKey};
 use nova_engine::Engine;
-use nova_server::{Addresses, Certificate, Monitor, Password, ServerLimits, serve};
+use nova_server::{Access, Addresses, Certificate, Monitor, Password, ServerLimits, Users, serve};
 use rcgen::generate_simple_self_signed;
 use tempfile::{TempDir, tempdir};
 use tokio::net::TcpListener;
@@ -39,6 +39,7 @@ async fn start() -> Server {
     let engine = Arc::new(Engine::open(server.directory.path().join("data")).unwrap());
     tokio::spawn(async move {
         let password = Password::new(PASSWORD.to_owned()).unwrap();
+        let users = Users::new(Some(&password));
         let addresses = Addresses {
             plain: Some(plain),
             encrypted: Some((encrypted, read)),
@@ -46,9 +47,16 @@ async fn start() -> Server {
         };
         let monitor = Arc::new(Monitor::default());
         let (limits, forever) = (ServerLimits::default(), std::future::pending());
-        serve(addresses, engine, limits, Some(&password), monitor, forever)
-            .await
-            .unwrap();
+        serve(
+            addresses,
+            engine,
+            limits,
+            Access::new(&users).unwrap(),
+            monitor,
+            forever,
+        )
+        .await
+        .unwrap();
     });
     server
 }

@@ -799,6 +799,34 @@ fn a_series_stays_while_a_write_to_it_is_stored() {
     assert_eq!(engine.series_count(), 2);
 }
 
+/// A query holds the memory while a write to a series that exists is stored. The write finds its series anyway,
+/// and only waits for the query to make its point visible.
+#[test]
+fn queries_go_on_while_a_write_finds_its_series() {
+    let directory = tempdir().unwrap();
+    let is_appending = Arc::new(AtomicBool::new(false));
+    let appending = Arc::clone(&is_appending);
+    let engine = Setup::default().open_with(directory.path(), move |stage| {
+        if stage == Stage::Append {
+            appending.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    write(&engine, "cpu", [START]);
+    is_appending.store(false, Ordering::SeqCst);
+
+    let query = engine.shared.read_memory();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| write(&engine, "cpu", [START + 1]));
+        wait_until("the write to reach the log", || {
+            is_appending.load(Ordering::SeqCst)
+        });
+        drop(query);
+        writer.join().unwrap();
+    });
+    assert_eq!(read(&engine, "cpu"), [START, START + 1]);
+}
+
 /// The last points of a series are removed while a write to it is on its way to the log, and that fails.
 #[test]
 fn a_failed_write_leaves_no_series_without_points() {

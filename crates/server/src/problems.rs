@@ -44,6 +44,8 @@ problems! {
     BackupDamaged => "backup-damaged",
     /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
     Certificate => "certificate",
+    /// Changed passwords, users, or certificates can't be used.
+    ReloadFailed => "reload-failed",
 }
 
 #[cfg(test)]

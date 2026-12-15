@@ -10,7 +10,8 @@
 ### A small, fast database for numbers that never stop arriving.
 
 [Quick start](#quick-start) · [Speed](#how-fast-is-it) · [Commands](docs/COMMANDS.md) · [Redis clients](docs/REDIS.md) ·
-[HTTP](docs/HTTP.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[HTTP](docs/HTTP.md) · [Prometheus](docs/PROMETHEUS.md) · [Running Nova](docs/OPERATIONS.md) · [Roadmap](ROADMAP.md) ·
+[Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -98,6 +99,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), packages for [Node.js](clients/typescript/package/README.md) and [Python](clients/python/package/README.md), and a [library for Rust](crates/client/README.md) |
 | **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
+| **Prometheus** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
@@ -212,9 +214,9 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 ```
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
-encoding for values. The server, its log, and local segments exist. Except for metrics that Prometheus can
-read, the integrations at the top don't yet, and neither do downsampling, tiers, replication, and object
-storage. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design in detail.
+encoding for values. The server, its log, local segments, and the clients and integrations at the top exist.
+Downsampling, tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+design in detail.
 
 ## Workspace
 
@@ -226,6 +228,7 @@ crates/
 ├── storage         Segment and persistence coordination
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
+├── prometheus      Reading what Prometheus sends
 ├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery

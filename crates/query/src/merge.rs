@@ -6,7 +6,7 @@ use std::{
     ops::Range,
 };
 
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, SeriesKey, is_stale_marker};
 
 use crate::{
     ChunkInfo, Columns, Query, QueryError, Source, Statistics, TimeRange,
@@ -55,6 +55,16 @@ pub enum Piece {
 }
 
 impl Piece {
+    /// Returns whether this has no measurements, and only says that the series ended.
+    pub fn is_end(&self) -> bool {
+        match self {
+            Self::Point(point) => is_stale_marker(point.value),
+            Self::Statistics {
+                count, statistics, ..
+            } => statistics.ends == Some(*count),
+        }
+    }
+
     pub const fn first_timestamp(&self) -> i64 {
         match self {
             Self::Point(point) => point.timestamp,
@@ -66,6 +76,9 @@ impl Piece {
 }
 
 /// Visits the points of a series that are in range, with the newest value for each timestamp.
+///
+/// That includes those that only say that the series ended, which [`Piece::is_end`] finds. Nova's own functions leave them
+/// out, but not everyone who reads does.
 ///
 /// Chunks are read only once their time is reached, and dropped when they are used up, so only
 /// chunks that overlap each other are in memory at the same time.

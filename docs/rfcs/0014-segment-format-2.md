@@ -152,10 +152,10 @@ When a series ends, Prometheus sends one more sample whose value is a *stale mar
 `0x7FF0000000000002`. It is a note and not a measurement. Every other NaN, also one that differs from it in a single bit,
 is a value like before.
 
-**Nothing writes markers to Nova on purpose yet.** Receiving data from Prometheus is work for later. The format is prepared
-for it because the sum of a block is NaN as soon as one value is. If a marker counted as a value, a query that leaves
-markers out couldn't use the stored sum of any block in which a series ended. Adding this later would need a version 3,
-and files of version 2 would have to stay readable as well.
+The sum of a block is NaN as soon as one value is. If a marker counted as a value, a query that leaves markers out
+couldn't use the stored sum of any block in which a series ended. Nothing wrote markers to Nova on purpose when this
+format was designed. But adding this later would have needed a version 3, and files of version 2 would have to stay
+readable as well.
 
 | In the index | What markers do |
 | --- | --- |
@@ -168,12 +168,10 @@ and files of version 2 would have to stay readable as well.
 With this, a query that leaves markers out can calculate its count and sum without reading the block. It only has to read a
 block for the last value if that is a marker.
 
-**Queries don't change with this RFC.** RFC 0002 knows no markers, so they count as points, and `SUM` and `AVG` with one are
-NaN. Therefore a query only uses the stored sum if a block has no markers, and reads the block otherwise. Merges and repairs
-keep markers as they are, and count them again for each block they write.
+Merges and repairs keep markers as they are, and count them again for each block they write.
 
-**It is decided that all of Nova's functions will leave markers out**, also `COUNT` and plain points. That changes RFC 0002,
-so it is a change of its own. The format has everything that it needs.
+**All of Nova's functions leave markers out**, also `COUNT` and plain points. That wasn't part of this RFC, but came with
+[RFC 0017](0017-receive-data-from-prometheus.md#series-that-ended).
 
 **Data without markers** gets the same answers as without this section. The column takes 3 to 5 bytes for each page
 of up to 512 blocks, however many blocks there are in it, and no additional memory. With a marker in every fifth

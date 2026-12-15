@@ -99,6 +99,8 @@ pub enum Encryption {}
 #[derive(Clone, Debug)]
 pub struct Access {
     pub address: String,
+    /// Who logs in, if it isn't the user `default`.
+    pub user: Option<String>,
     pub login: Option<Login>,
     /// How to encrypt the connection, if that is wanted.
     pub encryption: Option<Encryption>,
@@ -269,6 +271,7 @@ impl Client {
     pub async fn log_in_with(&mut self, login: Login) -> Result<bool, SendError> {
         let access = Access {
             address: self.access.address.clone(),
+            user: self.access.user.clone(),
             login: Some(login),
             encryption: self.access.encryption.clone(),
         };
@@ -291,7 +294,7 @@ impl Client {
             let Some(password) = ask(&question).map_err(SendError::Question)? else {
                 return Err(SendError::PasswordNeeded);
             };
-            let result = match Login::typed(None, &password) {
+            let result = match Login::typed(self.access.user.as_deref(), &password) {
                 Ok(login) => self.log_in_with(login).await,
                 Err(error) => Err(SendError::InvalidPassword(error)),
             };
@@ -563,6 +566,7 @@ pub mod tests {
         });
         let access = Access {
             address,
+            user: None,
             login: None,
             encryption: None,
         };
