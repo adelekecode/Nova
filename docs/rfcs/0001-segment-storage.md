@@ -35,6 +35,7 @@ cannot be compressed by column.
 ├── nova-00000000000000000001.wal     log 1
 └── segments/
     ├── MANIFEST                      which segments are live
+    ├── MANIFEST.2                    its second copy
     ├── 00000000000000000001.seg
     └── 00000000000000000002.seg
 ```
@@ -156,6 +157,7 @@ with one bit for each. Without one of them, the database doesn't open.
 | 0 | `DELETIONS`, see [RFC 0013](0013-deleting-points.md#files) |
 | 1 | `RULES`, see [RFC 0008](0008-data-expiry.md#a-lost-file) |
 | 2 | `DESCRIPTIONS`, see [RFC 0009](0009-redis-clients.md#the-file-descriptions) |
+| 3 | `GAPS`, notes about points that can't be read, see [Operations](../OPERATIONS.md#repairing-damaged-segments) |
 
 A file is always durable before a manifest requires it, and Nova never deletes it. So a file can exist without its bit, but a
 bit without its file means that the file was lost. Every new manifest has the bits of the one before it.
@@ -194,6 +196,24 @@ one.
 A new store writes an empty manifest before it can create a segment. Segments without a manifest
 therefore mean that the manifest was lost, which is an error. Treating it as a new database would hide
 the data.
+
+### Second copies
+
+The manifest has a second copy, `MANIFEST.2`, and so do `RULES`, `DELETIONS`, and `DESCRIPTIONS` in the data
+directory. Each change replaces the first copy as above, and then the second. So both hold the same, or the second is one
+change behind. The bytes of both are those of the file, so builds that don't know the copies ignore the second.
+
+- **Reading** takes the intact copy that the file says is newer: the manifest with the higher generation, and
+  `DESCRIPTIONS` with more records. Otherwise it takes the first, which is written first. A copy that is found damaged is
+  read once more first, after asking the system to forget its cached pages.
+- **At a start**, before anything else, every copy that is missing, damaged, or older is written again from the other
+  one. A damaged copy is read again after a second and after ten more first, and then kept in `damaged/` before it is
+  replaced. A file that has no intact copy, or a copy from a newer version, stops the start, and nothing is changed.
+  The log names each copy, and `nova_copies_healed_total` counts them.
+- **A backup** has one copy of each file. A database restored from it writes the second at its first start.
+
+This helps against one copy that is damaged or deleted, but not against a disk that confirms writes it never made: it can
+lose the newest version of both, which are written milliseconds apart.
 
 ## Checkpoints
 

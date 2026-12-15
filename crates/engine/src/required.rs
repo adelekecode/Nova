@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_storage::{
-    RequiredFiles, SegmentStore, deletions_path, descriptions_path, rules_path,
+    RequiredFiles, SegmentStore, deletions_path, descriptions_path, gaps_path, rules_path,
     store_no_descriptions, store_rules,
 };
 
@@ -21,6 +21,9 @@ pub fn check(directory: &Path) -> Result<RequiredFiles, EngineError> {
     let is_missing = |file| required.contains(file) && !existing.contains(file);
     if is_missing(RequiredFiles::DELETIONS) {
         return Err(EngineError::MissingDeletions(deletions_path(directory)));
+    }
+    if is_missing(RequiredFiles::GAPS) {
+        return Err(EngineError::MissingGaps(gaps_path(directory)));
     }
     for file in [LimitFile::Rules, LimitFile::Descriptions] {
         if is_missing(file.required()) {

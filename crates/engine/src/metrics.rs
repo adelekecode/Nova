@@ -24,6 +24,8 @@ pub struct EngineMetrics {
     pub log_sync_seconds: Durations,
     /// Failed attempts to synchronize writes that were acknowledged before.
     pub log_sync_failures: Counter,
+    /// Copies of small files, such as the manifest, that were missing, damaged, or older at a start.
+    pub copies_healed: Counter,
     /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
     pub log_bytes_cut: Counter,
     /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.
@@ -57,6 +59,8 @@ pub struct EngineMetrics {
     pub deleted_series: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
+    /// Blocks that were read again because they looked damaged.
+    pub reads_repeated: Counter,
 }
 
 /// The state of an engine at one moment.
@@ -84,6 +88,10 @@ pub struct EngineStatus {
     /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
     /// hour.
     pub unusable_segments: usize,
+    /// Notes about points that can't be read, and blocks that may be lost but have no note yet.
+    pub gaps: usize,
+    /// How many points those can have at most.
+    pub missing_points: u64,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.

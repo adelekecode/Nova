@@ -206,7 +206,7 @@ async fn largest(instance: &Instance, range: &Range) -> Option<Value> {
         .query(&selector, range.from..=range.to, operation)
         .await
         .ok()
-        .and_then(|mut results| results.pop())
+        .and_then(|mut results| results.series.pop())
         .map(|result| points_of(&result))
         .unwrap_or_default();
     let metrics: Vec<Value> = found
@@ -246,7 +246,7 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
             return None;
         };
         let answer = instance.client.query(selector, from..=range.to, operation);
-        answer.await.ok()
+        answer.await.ok().map(|answer| answer.series)
     };
     let ask = async |operation| ask_since(range.from, operation).await.unwrap_or_default();
     let combined = async |function| -> Option<Points> {

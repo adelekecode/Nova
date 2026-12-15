@@ -6,9 +6,9 @@
 use std::fmt::{self, Write as _};
 
 use nova_protocol::{
-    NameList, RetentionList, parse_list, parse_result, parse_retention_list, parse_top_answer,
+    NameList, QueryAnswer, RetentionList, parse_list, parse_result, parse_retention_list,
+    parse_top_answer,
 };
-use nova_query::SeriesResult;
 use nova_types::{Point, SeriesKey};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::json;
@@ -24,7 +24,7 @@ pub enum Answer<'a> {
     /// The points of one series.
     Points(Vec<Point>),
     /// The result of a query.
-    Series(Vec<SeriesResult>),
+    Series(QueryAnswer),
     /// Names and values, such as those of `INFO`.
     Fields(Vec<(&'a str, &'a str)>),
     /// How long points are kept.
@@ -67,8 +67,9 @@ impl<'a> Answer<'a> {
                 Ok(json!({"error": {"code": code, "message": message}}).to_string())
             }
             Self::Points(points) => serde_json::to_string(&json_points(points)),
-            Self::Series(series) => {
-                let series: Vec<_> = series
+            Self::Series(answer) => {
+                let series: Vec<_> = answer
+                    .series
                     .iter()
                     .map(|result| JsonSeries {
                         metric: result.key.metric.as_str(),
@@ -123,9 +124,9 @@ impl<'a> Answer<'a> {
                     );
                 }
             }
-            Self::Series(series) => {
+            Self::Series(answer) => {
                 csv.push_str("series,timestamp,value");
-                for result in series {
+                for result in &answer.series {
                     let key = csv_field(&result.key.to_string());
                     for point in &result.points {
                         let value = Value(point.value);

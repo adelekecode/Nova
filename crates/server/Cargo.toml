@@ -43,6 +43,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
+nova-storage.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true
 serde_json.workspace = true

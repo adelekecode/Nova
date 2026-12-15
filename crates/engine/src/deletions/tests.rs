@@ -29,7 +29,10 @@ use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
-        tests::{END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps},
+        tests::{
+            END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps, remove_both,
+            write_both,
+        },
     },
     logs, repair_logs,
     retention::tests::{
@@ -1346,14 +1349,14 @@ fn a_database_is_not_opened_without_its_deletions() {
     let open = || Engine::open_with_options(directory.path(), EngineOptions::default());
     let path = directory.path().join("DELETIONS");
     let intact = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
+    remove_both(&path);
     let error = open().err().unwrap();
     assert_eq!(error.code(), "MISSING_DELETIONS");
     assert!(error.to_string().contains("DELETIONS"), "{error}");
     let mut damaged = intact.clone();
     // The second deletion can be finished already, and the file is short then.
     *damaged.last_mut().unwrap() ^= 1;
-    fs::write(&path, damaged).unwrap();
+    write_both(&path, &damaged);
     assert_eq!(open().err().unwrap().code(), "CORRUPT");
     fs::write(&path, intact).unwrap();
     drop(open().unwrap());
@@ -1439,7 +1442,8 @@ fn damage_delays_a_deletion_but_never_undoes_it() {
     assert_eq!(engine.status().waiting_deletions, 1);
     assert!(engine.status().merge_failure.is_some());
     assert_eq!(read(&engine, "mem"), [0, 2, 3]);
-    assert!(engine.range(&key("cpu"), 0, 3).is_err());
+    // Reads go on without the damaged block.
+    assert!(engine.range(&key("cpu"), 0, 3).is_ok());
     // All of it is deleted now, so nothing has to be read.
     delete(&engine, "cpu", ALL).unwrap();
     assert!(read(&engine, "cpu").is_empty());

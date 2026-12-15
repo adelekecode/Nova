@@ -533,6 +533,7 @@ fn a_lost_file_of_limits_can_be_given_up() {
     assert_eq!(fs::read(&path).unwrap(), intact);
 
     fs::remove_file(&path).unwrap();
+    fs::remove_file(directory.path().join("RULES.2")).unwrap();
     for arguments in [&[][..], &["repair"]] {
         let (status, output) = run(arguments);
         assert_eq!(status, Some(1), "{output}");

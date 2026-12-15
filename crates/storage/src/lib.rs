@@ -8,12 +8,14 @@
 mod backup;
 mod backup_check;
 mod backup_writer;
+mod copies;
 pub mod damaged;
 mod deletions;
 mod descriptions;
 mod error;
 mod files;
 mod format;
+mod gaps;
 mod index;
 mod index_copy;
 mod index_v2;
@@ -29,6 +31,7 @@ mod store;
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
 pub use backup_writer::{BackupState, BackupWriter};
+pub use copies::{Fault, Healed, SECOND_SUFFIX, heal_copies};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
 };
@@ -37,6 +40,7 @@ pub use descriptions::{
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
+pub use gaps::{Gap, GapFault, GapSummary, MAX_GAPS, gaps_path, load_gaps, store_gaps};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};

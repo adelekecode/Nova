@@ -2,16 +2,13 @@
 
 use std::{
     collections::HashSet,
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use crate::{
-    StorageError, deletions, descriptions,
-    files::UnpublishedFile,
+    StorageError, copies, deletions, descriptions,
     format::{self, ByteReader, HEADER_BYTES},
-    rules,
+    gaps, rules,
 };
 
 pub const FILE_NAME: &str = "MANIFEST";
@@ -37,12 +34,18 @@ impl RequiredFiles {
     pub const RULES: Self = Self(2);
     /// The file that a [`crate::DescriptionFile`] writes.
     pub const DESCRIPTIONS: Self = Self(4);
+    /// The file that [`crate::store_gaps`] writes.
+    pub const GAPS: Self = Self(8);
 
-    const KNOWN: Self = Self::DELETIONS.with(Self::RULES).with(Self::DESCRIPTIONS);
+    const KNOWN: Self = Self::DELETIONS
+        .with(Self::RULES)
+        .with(Self::DESCRIPTIONS)
+        .with(Self::GAPS);
     const NAMES: [(Self, &str); Self::KNOWN.0.count_ones() as usize] = [
         (Self::DELETIONS, deletions::FILE_NAME),
         (Self::RULES, rules::FILE_NAME),
         (Self::DESCRIPTIONS, descriptions::FILE_NAME),
+        (Self::GAPS, gaps::FILE_NAME),
     ];
 
     /// Returns the names of these files.
@@ -71,9 +74,7 @@ impl RequiredFiles {
     pub fn existing(directory: &Path) -> Result<Self, StorageError> {
         let mut existing = Self::default();
         for (file, name) in Self::NAMES {
-            let path = directory.join(name);
-            let exists = path.try_exists();
-            if exists.map_err(|error| StorageError::io(&path, error))? {
+            if copies::exists(&directory.join(name))? {
                 existing = existing.with(file);
             }
         }
@@ -100,29 +101,19 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Reads the manifest of a directory, or returns `None` if there is none.
+    /// Reads the newer intact copy of the manifest of a directory without changing anything, or returns `None` if
+    /// there is none.
     pub fn load(directory: &Path) -> Result<Option<Self>, StorageError> {
-        let path = path(directory);
-        let len = match fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(StorageError::io(&path, error)),
-        };
-        if len > (FIXED_BYTES + MAX_SEGMENTS * 8) as u64 {
-            return Err(StorageError::damaged(&path, "file is too long"));
-        }
-        let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
-        decode(&path, &bytes).map(Some)
+        Ok(read(directory)?.value)
     }
 
-    /// Atomically and durably replaces the manifest of a directory.
+    /// Atomically and durably replaces the manifest of a directory, in both copies. Files that only the earlier
+    /// version names may be deleted once this returns.
     pub fn store(&self, directory: &Path) -> Result<(), StorageError> {
         if self.segments.len() > MAX_SEGMENTS {
             return Err(StorageError::InvalidInput("too many live segments"));
         }
-        let mut file = UnpublishedFile::create(path(directory))?;
-        file.write(&self.encode())?;
-        file.publish()
+        copies::publish(&path(directory), &self.encode())
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -146,6 +137,12 @@ impl Manifest {
 
 fn path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
+}
+
+pub(crate) fn read(directory: &Path) -> Result<copies::Copies<Manifest>, StorageError> {
+    let max_bytes = (FIXED_BYTES + MAX_SEGMENTS * 8) as u64;
+    let is_newer = |new: &Manifest, old: &Manifest| new.generation > old.generation;
+    copies::read(&path(directory), max_bytes, decode, is_newer)
 }
 
 fn decode(path: &Path, bytes: &[u8]) -> Result<Manifest, StorageError> {
