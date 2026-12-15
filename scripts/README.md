@@ -32,6 +32,20 @@ python3 scripts/follow_guides.py target/debug
 Add names of guides, such as `expiry`, to follow only those. The workflow for the container image also runs the commands
 for Docker, which it gets with `--show`.
 
+## Comparing two revisions
+
+`compare_benches.py` says whether a change makes Nova faster, with one of the Criterion benchmarks of `nova-bench`. It
+checks out and builds both revisions in `target/compare`, runs them in alternating rounds, and compares the medians.
+The new one ships if the benchmarks it is meant to speed up are together at least `--faster` percent faster (5 by
+default), and none is more than `--slower` percent slower (3). Exit status 0 means it ships, 1 that it doesn't.
+
+```bash
+python3 scripts/compare_benches.py origin/dev origin/faster-aggregation --filter query/ --expect '_by_|rate' --rounds 8
+```
+
+Numbers from a laptop settle nothing: [the dedicated Linux server](../benchmarks/README.md) does. `read_path` times each
+stage of reading a block, and whole queries; options after `--` go to Criterion, such as `-- --measurement-time 5`.
+
 ## Comparing PromQL with Prometheus
 
 `scripts/compare_prometheus.py` asks Nova and a real Prometheus the same random queries about the same random data. CI
