@@ -86,6 +86,14 @@ fn state(engine: &Engine) -> State {
     }
 }
 
+/// Commits one write at once, or gives it back.
+fn try_commit(engine: &Engine, write: PreparedWrite) -> Result<DirectCommit, PreparedWrite> {
+    engine.try_commit(vec![write]).map_err(|mut writes| {
+        assert_eq!(writes.len(), 1);
+        writes.pop().unwrap()
+    })
+}
+
 fn committed(commit: Result<DirectCommit, PreparedWrite>) -> DirectCommit {
     let commit = commit.unwrap_or_else(|write| panic!("given back: {write:?}"));
     commit.result.as_ref().unwrap();
@@ -99,7 +107,7 @@ fn a_lone_write_to_a_series_that_exists_is_committed_at_once() {
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
     commit(&engine, 100, 1.0);
     let before = state(&engine);
-    let commit = committed(engine.try_commit(write(200, 2.0)));
+    let commit = committed(try_commit(&engine, write(200, 2.0)));
     assert!(!commit.is_full);
     let after = state(&engine);
     assert_eq!(after.log, before.log);
@@ -126,10 +134,10 @@ fn writes_keep_their_order_on_both_paths() {
     let disk = FakeDisk::default();
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
     commit(&engine, 100, 1.0);
-    committed(engine.try_commit(write(100, 2.0)));
+    committed(try_commit(&engine, write(100, 2.0)));
     assert_eq!(points(&engine), [(100, 2.0)]);
     commit(&engine, 100, 3.0);
-    committed(engine.try_commit(write(100, 4.0)));
+    committed(try_commit(&engine, write(100, 4.0)));
     assert_eq!(points(&engine), [(100, 4.0)]);
     drop(engine);
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
@@ -182,7 +190,7 @@ fn a_write_that_would_wait_is_given_back_before_anything_changes() {
         commit(&engine, 100, 1.0);
         prepare(&engine, &disk);
         let before = state(&engine);
-        let given_back = engine.try_commit(write(200, 2.0));
+        let given_back = try_commit(&engine, write(200, 2.0));
         let Err(given_back) = given_back else {
             panic!("{case}: committed");
         };
@@ -208,13 +216,13 @@ fn a_write_is_given_back_while_the_log_or_memory_is_held() {
     commit(&engine, 100, 1.0);
     let before = state(&engine);
     let log = engine.shared.lock_log();
-    let given_back = engine.try_commit(write(200, 2.0)).unwrap_err();
+    let given_back = try_commit(&engine, write(200, 2.0)).unwrap_err();
     drop(log);
     let memory = engine.shared.write_memory();
-    let given_back = engine.try_commit(given_back).unwrap_err();
+    let given_back = try_commit(&engine, given_back).unwrap_err();
     drop(memory);
     assert_eq!(state(&engine), before);
-    committed(engine.try_commit(given_back));
+    committed(try_commit(&engine, given_back));
 }
 
 /// As a command of Redis creates its key.
@@ -224,14 +232,14 @@ fn a_lone_write_creates_its_series_at_once() {
     let disk = FakeDisk::default();
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
     let before = state(&engine);
-    assert!(!committed(engine.try_commit(write(100, 1.0))).is_full);
+    assert!(!committed(try_commit(&engine, write(100, 1.0))).is_full);
     let after = state(&engine);
     assert_eq!(after.points, [(100, 1.0)]);
     assert_eq!(after.written, before.written + 1);
     assert!(after.bytes > before.bytes, "in the log");
     assert_eq!(engine.status().series, 1);
     // The next one finds it.
-    committed(engine.try_commit(write(200, 2.0)));
+    committed(try_commit(&engine, write(200, 2.0)));
     assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
 
     // After a start, it is there with its points.
@@ -262,7 +270,7 @@ fn a_write_whose_series_would_be_refused_is_given_back() {
     commit(&engine, 100, 1.0);
     let other = || PreparedWrite::point("mem".parse().unwrap(), Point::new(100, 1.0)).unwrap();
     let before = state(&engine);
-    let given_back = engine.try_commit(other()).unwrap_err();
+    let given_back = try_commit(&engine, other()).unwrap_err();
     assert_eq!(state(&engine), before);
     assert_eq!(engine.status().series, 1);
     assert_eq!(given_back.frame, other().frame);
@@ -278,11 +286,11 @@ fn a_write_that_creates_a_series_is_given_back_while_memory_is_read() {
     let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
     let before = state(&engine);
     let reading = engine.shared.read_memory();
-    let given_back = engine.try_commit(write(100, 1.0)).unwrap_err();
+    let given_back = try_commit(&engine, write(100, 1.0)).unwrap_err();
     drop(reading);
     assert_eq!(state(&engine), before);
     assert_eq!(engine.status().series, 0);
-    committed(engine.try_commit(given_back));
+    committed(try_commit(&engine, given_back));
     assert_eq!(points(&engine), [(100, 1.0)]);
 }
 
@@ -294,17 +302,17 @@ fn a_direct_write_that_fills_memory_leaves_the_new_log_to_the_writer() {
     let disk = FakeDisk::default();
     let engine = open(directory.path(), Durability::Fast, 3, &disk);
     commit(&engine, 100, 1.0);
-    assert!(!committed(engine.try_commit(write(200, 2.0))).is_full);
-    assert!(committed(engine.try_commit(write(300, 3.0))).is_full);
+    assert!(!committed(try_commit(&engine, write(200, 2.0))).is_full);
+    assert!(committed(try_commit(&engine, write(300, 3.0))).is_full);
     let full = state(&engine);
-    let given_back = engine.try_commit(write(400, 4.0)).unwrap_err();
+    let given_back = try_commit(&engine, write(400, 4.0)).unwrap_err();
     assert_eq!(state(&engine), full);
 
     assert!(engine.commit_group(Vec::new()).unwrap().is_empty());
     let after = state(&engine);
     assert_eq!(after.log, full.log + 1, "a new log");
     assert_eq!(after.points, full.points);
-    committed(engine.try_commit(given_back));
+    committed(try_commit(&engine, given_back));
 }
 
 /// The server may send a commit without writes late or twice. Without anything full, it changes nothing.
@@ -321,4 +329,78 @@ fn a_commit_without_writes_changes_nothing_while_nothing_is_full() {
         // Still unsynchronized, so it didn't synchronize either.
         assert_eq!(state(&engine), before);
     }
+}
+
+/// A connection hands over all the writes it has read together, as Redis carries out a pipeline.
+#[test]
+fn writes_that_come_together_are_committed_at_once() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    commit(&engine, 100, 1.0);
+    let other = |timestamp| {
+        PreparedWrite::point("mem".parse().unwrap(), Point::new(timestamp, 9.0)).unwrap()
+    };
+    let before = state(&engine);
+    let writes = vec![write(200, 2.0), other(200), write(300, 3.0), other(300)];
+    let commit = engine
+        .try_commit(writes)
+        .unwrap_or_else(|writes| panic!("given back: {writes:?}"));
+    commit.result.unwrap();
+    assert!(!commit.is_full);
+    let after = state(&engine);
+    assert_eq!(after.points, [(100, 1.0), (200, 2.0), (300, 3.0)]);
+    assert_eq!(after.written, before.written + 4);
+    assert_eq!(engine.status().series, 2, "one created");
+    let range = engine
+        .range(&"mem".parse().unwrap(), i64::MIN, i64::MAX)
+        .unwrap();
+    assert_eq!(range.len(), 2);
+
+    drop(engine);
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0), (300, 3.0)]);
+    assert_eq!(engine.status().series, 2);
+}
+
+/// If one of them would be refused, all go to the writer, which refuses only that one. The series that the others
+/// would have created aren't kept meanwhile.
+#[test]
+fn writes_of_which_one_would_be_refused_are_all_given_back() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let mut limits = limits(1_000);
+    limits.series.series = 2;
+    let options = EngineOptions {
+        limits,
+        durability: Durability::Fast,
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    commit(&engine, 100, 1.0);
+    let other =
+        |metric: &str| PreparedWrite::point(metric.parse().unwrap(), Point::new(100, 1.0)).unwrap();
+    let writes = || vec![write(200, 2.0), other("mem"), other("disk")];
+    let before = state(&engine);
+    let given_back = engine.try_commit(writes()).unwrap_err();
+    assert_eq!(state(&engine), before);
+    assert_eq!(engine.status().series, 1);
+    let frames = |writes: &[PreparedWrite]| {
+        writes
+            .iter()
+            .map(|write| write.frame.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(frames(&given_back), frames(&writes()));
+
+    let results = engine.commit_group(given_back).unwrap();
+    assert!(results[0].is_ok() && results[1].is_ok(), "{results:?}");
+    assert!(results[2].is_err(), "{results:?}");
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
 }

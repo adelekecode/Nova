@@ -162,12 +162,12 @@ struct Flow {
     stopped: AtomicBool,
 }
 
-/// Stores a write at once, or gives it back unchanged if that would have to wait, as
+/// Stores writes at once, or gives them back unchanged if that would have to wait, as
 /// [`Engine::try_commit`](nova_engine::Engine::try_commit) does.
 pub type TryCommit =
-    Box<dyn Fn(PreparedWrite) -> Result<DirectCommit, PreparedWrite> + Send + Sync>;
+    Box<dyn Fn(Vec<PreparedWrite>) -> Result<DirectCommit, Vec<PreparedWrite>> + Send + Sync>;
 
-/// Stores single writes that arrive while no other write is in flight.
+/// Stores the writes that a connection hands over while no other write is in flight.
 struct Direct {
     try_commit: TryCommit,
     monitor: Arc<Monitor>,
@@ -232,7 +232,7 @@ impl WriteQueue {
     /// Starts the writer on a thread where blocking on the disk doesn't hold up connections.
     pub fn start(engine: SharedEngine, monitor: Arc<Monitor>) -> (Self, JoinHandle<()>) {
         let direct = Arc::clone(&engine);
-        let try_commit: TryCommit = Box::new(move |write| direct.try_commit(write));
+        let try_commit: TryCommit = Box::new(move |writes| direct.try_commit(writes));
         Self::start_with(engine, monitor, try_commit)
     }
 
@@ -293,36 +293,37 @@ impl WriteQueue {
         self.flow.stopped.load(Ordering::Acquire)
     }
 
-    /// Stores a single write without the writer, if no other write is in flight and the engine can do it without
-    /// waiting. Otherwise gives it back, and says whether the count of writes in flight is still held up for it, so
-    /// that no other write can go first until it is queued.
+    /// Stores writes without the writer, if no other write is in flight and the engine can do it without waiting.
+    /// Otherwise gives them back, and says whether the count of writes in flight is still held up for them, so that no
+    /// other write can go first until they are queued.
     fn commit_at_once(
         &self,
         direct: &Direct,
-        write: PreparedWrite,
-    ) -> Result<Result<(), CommitError>, (PreparedWrite, bool)> {
+        writes: Vec<PreparedWrite>,
+    ) -> Result<Result<(), CommitError>, (Vec<PreparedWrite>, bool)> {
         let flow = &*self.flow;
         let is_alone = flow
             .in_flight
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         if is_alone.is_err() {
-            return Err((write, false));
+            return Err((writes, false));
         }
+        let count = u64::try_from(writes.len()).unwrap_or(u64::MAX);
         let halfway = Halfway {
             flow,
             monitor: &direct.monitor,
             is_finished: false,
         };
-        let DirectCommit { result, is_full } = match (direct.try_commit)(write) {
+        let DirectCommit { result, is_full } = match (direct.try_commit)(writes) {
             Ok(commit) => commit,
-            Err(write) => {
+            Err(writes) => {
                 halfway.finished();
-                return Err((write, true));
+                return Err((writes, true));
             }
         };
         halfway.finished();
         flow.in_flight.fetch_sub(1, Ordering::AcqRel);
-        direct.monitor.metrics.writes_without_writer.increment();
+        direct.monitor.metrics.writes_without_writer.add(count);
         if is_full {
             let chore = QueuedWrites {
                 writes: Vec::new(),
@@ -407,8 +408,8 @@ enum Results {
     One(oneshot::Receiver<Result<(), CommitError>>),
     /// Of each, in order, and how many there are.
     All(usize, oneshot::Receiver<Vec<Result<(), CommitError>>>),
-    /// Of its only one, which was stored without the writer.
-    Done(Result<(), CommitError>),
+    /// Of all, which were stored together without the writer, and how many there are.
+    Done(usize, Result<(), CommitError>),
 }
 
 /// A write that a [`Collector`] has. [`Collector::next`] says what became of it.
@@ -480,17 +481,17 @@ impl Collector {
         }
         let count = self.writes.len();
         let mut is_held = false;
-        if count == 1
-            && let Some(direct) = &self.queue.direct
-            && let Some(write) = self.writes.pop()
-        {
-            match self.queue.commit_at_once(direct, write) {
+        if let Some(direct) = &self.queue.direct {
+            match self
+                .queue
+                .commit_at_once(direct, mem::take(&mut self.writes))
+            {
                 Ok(result) => {
                     self.memory = None;
-                    self.handed_over.push_back(Results::Done(result));
+                    self.handed_over.push_back(Results::Done(count, result));
                     return;
                 }
-                Err((write, held)) => (self.writes, is_held) = (vec![write], held),
+                Err((writes, held)) => (self.writes, is_held) = (writes, held),
             }
         }
         let (queued, results) = if count == 1 {
@@ -520,7 +521,10 @@ impl Collector {
                 Some(Results::One(result)) => {
                     return result.await.unwrap_or(Err(CommitError::Stopped));
                 }
-                Some(Results::Done(result)) => return result,
+                Some(Results::Done(1, result)) => return result,
+                Some(Results::Done(count, result)) => {
+                    self.results = std::iter::repeat_n(result, count).collect();
+                }
                 Some(Results::All(count, result)) => {
                     let results = result.await.unwrap_or_default();
                     self.results = results.into();
@@ -1073,13 +1077,13 @@ mod tests {
     fn try_commit(give_back: usize, is_full: bool) -> (TryCommit, Arc<Mutex<TryCommits>>) {
         let found = Arc::new(Mutex::new(TryCommits::default()));
         let seen = Arc::clone(&found);
-        let try_commit: TryCommit = Box::new(move |write: PreparedWrite| {
+        let try_commit: TryCommit = Box::new(move |writes: Vec<PreparedWrite>| {
             let mut seen = seen.lock().unwrap();
             seen.asked += 1;
             if seen.asked <= give_back {
-                return Err(write);
+                return Err(writes);
             }
-            seen.stored.push(number(&write));
+            seen.stored.extend(writes.iter().map(number));
             Ok(DirectCommit {
                 result: Ok(()),
                 is_full,
@@ -1151,17 +1155,39 @@ mod tests {
         assert_eq!(groups.await.unwrap().concat(), [1, 2]);
     }
 
-    /// Only the engine's own grouping keeps several writes together.
+    /// The writes that a connection read together are stored together, as Redis carries out a pipeline.
     #[tokio::test]
-    async fn writes_handed_over_together_wait_for_the_writer() {
+    async fn writes_handed_over_together_do_not_wait_for_the_writer() {
         let (try_commit, found) = try_commit(0, false);
+        let (queue, receiver, monitor) = direct_queue(try_commit);
+        let mut collector = Collector::new(&queue);
+        collector.add(Parts::Ready(vec![write(1), write(2)])).await;
+        collector.add(Parts::Ready(vec![write(3)])).await;
+        // Nothing runs the writer, so queued writes would never be stored.
+        for _ in 0..3 {
+            let stored = time::timeout(Duration::from_secs(5), collector.next()).await;
+            assert!(stored.unwrap().is_ok());
+        }
+        assert_eq!(found.lock().unwrap().asked, 1, "all at once");
+        assert_eq!(found.lock().unwrap().stored, [1, 2, 3]);
+        assert_eq!(monitor.metrics.writes_without_writer.get(), 3);
+        assert_eq!(queue.memory.available_permits(), 1024);
+        let flow = Arc::clone(&queue.flow);
+        drop((collector, queue));
+        assert!(writer(receiver, LIMIT, &[], flow).await.unwrap().is_empty());
+    }
+
+    /// Writes that were given back go to the writer together, in their order.
+    #[tokio::test]
+    async fn writes_given_back_together_go_to_the_writer_together() {
+        let (try_commit, found) = try_commit(1, false);
         let (queue, receiver, monitor) = direct_queue(try_commit);
         let groups = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
         let mut collector = Collector::new(&queue);
         collector.add(Parts::Ready(vec![write(1), write(2)])).await;
         assert!(collector.next().await.is_ok());
         assert!(collector.next().await.is_ok());
-        assert_eq!(found.lock().unwrap().asked, 0);
+        assert_eq!(found.lock().unwrap().asked, 1);
         assert_eq!(monitor.metrics.writes_without_writer.get(), 0);
         drop((collector, queue));
         assert_eq!(groups.await.unwrap(), [vec![1, 2]]);
