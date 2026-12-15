@@ -154,6 +154,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo build --release --locked -p nova-server
       # Nova and the other program share 1 GiB, and the other one takes up to 700 MiB of it.
       - run: sudo python3 scripts/memory_pressure.py target/release/nova-server --work "$RUNNER_TEMP/memory"
