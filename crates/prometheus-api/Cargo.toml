@@ -1,0 +1,22 @@
+[package]
+name = "nova-prometheus-api"
+description = "Answers requests as Prometheus does"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nova-engine.workspace = true
+nova-promql.workspace = true
+nova-query.workspace = true
+nova-types.workspace = true
+
+[dev-dependencies]
+nova-storage.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

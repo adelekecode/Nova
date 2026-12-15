@@ -8,3 +8,8 @@ node_modules/
 dist/
 .wrangler/
 /server/data-local/
+# What only the VPS has.
+/deploy/caddy/origin.*
+/deploy/caddy/cloudflare.*
+/deploy/.caddy-settings
+/deploy/image.tar.gz
