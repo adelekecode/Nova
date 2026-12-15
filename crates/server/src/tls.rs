@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind},
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +30,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::warn;
 
 use crate::{
-    LOGIN_TIMEOUT, Services, TLS_FIRST_BYTE, commands::Refusal, connection, http, slots::Slot,
+    LOGIN_TIMEOUT, Language, Services, TLS_FIRST_BYTE, commands::Refusal, connection, http,
+    slots::Slot, status,
 };
 
 /// Most encrypted bytes of one connection that wait to be sent, besides the answers that are counted elsewhere.
@@ -38,18 +39,23 @@ const MAX_UNSENT_BYTES: usize = 16 * 1024;
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The certificate of the server with its key, which is needed for encrypted connections.
+///
+/// All copies of this change together when there is a new one.
+#[derive(Clone, Debug)]
+pub struct Certificate(Arc<RwLock<Current>>);
+
 #[derive(Clone)]
-pub struct Certificate {
+struct Current {
     nova: TlsAcceptor,
     http: TlsAcceptor,
     /// Since when and until when clients accept it, in seconds since 1970. It can be unknown.
     valid: (Option<u64>, Option<u64>),
 }
 
-impl fmt::Debug for Certificate {
+impl fmt::Debug for Current {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Certificate")
+            .debug_struct("Current")
             .field("valid", &self.valid)
             .finish_non_exhaustive()
     }
@@ -89,11 +95,22 @@ impl Certificate {
         let nova = TlsAcceptor::from(Arc::new(config.clone()));
         // Otherwise, some clients would expect another version of HTTP.
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Self {
+        Ok(Self(Arc::new(RwLock::new(Current {
             nova,
             http: TlsAcceptor::from(Arc::new(config)),
             valid,
-        })
+        }))))
+    }
+
+    fn current(&self) -> Current {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        current.clone()
+    }
+
+    /// Uses another one from now on. Connections that exist keep the one that they began with.
+    pub fn replace(&self, other: &Self) {
+        let other = other.current();
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = other;
     }
 
     /// Says what is wrong if clients don't accept this at the moment, or soon won't.
@@ -103,7 +120,7 @@ impl Certificate {
         const DAY: u64 = 24 * 60 * 60;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.unwrap_or_default().as_secs();
-        match self.valid {
+        match self.current().valid {
             (Some(from), _) if from > now => Some(
                 "the certificate isn't valid yet, so clients refuse it. Check the clock of this machine"
                     .to_owned(),
@@ -124,8 +141,8 @@ impl Certificate {
 
     /// Returns until when clients accept this, in seconds since 1970, if that is known.
     #[must_use]
-    pub const fn valid_until(&self) -> Option<u64> {
-        self.valid.1
+    pub fn valid_until(&self) -> Option<u64> {
+        self.current().valid.1
     }
 }
 
@@ -209,35 +226,14 @@ impl Failures {
 /// Until then, it is like a connection that has to log in. It takes the same places, and there is as much time for both
 /// together.
 pub async fn accept(
-    mut stream: TcpStream,
+    stream: TcpStream,
     certificate: &Certificate,
-    is_http: bool,
+    language: Language,
     services: &Services,
     slot: &Slot,
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<Encrypted> {
-    let handshake = async {
-        let mut first = [0];
-        if stream.peek(&mut first).await? == 0 {
-            return Ok(None);
-        }
-        if first[0] != TLS_FIRST_BYTE {
-            refuse(&mut stream, first[0], is_http).await?;
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "the client doesn't encrypt anything",
-            ));
-        }
-        let acceptor = if is_http {
-            &certificate.http
-        } else {
-            &certificate.nova
-        };
-        let limit = |connection: &mut rustls::ServerConnection| {
-            connection.set_buffer_limit(Some(MAX_UNSENT_BYTES));
-        };
-        acceptor.accept_with(stream, limit).await.map(Some)
-    };
+    let handshake = shake_hands(stream, certificate, language);
     let result = tokio::select! {
         result = timeout_at(slot.accepted() + LOGIN_TIMEOUT, handshake) => {
             result.unwrap_or_else(|elapsed| Err(elapsed.into()))
@@ -246,7 +242,7 @@ pub async fn accept(
         _ = shutdown.wait_for(|stop| *stop) => return None,
     };
     match result {
-        Ok(stream) => stream.map(Encrypted),
+        Ok(stream) => stream,
         Err(error) => {
             let monitor = &services.monitor;
             monitor.metrics.count_connection_error("TLS_FAILED");
@@ -256,16 +252,45 @@ pub async fn accept(
     }
 }
 
+/// Does that however long it takes. Returns `None` if the client leaves before it sends anything.
+pub async fn shake_hands(
+    mut stream: TcpStream,
+    certificate: &Certificate,
+    language: Language,
+) -> io::Result<Option<Encrypted>> {
+    let mut first = [0];
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(None);
+    }
+    if first[0] != TLS_FIRST_BYTE {
+        refuse(&mut stream, first[0], language).await?;
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "the client doesn't encrypt anything",
+        ));
+    }
+    let Current { nova, http, .. } = certificate.current();
+    let acceptor = match language {
+        Language::Nova => nova,
+        Language::Http | Language::Status => http,
+    };
+    let limit = |connection: &mut rustls::ServerConnection| {
+        connection.set_buffer_limit(Some(MAX_UNSENT_BYTES));
+    };
+    let stream = acceptor.accept_with(stream, limit).await?;
+    Ok(Some(Encrypted(stream)))
+}
+
 /// Tells a client in its own language that it has to encrypt the connection.
-async fn refuse(stream: &mut TcpStream, first: u8, is_http: bool) -> io::Result<()> {
+async fn refuse(stream: &mut TcpStream, first: u8, language: Language) -> io::Result<()> {
     let refusal = Refusal::new(
         "TLS_NEEDED",
         "connections to this address have to be encrypted. Turn on TLS in the client, or use another address",
     );
-    let answer = if is_http {
-        http::refuse_unencrypted(&refusal)
-    } else {
-        connection::refuse_unencrypted(&refusal, first)
+    let answer = match language {
+        Language::Nova => connection::refuse_unencrypted(&refusal, first),
+        Language::Http => http::refuse_unencrypted(&refusal),
+        Language::Status => status::refuse_unencrypted(&refusal),
     };
     stream.write_all(answer.as_bytes()).await?;
     // The request was never read, so the system may take the answer back if this doesn't wait a moment.

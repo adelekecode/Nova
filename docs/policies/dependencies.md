@@ -8,6 +8,9 @@ Say in the pull request why it is worth having, after considering the standard l
 in `Cargo.lock`, and a small amount of our own code. Check that it is maintained, how much it brings in
 with it, and how much `unsafe` code it has. Turn off the default features Nova doesn't need.
 
+**Only `aws-lc-sys` needs a C compiler**, for the encryption of connections. It is an optional feature, and its code for
+processors is the part of Nova with the most that Rust can't check. Don't add another such dependency without asking.
+
 Dependencies come from crates.io. Versions are declared once, in the root `Cargo.toml`, and `Cargo.lock`
 is committed.
 

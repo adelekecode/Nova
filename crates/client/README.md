@@ -32,8 +32,8 @@ It does these things by itself:
 - It has time limits for connecting, for waiting until a connection is free, and for answers.
 - It connects again when the server was restarted, and repeats what is safe to repeat.
 
-If the server has a password, use `Options::new(address).password(password).connect()`. Do this
-only in a network that you trust, or encrypt the connections.
+If the server has a password, use `Options::new(address).password(password).connect()`, and `.user(name)`
+before `.connect()` if the server has several users. Do this only in a network that you trust, or encrypt the connections.
 
 That needs the feature `tls`, a C compiler, and a server that
 [accepts encrypted connections](https://github.com/adelekecode/Nova/blob/main/docs/OPERATIONS.md#encryption). Then say

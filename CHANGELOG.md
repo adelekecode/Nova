@@ -29,9 +29,15 @@ Nova has not had a release yet.
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
+- **Several users with rights of their own**: to read, to write, or to delete and change how long points are kept. Set them
+  with `users_file`, and make each with `nova-server password --user <name> --rights <rights>`. Without that file,
+  nothing changes. `nova-cli` has `--user`, and the Rust client `Options::user`.
+  [How to use it](docs/OPERATIONS.md#users)
 - **Encrypted connections**, on an address of their own in `tls_listen`, for Nova's own protocol and Redis clients.
   `http_tls` encrypts HTTP. Nova needs a certificate for that. `nova-cli` has `--tls` and
   `--tls-ca`, and the Rust client `Options::encryption` with the feature `tls`. [How to use it](docs/OPERATIONS.md#encryption)
+- Changed passwords, users, and certificates are used without a restart.
+  [How it works](docs/OPERATIONS.md#changes-without-a-restart)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
   asks for it. [How it works](docs/COMMANDS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and
@@ -153,6 +159,12 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **If Nova has a password and other machines can reach the address in `status_listen`, `/metrics` and `/status` need a
+  login** with the right `read`. If Prometheus or another program reads them from another machine, give it a user with
+  `basic_auth`, or set `status_allow_without_password` to keep them open. Nothing changes where `status_listen` isn't
+  set, which is the default, or where only the same machine can reach it, as with Nova Console. `/health` and `/ready`
+  stay open. [How to set it up](docs/OPERATIONS.md#monitoring)
+- `status_tls` encrypts that address.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.

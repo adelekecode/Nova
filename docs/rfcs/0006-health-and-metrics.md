@@ -95,7 +95,8 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |
-| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, or `merge` |
+| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, `merge`, or `reload` |
+| `nova_certificate_expiry_timestamp_seconds` | gauge | Until when clients accept the certificate. Missing without one |
 
 Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue
 plus the group being stored. Errors that end a connection have `command="none"`, and requests that can't be
