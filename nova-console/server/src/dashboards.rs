@@ -16,7 +16,7 @@ use crate::{
     App,
     auth::User,
     command::{self, Access},
-    databases::{check_name, find, find_running},
+    databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
     limits::LIMITS,
@@ -38,7 +38,7 @@ pub async fn saved(
     user: User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let query = "SELECT id, name, command FROM saved_queries WHERE database_id = $1
          ORDER BY lower(name), name";
@@ -60,7 +60,7 @@ pub async fn save(
     Path(id): Path<Uuid>,
     Body(new): Body<NewQuery>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let name = check_name(&new.name)?;
     let command = new.command.trim();
     command::check_reading(command)?;
@@ -89,7 +89,7 @@ pub async fn forget(
     user: User,
     Path((id, query)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let delete = "DELETE FROM saved_queries WHERE id = $1 AND database_id = $2";
     changed(client.execute(delete, &[&query, &id]).await?)
@@ -137,7 +137,7 @@ pub async fn list(
     user: User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let query = "SELECT id, name, charts::text FROM dashboards WHERE database_id = $1
          ORDER BY created_at";
@@ -162,7 +162,7 @@ pub async fn create(
     Path(id): Path<Uuid>,
     Body(new): Body<Contents>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let (name, charts) = new.check()?;
     let mut client = app.postgres.get().await?;
     let transaction = client.transaction().await?;
@@ -189,7 +189,7 @@ pub async fn change(
     Path((id, dashboard)): Path<(Uuid, Uuid)>,
     Body(new): Body<Contents>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let (name, charts) = new.check()?;
     let client = app.postgres.get().await?;
     let update = "UPDATE dashboards SET name = $3, charts = $4::text::jsonb
@@ -206,7 +206,7 @@ pub async fn delete(
     user: User,
     Path((id, dashboard)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    find(&app, &user, id).await?;
+    check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let delete = "DELETE FROM dashboards WHERE id = $1 AND database_id = $2";
     changed(client.execute(delete, &[&dashboard, &id]).await?)

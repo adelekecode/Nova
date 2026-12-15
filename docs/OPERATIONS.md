@@ -650,10 +650,13 @@ systems, it stays at level 0 and keeps the limits from the start.
 
 On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
 Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
-Nova running out of memory and not. glibc only reads `MALLOC_ARENA_MAX` when a program starts, so Nova starts itself
-again with `MALLOC_ARENA_MAX=2` once, as the same process with the same arguments, unless `MALLOC_ARENA_MAX` is set
-already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
-`/status` shows it as `memory_heaps`.
+Nova running out of memory and not. For the same reason, blocks from 1 MiB on get pages of their own, which go back
+to the system as soon as Nova frees them. glibc would otherwise raise that limit to up to 32 MiB and keep those blocks.
+
+glibc only reads its variables when a program starts, so Nova starts itself again once, as the same process with the
+same arguments, with `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=1048576`. It leaves out a variable that is set
+already, and keeps that. The container image sets both. The log says at start how glibc keeps memory, and `/status`
+shows it as `memory_heaps`.
 
 ### On a machine with 1 GiB
 
@@ -691,7 +694,7 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 - `memory_level`: 0 while memory is plentiful, up to 3.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
-- `memory_heaps`: `2, set by Nova` on Linux with glibc.
+- `memory_heaps`: `2, set by Nova; blocks from 1048576 bytes on given back at once, set by Nova` on Linux with glibc.
 - `series` and `queries_running`, each with its limit.
 
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
