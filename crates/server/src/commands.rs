@@ -16,6 +16,7 @@ use tokio::task;
 
 use crate::{
     GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, backups,
+    connection::Held,
     queries::Answer,
     timeseries::{WriteAnswer, Writes},
     writer::{CommitError, Parts},
@@ -136,36 +137,29 @@ pub enum Read {
     Info,
 }
 
-/// Carries out a command that doesn't write points.
-pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusal> {
+/// Carries out a command that doesn't write points. Returns the memory that was taken for a long answer, which is
+/// held until the client has it.
+pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Option<Held>), Refusal> {
     let Services {
         engine, queries, ..
     } = services;
-    let answer = match command {
-        Read::Ping => return Ok(Reply::Simple("PONG".to_owned())),
-        Read::Range { series, start, end } => {
-            let points = read_range(engine, &series, start, end).await?;
-            let body = points
-                .iter()
-                .map(|point| format!("{} {}", point.timestamp, point.value))
-                .collect::<Vec<_>>()
-                .join(";");
-            format!("POINTS {} {body}", points.len())
-        }
+    let answered = match command {
+        Read::Ping => return Ok((Reply::Simple("PONG".to_owned()), None)),
+        Read::Range { series, start, end } => queries.range(series, start, end).await?,
         Read::Query(query, answer) => queries.answer(query, answer).await?,
-        Read::Retention(command) => return execute_retention(command, engine).await,
+        Read::Retention(command) => return Ok((execute_retention(command, engine).await?, None)),
         Read::List(list) => queries.list(list).await?,
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,
-        Read::Delete(command) => return delete(command, engine).await,
-        Read::Backup(command) => return backups::execute(command, engine).await,
+        Read::Delete(command) => return Ok((delete(command, engine).await?, None)),
+        Read::Backup(command) => return Ok((backups::execute(command, engine).await?, None)),
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));
-            format!("INFO{}", facts.concat())
+            return Ok((Reply::Bulk(format!("INFO{}", facts.concat())), None));
         }
     };
-    Ok(Reply::Bulk(answer))
+    Ok((Reply::Bulk(answered.answer), Some(answered.room)))
 }
 
 /// Returns what is known about the server and its database.
@@ -235,20 +229,4 @@ async fn delete(command: DeleteCommand, engine: &SharedEngine) -> Result<Reply, 
     .await
     .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
     Ok(Reply::ok())
-}
-
-/// Reads a range, on a thread where blocking on the disk doesn't hold up connections if it needs to.
-async fn read_range(
-    engine: &Engine,
-    series: &SeriesKey,
-    start: i64,
-    end: i64,
-) -> Result<Vec<Point>, EngineError> {
-    let read = engine.start_range(series, start, end)?;
-    if !read.needs_disk() {
-        return read.finish();
-    }
-    task::spawn_blocking(move || read.finish())
-        .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }

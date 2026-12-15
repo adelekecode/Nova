@@ -53,8 +53,9 @@ CI also runs the tests on macOS, and checks the
 It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than
 before. [The limits](.github/workflows/ci.yml) are at the end of the coverage job.
 
-Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, and ThreadSanitizer, and measures
-[slow disks](scripts/README.md#slow-disks). To run them for a branch, start the workflows "Scheduled checks"
+Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, ThreadSanitizer, and the long tests of crashes, power
+loss, and random cases, and measures [slow disks](scripts/README.md#slow-disks). Other runs of those tests check one
+state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the workflows "Scheduled checks"
 and "Slow disks" by hand.
 
 ## Other tools

@@ -404,6 +404,28 @@ struct Written {
 }
 
 /// The background thread's state.
+/// Counts what a segment that is written, or a merge, takes in memory, until it is dropped.
+struct Working {
+    shared: Arc<Shared>,
+    bytes: usize,
+}
+
+impl Working {
+    fn start(shared: &Arc<Shared>, series: usize) -> Self {
+        let bytes = shared.write_memory().start_work(series);
+        Self {
+            shared: Arc::clone(shared),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.shared.write_memory().end_work(self.bytes);
+    }
+}
+
 pub struct Checkpointer {
     shared: Arc<Shared>,
     /// Segments that are complete but not yet in the manifest. Their points are still in the logs.
@@ -634,6 +656,7 @@ impl Checkpointer {
         let waited = started.duration_since(sealed.since);
         let segment = &sealed.segment;
         let ids: Vec<_> = segment.series().collect();
+        let _working = Working::start(&self.shared, ids.len());
         let mut series = Vec::with_capacity(ids.len());
         for ids in ids.chunks(KEYS_PER_LOCK) {
             let memory = self.shared.read_memory();
@@ -984,6 +1007,8 @@ impl Checkpointer {
         keep: &Keep,
     ) -> Result<Option<Merged>, EngineError> {
         let started = Instant::now();
+        let series = inputs.iter().map(|input| input.series().len()).sum();
+        let _working = Working::start(&self.shared, series);
         let (mut merge, deletions) = {
             let mut files = self.shared.lock_files();
             let merge = files.store.start_merge(&inputs)?;
@@ -1168,6 +1193,7 @@ pub mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         fs,
+        hash::Hash,
         io::Error,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, mpsc},
@@ -1299,6 +1325,17 @@ pub mod tests {
             }
         }
         Ok(files)
+    }
+
+    /// Returns whether the long versions of the tests of crashes and power loss run, as the scheduled checks do with
+    /// `NOVA_LONG_TESTS` set. Otherwise they check one state of each kind, which takes seconds.
+    pub fn is_long() -> bool {
+        std::env::var_os("NOVA_LONG_TESTS").is_some()
+    }
+
+    /// Returns whether to check a state of some kind: always in a long run, and otherwise only the first of each kind.
+    pub fn keeps<K: Eq + Hash>(seen: &mut HashSet<K>, kind: K) -> bool {
+        is_long() || seen.insert(kind)
     }
 
     /// Copies a data directory as it is at one moment, even if another thread is changing it.
@@ -1437,11 +1474,17 @@ pub mod tests {
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
         assert_eq!(stages.len(), STAGES.len());
         let mut nested_stages = HashSet::new();
+        let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
         for image in images {
+            if !keeps(&mut kinds, image.stage) {
+                continue;
+            }
             let model = &models[image.operation];
             for nested in recover(&image, model) {
                 nested_stages.insert(nested.stage);
-                recover(&nested, model);
+                if keeps(&mut nested_kinds, nested.stage) {
+                    recover(&nested, model);
+                }
             }
         }
         // Recovery itself does all of these, so crashes during each were covered as well.

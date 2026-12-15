@@ -72,6 +72,15 @@ impl Encryption {
         Self::with_roots(roots)
     }
 
+    /// Starts every connection without the sessions of earlier ones, so that each needs the whole handshake. That costs
+    /// more, so it is only for measuring what resuming a session saves.
+    #[must_use]
+    pub fn without_resumption(&self) -> Self {
+        let mut config = ClientConfig::clone(self.0.config());
+        config.resumption = rustls::client::Resumption::disabled();
+        Self(TlsConnector::from(Arc::new(config)))
+    }
+
     fn with_roots(roots: RootCertStore) -> io::Result<Self> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)

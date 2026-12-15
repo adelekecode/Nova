@@ -23,7 +23,7 @@ const LEAST: usize = 4;
 const CORES_FOR_OTHERS: usize = 1;
 /// Queries can use this part of the memory together: one in so many bytes. Points in memory, the index, and the cache
 /// for files need the rest.
-const PART_OF_MEMORY: u64 = 4;
+const PART_OF_MEMORY: u64 = 8;
 /// How many threads there can be for short work that blocks, such as storing a deletion, besides those of queries.
 const OTHER_THREADS: usize = 512;
 
@@ -55,7 +55,7 @@ impl Display for ConcurrentQueries {
             ),
             Reason::Memory { total, per_query } => write!(
                 formatter,
-                "because they can use a quarter of {} MiB of memory, and each up to {} MiB",
+                "because they can use an eighth of {} MiB of memory, and each up to {} MiB",
                 total >> 20,
                 per_query >> 20
             ),
@@ -194,21 +194,22 @@ mod tests {
             // One core is left for writes.
             (6, 64 * GIB, 5),
             (16, 64 * GIB, 15),
-            (64, 64 * GIB, 63),
+            (32, 64 * GIB, 31),
             (256, 1_024 * GIB, 255),
-            // A quarter of the memory has to be enough.
-            (16, 8 * GIB, 8),
-            (64, 16 * GIB, 16),
-            (64, 63 * GIB, 63),
-            (64, 62 * GIB, 62),
+            // An eighth of the memory has to be enough.
+            (64, 64 * GIB, 32),
+            (16, 16 * GIB, 8),
+            (64, 32 * GIB, 16),
+            (64, 126 * GIB, 63),
+            (64, 124 * GIB, 62),
         ] {
             let chosen = choose(cores, Some(memory), per_query);
             assert_eq!(chosen.number, expected, "{cores} cores, {memory} bytes");
             let used = chosen.number as u64 * per_query;
-            assert!(expected == 4 || used <= memory / 4, "{used} of {memory}");
+            assert!(expected == 4 || used <= memory / 8, "{used} of {memory}");
         }
         // Queries that can use more memory are fewer.
-        assert_eq!(choose(64, Some(64 * GIB), GIB).number, 16);
+        assert_eq!(choose(64, Some(64 * GIB), GIB).number, 8);
         assert_eq!(choose(64, Some(64 * GIB), 0).number, 63);
         assert_eq!(choose(64, None, per_query).number, 4);
         assert_eq!(choose(0, None, per_query).number, 4);
@@ -222,8 +223,8 @@ mod tests {
             "Up to 15 queries run at once, because there are 16 cores, and one is left for writes"
         );
         assert_eq!(
-            show(16, Some(8 * GIB)),
-            "Up to 8 queries run at once, because they can use a quarter of 8192 MiB of memory, and each up to 256 MiB"
+            show(16, Some(16 * GIB)),
+            "Up to 8 queries run at once, because they can use an eighth of 16384 MiB of memory, and each up to 256 MiB"
         );
         assert_eq!(
             show(16, None),
