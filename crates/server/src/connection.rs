@@ -45,7 +45,7 @@ use crate::{
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
     users::{Rights, right_for, right_needed},
-    writer::{Commit, CommitError, Parts, Payment},
+    writer::{Collected, Collector, CommitError, Parts, Payment},
 };
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -250,6 +250,9 @@ pub async fn serve(
     session.forget_login(slot.accepted());
     loop {
         let end = session.answer_all().await?;
+        if !end && !*session.shutdown.borrow() && session.read_on().await? {
+            continue;
+        }
         session.finish_writes().await;
         if end || *session.shutdown.borrow() {
             session.send().await?;
@@ -333,6 +336,8 @@ struct Session<'a, R, W> {
     /// Not set until something arrives.
     protocol: Option<Protocol>,
     pending: VecDeque<PendingWrite<'a>>,
+    /// Has the writes of those, until it hands them over to the writer, and then what became of them.
+    collector: Collector,
     /// Commands after the pending writes that create series, and writes among them. They wait for more of
     /// them, so that all are stored together.
     creations: Vec<Creation<'a>>,
@@ -366,7 +371,7 @@ struct Guest<'a> {
 
 /// A write whose answer comes next, after those before it.
 struct PendingWrite<'a> {
-    commits: Vec<Result<Commit, CommitError>>,
+    commits: Vec<Result<Collected, CommitError>>,
     answer: WriteAnswer,
     kind: RequestKind,
     started: Instant,
@@ -420,6 +425,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             input: Input::new(reader),
             protocol: None,
             pending: VecDeque::new(),
+            collector: Collector::new(&services.queue),
             creations: Vec::new(),
             creation_bytes: 0,
             output: Vec::new(),
@@ -490,6 +496,22 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 }
             }
         }
+    }
+
+    /// Hands over the writes so far, and reads what has arrived since, if anything, so that the next writes join
+    /// them instead of waiting until these are stored. Returns whether something was read.
+    async fn read_on(&mut self) -> anyhow::Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        self.collector.hand_over().await;
+        // Waits for nothing. Nothing is lost if it doesn't read.
+        let read = tokio::select! {
+            biased;
+            read = self.input.fill() => read?,
+            () = std::future::ready(()) => 0,
+        };
+        Ok(read > 0)
     }
 
     /// Answers one request, or starts to. Returns whether the connection has to end.
@@ -843,7 +865,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     async fn pay_and_store(
         &mut self,
         writes: Vec<PreparedWrite>,
-    ) -> Vec<Result<Commit, CommitError>> {
+    ) -> Vec<Result<Collected, CommitError>> {
         let Services {
             engine, new_series, ..
         } = self.services;
@@ -860,7 +882,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             parts = parts.pack();
             self.wait_for_new_series(due).await;
         }
-        self.services.queue.submit(parts, payments).await
+        self.collector.add(parts, payments).await
     }
 
     /// Waits until new series can be created.
@@ -1059,11 +1081,13 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     async fn finish_pending(&mut self) {
+        // The writer can store them while the answers to earlier ones are made.
+        self.collector.hand_over().await;
         while let Some(write) = self.pending.pop_front() {
             let mut stored = Vec::with_capacity(write.commits.len());
             for commit in write.commits {
                 let result = match commit {
-                    Ok(commit) => commit.wait().await,
+                    Ok(Collected) => self.collector.next().await,
                     Err(error) => Err(error),
                 };
                 stored.push(result.map_err(Refusal::from));
