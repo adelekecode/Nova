@@ -25,6 +25,8 @@ to write and query over HTTP.
 | `DELETE <series> <start-ms> <end-ms>` | [Delete](#deleting-points) the points of one series in an inclusive time range |
 | `DELETE <series> ALL` | Delete one series with all of its points |
 | `DELETE MATCHING <selector> ...` | The same for every series that matches conditions on labels |
+| `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
+| `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -214,6 +216,52 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
   `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
 
+## Backups
+
+`BACKUP START` copies the whole database while it is in use, to the directory that the server has for this.
+[OPERATIONS.md](OPERATIONS.md#backups) describes how to set it up, how to restore a backup, and how to make one every
+night.
+
+```text
+BACKUP START
+BACKUP 2026-12-14T021500Z 86400000 135266304 0 0
+```
+
+The answer comes **once the backup is complete, which can take hours**. It has everything that was confirmed before the
+command. The words are its name, the number of points, its size in bytes, how many blocks in it are
+[damaged](OPERATIONS.md#damage-in-a-backup), and how many files of the database are damaged so that it can't be opened
+again. Programs should accept more words after these.
+
+- **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
+  with a dot or end with `.partial`. A client can't choose another directory.
+- Only one backup can run at a time.
+- If the connection is lost, the backup goes on. `BACKUP STATUS` tells how it ended.
+- **Most client libraries give up long before that**, and some send the command again. Use `nova-cli`, which waits, or
+  set a longer time limit for this command. With a name of your own, a command that is sent twice can't make a second
+  backup.
+
+`BACKUP STATUS` answers with fields, and leaves out those that don't apply:
+
+```text
+BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_ms=243000 last_result=complete ...
+```
+
+| Field | Meaning |
+| --- | --- |
+| `running` | The name of the backup that is being made, or `none` |
+| `running_since` | When it started |
+| `copied_bytes`, `total_bytes` | How far it is. The second is 0 until all points are in files |
+| `last` | The name of the last one since the server started, or `none` |
+| `last_ended`, `last_took_ms` | When it ended, and how long it took |
+| `last_result` | `complete`, or the code of the error |
+| `last_unusable_segments` | How many files of the database were so damaged that it can't be opened again |
+| `newest` | The name of the newest complete backup, also from before the server started, or `none` |
+| `newest_time` | It has everything that was confirmed before this time |
+| `newest_points`, `newest_bytes`, `newest_damaged_blocks` | What is in it |
+| `message` | Why the last one failed. It is at the end, and can have spaces |
+
+Times are in milliseconds since 1970. `nova-cli` shows them as dates.
+
 ## Logging in
 
 If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
@@ -300,6 +348,11 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
+| `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
+| `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made, or there is one with this name |
+| `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
+| `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
+| `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
@@ -453,7 +506,9 @@ timestamp,value
 - `LIST` gives `{"more":false,"names":["cpu","memory"]}` in JSON, and the column `name` in CSV, which doesn't say whether there
   are more. `TOP` gives `[{"name":"host","series":12,"values":3}]` and the columns `name`, `series`, and for labels `values`.
 - A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
-- The exit status is 1 if the server refused a command, in every format.
+- `BACKUP START` and `BACKUP STATUS` give an object in JSON, and the columns `name` and `value` in CSV.
+- The exit status is 1 if the server refused a command, in every format. It is 3 if a
+  [backup](OPERATIONS.md#damage-in-a-backup) was made and something is damaged, which the error output describes.
 
 Output that doesn't go to a terminal has no colors, and the CLI adds no control characters to it.
 
@@ -571,8 +626,9 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, and `RETENTION` without a rule are sent once more, since they
-  don't change anything.
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, and `RETENTION` without a
+  rule are sent once more, since they don't change anything.
+- A backup goes on without the connection, as long as the server runs. `BACKUP STATUS` shows how it ended.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with
   themselves, unless another client wrote to the same timestamps since.

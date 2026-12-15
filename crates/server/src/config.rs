@@ -27,6 +27,9 @@ pub struct ServerConfig {
     pub listen: String,
     /// Directory containing durable Nova data.
     pub data_dir: PathBuf,
+    /// Directory for the backups that clients ask for, if any. See
+    /// [`check_backup_directory`](crate::check_backup_directory).
+    pub backup_dir: Option<PathBuf>,
     /// Address on which Nova answers HTTP requests for its health and metrics, if any.
     pub status_listen: Option<String>,
     /// Address on which Nova answers HTTP requests that write points and run queries, if any.
@@ -53,6 +56,7 @@ impl Default for ServerConfig {
         Self {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
+            backup_dir: None,
             status_listen: None,
             http_listen: None,
             http_max_body_bytes: 4 * 1024 * 1024,
@@ -81,6 +85,12 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.data_dir,
         )
         .also_after_subcommands(),
+        setting(
+            "backup_dir",
+            "Directory in which `BACKUP START` makes backups. It must exist, and should be on another disk than the \
+             data. Off by default",
+            |config| &mut config.backup_dir,
+        ),
         setting(
             "status_listen",
             "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \

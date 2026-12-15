@@ -16,6 +16,9 @@ Nova has not had a release yet.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
   times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
+- **Backups of a database in use.** Set `backup_dir`, and make one with `BACKUP START`. `nova-server check-backup` says
+  whether it can be restored, and `nova-server restore` creates a database from it. Points that had expired stay away.
+  [How to make one every night](docs/OPERATIONS.md#backups)
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - Settings that count bytes can have a unit, such as `1GiB`, and paths can start with `~/`.

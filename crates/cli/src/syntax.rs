@@ -13,6 +13,7 @@ pub const COMMANDS: &[&str] = &[
     "TOP",
     "MEMORY",
     "DELETE",
+    "BACKUP",
     "INFO",
     "IMPORT",
     "EXPORT",
@@ -110,6 +111,7 @@ pub fn following(words: &[&str]) -> Following {
         },
         "RETENTION" => retention(arguments),
         "DELETE" => delete(arguments),
+        "BACKUP" => backup(arguments),
         "IMPORT" => match arguments {
             [] => Following::arguments(IMPORT),
             [.., option] if arguments.len() % 2 == 0 => {
@@ -261,6 +263,17 @@ fn delete(arguments: &[&str]) -> Following {
             arguments: &["<start>", "<end> | ALL"],
         },
         [_, start] if !start.eq_ignore_ascii_case("ALL") => Following::arguments(&["<end>"]),
+        _ => Following::default(),
+    }
+}
+
+fn backup(arguments: &[&str]) -> Following {
+    match arguments {
+        [] => Following {
+            keywords: &["START", "STATUS"],
+            arguments: &["START [<name>] | STATUS"],
+        },
+        [start] if start.eq_ignore_ascii_case("START") => Following::arguments(&["[<name>]"]),
         _ => Following::default(),
     }
 }
@@ -483,6 +496,18 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_a_backup_still_needs() {
+        for (words, expected) in [
+            ("BACKUP", "START [<name>] | STATUS"),
+            ("BACKUP start", "[<name>]"),
+            ("BACKUP START nightly", ""),
+            ("BACKUP STATUS", ""),
+        ] {
+            assert_eq!(missing(words), expected, "{words}");
+        }
+    }
+
+    #[test]
     fn knows_the_operations_of_queries() {
         for (operation, expected, keywords) in [
             ("", "[<operation>]", "FIRST LAST MIN MAX SUM COUNT AVG RATE"),
@@ -547,6 +572,8 @@ mod tests {
             "DELETE cpu ALL",
             "DELETE MATCHING cpu 1 2",
             "DELETE MATCHING cpu ALL",
+            "BACKUP START",
+            "BACKUP STATUS",
         ] {
             assert!(nova_protocol::parse(command).is_ok(), "{command}");
         }

@@ -99,11 +99,12 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
+| **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer. Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** encrypted connections, users with different rights, backups, and more than one server. **Keep Nova on a
-network that you trust.**
+**Not yet:** encrypted connections, users with different rights, and more than one server. **Keep Nova on a network
+that you trust.**
 
 ## What comes next
 

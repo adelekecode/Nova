@@ -60,8 +60,9 @@ use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
-    Backup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport,
-    LostBlock, MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
+    LogRepair, LogReport, LostBlock, MisdescribedBlock, RepairedSegment, SegmentCheck,
+    StorageError, check_backup,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,

@@ -62,10 +62,10 @@ again.
 - The setting isn't stored. If you leave it out at the next start, points that still exist are visible again.
 
 The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
-clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. **Include both in backups:** without
-them, only the setting applies, and points that should be kept for longer are deleted. So once a database has one of these
-files, the server doesn't start if it is missing (`MISSING_RULES` or `MISSING_DESCRIPTIONS`) or damaged. Earlier builds
-refuse to open such a database.
+clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. They are a part of every
+[backup](#backups): without them, only the setting applies, and points that should be kept for longer are deleted. So
+once a database has one of these files, the server doesn't start if it is missing (`MISSING_RULES` or
+`MISSING_DESCRIPTIONS`) or damaged. Earlier builds refuse to open such a database.
 
 Restore the file from a backup. If there is none, you can give up what was in it:
 
@@ -89,9 +89,9 @@ otherwise after 23 hours, so that the values are gone within 24 hours. This can 
 `nova_deletions_waiting` and `deletions_waiting` in `/status` count the deletions that aren't finished. Until then,
 their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
 
-The file `DELETIONS` in the data directory holds those that wait. **Include it in backups.** Once there has been a
-deletion, the server doesn't start without it, since deleted points would be visible again. If it is lost or damaged,
-restore the data directory from a backup. Earlier builds refuse to open such a database.
+The file `DELETIONS` in the data directory holds those that wait, and is a part of every [backup](#backups). Once
+there has been a deletion, the server doesn't start without it, since deleted points would be visible again. If it is
+lost or damaged, restore the data directory from a backup. Earlier builds refuse to open such a database.
 
 Deleting doesn't reach copies: older backups, and the originals that [`repair`](#repairing-damaged-segments) keeps,
 still have the points. Delete those yourself if you have to.
@@ -189,6 +189,135 @@ starting the server again. This can't be promised if another program takes the s
 
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
 for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+
+## Backups
+
+A server can copy its database while it is in use. Name a directory for this, if possible on **another disk**, since a
+backup on the same one is lost with it:
+
+```bash
+mkdir -p /backups/nova
+cargo run --release -p nova-server -- --backup-dir /backups/nova
+cargo run --release -p nova-cli -- BACKUP START
+```
+
+The directory has to exist, so that nothing is written to the wrong disk when the right one is away. The server starts
+without it as well, with a warning. Each database needs a directory of its own.
+
+[`BACKUP START`](COMMANDS.md#backups) answers once the backup is complete, which can take hours for a large database.
+Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
+disk run full. A backup that isn't complete has a name that ends with `.partial`, and the next one removes it.
+
+**A backup doesn't have your settings, passwords, and certificates.** Save these separately. It isn't encrypted
+either, so protect it like the database.
+
+### Every night
+
+With this script, `cron` makes a backup every night and keeps those of the last 7 days. Nova itself never deletes a
+backup.
+
+```bash
+#!/bin/sh
+set -eu
+backups=/backups/nova
+# This ends the script unless the backup is complete and without damage. So the last good one is never deleted.
+nova-cli BACKUP START > /dev/null
+find "$backups" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' -mtime +7 -exec rm -r {} +
+```
+
+```text
+15 2 * * * NOVA_PASSWORD_FILE=/etc/nova/password /usr/local/bin/nova-backup
+```
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The backup is complete and has no damage |
+| 3 | It is complete, and [something is damaged](#damage-in-a-backup) |
+| 1 | There is no backup, or the connection was lost. Then `BACKUP STATUS` shows how it ended |
+
+Backups that stop working are rarely noticed. So **alert on `nova_backup_last_success_timestamp_seconds`**, the time
+of the newest complete backup, for example if it is more than 36 hours ago. `/status` shows it too, and why the last
+one failed.
+
+With [Docker](../README.md#with-docker), make a directory that the user 65532 can write to, such as with
+`sudo install -d -o 65532 -g 65532 -m 700 /backups/nova`. Add these entries to
+`compose.yaml`:
+
+```yaml
+    environment:
+      NOVA_BACKUP_DIR: /backups
+    volumes:
+      - /backups/nova:/backups
+```
+
+In the script, the command is then `docker compose exec -T nova nova-cli BACKUP START`, run where `compose.yaml` is.
+
+### Restoring a backup
+
+A backup is only good if it can be restored, so check one from time to time, above all after copying it elsewhere:
+
+```bash
+cargo run --release -p nova-server -- check-backup /backups/nova/2026-12-14T021500Z
+```
+
+This reads every byte, and shows when the backup was made and what is in it. If it has no limits although you set
+some, or no points, something was wrong with the database before.
+
+To restore it, stop the server and choose a data directory that is empty or doesn't exist. Use the settings of the
+server:
+
+```bash
+cargo run --release -p nova-server -- restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
+cargo run --release -p nova-server -- --data-dir ./nova-data-restored
+```
+
+This checks the backup first, and never changes it. Keep the old data directory until you know that everything is
+there. If the restore is interrupted, the server refuses the new directory. Delete it, and start again.
+
+**Everything that was changed after the backup is as before.** Writes since then are missing. Points that were
+[deleted](COMMANDS.md#deleting-points) are back, and limits that were shortened have their old length. If a law
+demands that some data is deleted:
+
+- write down each deletion outside of the database,
+- repeat them before clients can connect to a restored server,
+- and don't keep backups for longer than you need, because the points also stay in those.
+
+**Points that have expired aren't restored,** and the command says how many that were. The [default
+limit](#data-expiry) is the one that the server had when the backup was made, unless you set `retention`. To get back
+points that expired because of a limit that was too short, use `restore --keep-expired`. They stay hidden, and the
+server deletes them 10 minutes after its start, so follow what the command prints: set a longer `retention` before the
+start, or other rules right after it.
+
+### Damage in a backup
+
+While Nova copies a block of points, it compares the checksum. A block that is damaged in the database is copied as it
+is, so that a failing disk never leaves you without any backup. `nova-cli` then exits with 3 and warns.
+
+1. **Keep your older backups.** They may have the damaged blocks intact.
+2. Find out why the disk damaged them, before it goes on.
+3. Either restore an older backup, or stop the server and [repair](#repairing-damaged-segments) the database, which
+   shows what is lost.
+
+If the index of a file is damaged, the database can't be opened again once the server has stopped, although it still
+works. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
+checked this backup.** Then restore it.
+
+If a backup was damaged later, it isn't restored, and nothing is written. The message names the files. Try another one.
+
+### Other ways to copy a database
+
+| Way | Is it safe? |
+| --- | --- |
+| Stop the server and copy the whole data directory | Yes |
+| A snapshot of the file system, of the whole data directory at one moment | Yes. It is the same as after a loss of power |
+| `cp`, `tar`, or `rsync` while the server runs | **No.** Files are replaced meanwhile, so the copy can miss points, or not open at all |
+| [`EXPORT`](COMMANDS.md#import-and-export) | For a part of the data. It has only points, and no limits or deletions |
+
+If a backup fails with `BACKUP_FAILED`, the server can't move points from memory to the disk. The database is then only
+complete together with its logs, so stop the server and copy the whole directory. If that is a full disk, [make
+room](#disk-space) first.
+
+[RFC 0020](rfcs/0020-backup-and-restore.md) has the details.
 
 ## Repairing a damaged log
 
@@ -331,6 +460,7 @@ the directory, or write `./~/` to use it.
 | --- | --- | --- | --- |
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
+| `backup_dir` | not set | a path | Directory in which `BACKUP START` makes backups. It must exist, and should be on another disk than the data. Off by default |
 | `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |

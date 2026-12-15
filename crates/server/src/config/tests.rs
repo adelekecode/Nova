@@ -15,9 +15,10 @@ type Change = fn(&mut ServerConfig);
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
 /// depend on all of this**, so only add to it.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 30] = [
+const SETTINGS: [(&str, &str, &str, Change); 31] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
+    ("backup_dir", "/a", "/b", |config| config.backup_dir = Some("/b".into())),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
     ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
     ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
@@ -113,6 +114,7 @@ fn defaults_stay_the_same() {
     let defaults = ServerConfig {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
+        backup_dir: None,
         status_listen: None,
         http_listen: None,
         http_max_body_bytes: 4_194_304,

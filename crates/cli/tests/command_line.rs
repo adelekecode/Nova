@@ -3,7 +3,9 @@
 mod support;
 
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
+    path::Path,
     process::Stdio,
 };
 
@@ -155,6 +157,40 @@ fn charts_and_measurements_work_without_a_terminal() {
     server.stop();
 }
 
+/// `cron` and scripts have nothing else to go by.
+#[test]
+fn the_exit_status_says_how_a_backup_ended() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let server = Server::start_with_backups(directory.path(), backups.path());
+    let run = |address, arguments: &[&str]| {
+        let result = nova_cli(address).args(arguments).output().unwrap();
+        let output = String::from_utf8(result.stdout).unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), output, error)
+    };
+    run(server.address, &["WRITE", "cpu", "1", "2"]);
+    let (status, output, error) = run(server.address, &["--raw", "BACKUP", "START", "a"]);
+    assert_eq!((status, error.as_str()), (Some(0), ""));
+    assert!(output.starts_with("BACKUP a 1 "), "{output}");
+    let (status, output, _) = run(server.address, &["BACKUP", "START", "a"]);
+    assert_eq!(status, Some(1));
+    assert!(output.contains("BACKUP_EXISTS"), "{output}");
+
+    damage_first_block(&directory.path().join("segments"));
+    for arguments in [
+        &["--json", "BACKUP", "START"][..],
+        &["BACKUP", "START", "b"],
+    ] {
+        let (status, output, error) = run(server.address, arguments);
+        assert_eq!(status, Some(3), "{output}");
+        assert!(!output.contains("WARNING"), "{output}");
+        assert!(error.contains("Keep your older backups"), "{error}");
+    }
+    let address = server.address;
+    server.stop();
+    assert_eq!(run(address, &["BACKUP", "START"]).0, Some(1));
+}
+
 /// Programs that read the output depend on its form, and a person who redirects it doesn't see it.
 #[test]
 fn notes_are_only_for_a_person_at_a_terminal() {
@@ -184,4 +220,18 @@ fn says_what_is_wrong_with_the_command_line() {
     assert_eq!(status, Some(2));
     assert!(error.contains("--password-file"), "{error}");
     assert!(!error.contains("hunter2"), "{error}");
+}
+
+/// Changes a byte in the first block of the first segment in a directory, so that the block fails its checksum. In
+/// version 2 of the format, the first block starts right after the header of 88 bytes.
+fn damage_first_block(segments: &Path) {
+    const FIRST_BLOCK: usize = 88;
+    let path = fs::read_dir(segments)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .unwrap();
+    let mut contents = fs::read(&path).unwrap();
+    contents[FIRST_BLOCK] ^= 1;
+    fs::write(&path, contents).unwrap();
 }

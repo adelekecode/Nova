@@ -15,7 +15,8 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
+    problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -198,7 +199,15 @@ impl Monitor {
                     &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
                 );
             }
-            for (problem, text) in self.problems(&status) {
+            let mut problems = self.problems(&status);
+            if engine.backup_directory().is_some() {
+                let backups = engine.backup_status();
+                for (name, value) in backups::describe(&backups) {
+                    line(name, &value);
+                }
+                problems.extend(backups::problems(&backups));
+            }
+            for (problem, text) in problems {
                 line("problem", &format_args!("{text}; see {}", problem.page()));
             }
         }
@@ -298,6 +307,9 @@ impl Monitor {
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
             write_engine_status(&engine, &mut text);
+            if engine.backup_directory().is_some() {
+                write_backup_metrics(&engine, &mut text);
+            }
         }
         text.finish()
     }
@@ -347,6 +359,7 @@ pub enum RequestKind {
     Top,
     Memory,
     Delete,
+    Backup,
     Info,
     /// A series was created without points.
     Create,
@@ -365,7 +378,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 18] = [
+    const NAMES: [&str; 19] = [
         "ping",
         "write",
         "batch",
@@ -377,6 +390,7 @@ impl RequestKind {
         "top",
         "memory",
         "delete",
+        "backup",
         "info",
         "create",
         "connection",
@@ -405,6 +419,7 @@ impl From<&Command> for RequestKind {
             Command::Top(_) => Self::Top,
             Command::Memory(_) => Self::Memory,
             Command::Delete(_) => Self::Delete,
+            Command::Backup(_) => Self::Backup,
             Command::Info => Self::Info,
         }
     }
@@ -620,6 +635,20 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "Blocks that reads needed from segments on disk.",
         metrics.blocks_read.get(),
     );
+}
+
+fn write_backup_metrics(engine: &Engine, text: &mut Exposition) {
+    text.counter(
+        "nova_backup_bytes",
+        "Bytes of complete backups.",
+        engine.metrics().backup_bytes.get(),
+    );
+    text.counter(
+        "nova_backup_failures",
+        "Backups that failed.",
+        engine.metrics().backup_failures.get(),
+    );
+    backups::write_metrics(&engine.backup_status(), text);
 }
 
 fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
