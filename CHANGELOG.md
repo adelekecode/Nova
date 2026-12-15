@@ -97,8 +97,10 @@ Nova has not had a release yet.
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
 - `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
-  share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
-  loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
+  share (`group`), or before it (`fast`, the default, as in Redis). **With `fast`, losing power loses confirmed
+  writes**, at most those of one period of `max_unsynced_ms`; if only Nova ends, none are lost. Set
+  `durability = "group"` to confirm writes only once they are on disk. The old name `unsafe` still works, with a
+  warning. `INFO` and `/status` show the mode. [What each mode promises](docs/OPERATIONS.md#durability)
 - Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
   Both are less on small disks. Reads go on, and `DELETE` and expiry can still make room then. If a server has that little
   space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and

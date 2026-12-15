@@ -66,11 +66,11 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
 | `nova_points_written_total` | counter | Points that were stored and acknowledged |
-| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `unsafe` |
+| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `fast` |
 | `nova_log_append_writes` | histogram | Writes in each group |
 | `nova_log_written_bytes_total` | counter | Bytes added to logs |
 | `nova_log_append_failures_total` | counter | Groups that could not be stored |
-| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `unsafe` |
+| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `fast` |
 | `nova_log_sync_failures_total` | counter | Failed attempts |
 | `nova_log_cut_bytes_total` | counter | Bytes that a start cut from the end of a log, because they were damaged and never synchronized |
 | `nova_damaged_logs_removed_total` | counter | Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full |

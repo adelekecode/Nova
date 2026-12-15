@@ -157,10 +157,10 @@ after the start of that log, so on both servers it applies to exactly the writes
 the log is durable. Whoever reads the log for a replica never looks past that mark.
 
 - A write that failed and was rolled back was never before the mark.
-- With the durability `unsafe`, the mark moves with each synchronization, so at least every `max_unsynced_ms`. Without
+- With the durability `fast`, the mark moves with each synchronization, so at least every `max_unsynced_ms`. Without
   this rule, a primary that loses power could forget changes that a replica has, and then give their numbers to other
   ones.
-- If a synchronization fails with `unsafe`, the log may lack writes that were confirmed ([RFC
+- If a synchronization fails with `fast`, the log may lack writes that were confirmed ([RFC
   0007](0007-durability-modes.md#when-a-synchronization-fails)). Nova then saves them from memory to a segment, where
   they have no positions anymore. Replicas need a new copy after that. It only happens when a disk is failing.
 
@@ -487,7 +487,7 @@ before the last contact. Make sure that the old server is off, then use REPLICA 
 | Durability of the primary | A planned promotion | An unplanned one |
 | --- | --- | --- |
 | `always`, `group` | Nothing | What was confirmed and hadn't arrived: usually below one second, or as much as `nova_replica_lag_seconds` showed |
-| `unsafe` | Nothing | The same, and up to `max_unsynced_ms` more |
+| `fast` | Nothing | The same, and up to `max_unsynced_ms` more |
 
 If the disk of the old server still works, nothing of it is lost for good, see below.
 

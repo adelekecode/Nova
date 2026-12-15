@@ -88,7 +88,11 @@ impl Default for ServerConfig {
             status_allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
-            engine: EngineOptions::default(),
+            // Writes are confirmed before they are on the disk, as Redis does, since Nova recovers by itself.
+            engine: EngineOptions {
+                durability: Durability::Fast,
+                ..EngineOptions::default()
+            },
             memory_note: None,
         }
     }
@@ -181,13 +185,13 @@ fn settings() -> Vec<Setting> {
         setting(
             "durability",
             "When writes are acknowledged: after a disk synchronization each (always), after one that they share \
-             (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes",
+             (group), or before (fast, the default). With fast, losing power loses the acknowledged writes of the \
+             last moments, as with Redis; if only Nova ends, none are lost",
             |config| &mut config.engine.durability,
         ),
         setting(
             "max_unsynced_ms",
-            "How far back the writes can go that are lost with the power if the durability is unsafe, in \
-             milliseconds",
+            "How far back the writes can go that are lost with the power if the durability is fast, in milliseconds",
             |config| &mut config.engine.max_unsynced,
         )
         .at_least(1),
@@ -593,7 +597,7 @@ impl Value for Duration {
 }
 
 impl Value for Durability {
-    const KIND: Kind = Kind::Text("always, group, or unsafe");
+    const KIND: Kind = Kind::Text("always, group, or fast");
 
     fn read(text: &OsStr) -> Option<Self> {
         text.to_str()?.parse().ok()
@@ -820,6 +824,12 @@ impl Loader {
 
     /// Sets a setting, or remembers that the place has no possible value for it.
     fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
+        if setting.name == "durability" && text == Some(OsStr::new(Durability::OLD_FAST_NAME)) {
+            self.warnings.push(format!(
+                "{origin} is {:?}, the old name of \"fast\", which means the same. Write \"fast\" instead",
+                Durability::OLD_FAST_NAME
+            ));
+        }
         if text
             .and_then(|text| setting.set(&mut self.config, text))
             .is_none()

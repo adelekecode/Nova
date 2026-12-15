@@ -243,7 +243,7 @@ fn damage(path: &Path, at: u64) {
 
 #[test]
 fn a_start_cuts_what_was_never_synchronized() {
-    let (directory, positions) = written(Durability::Unsafe, 3);
+    let (directory, positions) = written(Durability::Fast, 3);
     let path = logs::path(directory.path(), 0);
     let report = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap();
     assert_eq!(report.known(), START);

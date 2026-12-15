@@ -34,7 +34,7 @@ faster, and Nova can do that too. So results are only compared with those that m
 
 | Database | `after`: confirmed after it is on the disk | `before`: confirmed before that | What it does by default |
 | --- | --- | --- | --- |
-| Nova | `group` | `unsafe`: 1 second can be lost | `after` |
+| Nova | `group` | `fast`: 1 second can be lost | `before` |
 | Redis | `appendfsync always` | `appendfsync everysec`: 1 second | `before`. Snapshots only: up to an hour |
 | InfluxDB 3 | Not known | Not known | Log written every second |
 | TimescaleDB | `synchronous_commit` on | Off: 0.6 seconds | `after` |
@@ -187,12 +187,12 @@ scripts work. **No number from there counts.**
 ## What a request costs in Nova itself
 
 **This comes first, and needs no server.** Nova should be fast on any machine, so what counts is how much processor time
-it spends on each write and each point, with no disk in the way. Use `unsafe`, and compare versions on one machine:
+it spends on each write and each point, with no disk in the way. Use `fast`, and compare versions on one machine:
 
 | Measure | With |
 | --- | --- |
 | Each stage: reading the command, the log, and memory | `cargo bench -p nova-bench` |
-| Processor time of the whole server for each write and each point | `nova-bench --durability unsafe`, with 1 and 64 clients and batches of 1 and 100 |
+| Processor time of the whole server for each write and each point | `nova-bench --durability fast`, with 1 and 64 clients and batches of 1 and 100 |
 | The same with pipelines, next to Redis on the same machine | `redis-benchmark -P`, as `run.py` uses it |
 | Where the time goes | `scripts/flamegraph.sh` |
 | Memory that is requested for each write, and calls to the system | `scripts/allocations.sh`, and `strace --summary-only` |
@@ -212,14 +212,14 @@ the load from the second machine.
 | How long is a sync? | `disk.py`: add 4 and 64 KiB to a file and synchronize. Median and 99th percentile | Which of the next questions matter |
 | Is it faster with space written in advance? | `disk.py`, `overwrite` | Whether the log prepares its space |
 | Do syncs compete? | `disk.py`, `logs` with 1 to 16 files | Several logs |
-| Is one log still faster than several? | `nova-bench --shards 1,2,4,8` with `group` and `unsafe` | Whether one writer stays |
+| Is one log still faster than several? | `nova-bench --shards 1,2,4,8` with `group` and `fast` | Whether one writer stays |
 | How large are groups today? | `nova_log_append_writes` with 4, 16, 64, and 256 clients | Whether waiting for clients can gain anything |
 | What does the writer do? | A profile of its thread, and the time of each of its steps | What the writer gives away first |
-| Where is the limit today? | `--clients 1,4,16,64,256 --batch-sizes 1,100`, with `group` and `unsafe` | `unsafe` shows what is left without any sync |
+| Where is the limit today? | `--clients 1,4,16,64,256 --batch-sizes 1,100`, with `group` and `fast` | `fast` shows what is left without any sync |
 | Do queries wait for writes? | The same with `--readers 4` | Whether queries need their own lock |
 | Do steady streams stay as they are? | `--clients 64 --rate 1000` and more, up to half of the limit | That a change for many clients harms no one |
 | **What a request costs** | | |
-| How much processor time for each request and each point? | Server and `nova-bench` both, with `unsafe` | The number that every change has to make smaller |
+| How much processor time for each request and each point? | Server and `nova-bench` both, with `fast` | The number that every change has to make smaller |
 | What do the socket and the loop cost alone? | `PING`, compared with a write | How much the way to the writer costs |
 | How many system calls and changes of thread? | `strace -c -f` and `perf stat -e context-switches` | Whether a write can stay on the thread of its connection |
 | Do fewer threads for connections help? | `TOKIO_WORKER_THREADS` with 1, 2, 4, and all cores | How many threads Nova starts |
@@ -286,7 +286,7 @@ again before anyone relies on them:
 | **How many writes share a sync** | [Group commit](../results/2026-12-12-group-commit/README.md) | They gather while a sync runs. If it is short, few do, and a short wait for others might be better or worse |
 | Writes usually wait for two syncs, about 9 ms | [Group commit](../results/2026-12-12-group-commit/README.md) | Follows from how long one takes |
 | A sync takes as long for 1 write as for 10,000 | [Write baseline](../results/2026-12-12-write-baseline/README.md) | Once syncs are short, the size counts |
-| `unsafe` is 21 to 160 times as fast | [Durability modes](../results/2026-12-13-durability-modes/README.md) | With a fast disk, the difference gets much smaller |
+| `fast` is 21 to 160 times as fast | [Durability modes](../results/2026-12-13-durability-modes/README.md) | With a fast disk, the difference gets much smaller |
 | Reading a command takes no noticeable time, so the text protocol is enough | [RFC 0022](../../docs/rfcs/0022-protocol-versions.md) | Only true next to a sync of 5 ms |
 | How long writes wait during queries, expiry, and deletions | RFCs [0005](../../docs/rfcs/0005-serving-queries.md#measurements), [0008](../../docs/rfcs/0008-data-expiry.md), [0013](../../docs/rfcs/0013-deleting-points.md) | The disk's noise hid smaller effects |
 | How long starting again takes | [The plan](../../docs/SECOND_HALF_PLAN.md) | Depends on reading speed and on the processor |

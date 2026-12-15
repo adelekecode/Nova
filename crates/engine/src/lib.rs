@@ -189,7 +189,7 @@ pub struct EngineOptions {
     /// When writes are acknowledged.
     pub durability: Durability,
     /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
-    /// is [`Durability::Unsafe`]. Writes wait for the disk when it is too slow for this.
+    /// is [`Durability::Fast`]. Writes wait for the disk when it is too slow for this.
     pub max_unsynced: Duration,
     /// How long to keep the points of series that no [`RetentionRule`] matches.
     pub retention: Retention,
@@ -678,13 +678,13 @@ impl Engine {
         engine.shared.replay(&logs)?;
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
-        let is_unsafe = durability == Durability::Unsafe;
-        let syncer = durability::start_syncer(Arc::clone(&engine.shared), is_unsafe);
+        let is_fast = durability == Durability::Fast;
+        let syncer = durability::start_syncer(Arc::clone(&engine.shared), is_fast);
         engine.syncer = Some(syncer.map_err(WalError::from)?);
         Ok(engine)
     }
 
-    /// Writes a point. It is durable when this returns, unless the mode is [`Durability::Unsafe`].
+    /// Writes a point. It is durable when this returns, unless the mode is [`Durability::Fast`].
     ///
     /// A write is an upsert keyed on `(series, timestamp)`: writing the same timestamp again
     /// replaces the previously visible value, and the point count does not grow. Points may be
@@ -700,7 +700,7 @@ impl Engine {
     }
 
     /// Writes a batch of points as a single atomic WAL frame. It is durable when this returns, unless
-    /// the mode is [`Durability::Unsafe`].
+    /// the mode is [`Durability::Fast`].
     ///
     /// The batch becomes visible only after the full frame has been stored.
     /// Within the batch, duplicate `(series, timestamp)` pairs use the last value in command
@@ -1243,7 +1243,7 @@ impl Engine {
         self.shared.durability
     }
 
-    /// Returns how far back unsynchronized writes can go if the mode is [`Durability::Unsafe`].
+    /// Returns how far back unsynchronized writes can go if the mode is [`Durability::Fast`].
     #[must_use]
     pub fn max_unsynced(&self) -> Duration {
         self.shared.max_unsynced
@@ -1515,18 +1515,18 @@ impl Shared {
         })
     }
 
-    /// Stores frames, and makes them durable unless the mode is unsafe.
+    /// Stores frames, and makes them durable unless the mode is fast.
     fn append(&self, log: &mut ActiveLog, frames: &[WalFrame]) -> Result<(), WalError> {
         if frames.is_empty() {
             return Ok(());
         }
         let started = Instant::now();
         let before = log.wal.bytes();
-        let is_unsafe = self.durability == Durability::Unsafe;
+        let is_fast = self.durability == Durability::Fast;
         let mut append = || {
             #[cfg(test)]
             self.reach(Stage::Append)?;
-            if is_unsafe {
+            if is_fast {
                 log.wal.write_frames(frames)
             } else {
                 log.wal.append_frames(frames)
@@ -1540,7 +1540,7 @@ impl Shared {
             metrics.log_failures.increment();
             self.lock_failures().log = Some(error.to_string());
         } else {
-            if is_unsafe {
+            if is_fast {
                 self.add_unsynced(started);
             }
             metrics.log_append_seconds.record(started.elapsed());
