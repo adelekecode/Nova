@@ -25,6 +25,7 @@ use crate::{
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
     jobs::Jobs,
+    limits::Plan,
     time,
     together::together,
 };
@@ -154,7 +155,15 @@ fn check(asked: &Asked) -> ApiResult<()> {
 
 /// Counts one question, and returns how many are left today.
 pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<i32> {
-    let most = app.cache.plan(user.id).limits().assistant_questions;
+    let plan = app.cache.plan(user.id);
+    let most = plan.limits().assistant_questions;
+    // The questions of all people together are limited by what the server may spend on Free. People who pay have
+    // their own, and never find them used up by others.
+    let of_everybody = if plan == Plan::Pro {
+        i64::MAX
+    } else {
+        of_everybody
+    };
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
