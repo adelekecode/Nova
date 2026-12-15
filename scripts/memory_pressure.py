@@ -206,8 +206,11 @@ class Load:
         self.run(f"read {number}", work)
 
 
-def start_nova(program, data, preexec=None):
+def start_nova(program, data, preexec=None, arenas=None):
     environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true", "NOVA_MAX_NEW_SERIES_PER_SECOND": "0"}
+    if arenas:
+        # How many heaps glibc keeps for threads. Each keeps memory that was freed in it.
+        environment["MALLOC_ARENA_MAX"] = str(arenas)
     log = open(data.parent / "nova.log", "ab")
     arguments = [program, "--listen", f"{ADDRESS[0]}:{ADDRESS[1]}", "--status-listen", STATUS, "--data-dir", str(data)]
     process = subprocess.Popen(arguments, env=environment, stdout=log, stderr=log, preexec_fn=preexec)
@@ -215,11 +218,11 @@ def start_nova(program, data, preexec=None):
     return process
 
 
-def resident(process):
-    """Memory that a process really uses, from Linux."""
+def resident(process, field="VmRSS"):
+    """Memory that a process really uses, from Linux. RssAnon is its heap and stacks, without its program file."""
     with contextlib.suppress(OSError):
         for line in pathlib.Path(f"/proc/{process.pid}/status").read_text().splitlines():
-            if line.startswith("VmRSS:"):
+            if line.startswith(f"{field}:"):
                 return int(line.split()[1]) * 1024
     return None
 
@@ -272,6 +275,7 @@ def main():
     parser.add_argument("--readers", type=int, default=4)
     parser.add_argument("--max-stall", type=float, default=30, help="the longest time without a confirmed write")
     parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the data and the log")
+    parser.add_argument("--arenas", type=int, help="the most heaps of glibc for Nova's threads, if given")
     parser.add_argument("--trial", action="store_true", help="without the group and the other program")
     options = parser.parse_args()
     program = options.nova_server.resolve()
@@ -285,7 +289,7 @@ def main():
         sys.exit(f"{work} isn't empty.")
     data = work / "data"
     load = Load()
-    nova = start_nova(program, data, group.enter if group else None)
+    nova = start_nova(program, data, group.enter if group else None, options.arenas)
     other = None
     threads = [threading.Thread(target=load.writer, args=(number,)) for number in range(WRITERS)]
     threads += [threading.Thread(target=load.reader, args=(number,)) for number in range(options.readers)]
@@ -323,6 +327,8 @@ def main():
                 used = group.current() // MIB if group else "?"
                 nova_mb = resident(nova)
                 nova_mb = "?" if nova_mb is None else nova_mb // MIB
+                heap_mb = resident(nova, "RssAnon")
+                nova_mb = f"{nova_mb} MiB, heap {'?' if heap_mb is None else heap_mb // MIB}"
                 confirmed = sum(len(batches) for batches in load.confirmed.values())
                 counted, level = metrics()
                 print(f"{time.monotonic() - started:5.0f} s {phase:<9} group {used} MiB, Nova {nova_mb} MiB "
