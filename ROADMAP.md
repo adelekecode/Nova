@@ -254,7 +254,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] RESP3 compatibility where semantics fit Nova cleanly
 - [x] HTTP ingestion and query API
 - [x] Prometheus remote write ingestion
-- [ ] PromQL-compatible query surface or a clearly documented supported subset
+- [x] PromQL-compatible query surface or a clearly documented supported subset
 - [x] OpenMetrics exposition for Nova internals
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
