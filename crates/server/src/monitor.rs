@@ -814,6 +814,10 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.merge_failures.get(),
     );
     write_removal_metrics(metrics, text);
+    write_read_metrics(metrics, text);
+}
+
+fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_blocks_read",
         "Blocks that reads needed from segments on disk.",
