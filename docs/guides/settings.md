@@ -27,11 +27,12 @@ status_listen = "127.0.0.1:7423"
 
 ```text
 $ nova-server check-config --config nova.toml
+...
 The settings are valid.
 ```
 
-This doesn't start anything or change the data, and also works while a server is running. A mistake is named with its
-line:
+Before that, it says how many queries can run at once on this machine, and which limits for memory it lowered. This
+doesn't start anything or change the data, and also works while a server is running. A mistake is named with its line:
 
 ```text
 $ printf 'retention = "30 days"\nmax_conections = 10\n' > wrong.toml
