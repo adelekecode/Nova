@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use nova_types::{Point, SeriesKey};
 
 use crate::{
-    Aggregation, Cancellation, Clock, Explain, Limits, Operation, Query, QueryError, Source,
+    Aggregation, Cancellation, Clock, Explain, Incomplete, Limits, Operation, Query, QueryError,
+    Source,
     aggregate::{Partial, Summary},
     bucket::Bucket,
     budget::Budget,
@@ -22,6 +23,8 @@ pub struct QueryResult {
     pub series: Vec<SeriesResult>,
     /// What the query did and what it cost.
     pub explain: Explain,
+    /// Points that could be in the answer, but can't be read. Most answers have none.
+    pub incomplete: Vec<Incomplete>,
 }
 
 /// The points of one series, or of one group of series.
@@ -107,6 +110,12 @@ impl<'a> Execution<'a> {
         &self.budget.explain
     }
 
+    /// Returns the points found so far that could be in the answer, but can't be read.
+    #[must_use]
+    pub fn incomplete(&self) -> &[Incomplete] {
+        &self.budget.incomplete
+    }
+
     pub(crate) const fn budget(&mut self) -> &mut Budget<'a> {
         &mut self.budget
     }
@@ -172,6 +181,7 @@ fn run<S: Source>(
     Ok(QueryResult {
         series,
         explain: budget.explain,
+        incomplete: budget.incomplete,
     })
 }
 
@@ -194,6 +204,9 @@ fn select<S: Source>(
         while points.len() < limit
             && let Some(piece) = merge.next(budget)?
         {
+            if piece.is_end() {
+                continue;
+            }
             budget.return_point()?;
             make_room(&mut points, budget)?;
             points.push(match piece {
@@ -272,6 +285,9 @@ fn aggregate<S: Source>(
                 add_row(rows, bucket.start, &summary, budget)?;
             }
             let Some(piece) = piece else { break };
+            if piece.is_end() {
+                continue;
+            }
             let (_, partial) = current.get_or_insert_with(|| {
                 let timestamp = piece.first_timestamp();
                 let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());

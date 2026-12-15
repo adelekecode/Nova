@@ -33,3 +33,8 @@ pub async fn serve<R, W>(
 ) -> anyhow::Result<()> {
     Ok(())
 }
+
+#[cfg(feature = "tls")]
+pub const fn refuse_unencrypted(_refusal: &crate::commands::Refusal) -> String {
+    String::new()
+}

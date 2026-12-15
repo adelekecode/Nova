@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use nova_types::SeriesKey;
+use nova_types::{SeriesKey, is_stale_marker};
 
 use crate::{Selection, SourceError, TimeRange, aggregate::Summary};
 
@@ -41,6 +41,15 @@ pub trait Source {
         range
     }
 
+    /// Returns the parts of a range in which a series may have points that can't be read at all, not even as a
+    /// chunk, with how many points there can be at most, if that is known. By default there are none.
+    ///
+    /// The result lists them as [`Incomplete`](crate::Incomplete). A chunk that can't be read is
+    /// [`SourceError::lost`](crate::SourceError::lost) instead.
+    fn missing(&self, _series: &Self::Series, _range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        Vec::new()
+    }
+
     /// Describes every chunk of a series that may hold points in a range, without reading them.
     ///
     /// Chunks are listed from oldest to newest by when they were written. They may overlap in time,
@@ -70,7 +79,8 @@ pub trait Source {
     ///
     /// # Errors
     ///
-    /// Returns an error if the chunk cannot be read or is damaged.
+    /// Returns an error if the chunk cannot be read or is damaged. A query goes on without it if the error is
+    /// [`SourceError::lost`](crate::SourceError::lost).
     fn read(&self, chunk: &Self::Chunk) -> Result<Columns<'_>, SourceError>;
 }
 
@@ -95,6 +105,8 @@ pub struct ChunkInfo<C> {
 ///
 /// They must equal what [`Statistics::of`] returns for the chunk's values, except that the sum may
 /// have been rounded differently. Queries that need a value that is `None` read the chunk instead.
+///
+/// Values that only say that the series ended ([`nova_types::STALE_MARKER`]) are counted, and otherwise left out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Statistics {
     /// The smallest value, ignoring NaN unless every value is NaN.
@@ -103,10 +115,12 @@ pub struct Statistics {
     pub max: f64,
     /// The sum of all values, including NaN.
     pub sum: Option<f64>,
-    /// The value at the chunk's first timestamp. No query uses it yet.
+    /// The value at the chunk's first timestamp, also if it says that the series ended. No query uses it yet.
     pub first_value: Option<f64>,
-    /// The value at the chunk's last timestamp.
+    /// The value at the chunk's last timestamp, also if it says that the series ended.
     pub last_value: Option<f64>,
+    /// How many values say that the series ended.
+    pub ends: Option<u64>,
 }
 
 impl Statistics {
@@ -114,7 +128,7 @@ impl Statistics {
     #[must_use]
     pub fn of(values: &[f64]) -> Option<Self> {
         let mut summary = Summary::default();
-        for &value in values {
+        for &value in values.iter().filter(|&&value| !is_stale_marker(value)) {
             // A slice cannot hold more values than a count can.
             summary.merge(&Summary::of_value(value)).ok()?;
         }
@@ -124,6 +138,12 @@ impl Statistics {
             sum: Some(summary.sum.value()),
             first_value: Some(*values.first()?),
             last_value: Some(*values.last()?),
+            ends: Some(
+                values
+                    .iter()
+                    .filter(|&&value| is_stale_marker(value))
+                    .count() as u64,
+            ),
         })
     }
 }

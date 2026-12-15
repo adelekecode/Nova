@@ -1,5 +1,6 @@
 //! Shared domain types used across Nova.
 
+mod bounds;
 mod marker;
 mod retention;
 mod series;
@@ -7,7 +8,8 @@ mod sum;
 
 use std::{borrow::Borrow, fmt};
 
-pub use marker::is_stale_marker;
+pub use bounds::Bounds;
+pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
     ADDED_SERIES_BYTES, Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter,

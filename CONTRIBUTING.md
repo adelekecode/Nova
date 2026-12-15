@@ -53,8 +53,9 @@ CI also runs the tests on macOS, and checks the
 It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than
 before. [The limits](.github/workflows/ci.yml) are at the end of the coverage job.
 
-Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, and ThreadSanitizer. To run them for a branch,
-start the workflow "Scheduled checks" by hand.
+Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, and ThreadSanitizer, and measures
+[slow disks](scripts/README.md#slow-disks). To run them for a branch, start the workflows "Scheduled checks"
+and "Slow disks" by hand.
 
 ## Other tools
 

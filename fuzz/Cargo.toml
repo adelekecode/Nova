@@ -13,9 +13,10 @@ cargo-fuzz = true
 crc32fast = "1.4"
 libfuzzer-sys = "0.4"
 nova-compression = { path = "../crates/compression" }
+nova-prometheus = { path = "../crates/prometheus" }
 nova-promql = { path = "../crates/promql" }
 nova-protocol = { path = "../crates/protocol" }
-nova-server = { path = "../crates/server" }
+nova-server = { path = "../crates/server", default-features = false, features = ["http"] }
 nova-storage = { path = "../crates/storage" }
 nova-types = { path = "../crates/types" }
 nova-wal = { path = "../crates/wal" }
@@ -115,6 +116,20 @@ bench = false
 [[bin]]
 name = "http"
 path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_write"
+path = "fuzz_targets/remote_write.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_write_body"
+path = "fuzz_targets/remote_write_body.rs"
 test = false
 doc = false
 bench = false

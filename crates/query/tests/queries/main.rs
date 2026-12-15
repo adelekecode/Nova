@@ -2,6 +2,7 @@
 
 mod corrupt;
 mod limits;
+mod lost;
 mod points;
 mod properties;
 mod reference;

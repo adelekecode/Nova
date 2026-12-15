@@ -3,6 +3,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     fs,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,8 +36,8 @@ const SERIES: [&str; 7] = [
     r#"mem{host="a"}"#,
 ];
 
-/// What Prometheus sends when a series ends. Queries don't treat it differently from other NaN values.
-const STALE_MARKER: f64 = f64::from_bits(0x7FF0_0000_0000_0002);
+/// What Prometheus sends when a series ends. Queries leave it out, but no other NaN.
+const STALE_MARKER: f64 = f64::from_bits(nova_types::STALE_MARKER);
 
 /// What an ordered map per series would hold.
 type Model = BTreeMap<SeriesKey, BTreeMap<i64, f64>>;
@@ -300,6 +301,63 @@ proptest! {
             check_answer(&engine, &model, query);
         }
     }
+}
+
+/// A note that a series ended is stored and kept like any point, but Nova's own functions leave it out.
+#[test]
+fn series_that_ended_have_no_value_there() {
+    let end = STALE_MARKER;
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+    let check = |engine: &Engine| {
+        let all = (0, i64::MAX);
+        let rows = |operation| {
+            let found = run(engine, &query("cpu", all, operation));
+            let points = found.into_iter().flat_map(|series| series.points);
+            points
+                .map(|point| (point.timestamp, point.value))
+                .collect::<Vec<_>>()
+        };
+        let points = [(0, 1.0), (1, 2.0), (7, 3.0)];
+        assert_eq!(rows(Operation::Points), points);
+        assert_eq!(rows(Operation::Last(1)), points[2..]);
+        for (function, value) in [
+            (Function::Min, 1.0),
+            (Function::Max, 3.0),
+            (Function::Sum, 6.0),
+            (Function::Avg, 2.0),
+        ] {
+            let operation = Operation::Aggregate(Aggregation {
+                function,
+                bucket_width: None,
+                group_by: None,
+            });
+            assert_eq!(rows(operation), [(0, value)], "{function:?}");
+        }
+        // This has nothing else, so it is as if nobody had ever written to it.
+        let only = query("mem", all, aggregation(Function::Min, None, &[]));
+        assert!(run(engine, &only).is_empty());
+        let range = engine.range(&key("cpu"), 0, 9).unwrap();
+        let range: Vec<_> = range.iter().map(|point| point.timestamp).collect();
+        assert_eq!(range, [0, 1, 7]);
+        assert!(engine.range(&key("mem"), 0, 9).unwrap().is_empty());
+        assert!(engine.has_series(&key("mem")));
+    };
+    let write = |points: &[(&str, i64, f64)]| {
+        let points = points.iter();
+        let points = points.map(|&(name, time, value)| (key(name), Point::new(time, value)));
+        engine.write_batch(points).unwrap();
+    };
+    write(&[("cpu", 0, 1.0), ("cpu", 1, 2.0), ("cpu", 2, 9.0)]);
+    // It replaces the value that was there, also if that is in a file already.
+    write(&[("cpu", 2, end), ("mem", 1, end), ("cpu", 5, end)]);
+    write(&[("cpu", 7, 3.0), ("cpu", 8, end), ("mem", 2, end)]);
+    check(&engine);
+    wait_until_idle(&engine);
+    assert!(engine.disk_segment_count() > 0);
+    check(&engine);
+    drop(engine);
+    check(&Engine::open_with_limits(directory.path(), limits(4)).unwrap());
 }
 
 #[test]
@@ -638,19 +696,59 @@ fn damage_fails_only_queries_that_need_the_damaged_block() {
     assert_eq!(run(&engine, &last)[0].points.len(), 200);
 }
 
-/// Segments of version 1 have no sums, so their points are read until a merge writes them again.
-#[test]
-fn files_of_the_first_version_are_read_and_upgraded() {
-    let directory = tempdir().unwrap();
+/// Copies a store whose only segment has version 1, and returns where that is.
+fn copy_first_version(directory: &Path) -> PathBuf {
     let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/../storage/tests/golden/v1");
-    let segments = directory.path().join("segments");
+    let segments = directory.join("segments");
     fs::create_dir(&segments).unwrap();
     for file in fs::read_dir(golden).unwrap() {
         let file = file.unwrap();
         fs::copy(file.path(), segments.join(file.file_name())).unwrap();
     }
     // The manifest names this log as the first one to replay.
-    fs::write(directory.path().join("nova-00000000000000000042.wal"), []).unwrap();
+    fs::write(directory.join("nova-00000000000000000042.wal"), []).unwrap();
+    segments.join("00000000000000000001.seg")
+}
+
+/// Returns a segment of version 1 whose only series is `cpu`, with these blocks. Nothing writes that any more.
+/// The header and the last four bytes are the same in all such files, so they come from another one.
+fn first_version(other: &[u8], blocks: &[&[(i64, f64)]]) -> Vec<u8> {
+    let number = |len: usize| u32::try_from(len).unwrap().to_le_bytes();
+    let mut file = other[..12].to_vec();
+    let mut index = [&[3, 0][..], b"cpu", &[0, 0], &number(blocks.len())].concat();
+    for points in blocks {
+        // A zero byte says that everything after it is not compressed.
+        let [mut times, mut values] = [vec![0], vec![0]];
+        for (time, value) in *points {
+            times.extend(time.to_le_bytes());
+            values.extend(value.to_bits().to_le_bytes());
+        }
+        let mut numbers: Vec<_> = points.iter().map(|(_, value)| *value).collect();
+        numbers.retain(|value| !value.is_nan());
+        numbers.sort_by(f64::total_cmp);
+        for (time, _) in [points[0], points[points.len() - 1]] {
+            index.extend(time.to_le_bytes());
+        }
+        index.extend(number(points.len()));
+        for bound in [numbers.first(), numbers.last()] {
+            index.extend(bound.unwrap_or(&f64::NAN).to_bits().to_le_bytes());
+        }
+        index.extend([number(times.len()), number(values.len())].concat());
+        let block = [times, values].concat();
+        index.extend(crc32fast::hash(&block).to_le_bytes());
+        file.extend(block);
+    }
+    let mut footer = [number(index.len()), crc32fast::hash(&index).to_le_bytes()].concat();
+    footer.extend(crc32fast::hash(&footer).to_le_bytes());
+    footer.extend(&other[other.len() - 4..]);
+    [file, index, footer].concat()
+}
+
+/// Segments of version 1 have no sums, so their points are read until a merge writes them again.
+#[test]
+fn files_of_the_first_version_are_read_and_upgraded() {
+    let directory = tempdir().unwrap();
+    copy_first_version(directory.path());
     let engine = Engine::open_with_limits(directory.path(), limits(1)).unwrap();
     let versions = || -> Vec<u8> {
         let live = engine.shared.read_memory().disk();
@@ -685,38 +783,88 @@ fn files_of_the_first_version_are_read_and_upgraded() {
     assert_eq!(answers(), [(999_999_997.5, 0), (-2.5, 0)]);
 }
 
-/// Segments store sums without stale markers, which isn't what a query has to return.
+/// Memory, segments of version 2, which say how many stale markers a block has, and those of version 1, which don't.
 #[test]
-fn stale_markers_make_the_same_difference_in_memory_and_on_disk() {
-    for segment_points in [1_000_000, 100] {
-        let directory = tempdir().unwrap();
-        let engine = Engine::open_with_limits(directory.path(), limits(segment_points)).unwrap();
-        let mut model = Model::new();
-        let value = |time| match time {
-            150 | 299 => STALE_MARKER,
-            _ => f64::from(i32::try_from(time).unwrap()),
-        };
-        for start in (0..300).step_by(50) {
-            let batch = (start..start + 50).map(|time| (0, time, value(time)));
-            write(&engine, &mut model, &batch.collect());
-        }
+fn stale_markers_are_left_out_wherever_they_are() {
+    let points: Vec<_> = (0..300_i32)
+        .map(|time| {
+            let value = match time {
+                // The third block has numbers and markers, and the fifth one nothing but markers.
+                110 | 149 | 200..250 | 299 => STALE_MARKER,
+                // This is a value like any other.
+                160 => f64::NAN,
+                _ => f64::from(time),
+            };
+            (i64::from(time), value)
+        })
+        .collect();
+    let batch: Batch = points
+        .iter()
+        .map(|(time, value)| (0, *time, *value))
+        .collect();
+    let mut model = Model::new();
+    let directories = [(); 3].map(|()| tempdir().unwrap());
+    let [memory, newest] = [(0, 1_000_000), (1, 1)].map(|(index, segment_points)| {
+        let path = directories[index].path();
+        let engine = Engine::open_with_limits(path, limits(segment_points)).unwrap();
+        write(&engine, &mut model, &batch);
         wait_until_idle(&engine);
-        let on_disk = !engine.shared.read_memory().disk().is_empty();
-        assert_eq!(on_disk, segment_points == 100);
+        engine
+    });
+    let file = copy_first_version(directories[2].path());
+    let blocks: Vec<_> = points.chunks(50).collect();
+    let bytes = first_version(&fs::read(&file).unwrap(), &blocks);
+    fs::write(&file, bytes).unwrap();
+    let first = Engine::open(directories[2].path()).unwrap();
+
+    let versions = [&memory, &newest, &first].map(|engine| -> Vec<u8> {
+        let segments = engine.shared.read_memory().disk();
+        let version = |segment: &Arc<Segment>| fs::read(segment.path()).unwrap()[4];
+        segments.iter().map(version).collect()
+    });
+    assert_eq!(versions, [vec![], vec![2], vec![1]]);
+    let all = (0, i64::MAX);
+    for engine in [&memory, &newest, &first] {
         for function in [
             Function::Sum,
             Function::Avg,
             Function::Count,
             Function::Min,
             Function::Max,
+            Function::Rate,
         ] {
-            for width in [None, Some(100)] {
-                let operation = aggregation(function, width, &[]);
-                check_answer(&engine, &model, &query("cpu", (0, i64::MAX), operation));
+            for width in [None, Some(50), Some(100)] {
+                let query = query("cpu", all, aggregation(function, width, &[]));
+                check_answer(engine, &model, &query);
             }
         }
-        let last = run(&engine, &query("cpu", (0, i64::MAX), Operation::Last(1)));
-        assert_eq!(last[0].points[0].value.to_bits(), STALE_MARKER.to_bits());
+        for operation in [
+            Operation::Points,
+            Operation::First(120),
+            Operation::Last(60),
+        ] {
+            check_answer(engine, &model, &query("cpu", all, operation));
+        }
+        // The numbers themselves, in case both sides make the same mistake.
+        let count = query("cpu", all, aggregation(Function::Count, None, &[]));
+        assert_eq!(run(engine, &count)[0].points, [Point::new(0, 247.0)]);
+        let last = run(engine, &query("cpu", all, Operation::Last(1)));
+        assert_eq!(last[0].points, [Point::new(298, 298.0)]);
+    }
+    let read = |engine: &Engine, function| {
+        let query = query("cpu", all, aggregation(function, None, &[]));
+        let result = engine.query(&query, &Limits::default(), &Cancellation::new());
+        result.unwrap().explain.chunks_read
+    };
+    for (function, blocks) in [
+        (Function::Sum, 6),
+        (Function::Count, 6),
+        // A block with any number is enough for these, whatever else it has.
+        (Function::Min, 1),
+        (Function::Max, 1),
+    ] {
+        assert_eq!(read(&newest, function), 0, "{function:?}");
+        assert_eq!(read(&first, function), blocks, "{function:?}");
     }
 }
 

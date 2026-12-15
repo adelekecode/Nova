@@ -54,6 +54,10 @@ pub struct TestSource {
     pub visible_from: Vec<i64>,
     /// What to leave out of each chunk of each series. Nothing is if it is missing.
     pub hidden: Vec<Vec<Vec<TimeRange>>>,
+    /// Chunks that can't be read, as the series and the chunk.
+    pub lost: Vec<(usize, usize)>,
+    /// What each series may have that can't be read at all.
+    pub missing: Vec<Vec<(TimeRange, Option<u64>)>>,
 }
 
 impl TestSource {
@@ -63,6 +67,8 @@ impl TestSource {
             on_read: Box::new(|| ()),
             visible_from: Vec::new(),
             hidden: Vec::new(),
+            lost: Vec::new(),
+            missing: Vec::new(),
         }
     }
 
@@ -139,8 +145,15 @@ impl Source for TestSource {
         ranges.map_or(&[], Vec::as_slice)
     }
 
+    fn missing(&self, &series: &usize, _range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        self.missing.get(series).cloned().unwrap_or_default()
+    }
+
     fn read(&self, &(series, index): &(usize, usize)) -> Result<Columns<'_>, SourceError> {
         (self.on_read)();
+        if self.lost.contains(&(series, index)) {
+            return Err(SourceError::lost("CORRUPT", "the chunk is damaged"));
+        }
         let chunk = &self.series[series].1[index];
         // Alternates between both kinds of columns, as memory and disk would.
         Ok(if index.is_multiple_of(2) {

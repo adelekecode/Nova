@@ -76,6 +76,19 @@ python3 scripts/restart.py --series 10000 100000 1000000
 The databases are in `target/restart`, and are deleted again. One with 1,000,000 series takes up to 3 GB of memory, and
 its copies no extra disk space where the file system can share it, as with APFS and Btrfs.
 
+## Prometheus
+
+`prometheus.py` starts a real Prometheus that sends its data to Nova. Nova is killed, stopped, and seems to have a full
+disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. It takes about
+two minutes, and runs [every night](../.github/workflows/prometheus.yml).
+
+```bash
+cargo build -p nova-server
+python3 scripts/prometheus.py path/to/prometheus
+```
+
+It needs Python 3.9 or newer, and the program `prometheus` of version 3.17. Its data is in a temporary folder.
+
 ## Slow disks
 
 `slow_disk.sh` shows what merging large segments costs writes. It first prepares a database with many segments that are
@@ -99,7 +112,7 @@ Limiting the disk needs Linux with systemd, version 2 of control groups, and a f
 counted, such as ext4. The script uses `sudo` for this, and only to start the server, which then runs as
 the current user. Without a limit, it also runs on macOS.
 
-The workflow [Slow disks](../.github/workflows/slow-disk.yml) runs all three on GitHub's machines. It only starts by hand.
+The workflow [Slow disks](../.github/workflows/slow-disk.yml) runs all three on GitHub's machines, every Monday and when started by hand.
 
 These variables change the load. It should be about half of what the disk can take, and long enough for the largest merge.
 If `nova-bench` warns that requests were never sent, the results only show that the load is too high.

@@ -100,6 +100,9 @@ pub struct ScenarioResult {
     /// Only known for a server that `nova-bench` started itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_usage: Option<ServerUsage>,
+    /// What the scenario cost `nova-bench` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_usage: Option<ClientUsage>,
     /// Only written to a file of its own.
     #[serde(skip)]
     pub longest_waits: LongestWaits,
@@ -151,6 +154,14 @@ impl ScenarioResult {
         }
         if let Some(usage) = &self.server_usage {
             usage.print();
+        }
+        if let Some(usage) = &self.client_usage {
+            println!(
+                "{:>14} CPU s {:.2}, CPU µs per request {}",
+                "nova-bench",
+                usage.cpu_seconds,
+                shown(usage.cpu_us_per_request)
+            );
         }
     }
 }
@@ -220,6 +231,9 @@ pub struct ServerUsage {
     pub memory_bytes: Option<u64>,
     /// Processor time used by the end of the load, including warm-up.
     pub cpu_seconds: Option<f64>,
+    /// The same for each request that was answered, including those of the warm-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_us_per_request: Option<f64>,
     /// Size of the database's files after a clean shutdown.
     pub database_bytes: u64,
     /// Time from launching the server on the finished database until it accepts connections.
@@ -235,12 +249,35 @@ impl ServerUsage {
             .cpu_seconds
             .map_or("unknown".to_owned(), |seconds| format!("{seconds:.2}"));
         println!(
-            "{:>14} memory MiB {memory}, CPU s {cpu}, database MiB {:.1}, restart ms {:.1}",
+            "{:>14} memory MiB {memory}, CPU s {cpu}, CPU µs per request {}, database MiB {:.1}, restart ms {:.1}",
             "server",
+            shown(self.cpu_us_per_request),
             mib(self.database_bytes),
             self.restart_ms
         );
     }
+}
+
+/// What a scenario cost `nova-bench` itself.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ClientUsage {
+    /// Processor time, including warm-up.
+    pub cpu_seconds: f64,
+    /// The same for each request that was answered.
+    pub cpu_us_per_request: Option<f64>,
+}
+
+/// Processor time per request in microseconds, if any request was answered.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a count of requests is far below 2^52"
+)]
+pub fn per_request(cpu_seconds: f64, requests: usize) -> Option<f64> {
+    (requests > 0).then(|| cpu_seconds * 1e6 / requests as f64)
+}
+
+fn shown(value: Option<f64>) -> String {
+    value.map_or("unknown".to_owned(), |value| format!("{value:.1}"))
 }
 
 #[allow(clippy::cast_precision_loss, reason = "only used for display")]

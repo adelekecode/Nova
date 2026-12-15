@@ -34,6 +34,8 @@ impl fmt::Debug for Password {
 pub struct Options {
     pub(crate) address: String,
     pub(crate) password: Option<Password>,
+    #[cfg(feature = "tls")]
+    pub(crate) encryption: Option<crate::Encryption>,
     pub(crate) max_connections: u16,
     pub(crate) max_request_bytes: usize,
     pub(crate) connect_timeout: Duration,
@@ -52,6 +54,8 @@ impl Options {
         Self {
             address: address.into(),
             password: None,
+            #[cfg(feature = "tls")]
+            encryption: None,
             max_connections: 8,
             max_request_bytes: 8 * 1024,
             connect_timeout: Duration::from_secs(5),
@@ -66,14 +70,23 @@ impl Options {
 
     /// The password of the server, if it has one. Every connection logs in with it when it is opened.
     ///
-    /// **It is sent without encryption**, so use it only in a network that you trust. `Debug` doesn't show it,
-    /// and neither does any error.
+    /// **It is sent without encryption**, so use it only in a network that you trust, or encrypt the connection with
+    /// the feature `tls` and `Options::encryption`. `Debug` doesn't show it, and neither does any error.
     ///
     /// If the server refuses it, or has no password, requests fail with [`Error::Refused`] and aren't
     /// repeated.
     #[must_use]
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(Password(password.into()));
+        self
+    }
+
+    /// Encrypts every connection. The address must be the one in the server's setting `tls_listen`, and its certificate
+    /// must be for the name or the number in it.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn encryption(mut self, encryption: crate::Encryption) -> Self {
+        self.encryption = Some(encryption);
         self
     }
 
