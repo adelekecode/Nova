@@ -372,6 +372,9 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         Command::Delete(_) => {
             return Err(ApiError::invalid("Points can't be deleted here yet."));
         }
+        Command::Backup(_) => {
+            return Err(ApiError::invalid("Backups can't be made here."));
+        }
     };
     let took_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     instance.count_query(took_us);

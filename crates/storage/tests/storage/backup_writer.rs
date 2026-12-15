@@ -4,8 +4,8 @@ use std::{fs, path::Path, sync::Arc};
 
 use nova_storage::{
     Backup, BackupState, BackupWriter, RequiredFiles, SegmentStore, StorageError, StoredDeletion,
-    StoredDescription, StoredRule, StoredTarget, check_backup, load_deletions, load_rules,
-    read_descriptions,
+    StoredDescription, StoredRule, StoredRules, StoredTarget, check_backup, load_deletions,
+    load_rules, read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};
@@ -97,7 +97,7 @@ fn a_backup_has_everything_that_was_added() {
     let mut writer = BackupWriter::start(directory.path(), "2026-12-14T021500Z").unwrap();
     assert!(writer.leftovers().is_empty());
     add_segments(&mut writer, &store);
-    writer.add_rules(&[rule()]).unwrap();
+    writer.add_rules(&vec![rule()].into()).unwrap();
     writer.add_deletions(&[deletion()]).unwrap();
     let descriptions = descriptions();
     for part in descriptions.chunks(20_000) {
@@ -125,7 +125,7 @@ fn a_backup_has_everything_that_was_added() {
         (1_765_678_500_000, 5000)
     );
     assert_eq!(backup.points, 13);
-    assert_eq!(load_rules(&path).unwrap(), [rule()]);
+    assert_eq!(load_rules(&path).unwrap(), vec![rule()].into());
     assert_eq!(load_deletions(&path).unwrap().unwrap(), [deletion()]);
     assert!(read_descriptions(&path).unwrap() == descriptions);
 
@@ -159,7 +159,7 @@ fn required_files_can_not_be_forgotten() {
             writer.add_deletions(&[]).unwrap();
         }
         if forgotten != Some(1) {
-            writer.add_rules(&[]).unwrap();
+            writer.add_rules(&StoredRules::default()).unwrap();
         }
         if forgotten != Some(2) {
             writer.add_descriptions(&[]).unwrap();
@@ -268,7 +268,7 @@ fn a_backup_that_is_given_up_leaves_nothing() {
     let directory = tempdir().unwrap();
     let mut writer = BackupWriter::start(directory.path(), "a").unwrap();
     add_segments(&mut writer, &store);
-    writer.add_rules(&[rule()]).unwrap();
+    writer.add_rules(&vec![rule()].into()).unwrap();
     writer.add_descriptions(&descriptions()[..1]).unwrap();
     drop(writer);
     assert_eq!(names(directory.path()), [".lock"]);

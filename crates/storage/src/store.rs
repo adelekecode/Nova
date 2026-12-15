@@ -574,7 +574,7 @@ pub struct UnusableSegment {
     pub index: Option<Arc<Segment>>,
 }
 
-struct SegmentFile {
+struct ListedFile {
     path: PathBuf,
     number: u64,
     temporary: bool,
@@ -583,7 +583,7 @@ struct SegmentFile {
 }
 
 /// Lists segment files by name. Other files are left alone.
-fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError> {
+fn list_segment_files(directory: &Path) -> Result<Vec<ListedFile>, StorageError> {
     let read_error = |error| StorageError::io(directory, error);
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).map_err(read_error)? {
@@ -600,7 +600,7 @@ fn list_segment_files(directory: &Path) -> Result<Vec<SegmentFile>, StorageError
             .and_then(parse_segment_name);
         let number = parse_segment_name(name);
         if let Some(number) = number.or(copy) {
-            files.push(SegmentFile {
+            files.push(ListedFile {
                 path: entry.path(),
                 number,
                 temporary: complete.is_some(),

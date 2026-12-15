@@ -1,0 +1,540 @@
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use nova_storage::{RequiredFiles, SegmentStore, load_rules};
+use nova_types::{Point, Retention};
+use proptest::{collection::vec, prelude::*, sample::select};
+use tempfile::{TempDir, tempdir};
+
+use super::{AppliedLimit, RestoreOptions, RestoreReport, Step, StillExpired, restore_at};
+use crate::{
+    Description, DiskLimits, Engine, EngineError,
+    checkpoint::{
+        Stage,
+        tests::{damage_block, remove_both},
+    },
+    find_missing, inspect_segments,
+    required::LimitFile,
+    retention::tests::{
+        DAY, HOUR, START, Setup, files, key, key_selector, read, wait_until, write,
+    },
+};
+
+const KEEP: RestoreOptions = RestoreOptions {
+    keep_expired: true,
+    disk: UNLIMITED,
+};
+const LEAVE_OUT: RestoreOptions = RestoreOptions {
+    keep_expired: false,
+    disk: UNLIMITED,
+};
+const UNLIMITED: DiskLimits = DiskLimits {
+    warn_free_bytes: Some(0),
+    min_free_bytes: Some(0),
+};
+
+/// Nothing is deleted by itself, so that backups have everything that has expired.
+fn setup(retention: &'static str) -> Setup {
+    Setup {
+        retention,
+        delay: Duration::MAX,
+        ..Setup::default()
+    }
+}
+
+/// Everything that a test needs, in one directory.
+struct Places(TempDir);
+
+impl Places {
+    fn new() -> Self {
+        let places = Self(tempdir().unwrap());
+        fs::create_dir(places.backups()).unwrap();
+        places
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.path().join("data")
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.0.path().join("backups")
+    }
+
+    fn restored(&self) -> PathBuf {
+        self.0.path().join("restored")
+    }
+}
+
+fn try_restore(setup: &Setup, backup: &Path, to: &Path) -> Result<RestoreReport, EngineError> {
+    restore_at(setup.clock.now().wall, backup, to, LEAVE_OUT, |_| Ok(()))
+}
+
+/// Opens a database as if its setting for the limit had this value.
+fn open_with_limit(setup: &Setup, directory: &Path, retention: &'static str) -> Engine {
+    let setup = Setup {
+        clock: setup.clock.clone(),
+        retention,
+        ..self::setup(retention)
+    };
+    setup.open(directory)
+}
+
+/// Writes points that get a segment of their own.
+fn write_segment(engine: &Engine, series: &str, timestamps: &[i64]) {
+    let count = engine.disk_segment_count();
+    assert!(timestamps.len() >= 4);
+    write(engine, series, timestamps.iter().copied());
+    wait_until("a segment", || engine.disk_segment_count() > count);
+}
+
+/// Changes a byte in the first block of a segment.
+fn damage(engine: &Engine, position: usize) {
+    let path = engine.shared.read_memory().disk()[position]
+        .path()
+        .to_owned();
+    damage_block(&path, 0);
+}
+
+#[test]
+fn a_restored_database_is_like_the_one_before() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    // On disk first. Otherwise the segment can leave out the deleted points, since it may be written after the deletion.
+    write_segment(&engine, "cpu", &[0, 1, 2, 3, 4, 5]);
+    engine.delete_series(key("cpu"), 1, 2).unwrap();
+    engine
+        .set_retention(key_selector("cpu"), "9000d".parse().unwrap())
+        .unwrap();
+    let description = Description {
+        retention: None,
+        labels: vec![("floor".into(), "2".into())],
+    };
+    engine
+        .create_series(key("room"), description.clone())
+        .unwrap();
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+
+    let restored = places.restored().join("deep");
+    let report = try_restore(&setup, &backup.path, &restored).unwrap();
+    assert_eq!(report.backup, backup.contents);
+    assert_eq!((report.points, report.expired, report.deleted), (6, 0, 0));
+    assert_eq!((report.rules, report.descriptions), (1, 1));
+    assert_eq!(report.still_expired, []);
+    assert_eq!(report.default_retention, Retention::FOREVER);
+    assert!(!restored.join("RESTORING").exists());
+
+    // Nothing that it lost could go unnoticed.
+    let required = SegmentStore::read_required_files(&restored.join("segments")).unwrap();
+    let all = RequiredFiles::RULES.with(RequiredFiles::DELETIONS);
+    assert_eq!(required, all.with(RequiredFiles::DESCRIPTIONS));
+
+    let engine = setup.open(&restored);
+    assert_eq!(read(&engine, "cpu"), [0, 3, 4, 5]);
+    assert_eq!(engine.retention_rules().len(), 1);
+    let found = engine.description(&key("room")).unwrap();
+    assert_eq!(found.as_ref(), &description);
+    // The deletion doesn't apply to what is written now.
+    write(&engine, "cpu", [1]);
+    drop(engine);
+    let engine = setup.open(&restored);
+    assert_eq!(read(&engine, "cpu"), [0, 1, 3, 4, 5]);
+}
+
+#[test]
+fn an_empty_database_can_be_restored() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    // An empty directory is as good as none.
+    fs::create_dir(places.restored()).unwrap();
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!(report.points, 0);
+    let engine = setup.open(&places.restored());
+    assert_eq!(engine.series_count(), 0);
+    write(&engine, "cpu", [1]);
+}
+
+#[test]
+fn points_that_have_expired_do_not_come_back() {
+    let places = Places::new();
+    let setup = setup("1d");
+    // Three segments of the same size would be merged into one, sooner or later, so that the backup could have
+    // one or three.
+    let engine = setup.open_with(&places.data(), |stage| match stage {
+        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
+        _ => Ok(()),
+    });
+    let old = START - DAY;
+    write_segment(&engine, "cpu", &[old, old + 1, old + 2, old + 3]);
+    write_segment(&engine, "cpu", &[old + 4, old + 5, START, START + 1]);
+    write_segment(
+        &engine,
+        "cpu",
+        &[START + 2, START + 3, START + 4, START + 5],
+    );
+    engine.delete_series(key("cpu"), START, START).unwrap();
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert_eq!(files(&places.data()), 3);
+    drop(engine);
+
+    setup.clock.advance(10);
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    // The newest point decides what has expired, as it is older than the time of the restore.
+    assert_eq!((report.points, report.expired, report.deleted), (6, 5, 1));
+    assert_eq!(report.still_expired, []);
+    assert_eq!(report.default_retention, "1d".parse().unwrap());
+    assert_eq!(files(&places.restored()), 2);
+
+    let engine = open_with_limit(&setup, &places.restored(), "forever");
+    let expected = [
+        old + 5,
+        START + 1,
+        START + 2,
+        START + 3,
+        START + 4,
+        START + 5,
+    ];
+    assert_eq!(read(&engine, "cpu"), expected);
+    // What was deleted can be written again, also in the segment that was written without it.
+    write(&engine, "cpu", [START]);
+    assert_eq!(read(&engine, "cpu").len(), 7);
+}
+
+#[test]
+fn every_kind_of_limit_decides() {
+    let places = Places::new();
+    let setup = setup("30d");
+    let engine = setup.open(&places.data());
+    engine
+        .set_retention(key_selector("cpu"), "1d".parse().unwrap())
+        .unwrap();
+    let described = |retention: &str| Description {
+        retention: Some(retention.parse().unwrap()),
+        labels: Vec::new(),
+    };
+    engine.create_series(key("room"), described("2d")).unwrap();
+    engine
+        .create_series(key(r#"cpu{host="a"}"#), described("3d"))
+        .unwrap();
+    let times: Vec<_> = (0..5).map(|days| START - days * DAY - HOUR).collect();
+    let names = ["cpu", "room", r#"cpu{host="a"}"#, "other"];
+    for name in names {
+        write(&engine, name, times.iter().copied());
+    }
+    write(&engine, "now", [START]);
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!(
+        (report.points, report.expired),
+        (1 + 2 + 3 + 5 + 1, 4 + 3 + 2)
+    );
+    let restored = open_with_limit(&setup, &places.restored(), "forever");
+    for name in ["cpu", r#"cpu{host="a"}"#] {
+        restored
+            .set_retention(key_selector("cpu"), Retention::FOREVER)
+            .unwrap();
+        assert_eq!(read(&restored, name), read(&engine, name));
+    }
+
+    let kept = places.0.path().join("kept");
+    let now = setup.clock.now().wall;
+    let report = restore_at(now, &backup.path, &kept, KEEP, |_| Ok(())).unwrap();
+    assert_eq!((report.points, report.expired), (21, 0));
+    let mut still_expired = report.still_expired;
+    still_expired.sort_by_key(|expired| expired.points);
+    let first = START - 4 * DAY - HOUR;
+    let expected = [
+        // Two series have limits of their own, and 3 and 2 expired points.
+        (AppliedLimit::Rule(key_selector("cpu")), 4),
+        (AppliedLimit::Series, 5),
+    ]
+    .map(|(limit, points)| StillExpired {
+        limit,
+        points,
+        first,
+    });
+    assert_eq!(still_expired, expected);
+    let engine = open_with_limit(&setup, &kept, "30d");
+    // They are hidden until somebody changes the rule.
+    assert_eq!(read(&engine, "cpu").len(), 1);
+    engine
+        .set_retention(key_selector("cpu"), Retention::FOREVER)
+        .unwrap();
+    assert_eq!(read(&engine, "cpu").len(), 5);
+}
+
+/// Nothing tells which points a damaged block has. If newer values of them were left out, the older ones would count.
+#[test]
+fn values_that_damaged_blocks_may_have_too_stay_until_they_can_go_together() {
+    let places = Places::new();
+    let setup = setup("1d");
+    let engine = setup.open(&places.data());
+    let old = START - DAY;
+    // Not everything in it has expired, so its damage counts.
+    write_segment(&engine, "cpu", &[old - 2, old - 1, old, START]);
+    write_segment(&engine, "cpu", &[old - 1, START, START + 1, START + 2]);
+    write_segment(&engine, "mem", &[old - 1, START, START + 1, START + 2]);
+    damage(&engine, 0);
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert_eq!(backup.contents.damaged_blocks(), 1);
+    setup.clock.advance(2);
+
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    // The last two points of the damaged block haven't expired, but it can't be read.
+    assert_eq!((report.points, report.expired), (4 + 4 + 3, 1));
+    let expected = StillExpired {
+        limit: AppliedLimit::Default,
+        points: 4 + 1,
+        first: old - 2,
+    };
+    assert_eq!(report.still_expired, [expected]);
+
+    // It is as good as the original was, so a repair can save the rest.
+    let inspection = inspect_segments(places.restored(), None).unwrap();
+    let damaged = inspection.segments().iter().filter(|segment| {
+        let result = segment.result.as_ref();
+        result.unwrap().is_damaged()
+    });
+    assert_eq!(damaged.count(), 1);
+}
+
+#[test]
+fn the_limit_before_applies_if_no_other_is_set() {
+    let places = Places::new();
+    let setup = setup("1d");
+    let engine = setup.open(&places.data());
+    write(&engine, "cpu", [START - HOUR, START]);
+    let backup = engine.back_up(&places.backups(), Some("a")).unwrap();
+    try_restore(&setup, &backup.path, &places.restored()).unwrap();
+
+    let default = |directory: &Path, retention: Option<&str>| {
+        let options = crate::EngineOptions {
+            retention: retention.map(|retention| retention.parse().unwrap()),
+            ..crate::EngineOptions::default()
+        };
+        let engine = Engine::open_with_options(directory, options).unwrap();
+        (engine.default_retention().to_string(), engine)
+    };
+    let (found, engine) = default(&places.restored(), None);
+    assert_eq!(found, "1d");
+    // Other changes of the file don't lose it.
+    let week = "1w".parse().unwrap();
+    engine.set_retention(key_selector("cpu"), week).unwrap();
+    engine.remove_retention(key_selector("cpu")).unwrap();
+    drop(engine);
+    assert_eq!(default(&places.restored(), None).0, "1d");
+    // A setting counts more, but doesn't replace it. The next backup has what was in effect.
+    let (found, engine) = default(&places.restored(), Some("2d"));
+    assert_eq!(found, "2d");
+    let next = engine.back_up(&places.backups(), Some("b")).unwrap();
+    drop(engine);
+    assert_eq!(default(&places.restored(), None).0, "1d");
+    let again = places.0.path().join("again");
+    let report = try_restore(&setup, &next.path, &again).unwrap();
+    assert_eq!(report.default_retention, "2d".parse().unwrap());
+    assert_eq!(default(&again, None).0, "2d");
+
+    // Without the file, neither copy, it isn't known anymore.
+    remove_both(&again.join("RULES"));
+    let missing = find_missing(&again, LimitFile::Rules).unwrap().unwrap();
+    assert_eq!(missing.default_retention(None).unwrap(), Retention::FOREVER);
+}
+
+/// An older build can open the result if it has no limit that this build wouldn't know.
+#[test]
+fn a_limit_is_only_stored_if_there_is_one() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert!(!places.restored().join("RULES").exists());
+    assert_eq!(load_rules(&places.restored()).unwrap().default_ms, None);
+}
+
+#[test]
+fn an_interrupted_restore_is_never_opened() {
+    let places = Places::new();
+    let setup = setup("1d");
+    let engine = setup.open(&places.data());
+    let old = START - DAY;
+    write_segment(&engine, "cpu", &[old - 4, old - 3, old - 2, old - 1]);
+    write_segment(&engine, "cpu", &[old - 1, START, START + 1, START + 2]);
+    write_segment(&engine, "cpu", &[START, START + 1, START + 2, START + 3]);
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    let restored = places.restored();
+    let now = setup.clock.now().wall;
+    let steps = Cell::new(0);
+    let attempt = |last: usize| {
+        steps.set(0);
+        restore_at(now, &backup.path, &restored, LEAVE_OUT, |step| {
+            steps.set(steps.get() + 1);
+            // Builds that don't know the marker need to see that something is missing.
+            let has_manifest = restored.join("segments").join("MANIFEST").exists();
+            assert_eq!(has_manifest, step == Step::Manifest);
+            if steps.get() > last {
+                return Err(io::Error::other("planned"));
+            }
+            Ok(())
+        })
+    };
+    for last in 0..6 {
+        assert_eq!(attempt(last).unwrap_err().code(), "IO");
+        assert!(restored.join("RESTORING").exists());
+        let error = Engine::open(&restored).err().unwrap();
+        assert_eq!(error.code(), "UNFINISHED_RESTORE");
+        // Not even by a second attempt.
+        assert_eq!(attempt(9).unwrap_err().code(), "UNFINISHED_RESTORE");
+        fs::remove_dir_all(&restored).unwrap();
+    }
+    attempt(6).unwrap();
+    assert_eq!(steps.get(), 6);
+    let reference = read(&engine, "cpu");
+    assert_eq!(read(&setup.open(&restored), "cpu"), reference);
+}
+
+#[test]
+fn nothing_is_written_if_the_backup_or_the_directory_is_wrong() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write(&engine, "cpu", 0..4);
+    let backup = engine.back_up(&places.backups(), None).unwrap().path;
+    let (restored, now) = (places.restored(), setup.clock.now().wall);
+    let refused = |directory: &Path, options| {
+        let error = restore_at(now, &backup, directory, options, |_| Ok(())).unwrap_err();
+        assert!(!restored.exists());
+        (error.code(), error.to_string())
+    };
+
+    // The database that is in use has files.
+    let (code, message) = refused(&places.data(), LEAVE_OUT);
+    assert_eq!(code, "RESTORE_REFUSED");
+    assert!(message.contains("isn't empty"), "{message}");
+    let (code, message) = refused(&backup.join("new").join("er"), LEAVE_OUT);
+    assert_eq!(code, "RESTORE_REFUSED");
+    assert!(message.contains("is in the backup"), "{message}");
+    assert_eq!(refused(&backup, LEAVE_OUT).0, "IS_BACKUP");
+    let no_room = RestoreOptions {
+        disk: DiskLimits {
+            min_free_bytes: Some(u64::MAX),
+            ..UNLIMITED
+        },
+        ..LEAVE_OUT
+    };
+    let (code, message) = refused(&restored, no_room);
+    assert_eq!(code, "RESTORE_REFUSED");
+    assert!(message.contains("has only 0 bytes"), "{message}");
+
+    // A server that gets the backup as its directory must not change it.
+    let before = fs::read_dir(&backup).unwrap().count();
+    assert_eq!(Engine::open(&backup).err().unwrap().code(), "IS_BACKUP");
+    let error = inspect_segments(&backup, None).unwrap_err();
+    assert_eq!(error.code(), "IS_BACKUP");
+    assert_eq!(fs::read_dir(&backup).unwrap().count(), before);
+
+    let segments = fs::read_dir(backup.join("segments")).unwrap();
+    let mut paths = segments.map(|entry| entry.unwrap().path());
+    let segment = paths.find(|path| path.extension().is_some()).unwrap();
+    let mut bytes = fs::read(&segment).unwrap();
+    bytes[14] ^= 1;
+    fs::write(&segment, bytes).unwrap();
+    let (code, message) = refused(&restored, LEAVE_OUT);
+    assert_eq!(code, "DAMAGED_BACKUP");
+    let name = segment.file_name().unwrap().to_str().unwrap();
+    assert!(message.contains(name), "{message}");
+}
+
+const SERIES: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
+
+#[derive(Clone, Debug)]
+enum Change {
+    Write(usize, Vec<i64>),
+    Delete(usize, i64, i64),
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    let series = 0..SERIES.len();
+    prop_oneof![
+        4 => (series.clone(), vec(0_i64..50, 1..9)).prop_map(|(series, hours)| Change::Write(series, hours)),
+        1 => (series, 0_i64..50, 0_i64..9).prop_map(|(series, first, more)| {
+            Change::Delete(series, first, first + more)
+        }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Whatever the limits are, a restored database has every point that hadn't expired with its last value, and no
+    /// other, also if nothing expires in it.
+    #[test]
+    fn restores_agree_with_a_model(
+        changes in vec(change(), 1..16),
+        limits in [select(vec!["5h", "1d", "forever"]), select(vec!["8h", "2d"]), select(vec!["3h", "forever"])],
+        passed in 0_i64..60,
+    ) {
+        let places = Places::new();
+        let setup = Setup { segment_points: 5, ..setup(limits[0]) };
+        let engine = setup.open(&places.data());
+        engine.set_retention(key_selector("mem"), limits[1].parse().unwrap()).unwrap();
+        let own = Description { retention: Some(limits[2].parse().unwrap()), labels: Vec::new() };
+        engine.create_series(key(SERIES[1]), own).unwrap();
+        let mut model = BTreeMap::new();
+        let mut value = 0.0;
+        // So that the clock and not the newest point decides.
+        let newest = START + 100 * HOUR;
+        engine.write_batch([(key("newest"), Point::new(newest, 0.0))]).unwrap();
+        for change in changes {
+            match change {
+                Change::Write(series, hours) => {
+                    let mut records = Vec::new();
+                    for hour in hours {
+                        value += 1.0;
+                        model.insert((series, START - hour * HOUR), value);
+                        records.push((key(SERIES[series]), Point::new(START - hour * HOUR, value)));
+                    }
+                    engine.write_batch(records).unwrap();
+                }
+                Change::Delete(series, first, last) => {
+                    let (start, end) = (START - last * HOUR, START - first * HOUR);
+                    model.retain(|&(of, time), _| of != series || !(start..=end).contains(&time));
+                    engine.delete_series(key(SERIES[series]), start, end).unwrap();
+                }
+            }
+        }
+        let backup = engine.back_up(&places.backups(), None).unwrap();
+        setup.clock.advance(passed * HOUR);
+        let now = setup.clock.now().wall;
+        let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+        prop_assert!(report.still_expired.is_empty());
+        let kept = places.0.path().join("kept");
+        restore_at(now, &backup.path, &kept, KEEP, |_| Ok(())).unwrap();
+
+        let limits: [Retention; 3] = [limits[0], limits[2], limits[1]].map(|limit| limit.parse().unwrap());
+        for (directory, is_complete) in [(places.restored(), false), (kept, true)] {
+            for round in 0..2 {
+                let engine = open_with_limit(&setup, &directory, "forever");
+                engine.set_retention(key_selector("mem"), Retention::FOREVER).unwrap();
+                for (series, limit) in limits.iter().enumerate() {
+                    // The limit of a single series can't be changed.
+                    let cutoff = if is_complete && series != 1 { i64::MIN } else { limit.cutoff(now) };
+                    let expected: Vec<_> = model
+                        .range((series, cutoff)..=(series, i64::MAX))
+                        .map(|(&(_, time), &value)| Point::new(time, value))
+                        .collect();
+                    let found = engine.range(&key(SERIES[series]), i64::MIN, i64::MAX).unwrap();
+                    prop_assert_eq!(found, expected, "{} {}", SERIES[series], round);
+                }
+            }
+        }
+    }
+}

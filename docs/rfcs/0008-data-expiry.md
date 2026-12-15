@@ -119,10 +119,20 @@ The file `RULES` in the data directory, with numbers in little-endian order:
 Every change writes a new file and swaps it in, and then does the same for its
 [second copy](0001-segment-storage.md#second-copies) `RULES.2`. Without the file, there are no rules. If both copies are damaged, the server
 doesn't start, because guessing a rule could delete data. A file that is missing can't be noticed, so a backup has to
-include it. Other kinds of rules, such as for rollups, can be added
-with a new version.
+include it.
 
-The default limit isn't stored, so it is whatever the server was started with.
+**Version 2** has several kinds of entries. It is only written if it is needed, so that earlier builds can open every
+other database. After the header come 8 bytes that are 0. Each entry then starts with a byte for its kind:
+
+| Kind | Contents |
+| --- | --- |
+| 1 | A rule, as in version 1 |
+| 3 | The default limit in milliseconds as a `u64`, where 0 means forever. It comes last |
+
+[RFC 0019](0019-rollups.md#rules-next-version) describes the others.
+
+The default limit is whatever the server was started with, and isn't stored. Only a [restored
+database](0020-backup-and-restore.md#points-that-have-expired) has one, which applies if the setting isn't given.
 
 ## Failure modes
 

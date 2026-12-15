@@ -6,11 +6,17 @@ use std::{
     iter,
 };
 
-use nova_protocol::{parse_list, parse_result, parse_retention_list, parse_top_answer, write_name};
+use nova_protocol::{
+    parse_backup_status, parse_list, parse_result, parse_retention_list, parse_top_answer,
+    write_name,
+};
 use nova_query::Incomplete;
 use nova_types::Point;
 
-use crate::data::{Answer, TOP_NUMBERS};
+use crate::{
+    data::{Answer, TOP_NUMBERS, backup_fields},
+    times::format_time,
+};
 
 /// How answers are shown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -183,7 +189,20 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
     {
         return format_info(rest, output.color);
     }
+    if let Some(fields) = backup_fields(response).or_else(|| parse_backup_status(response)) {
+        return format_rows(&fields.into_iter().map(readable).collect::<Vec<_>>());
+    }
     response.to_owned()
+}
+
+/// Shows the times in the answer to `BACKUP STATUS` as people write them.
+fn readable<'a>((name, value): (&'a str, &'a str)) -> (&'a str, Cow<'a, str>) {
+    let time =
+        matches!(name, "running_since" | "last_ended" | "newest_time").then(|| value.parse());
+    match time {
+        Some(Ok(millis)) => (name, Cow::Owned(format_time(millis))),
+        _ => (name, Cow::Borrowed(value)),
+    }
 }
 
 fn format_points(rest: &str, color: bool) -> String {
@@ -357,6 +376,7 @@ mod tests {
                 format!("LIST 1 MORE {hostile}"),
                 format!("TOP 1 {hostile} 1"),
                 format!("MEMORY series={hostile}"),
+                format!("BACKUPS last=a message={hostile}"),
                 format!("INFO version={hostile} {hostile}=1"),
                 format!("EXPLAIN metric={hostile}"),
             ] {
@@ -371,6 +391,24 @@ mod tests {
             );
         }
         assert_eq!(printable(hostile, plain_output()), hostile);
+    }
+
+    #[test]
+    fn shows_backups_with_readable_times() {
+        for (response, expected) in [
+            (
+                "BACKUP nightly 5 60 0 0",
+                "name               nightly\npoints             5\nbytes              60\n\
+                 damaged_blocks     0\nunusable_segments  0",
+            ),
+            (
+                "BACKUPS running=none last=a last_ended=1765678500000 message=no disk  here",
+                "running     none\nlast        a\nlast_ended  2025-12-14 02:15:00 UTC\nmessage     no disk  here",
+            ),
+            ("BACKUP nightly", "BACKUP nightly"),
+        ] {
+            assert_eq!(format_response(response, plain_output()), expected);
+        }
     }
 
     #[test]

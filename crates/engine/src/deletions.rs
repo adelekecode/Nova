@@ -224,7 +224,7 @@ impl Deletions {
         Ok(Self::new(list, last_id))
     }
 
-    fn to_stored(&self) -> Vec<StoredDeletion> {
+    pub fn to_stored(&self) -> Vec<StoredDeletion> {
         let stored = |deletion: &Arc<Deletion>| StoredDeletion {
             first_log: deletion.first_log,
             first_segment: deletion.first_segment,
@@ -507,7 +507,7 @@ impl Shared {
         }
 
         // Everything that was written so far is now in an older log, or in a segment that was started already.
-        self.start_log_for_deletion(&mut log)?;
+        self.start_empty_log(&mut log)?;
         let mut files = self.settled_files()?;
         let current = self.deletions();
         if !files
@@ -542,7 +542,7 @@ impl Shared {
     }
 
     /// Makes sure that the active log has no writes yet, so that its number tells older ones from newer ones.
-    fn start_log_for_deletion(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+    pub fn start_empty_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let path = logs::path(&self.directory, log.number);
         // The log can have writes that memory lacks, if it was replayed or if undoing a failed write failed.
         let is_unused = self.read_memory().active().is_empty() && !Wal::has_frames(path)?;

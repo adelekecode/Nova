@@ -7,14 +7,15 @@ use std::{
 
 use nova_engine::{Engine, EngineError, PreparedWrite};
 use nova_protocol::{
-    Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, QueryCommand, RetentionCommand,
-    RetentionList, TopCommand, resp::Reply, timeseries::TimeSeriesError, write_retention_list,
+    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, QueryCommand,
+    RetentionCommand, RetentionList, TopCommand, resp::Reply, timeseries::TimeSeriesError,
+    write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
 use tokio::task;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION,
+    GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, backups,
     connection::Held,
     queries::Answer,
     timeseries::{WriteAnswer, Writes},
@@ -97,6 +98,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Top(top) => Prepared::Read(Read::Top(top)),
         Command::Memory(selector) => Prepared::Read(Read::Memory(selector)),
         Command::Delete(command) => Prepared::Read(Read::Delete(command)),
+        Command::Backup(command) => Prepared::Read(Read::Backup(command)),
         Command::Ping => Prepared::Read(Read::Ping),
         Command::Info => Prepared::Read(Read::Info),
     })
@@ -131,6 +133,7 @@ pub enum Read {
     Top(TopCommand),
     Memory(Option<Selector>),
     Delete(DeleteCommand),
+    Backup(BackupCommand),
     Info,
 }
 
@@ -149,6 +152,7 @@ pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Optio
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,
         Read::Delete(command) => return Ok((delete(command, engine).await?, None)),
+        Read::Backup(command) => return Ok((backups::execute(command, engine).await?, None)),
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));

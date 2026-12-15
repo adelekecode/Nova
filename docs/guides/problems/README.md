@@ -24,6 +24,10 @@ curl -s http://127.0.0.1:7423/status
 | [Cleaning up waits for space](waiting-for-room.md) | No | Make room |
 | [The free space of the disk is unknown](disk-unknown.md) | No | Check that the disk is there |
 | [The disk doesn't answer](disk-not-answering.md) | Not yet | Check the disk, and wait |
+| **Backups** | | |
+| [The last backup failed](backup-failed.md) | No | Read the reason, which mostly is space |
+| [The database can't be opened again after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
+| [The newest backup has damaged blocks](backup-damaged.md) | **Yes** | Keep older backups |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

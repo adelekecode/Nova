@@ -11,7 +11,7 @@ use nova_protocol::{
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
 /// every line would be rejected at its first word.
-const STARTS: [&str; 16] = [
+const STARTS: [&str; 17] = [
     "",
     "WRITE ",
     "BATCH ",
@@ -28,6 +28,7 @@ const STARTS: [&str; 16] = [
     "MEMORY ",
     "DELETE ",
     "DELETE MATCHING ",
+    "BACKUP START ",
 ];
 
 fuzz_target!(|line: &str| {

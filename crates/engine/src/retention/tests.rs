@@ -198,7 +198,7 @@ impl Setup {
     ) -> Engine {
         let options = EngineOptions {
             limits: limits(self.segment_points),
-            retention: self.retention.parse().unwrap(),
+            retention: Some(self.retention.parse().unwrap()),
             expiry_delay: self.delay,
             disk: LIMITS,
             ..EngineOptions::default()
@@ -398,7 +398,7 @@ fn removed_series_make_room_for_new_ones() {
     limits.series.series = 5;
     let options = EngineOptions {
         limits,
-        retention: "1d".parse().unwrap(),
+        retention: Some("1d".parse().unwrap()),
         expiry_delay: Duration::ZERO,
         ..EngineOptions::default()
     };

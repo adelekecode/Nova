@@ -42,7 +42,7 @@ const FIRST_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 };
 // Tests wait for the next attempt, so it must not be far away after many failures.
-const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
+pub const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(60)
@@ -127,6 +127,12 @@ pub enum Stage {
     DeletionsRetired,
     /// Acknowledged writes are about to be synchronized.
     LogSync,
+    /// Everything that a backup needs is before the active log.
+    BackupCut,
+    /// A backup knows which segments, rules, deletions, and descriptions it has.
+    BackupCaptured,
+    /// One of the segments is in the backup.
+    BackupSegmentCopied,
     /// Writes are about to be added to the log. Their series exist, but may not have any points.
     #[cfg(test)]
     Append,
@@ -227,6 +233,11 @@ impl Signals {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Waits until the background thread has done something, but not longer than some time. It can also return early.
+    pub fn wait_for_change(&self, time: Duration) {
+        let _ = self.progress.wait_timeout(self.lock(), time);
     }
 
     /// Waits for some time. Returns whether the engine closes.
@@ -362,16 +373,16 @@ struct Merged {
 }
 
 /// Which points a merge can leave out.
-struct Keep {
+pub struct Keep {
     /// Not set if nothing can be removed now.
-    cutoffs: Option<Cutoffs>,
+    pub cutoffs: Option<Cutoffs>,
     /// The segments before the inputs.
-    older: Vec<Arc<DiskSegment>>,
+    pub older: Vec<Arc<DiskSegment>>,
 }
 
 impl Keep {
     /// Returns which points to keep of a series. The deletions must be those from when the new segment was started.
-    fn points(
+    pub fn points(
         &self,
         key: &SeriesKey,
         inputs: &[Arc<DiskSegment>],
@@ -394,7 +405,7 @@ impl Keep {
     ///
     /// An older segment may hold earlier values of its expired points, which must be removed first. See
     /// [`Plan`].
-    fn from(&self, key: &SeriesKey) -> i64 {
+    pub fn from(&self, key: &SeriesKey) -> i64 {
         let Some(cutoffs) = &self.cutoffs else {
             return i64::MIN;
         };

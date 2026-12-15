@@ -30,11 +30,29 @@ impl Server {
         Self::start_with(data_directory, address, ServerLimits::default(), None)
     }
 
+    /// Starts a server that can make backups.
+    #[allow(dead_code, reason = "not every test uses it")]
+    pub fn start_with_backups(data_directory: &Path, backups: &Path) -> Self {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let limits = ServerLimits::default();
+        Self::open(data_directory, address, limits, None, Some(backups))
+    }
+
     pub fn start_with(
         data_directory: &Path,
         address: SocketAddr,
         limits: ServerLimits,
         password: Option<&str>,
+    ) -> Self {
+        Self::open(data_directory, address, limits, password, None)
+    }
+
+    fn open(
+        data_directory: &Path,
+        address: SocketAddr,
+        limits: ServerLimits,
+        password: Option<&str>,
+        backups: Option<&Path>,
     ) -> Self {
         let password = password.map(|password| Password::new(password.to_owned()).unwrap());
         let runtime = Runtime::new().unwrap();
@@ -50,6 +68,9 @@ impl Server {
             || Engine::open(data_directory),
             |error| matches!(error, EngineError::DataDirectoryLocked(_)),
         );
+        if let Some(backups) = backups {
+            engine.set_backup_directory(backups.to_owned());
+        }
         let engine = Arc::new(engine);
         let (shutdown, receiver) = oneshot::channel();
         let task = runtime.spawn(async move {

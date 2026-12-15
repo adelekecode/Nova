@@ -59,6 +59,11 @@ impl DiskLimits {
         }
     }
 
+    /// Returns how many bytes a backup must leave free on a disk of some size.
+    pub(crate) fn min_free(self, size: u64) -> u64 {
+        self.resolve(size).1
+    }
+
     /// Returns the limits for a disk of some size: the one for warnings, and the lowest. A default never
     /// contradicts a limit that was set.
     fn resolve(self, size: u64) -> (u64, u64) {

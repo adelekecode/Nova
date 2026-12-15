@@ -2,17 +2,18 @@
 
 use std::fs;
 
-use nova_storage::{StoredRule, load_rules, store_rules};
+use nova_storage::{StoredRule, StoredRules, load_rules, store_rules};
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::tempdir;
 
-fn rules() -> impl Strategy<Value = Vec<StoredRule>> {
+fn rules() -> impl Strategy<Value = StoredRules> {
     let selector = vec(any::<char>(), 0..40).prop_map(String::from_iter);
     let rule = (selector, any::<u64>()).prop_map(|(selector, retention_ms)| StoredRule {
         selector,
         retention_ms,
     });
-    vec(rule, 0..8)
+    let default = proptest::option::of(any::<u64>());
+    (vec(rule, 0..8), default).prop_map(|(limits, default_ms)| StoredRules { limits, default_ms })
 }
 
 proptest! {

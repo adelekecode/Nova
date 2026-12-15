@@ -15,7 +15,7 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
-    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
     logins::Logins, pressure::Pressure, problems::Problem,
 };
 
@@ -267,33 +267,51 @@ impl Monitor {
                     &format_args!("{} of {}", age.as_millis(), limit.as_millis()),
                 );
             }
-            line("retention", &engine.default_retention());
-            line("retention_rules", &engine.retention_rules().len());
-            line("deletions_waiting", &status.waiting_deletions);
-            line("points", &status.points);
-            line("segments_waiting", &status.sealed_segments);
-            line("segments_on_disk", &status.disk_segments);
-            line("segments_unusable", &status.unusable_segments);
-            line("gaps", &status.gaps);
-            line("points_missing", &status.missing_points);
-            line("segment_file_bytes", &status.disk_bytes);
-            if !status.damaged_logs.is_empty() {
-                let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
-                line("damaged_logs", &status.damaged_logs.len());
-                line("damaged_log_file_bytes", &kept);
-            }
-            if let Some(disk) = &status.disk {
-                line("log_file_bytes", &disk.log_bytes);
-                line(
-                    "disk_free_bytes",
-                    &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
-                );
-            }
-            for (problem, text) in self.problems(&status) {
-                line("problem", &format_args!("{text}; see {}", problem.page()));
-            }
+            self.describe_data(&engine, &status, &mut line);
         }
         text
+    }
+
+    /// Describes the data and the disk, for [`Monitor::describe`].
+    fn describe_data(
+        &self,
+        engine: &SharedEngine,
+        status: &EngineStatus,
+        line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+    ) {
+        line("retention", &engine.default_retention());
+        line("retention_rules", &engine.retention_rules().len());
+        line("deletions_waiting", &status.waiting_deletions);
+        line("points", &status.points);
+        line("segments_waiting", &status.sealed_segments);
+        line("segments_on_disk", &status.disk_segments);
+        line("segments_unusable", &status.unusable_segments);
+        line("gaps", &status.gaps);
+        line("points_missing", &status.missing_points);
+        line("segment_file_bytes", &status.disk_bytes);
+        if !status.damaged_logs.is_empty() {
+            let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
+            line("damaged_logs", &status.damaged_logs.len());
+            line("damaged_log_file_bytes", &kept);
+        }
+        if let Some(disk) = &status.disk {
+            line("log_file_bytes", &disk.log_bytes);
+            line(
+                "disk_free_bytes",
+                &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
+            );
+        }
+        let mut problems = self.problems(status);
+        if engine.backup_directory().is_some() {
+            let backups = engine.backup_status();
+            for (name, value) in backups::describe(&backups) {
+                line(name, &value);
+            }
+            problems.extend(backups::problems(&backups));
+        }
+        for (problem, text) in problems {
+            line("problem", &format_args!("{text}; see {}", problem.page()));
+        }
     }
 
     fn problems(&self, status: &EngineStatus) -> Vec<(Problem, String)> {
@@ -425,6 +443,9 @@ impl Monitor {
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
             write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
+            if engine.backup_directory().is_some() {
+                write_backup_metrics(&engine, &mut text);
+            }
         }
         text.finish()
     }
@@ -480,6 +501,7 @@ pub enum RequestKind {
     Top,
     Memory,
     Delete,
+    Backup,
     Info,
     /// A series was created without points.
     Create,
@@ -506,7 +528,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 22] = [
         "ping",
         "write",
         "batch",
@@ -518,6 +540,7 @@ impl RequestKind {
         "top",
         "memory",
         "delete",
+        "backup",
         "info",
         "create",
         "connection",
@@ -549,6 +572,7 @@ impl From<&Command> for RequestKind {
             Command::Top(_) => Self::Top,
             Command::Memory(_) => Self::Memory,
             Command::Delete(_) => Self::Delete,
+            Command::Backup(_) => Self::Backup,
             Command::Info => Self::Info,
         }
     }
@@ -828,6 +852,20 @@ fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "Blocks that were damaged when read, and were read again after the system forgot its cached copy.",
         metrics.reads_repeated.get(),
     );
+}
+
+fn write_backup_metrics(engine: &Engine, text: &mut Exposition) {
+    text.counter(
+        "nova_backup_bytes",
+        "Bytes of complete backups.",
+        engine.metrics().backup_bytes.get(),
+    );
+    text.counter(
+        "nova_backup_failures",
+        "Backups that failed.",
+        engine.metrics().backup_failures.get(),
+    );
+    backups::write_metrics(&engine.backup_status(), text);
 }
 
 fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {

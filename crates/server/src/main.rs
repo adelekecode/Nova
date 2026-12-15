@@ -1,3 +1,4 @@
+mod backup_commands;
 mod repair_command;
 mod segments_command;
 
@@ -8,6 +9,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
+    thread,
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -15,8 +17,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
-    Right, ServerConfig, StatusAddress, Users, add_options, check_exposure, check_http,
-    describe_user, heaps, is_reachable, load_config, print_banner, serve, serve_status,
+    Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory, check_exposure,
+    check_http, describe_user, heaps, is_reachable, load_config, print_banner, serve, serve_status,
     start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
@@ -91,6 +93,27 @@ enum Command {
         #[arg(long)]
         series: bool,
     },
+    /// Read every byte of a backup, and say whether it can be restored.
+    ///
+    /// Nothing is changed, and no setting is needed. Exits with 0 if it can be restored, with 3 if it can and has
+    /// damaged blocks that were already in the database, and with 1 if it can't.
+    CheckBackup {
+        /// The directory with the backup, which has a file BACKUP.
+        path: PathBuf,
+    },
+    /// Create a database from a backup, in a data directory that is empty or doesn't exist.
+    ///
+    /// Give the same settings as to the server, above all --data-dir. The backup is checked first and stays as it
+    /// is. Exits with 0 if it was restored, with 3 if it was and has damaged blocks that were already in the
+    /// database, and with 1 if it wasn't.
+    Restore {
+        /// The directory with the backup, which has a file BACKUP.
+        path: PathBuf,
+        /// Also copy points that have expired. They stay hidden, and the server deletes them soon after its start,
+        /// unless their limits are changed before.
+        #[arg(long)]
+        keep_expired: bool,
+    },
 }
 
 /// A file that the server can do without, if somebody decides so.
@@ -149,6 +172,9 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(Command::CheckBackup { path }) = &arguments.command {
+        return backup_commands::check(path);
+    }
     let (config, warnings) = load_config(
         arguments.config.as_deref(),
         &std::env::vars_os().collect(),
@@ -192,6 +218,9 @@ async fn execute(
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }
+        Some(Command::Restore { path, keep_expired }) => {
+            return backup_commands::restore(&path, &config, keep_expired);
+        }
         Some(Command::CheckConfig) => {
             for warning in warnings {
                 println!("warning: {warning}");
@@ -204,7 +233,7 @@ async fn execute(
             println!("The settings are valid.");
             return Ok(ExitCode::SUCCESS);
         }
-        Some(Command::Password { .. }) | None => {}
+        Some(Command::Password { .. } | Command::CheckBackup { .. }) | None => {}
     }
     for warning in warnings {
         warn!("{warning}");
@@ -312,6 +341,11 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
                 "connections to the status address aren't encrypted: everyone on the way can read the password"
             );
         }
+    }
+    if let Some(directory) = &config.backup_dir
+        && let Some(warning) = check_backup_directory(directory, &config.data_dir)?
+    {
+        warn!("{warning}");
     }
     Ok(Prepared {
         files,
@@ -458,6 +492,16 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
     })?;
     let engine = Arc::new(engine);
+    if let Some(directory) = config.backup_dir {
+        engine.set_backup_directory(directory);
+        let engine = Arc::clone(&engine);
+        // Its disk can be slow or away, which is no reason to wait.
+        thread::spawn(move || {
+            if let Err(error) = engine.find_newest_backup() {
+                warn!(%error, "can't look for the newest backup");
+            }
+        });
+    }
     info!(data_dir = %config.data_dir.display(), "opened the database");
     let mut addresses = Addresses::default();
     if let Some(place) = &plain {

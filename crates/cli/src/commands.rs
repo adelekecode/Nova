@@ -69,6 +69,9 @@ Server commands:
   DELETE <series> ALL
   DELETE MATCHING <selector> <start> <end>
   DELETE MATCHING <selector> ALL
+  BACKUP START [<name>]
+                       Wait until a backup is complete, which can take hours
+  BACKUP STATUS
   INFO
 
 Files:

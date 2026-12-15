@@ -16,9 +16,10 @@ type Change = fn(&mut ServerConfig);
 /// depend on all of this**, so only add to it. A setting that no longer has an effect moves to `RETIRED`, so that
 /// files and environments with it still work.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 29] = [
+const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
+    ("backup_dir", "/a", "/b", |config| config.backup_dir = Some("/b".into())),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
     ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
     ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
@@ -27,7 +28,7 @@ const SETTINGS: [(&str, &str, &str, Change); 29] = [
     ("no_banner", "false", "true", |config| config.no_banner = true),
     ("durability", "always", "fast", |config| config.engine.durability = Durability::Fast),
     ("max_unsynced_ms", "1", "2", |config| config.engine.max_unsynced = millis(2)),
-    ("retention", "1d", "2s", |config| config.engine.retention = Retention::from_millis(2_000)),
+    ("retention", "1d", "2s", |config| config.engine.retention = Some(Retention::from_millis(2_000))),
     ("expiry_delay_ms", "1", "2", |config| config.engine.expiry_delay = millis(2)),
     ("warn_free_disk_bytes", "1", "2", |config| config.engine.disk.warn_free_bytes = Some(2)),
     ("min_free_disk_bytes", "1", "2", |config| config.engine.disk.min_free_bytes = Some(2)),
@@ -113,6 +114,7 @@ fn defaults_stay_the_same() {
     let defaults = ServerConfig {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
+        backup_dir: None,
         status_listen: None,
         http_listen: None,
         http_max_body_bytes: 4_194_304,
@@ -157,7 +159,7 @@ fn defaults_stay_the_same() {
             },
             durability: Durability::Fast,
             max_unsynced: millis(1_000),
-            retention: Retention::FOREVER,
+            retention: None,
             expiry_delay: millis(600_000),
             disk: DiskLimits {
                 warn_free_bytes: None,
@@ -302,7 +304,7 @@ fn values_can_be_written_in_the_usual_ways() {
         assert_eq!(found.engine.expiry_delay, millis(value), "{text}");
     }
     let found = load(None, &[("NOVA_RETENTION", "Forever")], &[]).unwrap();
-    assert_eq!(found.engine.retention, Retention::FOREVER);
+    assert_eq!(found.engine.retention, Some(Retention::FOREVER));
 }
 
 #[test]

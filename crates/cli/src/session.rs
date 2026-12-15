@@ -3,6 +3,7 @@
 use std::{env, io, path::PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
+use nova_protocol::parse_backup;
 use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::signal::ctrl_c;
 
@@ -27,6 +28,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Done,
+    /// A backup was made and has damaged blocks, or the database is damaged.
+    Damaged,
     /// The server answered with an error.
     Refused,
     /// The user wants to end the session.
@@ -75,7 +78,7 @@ pub async fn run_repl(
                     )),
                 };
                 match result {
-                    Ok(Outcome::Done | Outcome::Refused) => {}
+                    Ok(Outcome::Done | Outcome::Damaged | Outcome::Refused) => {}
                     Ok(Outcome::Quit) => return Ok(Outcome::Quit),
                     Err(error) => {
                         println!("{}", colorize(output.color, "31", &format!("{error:#}")));
@@ -97,7 +100,7 @@ pub async fn run_repl(
 }
 
 /// Runs commands from a pipe or a file, and stops at the first without an answer. The outcome says
-/// whether any command was refused.
+/// whether any command was refused, or else whether something is damaged that was backed up.
 pub async fn run_stdin_commands(
     client: &mut Client,
     output: OutputMode,
@@ -109,7 +112,8 @@ pub async fn run_stdin_commands(
                 .await
                 .with_context(|| format!("stopped at line {} of the input", index + 1))?;
             match result {
-                Outcome::Done => {}
+                Outcome::Damaged if outcome == Outcome::Done => outcome = Outcome::Damaged,
+                Outcome::Done | Outcome::Damaged => {}
                 Outcome::Refused => outcome = Outcome::Refused,
                 Outcome::Quit => return Ok(outcome),
             }
@@ -205,12 +209,44 @@ async fn send_command(
     if is_refused(&answer) {
         return Ok((Outcome::Refused, answer));
     }
+    if let Some(warning) = warning_about_backup(&answer) {
+        // Where it can't be taken for a part of the answer, and where `cron` sends it by mail.
+        eprintln!("{}", colorize(output.color, "31", &warning));
+        return Ok((Outcome::Damaged, answer));
+    }
     if output.notes
         && let Some(note) = find_note(client, &command, &answer).await
     {
         print_note(&note, output);
     }
     Ok((Outcome::Done, answer))
+}
+
+/// Returns what a person has to know about a backup that was just made, if something is damaged.
+fn warning_about_backup(answer: &str) -> Option<String> {
+    let backup = parse_backup(answer).ok()?;
+    let mut warnings = Vec::new();
+    if backup.damaged_blocks > 0 {
+        let blocks = if backup.damaged_blocks == 1 {
+            "1 damaged block is"
+        } else {
+            &format!("{} damaged blocks are", backup.damaged_blocks)
+        };
+        warnings.push(format!(
+            "WARNING: {blocks} in this backup as well. Keep your older backups: they may have the data intact. Don't \
+             let a script delete them before you have checked. `nova-server repair` shows what is affected, once the \
+             server is stopped."
+        ));
+    }
+    if backup.unusable_segments > 0 {
+        warnings.push(format!(
+            "WARNING: the database is damaged so that it can't be opened again once the server stops, in {} of its \
+             files. This backup has them intact. Check it with `nova-server check-backup` before you stop the \
+             server, and then restore it.",
+            backup.unusable_segments
+        ));
+    }
+    (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
 /// Logs in with the password that was given, or asks for it. The client has to know it for its next
@@ -313,7 +349,7 @@ fn save_history(editor: &mut LineEditor, path: Option<&PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, OutputMode, run_lines};
+    use super::{Outcome, OutputMode, run_command, run_lines, warning_about_backup};
     use crate::connection::tests::{Answers, client_of, received};
 
     #[tokio::test]
@@ -335,6 +371,37 @@ mod tests {
         );
         assert!(error.contains("may have been carried out"), "{error}");
         assert_eq!(received(commands), ["WRITE a 1 1", "WRITE a 2 2"]);
+    }
+
+    #[tokio::test]
+    async fn damage_in_a_backup_is_told_apart_from_failure() {
+        let (mut client, _commands) = client_of(&[&[
+            "BACKUP a 1 2 0 0\n",
+            "BACKUP a 1 2 3 0\n",
+            "BACKUP a 1 2 0 1\n",
+            "ERR BACKUP_EXISTS there is one\n",
+            "",
+        ]])
+        .await;
+        for expected in [
+            Outcome::Done,
+            Outcome::Damaged,
+            Outcome::Damaged,
+            Outcome::Refused,
+        ] {
+            let outcome = run_command(&mut client, "BACKUP START a", OutputMode::default()).await;
+            assert_eq!(outcome.unwrap(), expected);
+        }
+        let lost = run_command(&mut client, "BACKUP START", OutputMode::default()).await;
+        let error = lost.unwrap_err().to_string();
+        assert!(error.contains("it goes on"), "{error}");
+
+        assert_eq!(warning_about_backup("BACKUP a 1 2 0 0"), None);
+        assert_eq!(warning_about_backup("OK"), None);
+        let both = warning_about_backup("BACKUP a 1 2 1 1").unwrap();
+        for expected in ["1 damaged block is", "older backups", "check-backup"] {
+            assert!(both.contains(expected), "{both}");
+        }
     }
 
     #[tokio::test]

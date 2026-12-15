@@ -102,10 +102,11 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Prometheus** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
+| **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** users with different rights, backups, and more than one server.
+**Not yet:** users with different rights and more than one server.
 
 ## What comes next
 

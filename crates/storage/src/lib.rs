@@ -22,6 +22,7 @@ mod index_v2;
 mod manifest;
 mod merge;
 mod repair;
+mod restore;
 mod rules;
 mod segment;
 mod segment_copy;
@@ -30,7 +31,7 @@ mod store;
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
-pub use backup_writer::{BackupState, BackupWriter};
+pub use backup_writer::{BackupState, BackupWriter, is_backup_name};
 pub use copies::{Fault, Healed, SECOND_SUFFIX, heal_copies};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
@@ -53,8 +54,11 @@ pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
     RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
 };
-pub use rules::{StoredRule, load_rules, rules_path, store_rules};
-pub use segment::{OpenFiles, Segment, SegmentBlock, SegmentReport, SegmentSeries, verify_segment};
+pub use restore::RestoreWriter;
+pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
+pub use segment::{
+    OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, verify_segment,
+};
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, UnusableSegment, segment_number};

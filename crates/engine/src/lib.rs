@@ -1,5 +1,6 @@
 //! Nova's single-node time-series engine.
 
+mod backup;
 mod checkpoint;
 mod counting;
 mod deletions;
@@ -9,6 +10,7 @@ mod direct_tests;
 mod discovery;
 mod disk;
 mod durability;
+mod files;
 mod gaps;
 mod logs;
 mod memory;
@@ -20,9 +22,11 @@ mod recovery;
 mod removal_policy;
 mod required;
 mod reserve;
+mod restore;
 mod retention;
 mod segments;
 mod snapshot;
+mod utc;
 mod view;
 
 use std::{
@@ -38,6 +42,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use backup::Backups;
+pub use backup::{
+    BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
+};
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use counting::most_counted;
 pub use deletions::MAX_DELETIONS;
@@ -58,13 +66,13 @@ use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
-    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LogStart,
-    LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError,
-    UnclearStart, UnknownRecords,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
+    LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
+    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
-    StoredRule, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
+    StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
 use nova_types::{
@@ -72,12 +80,16 @@ use nova_types::{
 };
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
+pub use restore::{
+    AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
+};
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
 use tracing::{error, warn};
+pub use utc::UtcTime;
 use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
@@ -132,6 +144,9 @@ struct Shared {
     signals: Arc<Signals>,
     /// Missing on systems that don't tell how much space is left.
     disk: Option<DiskWatch>,
+    /// They also apply to the disk with the backups.
+    disk_limits: DiskLimits,
+    backups: Backups,
     reserve: Reserve,
     /// The newest timestamp of writes that the disk had no space for. See
     /// [`Shared::newest`].
@@ -177,6 +192,9 @@ struct Hook {
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
+    /// Replaces looking at the disk with the backups.
+    #[cfg(test)]
+    backup_disk: Option<Box<dyn Fn() -> nova_storage::DiskSpace + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -198,8 +216,9 @@ pub struct EngineOptions {
     /// How far back the acknowledged writes can go that are lost with the machine's power, if the mode
     /// is [`Durability::Fast`]. Writes wait for the disk when it is too slow for this.
     pub max_unsynced: Duration,
-    /// How long to keep the points of series that no [`RetentionRule`] matches.
-    pub retention: Retention,
+    /// How long to keep the points of series that no [`RetentionRule`] matches. Without it, they are kept forever, or
+    /// for as long as they were before if the database was restored from a backup.
+    pub retention: Option<Retention>,
     /// Reads never return expired points, but they are only deleted once the system's clock and the
     /// limits haven't been changed for this long. Until then, a mistake can be undone.
     pub expiry_delay: Duration,
@@ -213,7 +232,7 @@ impl Default for EngineOptions {
             limits: EngineLimits::default(),
             durability: Durability::default(),
             max_unsynced: Duration::from_secs(1),
-            retention: Retention::FOREVER,
+            retention: None,
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
         }
@@ -509,6 +528,35 @@ pub enum EngineError {
         .0.display()
     )]
     MissingDescriptions(PathBuf),
+    /// There is too little space for a backup, or the database needs the space that it takes up. The message says
+    /// which. There is no backup, and the database isn't affected.
+    #[error("{0}")]
+    BackupDiskFull(String),
+    /// A backup can't have everything that was confirmed. The message says why.
+    #[error("{0}")]
+    BackupFailed(String),
+    /// A backup was given up because of [`Engine::stop_backups`].
+    #[error("the backup was given up and removed, because the server is stopping")]
+    BackupStopped,
+    /// Files of a backup are not as they were, or this build doesn't know them. Nothing was written.
+    #[error("{0}")]
+    DamagedBackup(Box<DamagedBackup>),
+    /// A backup can't be restored to the directory that was given, for which the message says why. Nothing was written.
+    #[error("{0}")]
+    RestoreRefused(String),
+    /// A backup was not restored completely, so the directory lacks points.
+    #[error(
+        "{} doesn't have everything from the backup, because the restore didn't finish. Delete the directory, and \
+         restore the backup again",
+        .0.display()
+    )]
+    UnfinishedRestore(PathBuf),
+    /// A backup was given as data directory. Using it would change it.
+    #[error(
+        "{} is a backup and not a data directory. Create a database from it with `nova-server restore`",
+        .0.display()
+    )]
+    IsBackup(PathBuf),
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -548,6 +596,13 @@ impl EngineError {
             Self::MissingGaps(_) => "MISSING_GAPS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
+            Self::BackupDiskFull(_) => "BACKUP_DISK_FULL",
+            Self::BackupFailed(_) => "BACKUP_FAILED",
+            Self::BackupStopped => "BACKUP_STOPPED",
+            Self::DamagedBackup(_) => "DAMAGED_BACKUP",
+            Self::RestoreRefused(_) => "RESTORE_REFUSED",
+            Self::UnfinishedRestore(_) => "UNFINISHED_RESTORE",
+            Self::IsBackup(_) => "IS_BACKUP",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -616,7 +671,7 @@ impl Engine {
             max_unsynced,
             retention,
             expiry_delay,
-            disk,
+            disk: disk_limits,
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
@@ -661,7 +716,8 @@ impl Engine {
         #[cfg(test)]
         let look = hook.disk.take().unwrap_or(look);
         let woken = Arc::clone(&signals);
-        let disk = DiskWatch::start(disk, look, move || woken.request()).map_err(WalError::from)?;
+        let disk =
+            DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
@@ -685,6 +741,8 @@ impl Engine {
             directory: directory.to_owned(),
             signals,
             disk,
+            disk_limits,
+            backups: Backups::default(),
             reserve: Reserve::new(directory),
             newest_refused: AtomicI64::new(i64::MIN),
             metrics: EngineMetrics::default(),
@@ -1165,7 +1223,7 @@ impl Engine {
         &self,
         change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
     ) -> Result<bool, EngineError> {
-        let store = |rules: &[StoredRule]| {
+        let store = |rules: &StoredRules| {
             let store = || Ok(store_rules(&self.shared.directory, rules)?);
             self.shared.with_reserve(store)
         };
@@ -2148,10 +2206,6 @@ fn heal_small_files(directory: &Path) -> Result<u64, EngineError> {
     Ok(healed.len() as u64)
 }
 
-/// Takes an exclusive lock on a data directory, creating the directory if needed.
-///
-/// The operating system releases the lock when the returned file closes, including after a crash,
-/// so a leftover lock file never blocks a restart.
 /// Opens the log that new writes go to, or creates it. Also returns the logs to read at the start, and those that are
 /// missing among them.
 fn open_active_log(
@@ -2193,7 +2247,17 @@ fn open_active_log(
     Ok((logs, number, wal, missing))
 }
 
+/// Takes an exclusive lock on a data directory, creating the directory if needed.
+///
+/// The operating system releases the lock when the returned file closes, including after a crash,
+/// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
+    restore::refuse_unusable(directory)?;
+    lock_directory(directory)
+}
+
+/// Does the same for a directory that a backup is being restored to.
+fn lock_directory(directory: &Path) -> Result<File, EngineError> {
     sync::create_directory(directory, LOCK_FILE_NAME).map_err(WalError::from)?;
     let file = OpenOptions::new()
         .create(true)

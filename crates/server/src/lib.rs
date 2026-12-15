@@ -1,5 +1,6 @@
 //! TCP server runtime for Nova.
 
+mod backups;
 mod basic;
 mod commands;
 mod concurrency;
@@ -34,6 +35,7 @@ mod writer;
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context;
+pub use backups::check_backup_directory;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
@@ -380,6 +382,8 @@ pub async fn serve(
     }
 
     monitor.stop();
+    // The process can't end before, and that could take hours.
+    engine.stop_backups();
     let _ = shutdown_sender.send(true);
     shut_down(
         connections,

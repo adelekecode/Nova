@@ -126,6 +126,8 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     .map_err(explain_any)?;
     Ok(match outcome {
+        // Not 2, which also stands for a mistake in the command line. Nobody should take that for a backup.
+        Outcome::Damaged => ExitCode::from(3),
         Outcome::Refused => ExitCode::FAILURE,
         Outcome::Done | Outcome::Quit => ExitCode::SUCCESS,
     })

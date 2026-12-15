@@ -1,6 +1,7 @@
 //! Nova's intentionally small v0.1 text protocol.
 
 mod arguments;
+mod backup;
 mod delete;
 mod list;
 mod login;
@@ -17,6 +18,10 @@ pub mod timeseries;
 use std::str::FromStr;
 
 pub use arguments::parse_arguments;
+pub use backup::{
+    BackupCommand, CompleteBackup, MalformedBackup, parse_backup, parse_backup_status,
+    write_backup, write_backup_status,
+};
 pub use delete::{DeleteCommand, DeleteTarget};
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
@@ -87,6 +92,8 @@ pub enum Command {
     Memory(Option<Selector>),
     /// Delete points for good.
     Delete(DeleteCommand),
+    /// Make a copy of the database, or show how far that is.
+    Backup(BackupCommand),
     /// Engine statistics.
     Info,
 }
@@ -230,6 +237,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         "TOP" => size::parse_top(arguments).map(Command::Top),
         "MEMORY" => size::parse_memory(arguments).map(Command::Memory),
         "DELETE" => delete::parse(arguments).map(Command::Delete),
+        "BACKUP" => backup::parse(arguments).map(Command::Backup),
         _ => Err(ParseError::UnknownCommand(None)),
     }
 }

@@ -100,7 +100,7 @@ fn a_database_is_not_opened_without_its_limits() {
         let code = format!("MISSING_{file}");
         for error in [
             open(directory).err().unwrap(),
-            inspect_segments(directory, Retention::FOREVER).unwrap_err(),
+            inspect_segments(directory, None).unwrap_err(),
         ] {
             assert_eq!(error.code(), code);
             let command = format!("nova-server repair --without {file} --apply");
@@ -171,7 +171,7 @@ fn files_that_exist_already_are_required_from_the_next_manifest_on() {
             selector: "cpu".to_owned(),
             retention_ms,
         };
-        store_rules(directory, &[rule]).unwrap();
+        store_rules(directory, &vec![rule].into()).unwrap();
         let description = StoredDescription {
             series: "mem".to_owned(),
             retention_ms: Some(retention_ms),

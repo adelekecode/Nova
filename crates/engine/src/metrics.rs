@@ -57,6 +57,10 @@ pub struct EngineMetrics {
     pub deleted_points: Counter,
     /// Series that were removed because all of their points were deleted, or some were and the others had expired.
     pub deleted_series: Counter,
+    /// Bytes of all files in complete backups.
+    pub backup_bytes: Counter,
+    /// Backups that failed.
+    pub backup_failures: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
     /// Blocks that were read again because they looked damaged.

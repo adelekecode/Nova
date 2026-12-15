@@ -15,10 +15,10 @@ use proptest::{
 };
 
 use crate::{
-    Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError, QueryAnswer,
-    QueryCommand, RetentionCommand, RetentionList, TopCommand, WriteCommand, next_word, parse,
-    parse_arguments, parse_list, parse_result, parse_retention_list, write_list, write_result,
-    write_retention_list,
+    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError,
+    QueryAnswer, QueryCommand, RetentionCommand, RetentionList, TopCommand, WriteCommand,
+    next_word, parse, parse_arguments, parse_list, parse_result, parse_retention_list, write_list,
+    write_result, write_retention_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -136,6 +136,13 @@ fn delete_command() -> impl Strategy<Value = DeleteCommand> {
     (target, range).prop_map(|(target, (start, end))| DeleteCommand { target, start, end })
 }
 
+fn backup_command() -> impl Strategy<Value = BackupCommand> {
+    prop_oneof![
+        option::of("[A-Za-z0-9._-]{1,20}").prop_map(|name| BackupCommand::Start { name }),
+        Just(BackupCommand::Status),
+    ]
+}
+
 fn retention_command() -> impl Strategy<Value = RetentionCommand> {
     prop_oneof![
         Just(RetentionCommand::List),
@@ -232,6 +239,7 @@ fn command() -> impl Strategy<Value = Command> {
         top().prop_map(Command::Top),
         option::of(selector()).prop_map(Command::Memory),
         delete_command().prop_map(Command::Delete),
+        backup_command().prop_map(Command::Backup),
     ]
 }
 
@@ -303,6 +311,14 @@ fn words(command: &Command) -> Vec<String> {
                 .chain(words)
                 .collect()
         }
+        Command::Backup(command) => match command {
+            BackupCommand::Start { name } => ["BACKUP", "Start"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain(name.clone())
+                .collect(),
+            BackupCommand::Status => vec!["backup".to_owned(), "STATUS".to_owned()],
+        },
         Command::List(list) => list_words(list),
         Command::Top(TopCommand { kind, limit }) => {
             let mut words = vec!["TOP".to_owned()];
@@ -437,6 +453,9 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "DELETE",
         "matching",
         "ALL",
+        "BACKUP",
+        "start",
+        "STATUS",
         "30d",
         "forever",
         "18446744073709551615y",
@@ -490,7 +509,7 @@ proptest! {
     /// Errors repeat parts of a request, which end up in terminals and logs.
     #[test]
     fn errors_are_short_and_harmless(
-        name in select(vec!["", "WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY"]),
+        name in select(vec!["", "WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY", "BACKUP"]),
         arguments in vec(prop_oneof![argument(), text()], 0..5),
     ) {
         let mut all = vec![name];
@@ -504,7 +523,7 @@ proptest! {
     /// What a program passes on as one argument can't add words to a command, whatever it is.
     #[test]
     fn no_argument_gives_more_than_one_word(
-        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "DELETE", "LIST", "TOP", "MEMORY"]),
+        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "DELETE", "LIST", "TOP", "MEMORY", "BACKUP"]),
         arguments in vec(argument(), 0..8),
     ) {
         let mut all = vec![name];

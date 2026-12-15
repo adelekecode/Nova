@@ -40,6 +40,10 @@ problems! {
     DiskFull => "disk-full",
     DiskFillingUp => "disk-filling-up",
     DiskNotAnswering => "disk-not-answering",
+    BackupFailed => "backup-failed",
+    /// Files are damaged so that the database can't be opened again, which only a backup can find out while it runs.
+    SegmentsUnusable => "segments-unusable",
+    BackupDamaged => "backup-damaged",
     /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
     Certificate => "certificate",
     /// Changed passwords, users, or certificates can't be used.

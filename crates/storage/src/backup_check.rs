@@ -122,7 +122,7 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
         let path = entry.file.path(directory);
         let found = compare(&path, entry, &mut buffer).and_then(|()| {
             match entry.file {
-                BackupFile::Rules => checked.rules = load_rules(directory)?.len(),
+                BackupFile::Rules => checked.rules = load_rules(directory)?.limits.len(),
                 BackupFile::Deletions => {
                     checked.deletions = load_deletions(directory)?.map_or(0, |found| found.len());
                 }
