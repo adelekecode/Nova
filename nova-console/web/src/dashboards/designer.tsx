@@ -108,14 +108,10 @@ export function Designer({
   const panel = usePanelWidth("nova-designer-width", 460, 340);
   useEffect(() => void conversations.set(database, turns), [database, turns]);
   useEffect(() => () => asking.current?.abort(), []);
-  useEffect(
-    () =>
-      log.current?.scrollTo({
-        top: log.current.scrollHeight,
-        behavior: "smooth",
-      }),
-    [turns, isBusy, error],
-  );
+  // Newer browsers return a promise from scrollTo, which React would take for a cleanup, so nothing is returned.
+  useEffect(() => {
+    log.current?.scrollTo({ top: log.current.scrollHeight, behavior: "smooth" });
+  }, [turns, isBusy, error]);
 
   const send = async (next: Turn[]) => {
     asking.current?.abort();
