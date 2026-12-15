@@ -46,6 +46,21 @@ python3 scripts/compare_benches.py origin/dev origin/faster-aggregation --filter
 Numbers from a laptop settle nothing: [the dedicated Linux server](../benchmarks/README.md) does. `read_path` times each
 stage of reading a block, and whole queries; options after `--` go to Criterion, such as `-- --measurement-time 5`.
 
+## Comparing PromQL with Prometheus
+
+`scripts/compare_prometheus.py` asks Nova and a real Prometheus the same random queries about the same random data. CI
+runs it with a fixed number, and each week with others. It prints the number, which repeats a run with `--seed`. If an
+answer differs, it prints the smallest query that shows it, with the data.
+
+```bash
+scripts/get_prometheus.sh target/prometheus
+cargo build -p nova-server
+python3 scripts/compare_prometheus.py --prometheus target/prometheus --nova target/debug/nova-server
+```
+
+`get_prometheus.sh` downloads the right version for Linux on x86-64, and checks it. For other systems, unpack
+[its release](https://github.com/prometheus/prometheus/releases) yourself. The comparison only needs Python 3.10 or newer.
+
 ## Profiling
 
 Both scripts build Nova with debugging symbols in `target/profiling`, put it under load with

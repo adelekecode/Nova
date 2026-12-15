@@ -8,6 +8,7 @@ members = [
     "crates/index",
     "crates/metrics",
     "crates/prometheus",
+    "crates/prometheus-api",
     "crates/promql",
     "crates/protocol",
     "crates/query",
@@ -40,6 +41,7 @@ nova-engine = { path = "crates/engine" }
 nova-index = { path = "crates/index" }
 nova-metrics = { path = "crates/metrics" }
 nova-prometheus = { path = "crates/prometheus" }
+nova-prometheus-api = { path = "crates/prometheus-api" }
 nova-promql = { path = "crates/promql" }
 nova-protocol = { path = "crates/protocol" }
 nova-query = { path = "crates/query" }

@@ -132,7 +132,8 @@ fn parse_operation(words: &[&str], has_units: bool) -> Result<Operation, ParseEr
 /// Words are separated by single spaces. A key can contain spaces, but only between braces.
 #[must_use]
 pub fn write_result(series: &[SeriesResult]) -> String {
-    let mut response = format!("SERIES {}", series.len());
+    let mut response = String::with_capacity(estimated_bytes(series));
+    let _ = write!(response, "SERIES {}", series.len());
     for SeriesResult { key, points } in series {
         // Writing to a string cannot fail.
         let _ = write!(response, " {key} {}", points.len());
@@ -142,6 +143,21 @@ pub fn write_result(series: &[SeriesResult]) -> String {
         }
     }
     response
+}
+
+/// Estimates how long an answer with these series is, so that it doesn't have to grow and be copied while it is
+/// written. A timestamp in milliseconds and a short value take about 24 bytes, and the key what its labels take.
+#[must_use]
+pub fn estimated_bytes(series: &[SeriesResult]) -> usize {
+    let each = |SeriesResult { key, points }: &SeriesResult| {
+        let labels: usize = key
+            .labels
+            .iter()
+            .map(|(name, value)| name.len() + value.len() + 4)
+            .sum();
+        key.metric.as_str().len() + labels + 16 + points.len() * 24
+    };
+    16 + series.iter().map(each).sum::<usize>()
 }
 
 /// Writes very large and very small values with an exponent. They would otherwise take hundreds of
@@ -197,7 +213,8 @@ fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, 
 
 #[cfg(test)]
 mod tests {
-    use nova_query::{Aggregation, Function, Operation};
+    use nova_query::{Aggregation, Function, Operation, SeriesResult};
+    use nova_types::Point;
 
     use super::{MalformedResult, parse_query, parse_result, write_result, write_value};
     use crate::{Command, ParseError, parse};
@@ -322,6 +339,24 @@ mod tests {
     #[test]
     fn results_have_a_fixed_form() {
         assert_eq!(write_result(&[]), "SERIES 0");
+        let series = [
+            SeriesResult {
+                key: r#"cpu{host="a b"}"#.parse().unwrap(),
+                points: vec![
+                    Point::new(-5, 1.5),
+                    Point::new(0, f64::NAN),
+                    Point::new(1, 1e300),
+                ],
+            },
+            SeriesResult {
+                key: "mem".parse().unwrap(),
+                points: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            write_result(&series),
+            r#"SERIES 2 cpu{host="a b"} 3 -5 1.5 0 NaN 1 1e300 mem 0"#
+        );
         assert_eq!(parse_result("SERIES 0"), Ok(Vec::new()));
         let text = r#"SERIES 2 cpu 2 -1 0.5 7 NaN cpu{host="a 1 } \" x"} 1 3 -inf"#;
         assert_eq!(write_result(&parse_result(text).unwrap()), text);

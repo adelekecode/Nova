@@ -55,6 +55,12 @@ with the same version of `nova-bench`, as `--address` allows.
 [Everything for a comparison](comparison/README.md) with Redis, InfluxDB, TimescaleDB, QuestDB, VictoriaMetrics,
 ClickHouse, and Prometheus is prepared. It needs a dedicated Linux server and hasn't run yet.
 
+## Measurements that decide
+
+[`decisions/run.py`](decisions/README.md) makes every measurement that a change waits for before it ships, on the Linux
+server, with one command. It builds each version from its commit, takes turns between them, and writes one table with
+each threshold next to its result.
+
 ## Results
 
 **All of these come from a laptop with macOS.** They show what a change did there. What a server does can be very
