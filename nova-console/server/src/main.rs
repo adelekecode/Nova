@@ -181,6 +181,7 @@ fn router(app: Arc<App>) -> Router {
     let console = Router::new()
         .route("/session", get(auth::session).delete(auth::sign_out))
         .route("/databases", get(databases::list).post(databases::create))
+        .route("/databases/glance", get(overview::glance))
         .route(
             "/databases/{id}",
             get(databases::get)
