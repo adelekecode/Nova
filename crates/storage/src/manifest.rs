@@ -11,7 +11,7 @@ use crate::{
     StorageError, deletions, descriptions,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
-    rules,
+    gaps, rules,
 };
 
 pub const FILE_NAME: &str = "MANIFEST";
@@ -37,12 +37,18 @@ impl RequiredFiles {
     pub const RULES: Self = Self(2);
     /// The file that a [`crate::DescriptionFile`] writes.
     pub const DESCRIPTIONS: Self = Self(4);
+    /// The file that [`crate::store_gaps`] writes.
+    pub const GAPS: Self = Self(8);
 
-    const KNOWN: Self = Self::DELETIONS.with(Self::RULES).with(Self::DESCRIPTIONS);
+    const KNOWN: Self = Self::DELETIONS
+        .with(Self::RULES)
+        .with(Self::DESCRIPTIONS)
+        .with(Self::GAPS);
     const NAMES: [(Self, &str); Self::KNOWN.0.count_ones() as usize] = [
         (Self::DELETIONS, deletions::FILE_NAME),
         (Self::RULES, rules::FILE_NAME),
         (Self::DESCRIPTIONS, descriptions::FILE_NAME),
+        (Self::GAPS, gaps::FILE_NAME),
     ];
 
     /// Returns the names of these files.

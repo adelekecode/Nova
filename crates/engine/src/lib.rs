@@ -468,6 +468,10 @@ pub enum EngineError {
     /// The file of deletions does not exist, although there was one. Deleted points could be visible again.
     #[error("{} is missing, so deleted points could be visible again; restore it from a backup", .0.display())]
     MissingDeletions(PathBuf),
+    /// The file of notes about points that can't be read does not exist, although there was one. Answers could miss
+    /// points without saying so.
+    #[error("{} is missing, so answers could miss points without saying so; restore it from a backup", .0.display())]
+    MissingGaps(PathBuf),
     /// The file of rules does not exist, although there was one. Points that they kept for longer could be deleted.
     #[error(
         "{} is missing, so points could be deleted too early; restore it from a backup, or give up the limits in it \
@@ -515,6 +519,7 @@ impl EngineError {
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
+            Self::MissingGaps(_) => "MISSING_GAPS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
             Self::InvalidRange => "INVALID_RANGE",

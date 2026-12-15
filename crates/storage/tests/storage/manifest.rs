@@ -42,6 +42,7 @@ fn required(files: u32) -> RequiredFiles {
         (1, RequiredFiles::DELETIONS),
         (2, RequiredFiles::RULES),
         (4, RequiredFiles::DESCRIPTIONS),
+        (8, RequiredFiles::GAPS),
     ];
     let required = known.into_iter().filter(|(bit, _)| files & bit != 0);
     required.fold(RequiredFiles::default(), |all, (_, file)| all.with(file))
@@ -154,7 +155,7 @@ proptest! {
         first_log in any::<u64>(),
         segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
         missing in any::<Index>(),
-        files in 0_u32..8,
+        files in 0_u32..16,
         skipped in any::<u64>(),
     ) {
         let directory = tempdir().unwrap();
@@ -215,7 +216,7 @@ proptest! {
         masks in vec(any::<u8>(), 1..=4),
         cut in any::<Index>(),
         repeated in any::<Index>(),
-        files in 0_u32..8,
+        files in 0_u32..16,
     ) {
         let segments = Vec::from_iter(segments);
         let intact = layout::manifest_requiring(files, generation, first_log, &segments);
@@ -249,7 +250,7 @@ proptest! {
 fn unknown_required_files_need_a_newer_version() {
     let directory = tempdir().unwrap();
     let path = directory.path();
-    for files in (3..32).map(|bit| 1 << bit).chain([9, u32::MAX]) {
+    for files in (4..32).map(|bit| 1 << bit).chain([17, u32::MAX]) {
         let manifest = layout::manifest_requiring(files, 7, 3, &[]);
         write_store(path, &manifest, &[]);
         for error in [

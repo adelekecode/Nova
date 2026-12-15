@@ -14,6 +14,7 @@ mod descriptions;
 mod error;
 mod files;
 mod format;
+mod gaps;
 mod index;
 mod index_copy;
 mod index_v2;
@@ -37,6 +38,7 @@ pub use descriptions::{
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
+pub use gaps::{Gap, GapFault, GapSummary, MAX_GAPS, gaps_path, load_gaps, store_gaps};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
