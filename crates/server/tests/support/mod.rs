@@ -53,8 +53,14 @@ impl ServerProcess {
         if !arguments.contains(&"--listen") {
             command.args(["--listen", "127.0.0.1:0"]);
         }
+        // Only Nova's own settings would change what is tested. Others stay, such as the options of a sanitizer, and the
+        // path where it finds the program that names functions in its reports.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(|name| name.starts_with("NOVA_")) {
+                command.env_remove(name);
+            }
+        }
         let mut child = command
-            .env_clear()
             .env("NO_COLOR", "1")
             .args(["--no-banner", "--data-dir"])
             .arg(data_directory)

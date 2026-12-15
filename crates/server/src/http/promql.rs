@@ -6,8 +6,14 @@ use hyper::{Method, Response, StatusCode, http::request::Parts};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_protocol::times::now;
 
-use super::{Action, Answer, Failure, RequestBody, Route, Session, text::parse_parameters};
-use crate::{commands::Refusal, users::Right};
+use super::{
+    Action, Answer, Failure, RequestBody, Route, Session, json_response, text::parse_parameters,
+};
+use crate::{
+    commands::Refusal,
+    queries::{Answered, Measured},
+    users::Right,
+};
 
 const AREA: &str = "/prometheus";
 
@@ -115,7 +121,7 @@ impl Session<'_> {
             }
             Ok(answer)
         });
-        let answer = answer.await?;
+        let Answered { answer, room } = answer.await.map_err(Failure::from_answer)?;
         drop(received);
         if let Err(nova_prometheus_api::Failure {
             unsupported: Some(name),
@@ -124,6 +130,15 @@ impl Session<'_> {
         {
             self.services.monitor.metrics.count_unsupported(name);
         }
-        self.send(answer?.body).await
+        Ok(json_response(answer?.body, room, self.progress.clone()))
+    }
+}
+
+impl Measured for Result<nova_prometheus_api::Answer, nova_prometheus_api::Failure> {
+    fn answer_bytes(&self) -> usize {
+        match self {
+            Ok(answer) => answer.body.len(),
+            Err(failure) => failure.body().len(),
+        }
     }
 }

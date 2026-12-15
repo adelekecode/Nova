@@ -49,6 +49,15 @@ async fn send(client: &mut Client, message: &[u8]) -> Answer {
     client.answer().await
 }
 
+/// Sends one sample on a connection that is open already, with a login, which is a complete line or nothing.
+pub async fn send_one(client: &mut Client, login: &str) -> Answer {
+    let body = compress(&Message(vec![series("prometheus_up", &[], vec![(1, 1.0)])]).encode());
+    client
+        .send(request(&format!("{HEADERS}{login}"), &body))
+        .await;
+    client.answer().await
+}
+
 async fn receive(server: &Server, series: Vec<Series>) -> Answer {
     send(&mut server.connect().await, &Message(series).encode()).await
 }

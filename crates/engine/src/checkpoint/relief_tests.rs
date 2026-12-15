@@ -285,6 +285,8 @@ fn new_series_leave_room_for_the_points_of_all() {
                 write(number, round).unwrap();
             }
         }
+        // Writes don't wait for the segments to be written while there is room, so it can be behind.
+        wait_until_idle(&engine);
         assert!(engine.metrics().checkpoint_seconds.count() > 10);
         assert_eq!(write(series, 0).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
         let found = engine.range(&key(series - 1), i64::MIN, i64::MAX).unwrap();

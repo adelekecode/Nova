@@ -16,7 +16,11 @@ use nova_types::{Point, SeriesKey};
 use tokio::task;
 
 use crate::{
-    SharedEngine, commands::Refusal, monitor::RequestKind, queries::Queries, writer::Parts,
+    SharedEngine,
+    commands::Refusal,
+    monitor::RequestKind,
+    queries::{Answered, Queries, REPLY_POINT_BYTES},
+    writer::Parts,
 };
 
 /// A command that can be carried out.
@@ -246,7 +250,11 @@ pub async fn create(
 }
 
 /// Carries out a command that only reads.
-pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<Reply, Refusal> {
+pub async fn read(
+    command: Read,
+    queries: &Queries,
+    version: Version,
+) -> Result<Answered<Reply>, Refusal> {
     let answer = queries.run(move |runner| {
         let engine = &runner.engine;
         let (series, wanted, labels) = match command {
@@ -272,7 +280,9 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
         if !wanted.is_empty() {
             let query = wanted.query(series.clone());
             let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-            let series = runner.query(&query)?.series.into_iter();
+            let result = runner.query(&query)?;
+            runner.check_answer(&result, REPLY_POINT_BYTES)?;
+            let series = result.series.into_iter();
             found.extend(series.map(|found| (found.key, found.points)));
         }
         // Also series without any points.
