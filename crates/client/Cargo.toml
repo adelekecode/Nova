@@ -7,12 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Encrypted connections. This needs a C compiler.
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
 [dependencies]
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
+rustls = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -20,6 +26,7 @@ nova-engine.workspace = true
 nova-server.workspace = true
 nova-wal.workspace = true
 proptest.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -19,16 +19,19 @@ mod view;
 use std::{
     env,
     io::{self, IsTerminal},
+    path::Path,
     process::ExitCode,
 };
 
+#[cfg(feature = "tls")]
+use anyhow::Context as _;
 use anyhow::ensure;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use crate::{
     arguments::Arguments,
     commands::{LocalCommand, parse_one_shot_local_command, run_local_command},
-    connection::{Access, Ask, Client, SendError, explain},
+    connection::{Access, Ask, Client, Encryption, SendError, explain},
     doctor::run_doctor,
     login::{Login, PASSWORD_VARIABLE, ask, auth_arguments},
     output::{Format, OutputMode},
@@ -135,5 +138,20 @@ fn access(arguments: &Arguments) -> anyhow::Result<Access> {
             arguments.password_file.as_deref(),
             env::var(PASSWORD_VARIABLE),
         )?,
+        encryption: match &arguments.tls_ca {
+            Some(file) => Some(read_certificates(file)?),
+            None => None,
+        },
     })
+}
+
+#[cfg(feature = "tls")]
+fn read_certificates(file: &Path) -> anyhow::Result<Encryption> {
+    Encryption::trusting(file)
+        .with_context(|| format!("--tls-ca can't be used: {}", file.display()))
+}
+
+#[cfg(not(feature = "tls"))]
+fn read_certificates(_file: &Path) -> anyhow::Result<Encryption> {
+    anyhow::bail!("--tls-ca can't be used: this program was built without encryption")
 }

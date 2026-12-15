@@ -5,6 +5,7 @@ use std::{
     io::{self, ErrorKind},
     net::{Ipv6Addr, SocketAddr},
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::Poll,
     time::Duration,
 };
@@ -12,13 +13,13 @@ use std::{
 use nova_protocol::{Command, RetentionCommand, parse, shown};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpStream,
     time::timeout,
 };
+
+#[cfg(feature = "tls")]
+pub use nova_client::Encryption;
 
 use crate::{login::Login, output::without_controls};
 
@@ -80,26 +81,46 @@ impl SendError {
     }
 }
 
+/// This was built without encryption, so there is none.
+#[cfg(not(feature = "tls"))]
+#[derive(Clone, Debug)]
+pub enum Encryption {}
+
 /// How to reach a server, and the password if it has one.
 #[derive(Clone, Debug)]
 pub struct Access {
     pub address: String,
     pub login: Option<Login>,
+    /// How to encrypt the connection, if that is wanted.
+    pub encryption: Option<Encryption>,
 }
 
 impl Access {
+    /// Warns, but only once, before a password can be read by others on its way.
+    fn warn_if_readable(&self, connection: &Connection) {
+        static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+        if self.encryption.is_none()
+            && connection.is_remote
+            && !HAS_WARNED.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "Warning: the connection isn't encrypted, so others on the network can read the password and the \
+                 data. If the server has an address for encrypted connections, use that with --tls-ca"
+            );
+        }
+    }
+
     /// Opens a connection and logs in.
     async fn open(&self) -> Result<Connection, SendError> {
         let connect_error = |source| SendError::Connect {
             address: self.address.clone(),
             source,
         };
-        let mut connection = Connection::open(&self.address)
-            .await
-            .map_err(connect_error)?;
+        let mut connection = Connection::open(self).await.map_err(connect_error)?;
         let Some(login) = &self.login else {
             return Ok(connection);
         };
+        self.warn_if_readable(&connection);
         let answer = connection
             .exchange(&login.command())
             .await
@@ -237,6 +258,7 @@ impl Client {
         let access = Access {
             address: self.access.address.clone(),
             login: Some(login),
+            encryption: self.access.encryption.clone(),
         };
         let connection = access.open().await?;
         let needs_password = !connection.needs_no_password;
@@ -310,27 +332,50 @@ impl Drop for Unattended<'_> {
 }
 
 struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Whether the server is on another machine.
+    is_remote: bool,
     /// The server said so when it was given one.
     needs_no_password: bool,
 }
 
 impl Connection {
-    async fn open(address: &str) -> io::Result<Self> {
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-            .await
-            .map_err(|_| {
-                let seconds = CONNECT_TIMEOUT.as_secs();
-                io::Error::new(
-                    ErrorKind::TimedOut,
-                    format!("no connection within {seconds} seconds"),
-                )
-            })??;
-        let (reader, writer) = stream.into_split();
+    async fn open(access: &Access) -> io::Result<Self> {
+        let opened = timeout(CONNECT_TIMEOUT, Self::open_slowly(access)).await;
+        opened.map_err(|_| {
+            let seconds = CONNECT_TIMEOUT.as_secs();
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!("no connection within {seconds} seconds"),
+            )
+        })?
+    }
+
+    async fn open_slowly(access: &Access) -> io::Result<Self> {
+        let stream = TcpStream::connect(&access.address).await?;
+        let is_remote = !stream.peer_addr()?.ip().to_canonical().is_loopback();
+        let (reader, writer): (
+            Box<dyn AsyncRead + Send + Unpin>,
+            Box<dyn AsyncWrite + Send + Unpin>,
+        ) = match &access.encryption {
+            #[cfg(feature = "tls")]
+            Some(encryption) => {
+                let stream = encryption.connect(&access.address, stream).await?;
+                let (reader, writer) = tokio::io::split(stream);
+                (Box::new(reader), Box::new(writer))
+            }
+            #[cfg(not(feature = "tls"))]
+            Some(encryption) => match *encryption {},
+            None => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+        };
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
+            is_remote,
             needs_no_password: false,
         })
     }
@@ -348,10 +393,12 @@ impl Connection {
     async fn exchange(&mut self, command: &str) -> io::Result<String> {
         // A command is sent in one piece, because the server also carries out a last line that was cut
         // off by the end of the connection.
-        let sent = self
-            .writer
-            .write_all(format!("{command}\n").as_bytes())
-            .await;
+        let line = format!("{command}\n");
+        let sent = async {
+            self.writer.write_all(line.as_bytes()).await?;
+            self.writer.flush().await
+        };
+        let sent = sent.await;
 
         // Even if sending fails, the server may have said why it closed the connection.
         let mut answer = String::new();
@@ -370,6 +417,9 @@ pub fn explain(error: SendError) -> anyhow::Error {
     match error {
         SendError::Connect { address, source } => match address_mistake(&address) {
             Some(mistake) => anyhow::Error::msg(mistake),
+            // There is a server, but it isn't the right one, or doesn't encrypt anything.
+            None if source.kind() == ErrorKind::InvalidData => anyhow::Error::new(source)
+                .context(format!("could not connect to Nova at {address}")),
             None => anyhow::Error::new(source).context(connection_hint(&address)),
         },
         error => error.into(),
@@ -490,6 +540,7 @@ pub mod tests {
         let access = Access {
             address,
             login: None,
+            encryption: None,
         };
         (Client::connect(access, None).await.unwrap(), commands)
     }

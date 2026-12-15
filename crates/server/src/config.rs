@@ -20,10 +20,13 @@ use toml::de::{DeTable, DeValue};
 
 use crate::{PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
 
+/// Stands for no address in `listen`.
+pub const OFF: &str = "off";
+
 /// Complete runtime configuration for `nova-server`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerConfig {
-    /// Address on which Nova accepts TCP connections.
+    /// Address on which Nova accepts TCP connections that aren't encrypted, or [`OFF`].
     pub listen: String,
     /// Directory containing durable Nova data.
     pub data_dir: PathBuf,
@@ -37,6 +40,14 @@ pub struct ServerConfig {
     pub password_file: Option<PathBuf>,
     /// Whether other machines can connect although there is no password. See [`check_exposure`](crate::check_exposure).
     pub allow_without_password: bool,
+    /// Address on which Nova accepts encrypted connections, if any.
+    pub tls_listen: Option<String>,
+    /// The certificate of the server, with its chain. See [`Certificate::read`](crate::Certificate::read).
+    pub tls_cert_file: Option<PathBuf>,
+    /// The key that belongs to the certificate.
+    pub tls_key_file: Option<PathBuf>,
+    /// Whether connections over HTTP have to be encrypted.
+    pub http_tls: bool,
     /// Whether to suppress the startup banner.
     pub no_banner: bool,
     /// TCP runtime limits.
@@ -58,6 +69,10 @@ impl Default for ServerConfig {
             http_max_body_bytes: 4 * 1024 * 1024,
             password_file: None,
             allow_without_password: false,
+            tls_listen: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            http_tls: false,
             no_banner: false,
             limits: ServerLimits::default(),
             engine: EngineOptions::default(),
@@ -72,7 +87,7 @@ fn settings() -> Vec<Setting> {
     vec![
         setting(
             "listen",
-            "Address on which Nova accepts TCP connections",
+            "Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen",
             |config| &mut config.listen,
         ),
         setting(
@@ -110,6 +125,27 @@ fn settings() -> Vec<Setting> {
             "allow_without_password",
             "Let everyone who can connect read and change all data",
             |config| &mut config.allow_without_password,
+        ),
+        setting(
+            "tls_listen",
+            "Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a \
+             certificate",
+            |config| &mut config.tls_listen,
+        ),
+        setting(
+            "tls_cert_file",
+            "File with the certificate of this server and those that it was issued with, as PEM",
+            |config| &mut config.tls_cert_file,
+        ),
+        setting(
+            "tls_key_file",
+            "File with the key that belongs to the certificate, as PEM without a passphrase",
+            |config| &mut config.tls_key_file,
+        ),
+        setting(
+            "http_tls",
+            "Only accept encrypted connections on the address in http_listen, with the same certificate",
+            |config| &mut config.http_tls,
         ),
         setting(
             "durability",

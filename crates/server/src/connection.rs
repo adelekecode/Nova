@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    ServerLimits, Services,
+    LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE,
     commands::{self, Prepared, Refusal},
     logins::LoginError,
     monitor::RequestKind,
@@ -62,8 +62,6 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// requests of a pipeline before they read the first answer, so this decides how long one can be.
 const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
 
-/// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client can accept no bytes of an answer before it has logged in.
 const GUEST_STALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// The longest request before that.
@@ -202,6 +200,17 @@ pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the answer to a client that doesn't encrypt its connection although it has to. Its first byte says which
+/// protocol it speaks.
+#[cfg(feature = "tls")]
+pub fn refuse_unencrypted(refusal: &Refusal, first: u8) -> String {
+    if first == b'*' {
+        format!("-{}\r\n", refusal.to_resp())
+    } else {
+        format!("{refusal}\n")
+    }
+}
+
 /// Answers requests until the client leaves, the server shuts down, or another client needs the place.
 pub async fn serve(
     reader: impl AsyncRead + Unpin,
@@ -215,7 +224,7 @@ pub async fn serve(
     let _connected = metrics.connections.enter();
     metrics.connections_accepted.increment();
     let mut session = Session::new(reader, writer, services, shutdown, limits, slot);
-    session.forget_login();
+    session.forget_login(slot.accepted());
     loop {
         let end = session.answer_all().await?;
         session.finish_writes().await;
@@ -507,6 +516,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             let Some(&first) = input.first() else {
                 return Ok(None);
             };
+            if self.protocol.is_none() && first == TLS_FIRST_BYTE {
+                return Err(Refusal::new(
+                    "TLS_NOT_SUPPORTED",
+                    "connections to this address aren't encrypted. The setting tls_listen adds one for those that are",
+                ));
+            }
             let protocol = *self.protocol.get_or_insert(if first == b'*' {
                 Protocol::Resp(Version::default())
             } else {
@@ -815,7 +830,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
         }
         if command == Connection::Reset {
-            self.forget_login();
+            self.forget_login(time::Instant::now());
         }
         let Some(Protocol::Resp(version)) = &mut self.protocol else {
             return Ok(true);
@@ -894,14 +909,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
     }
 
-    /// Makes the client log in, if the server has a password.
-    fn forget_login(&mut self) {
+    /// Makes the client log in, if the server has a password. The time for that begins at `start`.
+    fn forget_login(&mut self, start: time::Instant) {
         if self.services.logins.is_none() {
             return;
         }
         self.slot.join_guests();
         self.guest = Some(Guest {
-            until: time::Instant::now() + LOGIN_TIMEOUT,
+            until: start + LOGIN_TIMEOUT,
             _counted: self
                 .services
                 .monitor
