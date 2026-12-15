@@ -138,7 +138,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - run: cargo test --workspace --all-features
+      # Runs the test programs side by side, which is the slowest part here. See .config/nextest.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --profile ci
+      # cargo-nextest doesn't run the examples in the documentation.
+      - run: cargo test --workspace --all-features --doc
 
   memory:
     name: Little memory and another program that takes more
