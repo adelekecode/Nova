@@ -19,6 +19,7 @@ mod required;
 mod reserve;
 mod retention;
 mod segments;
+mod snapshot;
 mod view;
 
 use std::{
@@ -69,6 +70,7 @@ use reserve::Reserve;
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
+pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
 use tracing::warn;
 use view::View;

@@ -44,6 +44,8 @@ Nova has not had a release yet.
   others are stored, and the log of Prometheus says why. [How to set it up](docs/PROMETHEUS.md)
 - Queries leave out the notes with which Prometheus says that a series ended. These are values with exactly the bits
   `0x7ff0000000000002`, which can't be written as text.
+- **Nova answers PromQL**, in the way in which Grafana asks Prometheus. It understands a part of the language, and refuses
+  everything else by name. [What works, and how to use it](docs/PROMQL.md)
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)

@@ -478,11 +478,17 @@ pub enum RequestKind {
     HttpQuery,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     PrometheusWrite,
+    /// A query in the language of Prometheus.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlQuery,
+    /// What programs for Prometheus ask besides queries.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PromqlList,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 21] = [
         "ping",
         "write",
         "batch",
@@ -502,6 +508,8 @@ impl RequestKind {
         "http_write",
         "http_query",
         "prometheus_write",
+        "promql_query",
+        "promql_list",
     ];
 
     const fn name(self) -> &'static str {
@@ -556,6 +564,8 @@ pub struct ServerMetrics {
     requests: [RequestMetrics; RequestKind::NAMES.len()],
     /// By the name of the request and the error's code, which both have few different values.
     errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    /// What was used in queries of Prometheus and isn't supported. The names are from a fixed list.
+    unsupported: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -577,6 +587,18 @@ impl ServerMetrics {
     /// Counts an error response that ended a connection.
     pub fn count_connection_error(&self, code: &'static str) {
         self.count("none", code);
+    }
+
+    /// Counts a query that was refused because Nova doesn't support something in it.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub fn count_unsupported(&self, name: &'static str) {
+        *self.lock_unsupported().entry(name).or_default() += 1;
+    }
+
+    fn lock_unsupported(&self) -> MutexGuard<'_, BTreeMap<&'static str, u64>> {
+        self.unsupported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn count(&self, request: &'static str, code: &'static str) {
@@ -642,6 +664,19 @@ impl ServerMetrics {
             "nova_errors",
             "Error responses.",
             errors
+                .iter()
+                .map(|(labels, count)| (labels as Labels, count)),
+        );
+
+        let unsupported = self.lock_unsupported().clone();
+        let unsupported: Vec<_> = unsupported
+            .into_iter()
+            .map(|(name, count)| ([("name", name)], count))
+            .collect();
+        text.counters(
+            "nova_promql_unsupported",
+            "Queries in PromQL that were refused because Nova doesn't support something in them.",
+            unsupported
                 .iter()
                 .map(|(labels, count)| (labels as Labels, count)),
         );

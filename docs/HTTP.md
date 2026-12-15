@@ -27,6 +27,7 @@ curl http://127.0.0.1:7424/v1/query --data-binary 'cpu.usage 0 1800000000000 LAS
 | `/v1/write` | `POST` | Write points |
 | `/v1/query` | `GET`, `POST` | Run a query |
 | `/prometheus/api/v1/write` | `POST` | Receive data from [Prometheus](PROMETHEUS.md) |
+| `/prometheus/…` | `GET`, `POST` | What [Grafana and other programs for Prometheus](PROMQL.md#using-it) ask for, with queries in PromQL |
 | `/health`, `/ready` | `GET`, `HEAD` | The same as on the [status address](OPERATIONS.md#monitoring), for load balancers |
 
 The rest of this page is about the paths that start with `/v1/`. They keep their meaning. Objects in answers can get more fields later, so ignore those that you
@@ -117,6 +118,8 @@ An error has this body, with one of the [codes](COMMANDS.md) that all clients ge
 ```json
 {"error": {"code": "INVALID_NUMBER", "message": "...", "line": 3}}
 ```
+
+Below `/prometheus/`, errors [look like those of Prometheus](PROMQL.md#errors).
 
 | Status | Meaning |
 | --- | --- |
