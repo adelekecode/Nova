@@ -123,8 +123,8 @@ struct LoadArguments {
     /// Clients that repeatedly read recent data with `RANGE` while the others write.
     #[arg(long, default_value_t = 0)]
     readers: usize,
-    /// What each request does. `ping` shows what a request costs without any data, `range` reads 10,000 points at
-    /// once, and `connect` opens a new connection for each request.
+    /// What each request does. `ping` shows what a request costs without any data, `range`, `ts-range`, and
+    /// `ts-mrange` read 10,000 points at once, and `connect` opens a new connection for each request.
     #[arg(long, value_enum, default_value_t)]
     command: RequestCommand,
     /// Requests that each client keeps in flight. With more than one, or with another command than `write`, this

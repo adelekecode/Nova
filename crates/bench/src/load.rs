@@ -15,7 +15,7 @@ use tokio::{sync::watch, task::JoinSet, time};
 use crate::{
     client::Server,
     dataset::{Dataset, Generator, Order, Written},
-    raw::{Command, Connection, RANGE_POINTS},
+    raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
     report::{LongestWaits, Measurement, ScenarioResult},
 };
 
@@ -260,7 +260,7 @@ async fn connect(shards: &[Server], count: usize) -> anyhow::Result<Vec<Client>>
 const fn points_per_request(command: Command, batch_size: usize) -> usize {
     match command {
         Command::Ping | Command::Connect => 0,
-        Command::Range => RANGE_POINTS,
+        Command::Range | Command::TsRange | Command::TsMrange => RANGE_POINTS,
         Command::Write | Command::TsAdd | Command::Latest => batch_size,
     }
 }
@@ -281,7 +281,18 @@ async fn open(
             let mut connection = Connection::open(server, workload.command).await?;
             let series = match workload.command {
                 Command::Latest => write_once(&mut connection, generator).await?,
-                Command::Range => vec![fill(&mut connection).await?],
+                Command::Range | Command::TsRange => {
+                    let key = "nova_bench.range".parse()?;
+                    fill(&mut connection, vec![key], RANGE_POINTS).await?
+                }
+                Command::TsMrange => {
+                    let (name, value) = MRANGE_LABEL;
+                    let keys = (0..MRANGE_SERIES).map(|part| {
+                        format!("nova_bench.mrange{{{name}=\"{value}\",part=\"{part}\"}}").parse()
+                    });
+                    let keys = keys.collect::<Result<_, _>>()?;
+                    fill(&mut connection, keys, RANGE_POINTS / MRANGE_SERIES).await?
+                }
                 Command::Write | Command::TsAdd | Command::Ping | Command::Connect => Vec::new(),
             };
             Sender::Raw(connection, series)
@@ -300,16 +311,22 @@ enum Sender {
     Connect(Server),
 }
 
-/// Writes [`RANGE_POINTS`] points to a series that nothing else writes, so that each read returns a large answer of
-/// the same size. Returns the series.
-async fn fill(connection: &mut Connection) -> anyhow::Result<SeriesKey> {
-    let key: SeriesKey = "nova_bench.range".parse()?;
-    // The same for every client and every run, so that the series never has more.
+/// Writes so many points to each of some series that nothing else writes, so that each read returns a large answer
+/// of the same size. Returns the series.
+async fn fill(
+    connection: &mut Connection,
+    keys: Vec<SeriesKey>,
+    each: usize,
+) -> anyhow::Result<Vec<SeriesKey>> {
+    // The same for every client and every run, so that the series never have more.
     let first = 1_700_000_000_000;
-    let points: Vec<_> = (0..RANGE_POINTS)
-        .map(|offset| {
-            let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-            (&key, Point::new(first + offset, 42.5))
+    let points: Vec<_> = keys
+        .iter()
+        .flat_map(|key| {
+            (0..each).map(move |offset| {
+                let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+                (key, Point::new(first + offset, 42.5))
+            })
         })
         .collect();
     // A batch has to fit in one frame of the log.
@@ -320,7 +337,7 @@ async fn fill(connection: &mut Connection) -> anyhow::Result<SeriesKey> {
         .send(|_| {})
         .await
         .context("failed to write the points to read")?;
-    Ok(key)
+    Ok(keys)
 }
 
 /// Opens a new connection for each request, one after the other, until the window ends.
@@ -387,7 +404,8 @@ async fn send(
     } = scenario.workload;
     let mut result = Writes {
         points: match command {
-            Command::Range => series.len() * RANGE_POINTS,
+            Command::Range | Command::TsRange => series.len() * RANGE_POINTS,
+            Command::TsMrange => RANGE_POINTS,
             _ => series.len(),
         },
         ..Writes::default()
@@ -411,10 +429,11 @@ async fn send(
                     let series = reads.next().context("there is no series to read")?;
                     connection.push_latest(series);
                 }
-                Command::Range => {
+                Command::Range | Command::TsRange => {
                     let series = reads.next().context("there is no series to read")?;
                     connection.push_range(series);
                 }
+                Command::TsMrange => connection.push_mrange(),
             }
         }
         let sent = Instant::now();

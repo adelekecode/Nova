@@ -89,6 +89,11 @@ impl Names {
             let Ok(mut client) = client.try_lock() else {
                 return;
             };
+            // An earlier request may have brought the names after this one was started.
+            if let Some(names) = lock(&known).find(&list, &prefix) {
+                let _ = sender.send(names);
+                return;
+            }
             let command = command(&list, &prefix);
             let answer = timeout(ANSWER_TIMEOUT, ask(&mut client, access, &command));
             match answer.await {
