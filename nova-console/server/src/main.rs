@@ -22,6 +22,7 @@ mod instances;
 mod jobs;
 mod limits;
 mod live;
+mod news;
 mod overview;
 mod sample;
 mod secret;
@@ -116,10 +117,14 @@ async fn main() -> anyhow::Result<()> {
             app.cache.plan_of_database(database)
         })
     });
-    if app.config.billing.is_none() {
-        info!(
+    match &app.config.billing {
+        None => info!(
             "nothing can be bought: BACHS_API_KEY, BACHS_WEBHOOK_SECRET and BACHS_PRO_MONTHLY are not set"
-        );
+        ),
+        Some(billing) if billing.discord.is_none() => {
+            info!("billing events aren't told on Discord: DISCORD_BILLING_WEBHOOK is not set");
+        }
+        Some(_) => {}
     }
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");

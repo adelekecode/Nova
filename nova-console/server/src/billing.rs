@@ -357,6 +357,7 @@ pub async fn webhook(
     }
     let event: Event = serde_json::from_slice(&body)
         .map_err(|problem| ApiError::invalid(format!("This isn't an event: {problem}")))?;
+    crate::news::tell(&app, &event.id, &event.kind, &event.data);
     if !event.kind.starts_with("customer.subscription.") {
         return Ok(StatusCode::OK);
     }

@@ -50,6 +50,9 @@ pub struct Billing {
     /// The products of Pro, monthly and yearly.
     pub monthly: String,
     pub yearly: Option<String>,
+    /// A Discord webhook that hears about customers, payments, refunds and payouts.
+    pub discord: Option<Url>,
+    pub is_sandbox: bool,
 }
 
 impl Billing {
@@ -77,6 +80,11 @@ impl Billing {
             webhook_secret: webhook_secret.trim().to_owned(),
             monthly: monthly.trim().to_owned(),
             yearly: setting("BACHS_PRO_YEARLY").map(|yearly| yearly.trim().to_owned()),
+            discord: setting("DISCORD_BILLING_WEBHOOK")
+                .map(|url| url.trim().parse::<Url>())
+                .transpose()
+                .context("DISCORD_BILLING_WEBHOOK is not an address")?,
+            is_sandbox: sandbox,
         }))
     }
 }

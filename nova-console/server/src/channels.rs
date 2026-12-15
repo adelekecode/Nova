@@ -473,7 +473,7 @@ fn kind_word(kind: Kind) -> &'static str {
 }
 
 /// Year-month-dayThour:minute:secondZ, as Discord wants a time.
-fn iso(ms: i64) -> String {
+pub fn iso(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
     let days = seconds.div_euclid(86_400);
     let rest = seconds.rem_euclid(86_400);
