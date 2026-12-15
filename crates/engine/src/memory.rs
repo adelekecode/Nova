@@ -4,13 +4,13 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, WalRecord};
-use nova_types::{Point, SeriesId, SeriesKey};
+use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
 use crate::EngineError;
@@ -72,8 +72,9 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
-    /// The series of writes that are being stored. They may not have any points yet.
-    storing: Vec<SeriesId>,
+    /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
+    /// add theirs while others read, which is why this has a lock of its own.
+    storing: Mutex<Vec<SeriesId>>,
     /// When the log last said that writes are refused.
     warned: Option<Instant>,
     /// Whether new series have to leave room for points. Those that were stored earlier don't.
@@ -147,7 +148,7 @@ impl Memory {
             disk_index_bytes: 0,
             description_bytes: 0,
             deletions: Arc::default(),
-            storing: Vec::new(),
+            storing: Mutex::default(),
             warned: None,
             limits_series: false,
             max_series: usize::MAX,
@@ -292,12 +293,19 @@ impl Memory {
     }
 
     /// Keeps series in the index until [`Memory::finish_storing`], even if they have no points.
-    pub fn start_storing(&mut self, series: impl IntoIterator<Item = SeriesId>) {
-        self.storing.extend(series);
+    pub fn start_storing(&self, series: impl IntoIterator<Item = SeriesId>) {
+        let mut storing = self.storing.lock().unwrap_or_else(PoisonError::into_inner);
+        storing.extend(series);
     }
 
     pub fn finish_storing(&mut self) {
-        self.storing.clear();
+        self.storing_mut().clear();
+    }
+
+    fn storing_mut(&mut self) -> &mut Vec<SeriesId> {
+        self.storing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to
@@ -316,7 +324,7 @@ impl Memory {
     /// Removes those of some series from the index that have no points in memory. The caller has made
     /// sure that they have none on disk. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
-        let storing: HashSet<_> = self.storing.iter().copied().collect();
+        let storing: HashSet<_> = self.storing_mut().iter().copied().collect();
         let mut removed = 0;
         for key in series {
             let Some(id) = self.index.id(key) else {
@@ -583,7 +591,8 @@ impl Segment {
     }
 
     /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`
-    /// of them are needed, and others can be left out. Returns the size of the copy.
+    /// values are needed, and older points can be left out. Notes that the series ended don't count as values, since
+    /// queries leave them out. Returns the size of the copy.
     pub fn copy_last(
         &mut self,
         from: &Self,
@@ -593,14 +602,15 @@ impl Segment {
         last: usize,
     ) -> usize {
         let (timestamps, values) = from.in_order(id, start, end);
-        let skipped = timestamps.len().saturating_sub(last);
+        let skipped = timestamps.len() - newest_needed(values.iter().rev(), last);
         let late = from.late(id, start, end);
+        let late_needed = newest_needed(late.clone().rev().map(|(_, value)| value), last);
         let copy = Buffer {
             timestamps: timestamps[skipped..].to_vec(),
             values: values[skipped..].to_vec(),
             late: late
                 .rev()
-                .take(last)
+                .take(late_needed)
                 .map(|(&time, &value)| (time, value))
                 .collect(),
         };
@@ -642,6 +652,20 @@ impl Segment {
             buffer.bytes() + self.table_bytes() / self.series.len()
         })
     }
+}
+
+/// Returns how many values, from the newest, hold the newest `last` ones that are more than a note that the series
+/// ended.
+fn newest_needed<'a>(newest_first: impl Iterator<Item = &'a f64>, last: usize) -> usize {
+    let (mut needed, mut found) = (0, 0);
+    for &value in newest_first {
+        if found == last {
+            break;
+        }
+        needed += 1;
+        found += usize::from(!is_stale_marker(value));
+    }
+    needed
 }
 
 /// The points of one series in a segment, stored as separate columns.
@@ -718,10 +742,10 @@ pub fn merge(points: &mut Vec<Point>) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nova_types::{Point, SeriesId};
+    use nova_types::{Point, STALE_MARKER, SeriesId};
     use proptest::prelude::*;
 
-    use super::{Memory, MemoryLimits, merge};
+    use super::{Memory, MemoryLimits, Segment, merge};
 
     fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
         memory.insert([(id, Point::new(timestamp, value))]);
@@ -738,6 +762,37 @@ mod tests {
         memory.active().read(id, start, end, &mut points);
         merge(&mut points);
         points
+    }
+
+    /// `LAST` leaves out the notes that a series ended, so the copy for it needs as many values without them.
+    #[test]
+    fn a_copy_for_the_last_values_goes_past_notes_that_a_series_ended() {
+        const END: f64 = f64::from_bits(STALE_MARKER);
+        let mut memory = Memory::new(MemoryLimits::default());
+        let id = SeriesId(1);
+        for (time, value) in [(10, 1.0), (11, 2.0), (12, END), (13, END), (14, 3.0)] {
+            insert(&mut memory, id, time, value);
+        }
+        // These came late.
+        for (time, value) in [(5, 4.0), (6, 5.0), (8, END), (9, END)] {
+            insert(&mut memory, id, time, value);
+        }
+        let copied = |last| {
+            let mut copy = Segment::default();
+            copy.copy_last(memory.active(), id, 0, 99, last);
+            let mut points = Vec::new();
+            copy.read(id, 0, 99, &mut points);
+            // Late points come after the others.
+            let mut times: Vec<_> = points.into_iter().map(|point| point.timestamp).collect();
+            times.sort_unstable();
+            times
+        };
+        assert_eq!(copied(0), []);
+        // Each part keeps enough by itself, since either can hold the newest values.
+        assert_eq!(copied(1), [6, 8, 9, 14]);
+        assert_eq!(copied(2), [5, 6, 8, 9, 11, 12, 13, 14]);
+        assert_eq!(copied(3), [5, 6, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(copied(usize::MAX), [5, 6, 8, 9, 10, 11, 12, 13, 14]);
     }
 
     fn timestamp() -> impl Strategy<Value = i64> {

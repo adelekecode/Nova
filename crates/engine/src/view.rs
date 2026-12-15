@@ -254,11 +254,12 @@ impl<'a> Source for Reader<'a> {
                     statistics: Some(Statistics {
                         min: stats.min,
                         max: stats.max,
-                        // Segments of version 1 have neither, so their blocks are read. The sum leaves
-                        // out stale markers, but to a query they are values like any other NaN.
-                        sum: stats.sum.filter(|_| stats.markers == Some(0)),
+                        // Version 1 of the format has none of the following, so a query that needs them reads
+                        // the block.
+                        sum: stats.sum,
                         first_value: None,
                         last_value: stats.last,
+                        ends: stats.markers.map(u64::from),
                     }),
                 }
             }));

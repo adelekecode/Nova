@@ -204,6 +204,9 @@ fn select<S: Source>(
         while points.len() < limit
             && let Some(piece) = merge.next(budget)?
         {
+            if piece.is_end() {
+                continue;
+            }
             budget.return_point()?;
             budget.hold_memory(POINT_BYTES)?;
             points.push(match piece {
@@ -270,6 +273,9 @@ fn aggregate<S: Source>(
                 add_row(rows, bucket.start, &summary, budget)?;
             }
             let Some(piece) = piece else { break };
+            if piece.is_end() {
+                continue;
+            }
             let (_, partial) = current.get_or_insert_with(|| {
                 let timestamp = piece.first_timestamp();
                 let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());

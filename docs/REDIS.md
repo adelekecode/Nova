@@ -27,8 +27,8 @@ There are guides for [Python](../clients/python/README.md), [TypeScript](../clie
 Other clients should work too if they support version 2 or 3 of the protocol. Please report one that doesn't.
 
 If the server [has a password](OPERATIONS.md#passwords), set it in your client as you would for Redis. The user is
-`default`, or left out. Connections to `tls_listen` are [encrypted](OPERATIONS.md#encryption), for which the usual
-clients have a setting. On other addresses, they aren't.
+`default`, or left out, unless the server has [others](OPERATIONS.md#users). Connections to `tls_listen` are
+[encrypted](OPERATIONS.md#encryption), for which the usual clients have a setting. On other addresses, they aren't.
 
 ## Commands
 

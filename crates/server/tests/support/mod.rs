@@ -73,6 +73,10 @@ impl ServerProcess {
     }
 
     /// Waits until the server accepts connections and returns its address.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
     pub fn wait_until_ready(&mut self) -> SocketAddr {
         self.wait_for_address("Nova is ready", "address=")
     }
@@ -94,6 +98,16 @@ impl ServerProcess {
     )]
     pub fn wait_for_http_address(&mut self) -> SocketAddr {
         self.wait_for_address("Nova accepts requests over HTTP", "http_address=")
+    }
+
+    /// Waits until the server accepts encrypted connections and returns the address for them. This comes before
+    /// [`ServerProcess::wait_until_ready`].
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn wait_for_tls_address(&mut self) -> SocketAddr {
+        self.wait_for_address("Nova accepts encrypted connections", "tls_address=")
     }
 
     fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {

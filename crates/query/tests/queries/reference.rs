@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use nova_query::{Aggregation, Function, Operation, Query, SeriesResult};
-use nova_types::{LabelSet, Point, SeriesKey};
+use nova_types::{LabelSet, Point, STALE_MARKER, SeriesKey};
 
 use crate::support::TestSeries;
 
@@ -21,6 +21,8 @@ pub fn run(query: &Query, series: &[TestSeries]) -> Vec<SeriesResult> {
                 }
             }
         }
+        // These only say that the series ended.
+        points.retain(|_, value| value.to_bits() != STALE_MARKER);
         selected.insert(key.clone(), points.into_iter().collect());
     }
 

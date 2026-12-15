@@ -112,19 +112,21 @@ password_file = "/etc/nova/password"
 # Only if clients write or query over HTTP:
 # http_listen = "0.0.0.0:7480"
 # http_tls = true
-# Only for monitoring, which has no password:
-# status_listen = "127.0.0.1:7423"
+# Only for monitoring:
+# status_listen = "0.0.0.0:7423"
+# status_tls = true
 ```
 
 1. **Make a password** with `nova-server password`, as [below](#passwords). Without one, Nova refuses to listen on an
-   address that other machines can reach.
+   address that other machines can reach. Better still, give each program a [user](#users) with only the rights that it
+   needs.
 2. **Get a certificate.** If the server has a name on the internet, get one from an issuer such as Let's Encrypt. Clients
    then trust it without a file: `nova-cli --address nova.example:7425 --tls`. Otherwise, [make one](#encryption) and
    give its file to each client.
 3. **Choose the addresses.** Only `tls_listen` should be reachable from other machines. Keep `listen` on `127.0.0.1`, or
    set it to `off`. A plain connection to it sends the password as it is, so anyone on the way can read it. Over HTTP,
-   set `http_tls = true`. Keep `status_listen` on `127.0.0.1` or a network that you trust, as everyone who reaches it
-   can see the metrics.
+   set `http_tls = true`, and for the [status address](#monitoring) `status_tls = true`. From other machines, it then
+   needs a user with the right to read for `/metrics` and `/status`.
 4. **Check the firewall.** Open only the port of `tls_listen`, and of `http_listen` if you use it. With Docker, write the
    address of a port that should stay private, as in `127.0.0.1:7422:7422`, because Docker opens ports past firewalls
    such as `ufw`.
@@ -142,25 +144,68 @@ with it:
 cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
-With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The server reads it once,
-so changing it needs a restart. The data doesn't depend on it, so a lost password can simply be replaced.
+With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The data doesn't depend on it,
+so a lost password can simply be replaced, also [while the server runs](#changes-without-a-restart).
 
 | Setting | Environment | |
 | --- | --- | --- |
 | `password_file` | `NOVA_PASSWORD_FILE` | **Recommended.** The file with the password |
 | | `NOVA_PASSWORD` | The password itself. `docker inspect` and some crash reports show it |
+| `users_file` | `NOVA_USERS_FILE` | A file with [several users](#users), each with a password and rights of their own |
 | `allow_without_password` | `NOVA_ALLOW_WITHOUT_PASSWORD` | `true` lets everyone who can connect read and change all data |
 
 There is no option for the password itself, because other users of the machine could see it. The configuration
 file can't contain it either.
 
-- If there is a password, **it is needed on every address**, also on 127.0.0.1.
+- If there is a password or a user, **everyone has to log in on every address**, also on 127.0.0.1.
 - Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client, and over HTTP
   [with each request](HTTP.md#passwords).
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
   clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
 - A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+
+### Users
+
+With `password_file` or `NOVA_PASSWORD`, there is one user, `default`, who may do everything. If several programs use
+Nova, give each a user of its own that can only do what it needs. Then a stolen password of a sensor can't delete
+anything, and you can replace one without touching the others:
+
+```bash
+(umask 077; cargo run --release -p nova-server -- password --user sensors --rights write >> nova-users.toml)
+(umask 077; cargo run --release -p nova-server -- password --user grafana --rights read >> nova-users.toml)
+cargo run --release -p nova-server -- --users-file nova-users.toml
+```
+
+Each command makes a password and prints it in a comment, with what the server needs to know:
+
+```toml
+# The password of this user is shown only now:
+# 3f1c...
+# Add the rest to the file in users_file. A running server uses it after 20 seconds.
+[users.sensors]
+rights = ["write"]
+password_sha256 = ["9d2e..."]
+```
+
+Give the password to the program, and **then delete the comments from the file**. The hash is enough for the server, and
+nobody can find the password with it.
+
+| Right | Allows |
+| --- | --- |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, and the commands of Redis that read |
+| `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
+| `admin` | `DELETE`, `RETENTION SET`, and `RETENTION REMOVE` |
+
+- **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
+  in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
+- **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
+  points that exist, and find out with `TS.CREATE` whether a series exists.
+- **Only use passwords that `nova-server password` made.** The hash of one that people can remember is guessed quickly.
+- A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
+  programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.
+- A file can have 1,000 users. Their names have 1 to 64 letters, digits, `_`, `-`, or `.`.
+- With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
 trust, or [encrypt the connections](#encryption).
@@ -186,7 +231,8 @@ password_file = "/etc/nova/password"
 
 - **On `tls_listen`, every connection is encrypted.** Nova's own protocol and that of Redis work as they do without.
 - **On `listen`, none is.** Set it to `off` if there should only be encrypted ones.
-- [HTTP](HTTP.md) is encrypted with `http_tls = true`, for which the same certificate is used.
+- [HTTP](HTTP.md) is encrypted with `http_tls = true`, and the [status address](#monitoring) with `status_tls = true`. Both
+  use the same certificate.
 - Encryption doesn't replace the password. It hides what is sent, but doesn't say who sends it.
 
 **Where the certificate comes from.** If the server has a name on the internet, programs such as Certbot get one for
@@ -202,9 +248,8 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 `redis-cli --tls --cacert cert.pem -h nova.example -p 7425`. Keep `key.pem` on the server, and only let its user read it.
 
 - Nova uses TLS 1.3 and 1.2, with what the library `rustls` regards as safe. There are no settings for that.
-- The server reads the files once, so **a new certificate needs a restart.** At the start, it warns if the certificate
-  has expired or will in the next 14 days. `/status` and the metric `nova_certificate_expiry_timestamp_seconds` show
-  until when it is valid.
+- The server warns if the certificate has expired or will in the next 14 days. `/status` and the metric
+  `nova_certificate_expiry_timestamp_seconds` show until when it is valid.
 - A client has 10 seconds to agree on the encryption and to log in.
 - A client that doesn't encrypt its connection to `tls_listen` gets the error `TLS_NEEDED`. If a connection can't be
   encrypted for another reason, the log says why, at most once a minute, and `nova_errors_total` counts it with the code
@@ -212,6 +257,18 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 
 Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
 `--no-default-features --features http`.
+
+## Changes without a restart
+
+The server looks every 10 seconds at the files in `password_file`, `users_file`, `tls_cert_file`, and `tls_key_file`. If
+one changed and is still the same at the next look, it is used, so after 20 seconds at most. The log says so.
+
+- **A connection is closed if its user was removed or the password that it logged in with isn't valid anymore.** Changed
+  rights apply from the next command on.
+- A new certificate is used for new connections.
+- **If something can't be used, everything stays as it was,** such as when a file is missing or the key doesn't belong to
+  the certificate. The log and `/status` say why, and `nova_failing{task="reload"}` is 1.
+- Only a restart can add the first password or remove the last one. `NOVA_PASSWORD` and all other settings also need one.
 
 ## Monitoring
 
@@ -228,6 +285,22 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
 | `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
+
+If Nova has a password and other machines can reach this address, `/metrics` and `/status` need a login with the right
+`read`. Give Prometheus a [user of its own](#users):
+
+```yaml
+scrape_configs:
+  - job_name: nova
+    static_configs:
+      - targets: ["nova.example:7423"]
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/nova-password
+```
+
+`/health` and `/ready` stay open for load balancers. With `status_tls = true`, every request has to use `https://`. With
+`status_allow_without_password = true`, no login is needed, for example if only Prometheus can reach the address.
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
@@ -409,15 +482,18 @@ the directory, or write `./~/` to use it.
 | --- | --- | --- | --- |
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
-| `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
+| `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. If there is a password and other machines can reach it, the last two need a user with the right to read |
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
+| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, and admin only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
 | `tls_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a certificate |
 | `tls_cert_file` | not set | a path | File with the certificate of this server and those that it was issued with, as PEM |
 | `tls_key_file` | not set | a path | File with the key that belongs to the certificate, as PEM without a passphrase |
 | `http_tls` | `false` | true or false | Only accept encrypted connections on the address in http_listen, with the same certificate |
+| `status_tls` | `false` | true or false | Only accept encrypted connections on the address in status_listen, with the same certificate |
+| `status_allow_without_password` | `false` | true or false | Let everyone who can connect to the address in status_listen read /metrics and /status, although there is a password |
 | `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |

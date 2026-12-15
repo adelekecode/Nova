@@ -17,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
 nova-wal = { workspace = true, features = ["watch-sync"] }
 proptest.workspace = true
 tempfile.workspace = true
