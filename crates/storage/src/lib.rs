@@ -8,6 +8,7 @@
 mod backup;
 mod backup_check;
 mod backup_writer;
+pub mod damaged;
 mod deletions;
 mod descriptions;
 mod error;
