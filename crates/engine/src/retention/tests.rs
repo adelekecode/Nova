@@ -20,7 +20,7 @@ use crate::{
     Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
-        tests::{damage_block, hook, limits},
+        tests::{damage_block, hook, limits, write_both},
     },
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
@@ -649,7 +649,7 @@ fn rules_survive_a_restart() {
     let path = directory.path().join("RULES");
     let mut bytes = fs::read(&path).unwrap();
     bytes[20] ^= 1;
-    fs::write(&path, bytes).unwrap();
+    write_both(&path, &bytes);
     let error = Engine::open(directory.path()).err().unwrap();
     assert_eq!(error.code(), "CORRUPT");
 }

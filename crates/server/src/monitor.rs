@@ -575,6 +575,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.log_sync_failures.get(),
     );
     text.counter(
+        "nova_copies_healed",
+        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
+        metrics.copies_healed.get(),
+    );
+    text.counter(
         "nova_memory_wait_seconds",
         "Time that writes waited for points to move from memory to disk.",
         metrics.memory_wait.total().as_secs_f64(),

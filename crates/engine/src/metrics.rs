@@ -24,6 +24,8 @@ pub struct EngineMetrics {
     pub log_sync_seconds: Durations,
     /// Failed attempts to synchronize writes that were acknowledged before.
     pub log_sync_failures: Counter,
+    /// Copies of small files, such as the manifest, that were missing, damaged, or older at a start.
+    pub copies_healed: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time that each segment in memory waited until writing it to disk started. If that failed, the time

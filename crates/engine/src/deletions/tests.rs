@@ -29,7 +29,7 @@ use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{
         Stage,
-        tests::{copy_at_one_moment, damage_block},
+        tests::{copy_at_one_moment, damage_block, remove_both, write_both},
     },
     logs, repair_logs,
     retention::tests::{
@@ -1324,14 +1324,14 @@ fn a_database_is_not_opened_without_its_deletions() {
     let open = || Engine::open_with_options(directory.path(), EngineOptions::default());
     let path = directory.path().join("DELETIONS");
     let intact = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
+    remove_both(&path);
     let error = open().err().unwrap();
     assert_eq!(error.code(), "MISSING_DELETIONS");
     assert!(error.to_string().contains("DELETIONS"), "{error}");
     let mut damaged = intact.clone();
     // The second deletion can be finished already, and the file is short then.
     *damaged.last_mut().unwrap() ^= 1;
-    fs::write(&path, damaged).unwrap();
+    write_both(&path, &damaged);
     assert_eq!(open().err().unwrap().code(), "CORRUPT");
     fs::write(&path, intact).unwrap();
     drop(open().unwrap());
