@@ -80,7 +80,7 @@ impl Drop for UnpublishedFile {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
     name.into()
@@ -108,7 +108,7 @@ pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
 }
 
 /// Durably copies a file. The copy has its name only once it is complete.
-fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     // Opened first, so that nothing is created if this fails.
     let mut input = File::open(from).map_err(|error| StorageError::io(from, error))?;
     let mut output = UnpublishedFile::create(to.to_owned())?;

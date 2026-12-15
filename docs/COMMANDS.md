@@ -71,6 +71,20 @@ timestamps and values, all separated by spaces:
 SERIES 2 cpu.usage{region="accra"} 1 0 5 cpu.usage{region="lagos"} 2 0 20 60000 21.5
 ```
 
+If points that the answer needs can't be [read](OPERATIONS.md#repairing-damaged-segments), it comes without them, and
+`INCOMPLETE <count>` follows, with the key of each series, the first and the last time in which points are missing, and
+how many at most, or `-` if that isn't known. It lists at most 100 of them:
+
+```text
+SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
+```
+
+A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
+`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
+error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
+points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
+them, rather than answer a sum that is too small.
+
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
 at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
@@ -335,8 +349,8 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
-allows up to 1,024 active TCP connections, and clients are closed if they don't accept any of a pending
+frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
+allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
 all connections are in use and another client needs one.
 
@@ -345,11 +359,6 @@ values for one label name. All series together can also take at most three quart
 counts twice, because files need an index of them too. A write that would create a series beyond that is refused,
 while existing series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
-
-One client address can create 100,000 series at once, and then 1,000 per second (`max_new_series_per_second`).
-Writes that create more wait, and nothing is refused. Writes to existing series don't wait, unless they follow one
-that does on the same connection. All clients behind one proxy count as one address. Set it to 0 for a large import.
-Nearly all series count once. Those with long labels count once for each 4 KiB of memory that they take.
 
 New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
 an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
@@ -380,8 +389,8 @@ timestamp order regardless of the order they were written or replayed from the W
 
 `BATCH` validates every point before execution, persists the batch in one checksummed WAL frame,
 and makes the points visible only after that frame is stored. Duplicate `(series, timestamp)` pairs
-inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
-each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
+inside a batch use the last value in command order. A batch must fit in one 32 KiB frame, where
+each point takes 18 bytes plus its metric name and labels: about 1,200 points with 9-character names.
 That is usually reached long before the limit on requests.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
@@ -418,7 +427,7 @@ identifier that a client can match on without parsing the human-readable message
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
-| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
+| `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
@@ -434,7 +443,8 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
-| `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
+| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair |
+| `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
 | `IO` | A durable-storage I/O operation failed |
 
 ## Command-line client

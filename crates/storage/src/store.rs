@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     io::ErrorKind,
+    mem,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -14,7 +15,9 @@ use nova_wal::sync;
 use crate::{
     RollupProgress, Segment, SegmentMerge, SegmentWriter, StorageError,
     files::TEMPORARY_SUFFIX,
+    index_copy,
     manifest::{Manifest, RequiredFiles},
+    segment::is_damage,
 };
 
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -30,7 +33,11 @@ pub struct SegmentStore {
     directory: PathBuf,
     manifest: Manifest,
     segments: Vec<Arc<Segment>>,
+    /// Live segments that can't be read. They keep their place in the manifest.
+    unusable: Vec<UnusableSegment>,
     orphans: Vec<PathBuf>,
+    /// Live segments whose index had no copy when the store was opened.
+    without_copy: Vec<u64>,
     next_number: u64,
     /// What the next manifest needs, besides what this one does.
     required_next: RequiredFiles,
@@ -49,8 +56,14 @@ impl SegmentStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the manifest is damaged, or is missing although there are segments, or
-    /// if any live segment is missing, unreadable, or has a damaged index.
+    /// A live segment that is missing, or whose index is damaged in the file and in its copy, or that the disk can't
+    /// read, doesn't stop this. [`SegmentStore::unusable`] lists it, and it keeps its place in the manifest, so that
+    /// it can be used again if a later start can read it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged, or is missing although there are segments, or if a live segment
+    /// has a newer version or can't be opened for another reason than damage, such as missing rights.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
         Self::open_sharing(directory, Arc::new)
     }
@@ -89,11 +102,27 @@ impl SegmentStore {
             }
         };
 
-        let segments = manifest
-            .segments
-            .iter()
-            .map(|&number| open_live(segment_path(&directory, number), &mut share))
-            .collect::<Result<_, _>>()?;
+        let mut segments = Vec::new();
+        let mut unusable = Vec::new();
+        for &number in &manifest.segments {
+            let path = segment_path(&directory, number);
+            match open_live(path.clone(), &mut share) {
+                Ok(segment) => segments.push(segment),
+                Err(error)
+                    if is_damage(&error) || matches!(error, StorageError::MissingSegment(_)) =>
+                {
+                    let index = Segment::open_index_copy(path.clone(), &mut share).ok();
+                    let index = index.map(Arc::new);
+                    unusable.push(UnusableSegment {
+                        number,
+                        path,
+                        error,
+                        index,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let next_number = manifest
             .segments
             .iter()
@@ -110,12 +139,25 @@ impl SegmentStore {
             .map(|file| file.path.clone())
             .collect();
         orphans.sort_unstable();
+        let copies: HashSet<_> = files
+            .iter()
+            .filter(|file| file.is_copy && !file.temporary)
+            .map(|file| file.number)
+            .collect();
+        let without_copy = manifest
+            .segments
+            .iter()
+            .filter(|number| !copies.contains(number))
+            .copied()
+            .collect();
         Ok(Self {
             directory,
             rollups: manifest.rollups.clone(),
             manifest,
             segments,
+            unusable,
             orphans,
+            without_copy,
             next_number,
             required_next: RequiredFiles::default(),
             is_uncertain: false,
@@ -142,17 +184,85 @@ impl SegmentStore {
         Ok(manifest.map_or_else(RequiredFiles::default, |manifest| manifest.required))
     }
 
-    /// Returns the live segments. Where they hold a point for the same series and timestamp, the
+    /// Returns the live segments that can be read. Where they hold a point for the same series and timestamp, the
     /// later segment wins.
     #[must_use]
     pub fn segments(&self) -> &[Arc<Segment>] {
         &self.segments
     }
 
-    /// Returns the numbers of the live segments, in the same order. The names of their files have them.
+    /// Returns the numbers of the live segments that can be read, in the same order. The names of their files have
+    /// them.
     #[must_use]
-    pub fn numbers(&self) -> &[u64] {
-        &self.manifest.segments
+    pub fn numbers(&self) -> Vec<u64> {
+        let usable = self.manifest.segments.iter();
+        usable
+            .filter(|number| {
+                !self
+                    .unusable
+                    .iter()
+                    .any(|segment| segment.number == **number)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Returns the live segments that can't be read, oldest first.
+    #[must_use]
+    pub fn unusable(&self) -> &[UnusableSegment] {
+        &self.unusable
+    }
+
+    /// Tries again to open the live segments that couldn't be read. Returns those that can be read now. They take
+    /// their places among [`SegmentStore::segments`], and keep what [`Segment::uses_index_copy`] says.
+    pub fn retry_unusable(
+        &mut self,
+        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Vec<Arc<Segment>> {
+        let mut opened = Vec::new();
+        let mut position = 0;
+        let mut unusable = Vec::new();
+        for &number in &self.manifest.segments {
+            let Some(index) = self
+                .unusable
+                .iter()
+                .position(|segment| segment.number == number)
+            else {
+                position += 1;
+                continue;
+            };
+            let mut segment = self.unusable.swap_remove(index);
+            match open_live(segment.path.clone(), &mut share) {
+                Ok(live) => {
+                    self.segments.insert(position, Arc::clone(&live));
+                    opened.push(live);
+                    position += 1;
+                }
+                Err(error) => {
+                    segment.error = error;
+                    unusable.push(segment);
+                }
+            }
+        }
+        self.unusable = unusable;
+        opened
+    }
+
+    /// Returns how many of [`SegmentStore::segments`] are older than the newest segment that can't be read. A merge of
+    /// those could change which of two values of a point is newer once it can be read again.
+    #[must_use]
+    pub fn older_than_unusable(&self) -> usize {
+        let is_unusable = |number: &u64| {
+            self.unusable
+                .iter()
+                .any(|segment| segment.number == *number)
+        };
+        let live = &self.manifest.segments;
+        let newest = live.iter().rposition(is_unusable).unwrap_or(0);
+        live[..newest]
+            .iter()
+            .filter(|number| !is_unusable(number))
+            .count()
     }
 
     /// Returns the number of the first log that has to be replayed. Everything in the logs before
@@ -306,9 +416,20 @@ impl SegmentStore {
                 ));
             }
         }
-        live.splice(range.clone(), [number]);
+        live.splice(range, [number]);
+        // Where they are among the segments that can be read. They follow each other there too.
+        let first = self
+            .segments
+            .iter()
+            .position(|segment| Arc::ptr_eq(segment, &replaced[0]));
+        let first = first.ok_or(StorageError::InvalidInput(
+            "the replaced segments are not live",
+        ))?;
         self.store_manifest(self.manifest.first_log, live, rollups)?;
-        for segment in self.segments.splice(range, [Arc::clone(merged)]) {
+        for segment in self
+            .segments
+            .splice(first..first + numbers.len(), [Arc::clone(merged)])
+        {
             segment.remove_when_unused();
         }
         self.adopt(std::slice::from_ref(merged));
@@ -375,6 +496,43 @@ impl SegmentStore {
     #[must_use]
     pub fn rollups(&self) -> &[RollupProgress] {
         &self.rollups
+    }
+
+    /// Returns how far each rollup is among the segments that can be read, as [`SegmentStore::numbers`] lists them.
+    /// [`RollupProgress::done_segments`] then only counts those of them that it is done with.
+    #[must_use]
+    pub fn readable_rollups(&self) -> Vec<RollupProgress> {
+        let mut rollups = self.rollups.clone();
+        for rollup in &mut rollups {
+            rollup.done_segments = self.readable_before(rollup.done_segments) as u64;
+        }
+        rollups
+    }
+
+    /// Returns how many of the first `position` live segments can be read. Those that can't keep their places among
+    /// the live segments, and [`RollupProgress::done_segments`] counts them too.
+    #[must_use]
+    pub fn readable_before(&self, position: u64) -> usize {
+        let live = self.manifest.segments.iter().zip(0..position);
+        live.filter(|(number, _)| !self.is_unusable(**number))
+            .count()
+    }
+
+    /// Returns the segments that can be read and follow the first `position` live segments, up to the first that can't
+    /// be read. A rollup that is done with `position` segments can only be done with these next.
+    #[must_use]
+    pub fn readable_after(&self, position: u64) -> &[Arc<Segment>] {
+        let start = self.readable_before(position);
+        let skipped = usize::try_from(position).unwrap_or(usize::MAX);
+        let next = self.manifest.segments.iter().skip(skipped);
+        let len = next
+            .take_while(|number| !self.is_unusable(**number))
+            .count();
+        self.segments.get(start..start + len).unwrap_or_default()
+    }
+
+    fn is_unusable(&self, number: u64) -> bool {
+        self.unusable.iter().any(|segment| segment.number == number)
     }
 
     /// Adds a rollup that isn't done with any segment. The manifest gets it with the next change, so its rule must be
@@ -506,10 +664,13 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// Protects segments that became live from [`SegmentStore::remove_orphans`].
+    /// Protects segments that became live, and the copies of their indexes, from [`SegmentStore::remove_orphans`].
     fn adopt(&mut self, segments: &[Arc<Segment>]) {
+        let is_of = |segment: &Arc<Segment>, orphan: &PathBuf| {
+            segment.path() == orphan || index_copy::copy_path(segment.path()) == *orphan
+        };
         self.orphans
-            .retain(|orphan| !segments.iter().any(|segment| segment.path() == orphan));
+            .retain(|orphan| !segments.iter().any(|segment| is_of(segment, orphan)));
     }
 
     /// Returns the segment files that were not live when the store was opened, complete or not.
@@ -519,6 +680,18 @@ impl SegmentStore {
     #[must_use]
     pub fn orphans(&self) -> &[PathBuf] {
         &self.orphans
+    }
+
+    /// Returns the live segments whose index has no copy, and forgets them. An older version can have written
+    /// them, or the copy was lost. [`Segment::write_index_copy`] writes it.
+    pub fn take_without_index_copy(&mut self) -> Vec<Arc<Segment>> {
+        let numbers: HashSet<_> = mem::take(&mut self.without_copy).into_iter().collect();
+        let live = self.segments.iter();
+        live.filter(|segment| {
+            segment_number(segment).is_some_and(|number| numbers.contains(&number))
+        })
+        .cloned()
+        .collect()
     }
 
     /// Deletes the files listed by [`SegmentStore::orphans`].
@@ -561,10 +734,25 @@ pub fn segment_number(segment: &Segment) -> Option<u64> {
 }
 
 /// A file named like a segment, whether or not it is live.
+/// A live segment that can't be read.
+#[derive(Debug)]
+pub struct UnusableSegment {
+    /// Its number in the manifest.
+    pub number: u64,
+    /// Where its file is, or was.
+    pub path: PathBuf,
+    /// Why it can't be read.
+    pub error: StorageError,
+    /// What the copy of its index says it has, if that can be read. Only its index can be used, not its points.
+    pub index: Option<Arc<Segment>>,
+}
+
 struct ListedFile {
     path: PathBuf,
     number: u64,
     temporary: bool,
+    /// Whether it is the copy of a segment's index.
+    is_copy: bool,
 }
 
 /// Lists segment files by name. Other files are left alone.
@@ -576,12 +764,20 @@ fn list_segment_files(directory: &Path) -> Result<Vec<ListedFile>, StorageError>
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let complete = name.strip_suffix(TEMPORARY_SUFFIX);
-        let number = parse_segment_name(complete.unwrap_or(name));
-        if let Some(number) = number {
+        let name = complete.unwrap_or(name);
+        let copy = Path::new(name).with_extension(SEGMENT_SUFFIX.trim_start_matches('.'));
+        let is_copy = Path::new(name).extension() == Some(index_copy::EXTENSION.as_ref());
+        let copy = copy
+            .to_str()
+            .filter(|_| is_copy)
+            .and_then(parse_segment_name);
+        let number = parse_segment_name(name);
+        if let Some(number) = number.or(copy) {
             files.push(ListedFile {
                 path: entry.path(),
                 number,
                 temporary: complete.is_some(),
+                is_copy: copy.is_some(),
             });
         }
     }

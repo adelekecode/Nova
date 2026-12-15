@@ -2,19 +2,18 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    io,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use nova_query::Cancellation;
-use nova_storage::Segment;
+use nova_storage::{Segment, WalError};
 use nova_types::{Selector, SeriesKey};
 use tracing::{debug, warn};
 
 use super::{RollupRule, SERIES_PER_LOCK, round::Halt, round::Round};
-use crate::{Shared, checkpoint::Stage, deletions::Deletion};
+use crate::{EngineError, Shared, checkpoint::Stage, deletions::Deletion};
 
 /// How often to look whether there is something to do, if there are rollups.
 const PERIOD: Duration = if cfg!(test) {
@@ -152,7 +151,9 @@ pub struct Roller {
 }
 
 impl Roller {
-    pub fn start(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
+    /// Makes sure that the store knows every rollup, and starts to calculate them.
+    pub fn start(shared: Arc<Shared>) -> Result<JoinHandle<()>, EngineError> {
+        shared.add_rollups_to_store()?;
         let roller = Self {
             shared,
             work: HashMap::new(),
@@ -161,6 +162,7 @@ impl Roller {
         thread::Builder::new()
             .name("nova-rollup".into())
             .spawn(move || roller.run())
+            .map_err(|error| WalError::from(error).into())
     }
 
     fn run(mut self) {
@@ -439,10 +441,11 @@ impl Shared {
         } else {
             live.last().and_then(|last| notes.closed(last))
         };
-        let left = live.iter().zip(0..);
-        let left = left.filter(|(_, position)| *position >= progress.done_segments);
-        let mut segments: Vec<_> = left
-            .map(|(segment, _)| LeftSegment {
+        // Live segments that can't be read count among those that it is done with, but they aren't in `live`.
+        let done = store.readable_before(progress.done_segments);
+        let mut segments: Vec<_> = live[done..]
+            .iter()
+            .map(|segment| LeftSegment {
                 closed: notes.closed(segment),
                 is_covered: notes.is_covered(segment, rule.number),
                 is_in_merge: notes.is_in_merge(segment),
@@ -494,8 +497,8 @@ impl Shared {
         let covered = |files: &crate::deletions::Files| {
             let mut progress = files.store.rollups().iter();
             let done = progress.find(|progress| progress.number == number)?;
-            let done = usize::try_from(done.done_segments).ok()?;
-            let next = files.store.segments().get(done..)?.iter();
+            // It can't be done with a segment that can't be read, nor with any after it.
+            let next = files.store.readable_after(done.done_segments).iter();
             let next = next.take_while(|segment| {
                 files.notes.is_covered(segment, number) && !files.notes.is_in_merge(segment)
             });

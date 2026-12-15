@@ -134,8 +134,6 @@ Nova counts on its own side, on the [status address](OPERATIONS.md#monitoring):
 - **Version 2.0 of remote write** isn't supported. If `protobuf_message` is set in `remote_write`, remove it.
 - **Large requests.** Nova takes up to 4 MiB, after expanding. Prometheus drops what is refused with `413`, so lower
   `max_samples_per_send` in `queue_config`, or raise `http_max_body_bytes`.
-- **Many new series.** One address can create 100,000 at once, and then 1,000 per second. Prometheus waits and tries
-  again, so the first minutes can take longer. `max_new_series_per_second` changes the limit.
 
 | Status | Meaning | Prometheus |
 | --- | --- | --- |

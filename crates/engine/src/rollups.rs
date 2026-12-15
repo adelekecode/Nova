@@ -423,10 +423,9 @@ impl Engine {
             let progress = progress.find(|progress| progress.number == rule.number);
             let progress = progress.copied();
             let progress = progress.unwrap_or_else(|| RollupProgress::new(rule.number));
-            let segments = store.segments().iter().zip(0..);
-            let waiting = segments.filter(|(segment, position)| {
-                *position >= progress.done_segments && !notes.is_covered(segment, rule.number)
-            });
+            let done = store.readable_before(progress.done_segments);
+            let segments = store.segments()[done..].iter();
+            let waiting = segments.filter(|segment| !notes.is_covered(segment, rule.number));
             let is_set = |time: &i64| *time > i64::MIN;
             RollupStatus {
                 rollup: rule.rollup.clone(),

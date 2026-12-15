@@ -1,0 +1,324 @@
+//! A write that a connection commits itself, with [`Engine::try_commit`].
+
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use nova_types::{Point, SeriesKey};
+use tempfile::tempdir;
+
+use crate::{
+    DirectCommit, Durability, Engine, EngineOptions, Hook, MAX_LOG_BYTES, PreparedWrite,
+    checkpoint::tests::limits,
+    disk::tests::{FakeDisk, LIMITS},
+    logs,
+};
+
+/// The background thread synchronizes every half of this, so it does nothing during a test.
+const MAX_UNSYNCED: Duration = Duration::from_secs(60);
+
+fn open(
+    directory: &Path,
+    durability: Durability,
+    segment_points: usize,
+    disk: &FakeDisk,
+) -> Engine {
+    let options = EngineOptions {
+        limits: limits(segment_points),
+        durability,
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    Engine::open_with_hook(directory, options, hook).unwrap()
+}
+
+fn series() -> SeriesKey {
+    "cpu".parse().unwrap()
+}
+
+fn write(timestamp: i64, value: f64) -> PreparedWrite {
+    PreparedWrite::point(series(), Point::new(timestamp, value)).unwrap()
+}
+
+/// Commits through the writer's path.
+fn commit(engine: &Engine, timestamp: i64, value: f64) {
+    let results = engine.commit_group(vec![write(timestamp, value)]).unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+fn points(engine: &Engine) -> Vec<(i64, f64)> {
+    let points = engine.range(&series(), i64::MIN, i64::MAX).unwrap();
+    points
+        .iter()
+        .map(|point| (point.timestamp, point.value))
+        .collect()
+}
+
+/// What a write changes.
+#[derive(Debug, PartialEq)]
+struct State {
+    log: u64,
+    bytes: u64,
+    file: u64,
+    points: Vec<(i64, f64)>,
+    is_unsynced: bool,
+    written: u64,
+}
+
+fn state(engine: &Engine) -> State {
+    let shared = &engine.shared;
+    let log = shared.lock_log();
+    let path = logs::path(&shared.directory, log.number);
+    State {
+        log: log.number,
+        bytes: log.bytes,
+        file: fs::metadata(path).unwrap().len(),
+        points: points(engine),
+        is_unsynced: shared.unsynced_for() > Duration::ZERO,
+        written: shared.metrics.points_written.get(),
+    }
+}
+
+fn committed(commit: Result<DirectCommit, PreparedWrite>) -> DirectCommit {
+    let commit = commit.unwrap_or_else(|write| panic!("given back: {write:?}"));
+    commit.result.as_ref().unwrap();
+    commit
+}
+
+#[test]
+fn a_lone_write_to_a_series_that_exists_is_committed_at_once() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    commit(&engine, 100, 1.0);
+    let before = state(&engine);
+    let commit = committed(engine.try_commit(write(200, 2.0)));
+    assert!(!commit.is_full);
+    let after = state(&engine);
+    assert_eq!(after.log, before.log);
+    assert!(
+        after.file > before.file && after.bytes == after.file,
+        "{after:?}"
+    );
+    assert_eq!(after.points, [(100, 1.0), (200, 2.0)]);
+    assert_eq!(after.written, before.written + 1);
+    assert!(
+        after.is_unsynced,
+        "the background thread synchronizes it later"
+    );
+    drop(engine);
+    // It is in the log like any other.
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+}
+
+/// The order in memory and after a restart is the order in which the writes took the log, whichever path they took.
+#[test]
+fn writes_keep_their_order_on_both_paths() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    commit(&engine, 100, 1.0);
+    committed(engine.try_commit(write(100, 2.0)));
+    assert_eq!(points(&engine), [(100, 2.0)]);
+    commit(&engine, 100, 3.0);
+    committed(engine.try_commit(write(100, 4.0)));
+    assert_eq!(points(&engine), [(100, 4.0)]);
+    drop(engine);
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    assert_eq!(points(&engine), [(100, 4.0)]);
+}
+
+/// Each reason why the writer's path would wait, synchronize or start a new log. The write comes back unchanged, and
+/// then the writer's path stores it as before.
+#[test]
+fn a_write_that_would_wait_is_given_back_before_anything_changes() {
+    type Prepare = fn(&Engine, &FakeDisk);
+    let cases: [(&str, Durability, Prepare); 7] = [
+        ("group", Durability::Group, |_, _| {}),
+        ("always", Durability::Always, |_, _| {}),
+        ("a sync is due", Durability::Fast, |engine, _| {
+            let long_ago = Instant::now().checked_sub(MAX_UNSYNCED * 2).unwrap();
+            // Only the oldest unsynchronized write counts, so the one before goes first.
+            engine.flush().unwrap();
+            engine.shared.add_unsynced(long_ago);
+        }),
+        ("the log is suspect", Durability::Fast, |engine, _| {
+            engine.shared.lock_log().is_suspect = true;
+        }),
+        ("the log takes no writes", Durability::Fast, |engine, _| {
+            engine.shared.lock_log().wal.refuse_writes();
+        }),
+        ("the log is full", Durability::Fast, |engine, _| {
+            engine.shared.lock_log().bytes = MAX_LOG_BYTES;
+        }),
+        (
+            "the disk is short of space",
+            Durability::Fast,
+            |engine, disk| {
+                disk.set_free(0);
+                let started = Instant::now();
+                while engine.shared.disk_shortage().is_none() {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "a look at the disk"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            },
+        ),
+    ];
+    for (case, durability, prepare) in cases {
+        let directory = tempdir().unwrap();
+        let disk = FakeDisk::default();
+        let engine = open(directory.path(), durability, 1_000, &disk);
+        commit(&engine, 100, 1.0);
+        prepare(&engine, &disk);
+        let before = state(&engine);
+        let given_back = engine.try_commit(write(200, 2.0));
+        let Err(given_back) = given_back else {
+            panic!("{case}: committed");
+        };
+        assert_eq!(state(&engine), before, "{case}");
+        assert_eq!(given_back.frame, write(200, 2.0).frame, "{case}");
+        // The writer's path does what it did before.
+        let result = engine.commit_group(vec![given_back]);
+        if case == "the disk is short of space" {
+            assert_eq!(result.unwrap_err().code(), "DISK_FULL");
+        } else {
+            assert!(result.unwrap()[0].is_ok(), "{case}");
+            assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)], "{case}");
+        }
+    }
+}
+
+/// A connection must not wait for a lock that another thread holds.
+#[test]
+fn a_write_is_given_back_while_the_log_or_memory_is_held() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    commit(&engine, 100, 1.0);
+    let before = state(&engine);
+    let log = engine.shared.lock_log();
+    let given_back = engine.try_commit(write(200, 2.0)).unwrap_err();
+    drop(log);
+    let memory = engine.shared.write_memory();
+    let given_back = engine.try_commit(given_back).unwrap_err();
+    drop(memory);
+    assert_eq!(state(&engine), before);
+    committed(engine.try_commit(given_back));
+}
+
+/// As a command of Redis creates its key.
+#[test]
+fn a_lone_write_creates_its_series_at_once() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    let before = state(&engine);
+    assert!(!committed(engine.try_commit(write(100, 1.0))).is_full);
+    let after = state(&engine);
+    assert_eq!(after.points, [(100, 1.0)]);
+    assert_eq!(after.written, before.written + 1);
+    assert!(after.bytes > before.bytes, "in the log");
+    assert_eq!(engine.status().series, 1);
+    // The next one finds it.
+    committed(engine.try_commit(write(200, 2.0)));
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+
+    // After a start, it is there with its points.
+    drop(engine);
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+}
+
+/// The writer refuses it, and says why, as for any write.
+#[test]
+fn a_write_whose_series_would_be_refused_is_given_back() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let mut limits = limits(1_000);
+    limits.series.series = 1;
+    let options = EngineOptions {
+        limits,
+        durability: Durability::Fast,
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    commit(&engine, 100, 1.0);
+    let other = || PreparedWrite::point("mem".parse().unwrap(), Point::new(100, 1.0)).unwrap();
+    let before = state(&engine);
+    let given_back = engine.try_commit(other()).unwrap_err();
+    assert_eq!(state(&engine), before);
+    assert_eq!(engine.status().series, 1);
+    assert_eq!(given_back.frame, other().frame);
+    let results = engine.commit_group(vec![given_back]).unwrap();
+    assert!(results[0].is_err(), "{results:?}");
+}
+
+/// Creating a series keeps queries out for a moment. A connection doesn't wait for one that reads.
+#[test]
+fn a_write_that_creates_a_series_is_given_back_while_memory_is_read() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    let before = state(&engine);
+    let reading = engine.shared.read_memory();
+    let given_back = engine.try_commit(write(100, 1.0)).unwrap_err();
+    drop(reading);
+    assert_eq!(state(&engine), before);
+    assert_eq!(engine.status().series, 0);
+    committed(engine.try_commit(given_back));
+    assert_eq!(points(&engine), [(100, 1.0)]);
+}
+
+/// A direct write may fill memory. The next one goes to the writer then, and so does a commit without writes, which
+/// the server sends so that a new log starts even if no write follows.
+#[test]
+fn a_direct_write_that_fills_memory_leaves_the_new_log_to_the_writer() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 3, &disk);
+    commit(&engine, 100, 1.0);
+    assert!(!committed(engine.try_commit(write(200, 2.0))).is_full);
+    assert!(committed(engine.try_commit(write(300, 3.0))).is_full);
+    let full = state(&engine);
+    let given_back = engine.try_commit(write(400, 4.0)).unwrap_err();
+    assert_eq!(state(&engine), full);
+
+    assert!(engine.commit_group(Vec::new()).unwrap().is_empty());
+    let after = state(&engine);
+    assert_eq!(after.log, full.log + 1, "a new log");
+    assert_eq!(after.points, full.points);
+    committed(engine.try_commit(given_back));
+}
+
+/// The server may send a commit without writes late or twice. Without anything full, it changes nothing.
+#[test]
+fn a_commit_without_writes_changes_nothing_while_nothing_is_full() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let engine = open(directory.path(), Durability::Fast, 1_000, &disk);
+    commit(&engine, 100, 1.0);
+    let before = state(&engine);
+    assert!(before.is_unsynced);
+    for _ in 0..2 {
+        assert!(engine.commit_group(Vec::new()).unwrap().is_empty());
+        // Still unsynchronized, so it didn't synchronize either.
+        assert_eq!(state(&engine), before);
+    }
+}

@@ -523,6 +523,14 @@ impl Shared {
         let _same_rules = self.rules.hold();
         let files = self.settled_files()?;
         let store = &files.store;
+        // They keep their place in the database, but the backup can only have what can be read.
+        for unusable in store.unusable() {
+            warn!(
+                path = %unusable.path.display(),
+                error = %unusable.error,
+                "a segment can't be read, so the backup doesn't have its points"
+            );
+        }
         let rules = self.rules.get();
         let deletions = self.deletions();
         let descriptions = self.descriptions.len();
@@ -549,9 +557,9 @@ impl Shared {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 generation: store.generation(),
                 first_log: store.first_log(),
-                segments: store.numbers().to_vec(),
+                segments: store.numbers(),
                 required: RequiredFiles::default(),
-                rollups: store.rollups().to_vec(),
+                rollups: store.readable_rollups(),
             },
             cutoffs: Cutoffs::new(
                 rules,

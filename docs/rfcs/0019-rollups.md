@@ -126,8 +126,9 @@ everything, and above three quarters of it, segments are
 
 - `ROLLUP SET` calculates this for the series that exist, and refuses a rollup that doesn't fit, with the limit to
   raise.
-- New series for values are created no faster than one client may create them, so that a new rollup doesn't fill the
-  memory before anyone notices.
+- New series for values meet the same limits on series and memory as those of clients, which refuse what doesn't fit.
+  How fast they are created isn't limited, as it isn't for clients: a rollup that is catching up rests as long as it
+  works, and the memory is what has to be protected.
 - [Measurements](#cost) decide whether segments have to share names with the index before part 1. That would save more
   than half of this memory.
 
@@ -163,7 +164,7 @@ the rule selects:
    these points was accepted since step 2, the batch is refused, and the thread goes back to step 2.
 
 When all series are done, the thread makes the log durable, and the manifest records that the segments are done.
-The first step matters with the durability `unsafe`: otherwise, losing power could lose the values, but not the
+The first step matters with the durability `fast`: otherwise, losing power could lose the values, but not the
 note that they exist. Only the background thread changes the manifest, as before, so it does that for this one.
 
 A point that arrives in the meantime is in a later segment, whose turn comes later. A period that two rounds touch
@@ -489,7 +490,7 @@ Writes don't do any more work, except for a look at the metric's name to refuse 
   and which were deleted. Each period must have the value that a query over the model's points returns.
 - **Combining:** for random points, any wider `EVERY` over a rollup is compared with the same query over the
   points.
-- The data directory is copied at each step of the table about crashes, and each copy is opened. With `unsafe`,
+- The data directory is copied at each step of the table about crashes, and each copy is opened. With `fast`,
   what wasn't synchronized is removed from the copy.
 - Points expire while their rollup is held up by a full disk, a full index, or a damaged block.
 - **A really full disk recovers** with a rollup of each width, as RFC 0012 tests it without one.

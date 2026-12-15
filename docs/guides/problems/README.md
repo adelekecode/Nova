@@ -18,6 +18,7 @@ curl -s http://127.0.0.1:7423/status
 | [Points can't be moved from memory to disk](checkpoint-failed.md) | No | Read the reason, which mostly is the disk |
 | [Segments can't be merged or cleaned](merge-failed.md) | If a file is damaged | Make a copy, then look with `nova-server repair` |
 | [Rollups can't be calculated](rollup-failed.md) | No | Read the reason, which mostly is the disk or a limit on series |
+| [Writes can be missing from a damaged log](damaged-log.md) | **Some may be lost** | Find out what is missing, then delete the kept files |
 | **The disk** | | |
 | [Writes are refused, because the disk is almost full](disk-full.md) | No | Make room |
 | [The disk is filling up](disk-filling-up.md) | No | Find out what takes the space |

@@ -99,8 +99,10 @@ proptest! {
             *byte ^= mask;
         }
         prop_assume!(damaged != intact);
+        // The same damage in both copies.
         for contents in [damaged, intact[..cut.index(intact.len())].to_vec()] {
             fs::write(&path, &contents).unwrap();
+            fs::write(directory.path().join("RULES.2"), &contents).unwrap();
             prop_assert!(load_rules(directory.path()).is_err());
             prop_assert_eq!(fs::read(&path).unwrap(), contents);
         }

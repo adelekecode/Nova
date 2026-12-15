@@ -202,6 +202,10 @@ The answer has every series that fits, sorted by time:
 
 Add `.points()` at the end if you expect one series and only want its points: `await nova.query(…).newest(1).points()`.
 
+If points that an answer needs can't be read on the server, it comes without them, and its `incomplete` lists the series
+and the times in which points are missing: `(await nova.query("temperature").last("24h").max()).incomplete`. A sum or a
+count over such a time can be too small. `.points()` doesn't say this.
+
 Labels can have more than one value:
 
 ```ts

@@ -47,7 +47,7 @@ jobs:
           done < <(python3 benchmarks/comparison/run.py plan | awk '$3 ~ /^[0-9]+$/ && $4 == "runs" {print $1, $2}')
           exit "$failed"
 
-      - name: Measure Nova and Redis, and write the report
+      - name: Measure Nova and Redis
         run: |
           run() { sudo python3 benchmarks/comparison/run.py "$@"; }
           measure() {
@@ -56,4 +56,16 @@ jobs:
           }
           measure --only nova --tests late,reads
           measure --only nova,redis --tests pipeline
-          run report "$RUNNER_TEMP/results"
+
+      # Also after a failed run, so that the runs that worked are seen and kept.
+      - name: Write the report
+        if: ${{ !cancelled() }}
+        run: sudo python3 benchmarks/comparison/run.py report "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore

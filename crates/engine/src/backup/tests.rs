@@ -326,7 +326,8 @@ fn a_damaged_database_is_backed_up_as_well_as_possible() {
     assert_eq!(report.contents.damaged_blocks(), 1);
     assert!(report.unusable.is_empty());
     let (_copy, copy) = open_copy(&setup, &report.path);
-    assert!(copy.range(&key("cpu"), 0, START).is_err());
+    // The points of the damaged block are missing from the copy, and reads go on without them.
+    assert_eq!(copy.range(&key("cpu"), 0, START).unwrap(), []);
 
     // The index, which the engine still has in memory.
     damage(&path, None, 20);
@@ -371,7 +372,9 @@ fn a_backup_starts_again_if_a_replaced_segment_is_damaged() {
         let report = scope.spawn(|| engine.back_up(backups.path(), Some("one")));
         reached.recv().unwrap();
         let end = write_until_replaced(&engine, &[index], 4);
+        // The index, and its copy, without which the segment can't be opened again.
         damage(&path, None, 20);
+        fs::remove_file(path.with_extension("index")).unwrap();
         resume.send(()).unwrap();
         let end = end.expect("the segment was never merged");
         (report.join().unwrap().unwrap(), end)

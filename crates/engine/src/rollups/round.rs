@@ -459,7 +459,8 @@ impl<'a> Round<'a> {
                     }
                     let (writes, owners) = self.prepare()?;
                     let points: Vec<_> = writes.iter().map(PreparedWrite::points).collect();
-                    let (results, _) = self.shared.store(&mut log, writes, Origin::Rollup)?;
+                    let (results, _) =
+                        self.shared.store_writes(&mut log, writes, Origin::Rollup)?;
                     Some((results, owners, points))
                 }
             };
@@ -470,14 +471,11 @@ impl<'a> Round<'a> {
                 continue;
             };
 
-            let (mut created, mut again) = (0, BTreeSet::new());
+            let mut again = BTreeSet::new();
             let mut shortage = None;
             for ((result, owner), points) in results.into_iter().zip(owners).zip(points) {
                 match result {
-                    Ok(series) => {
-                        created += series;
-                        self.shared.metrics.rollup_points.add(points as u64);
-                    }
+                    Ok(_) => self.shared.metrics.rollup_points.add(points as u64),
                     Err(error @ EngineError::MemoryLimit(_)) => {
                         shortage = Some(error);
                         again.insert(owner);
@@ -492,7 +490,7 @@ impl<'a> Round<'a> {
             let waiting = self.take_waiting().into_iter().enumerate();
             let waiting = waiting.filter(|(position, _)| again.contains(position));
             self.waiting = waiting.map(|(_, calculated)| calculated).collect();
-            self.rest(created);
+            self.rest();
             if let Some(shortage) = shortage {
                 attempts += 1;
                 if attempts == ATTEMPTS {
@@ -550,20 +548,11 @@ impl<'a> Round<'a> {
         Ok((writes, owners))
     }
 
-    /// Waits if this has created series too fast, or worked for too long.
-    fn rest(&mut self, created: usize) {
+    /// Waits as long as this worked since the last time, while the rollup catches up.
+    fn rest(&mut self) {
         let worked = self.since.elapsed();
-        let created = u64::try_from(created).unwrap_or(u64::MAX);
-        let expected = match u64::try_from(self.shared.max_new_series_per_second) {
-            Ok(0) | Err(_) => Duration::ZERO,
-            Ok(most) => Duration::from_micros(created.saturating_mul(1_000_000) / most),
-        };
-        let mut rest = expected.saturating_sub(worked);
-        if self.is_catching_up {
-            rest = rest.max(worked);
-        }
-        if !rest.is_zero() {
-            self.shared.rollup_signals.rest(rest);
+        if self.is_catching_up && !worked.is_zero() {
+            self.shared.rollup_signals.rest(worked);
         }
         self.since = Instant::now();
     }

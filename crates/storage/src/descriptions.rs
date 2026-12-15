@@ -4,21 +4,24 @@
 //! body. Records are only ever added, and each is durable before the next one is written. So if the last
 //! one is incomplete, it was never acknowledged.
 //!
+//! There are two copies, and each record is durable in the first before it is added to the second. The one with more
+//! records counts, and the other is written again from it.
+//!
 //! A body holds one or more descriptions, which are stored together. Each has one byte that tells whether
 //! there is a retention, the retention in milliseconds as a `u64`, the series, and the number of labels as a
 //! `u32` followed by their names and values. Text is stored as its length as a `u32` and its bytes.
 
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    fs::{File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use nova_wal::sync;
 
 use crate::{
-    StorageError,
-    files::UnpublishedFile,
+    StorageError, copies,
+    damaged::AT_START,
     format::{self, ByteReader, HEADER_BYTES},
 };
 
@@ -46,8 +49,9 @@ pub struct StoredDescription {
 #[derive(Debug)]
 pub struct DescriptionFile {
     path: PathBuf,
-    output: Option<Output>,
-    /// Set while it isn't known how much of the file is valid.
+    /// The first copy and the second.
+    outputs: Option<[Output; 2]>,
+    /// Set while it isn't known how much of the copies is valid.
     is_uncertain: bool,
 }
 
@@ -73,59 +77,75 @@ pub fn store_no_descriptions(directory: &Path) -> Result<(), StorageError> {
 }
 
 fn create(path: &Path) -> Result<(), StorageError> {
-    let mut file = UnpublishedFile::create(path.to_owned())?;
-    file.write(&format::header(MAGIC, VERSION))?;
-    file.publish()
+    copies::publish(path, &format::header(MAGIC, VERSION))
 }
 
-/// Returns what the file in a directory holds, from oldest to newest, without changing it.
+/// Returns what the file in a directory holds, from oldest to newest, without changing it. The copy with more of
+/// them counts.
 ///
 /// # Errors
 ///
-/// Returns an error if the file is damaged, has an unsupported version, or can't be read.
+/// Returns an error if no copy is intact, either has an unsupported version, or they can't be read.
 pub fn read_descriptions(directory: &Path) -> Result<Vec<StoredDescription>, StorageError> {
-    let path = descriptions_path(directory);
-    match fs::read(&path) {
-        Ok(bytes) => Ok(decode(&path, &bytes)?.0),
-        Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(other) => Err(StorageError::io(&path, other)),
-    }
+    let copies = read(&descriptions_path(directory))?;
+    Ok(copies
+        .value
+        .map(|(descriptions, _)| descriptions)
+        .unwrap_or_default())
 }
 
+pub(crate) fn read(
+    path: &Path,
+) -> Result<copies::Copies<(Vec<StoredDescription>, usize)>, StorageError> {
+    let is_newer = |new: &(Vec<_>, _), old: &(Vec<_>, _)| new.0.len() > old.0.len();
+    copies::read(path, u64::MAX, decode, is_newer)
+}
+
+/// Why a start stops when a copy that differs from the other couldn't be written again.
+const UNHEALED: &str = "a copy that differs from the other can't be written again";
+
 impl DescriptionFile {
-    /// Opens the file and returns what it holds, from oldest to newest. An incomplete record at the end is
-    /// removed, and its length is returned too.
+    /// Opens the file and returns what it holds, from oldest to newest. A copy that is missing, damaged, or has fewer
+    /// records is written again from the other one. An incomplete record at the end is removed, and its length is
+    /// returned too.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is damaged, has an unsupported version, or can't be read or repaired.
+    /// Returns an error if no copy is intact, either has an unsupported version, or they can't be read or repaired.
     pub fn open(directory: &Path) -> Result<(Self, Vec<StoredDescription>, u64), StorageError> {
         let path = descriptions_path(directory);
-        let error = |error| StorageError::io(&path, error);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(missing) if missing.kind() == ErrorKind::NotFound => {
-                let file = Self {
-                    path,
-                    output: None,
-                    is_uncertain: false,
-                };
-                return Ok((file, Vec::new(), 0));
-            }
-            Err(other) => return Err(error(other)),
-        };
-        let (descriptions, length) = decode(&path, &bytes)?;
-        let file = OpenOptions::new().append(true).open(&path).map_err(error)?;
-        let cut = (bytes.len() - length) as u64;
-        let length = length as u64;
-        if cut > 0 {
-            file.set_len(length).map_err(error)?;
+        // Usually, [`crate::heal_copies`] has done this already. Both copies are appended to, so they must be the same.
+        let (found, healed) = read(&path)?.heal(directory, AT_START);
+        if let Some(unhealed) = healed.iter().find(|healed| healed.failure.is_some()) {
+            return Err(StorageError::damaged(&unhealed.path, UNHEALED));
         }
-        // The last process can have ended before it synchronized what it wrote. That is visible from now on.
-        sync::file(&file).map_err(error)?;
+        let Some((descriptions, length)) = found else {
+            let file = Self {
+                path,
+                outputs: None,
+                is_uncertain: false,
+            };
+            return Ok((file, Vec::new(), 0));
+        };
+        let length = length as u64;
+        let mut cut = 0;
+        let mut open = |path: PathBuf| {
+            let error = |error| StorageError::io(&path, error);
+            let file = OpenOptions::new().append(true).open(&path).map_err(error)?;
+            let found = file.metadata().map_err(error)?.len();
+            // Both have the same records now, so the same length.
+            if found > length {
+                cut = cut.max(found - length);
+                file.set_len(length).map_err(error)?;
+            }
+            // The last process can have ended before it synchronized what it wrote. That is visible from now on.
+            sync::file(&file).map_err(error)?;
+            Ok::<_, StorageError>(Output { file, length })
+        };
+        let outputs = [open(path.clone())?, open(copies::second(&path))?];
         let file = Self {
             path,
-            output: Some(Output { file, length }),
+            outputs: Some(outputs),
             is_uncertain: false,
         };
         Ok((file, descriptions, cut))
@@ -147,34 +167,45 @@ impl DescriptionFile {
             }
             return Err(StorageError::InvalidInput("the description is too long"));
         }
-        if self.output.is_none() {
+        if self.outputs.is_none() {
             create(&self.path)?;
         }
         let error = |error| StorageError::io(&self.path, error);
-        let output = match &mut self.output {
-            Some(output) => output,
-            none => none.insert(Output {
-                file: OpenOptions::new()
-                    .append(true)
-                    .open(&self.path)
-                    .map_err(error)?,
-                length: HEADER_BYTES as u64,
-            }),
+        let outputs = match &mut self.outputs {
+            Some(outputs) => outputs,
+            none => {
+                let open = |path: &Path| {
+                    let file = OpenOptions::new().append(true).open(path).map_err(error)?;
+                    Ok::<_, StorageError>(Output {
+                        file,
+                        length: HEADER_BYTES as u64,
+                    })
+                };
+                none.insert([open(&self.path)?, open(&copies::second(&self.path))?])
+            }
         };
         if self.is_uncertain {
-            output.restore().map_err(error)?;
+            for output in outputs.iter_mut() {
+                output.restore().map_err(error)?;
+            }
         }
         self.is_uncertain = true;
-        let written = output
-            .file
-            .write_all(&record)
-            .and_then(|()| sync::file(&output.file));
-        if let Err(failure) = written {
-            self.is_uncertain = output.restore().is_err();
-            return Err(error(failure));
+        // The first copy has the record durably before the second gets it. So the second never has more.
+        for output in outputs.iter_mut() {
+            let written = output
+                .file
+                .write_all(&record)
+                .and_then(|()| sync::file(&output.file));
+            if let Err(failure) = written {
+                let restored = outputs.iter_mut().map(Output::restore).collect::<Vec<_>>();
+                self.is_uncertain = restored.iter().any(Result::is_err);
+                return Err(error(failure));
+            }
         }
         self.is_uncertain = false;
-        output.length += record.len() as u64;
+        for output in outputs {
+            output.length += record.len() as u64;
+        }
         Ok(count)
     }
 }
@@ -298,7 +329,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{DescriptionFile, FILE_NAME, HEADER_BYTES, MAX_BODY_BYTES, StoredDescription};
-    use crate::StorageError;
+    use crate::{StorageError, copies::second, read_descriptions};
 
     fn describe(
         series: &str,
@@ -321,6 +352,12 @@ mod tests {
             describe("", None, &[("sensor id", "wéb"), ("", "")]),
             describe("b", Some(0), &[("x", "1")]),
         ]
+    }
+
+    /// Writes both copies, as if the same had happened to each.
+    fn write_both(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::write(second(path), bytes).unwrap();
     }
 
     fn load(directory: &Path) -> Result<(Vec<StoredDescription>, u64), StorageError> {
@@ -357,7 +394,7 @@ mod tests {
 
         // All of them are stored or none.
         let end = intact.len() - 1;
-        fs::write(&path, &intact[..end]).unwrap();
+        write_both(&path, &intact[..end]);
         let cut = (end - HEADER_BYTES) as u64;
         assert_eq!(load(directory.path()).unwrap(), (Vec::new(), cut));
 
@@ -408,26 +445,58 @@ mod tests {
                 if bytes == intact {
                     continue;
                 }
-                fs::write(&path, &bytes).unwrap();
+                write_both(&path, &bytes);
                 let (found, cut) = load(directory.path()).unwrap();
                 assert_eq!(found, without_last);
                 assert_eq!(cut, (bytes.len() - ends[1]) as u64);
                 assert_eq!(fs::read(&path).unwrap(), intact[..ends[1]]);
+                assert_eq!(fs::read(second(&path)).unwrap(), intact[..ends[1]]);
             }
         }
         let mut bytes = intact.clone();
         bytes[ends[1]..ends[1] + 8].fill(0);
-        fs::write(&path, &bytes).unwrap();
+        write_both(&path, &bytes);
         assert_eq!(load(directory.path()).unwrap().0, without_last);
 
-        // Any other damage means that something was lost.
+        // Any other damage means that something was lost, unless the other copy is intact.
         for position in 0..ends[1] {
             let mut bytes = intact.clone();
             bytes[position] ^= 1;
-            fs::write(&path, &bytes).unwrap();
+            write_both(&path, &bytes);
             let error = load(directory.path()).unwrap_err();
             assert!(matches!(error, StorageError::Damaged { .. }), "{position}");
             assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read(second(&path)).unwrap(), bytes);
+            fs::write(second(&path), &intact).unwrap();
+            assert_eq!(load(directory.path()).unwrap(), (some().to_vec(), 0));
+            assert_eq!(fs::read(&path).unwrap(), intact, "{position}");
+        }
+        let kept = fs::read_dir(directory.path().join("damaged"))
+            .unwrap()
+            .count();
+        assert_eq!(kept, ends[1], "every damaged original is kept");
+    }
+
+    /// The process ended after the first copy had a record, and before the second had it.
+    #[test]
+    fn the_copy_with_more_records_counts() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
+        file.add(&some()[..1]).unwrap();
+        let older = fs::read(&path).unwrap();
+        file.add(&some()[1..]).unwrap();
+        drop(file);
+        let mut count = 3;
+        for copy in [second(&path), path.clone()] {
+            fs::write(&copy, &older).unwrap();
+            assert_eq!(read_descriptions(directory.path()).unwrap().len(), count);
+            let (mut file, found, _) = DescriptionFile::open(directory.path()).unwrap();
+            assert_eq!(found.len(), count);
+            assert_eq!(fs::read(&path).unwrap(), fs::read(second(&path)).unwrap());
+            file.add(&some()[..1]).unwrap();
+            count += 1;
+            assert_eq!(load(directory.path()).unwrap().0.len(), count);
         }
     }
 

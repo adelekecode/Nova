@@ -679,7 +679,7 @@ fn invalid_expressions_are_refused() {
 }
 
 #[test]
-fn damage_fails_only_queries_that_need_the_damaged_block() {
+fn damage_leaves_out_only_the_damaged_block_where_it_is_needed() {
     let directory = tempdir().unwrap();
     let engine = one_file_and_recent_points(directory.path());
     let path = engine.shared.read_memory().disk()[0].path().to_owned();
@@ -687,10 +687,21 @@ fn damage_fails_only_queries_that_need_the_damaged_block() {
 
     let all = (0, i64::MAX);
     let rate = query("cpu", all, aggregation(Function::Rate, None, &[]));
-    assert_eq!(refused(&engine, &rate, &Limits::default()), "CORRUPT");
+    let result = engine
+        .query(&rate, &Limits::default(), &Cancellation::new())
+        .unwrap();
+    assert_eq!(
+        (result.explain.chunks_lost, result.incomplete.len()),
+        (1, 1)
+    );
+    // Statistics of the block answer these.
     for (function, expected) in [(Function::Count, 20_100.0), (Function::Sum, 40_300.0)] {
         let query = query("cpu", all, aggregation(function, None, &[]));
-        assert_eq!(run(&engine, &query)[0].points, [Point::new(0, expected)]);
+        let result = engine
+            .query(&query, &Limits::default(), &Cancellation::new())
+            .unwrap();
+        assert_eq!(result.incomplete, []);
+        assert_eq!(result.series[0].points, [Point::new(0, expected)]);
     }
     let last = query("cpu", all, Operation::Last(200));
     assert_eq!(run(&engine, &last)[0].points.len(), 200);

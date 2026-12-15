@@ -148,6 +148,80 @@ struct Range {
     width: i64,
 }
 
+/// The last hour of each database at a glance, for the list of databases: what arrived, what was asked, and the
+/// course of the largest metric. Databases that are stopped stay stopped, and show what usage remembers.
+pub async fn glance(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec<Value>>> {
+    let system = app
+        .instances
+        .get(SYSTEM)
+        .ok_or_else(|| ApiError::unavailable("Usage isn't available at the moment."))?;
+    let width = GLANCE_WIDTH;
+    let to = time::now();
+    let from = (to - time::HOUR).div_euclid(width) * width + width;
+    let range = Range { from, to, width };
+    let databases = app.cache.databases_of(user.id).into_iter().map(|id| {
+        let (system, range) = (&system, &range);
+        let app = &app;
+        async move {
+            let read = async |metric, function| {
+                usage::read(system, metric, function, id, range.from..=range.to, width)
+                    .await
+                    .unwrap_or_default()
+            };
+            let top = async {
+                match app.instances.get(id) {
+                    Some(instance) => largest(&instance, range).await,
+                    None => None,
+                }
+            };
+            let (written, asked, top) = tokio::join!(
+                read(usage::POINTS, Function::Sum),
+                read(usage::QUERIES, Function::Sum),
+                top
+            );
+            json!({ "id": id, "written": written, "asked": asked, "top": top })
+        }
+    });
+    Ok(Json(together(QUERIES_AT_ONCE, databases.collect()).await))
+}
+
+/// Columns of two minutes: thirty for the hour, enough to see a shape without noise.
+const GLANCE_WIDTH: i64 = 2 * time::MINUTE;
+
+/// The metrics with the most series, and the course of the first of them, all series together.
+async fn largest(instance: &Instance, range: &Range) -> Option<Value> {
+    let answer = instance.ask("TOP METRICS LIMIT 3").await.ok()?;
+    let found = nova_protocol::parse_top_answer(&answer).ok()?;
+    let (name, numbers) = found.first()?;
+    let is_rate = name.ends_with("_total");
+    let function = if is_rate {
+        Function::Rate
+    } else {
+        Function::Avg
+    };
+    let selector = name.parse::<Selector>().ok()?;
+    let operation = range.by_period(function, Some(Vec::new()));
+    let course = instance
+        .client
+        .query(&selector, range.from..=range.to, operation)
+        .await
+        .ok()
+        .and_then(|mut results| results.series.pop())
+        .map(|result| points_of(&result))
+        .unwrap_or_default();
+    let metrics: Vec<Value> = found
+        .iter()
+        .map(|(name, numbers)| json!([name, numbers.first().copied().unwrap_or(0)]))
+        .collect();
+    Some(json!({
+        "name": name,
+        "series": numbers.first().copied().unwrap_or(0),
+        "is_rate": is_rate,
+        "course": course,
+        "metrics": metrics,
+    }))
+}
+
 async fn metrics(instance: &Instance, range: &Range) -> ApiResult<(Vec<Metric>, bool)> {
     let command = format!("TOP METRICS LIMIT {}", METRICS + 1);
     let answer = instance.ask(&command).await?;
@@ -172,7 +246,7 @@ async fn metric(instance: &Instance, range: &Range, name: String, series: usize)
             return None;
         };
         let answer = instance.client.query(selector, from..=range.to, operation);
-        answer.await.ok()
+        answer.await.ok().map(|answer| answer.series)
     };
     let ask = async |operation| ask_since(range.from, operation).await.unwrap_or_default();
     let combined = async |function| -> Option<Points> {

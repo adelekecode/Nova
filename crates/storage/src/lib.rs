@@ -8,12 +8,16 @@
 mod backup;
 mod backup_check;
 mod backup_writer;
+mod copies;
+pub mod damaged;
 mod deletions;
 mod descriptions;
 mod error;
 mod files;
 mod format;
+mod gaps;
 mod index;
+mod index_copy;
 mod index_v2;
 mod manifest;
 mod merge;
@@ -29,6 +33,7 @@ mod store;
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
 pub use backup_writer::{BackupState, BackupWriter, is_backup_name};
+pub use copies::{Fault, Healed, SECOND_SUFFIX, heal_copies};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
 };
@@ -37,12 +42,14 @@ pub use descriptions::{
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
+pub use gaps::{Gap, GapFault, GapSummary, MAX_GAPS, gaps_path, load_gaps, store_gaps};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
-    DamagedRange, LogEnd, LogRepair, LogReport, LogSync, Wal, WalError, WalFrame, WalRecord,
-    inspect, repair, sync,
+    DamagedRange, IntactWrite, LogEnd, LogRepair, LogReport, LogStart, LogSync, Mark,
+    RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart, UnknownRecords, Wal, WalError, WalFrame,
+    WalRecord, cut, inspect, read_for_start, repair, sync,
 };
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
@@ -56,4 +63,4 @@ pub use segment::{
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
-pub use store::{SegmentStore, segment_number};
+pub use store::{SegmentStore, UnusableSegment, segment_number};

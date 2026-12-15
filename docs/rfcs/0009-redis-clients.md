@@ -70,9 +70,10 @@ the memory limit.
 It is in the data directory once there is a description. After a header with `NVDS` and a version come records: the
 length of the body, its CRC32, and the body with one or more descriptions. Records are only added, and each is durable
 before the next one is written. Descriptions that are stored together are one record, so a crash can only leave the
-last one incomplete, and it was never confirmed. The next start removes it.
+last one incomplete, and it was never confirmed. The next start removes it. Each record is added to the
+[second copy](0001-segment-storage.md#second-copies) `DESCRIPTIONS.2` once it is durable in the first.
 
-**Any other damage keeps the server from starting.** A missing limit could delete points that a client wants to keep, as
+**Any other damage to both copies keeps the server from starting.** A missing limit could delete points that a client wants to keep, as
 with `RULES` in [RFC 0008](0008-data-expiry.md#a-lost-file), and the server doesn't start either if the file is lost.
 Descriptions are in memory as a whole, and can't be changed or removed yet, so the file never has to be rewritten.
 

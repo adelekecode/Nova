@@ -45,12 +45,11 @@ export async function call<T>(
       "Can't reach the console. Check your connection.",
     );
   }
-  if (response.ok)
-    return (
-      response.status === 204 || response.status === 202
-        ? undefined
-        : await response.json()
-    ) as T;
+  if (response.ok) {
+    // Some answers have no body, such as 204, and 202 when there is nothing to wait for.
+    const text = response.status === 204 ? "" : await response.text();
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
   const error = await response.json().then(
     (body) => body.error,
     () => null,
@@ -118,6 +117,7 @@ export type Limits = {
   saved_queries: number;
   dashboards: number;
   charts: number;
+  alerts: number;
 };
 export type User = {
   id: string;
@@ -129,7 +129,20 @@ export type Session = {
   user: User | null;
   can_sign_in: boolean;
   has_assistant: boolean;
+  /** Whether Pro can be bought on this server. */
+  can_upgrade: boolean;
+  plan: Plan;
   limits: Limits;
+};
+export type Plan = "free" | "pro";
+type Price = { amount: string; currency: string } | null;
+/** A person's plan, what Pro costs, and their subscription, as Bachs last told it. */
+export type Billing = {
+  plan: Plan;
+  can_upgrade: boolean;
+  prices?: { monthly: Price; yearly: Price };
+  subscription?: { status: string; cycle: "monthly" | "yearly"; cancel_at_period_end: boolean; current_period_end: number | null } | null;
+  limits?: { free: Limits; pro: Limits };
 };
 
 export type Stats = {
@@ -150,6 +163,31 @@ export type Database = {
 };
 export type Metric = { name: string; series: number; course: Point[] | null };
 export type Label = { name: string; values: string[]; has_more: boolean };
+export type AlertHow = "avg" | "min" | "max" | "sum" | "count" | "rate" | "last";
+export type AlertCondition = "above" | "below" | "missing";
+export type AlertRule = {
+  name: string;
+  selector: string;
+  function: AlertHow;
+  window_ms: number;
+  condition: AlertCondition;
+  threshold: number;
+  for_ms: number;
+  channel_ids: string[];
+  is_enabled: boolean;
+};
+/** A series whose condition holds. For a missing series, the value is how long it has been silent, in ms. */
+export type AlertState = { series: string; is_firing: boolean; since: number; value: number | null };
+export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
+export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
+export type Alerts = { alerts: Alert[]; events: AlertEvent[] };
+export type AlertPreview = {
+  series: number;
+  breached: number;
+  readings: { series: string; value: number; is_breached: boolean }[];
+  sentence: string;
+};
+export type Channel = { id: string; kind: "discord" | "slack" | "webhook"; name: string; where: string; secret: string | null };
 export type Key = {
   id: string;
   name: string;
@@ -177,16 +215,19 @@ export type Answer = { command: string; took_us: number } & (
 );
 /** A query that somebody gave a name. */
 export type SavedQuery = { id: string; name: string; command: string };
-export type ChartView = "chart" | "number" | "table";
+/** Lines, stacked areas, one bar for each series, the newest value, or a table. */
+export type ChartView = "chart" | "area" | "bars" | "number" | "table";
 export type Chart = {
   title: string;
   command: string;
+  /** More commands shown in the same chart, to compare. */
+  also?: string[];
   view: ChartView;
   is_wide: boolean;
 };
 export type Dashboard = { id: string; name: string; charts: Chart[] };
 /** What a chart of a dashboard shows at the moment. The command is the one that was saved. */
-export type ChartAnswer = { command: string; answer?: Answer; error?: string };
+export type ChartAnswer = { command: string; answer?: Answer; also?: Answer[]; error?: string };
 
 export type Question = {
   metric: string;

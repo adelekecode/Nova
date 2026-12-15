@@ -14,15 +14,10 @@
 //!
 //! A checksum of all deletions ends the file. `docs/rfcs/0013-deleting-points.md` describes how they are used.
 
-use std::{
-    fs,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use crate::{
-    StorageError,
-    files::UnpublishedFile,
+    StorageError, copies,
     format::{self, ByteReader, HEADER_BYTES},
     rollups::{DeletedValues, Unreadable},
 };
@@ -70,27 +65,28 @@ pub fn deletions_path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
-/// Reads the deletions in a directory, or returns `None` if the file does not exist.
+/// Reads the deletions in a directory from the first intact copy, without changing anything, or returns `None` if
+/// neither copy exists.
 ///
 /// # Errors
 ///
-/// Returns an error if the file is damaged, has an unsupported version, or cannot be read. Without it, deleted
-/// points would be visible again.
+/// Returns an error if no copy is intact, either has an unsupported version, or they cannot be read. Without them,
+/// deleted points would be visible again.
 pub fn load_deletions(directory: &Path) -> Result<Option<Vec<StoredDeletion>>, StorageError> {
-    let path = deletions_path(directory);
-    let len = match fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::io(&path, error)),
-    };
-    if len > MAX_FILE_BYTES {
-        return Err(StorageError::damaged(&path, "file is too long"));
-    }
-    let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
-    decode(&path, &bytes).map(Some)
+    Ok(read(directory)?.value)
 }
 
-/// Atomically and durably replaces the deletions in a directory.
+/// Both copies are replaced in turn, so if they differ, the first is newer.
+pub(crate) fn read(directory: &Path) -> Result<copies::Copies<Vec<StoredDeletion>>, StorageError> {
+    copies::read(
+        &deletions_path(directory),
+        MAX_FILE_BYTES,
+        decode,
+        |_, _| false,
+    )
+}
+
+/// Atomically and durably replaces the deletions in a directory, the first copy and then the second.
 ///
 /// # Errors
 ///
@@ -100,9 +96,7 @@ pub fn store_deletions(directory: &Path, deletions: &[StoredDeletion]) -> Result
     let bytes = encode(deletions)
         .filter(|bytes| bytes.len() as u64 <= MAX_FILE_BYTES)
         .ok_or(StorageError::InvalidInput("the deletions are too large"))?;
-    let mut file = UnpublishedFile::create(deletions_path(directory))?;
-    file.write(&bytes)?;
-    file.publish()
+    copies::publish(&deletions_path(directory), &bytes)
 }
 
 fn encode(deletions: &[StoredDeletion]) -> Option<Vec<u8>> {
@@ -209,9 +203,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HEADER_BYTES, StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
+        HEADER_BYTES, StoredDeletion, StoredTarget, deletions_path, load_deletions, read,
+        store_deletions,
     };
-    use crate::{DeletedValues, RollupFunctions, StorageError};
+    use crate::{DeletedValues, RollupFunctions, StorageError, copies::second};
 
     fn deletions() -> Vec<StoredDeletion> {
         vec![
@@ -266,7 +261,7 @@ mod tests {
             store_deletions(directory.path(), &deletions).unwrap();
             assert_eq!(load_deletions(directory.path()).unwrap(), Some(deletions));
         }
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     /// The format is part of the database, so it can't change without a new version.
@@ -274,7 +269,9 @@ mod tests {
     fn the_layout_is_fixed() {
         let directory = tempdir().unwrap();
         store_deletions(directory.path(), &deletions()[..1]).unwrap();
-        let bytes = fs::read(deletions_path(directory.path())).unwrap();
+        let path = deletions_path(directory.path());
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(fs::read(second(&path)).unwrap(), bytes);
         assert_eq!(&bytes[..8], b"NVDL\x01\0\0\0");
         let numbers = [2, 3, 4, -5, 6_i64].map(i64::to_le_bytes).concat();
         assert_eq!(&bytes[12..52], numbers);
@@ -311,14 +308,17 @@ mod tests {
             let end = bytes.len() - 4;
             let checksum = crc32fast::hash(&bytes[HEADER_BYTES..end]);
             bytes[end..].copy_from_slice(&checksum.to_le_bytes());
-            fs::write(&path, &bytes).unwrap();
+            // Otherwise the intact second copy would be read.
+            for path in [path.clone(), second(&path)] {
+                fs::write(path, &bytes).unwrap();
+            }
             let error = load_deletions(directory.path()).unwrap_err();
             assert_eq!(error.code(), code, "{position}");
         }
     }
 
     #[test]
-    fn any_damage_is_found() {
+    fn any_damage_is_found_and_the_other_copy_used() {
         let directory = tempdir().unwrap();
         store_deletions(directory.path(), &with_rollups()).unwrap();
         let path = deletions_path(directory.path());
@@ -326,12 +326,19 @@ mod tests {
         for position in 0..intact.len() {
             let mut bytes = intact.clone();
             bytes[position] ^= 1;
-            fs::write(&path, &bytes).unwrap();
-            let error = load_deletions(directory.path()).unwrap_err();
-            assert!(matches!(error, StorageError::Damaged { .. }), "{position}");
-            fs::write(&path, &intact[..position]).unwrap();
-            assert!(load_deletions(directory.path()).is_err(), "{position}");
+            for damaged in [&bytes[..], &intact[..position]] {
+                fs::write(&path, damaged).unwrap();
+                let found = load_deletions(directory.path()).unwrap();
+                assert_eq!(found, Some(with_rollups()), "{position}");
+                fs::write(second(&path), damaged).unwrap();
+                let error = load_deletions(directory.path()).unwrap_err();
+                assert!(matches!(error, StorageError::Damaged { .. }), "{position}");
+                fs::write(second(&path), &intact).unwrap();
+            }
         }
+        fs::write(&path, &intact).unwrap();
+        let (found, healed) = read(directory.path()).unwrap().heal(directory.path(), &[]);
+        assert_eq!((found.unwrap(), healed.len()), (with_rollups(), 0));
     }
 
     /// Such a file has intact checksums, so a program wrote it. What it means can't be known.

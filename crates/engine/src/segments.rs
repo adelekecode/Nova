@@ -128,7 +128,8 @@ mod tests {
 
     use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{
-        Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME, checkpoint::tests::damage_block,
+        Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME,
+        checkpoint::tests::{damage_block, remove_both, write_both},
         system_time,
     };
 
@@ -169,7 +170,7 @@ mod tests {
             assert_eq!(found, [newest[0].clone(), next]);
         }
 
-        fs::remove_file(directory.path().join("DELETIONS")).unwrap();
+        remove_both(&directory.path().join("DELETIONS"));
         let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
         assert_eq!(error.code(), "MISSING_DELETIONS");
     }
@@ -227,7 +228,10 @@ mod tests {
             let engine = Engine::open(directory.path()).unwrap();
             engine.range(&cpu(), 0, 10)
         };
-        assert_eq!(read().unwrap_err().code(), "CORRUPT");
+        // The block is left out, so the older value of its first point shows.
+        let points =
+            [(1, 1.0), (2, 2.0), (4, 40.0)].map(|(timestamp, value)| Point::new(timestamp, value));
+        assert_eq!(read().unwrap(), points);
 
         let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         let found = inspection.segments()[1].result.as_ref().unwrap();
@@ -278,13 +282,13 @@ mod tests {
         assert_eq!(repair(inspection).len(), 2);
         assert_eq!(fs::read(&rules).unwrap(), stored);
 
-        fs::write(&rules, &stored[1..]).unwrap();
+        write_both(&rules, &stored[1..]);
         let descriptions = directory.path().join("DESCRIPTIONS");
-        fs::write(&descriptions, b"damaged").unwrap();
+        write_both(&descriptions, b"damaged");
         let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
         assert!(error.to_string().contains("DESCRIPTIONS"), "{error}");
         assert_eq!(fs::read(&descriptions).unwrap(), b"damaged");
-        fs::remove_file(&descriptions).unwrap();
+        remove_both(&descriptions);
         let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
         assert!(error.to_string().contains("RULES"), "{error}");
     }

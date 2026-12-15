@@ -12,9 +12,10 @@ would be acceptable, but there is no way to choose that.
 
 ## Goals
 
-- Let operators choose between safety and speed, with safety as the default.
+- Let operators choose between safety and speed. Speed is the default, as in Redis, since Nova starts by itself after
+  losing power in every mode (see [The default](#the-default)).
 - Say exactly what each mode can lose, and keep to that when the disk is slow or fails.
-- Make an unsafe choice impossible to overlook.
+- Make it easy to see which mode a server uses.
 
 ## Non-goals
 
@@ -29,13 +30,26 @@ would be acceptable, but there is no way to choose that.
 | Mode | A write is acknowledged | Process ends or is killed | Power or operating system fails |
 | --- | --- | --- | --- |
 | `always` | after a synchronization of its own | Nothing is lost | Nothing is lost |
-| `group` (default) | after a synchronization that waiting writes share | Nothing is lost | Nothing is lost |
-| `unsafe` | once the operating system has it | Nothing is lost | The last writes are lost, up to `max_unsynced_ms` of them |
+| `group` | after a synchronization that waiting writes share | Nothing is lost | Nothing is lost |
+| `fast` (default) | once the operating system has it | Nothing is lost | The last writes are lost, up to `max_unsynced_ms` of them |
 
 `always` and `group` give the same guarantee. With `always`, a failed synchronization refuses one write
 instead of a group, and writes of many clients take turns. It exists for that, and as a baseline.
 
-### What `unsafe` promises
+### The default
+
+Until December 2026 the default was `group`, and `fast` was called `unsafe`. The owner decided that writes are
+confirmed before they are on the disk by default, as Redis does with its usual settings, once Nova starts by itself
+after losing power in that mode. It does: the unsynchronized end of a log is cut off by itself, and a damaged log is
+read as far as it can be and kept ([damaged log](../guides/problems/damaged-log.md)). Nothing needs
+`nova-server repair`.
+
+`unsafe` is still accepted as another name for `fast`, from the config file, the environment, and the command line,
+with a warning that says to write `fast`. Use `group` for data where even the last second matters.
+
+The engine alone keeps `group` as its default, so that a program that embeds it loses nothing unless it asks for that.
+
+### What `fast` promises
 
 Acknowledged writes that losing power can undo were all stored within one period of `max_unsynced_ms`, 1000
 by default. Two things ensure this:
@@ -76,25 +90,28 @@ report damage.
 | What happens | Result |
 | --- | --- |
 | The process is killed | Nothing is lost. The operating system still has the writes |
-| Power fails with `unsafe` | The last writes are lost. The log can need a repair, see below |
-| The disk is slow with `unsafe` | Writes wait once the oldest unsynchronized one reaches the limit |
-| A synchronization fails with `unsafe` | Writes are refused until one succeeds, then the points are stored again |
+| Power fails with `fast` | The last writes are lost. Nova cuts off the end of the log by itself, see below |
+| The disk is slow with `fast` | Writes wait once the oldest unsynchronized one reaches the limit |
+| A synchronization fails with `fast` | Writes are refused until one succeeds, then the points are stored again |
 | Power fails between a failed synchronization and that | Writes since the last success can be lost, even if they are older than the limit |
 | The disk claims to have synchronized but has not | No mode can help |
 
-**Repair.** The operating system can write unsynchronized parts of a log in any order. After losing power,
-the log can therefore have a gap that looks like any other damage, and Nova refuses to open it.
-`nova-server repair --apply` keeps every intact write. With `group` this can only affect one group that was
-never acknowledged. With `unsafe` it is much more likely, so plan for it.
+**The end of a log.** The operating system can write unsynchronized parts of a log in any order. After losing
+power, the log can therefore end in a gap. Nova cuts off everything after the last synchronization by itself when it
+starts, and `nova_log_cut_bytes_total` counts the bytes. With `group` this can only affect one group that was never
+acknowledged. With `fast` it is the confirmed writes of the last moments. The beginning of a log, without which nothing
+in it can be read, is durable in every mode before the first write.
 
 ## Compatibility
 
 Files don't change, and the mode can be different at every start. `INFO` has a new field, `durability`, before
-the counts.
+the counts. Since `fast` became the default, a server that was started without a mode confirms writes earlier than
+before; set `durability = "group"` to keep the old behaviour. The old name `unsafe` keeps working.
 
 ## Observability
 
-- The server logs a warning when it starts with `unsafe`, and `INFO` and `/status` show the mode.
+- When it starts with `fast`, the server logs what losing power would cost, and that `group` avoids it. `INFO` and
+  `/status` show the mode. The old name `unsafe` gives a warning.
 - `nova_unsynced_seconds` is the age of the oldest write that losing power would undo.
 - `nova_log_sync_duration_seconds` and `nova_log_sync_failures_total` cover synchronizations that writes
   don't wait for.
@@ -121,7 +138,7 @@ Apple M4 laptop, median of three runs. [All results and conditions](../../benchm
 | --- | ---: | ---: | ---: |
 | `always` | 204/s | 219/s | 8,569 points/s |
 | `group` | 218/s | 7,846/s | 271,898 points/s |
-| `unsafe` | 34,421/s | 167,209/s | 3,296,907 points/s |
+| `fast` | 34,421/s | 167,209/s | 3,296,907 points/s |
 
 ## Alternatives
 

@@ -565,10 +565,12 @@ pub fn write_segment(store: &mut SegmentStore, series: &[Series]) -> Segment {
 }
 
 /// Returns the names in a directory in ascending order.
+/// Returns the names in a directory, without the second copy of the manifest. The tests of copies check that.
 pub fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "MANIFEST.2")
         .collect();
     names.sort();
     names

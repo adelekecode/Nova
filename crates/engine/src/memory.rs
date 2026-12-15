@@ -9,7 +9,7 @@ use std::{
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, WalRecord};
+use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -83,6 +83,8 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
+    /// Live segments that can't be read, oldest first.
+    unusable: Arc<Vec<Unusable>>,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -159,6 +161,37 @@ pub struct Sealed {
     pub closed: Option<i64>,
 }
 
+/// A live segment that can't be read.
+pub struct Unusable {
+    number: u64,
+    /// The copy of its index, if that can be read.
+    index: Option<Arc<DiskSegment>>,
+}
+
+impl Unusable {
+    /// Returns the time in which it may have points of a series within a range, and how many at most, if that is
+    /// known. Without the copy of its index, that is the whole range.
+    pub fn missing(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Option<((i64, i64), Option<u64>)> {
+        let Some(index) = &self.index else {
+            return Some(((start, end), None));
+        };
+        let blocks = index.get(key)?.blocks(start, end);
+        let (mut first, mut last, mut points) = (i64::MAX, i64::MIN, 0_u64);
+        for block in blocks {
+            let stats = block.stats();
+            first = first.min(stats.start);
+            last = last.max(stats.end);
+            points += u64::from(stats.count);
+        }
+        (points > 0).then(|| ((first.max(start), last.min(end)), Some(points)))
+    }
+}
+
 impl Memory {
     /// Creates an empty memory that accepts any number of series.
     pub fn new(limits: MemoryLimits) -> Self {
@@ -175,6 +208,7 @@ impl Memory {
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
+            unusable: Arc::default(),
             storing: Mutex::default(),
             warned: None,
             limits_series: false,
@@ -182,6 +216,43 @@ impl Memory {
             warned_of_series: None,
             limits,
         }
+    }
+
+    /// Learns which live segments can't be read from the store.
+    pub fn set_unusable(&mut self, store: &SegmentStore) {
+        let unusable = store.unusable().iter().map(|segment| Unusable {
+            number: segment.number,
+            index: segment.index.clone(),
+        });
+        self.unusable = Arc::new(unusable.collect());
+    }
+
+    /// Returns the live segments that can't be read.
+    pub fn unusable(&self) -> Arc<Vec<Unusable>> {
+        Arc::clone(&self.unusable)
+    }
+
+    /// Returns whether a live segment can't be read.
+    pub fn is_unusable(&self, number: u64) -> bool {
+        self.unusable.iter().any(|segment| segment.number == number)
+    }
+
+    /// Returns how many live segments can't be read.
+    pub fn unusable_count(&self) -> usize {
+        self.unusable.len()
+    }
+
+    /// Adds a segment on disk that could be read again, in the same place as in the store.
+    pub fn insert_disk_segment(&mut self, segment: Arc<DiskSegment>, order: &[Arc<DiskSegment>]) {
+        let position = order.iter().position(|live| Arc::ptr_eq(live, &segment));
+        let before = position.map_or(&[][..], |position| &order[..position]);
+        let disk = Arc::make_mut(&mut self.disk);
+        let after = disk
+            .iter()
+            .rposition(|known| before.iter().any(|live| Arc::ptr_eq(live, known)));
+        self.disk_points += usize::try_from(segment.points()).unwrap_or(usize::MAX);
+        self.disk_index_bytes += segment.index_bytes();
+        disk.insert(after.map_or(0, |after| after + 1), segment);
     }
 
     /// Returns the deletions that apply to some of the segments.

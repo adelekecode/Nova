@@ -69,7 +69,8 @@ fn a_merged_segment_takes_the_place_of_its_inputs() {
     let replaced = segments[1].path().to_owned();
     drop(segments);
     assert!(!replaced.exists());
-    assert_eq!(names(directory.path()).len(), 4);
+    // Each segment has the copy of its index.
+    assert_eq!(names(directory.path()).len(), 7);
 
     let store = SegmentStore::open(directory.path()).unwrap();
     assert_eq!(live(&store), expected);
@@ -92,7 +93,13 @@ fn a_failed_replacement_changes_nothing_and_can_be_repeated() {
     // Closing now must not remove anything, as the manifest still lists the inputs.
     drop((store, segments));
     let mut store = SegmentStore::open(directory.path()).unwrap();
-    assert_eq!(store.orphans(), [merged.path()]);
+    assert_eq!(
+        store.orphans(),
+        [
+            merged.path().with_extension("index"),
+            merged.path().to_owned()
+        ]
+    );
     let segments = store.segments().to_vec();
     store.replace(&segments, &merged).unwrap();
     assert!(store.orphans().is_empty());
@@ -275,8 +282,8 @@ fn damage_ends_a_merge_instead_of_spreading() {
 
     let error = merge(&mut store, &segments).unwrap_err();
     assert!(matches!(&error, StorageError::DamagedBlock(damage) if damage.path == path));
-    // Nothing is left of the merged segment, and the inputs are still there.
-    assert_eq!(names(directory.path()).len(), 3);
+    // Nothing is left of the merged segment, and the inputs are still there, with the copies of their indexes.
+    assert_eq!(names(directory.path()).len(), 5);
 }
 
 #[test]
@@ -469,7 +476,7 @@ fn a_merge_can_only_be_finished_when_it_is_complete() {
     let mut merge = store.start_merge(&segments).unwrap();
     assert!(merge.step(|_| i64::MIN).unwrap());
     assert!(matches!(merge.finish(), Err(StorageError::InvalidInput(_))));
-    assert_eq!(names(directory.path()).len(), 3);
+    assert_eq!(names(directory.path()).len(), 5);
 }
 
 /// Deleted ranges that don't overlap, in order. Often there are none.
