@@ -133,7 +133,8 @@ pub fn remove_unfinished(directory: &Path) -> Result<(), WalError> {
 /// versions of Nova from taking the directory for an empty database.
 pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
     let path = path(directory, number);
-    // A start kept it because writes are missing. It stays until someone deletes it.
+    // A start kept it because writes are missing. It stays until someone deletes it, or a full disk needs the space
+    // (`recovery::remove_oldest_kept`).
     if recovery::has_note(&path) && !matches!(Wal::is_moved(&path), Ok(true)) {
         recovery::rename_kept(&path)?;
     }

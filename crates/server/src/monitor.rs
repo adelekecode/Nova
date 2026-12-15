@@ -349,11 +349,16 @@ impl Monitor {
             problems.push((Problem::ManySeries, warning.clone()));
         }
         for log in &status.damaged_logs {
-            let text = format!(
-                "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the database, \
-                 and its files are kept with {} bytes",
-                log.log, log.reason, log.writes, log.points, log.kept_bytes
-            );
+            // A missing log has nothing that could be kept.
+            let text = if log.writes == 0 && log.kept_bytes == 0 {
+                format!("the writes in {} are lost, because {}", log.log, log.reason)
+            } else {
+                format!(
+                    "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the \
+                     database, and its files are kept with {} bytes",
+                    log.log, log.reason, log.writes, log.points, log.kept_bytes
+                )
+            };
             problems.push((Problem::DamagedLog, text));
         }
         let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
@@ -712,6 +717,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_log_cut_bytes",
         "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
         metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
     );
     text.counter(
         "nova_memory_wait_seconds",

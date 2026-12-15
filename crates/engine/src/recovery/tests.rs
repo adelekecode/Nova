@@ -339,3 +339,108 @@ fn a_start_touches_nothing_that_a_newer_version_wrote() {
     assert_eq!(error.code(), "UNSUPPORTED_RECORD", "{error}");
     assert_eq!(files(directory.path()), before);
 }
+
+/// Only a damaged start counts as damage. A new log would leave this one without its end, so that a later start kept it.
+#[cfg(unix)]
+#[test]
+fn a_log_that_cant_be_read_at_the_moment_stops_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, _) = written(Durability::Group, 3);
+    let path = logs::path(directory.path(), 0);
+    let names = || {
+        let entries = fs::read_dir(directory.path()).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // Someone who may read every file can't test this.
+    if fs::File::open(&path).is_err() {
+        let before = names();
+        assert!(Engine::open(directory.path()).is_err());
+        assert_eq!(names(), before);
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_eq!(timestamps(&engine), [1, 2, 3]);
+    assert!(engine.status().damaged_logs.is_empty());
+}
+
+/// A start finds a kept log again if the server stops before its points are in segments, and then for another reason.
+#[test]
+fn a_second_start_keeps_what_the_first_one_found() {
+    let (directory, positions) = written(Durability::Group, 3);
+    damage(&logs::path(directory.path(), 0), positions[0]);
+    let held = || {
+        hook(|stage| match stage {
+            Stage::SegmentWritten => Err(io::Error::other("points stay in the logs")),
+            _ => Ok(()),
+        })
+    };
+    let open =
+        || Engine::open_with_hook(directory.path(), options(Durability::Group), held()).unwrap();
+    let engine = open();
+    let first = engine.status().damaged_logs;
+    assert_eq!(first.len(), 1);
+    drop(engine);
+    thread::sleep(Duration::from_millis(5));
+
+    let engine = open();
+    assert_eq!(timestamps(&engine), [2, 3]);
+    let second = engine.status().damaged_logs;
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        (&second[0].reason, second[0].found_ms),
+        (&first[0].reason, first[0].found_ms)
+    );
+}
+
+/// The owner accepted that the oldest copies of damaged data go when the disk would otherwise be full.
+#[test]
+fn the_oldest_kept_files_go_when_the_disk_is_full() {
+    use crate::{
+        Hook,
+        disk::tests::{FakeDisk, LIMITS},
+    };
+
+    let directory = tempdir().unwrap();
+    let kept = |number| {
+        let log = logs::path(directory.path(), number);
+        let mut name = log.into_os_string();
+        name.push(".damaged-1");
+        PathBuf::from(name)
+    };
+    for (number, found_ms) in [(8, 2), (7, 1)] {
+        fs::write(kept(number), b"damaged").unwrap();
+        let mut note = Note::missing(&logs::path(directory.path(), number), found_ms);
+        note.reason = "a part that was synchronized is damaged".to_owned();
+        note.store(directory.path()).unwrap();
+    }
+    let disk = FakeDisk::default();
+    let options = EngineOptions {
+        disk: LIMITS,
+        ..options(Durability::Group)
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    assert_eq!(engine.status().damaged_logs.len(), 2);
+    thread::sleep(Duration::from_millis(50));
+    assert!(kept(7).exists(), "nothing goes while there is space");
+
+    disk.set_free(0);
+    // It counts once the files and the note are gone. The next one waits a second.
+    let started = Instant::now();
+    while engine.metrics().damaged_logs_removed.get() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "never deleted");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!kept(7).exists());
+    assert!(!has_note(&logs::path(directory.path(), 7)));
+    assert!(kept(8).exists(), "the newer one goes later");
+    let left = engine.status().damaged_logs;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].found_ms, 2);
+}

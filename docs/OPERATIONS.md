@@ -359,7 +359,8 @@ much of it is on the disk. At the start, Nova reads every log that isn't in segm
 In the last two cases, the log of Nova has an error, `/status` lists the log with what is missing among its problems,
 and `nova_damaged_logs` is 1 or more, so alert on it. Nova keeps a damaged log next to a note with the same name and
 `.damage` at the end. Once its points are in segments, the log itself is renamed to `.damaged-1`. `nova_damaged_log_file_bytes`
-is the size of these files. Delete the note and the files when nobody needs them anymore.
+is the size of these files. Delete the note and the files when nobody needs them anymore. If the disk gets so full that
+writes are refused, Nova deletes the oldest of them by itself, with a warning in its log.
 
 A log that a newer version of Nova wrote is the one exception: Nova doesn't start with it, and changes nothing. Start
 that newer version instead.

@@ -72,6 +72,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `unsafe` |
 | `nova_log_sync_failures_total` | counter | Failed attempts |
 | `nova_log_cut_bytes_total` | counter | Bytes that a start cut from the end of a log, because they were damaged and never synchronized |
+| `nova_damaged_logs_removed_total` | counter | Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full |
 | `nova_damaged_logs` | gauge | Logs in which writes can be missing. Nova keeps them until someone deletes them |
 | `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
