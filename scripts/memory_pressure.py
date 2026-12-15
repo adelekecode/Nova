@@ -5,7 +5,8 @@
 
 Nova and the other program share one control group of Linux, which has 1 GiB and no swap, as on a small machine. The
 other program can't be stopped by the kernel, so if the memory runs out, the kernel stops Nova. The test fails if that
-happens, if a write that Nova confirmed is missing afterwards, or if Nova confirms no write for 30 seconds.
+happens, if a write that Nova confirmed is missing afterwards, if Nova confirms no write for 30 seconds, or if a read of
+the last 10 minutes isn't answered, as a dashboard asks for. Reads of all points may be refused for their size.
 
 It needs Linux with control groups version 2, root, and Python 3.11. The clients run outside of the group. With
 `--trial`, it runs on any system without the group and without the other program, to try the script itself.
@@ -30,6 +31,9 @@ WRITERS = 4
 SERIES_PER_WRITER = 50
 # Times of points start here, one second apart for each batch.
 START = 1_700_000_000_000
+# Reads of the last 10 minutes always have to be answered. Reads of all points may be too large while memory is short.
+RECENT_SECONDS = 600
+ALLOWED_FOR_ALL_POINTS = ("POINTS", "SERIES", "MEMORY_LIMIT", "RESULT_LIMIT", "SCAN_LIMIT")
 MIB = 1 << 20
 
 # The other program. It takes memory in steps, touches every page so that it really has it, and keeps it.
@@ -185,25 +189,48 @@ class Load:
         self.run("new series", work)
 
     def reader(self, number):
-        """Large queries and answers, one after another."""
+        """Queries one after another: mostly of the last 10 minutes, as a dashboard asks, and some of all points."""
         end = START + 10**10
+        own = series(number % WRITERS, 0)
+
+        def recent():
+            """The last 10 minutes of the points of the writer this reader follows. Each batch is a second."""
+            with self.lock:
+                batches = self.confirmed[number % WRITERS]
+                latest = batches[-1] if batches else 0
+            return START + max(latest - RECENT_SECONDS, 0) * 1000, START + latest * 1000
+
         queries = [
-            f"QUERY pressure.value 0 {end} AVG EVERY 60000 BY writer",
-            f"QUERY pressure.value 0 {end}",
-            f"RANGE {series(number % WRITERS, 0)} 0 {end}",
-            "LIST SERIES pressure.new0",
+            ("recent range", lambda: "RANGE {} {} {}".format(own, *recent())),
+            ("recent query", lambda: "QUERY pressure.value {} {} AVG EVERY 60000 BY writer".format(*recent())),
+            ("recent range", lambda: "RANGE {} {} {}".format(own, *recent())),
+            ("query all points", lambda: f"QUERY pressure.value 0 {end}"),
+            ("recent range", lambda: "RANGE {} {} {}".format(own, *recent())),
+            ("recent query", lambda: "QUERY pressure.value {} {} AVG EVERY 60000 BY writer".format(*recent())),
+            ("range", lambda: f"RANGE {own} 0 {end}"),
+            ("query", lambda: f"QUERY pressure.value 0 {end} AVG EVERY 60000 BY writer"),
+            ("list", lambda: "LIST SERIES pressure.new0"),
         ]
         turn = 0
 
         def work(client):
             nonlocal turn
-            query = queries[turn % len(queries)]
+            kind, query = queries[turn % len(queries)]
             turn += 1
-            answer = client.send(query)
-            self.count(query.split()[0].lower() + (" all points" if query.count(" ") == 3 and "QUERY" in query else ""),
-                       answer[:40])
+            self.count(kind, client.send(query())[:40])
 
         self.run(f"read {number}", work)
+
+    def refused_reads(self):
+        """Answers to reads that people make all the time that weren't answered, and those to reads of all points that
+        were refused for another reason than a limit."""
+        refused = []
+        for (kind, code), count in sorted(self.answers.items()):
+            if kind.startswith("recent") and code not in ("POINTS", "SERIES"):
+                refused.append(f"{count} {kind} answered {code}")
+            elif kind in ("range", "query", "query all points") and code not in ALLOWED_FOR_ALL_POINTS:
+                refused.append(f"{count} {kind} answered {code}")
+        return refused
 
 
 def start_nova(program, data, preexec=None):
@@ -354,6 +381,9 @@ def main():
     if events.get("oom_kill", "0") != "0":
         failures.append(f"the kernel stopped {events['oom_kill']} processes for lack of memory")
     load.note_confirmed()
+    refused = load.refused_reads()
+    if refused:
+        failures.append("reads weren't answered: " + ", ".join(refused))
     if load.longest_without > options.max_stall:
         failures.append(f"Nova confirmed no write for {load.longest_without:.0f} seconds")
     missing = check(program, data, load)
