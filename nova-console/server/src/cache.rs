@@ -17,7 +17,13 @@ use deadpool_postgres::Pool;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::{App, auth::User, error::ApiResult, limits::RateLimit, time};
+use crate::{
+    App,
+    auth::User,
+    error::ApiResult,
+    limits::{Plan, RateLimit},
+    time,
+};
 
 /// How often everything is read again, and the times keys were last used are stored.
 const REFRESH: Duration = Duration::from_secs(60);
@@ -44,6 +50,8 @@ pub struct Cache {
     sessions: RwLock<HashMap<Vec<u8>, Session>>,
     /// The owner of each database.
     owners: RwLock<HashMap<Uuid, Uuid>>,
+    /// Who pays for Pro. Everybody else has Free.
+    paying: RwLock<HashSet<Uuid>>,
     /// Keys used since their times were last stored.
     used: Mutex<HashSet<Uuid>>,
     /// Counts every change, so that a reading of Postgres that a change overtook isn't used. Otherwise a key that
@@ -60,6 +68,7 @@ impl Cache {
             keys: RwLock::default(),
             sessions: RwLock::default(),
             owners: RwLock::default(),
+            paying: RwLock::default(),
             used: Mutex::default(),
             changes: AtomicU64::new(0),
             misses: RateLimit::new(20.0),
@@ -77,6 +86,7 @@ impl Cache {
         let owners = client
             .query("SELECT id, user_id FROM databases", &[])
             .await?;
+        let paying = client.query(PAYING, &[]).await?;
         drop(client);
         let keys = keys.iter().map(|row| (row.get(0), key_of(row))).collect();
         let sessions = sessions
@@ -84,14 +94,16 @@ impl Cache {
             .map(|row| (row.get(0), session_of(row)))
             .collect();
         let owners = owners.iter().map(|row| (row.get(0), row.get(1))).collect();
-        // All three at once, so that no change can come between them.
+        let paying = paying.iter().map(|row| row.get(0)).collect();
+        // All at once, so that no change can come between them.
         let mut held = (
             write(&self.keys),
             write(&self.sessions),
             write(&self.owners),
+            write(&self.paying),
         );
         if self.changes.load(Ordering::SeqCst) == before {
-            (*held.0, *held.1, *held.2) = (keys, sessions, owners);
+            (*held.0, *held.1, *held.2, *held.3) = (keys, sessions, owners, paying);
         }
         Ok(())
     }
@@ -121,6 +133,41 @@ impl Cache {
         }
         lock(&self.used).insert(key.id);
         Ok(Some(key))
+    }
+
+    /// The plan of a person.
+    pub fn plan(&self, user: Uuid) -> Plan {
+        match read(&self.paying).contains(&user) {
+            true => Plan::Pro,
+            false => Plan::Free,
+        }
+    }
+
+    /// The plan of the owner of a database.
+    pub fn plan_of_database(&self, database: Uuid) -> Plan {
+        read(&self.owners)
+            .get(&database)
+            .map_or(Plan::Free, |owner| self.plan(*owner))
+    }
+
+    /// Returns whether the plan changed.
+    pub fn set_plan(&self, user: Uuid, plan: Plan) -> bool {
+        self.changed();
+        let mut paying = write(&self.paying);
+        match plan {
+            Plan::Pro => paying.insert(user),
+            Plan::Free => paying.remove(&user),
+        }
+    }
+
+    /// The databases of a person.
+    pub fn databases_of(&self, user: Uuid) -> Vec<Uuid> {
+        let owners = read(&self.owners);
+        owners
+            .iter()
+            .filter(|(_, owner)| **owner == user)
+            .map(|(database, _)| *database)
+            .collect()
     }
 
     pub fn add_key(&self, hash: Vec<u8>, key: Key) {
@@ -242,6 +289,9 @@ pub async fn keep(app: Arc<App>) {
 }
 
 const KEYS: &str = "SELECT key_hash, id, database_id, can_read, can_write FROM api_keys";
+/// While a renewal is retried, people keep what they paid for.
+pub const PAYING: &str =
+    "SELECT user_id FROM subscriptions WHERE status IN ('trialing', 'active', 'past_due')";
 const SESSIONS: &str = "SELECT token_hash, (extract(epoch FROM expires_at) * 1000)::bigint,
         users.id, login, name, avatar_url
     FROM sessions JOIN users ON users.id = user_id WHERE expires_at > now()";

@@ -59,6 +59,9 @@ For work on the website, `node nova-console/server/test/local.mjs` starts the se
 | `WEB_URL` | Address of the website. Needs HTTPS unless it is this machine. Only this website can use the console's own API. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From the GitHub app. Without them everything works but signing in. |
 | `ANTHROPIC_API_KEY` | A key from the [Claude Console](https://platform.claude.com) for the assistant on the Query page. Without it, the assistant is hidden. A Claude subscription has no such key. |
+| `BACHS_API_KEY` | A secret key from [Bachs](https://bachs.io) for selling Pro. `sk_sandbox_` keys use the sandbox, `sk_live_` keys take real payments. Without it and the next two, everybody has Free. |
+| `BACHS_WEBHOOK_SECRET` | The secret of the webhook endpoint `https://<server>/billing/webhook` in Bachs, for the events `customer.subscription.created`, `.updated` and `.deleted`. |
+| `BACHS_PRO_MONTHLY`, `BACHS_PRO_YEARLY` | The product ids of Pro paid each month and each year. The yearly one is optional. |
 | `ASSISTANT_QUESTIONS_PER_DAY` | Questions that all people together can ask the assistant in a day. Default: 300. |
 | `PORT` | Listens on this port of all addresses. Railway sets it. |
 | `LISTEN` | Address and port if there is no `PORT`. Default: `127.0.0.1:4401`. |

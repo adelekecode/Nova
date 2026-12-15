@@ -3,6 +3,7 @@
 mod assistant;
 mod auth;
 mod backup;
+mod billing;
 mod cache;
 mod claude;
 mod command;
@@ -48,7 +49,7 @@ use uuid::Uuid;
 use config::Config;
 use error::ApiError;
 use instances::{Instances, SYSTEM};
-use limits::LIMITS;
+use limits::MOST;
 use together::together;
 
 /// Each reads its files and its log, so many at once would only compete for the disk.
@@ -105,6 +106,18 @@ async fn main() -> anyhow::Result<()> {
         http,
         jobs: jobs::Jobs::default(),
     });
+    // From now on, a database starts with the limits of its owner's plan.
+    let plans = Arc::downgrade(&app);
+    instances.find_plans_with(move |database| {
+        plans.upgrade().map_or(limits::Plan::Free, |app| {
+            app.cache.plan_of_database(database)
+        })
+    });
+    if app.config.billing.is_none() {
+        info!(
+            "nothing can be bought: BACHS_API_KEY, BACHS_WEBHOOK_SECRET and BACHS_PRO_MONTHLY are not set"
+        );
+    }
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
     }
@@ -211,6 +224,9 @@ fn router(app: Arc<App>) -> Router {
             get(dashboards::answers),
         )
         .route("/databases/{id}/overview", get(overview::show))
+        .route("/billing", get(billing::show))
+        .route("/billing/checkout", post(billing::checkout))
+        .route("/billing/portal", post(billing::portal))
         .route(
             "/databases/{id}/keys",
             get(databases::keys).post(databases::create_key),
@@ -238,9 +254,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/auth/github", get(auth::start))
         .route("/auth/github/callback", get(auth::callback))
         .route("/health", get(async || "ok"))
+        // Bachs calls this itself, with a signature in place of a cookie.
+        .route("/billing/webhook", post(billing::webhook))
         .route("/", get(async move || Redirect::to(&website)))
         .fallback(async || ApiError::not_found())
-        .layer(DefaultBodyLimit::max(LIMITS.request_bytes))
+        .layer(DefaultBodyLimit::max(MOST.request_bytes))
         .layer(set(header::CACHE_CONTROL, "no-store"))
         // Nothing here is a page.
         .layer(set(

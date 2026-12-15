@@ -20,7 +20,7 @@ use crate::{
     databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
-    limits::LIMITS,
+    limits::Limits,
     time::{self, DAY, MINUTE},
     together::together,
 };
@@ -62,6 +62,7 @@ pub async fn save(
     Body(new): Body<NewQuery>,
 ) -> ApiResult<StatusCode> {
     check_owner(&app, &user, id).await?;
+    let limits = app.cache.plan(user.id).limits();
     let name = check_name(&new.name)?;
     let command = new.command.trim();
     command::check_reading(command)?;
@@ -75,11 +76,11 @@ pub async fn save(
                  SELECT count(*) FROM saved_queries WHERE database_id = $1 AND name <> $2
              ) < $4
              ON CONFLICT (database_id, name) DO UPDATE SET command = excluded.command",
-            &[&id, &name, &command, &most(LIMITS.saved_queries)],
+            &[&id, &name, &command, &most(limits.saved_queries)],
         )
         .await?;
     if saved == 0 {
-        return Err(too_many("saved queries", LIMITS.saved_queries));
+        return Err(too_many("saved queries", limits.saved_queries));
     }
     transaction.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -148,9 +149,9 @@ pub struct Contents {
 
 impl Contents {
     /// Returns the name and the charts as they are stored.
-    fn check(&self) -> ApiResult<(&str, String)> {
-        if self.charts.len() > LIMITS.charts {
-            return Err(too_many("charts on a dashboard", LIMITS.charts));
+    fn check(&self, limits: &Limits) -> ApiResult<(&str, String)> {
+        if self.charts.len() > limits.charts {
+            return Err(too_many("charts on a dashboard", limits.charts));
         }
         for chart in &self.charts {
             chart.check()?;
@@ -190,7 +191,8 @@ pub async fn create(
     Body(new): Body<Contents>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     check_owner(&app, &user, id).await?;
-    let (name, charts) = new.check()?;
+    let limits = app.cache.plan(user.id).limits();
+    let (name, charts) = new.check(limits)?;
     let mut client = app.postgres.get().await?;
     let transaction = client.transaction().await?;
     lock(&transaction, id).await?;
@@ -201,10 +203,10 @@ pub async fn create(
                  SELECT count(*) FROM dashboards WHERE database_id = $1
              ) < $4
              RETURNING id",
-            &[&id, &name, &charts, &most(LIMITS.dashboards)],
+            &[&id, &name, &charts, &most(limits.dashboards)],
         )
         .await?;
-    let row = row.ok_or_else(|| too_many("dashboards", LIMITS.dashboards))?;
+    let row = row.ok_or_else(|| too_many("dashboards", limits.dashboards))?;
     let dashboard: Uuid = row.get(0);
     transaction.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": dashboard }))))
@@ -217,7 +219,8 @@ pub async fn change(
     Body(new): Body<Contents>,
 ) -> ApiResult<StatusCode> {
     check_owner(&app, &user, id).await?;
-    let (name, charts) = new.check()?;
+    let limits = app.cache.plan(user.id).limits();
+    let (name, charts) = new.check(limits)?;
     let client = app.postgres.get().await?;
     let update = "UPDATE dashboards SET name = $3, charts = $4::text::jsonb
          WHERE id = $1 AND database_id = $2";
@@ -320,7 +323,7 @@ fn too_many(what: &str, limit: usize) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
         "TOO_MANY",
-        format!("There can be {limit} {what}. Delete one to make room."),
+        format!("Your plan has room for {limit} {what}. Delete one to make room, or upgrade."),
     )
 }
 

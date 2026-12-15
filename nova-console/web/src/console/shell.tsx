@@ -31,6 +31,7 @@ import { NewDatabaseDialog } from "./new-database.tsx";
 import { Palette } from "./palette.tsx";
 import { RunningImports } from "./running-imports.tsx";
 import { TourButton, TourGuide } from "../ui/tour.tsx";
+import { useSession } from "../lib/session.tsx";
 
 export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
@@ -227,6 +228,17 @@ export function Shell({ user }: { user: User }) {
   );
 }
 
+/** Which plan somebody has, small, beside their name. */
+function PlanBadge() {
+  const plan = useSession().data?.plan;
+  if (!plan) return null;
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-wide uppercase ${plan === "pro" ? "bg-accent text-ground" : "bg-sunken text-muted"}`}>
+      {plan}
+    </span>
+  );
+}
+
 function Account({
   user,
   theme,
@@ -275,6 +287,11 @@ function Account({
       <div className="px-2.5 py-2 text-[13px] text-muted">
         Signed in as <b className="font-semibold text-ink">{user.login}</b>
       </div>
+      <Link to="/app/billing" className={menuItem}>
+        <Icon name="key" />
+        <span className="flex-1">Plan and billing</span>
+        <PlanBadge />
+      </Link>
       <button type="button" className={menuItem} onClick={toggleTheme}>
         <Icon name={theme === "dark" ? "sun" : "moon"} />
         {theme === "dark" ? "Light colors" : "Dark colors"}

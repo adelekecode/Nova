@@ -128,7 +128,20 @@ export type Session = {
   user: User | null;
   can_sign_in: boolean;
   has_assistant: boolean;
+  /** Whether Pro can be bought on this server. */
+  can_upgrade: boolean;
+  plan: Plan;
   limits: Limits;
+};
+export type Plan = "free" | "pro";
+type Price = { amount: string; currency: string } | null;
+/** A person's plan, what Pro costs, and their subscription, as Bachs last told it. */
+export type Billing = {
+  plan: Plan;
+  can_upgrade: boolean;
+  prices?: { monthly: Price; yearly: Price };
+  subscription?: { status: string; cycle: "monthly" | "yearly"; cancel_at_period_end: boolean; current_period_end: number | null } | null;
+  limits?: { free: Limits; pro: Limits };
 };
 
 export type Stats = {

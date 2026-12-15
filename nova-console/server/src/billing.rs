@@ -1,0 +1,509 @@
+//! Paying for Pro, through Bachs.
+//!
+//! People pay on Bachs' own checkout, and manage their subscription in Bachs' portal, so no card ever reaches the
+//! console. Bachs tells the console about every change with a signed webhook, and only that decides who has Pro: a
+//! page that somebody returns to after paying proves nothing.
+
+use std::{
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use crate::{
+    App,
+    auth::User,
+    config::Billing,
+    error::{ApiError, ApiResult, Body},
+    limits::Plan,
+    time,
+    together::together,
+};
+
+/// A webhook older than this is refused, so that a recorded one can't be sent again later.
+const TOLERANCE_MS: i64 = 5 * 60 * 1000;
+/// Prices change rarely, and are asked for on every visit to the billing page.
+const PRICES_KEPT: Duration = Duration::from_secs(10 * 60);
+/// Databases that start again with new limits at the same time, after a plan changed.
+const RESTARTS_AT_ONCE: usize = 4;
+
+static PRICES: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(Mutex::default);
+
+fn billing(app: &App) -> ApiResult<&Billing> {
+    app.config.billing.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NO_BILLING",
+            "Payments aren't set up on this server yet.",
+        )
+    })
+}
+
+/// The plan of a person, what Pro costs, and their subscription.
+pub async fn show(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Value>> {
+    let plan = app.cache.plan(user.id);
+    let Some(billing) = &app.config.billing else {
+        return Ok(Json(json!({ "plan": plan, "can_upgrade": false })));
+    };
+    let subscription = async {
+        let client = app.postgres.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT status, product_id, cancel_at_period_end,
+                     (extract(epoch FROM current_period_end) * 1000)::bigint
+                 FROM subscriptions WHERE user_id = $1",
+                &[&user.id],
+            )
+            .await?;
+        ApiResult::Ok(row.map(|row| {
+            let product: String = row.get(1);
+            json!({
+                "status": row.get::<_, String>(0),
+                "cycle": if Some(&product) == billing.yearly.as_ref() { "yearly" } else { "monthly" },
+                "cancel_at_period_end": row.get::<_, bool>(2),
+                "current_period_end": row.get::<_, Option<i64>>(3),
+            })
+        }))
+    };
+    // Both are slow in a different place, so they are asked for at the same time.
+    let (subscription, prices) = tokio::join!(subscription, prices(&app, billing));
+    Ok(Json(json!({
+        "plan": plan,
+        "can_upgrade": true,
+        "prices": prices,
+        "subscription": subscription?,
+        "limits": { "free": Plan::Free.limits(), "pro": Plan::Pro.limits() },
+    })))
+}
+
+/// What Pro costs each month and each year, as Bachs knows it. Without an answer, the page shows no price.
+async fn prices(app: &App, billing: &Billing) -> Value {
+    if let Some((at, prices)) = &*lock(&PRICES)
+        && at.elapsed() < PRICES_KEPT
+    {
+        return prices.clone();
+    }
+    let price_of = async |product: Option<&String>| {
+        let product = product?;
+        let url = format!("{}/v1/products/{product}", base(billing));
+        let answer = app
+            .http
+            .get(url)
+            .bearer_auth(&billing.key)
+            .send()
+            .await
+            .ok()?;
+        let body: Value = answer.error_for_status().ok()?.json().await.ok()?;
+        Some(json!({ "amount": body["price"]["amount"], "currency": body["price"]["currency"] }))
+    };
+    let (monthly, yearly) = tokio::join!(
+        price_of(Some(&billing.monthly)),
+        price_of(billing.yearly.as_ref())
+    );
+    let prices = json!({ "monthly": monthly, "yearly": yearly });
+    if monthly.is_some() {
+        *lock(&PRICES) = Some((Instant::now(), prices.clone()));
+    }
+    prices
+}
+
+#[derive(Deserialize)]
+pub struct Buying {
+    cycle: Cycle,
+    /// Asked for when GitHub didn't share one.
+    email: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Cycle {
+    Monthly,
+    Yearly,
+}
+
+/// Starts paying for Pro: returns the address of Bachs' checkout.
+pub async fn checkout(
+    State(app): State<Arc<App>>,
+    user: User,
+    Body(buying): Body<Buying>,
+) -> ApiResult<Json<Value>> {
+    let billing = billing(&app)?;
+    if app.cache.plan(user.id) == Plan::Pro {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ALREADY_PRO",
+            "You have Pro already. Manage your subscription to change it.",
+        ));
+    }
+    let product = match buying.cycle {
+        Cycle::Monthly => &billing.monthly,
+        Cycle::Yearly => billing.yearly.as_ref().ok_or_else(|| {
+            ApiError::invalid("Pro can only be paid for each month at the moment.")
+        })?,
+    };
+    let client = app.postgres.get().await?;
+    let row = client
+        .query_one(
+            "SELECT users.email, users.name, subscriptions.customer_id FROM users
+             LEFT JOIN subscriptions ON subscriptions.user_id = users.id WHERE users.id = $1",
+            &[&user.id],
+        )
+        .await?;
+    drop(client);
+    let (email, name, customer): (Option<String>, Option<String>, Option<String>) =
+        (row.get(0), row.get(1), row.get(2));
+    let customer = match customer {
+        // The same customer, so that every payment of a person stays together.
+        Some(customer) => json!({ "customer_id": customer }),
+        None => {
+            let email = buying
+                .email
+                .map(|email| email.trim().to_owned())
+                .or(email)
+                .filter(|email| is_email(email))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "NEEDS_EMAIL",
+                        "Which email should receipts go to?",
+                    )
+                })?;
+            json!({ "email": email, "name": name.unwrap_or_else(|| user.login.clone()) })
+        }
+    };
+    let website = app.config.web_origin();
+    let session = json!({
+        "product_cart": [{ "product_id": product, "quantity": 1 }],
+        "customer": customer,
+        "billing_currency": "USD",
+        // Bachs copies this onto the subscription, so that every webhook says whose it is.
+        "metadata": { "user_id": user.id.to_string() },
+        "success_url": format!("{website}/app/billing?paid=1"),
+        "cancel_url": format!("{website}/app/billing"),
+    });
+    let answer = send(&app, billing, "/v1/checkout-sessions", &session).await?;
+    let url = answer["checkout_url"].as_str().ok_or_else(|| {
+        error!(answer = %answer, "Bachs answered a checkout without its address");
+        unavailable()
+    })?;
+    Ok(Json(json!({ "url": url })))
+}
+
+/// Opens Bachs' portal, where people change or cancel their subscription, and see their receipts.
+pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Value>> {
+    let billing = billing(&app)?;
+    let client = app.postgres.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT customer_id FROM subscriptions WHERE user_id = $1",
+            &[&user.id],
+        )
+        .await?;
+    drop(client);
+    let customer: String = row
+        .ok_or_else(|| ApiError::invalid("You haven't paid for anything yet."))?
+        .get(0);
+    let path = format!("/v1/customers/{customer}/portal-sessions");
+    let answer = send(&app, billing, &path, &json!({})).await?;
+    let url = answer["url"].as_str().ok_or_else(unavailable)?;
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn send(app: &App, billing: &Billing, path: &str, body: &Value) -> ApiResult<Value> {
+    let answer = app
+        .http
+        .post(format!("{}{path}", base(billing)))
+        .bearer_auth(&billing.key)
+        .json(body)
+        .send()
+        .await
+        .map_err(|problem| {
+            warn!(error = %problem.without_url(), "Bachs can't be reached");
+            unavailable()
+        })?;
+    let status = answer.status();
+    let body: Value = answer.json().await.unwrap_or_default();
+    if !status.is_success() {
+        error!(%status, answer = %body, path, "Bachs refused a request");
+        return Err(unavailable());
+    }
+    Ok(body)
+}
+
+fn base(billing: &Billing) -> &str {
+    billing.url.as_str().trim_end_matches('/')
+}
+
+fn unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "BILLING_UNAVAILABLE",
+        "Payments don't work at the moment. Please try again in a few minutes.",
+    )
+}
+
+fn is_email(text: &str) -> bool {
+    let Some((name, domain)) = text.split_once('@') else {
+        return false;
+    };
+    text.len() <= 254
+        && !name.is_empty()
+        && domain.contains('.')
+        && !text
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+/// What Bachs sends about a change.
+#[derive(Deserialize)]
+struct Event {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    created_at: String,
+    data: Value,
+}
+
+/// Bachs tells about subscriptions here. A failure answers 5xx, so that Bachs tries again later.
+pub async fn webhook(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    let billing = billing(&app)?;
+    let signature = headers
+        .get("x-bachs-signature-v2")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !is_signed(signature, &body, &billing.webhook_secret, time::now()) {
+        warn!("a billing webhook without a valid signature was refused");
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SIGNATURE",
+            "The signature doesn't match.",
+        ));
+    }
+    let event: Event = serde_json::from_slice(&body)
+        .map_err(|problem| ApiError::invalid(format!("This isn't an event: {problem}")))?;
+    if !event.kind.starts_with("customer.subscription.") {
+        return Ok(StatusCode::OK);
+    }
+    let Some(user) = event.data["metadata"]["user_id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+    else {
+        // Not made by the console, such as one made by hand in Bachs' dashboard.
+        warn!(
+            event = event.id,
+            "a subscription without a user was left alone"
+        );
+        return Ok(StatusCode::OK);
+    };
+    let text = |name: &str| event.data[name].as_str().map(str::to_owned);
+    let (Some(subscription), Some(customer), Some(product), Some(status)) = (
+        text("subscription_id"),
+        event.data["customer"]["customer_id"]
+            .as_str()
+            .map(str::to_owned),
+        text("product_id"),
+        text("status"),
+    ) else {
+        error!(event = event.id, "a subscription event without its parts");
+        return Ok(StatusCode::OK);
+    };
+    let period_end = text("current_period_end");
+    let cancels = event.data["cancel_at_period_end"]
+        .as_bool()
+        .unwrap_or(false);
+
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    let is_new = transaction
+        .execute(
+            "INSERT INTO billing_events (id) VALUES ($1) ON CONFLICT DO NOTHING",
+            &[&event.id],
+        )
+        .await?;
+    if is_new == 0 {
+        return Ok(StatusCode::OK);
+    }
+    // Only a newer event changes what is stored, as they can arrive in any order. A person that no longer exists
+    // has nothing to change.
+    transaction
+        .execute(
+            "INSERT INTO subscriptions (user_id, customer_id, subscription_id, product_id, status,
+                 current_period_end, cancel_at_period_end, changed_at)
+             SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean,
+                 $8::text::timestamptz
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid)
+             ON CONFLICT (user_id) DO UPDATE SET customer_id = excluded.customer_id,
+                 subscription_id = excluded.subscription_id, product_id = excluded.product_id,
+                 status = excluded.status, current_period_end = excluded.current_period_end,
+                 cancel_at_period_end = excluded.cancel_at_period_end, changed_at = excluded.changed_at
+             WHERE subscriptions.changed_at <= excluded.changed_at",
+            &[
+                &user,
+                &customer,
+                &subscription,
+                &product,
+                &status,
+                &period_end,
+                &cancels,
+                &event.created_at,
+            ],
+        )
+        .await?;
+    let query = format!("{} AND user_id = $1", crate::cache::PAYING);
+    let is_paying = transaction.query_opt(&query, &[&user]).await?.is_some();
+    transaction.commit().await?;
+    drop(client);
+
+    let plan = if is_paying { Plan::Pro } else { Plan::Free };
+    if app.cache.set_plan(user, plan) {
+        info!(%user, ?plan, "a plan changed");
+        // Running databases start again with the new limits. Nobody waits for that, Bachs least of all.
+        tokio::spawn(take_new_plan(Arc::clone(&app), user));
+    }
+    Ok(StatusCode::OK)
+}
+
+async fn take_new_plan(app: Arc<App>, user: Uuid) {
+    let running: Vec<Uuid> = app
+        .cache
+        .databases_of(user)
+        .into_iter()
+        .filter(|database| app.instances.get(*database).is_some())
+        .collect();
+    let restarts = running
+        .iter()
+        .map(|database| app.instances.take_new_plan(*database));
+    together(RESTARTS_AT_ONCE, restarts.collect()).await;
+}
+
+/// Checks `t=<seconds>,v1=<hex>,v1=<hex>`. During a change of the secret there is one `v1` for each, and one that
+/// matches is enough.
+fn is_signed(header: &str, body: &[u8], secret: &str, now_ms: i64) -> bool {
+    let parts: Vec<(&str, &str)> = header
+        .split(',')
+        .filter_map(|part| part.trim().split_once('='))
+        .collect();
+    let Some(seconds) = parts
+        .iter()
+        .find(|(name, _)| *name == "t")
+        .and_then(|(_, value)| value.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    if (now_ms - seconds.saturating_mul(1000)).abs() > TOLERANCE_MS {
+        return false;
+    }
+    parts
+        .iter()
+        .filter(|(name, _)| *name == "v1")
+        .filter_map(|(_, value)| decode_hex(value))
+        .any(|signature| {
+            let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()) else {
+                return false;
+            };
+            mac.update(seconds.to_string().as_bytes());
+            mac.update(b".");
+            mac.update(body);
+            // In constant time, so that the answer's timing says nothing about the right signature.
+            mac.verify_slice(&signature).is_ok()
+        })
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sign(seconds: i64, body: &[u8], secret: &str) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{seconds}.").as_bytes());
+        mac.update(body);
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn only_webhooks_from_bachs_count() {
+        let body = br#"{"id":"evt_1","type":"customer.subscription.created"}"#;
+        let (now, secret) = (1_800_000_000_000_i64, "whsec_test");
+        let seconds = now / 1000;
+        let good = sign(seconds, body, secret);
+        assert!(is_signed(
+            &format!("t={seconds},v1={good}"),
+            body,
+            secret,
+            now
+        ));
+        // During a change of the secret, one of several is enough.
+        let other = sign(seconds, body, "whsec_old");
+        assert!(is_signed(
+            &format!("t={seconds},v1={other},v1={good}"),
+            body,
+            secret,
+            now
+        ));
+        // Another body, another secret, an old delivery, or no signature at all.
+        assert!(!is_signed(
+            &format!("t={seconds},v1={good}"),
+            b"{}",
+            secret,
+            now
+        ));
+        assert!(!is_signed(
+            &format!("t={seconds},v1={other}"),
+            body,
+            secret,
+            now
+        ));
+        assert!(!is_signed(
+            &format!("t={seconds},v1={good}"),
+            body,
+            secret,
+            now + 10 * 60 * 1000
+        ));
+        assert!(!is_signed(&format!("t={seconds}"), body, secret, now));
+        assert!(!is_signed("", body, secret, now));
+        assert!(!is_signed(&format!("t={seconds},v1=zz"), body, secret, now));
+    }
+
+    #[test]
+    fn emails_are_checked_roughly() {
+        assert!(is_email("ada@example.com"));
+        assert!(!is_email("ada"));
+        assert!(!is_email("@example.com"));
+        assert!(!is_email("ada @example.com"));
+        assert!(!is_email("ada@localhost"));
+    }
+}

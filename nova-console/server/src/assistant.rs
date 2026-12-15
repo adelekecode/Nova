@@ -25,7 +25,6 @@ use crate::{
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
     jobs::Jobs,
-    limits::LIMITS,
     time,
     together::together,
 };
@@ -155,6 +154,7 @@ fn check(asked: &Asked) -> ApiResult<()> {
 
 /// Counts one question, and returns how many are left today.
 pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<i32> {
+    let most = app.cache.plan(user.id).limits().assistant_questions;
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
@@ -165,7 +165,7 @@ pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiRes
              ON CONFLICT (day, user_id) DO UPDATE SET asked = assistant_questions.asked + 1
                  WHERE assistant_questions.asked < $3
              RETURNING asked",
-            &[&user.id, &of_everybody, &LIMITS.assistant_questions],
+            &[&user.id, &of_everybody, &most],
         )
         .await?;
     let asked: i32 = row
@@ -175,7 +175,7 @@ pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiRes
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "ASSISTANT_LIMIT", message)
         })?
         .get(0);
-    Ok(LIMITS.assistant_questions - asked)
+    Ok(most - asked)
 }
 
 /// The metrics of a database with their labels and some values of each.

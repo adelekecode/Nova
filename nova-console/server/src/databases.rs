@@ -21,7 +21,6 @@ use crate::{
     command::{self, Access, Answer, Question},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
-    limits::LIMITS,
     secret, time,
     together::together,
 };
@@ -118,7 +117,7 @@ pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec
     let rows = client.query(&query, &[&user.id]).await?;
     drop(client);
     let databases = rows.iter().map(|row| describe(&app, row)).collect();
-    Ok(Json(together(LIMITS.databases, databases).await))
+    Ok(Json(together(8, databases).await))
 }
 
 #[derive(Deserialize)]
@@ -148,14 +147,12 @@ pub async fn create(
         )
         .await?
         .get(0);
-    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.databases {
+    let most = app.cache.plan(user.id).limits().databases;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= most {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "TOO_MANY_DATABASES",
-            format!(
-                "You can have {} databases. Delete one to make room.",
-                LIMITS.databases
-            ),
+            format!("Your plan has {most} databases. Delete one to make room, or upgrade."),
         ));
     }
     let query =
@@ -426,7 +423,7 @@ pub async fn import(
 ) -> ApiResult<Json<Value>> {
     let instance = find_running(&app, &user, id).await?;
     instance.writes.check()?;
-    let written = command::write(&instance, body.read()?).await?;
+    let written = command::write(&instance, body.read(instance.limits)?).await?;
     Ok(Json(json!({ "written": written })))
 }
 
@@ -493,13 +490,13 @@ pub async fn create_key(
         )
         .await?
         .get(0);
-    if usize::try_from(count).unwrap_or(usize::MAX) >= LIMITS.keys {
+    let most = app.cache.plan(user.id).limits().keys;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= most {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "TOO_MANY_KEYS",
             format!(
-                "A database can have {} keys. Delete one to make room.",
-                LIMITS.keys
+                "A database on your plan can have {most} keys. Delete one to make room, or upgrade."
             ),
         ));
     }

@@ -144,7 +144,7 @@ fn check(asked: &Asked) -> ApiResult<()> {
             .turns
             .iter()
             .all(|turn| turn.text.chars().count() <= MAX_TEXT && turn.charts.len() <= MAX_CHARTS)
-        && asked.dashboard.len() <= crate::limits::LIMITS.charts
+        && asked.dashboard.len() <= crate::limits::MOST.charts
         && asked
             .clock
             .as_deref()

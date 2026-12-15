@@ -1,4 +1,4 @@
-//! What a free database can use, and how often it can be asked.
+//! What a database can use on each plan, and how often it can be asked.
 
 use std::{
     sync::Mutex,
@@ -13,8 +13,8 @@ use crate::{
     time::DAY,
 };
 
-/// Limits of every database. They are part of the answers, so that the website can't disagree with them.
-#[derive(Clone, Copy, Serialize)]
+/// Limits of a database and its owner. They are part of the answers, so that the website can't disagree with them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Limits {
     pub databases: usize,
     pub keys: usize,
@@ -41,7 +41,28 @@ pub struct Limits {
     pub charts: usize,
 }
 
-pub const LIMITS: Limits = Limits {
+/// What somebody pays for. Pro is given by a subscription that has access, and Free otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Plan {
+    #[default]
+    Free,
+    Pro,
+}
+
+impl Plan {
+    pub const fn limits(self) -> &'static Limits {
+        match self {
+            Self::Free => &FREE,
+            Self::Pro => &PRO,
+        }
+    }
+}
+
+/// The largest of every limit, for what all plans share, such as the size of a request.
+pub const MOST: &Limits = &PRO;
+
+pub const FREE: Limits = Limits {
     databases: 3,
     keys: 10,
     memory_bytes: 64 * 1024 * 1024,
@@ -61,6 +82,28 @@ pub const LIMITS: Limits = Limits {
     saved_queries: 50,
     dashboards: 10,
     charts: 12,
+};
+
+pub const PRO: Limits = Limits {
+    databases: 10,
+    keys: 50,
+    memory_bytes: 512 * 1024 * 1024,
+    disk_bytes: 10 * 1024 * 1024 * 1024,
+    series: 200_000,
+    retention_ms: 365 * DAY,
+    points_per_request: 50_000,
+    points_per_import: 100_000,
+    writes_per_second: 1_000.0,
+    reads_per_second: 200.0,
+    request_bytes: 8 * 1024 * 1024,
+    query_series: 10_000,
+    query_points_read: 200_000_000,
+    query_points_returned: 1_000_000,
+    query_ms: 30_000,
+    assistant_questions: 400,
+    saved_queries: 500,
+    dashboards: 50,
+    charts: 24,
 };
 
 /// Allows a number of requests per second, and twice as many at once after a pause.
@@ -113,6 +156,23 @@ impl RateLimit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pro_gives_at_least_as_much_as_free() {
+        let (free, pro) = (Plan::Free.limits(), Plan::Pro.limits());
+        assert!(pro.databases >= free.databases && pro.keys >= free.keys);
+        assert!(pro.memory_bytes >= free.memory_bytes && pro.disk_bytes >= free.disk_bytes);
+        assert!(pro.series >= free.series && pro.retention_ms >= free.retention_ms);
+        assert!(
+            pro.points_per_request >= free.points_per_request
+                && pro.request_bytes >= free.request_bytes
+        );
+        assert!(
+            pro.query_ms >= free.query_ms && pro.assistant_questions >= free.assistant_questions
+        );
+        assert!(pro.dashboards >= free.dashboards && pro.charts >= free.charts);
+        assert_eq!(MOST, Plan::Pro.limits());
+    }
 
     #[test]
     fn requests_are_allowed_again_after_a_while() {

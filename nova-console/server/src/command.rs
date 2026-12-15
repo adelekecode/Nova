@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     error::{ApiError, ApiResult},
     instances::Instance,
-    limits::LIMITS,
+    limits::Limits,
     time::{self, DAY, HOUR, MINUTE, SECOND},
 };
 
@@ -364,8 +364,8 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         }
         Command::Retention(_) => {
             return Err(ApiError::invalid(format!(
-                "How long points are kept can't be changed yet. Databases here keep them for {} days.",
-                LIMITS.retention_ms / DAY
+                "How long points are kept can't be changed yet. This database keeps them for {} days.",
+                instance.limits.retention_ms / DAY
             )));
         }
         Command::Delete(_) => {
@@ -702,9 +702,9 @@ struct ImportedSeries {
 }
 
 impl Import {
-    pub fn read(self) -> ApiResult<Vec<(SeriesKey, Point)>> {
-        if self.points.len() > LIMITS.points_per_import {
-            return Err(too_many_points(LIMITS.points_per_import));
+    pub fn read(self, limits: &Limits) -> ApiResult<Vec<(SeriesKey, Point)>> {
+        if self.points.len() > limits.points_per_import {
+            return Err(too_many_points(limits.points_per_import));
         }
         let series = self
             .series
@@ -730,7 +730,7 @@ fn too_many_points(limit: usize) -> ApiError {
 }
 
 /// Reads one point, a list of them, or an object with the list in `points`.
-pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
+pub fn read_points(body: Value, limits: &Limits) -> ApiResult<Vec<(SeriesKey, Point)>> {
     let points = match body {
         Value::Object(mut body) if body.contains_key("points") => {
             body.remove("points").unwrap_or_default()
@@ -744,8 +744,8 @@ pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
              \"kitchen\"}}, \"value\": 21.5}}."
         ))
     })?;
-    if points.len() > LIMITS.points_per_request {
-        return Err(too_many_points(LIMITS.points_per_request));
+    if points.len() > limits.points_per_request {
+        return Err(too_many_points(limits.points_per_request));
     }
     let now = time::now();
     points.into_iter().map(|point| point.read(now)).collect()
@@ -754,7 +754,8 @@ pub fn read_points(body: Value) -> ApiResult<Vec<(SeriesKey, Point)>> {
 /// Stores points after checking what Nova itself doesn't know: the space that a database can use, and mistakes
 /// that would make points disappear at once.
 pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiResult<usize> {
-    if instance.disk_bytes().await >= LIMITS.disk_bytes {
+    let limits = instance.limits;
+    if instance.disk_bytes().await >= limits.disk_bytes {
         return Err(ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "DATABASE_FULL",
@@ -762,7 +763,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
         ));
     }
     let now = time::now();
-    let oldest = now - LIMITS.retention_ms;
+    let oldest = now - limits.retention_ms;
     for (_, point) in &points {
         if !point.value.is_finite() {
             return Err(ApiError::invalid("A value has to be a finite number."));
@@ -775,7 +776,7 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
                     "The time {} is more than {} days ago, so the point would expire at once. Times are in \
                      milliseconds, not seconds.",
                     point.timestamp,
-                    LIMITS.retention_ms / DAY
+                    limits.retention_ms / DAY
                 ),
             ));
         }

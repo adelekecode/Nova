@@ -18,7 +18,7 @@ use crate::{
     App,
     config::{Config, GithubKeys},
     error::{ApiError, ApiResult},
-    limits::LIMITS,
+    limits::Plan,
     secret,
 };
 
@@ -55,11 +55,16 @@ async fn find_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<User>> {
 /// Tells the website who is signed in, and what it needs to know before anybody is.
 pub async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let user = find_user(&app, &headers).await?;
+    let plan = user
+        .as_ref()
+        .map_or(Plan::Free, |user| app.cache.plan(user.id));
     Ok(Json(json!({
         "user": user,
         "can_sign_in": app.config.github.is_some(),
         "has_assistant": app.config.claude.is_some(),
-        "limits": LIMITS,
+        "can_upgrade": app.config.billing.is_some(),
+        "plan": plan,
+        "limits": plan.limits(),
     })))
 }
 

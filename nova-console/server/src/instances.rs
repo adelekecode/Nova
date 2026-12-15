@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    limits::{LIMITS, RateLimit},
+    limits::{Limits, Plan, RateLimit},
     live::Live,
     secret,
     time::DAY,
@@ -55,6 +55,8 @@ pub struct Instance {
     disk: Mutex<(u64, Option<Instant>)>,
     pub writes: RateLimit,
     pub reads: RateLimit,
+    /// Of the plan its owner had when it started. A new plan starts it again.
+    pub limits: &'static Limits,
     pub live: Live,
     /// Counted since the last time that they were stored.
     pub points_written: AtomicU64,
@@ -87,6 +89,8 @@ pub struct Instances {
     /// Held while a database starts or stops, so that only one thing happens to it at a time.
     changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     crashed: mpsc::UnboundedSender<Uuid>,
+    /// Which plan the owner of a database has. Set once, when everything else is ready.
+    plans: std::sync::OnceLock<Box<dyn Fn(Uuid) -> Plan + Send + Sync>>,
 }
 
 impl Instances {
@@ -115,6 +119,7 @@ impl Instances {
             slots: Mutex::default(),
             changes: Mutex::default(),
             crashed,
+            plans: std::sync::OnceLock::new(),
         });
         let supervisor = Arc::downgrade(&instances);
         tokio::spawn(async move {
@@ -126,6 +131,16 @@ impl Instances {
             }
         });
         Ok(instances)
+    }
+
+    /// Tells how to find the plan of each database. Until then, every database starts with the limits of Free.
+    pub fn find_plans_with(&self, plan_of: impl Fn(Uuid) -> Plan + Send + Sync + 'static) {
+        let _ = self.plans.set(Box::new(plan_of));
+    }
+
+    /// Starts a running database again, so that it gets the limits of its owner's new plan.
+    pub async fn take_new_plan(&self, id: Uuid) {
+        self.while_still(id, async |_| ()).await;
     }
 
     pub fn state(&self, id: Uuid) -> State {
@@ -279,6 +294,8 @@ impl Instances {
         &self,
         id: Uuid,
     ) -> anyhow::Result<(Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>)> {
+        let plan = self.plans.get().map_or(Plan::Free, |plan_of| plan_of(id));
+        let limits = plan.limits();
         let directory = self.directory(id);
         tokio::fs::create_dir_all(&directory).await?;
         end_leftover(&directory).await;
@@ -302,26 +319,26 @@ impl Instances {
             .arg(&data_dir)
             .arg("--password-file")
             .arg(&password_file)
-            .args(["--max-memory-bytes", &LIMITS.memory_bytes.to_string()])
+            .args(["--max-memory-bytes", &limits.memory_bytes.to_string()])
             .args(["--max-segment-points", "250000"])
             .args(["--max-segment-bytes", "16777216"])
-            .args(["--max-series", &LIMITS.series.to_string()])
-            .args(["--max-series-per-metric", &LIMITS.series.to_string()])
-            .args(["--max-values-per-label", &LIMITS.series.to_string()])
-            .args(["--retention", &format!("{}d", LIMITS.retention_ms / DAY)])
+            .args(["--max-series", &limits.series.to_string()])
+            .args(["--max-series-per-metric", &limits.series.to_string()])
+            .args(["--max-values-per-label", &limits.series.to_string()])
+            .args(["--retention", &format!("{}d", limits.retention_ms / DAY)])
             .args(["--max-connections", "64"])
             .args(["--max-concurrent-queries", &QUERIES_AT_ONCE.to_string()])
-            .args(["--max-query-series", &LIMITS.query_series.to_string()])
+            .args(["--max-query-series", &limits.query_series.to_string()])
             .args([
                 "--max-query-scanned-points",
-                &LIMITS.query_points_read.to_string(),
+                &limits.query_points_read.to_string(),
             ])
             .args([
                 "--max-query-result-points",
-                &LIMITS.query_points_returned.to_string(),
+                &limits.query_points_returned.to_string(),
             ])
             .args(["--max-query-memory-bytes", "67108864"])
-            .args(["--query-timeout-ms", &LIMITS.query_ms.to_string()])
+            .args(["--query-timeout-ms", &limits.query_ms.to_string()])
             // The console's own environment holds secrets that a database has no use for.
             .env_clear()
             .env("NO_COLOR", "1")
@@ -356,8 +373,9 @@ impl Instances {
             password,
             data_dir,
             disk: Mutex::new((0, None)),
-            writes: RateLimit::new(LIMITS.writes_per_second),
-            reads: RateLimit::new(LIMITS.reads_per_second),
+            writes: RateLimit::new(limits.writes_per_second),
+            reads: RateLimit::new(limits.reads_per_second),
+            limits,
             live: Live::default(),
             points_written: AtomicU64::new(0),
             queries: AtomicU64::new(0),

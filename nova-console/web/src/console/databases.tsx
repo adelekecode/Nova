@@ -4,7 +4,7 @@ import { messageOf } from "../lib/api.ts";
 import { bytes, count } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
-import { Button, Problem, StateLabel } from "../ui/basics.tsx";
+import { Button, LinkButton, Problem, StateLabel } from "../ui/basics.tsx";
 import { Icon } from "../ui/icons.tsx";
 import { NewDatabaseForm } from "./new-database.tsx";
 import { Page, PageHeader, useShell, Waiting } from "./shell.tsx";
@@ -64,6 +64,9 @@ export function Databases() {
             ? `All ${limit} are in use. Delete one to make room.`
             : `${data.length} of ${limit}`}
         </span>
+        {isFull && session?.plan === "free" && session.can_upgrade && (
+          <LinkButton look="quiet" to="/app/billing">Upgrade for more</LinkButton>
+        )}
         <Button icon="plus" data-tour="new-database" onClick={openNew} disabled={isFull}>
           New database
         </Button>
