@@ -441,6 +441,13 @@ metric `nova_memory_level` has the level.
 On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
 systems, it stays at level 0 and keeps the limits from the start.
 
+On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
+Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
+Nova running out of memory and not. glibc only reads `MALLOC_ARENA_MAX` when a program starts, so Nova starts itself
+again with `MALLOC_ARENA_MAX=2` once, as the same process with the same arguments, unless `MALLOC_ARENA_MAX` is set
+already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
+`/status` shows it as `memory_heaps`.
+
 ### Mistakes in settings
 
 **Mistakes are found at the start:**

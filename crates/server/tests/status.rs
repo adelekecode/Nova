@@ -262,6 +262,7 @@ async fn metrics_count_what_clients_do() {
     ] {
         assert!(summary.lines().any(|found| found == line), "{summary}");
     }
+    assert!(summary.contains("\nmemory_heaps: "), "{summary}");
 }
 
 #[tokio::test]

@@ -191,6 +191,7 @@ impl Monitor {
                     status.memory_bytes, engine_limits.memory.total_bytes
                 ),
             );
+            line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
             if engine.durability() == Durability::Unsafe {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
