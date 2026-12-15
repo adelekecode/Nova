@@ -281,11 +281,14 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use nova_compression::CodecError;
+    use nova_types::SeriesKey;
+
     use super::{
         AT_START, IN_BACKGROUND, damaged_directory, is_damage, make_room, put_aside,
         put_bytes_aside, read_again, read_part_again,
     };
-    use crate::StorageError;
+    use crate::{BlockFault, DamagedBlock, StorageError};
 
     const SHORT: &[Duration] = &[Duration::ZERO, Duration::from_millis(1)];
 
@@ -352,6 +355,15 @@ mod tests {
         // A file that ends before the part is damaged.
         let found = read_part_again(&path, &file, 8..12, SHORT, |bytes| Ok(bytes.to_vec()));
         assert!(matches!(found, Err(StorageError::Damaged { .. })));
+        // Other errors of the read say nothing about the bytes, and end it at once.
+        let write_only = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        attempts.set(0);
+        let found = read_part_again(&path, &write_only, 2..5, SHORT, |_| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(found, Err(StorageError::Io { .. })));
+        assert_eq!(attempts.get(), 0);
     }
 
     #[test]
@@ -369,6 +381,20 @@ mod tests {
         };
         assert!(!is_damage(&newer));
         assert!(!is_damage(&StorageError::MissingSegment("x".into())));
+        let block = |fault| {
+            StorageError::DamagedBlock(DamagedBlock {
+                path: "x".into(),
+                series: "cpu".parse::<SeriesKey>().unwrap(),
+                block: 0,
+                bytes: 0..1,
+                fault,
+            })
+        };
+        assert!(is_damage(&block(BlockFault::Checksum)));
+        // A codec of a newer version.
+        assert!(!is_damage(&block(BlockFault::Column(
+            CodecError::UnknownCodec
+        ))));
     }
 
     #[test]
@@ -400,6 +426,12 @@ mod tests {
             assert!(matches!(error, StorageError::InvalidInput(_)), "{name:?}");
         }
         assert!(put_aside(data.path(), "/".as_ref()).is_err());
+        // A folder can't get a second name, and it isn't a file that could be copied either.
+        let folder = data.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        assert!(put_aside(data.path(), &folder).is_err());
+        let kept = fs::read_dir(damaged_directory(data.path())).unwrap();
+        assert_eq!(kept.count(), 3);
     }
 
     #[test]
