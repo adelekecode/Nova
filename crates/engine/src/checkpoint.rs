@@ -1271,6 +1271,7 @@ pub mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         fs,
+        hash::Hash,
         io::Error,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, mpsc},
@@ -1403,6 +1404,17 @@ pub mod tests {
             }
         }
         Ok(files)
+    }
+
+    /// Returns whether the long versions of the tests of crashes and power loss run, as the scheduled checks do with
+    /// `NOVA_LONG_TESTS` set. Otherwise they check one state of each kind, which takes seconds.
+    pub fn is_long() -> bool {
+        std::env::var_os("NOVA_LONG_TESTS").is_some()
+    }
+
+    /// Returns whether to check a state of some kind: always in a long run, and otherwise only the first of each kind.
+    pub fn keeps<K: Eq + Hash>(seen: &mut HashSet<K>, kind: K) -> bool {
+        is_long() || seen.insert(kind)
     }
 
     /// Copies a data directory as it is at one moment, even if another thread is changing it.
@@ -1541,11 +1553,17 @@ pub mod tests {
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
         assert_eq!(stages.len(), STAGES.len());
         let mut nested_stages = HashSet::new();
+        let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
         for image in images {
+            if !keeps(&mut kinds, image.stage) {
+                continue;
+            }
             let model = &models[image.operation];
             for nested in recover(&image, model) {
                 nested_stages.insert(nested.stage);
-                recover(&nested, model);
+                if keeps(&mut nested_kinds, nested.stage) {
+                    recover(&nested, model);
+                }
             }
         }
         // Recovery itself does all of these, so crashes during each were covered as well.

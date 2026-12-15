@@ -19,7 +19,7 @@ harness = false
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-nova-client.workspace = true
+nova-client = { workspace = true, features = ["tls"] }
 nova-engine.workspace = true
 nova-server.workspace = true
 serde.workspace = true

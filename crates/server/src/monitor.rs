@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write,
     sync::{
-        Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime},
@@ -15,7 +15,8 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
 use nova_protocol::Command;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, problems::Problem,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    logins::Logins, problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -29,9 +30,22 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
-    /// Set if there is an address for HTTP.
-    pub(crate) has_http: AtomicBool,
+    /// Why changed files with passwords or certificates can't be used.
+    reload_failure: Mutex<Option<String>>,
+    /// What the server listens on. Nothing until it does.
+    addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+}
+
+/// Which addresses there are, and whether connections to them are encrypted.
+#[derive(Debug)]
+pub struct ShownAddresses {
+    pub is_plain: bool,
+    pub is_encrypted: bool,
+    /// Whether HTTP is encrypted, if there is an address for it.
+    pub http: Option<bool>,
+    /// The certificate for all that are encrypted.
+    pub certificate: Option<Certificate>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +60,8 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
-    has_password: bool,
+    /// Who may connect, if not everyone may.
+    logins: Option<Arc<Logins>>,
 }
 
 impl Default for Monitor {
@@ -57,26 +72,51 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
-            has_http: AtomicBool::new(false),
+            reload_failure: Mutex::default(),
+            addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
         }
     }
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
+    pub(crate) fn start(
+        &self,
+        engine: &SharedEngine,
+        limits: ServerLimits,
+        logins: Option<Arc<Logins>>,
+    ) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
         let _ = self.serving.set(Serving {
             engine,
             limits,
-            has_password,
+            logins,
         });
         *self.lock_phase() = Phase::Running;
     }
 
+    pub(crate) fn show_addresses(&self, addresses: ShownAddresses) {
+        let _ = self.addresses.set(addresses);
+    }
+
     pub(crate) fn stop(&self) {
         *self.lock_phase() = Phase::Stopping;
+    }
+
+    /// Says why changed files with passwords or certificates can't be used, or that they are.
+    pub(crate) fn report_reload(&self, failure: Option<String>) {
+        *self.lock_reload() = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_failure(&self) -> Option<String> {
+        self.lock_reload().clone()
+    }
+
+    fn lock_reload(&self) -> MutexGuard<'_, Option<String>> {
+        let failure = self.reload_failure.lock();
+        failure.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn report_writer_stopped(&self) {
@@ -147,18 +187,38 @@ impl Monitor {
                 "connections_before_login",
                 &metrics.connections_before_login.get(),
             );
-            let password = if serving.has_password {
-                "needed"
-            } else {
-                "none"
-            };
+            let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
-            let http = if self.has_http.load(Relaxed) {
-                "on, not encrypted"
-            } else {
-                "off"
-            };
-            line("http", &http);
+            if let Some(logins) = &serving.logins {
+                line("users", &logins.users());
+            }
+            if let Some(addresses) = self.addresses.get() {
+                let encryption = match (addresses.is_plain, addresses.is_encrypted) {
+                    (true, true) => "on one of two addresses",
+                    (false, true) => "always",
+                    (_, false) => "none",
+                };
+                line("encryption", &encryption);
+                let certificate = addresses.certificate.as_ref();
+                if let Some(until) = certificate.and_then(Certificate::valid_until) {
+                    let days = days_until(until);
+                    line("certificate", &format_args!("valid for {days} more days"));
+                }
+                let http = match addresses.http {
+                    Some(true) => "on, encrypted",
+                    Some(false) => "on, not encrypted",
+                    None => "off",
+                };
+                line("http", &http);
+            }
+            #[cfg(feature = "http")]
+            if let Some((ago, refused)) = metrics.prometheus.describe() {
+                let ago = ago.as_secs();
+                line(
+                    "prometheus",
+                    &format_args!("last request {ago} seconds ago, {refused} samples refused"),
+                );
+            }
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
@@ -211,6 +271,13 @@ impl Monitor {
         if let Some((problem, text)) = self.fatal_problem() {
             problems.push((problem, text.to_owned()));
         }
+        if let Some(failure) = &*self.lock_reload() {
+            let text = format!(
+                "changed passwords or certificates can't be used, so the old ones still are: {}",
+                failure.replace('\n', " ")
+            );
+            problems.push((Problem::ReloadFailed, text));
+        }
         for (problem, what, failure) in [
             (
                 Problem::WriteFailed,
@@ -254,6 +321,9 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        let certificate = certificate.and_then(Certificate::problem);
+        problems.extend(certificate.map(|text| (Problem::Certificate, text)));
         if status.is_waiting_for_room {
             problems.push((Problem::WaitingForRoom, WAITING_FOR_ROOM.to_owned()));
         }
@@ -295,13 +365,27 @@ impl Monitor {
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
         );
+        let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
+        if let Some(until) = certificate.and_then(Certificate::valid_until) {
+            text.gauge(
+                "nova_certificate_expiry_timestamp_seconds",
+                "Until when clients accept the certificate of the server, as a Unix timestamp.",
+                until,
+            );
+        }
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
-            write_engine_status(&engine, &mut text);
+            write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
         }
         text.finish()
     }
+}
+
+/// Returns how many whole days are left until a time in seconds since 1970.
+fn days_until(time: u64) -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -362,11 +446,13 @@ pub enum RequestKind {
     HttpWrite,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     HttpQuery,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    PrometheusWrite,
 }
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 18] = [
+    const NAMES: [&str; 19] = [
         "ping",
         "write",
         "batch",
@@ -385,6 +471,7 @@ impl RequestKind {
         "invalid",
         "http_write",
         "http_query",
+        "prometheus_write",
     ];
 
     const fn name(self) -> &'static str {
@@ -421,7 +508,11 @@ pub struct ServerMetrics {
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
     pub http_body_bytes: Gauge,
+    #[cfg(feature = "http")]
+    pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
+    #[cfg(feature = "tls")]
+    pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,
@@ -485,6 +576,8 @@ impl ServerMetrics {
             "Memory that is reserved for the bodies of HTTP requests, and for their points.",
             self.http_body_bytes.get(),
         );
+        #[cfg(feature = "http")]
+        self.prometheus.write(text);
         text.counter(
             "nova_connections_accepted",
             "Client connections that were accepted.",
@@ -651,7 +744,7 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, text: &mut Exposition) {
+fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Exposition) {
     let status = engine.status();
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
@@ -714,6 +807,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
+        ("reload", has_reload_failed),
     ];
     let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
     text.gauges(
@@ -790,7 +884,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -817,7 +911,7 @@ mod tests {
         limits.series.series = 1;
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
@@ -839,7 +933,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let (queue, task) = WriteQueue::start(
             Arc::clone(&engine),
             Arc::clone(&monitor),
@@ -865,7 +959,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());

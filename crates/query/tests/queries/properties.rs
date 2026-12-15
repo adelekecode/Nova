@@ -1,6 +1,7 @@
 //! Random queries over random data, compared with the reference executor.
 
 use nova_query::{Aggregation, Function, Limits, Operation, SeriesResult, TimeRange};
+use nova_types::STALE_MARKER;
 use proptest::{
     collection::{btree_map, vec},
     option,
@@ -21,6 +22,7 @@ fn value() -> impl Strategy<Value = f64> {
     prop_oneof![
         40 => (-400_i32..400).prop_map(|quarters| f64::from(quarters) / 4.0),
         1 => select(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0]),
+        3 => Just(f64::from_bits(STALE_MARKER)),
     ]
 }
 

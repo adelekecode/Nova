@@ -223,8 +223,9 @@ AUTH 3f1c...
 OK
 ```
 
-Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The only user is
-`default`, who doesn't have to be named. The answer to a wrong password takes a second, and the third ends the connection.
+Until then, every other command is refused with `NOAUTH` and not carried out, and a request can have 1 KiB. The user
+`default` doesn't have to be named. [Others](OPERATIONS.md#users) do, as in `AUTH grafana 3f1c...`, and may be allowed to send
+only some commands. The rest is refused with `NOPERM`. The answer to a wrong password takes a second, and the third ends the connection.
 A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
 
 ## Formats and limits
@@ -305,14 +306,18 @@ identifier that a client can match on without parsing the human-readable message
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
+| `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
+| `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
+| `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
+| `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
 | `CORRUPT` | A [log](OPERATIONS.md#repairing-a-damaged-log) or a [segment](OPERATIONS.md#repairing-damaged-segments) is damaged and needs a repair |
@@ -379,6 +384,25 @@ input is accepted and reuses one connection:
 printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 ```
 
+### Encryption
+
+If the server has [an address for encrypted connections](OPERATIONS.md#encryption), give `nova-cli` that address and say
+which certificates to trust:
+
+```bash
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
+```
+
+- `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
+- `--tls-ca` only trusts what is in a file. That is the certificate of the server itself if you made it, and otherwise that
+  of its issuer. `NOVA_TLS_CA` can name the file too.
+
+The certificate has to be for the host in the address.
+
+Before `nova-cli` sends a password to another machine without encryption, it warns you. There is no option to trust any
+server.
+
 ### Passwords
 
 If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it from the first of these that is set:
@@ -390,6 +414,9 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 ```bash
 NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
 ```
+
+If the server [has several users](OPERATIONS.md#users), name yours with `--user` or `NOVA_USER`. Otherwise, the password is
+that of `default`.
 
 - There is no option for the password itself, and `nova-cli AUTH ...` is refused, because others can see the command
   line and the shell saves it.

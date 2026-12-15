@@ -30,6 +30,7 @@ NOTICES = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNO
 KNOWN = {
     "MIT": ["Permission is hereby granted, free of charge", "shall be included in all copies"],
     "BSD-3-Clause": ["Redistribution and use in source and binary forms", "Neither the name"],
+    "ISC": ["Permission to use, copy, modify, and/or distribute this software for any"],
     "Unicode-3.0": ["UNICODE LICENSE V3"],
     "BSL-1.0": ["Boost Software License"],
     "Apache-2.0": ["Apache License", "Version 2.0, January 2004", "TERMS AND CONDITIONS"],

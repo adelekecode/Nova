@@ -139,7 +139,7 @@ fn settings_can_be_checked_without_starting() {
         (
             "listen = \"127.0.0.1:7424\"\nhttp_listen = \"127.0.0.1:7424\"",
             &[],
-            "http_listen can't be used: 127.0.0.1:7424 is also the address of another setting",
+            "http_listen can't be used: 127.0.0.1:7424 is also the address in listen",
         ),
         #[cfg(not(feature = "http"))]
         (
