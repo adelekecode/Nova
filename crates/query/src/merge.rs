@@ -126,6 +126,12 @@ impl<'a, S: Source> Merge<'a, S> {
     ) -> Result<Self, QueryError> {
         budget.check()?;
         let range = source.visible_range(series, range);
+        for (missing, points) in source.missing(series, range) {
+            let start = missing.start().max(range.start());
+            if let Ok(missing) = TimeRange::new(start, missing.end().min(range.end())) {
+                budget.add_incomplete(key, missing, points)?;
+            }
+        }
         let mut chunks = source.chunks(series, range)?;
         for info in &mut chunks {
             if !source.hidden(&info.chunk).is_empty() {
@@ -241,7 +247,20 @@ impl<'a, S: Source> Merge<'a, S> {
         budget.check()?;
         budget.scan_chunk(info.count)?;
         budget.hold_memory(bytes)?;
-        let columns = self.source.read(&info.chunk)?;
+        let columns = match self.source.read(&info.chunk) {
+            Ok(columns) => columns,
+            Err(error) if error.is_lost() => {
+                budget.release_memory(bytes);
+                budget.explain.chunks_lost += 1;
+                let start = info.first_timestamp.max(self.range.start());
+                let end = info.last_timestamp.min(self.range.end());
+                if let Ok(range) = TimeRange::new(start, end) {
+                    budget.add_incomplete(self.series, range, Some(info.count))?;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         verify(info, &columns).map_err(|problem| QueryError::Corrupt {
             series: self.series.clone(),
             problem,

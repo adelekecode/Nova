@@ -440,6 +440,9 @@ struct FrameLog<F> {
     file: F,
     /// Length to restore before the next append, set while a failed append may still be on disk.
     rollback_to: Option<u64>,
+    /// Length of the file after the last append, so that each append doesn't have to ask the system. Unknown at
+    /// first and after any failure, and then asked for again.
+    len: Option<u64>,
 }
 
 impl<F: LogFile> FrameLog<F> {
@@ -447,15 +450,22 @@ impl<F: LogFile> FrameLog<F> {
         Self {
             file,
             rollback_to: None,
+            len: None,
         }
     }
 
     fn append(&mut self, frames: &[u8], sync: bool) -> io::Result<()> {
         self.roll_back_failed_append()?;
-        self.rollback_to = Some(self.file.len()?);
+        let len = match self.len {
+            Some(len) => len,
+            None => self.file.len()?,
+        };
+        self.rollback_to = Some(len);
+        self.len = None;
         match self.write(frames, sync) {
             Ok(()) => {
                 self.rollback_to = None;
+                self.len = Some(len + frames.len() as u64);
                 Ok(())
             }
             Err(error) => {
@@ -645,6 +655,24 @@ mod tests {
             log.append(&frame(300), true).unwrap();
             assert_eq!(replayed_timestamps(&path), vec![100, 300], "cut at {space}");
         }
+    }
+
+    #[test]
+    fn a_failed_append_after_many_rolls_back_only_itself() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("nova.wal");
+        let mut log = FrameLog::new(FaultyFile::open(&path));
+        for timestamp in 100..110 {
+            log.append(&frame(timestamp), false).unwrap();
+        }
+        log.file.space = 5;
+        log.append(&frame(200), false).unwrap_err();
+        log.file.space = usize::MAX;
+        log.append(&frame(300), false).unwrap();
+        log.append(&frame(301), true).unwrap();
+
+        let expected: Vec<_> = (100..110).chain([300, 301]).collect();
+        assert_eq!(replayed_timestamps(&path), expected);
     }
 
     #[test]

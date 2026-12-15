@@ -41,6 +41,15 @@ pub trait Source {
         range
     }
 
+    /// Returns the parts of a range in which a series may have points that can't be read at all, not even as a
+    /// chunk, with how many points there can be at most, if that is known. By default there are none.
+    ///
+    /// The result lists them as [`Incomplete`](crate::Incomplete). A chunk that can't be read is
+    /// [`SourceError::lost`](crate::SourceError::lost) instead.
+    fn missing(&self, _series: &Self::Series, _range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        Vec::new()
+    }
+
     /// Describes every chunk of a series that may hold points in a range, without reading them.
     ///
     /// Chunks are listed from oldest to newest by when they were written. They may overlap in time,
@@ -70,7 +79,8 @@ pub trait Source {
     ///
     /// # Errors
     ///
-    /// Returns an error if the chunk cannot be read or is damaged.
+    /// Returns an error if the chunk cannot be read or is damaged. A query goes on without it if the error is
+    /// [`SourceError::lost`](crate::SourceError::lost).
     fn read(&self, chunk: &Self::Chunk) -> Result<Columns<'_>, SourceError>;
 }
 

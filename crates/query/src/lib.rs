@@ -16,7 +16,7 @@ mod points;
 mod query;
 mod source;
 
-pub use budget::{Cancellation, Clock, Limits, SystemClock};
+pub use budget::{Cancellation, Clock, Incomplete, Limits, SystemClock};
 pub use error::{QueryError, SourceError};
 pub use execute::{Execution, QueryResult, SeriesResult, execute};
 pub use explain::Explain;

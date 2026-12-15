@@ -48,23 +48,38 @@ jobs:
   # Runs tests in an interpreter that reports undefined behavior. Nova has no unsafe code, but relies
   # on that of the standard library and its dependencies.
   miri:
-    name: Miri on nova-${{ matrix.crate }}
+    name: Miri on nova-${{ matrix.crate }} ${{ matrix.tests }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Each slow crate has a job for its own tests and one for those in tests/, so that each finishes within the
+      # limit. Under Miri, tests with random cases try 4 of them, which is enough to reach the same code.
       matrix:
         include:
           - crate: types
           # The skipped tests use the most data that a column can hold.
           - crate: compression
+            tests: --lib
+          - crate: compression
+            tests: --test codecs
             skip: --skip the_longest
+          # The skipped tests measure memory with thousands of series, and the longest pattern. Smaller ones
+          # reach the same code.
+          - crate: index
+            tests: --lib
+            skip: >-
+              --skip memory::tests::the_ --skip memory::tests::no_new --skip memory::tests::running_
+              --skip longest_list
           # The skipped tests repeat what others check with many random series.
           - crate: index
-            skip: "--skip model:: --skip round_trip::"
+            tests: --test index
+            skip: "--skip model::"
     env:
       CRATE: nova-${{ matrix.crate }}
+      TESTS: ${{ matrix.tests }}
       SKIP: ${{ matrix.skip }}
+      PROPTEST_CASES: 4
       # The tests of snapshots need real files.
       MIRIFLAGS: -Zmiri-disable-isolation
     steps:
@@ -73,7 +88,7 @@ jobs:
         with:
           components: miri,rust-src
       # Not quoted, because it holds several options.
-      - run: cargo +nightly miri test -p "$CRATE" -- $SKIP
+      - run: cargo +nightly miri test -p "$CRATE" $TESTS -- $SKIP
 
   # Reports threads that use the same memory without synchronizing. Covers the tests that run Nova's
   # threads in their own process. Those that start a server as a separate process are left out.
