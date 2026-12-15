@@ -3,15 +3,42 @@
 use std::fmt::{Display, Write};
 
 use nova_promql::{Answer, Labels, Steps};
+use nova_query::Incomplete;
 
 /// Begins an answer. What follows is its data, and then [`finish`].
 pub const START: &str = r#"{"status":"success","data":"#;
-const TRUNCATED: &str = r#","warnings":["results truncated due to limit"]"#;
+const TRUNCATED: &str = "results truncated due to limit";
+/// How many times with points that can't be read are named. A count stands for the others.
+const MAX_INCOMPLETE: usize = 10;
 
-/// Ends an answer, and says if something is missing in it.
-pub fn finish(text: &mut String, is_truncated: bool) {
+/// Ends an answer, and says if something is missing in it: because of a limit, or because points that it needs can't
+/// be read.
+pub fn finish(text: &mut String, is_truncated: bool, incomplete: &[Incomplete]) {
+    let mut warnings = Vec::new();
     if is_truncated {
-        text.push_str(TRUNCATED);
+        warnings.push(TRUNCATED.to_owned());
+    }
+    for missing in incomplete.iter().take(MAX_INCOMPLETE) {
+        let (mut start, mut end) = (String::new(), String::new());
+        write_seconds(&mut start, missing.range.start());
+        write_seconds(&mut end, missing.range.end());
+        warnings.push(format!(
+            "points of {} from {start} to {end} can't be read, so values that need them are missing or wrong",
+            missing.series
+        ));
+    }
+    if let Some(others) = incomplete
+        .len()
+        .checked_sub(MAX_INCOMPLETE)
+        .filter(|&others| others > 0)
+    {
+        warnings.push(format!(
+            "points of {others} more series or times can't be read"
+        ));
+    }
+    if !warnings.is_empty() {
+        text.push_str(r#","warnings":"#);
+        write_list(text, &warnings, |text, warning| write_text(text, warning));
     }
     text.push_str("}\n");
 }
@@ -105,15 +132,21 @@ fn write_separated<T>(
 
 /// Writes a time in seconds, and the value as a text.
 fn write_value(text: &mut String, time: i64, value: f64) {
-    let sign = if time < 0 { "-" } else { "" };
-    let (seconds, milliseconds) = (time.unsigned_abs() / 1000, time.unsigned_abs() % 1000);
-    append(text, format_args!("[{sign}{seconds}"));
-    if milliseconds != 0 {
-        append(text, format_args!(".{milliseconds:03}"));
-    }
+    text.push('[');
+    write_seconds(text, time);
     text.push_str(",\"");
     write_number(text, value);
     text.push_str("\"]");
+}
+
+/// Writes a time in milliseconds as seconds, with as many decimals as it needs.
+fn write_seconds(text: &mut String, time: i64) {
+    let sign = if time < 0 { "-" } else { "" };
+    let (seconds, milliseconds) = (time.unsigned_abs() / 1000, time.unsigned_abs() % 1000);
+    append(text, format_args!("{sign}{seconds}"));
+    if milliseconds != 0 {
+        append(text, format_args!(".{milliseconds:03}"));
+    }
 }
 
 /// Writes a number as Go does, so that programs that compare texts see no difference.

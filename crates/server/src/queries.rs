@@ -20,7 +20,7 @@ use nova_protocol::{
     ListCommand, NameList, QueryCommand, TopCommand, resp::Reply, write_list, write_result,
     write_top,
 };
-use nova_query::{Cancellation, Limits, Query, QueryError, QueryResult, TimeRange};
+use nova_query::{Cancellation, Incomplete, Limits, Query, QueryError, QueryResult, TimeRange};
 use nova_types::{Point, Selector, SeriesKey};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -518,19 +518,26 @@ impl QueryRunner {
         let result = self.engine.query(query, &self.limits, &self.cancellation);
         let result = result.map_err(|error| Refusal::new(error.code(), error))?;
         self.count_scanned(result.explain.points_scanned);
-        if let Some(first) = result.incomplete.first() {
-            self.monitor.metrics.incomplete_answers.add(1);
-            if self.incomplete == IncompleteAnswers::Refuse {
-                let message = format!(
-                    "points of {} from {} to {} can't be read, and answers aren't given without them",
-                    first.series,
-                    first.range.start(),
-                    first.range.end(),
-                );
-                return Err(Refusal::new("INCOMPLETE", message));
-            }
-        }
+        self.check_incomplete(&result.incomplete)?;
         Ok(result)
+    }
+
+    /// Counts an answer that lacks points, and refuses it if the setting says so.
+    pub fn check_incomplete(&self, incomplete: &[Incomplete]) -> Result<(), Refusal> {
+        let Some(first) = incomplete.first() else {
+            return Ok(());
+        };
+        self.monitor.metrics.incomplete_answers.add(1);
+        if self.incomplete == IncompleteAnswers::Refuse {
+            let message = format!(
+                "points of {} from {} to {} can't be read, and answers aren't given without them",
+                first.series,
+                first.range.start(),
+                first.range.end(),
+            );
+            return Err(Refusal::new("INCOMPLETE", message));
+        }
+        Ok(())
     }
 
     /// Counts the points that a successful query read.

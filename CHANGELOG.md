@@ -24,7 +24,7 @@ Nova has not had a release yet.
   answer, and the Rust client has `QueryAnswer::incomplete`. Clients of earlier versions refuse such an answer. The
   setting `incomplete_answers = "refuse"` turns these answers into the error `INCOMPLETE`. `EXPLAIN` shows
   `chunks_lost`, and `/metrics` has `nova_incomplete_answers_total`. `TS.RANGE` and `TS.MRANGE` with `AGGREGATION`
-  leave out buckets that lack points, rather than answer a sum that is too small.
+  leave out buckets that lack points, rather than answer a sum that is too small. PromQL names them in `warnings`.
 
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with

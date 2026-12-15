@@ -10,7 +10,8 @@ use nova_types::{Point, SeriesKey};
 /// # Guarantees
 ///
 /// Every call has to see the data as it was at the same moment. Otherwise `a / b` could divide by a value that
-/// was written later. A failure has to be an error, and never less data.
+/// was written later. A failure has to be an error. Points that can't be read may only be left out if whoever asked
+/// learns which, so that the answer can say what it lacks.
 pub trait Data {
     /// Why something can't be read, or which limit was exceeded.
     type Error;
