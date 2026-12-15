@@ -89,7 +89,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Users** | Many, with rights | Only `default`, who can do everything |
 | **Wrong passwords** | Answered at once | Answered after a second. The third ends the connection |
 | **Errors** | `ERR` or another code, and a text | The same. Nova's own commands also have [more codes](COMMANDS.md#formats-and-limits), such as `INVALID_NUMBER` |
-| **When a write is confirmed** | Before it is on the disk, with the usual settings | When it is on the disk, unless `durability` is `unsafe` |
+| **When a write is confirmed** | Before it is on the disk, with the usual settings | The same by default. When it is on the disk with `durability = "group"` |
 | **Size of a request** | 512 MB for each argument | 256 KiB for all arguments, set with [`max_request_bytes`](OPERATIONS.md#configuration-file). A pipeline can be larger, because this counts for each command |
 
 ### Pipelines and transactions

@@ -14,7 +14,7 @@ mod http;
 mod http;
 mod logins;
 mod monitor;
-mod new_series;
+mod open_files;
 mod password;
 mod pressure;
 mod problems;
@@ -43,7 +43,6 @@ pub use logins::Access;
 use logins::{Logins, Origin};
 pub use monitor::Monitor;
 use monitor::ShownAddresses;
-use new_series::NewSeries;
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
@@ -89,8 +88,8 @@ pub type SharedEngine = Arc<Engine>;
 
 /// Maximum accepted request line length, in bytes.
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
-/// Maximum number of concurrently active TCP connections.
-pub const MAX_CONNECTIONS: usize = 1024;
+/// Maximum number of concurrently active TCP connections. Redis allows as many clients by default.
+pub const MAX_CONNECTIONS: usize = 10_000;
 /// Default for [`ServerLimits::max_waiting_bytes`].
 pub const MAX_WAITING_BYTES: usize = 128 * 1024 * 1024;
 /// How long a client can be idle before its connection can be closed to make room for another, in
@@ -99,13 +98,11 @@ pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// Maximum time shutdown waits for active connections to finish, in milliseconds.
 pub const SHUTDOWN_GRACE_MS: u64 = 5_000;
 
-/// How many series one address can create per second once it has created many at once.
-pub const MAX_NEW_SERIES_PER_SECOND: usize = 1_000;
-
 /// Runtime limits for the TCP server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServerLimits {
-    /// Maximum number of concurrently active TCP connections.
+    /// Maximum number of concurrently active TCP connections. Nova allows fewer if the system doesn't let it open a
+    /// file for each of them.
     pub max_connections: usize,
     /// Maximum accepted request line length, in bytes.
     pub max_request_bytes: usize,
@@ -117,9 +114,6 @@ pub struct ServerLimits {
     /// Maximum number of queries that run at the same time, which is at least one. Others wait for
     /// up to the time limit of a query. If it isn't set, [`ServerLimits::concurrent_queries`] chooses it.
     pub max_concurrent_queries: Option<usize>,
-    /// How many series one address can create per second once it has created 100,000 at once. Its writes that
-    /// create more have to wait. There is no limit if this is 0.
-    pub max_new_series_per_second: usize,
     /// What a single query may use.
     pub query: Limits,
     /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
@@ -136,7 +130,6 @@ impl Default for ServerLimits {
             client_idle_timeout: Duration::from_millis(CLIENT_IDLE_TIMEOUT_MS),
             shutdown_grace: Duration::from_millis(SHUTDOWN_GRACE_MS),
             max_concurrent_queries: None,
-            max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
             max_waiting_bytes: MAX_WAITING_BYTES,
         }
@@ -300,9 +293,10 @@ pub async fn serve(
         http,
     } = addresses;
     check_http(http.is_some())?;
-    // From here on, the number stays the same.
+    // From here on, the numbers stay the same.
     let limits = ServerLimits {
         max_concurrent_queries: Some(limits.concurrent_queries().number),
+        max_connections: open_files::make_room(limits.max_connections),
         ..limits
     };
     let main = show_addresses(plain.as_ref(), encrypted.as_ref(), http.as_ref(), &monitor)?;
@@ -481,8 +475,6 @@ struct Services {
     monitor: Arc<Monitor>,
     /// Answers that wait for clients.
     unsent: Arc<Unsent>,
-    /// How many series each address can still create without waiting.
-    new_series: Arc<NewSeries>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
     /// Watches memory as long as there are services.
@@ -506,12 +498,7 @@ impl Services {
         logins: Option<Arc<Logins>>,
         monitor: &Arc<Monitor>,
     ) -> (Self, task::JoinHandle<()>) {
-        let new_series = Arc::new(NewSeries::new(limits.max_new_series_per_second));
-        let (queue, write_task) = WriteQueue::start(
-            Arc::clone(engine),
-            Arc::clone(monitor),
-            Arc::clone(&new_series),
-        );
+        let (queue, write_task) = WriteQueue::start(Arc::clone(engine), Arc::clone(monitor));
         let unsent = Arc::new(Unsent::new(limits.max_waiting_bytes));
         let queries = Queries::new(
             Arc::clone(engine),
@@ -533,7 +520,6 @@ impl Services {
             monitor: Arc::clone(monitor),
             _pressure: Arc::new(Stopped(watch)),
             unsent,
-            new_series,
             logins,
         };
         (services, write_task)
@@ -547,7 +533,14 @@ impl Services {
 async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((stream, peer)) => {
+                // Answers leave as soon as they are written. Otherwise, one written while the one before isn't
+                // acknowledged waits for that, which a client sending many commands at once delays by up to 40 ms.
+                if let Err(error) = stream.set_nodelay(true) {
+                    warn!(%peer, %error, "answers to this connection may be delayed");
+                }
+                return (stream, peer);
+            }
             Err(error) => {
                 warn!(%error, "failed to accept a connection");
                 sleep(ACCEPT_RETRY).await;
@@ -668,5 +661,20 @@ fn log_connection_result(connection: Result<(SocketAddr, anyhow::Result<()>), ta
         Ok((_, Ok(()))) => {}
         Ok((peer, Err(error))) => warn!(%peer, %error, "connection failed"),
         Err(error) => warn!(%error, "connection task failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn answers_leave_without_waiting_for_the_one_before() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = super::accept(&listener).await;
+        assert!(stream.nodelay().unwrap());
     }
 }

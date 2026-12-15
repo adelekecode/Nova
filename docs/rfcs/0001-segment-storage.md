@@ -241,7 +241,8 @@ reserves that value. Older versions refuse to open it, although they call it dam
 4. Replay the remaining logs in order. There must be no gap, and the first log must exist unless the
    database is new. An unfinished frame may be truncated only if every later log is empty. Rotation
    happens after a synchronization, so anywhere else it is damage. A later log can exist and be empty
-   if an attempt to rotate failed and writes to the earlier one continued.
+   if an attempt to rotate failed and writes to the earlier one continued. "Empty" means that it has no writes:
+   since December 2026, every log [begins with 4,108 bytes](0003-labels.md#salted-logs) of its own.
 
 Recovered points go to memory, which wins over segments. If they fill a segment, it is written to disk
 during the replay, so a log can be larger than memory. Such segments are committed together once the
@@ -387,7 +388,7 @@ out. It also doesn't cover:
 - expiry, which rewrites and deletes segments,
 - repairs,
 - a synchronization that fails,
-- other durability modes than `group`. RFC 0007 covers `unsafe` with a simpler simulation.
+- other durability modes than `group`. RFC 0007 covers `fast` with a simpler simulation.
 
 No test cuts the power of a real machine.
 

@@ -16,6 +16,56 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+### As a service
+
+On Linux with systemd, `scripts/install.sh` installs Nova as a service that starts with the machine. It is in the
+packages of each release for Linux, next to the programs, and it downloads nothing itself:
+
+```bash
+tar -xzf nova-*-linux-amd64.tar.gz
+cd nova-*-linux-amd64
+sudo ./install.sh ./nova-server ./nova-cli
+```
+
+From the repository, give it what `cargo build --release` made: `sudo scripts/install.sh target/release/nova-server
+target/release/nova-cli`. It does this, and waits until Nova answers:
+
+- It adds the user `nova`, and copies the programs to `/usr/local/bin`.
+- It writes `/etc/nova/nova.toml`, which listens on `127.0.0.1:7422` and keeps data in `/var/lib/nova`. That file is
+  yours: the script never writes it again. The [settings below](#configuration-file) go there.
+- It checks the settings as the user `nova`, puts the unit
+  [`deploy/nova-server.service`](../deploy/nova-server.service) in `/etc/systemd/system`, and starts Nova.
+
+**Run it again** for a newer version. It changes only what differs, and restarts Nova only if its program or its unit
+changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
+
+The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
+without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
+a kill, systemd starts it again after 5 seconds, and Nova [recovers by itself](#durability). If a start fails, such as
+on a disk that doesn't answer for a while, systemd tries again every 5 seconds and never gives up, so Nova runs again
+once the cause is gone. A mistake in the settings is retried too, and `journalctl` shows it. A stop with `systemctl
+stop` waits until Nova has written what is in memory.
+
+```bash
+systemctl status nova-server        # whether it runs
+journalctl -u nova-server -f        # what it writes
+sudo systemctl restart nova-server  # after a change of /etc/nova/nova.toml
+sudo systemctl edit nova-server     # changes of the unit, which a newer version keeps
+```
+
+With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by itself](#when-memory-gets-short). For a
+`data_dir` elsewhere, add that directory as `ReadWritePaths=`, and let it belong to `nova`. Files that the settings name,
+such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
+belong to `root:nova` with mode `0640`.
+
+To remove Nova, stop the service, and delete the unit and the programs. The data stays in `/var/lib/nova`:
+
+```bash
+sudo systemctl disable --now nova-server
+sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
+sudo systemctl daemon-reload
+```
+
 ## Durability
 
 `--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.
@@ -24,17 +74,19 @@ The modes differ in what happens when the machine loses power:
 | Mode | Confirmed | After losing power |
 | --- | --- | --- |
 | `always` | after a disk sync for each write | Nothing is lost |
-| `group` (default) | after a disk sync that waiting writes share | Nothing is lost |
-| `unsafe` | before the disk sync | The last writes are lost |
+| `group` | after a disk sync that waiting writes share | Nothing is lost |
+| `fast` (default) | before the disk sync, as Redis does | The writes of the last moments are lost |
 
-With `unsafe`, confirmed writes that can be lost were all made within one second, or the period that
-`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. After losing power, the log
-can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
-can afford to lose.
+With `fast`, confirmed writes that can be lost were all made within one second, or the period that
+`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. If only Nova ends, nothing is lost. Use
+`group` for data where even the last second matters. `unsafe`, the old name of `fast`, still works, with a warning in
+the log.
+
+In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).
 
 How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
 that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
-`unsafe`. With 64 clients, it is 7,800 and 167,000
+`fast`. With 64 clients, it is 7,800 and 167,000
 ([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
 mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 
@@ -163,7 +215,8 @@ file can't contain it either.
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
   clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
-- A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
+- A client has 10 seconds to log in. At most 128 connections, and half of those that Nova allows (`max_connections`),
+  can be waiting for that.
 
 ### Users
 
@@ -340,7 +393,9 @@ of these then work: storing the list of files, moving points from memory to disk
 starting the server again. This can't be promised if another program takes the space before Nova does.
 
 This address has no password, so only use one that others can't reach. Both addresses need file handles, one
-for each connection. If the limit is low (`ulimit -n`), new clients have to wait until others leave.
+for each connection. At startup, Nova raises its limit for open files to make room for `max_connections` and its own
+files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
+the log says how many.
 
 ## Backups
 
@@ -471,28 +526,82 @@ room](#disk-space) first.
 
 [RFC 0020](rfcs/0020-backup-and-restore.md) has the details.
 
-## Repairing a damaged log
+## A damaged log
 
-If the log is damaged, the server refuses to start instead of guessing what is missing. With the
-server stopped, see what is damaged and what can be recovered. This checks every log that isn't in
-segments yet:
+Nova always starts by itself. Before it confirms a write, the write is in a log, and the log notes from time to time how
+much of it is on the disk. At the start, Nova reads every log that isn't in segments yet:
+
+- **Damage after the last synchronization**, as a loss of power leaves it: these writes were never on the disk. Nova cuts
+  them off and goes on. With `group` and `always`, none of them was confirmed. The log has a warning about it, and
+  `nova_log_cut_bytes_total` counts the bytes.
+- **Damage in a part that was on the disk**, or a log that a later one replaced and that isn't complete: writes can be
+  missing. Nova reads every intact write, also those after the damage, keeps the log as it is, and goes on with a new
+  one. If a damaged write had replaced an earlier value, the earlier value is visible again.
+- **A missing log**, while later ones are there: the writes in it are lost. Nova goes on with the others.
+
+In the last two cases, the log of Nova has an error, `/status` lists the log with what is missing among its problems,
+and `nova_damaged_logs` is 1 or more, so alert on it. Nova keeps a damaged log next to a note with the same name and
+`.damage` at the end. Once its points are in segments, the log itself is renamed to `.damaged-1`. `nova_damaged_log_file_bytes`
+is the size of these files. Delete the note and the files when nobody needs them anymore. If the disk gets so full that
+writes are refused, Nova deletes the oldest of them by itself, with a warning in its log.
+
+A log that a newer version of Nova wrote is the one exception: Nova doesn't start with it, and changes nothing. Start
+that newer version instead.
+
+### Looking at a log
+
+`repair` shows what is damaged in the logs, and what can be recovered. Nova does all of this by itself at the start, so
+nobody needs to run it. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
-This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
-and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
-needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
-or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+This changes nothing. `--apply` writes a new log with every intact write, including those after the damage. The
+original log is kept next to it as `nova.wal.damaged-1`, so a repair needs enough free space for a second copy of the
+log. The command exits with 0 if the log is intact or was repaired, 2 if it found damage or records from a newer version
+and left them in place, and 1 on errors.
 
-If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+**Records from a newer version.** The check also lists records that only a newer version of Nova can read. `--apply` then
+changes no log and exits with 1. If a newer version has used this database, repair it with that one. To leave these
+records out as well, read the list first, which shows everything that would be dropped:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+```
+
+This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
+
+**A damaged start.** A log begins with what Nova needs to read the rest, twice. If one of the two is damaged, the repair loses
+nothing. If both are, nothing in this log can be read, and you need a backup.
+
+Logs of earlier versions have no such start, but the first start of this version replaces them. If the beginning is so damaged that it's unclear which kind of log it is,
+`--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+```
+
+For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
+but the original is kept in any case.
 
 ## Repairing damaged segments
 
-Segments are the compressed files that points move to from memory. If a part of one is damaged, the server still
-starts, but reads that need that part fail with `CORRUPT` and name the file. The same command finds and repairs this.
-Stop the server first:
+**Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
+`<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
+Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
+The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
+the start.
+
+**A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
+place, and the log names it. Reads that may need its points fail with `CORRUPT`: if the copy of its index can still be
+read, only those of the series and times it holds, and otherwise all reads of points on disk. Writes go on. Nova tries
+the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
+nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
+`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+
+If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
+name the file. The same command finds and repairs this. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
@@ -539,9 +648,11 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
 - **Originals are kept** next to the new segments, with `.damaged-1` added to their names. Nova never reads or deletes
   them. Delete them once you don't need them anymore. A repair needs enough free space for a second copy of each
   damaged segment.
-- **Some damage can't be repaired.** If the start, the index, or the end of a segment is damaged, or the file is
-  missing or shorter than it was, nothing shows reliably what it held. The server doesn't start in that case, and
-  `repair` names the file and changes no segment. Restore the data directory from a backup.
+- **A damaged index is repaired from its copy.** If the start, the index, or the end of a segment is damaged, or the
+  file was cut short, the report says that the copy of the index was read. `--apply` writes the segment again, so that
+  it has an intact index of its own.
+- **Some damage can't be repaired.** If the copy of the index can't be read either, or the file is missing, nothing
+  shows reliably what the segment held. `repair` names the file and changes no segment. Restore it from a backup.
 - **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
   for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
   In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.
@@ -625,19 +736,18 @@ the directory, or write `./~/` to use it.
 | `http_tls` | `false` | true or false | Only accept encrypted connections on the address in http_listen, with the same certificate |
 | `status_tls` | `false` | true or false | Only accept encrypted connections on the address in status_listen, with the same certificate |
 | `status_allow_without_password` | `false` | true or false | Let everyone who can connect to the address in status_listen read /metrics and /status, although there is a password |
-| `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
-| `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
+| `durability` | `fast` | always, group, or fast | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group), or before (fast, the default). With fast, losing power loses the acknowledged writes of the last moments, as with Redis; if only Nova ends, none are lost |
+| `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is fast, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever, or in a restored database the limit that it had before. The command RETENTION sets other limits for some series |
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
 | `warn_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |
 | `min_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which writes are refused with DISK_FULL, or 0 for no limit. The default is 512 MiB, but at most 5% of the disk |
-| `max_connections` | `1024` | a whole number of at least 1 | Maximum number of concurrently active TCP connections |
+| `max_connections` | `10000` | a whole number of at least 1 | Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit for open files if it is lower, or allows fewer connections if the system doesn't let it |
 | `max_request_bytes` | `256KiB` | a whole number of at least 5, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum accepted request line length, in bytes |
 | `client_idle_timeout_ms` | `60000` | a whole number | How long a client can be idle before its connection can be closed to make room for another, and how long it can take no response data, in milliseconds |
 | `max_series` | `1000000` | a whole number of at least 1 | Maximum number of series. Writes that would create more are refused |
 | `max_series_per_metric` | `100000` | a whole number of at least 1 | Maximum number of series with the same metric name |
 | `max_values_per_label` | `100000` | a whole number of at least 1 | Maximum number of distinct values of one label name |
-| `max_new_series_per_second` | `1000` | a whole number | How many series one client address can create per second once it has created 100000 at once. Writes that create more wait, and others don't. 0 turns this off, for example for a large import |
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
@@ -731,10 +841,13 @@ systems, it stays at level 0 and keeps the limits from the start.
 
 On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
 Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
-Nova running out of memory and not. glibc only reads `MALLOC_ARENA_MAX` when a program starts, so Nova starts itself
-again with `MALLOC_ARENA_MAX=2` once, as the same process with the same arguments, unless `MALLOC_ARENA_MAX` is set
-already: then it keeps that. The container image sets it too. The log says at start how many heaps there are, and
-`/status` shows it as `memory_heaps`.
+Nova running out of memory and not. For the same reason, blocks from 1 MiB on get pages of their own, which go back
+to the system as soon as Nova frees them. glibc would otherwise raise that limit to up to 32 MiB and keep those blocks.
+
+glibc only reads its variables when a program starts, so Nova starts itself again once, as the same process with the
+same arguments, with `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=1048576`. It leaves out a variable that is set
+already, and keeps that. The container image sets both. The log says at start how glibc keeps memory, and `/status`
+shows it as `memory_heaps`.
 
 ### On a machine with 1 GiB
 
@@ -772,7 +885,7 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 - `memory_level`: 0 while memory is plentiful, up to 3.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
-- `memory_heaps`: `2, set by Nova` on Linux with glibc.
+- `memory_heaps`: `2, set by Nova; blocks from 1048576 bytes on given back at once, set by Nova` on Linux with glibc.
 - `series` and `queries_running`, each with its limit.
 
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which

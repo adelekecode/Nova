@@ -15,8 +15,8 @@ path = "src/main.rs"
 default = ["http", "tls"]
 # Encrypted connections. This needs a C compiler.
 tls = ["dep:rustls", "dep:tokio-rustls"]
-# Writing and querying over HTTP, and receiving data from Prometheus.
-http = ["dep:hyper", "dep:nova-prometheus", "dep:serde", "dep:serde_json"]
+# Writing and querying over HTTP, receiving data from Prometheus, and answering PromQL.
+http = ["dep:hyper", "dep:nova-prometheus", "dep:nova-prometheus-api", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,9 +26,11 @@ hyper = { workspace = true, optional = true }
 nova-engine.workspace = true
 nova-metrics.workspace = true
 nova-prometheus = { workspace = true, optional = true }
+nova-prometheus-api = { workspace = true, optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -41,6 +43,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
+nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

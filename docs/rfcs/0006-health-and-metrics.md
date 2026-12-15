@@ -57,7 +57,9 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_http_body_bytes` | gauge | Memory that is reserved for the bodies of their requests, and for the points in them |
 | `nova_prometheus_samples_total` | counter | Samples that [Prometheus](../PROMETHEUS.md) sent, by `result`: `stored` or `refused` |
 | `nova_prometheus_refused_total` | counter | What Nova couldn't store of that, by `reason`. Also counts native histograms and exemplars |
+| `nova_promql_unsupported{name}` | counter | Queries in PromQL that were refused because Nova doesn't support this part of them |
 | `nova_connections_accepted_total` | counter | Accepted connections |
+| `nova_writes_without_writer_total` | counter | Writes that their connection stored, because no other write was waiting. Only with `fast` |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |
@@ -65,12 +67,16 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
 | `nova_points_written_total` | counter | Points that were stored and acknowledged |
-| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `unsafe` |
+| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `fast` |
 | `nova_log_append_writes` | histogram | Writes in each group |
 | `nova_log_written_bytes_total` | counter | Bytes added to logs |
 | `nova_log_append_failures_total` | counter | Groups that could not be stored |
-| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `unsafe` |
+| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `fast` |
 | `nova_log_sync_failures_total` | counter | Failed attempts |
+| `nova_log_cut_bytes_total` | counter | Bytes that a start cut from the end of a log, because they were damaged and never synchronized |
+| `nova_damaged_logs_removed_total` | counter | Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full |
+| `nova_damaged_logs` | gauge | Logs in which writes can be missing. Nova keeps them until someone deletes them |
+| `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_new_series_wait_seconds_total` | counter | Time that writes waited because their address creates many series |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |

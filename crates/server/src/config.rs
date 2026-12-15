@@ -92,7 +92,11 @@ impl Default for ServerConfig {
             status_allow_without_password: false,
             no_banner: false,
             limits: ServerLimits::default(),
-            engine: EngineOptions::default(),
+            // Writes are confirmed before they are on the disk, as Redis does, since Nova recovers by itself.
+            engine: EngineOptions {
+                durability: Durability::Fast,
+                ..EngineOptions::default()
+            },
             memory_note: None,
         }
     }
@@ -191,13 +195,13 @@ fn settings() -> Vec<Setting> {
         setting(
             "durability",
             "When writes are acknowledged: after a disk synchronization each (always), after one that they share \
-             (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes",
+             (group), or before (fast, the default). With fast, losing power loses the acknowledged writes of the \
+             last moments, as with Redis; if only Nova ends, none are lost",
             |config| &mut config.engine.durability,
         ),
         setting(
             "max_unsynced_ms",
-            "How far back the writes can go that are lost with the power if the durability is unsafe, in \
-             milliseconds",
+            "How far back the writes can go that are lost with the power if the durability is fast, in milliseconds",
             |config| &mut config.engine.max_unsynced,
         )
         .at_least(1),
@@ -231,7 +235,8 @@ fn settings() -> Vec<Setting> {
         .in_bytes(),
         setting(
             "max_connections",
-            "Maximum number of concurrently active TCP connections",
+            "Maximum number of concurrently active TCP connections. Each needs an open file, so Nova raises its limit \
+             for open files if it is lower, or allows fewer connections if the system doesn't let it",
             |config| &mut config.limits.max_connections,
         )
         .at_least(1),
@@ -269,12 +274,6 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.engine.limits.series.values_per_label,
         )
         .at_least(1),
-        setting(
-            "max_new_series_per_second",
-            "How many series one client address can create per second once it has created 100000 at once. Writes \
-             that create more wait, and others don't. 0 turns this off, for example for a large import",
-            |config| &mut config.limits.max_new_series_per_second,
-        ),
         setting(
             "max_memory_bytes",
             "Approximate bytes of memory for points and series. Writes wait for points to move to disk when it \
@@ -341,6 +340,13 @@ fn settings() -> Vec<Setting> {
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
 }
+
+/// Settings that no longer have an effect, with the reason. Files and environments that still have them work, with a
+/// warning, because they may also be used to start older versions of Nova.
+const RETIRED: [(&str, &str); 1] = [(
+    "max_new_series_per_second",
+    "Nova doesn't limit how fast series are created, only the memory that they take (max_memory_bytes, max_series)",
+)];
 
 /// Environment variables that aren't settings, but have a use in Nova or its other programs, which can run in
 /// the same environment.
@@ -602,7 +608,7 @@ impl Value for Duration {
 }
 
 impl Value for Durability {
-    const KIND: Kind = Kind::Text("always, group, or unsafe");
+    const KIND: Kind = Kind::Text("always, group, or fast");
 
     fn read(text: &OsStr) -> Option<Self> {
         text.to_str()?.parse().ok()
@@ -795,6 +801,12 @@ impl Loader {
             let line = before.matches('\n').count() + 1;
             let name = name.get_ref();
             let Some(setting) = settings.iter().find(|setting| setting.name == name) else {
+                if let Some((_, reason)) = RETIRED.iter().find(|(retired, _)| *retired == name) {
+                    self.warnings.push(format!(
+                        "{name} in line {line} of {path} no longer has an effect: {reason}"
+                    ));
+                    continue;
+                }
                 let hint = if matches!(value.get_ref(), DeValue::Table(_)) {
                     ". Settings don't belong to a section, so write them without one".to_owned()
                 } else {
@@ -823,6 +835,12 @@ impl Loader {
 
     /// Sets a setting, or remembers that the place has no possible value for it.
     fn set(&mut self, setting: &Setting, text: Option<&OsStr>, origin: String) {
+        if setting.name == "durability" && text == Some(OsStr::new(Durability::OLD_FAST_NAME)) {
+            self.warnings.push(format!(
+                "{origin} is {:?}, the old name of \"fast\", which means the same. Write \"fast\" instead",
+                Durability::OLD_FAST_NAME
+            ));
+        }
         if text
             .and_then(|text| setting.set(&mut self.config, text))
             .is_none()
@@ -925,7 +943,15 @@ impl Loader {
             let is_known = settings.iter().any(|setting| setting.variable() == name)
                 || OTHER_VARIABLES.contains(&&*name)
                 || OTHER_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
-            if name.starts_with("NOVA_") && !is_known {
+            let retired = RETIRED
+                .iter()
+                .find(|(setting, _)| format!("NOVA_{}", setting.to_ascii_uppercase()) == name);
+            if let Some((_, reason)) = retired {
+                let name = name.escape_debug();
+                self.warnings.push(format!(
+                    "the environment variable {name} no longer has an effect: {reason}"
+                ));
+            } else if name.starts_with("NOVA_") && !is_known {
                 let hint = did_you_mean(&name["NOVA_".len()..], settings, Setting::variable);
                 let name = name.escape_debug();
                 self.warnings.push(format!(

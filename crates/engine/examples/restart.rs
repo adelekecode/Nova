@@ -79,7 +79,7 @@ fn fill(
                 segment_bytes: usize::MAX,
             },
         },
-        durability: Durability::Unsafe,
+        durability: Durability::Fast,
         ..EngineOptions::default()
     };
     let engine = Engine::open_with_options(directory, options)?;

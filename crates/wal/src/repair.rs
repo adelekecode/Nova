@@ -9,10 +9,14 @@ use std::{
 };
 
 use crate::{
-    LogEnd, UNFINISHED_IN_CLOSED_LOG, Wal, WalError,
+    DAMAGED_START, HEADER_BYTES, LogEnd, Mark, UNFINISHED_IN_CLOSED_LOG, Wal, WalError, WalRecord,
+    format::{Format, START_BYTES, Start, encode_start, field, random_salt, recognize},
     frames::{Frame, FrameReader, parse},
-    sync,
+    payload, sync,
 };
+
+/// The length of a mark in a log, with its header.
+const MARK_FRAME_BYTES: u64 = (HEADER_BYTES + payload::MARK_BYTES) as u64;
 
 /// What a log contains, and which parts of it are unreadable.
 #[derive(Debug, Default)]
@@ -28,6 +32,104 @@ pub struct LogReport {
     /// A write that was still in progress when the log ended. Startup removes it, and it was never
     /// acknowledged.
     pub unfinished: Option<Range<u64>>,
+    /// Byte positions of the records that only a newer version can read, in order.
+    pub unknown: Vec<Range<u64>>,
+    /// Whether the start of the log says how to read the rest.
+    pub start: LogStart,
+    /// The intact marks with their positions, in order. They say how far the log was synchronized.
+    pub marks: Vec<(u64, Mark)>,
+    /// Whether it is a log with a checksum over each header. Only such logs have marks.
+    pub is_salted: bool,
+}
+
+impl LogReport {
+    /// Returns where the first part begins that isn't an intact frame, if there is one.
+    #[must_use]
+    pub fn first_damage(&self) -> Option<u64> {
+        let damage = self.damage.iter().map(|damage| damage.bytes.start);
+        damage
+            .chain(self.unfinished.as_ref().map(|bytes| bytes.start))
+            .min()
+    }
+
+    /// Returns the position before which everything was synchronized, as far as the log can tell. Its marks say so,
+    /// also those after damage, and the start of a log with marks was synchronized before the log got its name.
+    #[must_use]
+    pub fn known(&self) -> u64 {
+        let start = if self.is_salted {
+            START_BYTES as u64
+        } else {
+            0
+        };
+        let marks = self.marks.iter().map(|(_, mark)| mark.synced);
+        marks.fold(start, u64::max)
+    }
+
+    /// Returns whether the log ends with a mark that says it is complete. Nova writes one before a new log replaces
+    /// it.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.marks.last().is_some_and(|&(offset, mark)| {
+            mark.is_last && offset + MARK_FRAME_BYTES == self.len && self.first_damage().is_none()
+        })
+    }
+}
+
+/// An intact write, as [`read_for_start`] passes it on.
+pub struct IntactWrite<'a> {
+    /// Where its frame begins.
+    pub offset: u64,
+    /// Whether a part that isn't intact comes before it.
+    pub is_after_damage: bool,
+    pub records: Vec<WalRecord>,
+    bytes: &'a [u8],
+}
+
+/// Whether the start of a log says how to read the rest.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LogStart {
+    /// It does. If only a part of it is damaged, that is in [`LogReport::damage`].
+    #[default]
+    Known,
+    /// It is so damaged that the log can have either format. The report says what the log has in the one that was assumed,
+    /// and nothing if none was.
+    Unclear,
+    /// What is needed to read the log is damaged in both places, so nothing can be read.
+    Lost,
+}
+
+/// What a repair may do that can be wrong.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RepairOptions {
+    /// What happens to records that this version doesn't know.
+    pub unknown: UnknownRecords,
+    /// What happens to a log with [`LogStart::Unclear`].
+    pub unclear: UnclearStart,
+}
+
+/// What a repair does with a log whose format is unclear.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UnclearStart {
+    /// The repair fails, and changes nothing.
+    #[default]
+    Refuse,
+    /// It reads the log in the format that earlier versions wrote. If the log has the other one, the result is wrong.
+    AssumeEarlierFormat,
+    /// It reads the log as a salted one. If the log has the other format, the result is wrong.
+    AssumeCurrentFormat,
+    /// It reads the log as a salted one if the second copy of the salt is intact and makes intact writes of it, and
+    /// otherwise in the earlier format. A header that matches its salted checksum is never there by chance.
+    Either,
+}
+
+/// What a repair does with records that this version doesn't know.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UnknownRecords {
+    /// The repair fails if there are any, and changes nothing.
+    #[default]
+    Refuse,
+    /// They are missing from the repaired log, like damaged parts.
+    Drop,
 }
 
 /// A part of a log that holds no intact frames.
@@ -44,7 +146,7 @@ pub struct DamagedRange {
 pub struct LogRepair {
     /// What the log contained before the repair.
     pub report: LogReport,
-    /// Where the original log was kept, or `None` if it had no damage and was left alone.
+    /// Where the original log was kept, or `None` if there was nothing to drop and it was left alone.
     pub backup: Option<PathBuf>,
 }
 
@@ -52,24 +154,55 @@ pub struct LogRepair {
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read or has records from a newer version. Damage is part of
-/// the report, not an error.
-pub fn inspect(path: &Path, end: LogEnd) -> Result<LogReport, WalError> {
-    scan(path, end, |_| Ok(()))
+/// Returns an error if the log cannot be read, if its contents were moved, or if its start is from a newer version.
+/// Damage and records from a newer version are part of the report, not an error.
+pub fn inspect(path: &Path, end: LogEnd, unclear: UnclearStart) -> Result<LogReport, WalError> {
+    Ok(examine(path, end, unclear, |_| Ok(()))?.1)
 }
 
-/// Rewrites a damaged log with only its intact frames, keeping the original next to it.
+/// Reads a log at a start, without changing it, and passes each intact write to `apply`. Then reports what is in it.
+///
+/// # Errors
+///
+/// Returns the same errors as [`inspect`].
+pub fn read_for_start(
+    path: &Path,
+    end: LogEnd,
+    unclear: UnclearStart,
+    mut apply: impl FnMut(IntactWrite<'_>),
+) -> Result<LogReport, WalError> {
+    let report = examine(path, end, unclear, |write| {
+        apply(write);
+        Ok(())
+    });
+    Ok(report?.1)
+}
+
+/// Rewrites a damaged log with only its intact writes, keeping the original next to it.
 ///
 /// The repaired log is checked before it replaces the original in one step, so an interrupted or
 /// failed repair leaves the original in place. Nothing else may use the log in the meantime.
 ///
 /// # Errors
 ///
-/// Returns an error if the log cannot be read or has records from a newer version, or the repaired log
-/// cannot be written.
-pub fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
-    let report = inspect(path, end)?;
-    if report.damage.is_empty() {
+/// Returns [`WalError::UnsupportedRecord`] if the log has records from a newer version that must not be dropped,
+/// [`WalError::UnclearStart`] if its format is unclear and must not be assumed, [`WalError::LostStart`] if nothing in it
+/// can be read, or another error if the log cannot be read, or the repaired log cannot be written.
+pub fn repair(path: &Path, end: LogEnd, options: RepairOptions) -> Result<LogRepair, WalError> {
+    let (reading, report) = examine(path, end, options.unclear, |_| Ok(()))?;
+    match report.start {
+        LogStart::Lost => return Err(WalError::LostStart),
+        LogStart::Unclear if options.unclear == UnclearStart::Refuse => {
+            return Err(WalError::UnclearStart);
+        }
+        LogStart::Known | LogStart::Unclear => {}
+    }
+    if !report.unknown.is_empty() && options.unknown == UnknownRecords::Refuse {
+        return Err(WalError::UnsupportedRecord);
+    }
+    // A start that is unclear always has to be replaced, or the server would keep refusing the log.
+    let is_intact = report.damage.is_empty() && report.unknown.is_empty();
+    if is_intact && report.start == LogStart::Known {
         return Ok(LogRepair {
             report,
             backup: None,
@@ -77,7 +210,7 @@ pub fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
     }
 
     let repaired = with_suffix(path, ".repairing");
-    let result = write_intact_frames(path, end, &repaired, &report)
+    let result = write_intact_writes(path, end, reading, &repaired, &report)
         .and_then(|()| Ok(replace_log(path, &repaired)?));
     if result.is_err() {
         let _ = fs::remove_file(&repaired);
@@ -88,15 +221,102 @@ pub fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
     })
 }
 
-/// Reads a whole log, passing the bytes of each intact frame to `keep`.
+/// How to read a log.
+#[derive(Clone, Copy)]
+struct Reading {
+    format: Format,
+    has_damaged_start: bool,
+}
+
+/// Finds out how to read a log, and what is in it.
+fn examine(
+    path: &Path,
+    end: LogEnd,
+    unclear: UnclearStart,
+    keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
+) -> Result<(Reading, LogReport), WalError> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = recognize(FrameReader::new(file).window()?);
+    let is_unclear = matches!(start, Start::Unclear(_));
+    let (salt, has_damaged_start) = match (start, unclear) {
+        (Start::Newer, _) => return Err(WalError::UnsupportedRecord),
+        (Start::Plain, _)
+        | (Start::Unclear(_), UnclearStart::AssumeEarlierFormat)
+        | (Start::Unclear(None), UnclearStart::Either) => (None, false),
+        (Start::Unclear(Some(salt)), UnclearStart::Either) => {
+            let salted = Reading {
+                format: Format::Salted(salt),
+                has_damaged_start: true,
+            };
+            if scan(path, end, salted, |_| Ok(()))?.writes > 0 {
+                (Some(salt), true)
+            } else {
+                (None, false)
+            }
+        }
+        (Start::Salted(salt), _) => (Some(salt), false),
+        (Start::Damaged(Some(salt)), _)
+        | (Start::Unclear(Some(salt)), UnclearStart::AssumeCurrentFormat) => (Some(salt), true),
+        // Any salt will do if nothing follows.
+        (Start::Damaged(None), _) | (Start::Unclear(None), UnclearStart::AssumeCurrentFormat)
+            if len <= START_BYTES as u64 =>
+        {
+            (Some(0), true)
+        }
+        (Start::Damaged(None) | Start::Unclear(_), _) => {
+            let is_lost = !is_unclear || unclear == UnclearStart::AssumeCurrentFormat;
+            let report = LogReport {
+                len,
+                damage: vec![DamagedRange {
+                    bytes: 0..len,
+                    error: DAMAGED_START,
+                }],
+                start: if is_lost {
+                    LogStart::Lost
+                } else {
+                    LogStart::Unclear
+                },
+                ..LogReport::default()
+            };
+            let reading = Reading {
+                format: Format::Plain,
+                has_damaged_start: true,
+            };
+            return Ok((reading, report));
+        }
+    };
+    let reading = Reading {
+        format: salt.map_or(Format::Plain, Format::Salted),
+        has_damaged_start,
+    };
+    let mut report = scan(path, end, reading, keep)?;
+    if is_unclear {
+        report.start = LogStart::Unclear;
+    }
+    Ok((reading, report))
+}
+
+/// Reads a whole log, passing the intact frames to `keep`.
 fn scan(
     path: &Path,
     end: LogEnd,
-    mut keep: impl FnMut(&[u8]) -> io::Result<()>,
+    reading: Reading,
+    mut keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
 ) -> Result<LogReport, WalError> {
+    let format = reading.format;
     let mut reader = FrameReader::new(File::open(path)?);
-    let mut report = LogReport::default();
-    let mut damage: Option<DamagedRange> = None;
+    let mut report = LogReport {
+        is_salted: matches!(format, Format::Salted(_)),
+        ..LogReport::default()
+    };
+    if let Format::Salted(salt) = format {
+        reader.skip_start(salt)?;
+    }
+    let mut damage = reading.has_damaged_start.then(|| DamagedRange {
+        bytes: 0..reader.offset(),
+        error: DAMAGED_START,
+    });
 
     loop {
         let offset = reader.offset();
@@ -104,41 +324,56 @@ fn scan(
         if window.is_empty() {
             break;
         }
-        let remaining = window.len() as u64;
-        let skipped = match parse(window) {
+        let remaining = window.len();
+        let (skipped, error) = match parse(format, window, offset, damage.is_some()) {
             Frame::Complete { len, records } => {
-                keep(&window[..len])?;
                 report.damage.extend(damage.take());
                 report.writes += 1;
                 report.points += records.len() as u64;
-                len
+                keep(IntactWrite {
+                    offset,
+                    is_after_damage: !report.damage.is_empty(),
+                    records,
+                    bytes: &window[..len],
+                })?;
+                (len, None)
             }
             // Inside a damaged range, stray bytes can look like the start of a frame.
             Frame::Unfinished if damage.is_none() && end == LogEnd::Open => {
-                report.unfinished = Some(offset..offset + remaining);
-                report.len = offset + remaining;
+                report.unfinished = Some(offset..offset + remaining as u64);
+                report.len = offset + remaining as u64;
                 return Ok(report);
             }
             Frame::Unfinished => {
-                damage.get_or_insert(DamagedRange {
-                    bytes: offset..offset,
-                    error: UNFINISHED_IN_CLOSED_LOG,
-                });
-                1
+                // Only the header of a salted log says for sure that the rest belongs to this frame.
+                let skipped = match format {
+                    Format::Plain => 1,
+                    Format::Salted(_) => remaining,
+                };
+                (skipped, Some(UNFINISHED_IN_CLOSED_LOG))
             }
-            Frame::Damaged(error) if !error.is_damage() => return Err(error),
-            Frame::Damaged(error) => {
-                damage.get_or_insert(DamagedRange {
-                    bytes: offset..offset,
-                    error,
-                });
-                1
+            // A repaired log has other positions, so its marks would be wrong there.
+            Frame::Mark { len, mark } => {
+                report.damage.extend(damage.take());
+                report.marks.push((offset, mark));
+                (len, None)
             }
+            Frame::Unknown { len } => {
+                report.damage.extend(damage.take());
+                report.unknown.push(offset..offset + len as u64);
+                (len, None)
+            }
+            Frame::Damaged { error, .. } if !error.is_damage() => return Err(error),
+            Frame::Damaged { len, error } => (len, Some(error)),
         };
-        if let Some(damage) = &mut damage {
-            damage.bytes.end = offset + 1;
-        }
         reader.advance(skipped);
+        if let Some(error) = error {
+            let damage = damage.get_or_insert(DamagedRange {
+                bytes: offset..offset,
+                error,
+            });
+            damage.bytes.end = reader.offset();
+        }
     }
 
     report.damage.extend(damage);
@@ -146,14 +381,28 @@ fn scan(
     Ok(report)
 }
 
-fn write_intact_frames(
+/// Writes a salted log with the intact writes of a log of any format.
+fn write_intact_writes(
     path: &Path,
     end: LogEnd,
+    reading: Reading,
     repaired: &Path,
     expected: &LogReport,
 ) -> Result<(), WalError> {
+    let salt = random_salt()?;
     let mut output = BufWriter::new(File::create(repaired)?);
-    scan(path, end, |frame| output.write_all(frame))?;
+    output.write_all(&encode_start(salt))?;
+    // Both formats have the same fields, at other positions.
+    let position = match reading.format {
+        Format::Plain => 4,
+        Format::Salted(_) => 0,
+    };
+    scan(path, end, reading, |write| {
+        let frame = write.bytes;
+        let [len, checksum] = [position, position + 4].map(|position| field(frame, position));
+        output.write_all(&Format::Salted(salt).header(len, checksum))?;
+        output.write_all(&frame[HEADER_BYTES..])
+    })?;
     let output = output
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
@@ -226,8 +475,12 @@ mod tests {
     use nova_types::{MetricName, Point};
     use tempfile::{TempDir, tempdir};
 
-    use super::{copy_new, inspect, repair};
-    use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord};
+    use super::{RepairOptions, UnclearStart, copy_new, inspect, repair as repair_with};
+    use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord, repair::LogRepair};
+
+    fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
+        repair_with(path, end, RepairOptions::default())
+    }
 
     fn record(timestamp: i64) -> WalRecord {
         WalRecord {
@@ -320,7 +573,7 @@ mod tests {
         let log = [&first[..], b"garbage", &batch(2..5).0].concat();
         let (directory, path) = log_file(&log);
 
-        let report = inspect(&path, LogEnd::Open).unwrap();
+        let report = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap();
 
         assert_eq!((report.writes, report.points), (2, 4));
         assert_eq!(report.len, log.len() as u64);
@@ -398,28 +651,62 @@ mod tests {
         assert!(!copy.exists());
     }
 
-    #[test]
-    fn records_from_a_newer_version_are_never_dropped() {
-        let payload = b"\xFC\xFFsomething new";
-        let mut newer = b"NVW1".to_vec();
-        newer.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-        newer.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        newer.extend_from_slice(payload);
-        let intact = single(1).0;
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        WalFrame::new(payload).unwrap().0
+    }
 
-        for log in [
-            [&intact[..], &newer].concat(),
-            // After damage, and after a frame that was cut short.
-            [&b"damage"[..], &newer, &intact].concat(),
-            [&intact[..intact.len() - 1], &newer].concat(),
-        ] {
-            let (_directory, path) = log_file(&log);
-            let unsupported = |error| matches!(error, WalError::UnsupportedRecord);
-            assert!(unsupported(inspect(&path, LogEnd::Open).unwrap_err()));
-            assert!(unsupported(repair(&path, LogEnd::Open).unwrap_err()));
-            assert!(Wal::replay(&path).is_err());
-            assert_eq!(fs::read(&path).unwrap(), log);
+    /// Returns a batch with a point whose timestamp and value are the bytes of a whole frame.
+    fn batch_with_frame_inside(payload: [u8; 2]) -> (Vec<u8>, Vec<u8>) {
+        let inner = framed(&payload);
+        let mut bytes = [0; 16];
+        bytes[..inner.len()].copy_from_slice(&inner);
+        let (timestamp, value) = bytes.split_at(8);
+        let point = Point::new(
+            i64::from_le_bytes(timestamp.try_into().unwrap()),
+            f64::from_le_bytes(value.try_into().unwrap()),
+        );
+        let first = WalRecord { point, ..record(0) };
+        (WalFrame::batch(&[first, record(1)]).unwrap().0, inner)
+    }
+
+    #[test]
+    fn values_that_look_like_frames_do_not_prevent_a_repair() {
+        let intact = single(7).0;
+        for payload in [*b"\xFD\xFF", *b"\xFC\xFF", *b"\x00\xFF"] {
+            let (batch, _) = batch_with_frame_inside(payload);
+            let (_directory, path) = log_file(&[&intact[..], &batch, &intact].concat());
+            assert_eq!(timestamps(&path).len(), 4, "nothing is damaged yet");
+
+            let mut log = [&intact[..], &batch, &intact].concat();
+            log[intact.len() + batch.len() - 1] ^= 1;
+            fs::write(&path, &log).unwrap();
+            assert!(Wal::replay(&path).unwrap_err().is_damage());
+            repair(&path, LogEnd::Open).unwrap();
+            assert_eq!(timestamps(&path), [7, 7]);
         }
+    }
+
+    #[test]
+    fn an_unfinished_write_is_removed_even_if_a_value_looks_like_the_marker() {
+        let (batch, marker) = batch_with_frame_inside(*b"\xFD\xFF");
+        let intact = single(7).0;
+        for before in [&b""[..], &intact] {
+            let log = [before, &batch[..batch.len() - 5]].concat();
+            let (_directory, path) = log_file(&log);
+            assert!(
+                inspect(&path, LogEnd::Open, UnclearStart::Refuse)
+                    .unwrap()
+                    .unfinished
+                    .is_some()
+            );
+            Wal::replay(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        // Nova never writes it after something else.
+        let (_directory, path) = log_file(&[&intact[..], &marker, &intact].concat());
+        assert!(Wal::replay(&path).unwrap_err().is_damage());
+        repair(&path, LogEnd::Open).unwrap();
+        assert_eq!(timestamps(&path), [7, 7]);
     }
 
     #[test]
@@ -434,7 +721,7 @@ mod tests {
         let report = repair(&path, LogEnd::Closed).unwrap().report;
         assert_eq!((report.writes, report.damage.len()), (1, 1));
         assert!(report.unfinished.is_none());
-        assert_eq!(fs::read(&path).unwrap(), intact);
+        assert_eq!(timestamps(&path), [1]);
         Wal::replay_each(&path, LogEnd::Closed, |_| ()).unwrap();
     }
 

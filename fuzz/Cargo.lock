@@ -475,6 +475,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-prometheus-api"
+version = "0.1.0"
+dependencies = [
+ "nova-engine",
+ "nova-promql",
+ "nova-query",
+ "nova-types",
+]
+
+[[package]]
 name = "nova-promql"
 version = "0.1.0"
 dependencies = [
@@ -510,9 +520,11 @@ dependencies = [
  "nova-engine",
  "nova-metrics",
  "nova-prometheus",
+ "nova-prometheus-api",
  "nova-protocol",
  "nova-query",
  "nova-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -543,6 +555,7 @@ name = "nova-wal"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "getrandom",
  "nova-types",
  "thiserror",
 ]
