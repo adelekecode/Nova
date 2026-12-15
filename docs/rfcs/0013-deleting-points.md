@@ -176,7 +176,7 @@ The manifest, the logs, and `DELETIONS` are three files that can't be changed in
 | The directory can't be synchronized afterwards | The client gets `IO`, and the points stay visible. The file may have the deletion, see below |
 | `DELETIONS` is damaged | The server doesn't start, and names the file. Deleted points would be visible otherwise |
 | `DELETIONS` is missing, but needed | The same, with `MISSING_DELETIONS` |
-| The last log is missing | The same, with `MISSING_LOG`. New writes to a log with a lower number would be deleted |
+| The last log is missing | The server starts and notes it like any [missing log](../OPERATIONS.md#a-damaged-log). New writes go to a log with a higher number, since those with a lower one would be deleted |
 | A segment is damaged | It can't be written again, but its points stay hidden. `nova-server repair` leaves them out |
 | The disk is full | Deletions are accepted, and whole segments can be deleted. Writing one again waits [until there is room](0012-full-and-slow-disks.md#on-a-full-disk). The points stay hidden, possibly for longer than 24 hours, and `/status` says that something waits |
 

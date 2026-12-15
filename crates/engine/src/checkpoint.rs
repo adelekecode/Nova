@@ -26,6 +26,7 @@ use crate::{
     logs,
     memory::{self, Sealed},
     merge_policy::{FINISHED_BYTES, next_merge, next_relief},
+    recovery,
     removal_policy::Plan,
     retention::{Cutoffs, Settling},
 };
@@ -59,6 +60,13 @@ const ROOM_PERIOD: Duration = if cfg!(test) {
 };
 /// Series to look up at once, so that writes don't have to wait for long.
 const KEYS_PER_LOCK: usize = 4096;
+/// How long a full disk waits before kept files are deleted, and again before more are, so that other ways to make room
+/// go first, and the disk is looked at again in between.
+const KEPT_PERIOD: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(5)
+};
 /// How many copies of indexes are written in one round, so that other work doesn't wait long.
 const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
 /// When segments that can't be read are tried again, after the start or the last attempt. The last pause repeats.
@@ -461,6 +469,10 @@ pub struct Checkpointer {
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
+    /// When kept files were last deleted because the disk was full.
+    kept_removed_at: Option<Instant>,
+    /// Since when the disk is too full for writes, as far as this thread has seen.
+    shortage_since: Option<Instant>,
 }
 
 impl Checkpointer {
@@ -509,6 +521,8 @@ impl Checkpointer {
             unusable_tries: 0,
             settling,
             memory_since: None,
+            kept_removed_at: None,
+            shortage_since: None,
         };
         thread::Builder::new()
             .name("nova-checkpoint".into())
@@ -531,6 +545,8 @@ impl Checkpointer {
                 self.try_merge();
             }
             self.write_index_copies();
+            // Only what nothing else could make room for.
+            self.remove_kept_logs();
             if self.is_failing() && self.has_made_room && self.try_checkpoint() {
                 // Nothing could be merged before that, and writes may need it.
                 shared.signals.request();
@@ -608,7 +624,11 @@ impl Checkpointer {
         let expiry_at = self.can_remove_points().then_some(self.expiry_at);
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
-        let next = next.into_iter().chain(self.unusable_at).min();
+        let next = next
+            .into_iter()
+            .chain(self.unusable_at)
+            .chain(self.kept_due())
+            .min();
         next.map_or(Wait::Request, Wait::RequestUntil)
     }
 
@@ -676,6 +696,44 @@ impl Checkpointer {
         self.shared
             .signals
             .report(|state| state.relief_at = relief_at);
+    }
+
+    /// Deletes the oldest files that a start kept for a damaged log, while the disk is so full that writes are refused.
+    /// The oldest copies of damaged data go first, and only once the disk was looked at again after the last ones.
+    fn remove_kept_logs(&mut self) {
+        if self.shared.disk_shortage().is_none() {
+            self.shortage_since = None;
+            return;
+        }
+        self.shortage_since.get_or_insert_with(Instant::now);
+        if self.kept_due().is_some_and(|due| due > Instant::now()) {
+            return;
+        }
+        match recovery::remove_oldest_kept(&self.shared.directory) {
+            Ok(Some(note)) => {
+                self.kept_removed_at = Some(Instant::now());
+                self.shared.metrics.damaged_logs_removed.increment();
+                warn!(
+                    log = note.log,
+                    reason = note.reason,
+                    found_ms = note.found_ms,
+                    "deleted the files kept for a damaged log, the oldest ones, because the disk is full"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "failed to delete the files kept for a damaged log on a full disk");
+            }
+        }
+    }
+
+    /// When kept files can be deleted next, while the disk is too full for writes.
+    fn kept_due(&self) -> Option<Instant> {
+        let since = self.shortage_since?;
+        let last = self
+            .kept_removed_at
+            .map_or(since, |removed| removed.max(since));
+        Some(last + KEPT_PERIOD)
     }
 
     /// Keeps space for this thread while the disk still has some. If that fails, it is tried again when there
@@ -1310,10 +1368,12 @@ pub mod tests {
 
     use super::{DiskSegment, Stage};
     use crate::{
-        Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, inspect_logs, logs,
-        repair_logs, retention::tests::wait_until,
+        Engine, EngineError, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions,
+        UnclearStart, inspect_logs, logs, repair_logs, retention::tests::wait_until,
     };
 
+    /// The mark at the end of a complete log, with its header.
+    pub const END_MARK_BYTES: usize = 12 + 19;
     const STAGES: [Stage; 10] = [
         Stage::LogCreated,
         Stage::SegmentWritten,
@@ -1576,7 +1636,9 @@ pub mod tests {
 
         let images = std::mem::take(&mut *images.lock().unwrap());
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
-        assert_eq!(stages.len(), STAGES.len());
+        // Before a new log starts, the mark at the end of the old one is synchronized.
+        let expected = STAGES.into_iter().chain([Stage::LogSync]).collect();
+        assert_eq!(stages, expected);
         let mut nested_stages = HashSet::new();
         let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
         for image in images {
@@ -1943,8 +2005,9 @@ pub mod tests {
     #[test]
     fn closing_does_not_wait_for_a_failing_disk() {
         let directory = tempdir().unwrap();
+        // A new log needs the old one synchronized with its end, as any disk that can take writes does.
         let fail = hook(|stage| match stage {
-            Stage::Append | Stage::Describe => Ok(()),
+            Stage::Append | Stage::Describe | Stage::LogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -1961,7 +2024,11 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated | Stage::SpaceNeeded | Stage::Append | Stage::Describe => Ok(()),
+            Stage::LogCreated
+            | Stage::SpaceNeeded
+            | Stage::Append
+            | Stage::Describe
+            | Stage::LogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -1971,22 +2038,21 @@ pub mod tests {
         }
         drop(engine);
 
-        // Four points in each of the first two logs, which end with a point that is now cut short.
+        // Four points in each of the first two logs, which end with a point that is now cut short, before the mark that
+        // says the log is complete. A start would keep them as they are, and go on. `repair` repairs them.
         for number in 0..2 {
             let path = logs::path(directory.path(), number);
             let log = fs::read(&path).unwrap();
-            fs::write(&path, &log[..log.len() - 1]).unwrap();
+            fs::write(&path, &log[..log.len() - END_MARK_BYTES - 1]).unwrap();
         }
-        let error = Engine::open(directory.path()).err().unwrap();
-        assert!(error.is_log_damage());
         let points = |reports: Vec<nova_storage::LogReport>| -> Vec<_> {
             let summary = |report: &nova_storage::LogReport| (report.points, report.damage.len());
             reports.iter().map(summary).collect()
         };
-        let found = inspect_logs(directory.path()).unwrap();
+        let found = inspect_logs(directory.path(), UnclearStart::Refuse).unwrap();
         let found = points(found.into_iter().map(|(_, report)| report).collect());
         assert_eq!(found, [(3, 1), (3, 1), (2, 0)]);
-        let repaired = repair_logs(directory.path()).unwrap();
+        let repaired = repair_logs(directory.path(), RepairOptions::default()).unwrap();
         let backups = repaired
             .iter()
             .filter(|(_, repair)| repair.backup.is_some());

@@ -275,6 +275,11 @@ impl Monitor {
             line("segments_on_disk", &status.disk_segments);
             line("segments_unusable", &status.unusable_segments);
             line("segment_file_bytes", &status.disk_bytes);
+            if !status.damaged_logs.is_empty() {
+                let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
+                line("damaged_logs", &status.damaged_logs.len());
+                line("damaged_log_file_bytes", &kept);
+            }
             if let Some(disk) = &status.disk {
                 line("log_file_bytes", &disk.log_bytes);
                 line(
@@ -343,6 +348,19 @@ impl Monitor {
         }
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
+        }
+        for log in &status.damaged_logs {
+            // A missing log has nothing that could be kept.
+            let text = if log.writes == 0 && log.kept_bytes == 0 {
+                format!("the writes in {} are lost, because {}", log.log, log.reason)
+            } else {
+                format!(
+                    "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the \
+                     database, and its files are kept with {} bytes",
+                    log.log, log.reason, log.writes, log.points, log.kept_bytes
+                )
+            };
+            problems.push((Problem::DamagedLog, text));
         }
         let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
         let certificate = certificate.and_then(Certificate::problem);
@@ -725,6 +743,16 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.log_sync_failures.get(),
     );
     text.counter(
+        "nova_log_cut_bytes",
+        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
+        metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
+    );
+    text.counter(
         "nova_memory_wait_seconds",
         "Time that writes waited for points to move from memory to disk.",
         metrics.memory_wait.total().as_secs_f64(),
@@ -844,6 +872,20 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
         "nova_segment_file_bytes",
         "Size of the segments on disk.",
         status.disk_bytes,
+    );
+    text.gauge(
+        "nova_damaged_logs",
+        "Logs in which writes can be missing. Nova keeps them until someone deletes them.",
+        status.damaged_logs.len(),
+    );
+    text.gauge(
+        "nova_damaged_log_file_bytes",
+        "Size of the files that are kept for damaged logs.",
+        status
+            .damaged_logs
+            .iter()
+            .map(|log| log.kept_bytes)
+            .sum::<u64>(),
     );
     text.gauge(
         "nova_deletions_waiting",

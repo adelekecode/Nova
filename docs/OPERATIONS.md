@@ -78,9 +78,10 @@ The modes differ in what happens when the machine loses power:
 | `unsafe` | before the disk sync | The last writes are lost |
 
 With `unsafe`, confirmed writes that can be lost were all made within one second, or the period that
-`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. After losing power, the log
-can also need a [repair](#repairing-a-damaged-log) before the server starts. Only use it for data that you
+`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. Only use it for data that you
 can afford to lose.
+
+In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).
 
 How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
 that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
@@ -395,22 +396,64 @@ for each connection. At startup, Nova raises its limit for open files to make ro
 files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
 the log says how many.
 
-## Repairing a damaged log
+## A damaged log
 
-If the log is damaged, the server refuses to start instead of guessing what is missing. With the
-server stopped, see what is damaged and what can be recovered. This checks every log that isn't in
-segments yet:
+Nova always starts by itself. Before it confirms a write, the write is in a log, and the log notes from time to time how
+much of it is on the disk. At the start, Nova reads every log that isn't in segments yet:
+
+- **Damage after the last synchronization**, as a loss of power leaves it: these writes were never on the disk. Nova cuts
+  them off and goes on. With `group` and `always`, none of them was confirmed. The log has a warning about it, and
+  `nova_log_cut_bytes_total` counts the bytes.
+- **Damage in a part that was on the disk**, or a log that a later one replaced and that isn't complete: writes can be
+  missing. Nova reads every intact write, also those after the damage, keeps the log as it is, and goes on with a new
+  one. If a damaged write had replaced an earlier value, the earlier value is visible again.
+- **A missing log**, while later ones are there: the writes in it are lost. Nova goes on with the others.
+
+In the last two cases, the log of Nova has an error, `/status` lists the log with what is missing among its problems,
+and `nova_damaged_logs` is 1 or more, so alert on it. Nova keeps a damaged log next to a note with the same name and
+`.damage` at the end. Once its points are in segments, the log itself is renamed to `.damaged-1`. `nova_damaged_log_file_bytes`
+is the size of these files. Delete the note and the files when nobody needs them anymore. If the disk gets so full that
+writes are refused, Nova deletes the oldest of them by itself, with a warning in its log.
+
+A log that a newer version of Nova wrote is the one exception: Nova doesn't start with it, and changes nothing. Start
+that newer version instead.
+
+### Looking at a log
+
+`repair` shows what is damaged in the logs, and what can be recovered. Nova does all of this by itself at the start, so
+nobody needs to run it. Stop the server first:
 
 ```bash
 cargo run --release -p nova-server -- repair --data-dir ./nova-data
 ```
 
-This changes nothing. Add `--apply` to keep every intact write, including those after the damage,
-and drop the rest. The original log is kept next to the new one as `nova.wal.damaged-1`, so a repair
-needs enough free space for a second copy of the log. The command exits with 0 if the log is intact
-or was repaired, 2 if it found damage and left it in place, and 1 on errors.
+This changes nothing. `--apply` writes a new log with every intact write, including those after the damage. The
+original log is kept next to it as `nova.wal.damaged-1`, so a repair needs enough free space for a second copy of the
+log. The command exits with 0 if the log is intact or was repaired, 2 if it found damage or records from a newer version
+and left them in place, and 1 on errors.
 
-If a damaged write had replaced an earlier value, the earlier value becomes visible again.
+**Records from a newer version.** The check also lists records that only a newer version of Nova can read. `--apply` then
+changes no log and exits with 1. If a newer version has used this database, repair it with that one. To leave these
+records out as well, read the list first, which shows everything that would be dropped:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+```
+
+This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
+
+**A damaged start.** A log begins with what Nova needs to read the rest, twice. If one of the two is damaged, the repair loses
+nothing. If both are, nothing in this log can be read, and you need a backup.
+
+Logs of earlier versions have no such start, but the first start of this version replaces them. If the beginning is so damaged that it's unclear which kind of log it is,
+`--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+```
+
+For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
+but the original is kept in any case.
 
 ## Repairing damaged segments
 

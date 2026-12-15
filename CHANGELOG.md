@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
+  never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
+  `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
+  [What it does](docs/OPERATIONS.md#a-damaged-log)
 - **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
@@ -198,7 +202,7 @@ Nova has not had a release yet.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
-- A batch can take 16 KiB in the log instead of 1 KiB.
+- A batch can take 32 KiB in the log instead of 1 KiB.
 - A log ends once it has 1 GiB, and not only after 1,000,000 points or 64 MiB in memory. This limits how long a start
   takes. Only series with long labels reach it.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
@@ -229,6 +233,12 @@ Nova has not had a release yet.
   as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
+- `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+- **The log has a new format.** Each entry has a checksum over its header, so Nova always knows where it ends. The first start moves
+  everything from an earlier log to a segment and begins a new one, so it needs a little space on the disk. **Earlier builds then
+  refuse to open the database.** If the start of a log is so damaged that its format is unclear, the repair changes
+  nothing, unless `--assume-log-format` says which one it is.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
   unreadable at the next startup.
 - A damaged length in the log is reported as damage. Before, it could cause that record and everything
