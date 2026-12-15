@@ -876,11 +876,14 @@ impl Engine {
         self.start_range_after(&self.shared.deletions(), series, start, end)
     }
 
-    /// Moves the points that arrived last to disk now, if they take at least [`LEAST_MEMORY_TARGET`]. Writes go on in
-    /// the meantime.
+    /// Moves the points that arrived last to disk now, if they take at least [`LEAST_MEMORY_TARGET`], and if writing
+    /// them fits in the memory now. Writes go on in the meantime.
     pub fn seal_now(&self) {
         let mut log = self.shared.lock_log();
-        if self.shared.read_memory().active_bytes() >= LEAST_MEMORY_TARGET {
+        let memory = self.shared.read_memory();
+        let is_worth_it = memory.active_bytes() >= LEAST_MEMORY_TARGET && memory.can_write_active();
+        drop(memory);
+        if is_worth_it {
             self.shared.replace_log(&mut log);
         }
     }
@@ -1234,7 +1237,7 @@ impl Engine {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
             points: memory.points(),
-            memory_bytes: memory.bytes(),
+            memory_bytes: memory.counted_bytes(),
             memory_shortage: (is_exhausted && memory.is_short()).then(|| memory.usage()),
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),

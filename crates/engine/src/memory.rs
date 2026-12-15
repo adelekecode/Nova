@@ -19,6 +19,9 @@ use crate::deletions::Deletions;
 
 /// What a point can add to memory while its buffer has unused space from growing.
 pub const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
+/// What writing a segment, or merging segments, takes for each series in it until it is done: the index that is
+/// built, the same encoded, and the index of the new segment once it is opened. Measured with 344,500 series.
+pub const WORK_BYTES_PER_SERIES: usize = 384;
 /// What a late point takes on average, as a tree's nodes are partly empty.
 const LATE_POINT_BYTES: usize = 32;
 /// How often the log says that writes are refused, as long as they are.
@@ -67,6 +70,8 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
+    /// What segments that are written and merges take until they are done. See [`WORK_BYTES_PER_SERIES`].
+    working_bytes: usize,
     /// Set while memory is short on the machine, so that no series are created.
     refuses_series: bool,
     /// What the descriptions of series take. They are kept elsewhere.
@@ -147,6 +152,7 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
+            working_bytes: 0,
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
@@ -512,6 +518,34 @@ impl Memory {
         self.series_bytes() + self.disk_index_bytes + self.point_bytes()
     }
 
+    /// Estimates all the memory that the engine uses: [`Memory::bytes`], and what segments that are written and
+    /// merges take until they are done. That doesn't count toward the room for writes, because merges are what makes
+    /// room when series and the indexes of segments fill the memory.
+    pub fn counted_bytes(&self) -> usize {
+        self.bytes() + self.working_bytes
+    }
+
+    /// Counts what writing or merging this many series takes, until [`Memory::end_work`]. Returns the bytes.
+    pub const fn start_work(&mut self, series: usize) -> usize {
+        let bytes = series.saturating_mul(WORK_BYTES_PER_SERIES);
+        self.working_bytes += bytes;
+        bytes
+    }
+
+    /// Stops counting what [`Memory::start_work`] counted.
+    pub const fn end_work(&mut self, bytes: usize) {
+        self.working_bytes -= bytes;
+    }
+
+    /// Whether writing the points that arrived last as a segment would fit in the memory now, with the work that runs.
+    pub fn can_write_active(&self) -> bool {
+        let needed = self
+            .active
+            .series_count()
+            .saturating_mul(WORK_BYTES_PER_SERIES);
+        self.counted_bytes().saturating_add(needed) <= self.limits.total_bytes
+    }
+
     /// Estimates the memory used by all series and their descriptions, in bytes.
     fn series_bytes(&self) -> usize {
         self.index.approximate_bytes() + self.description_bytes
@@ -572,6 +606,11 @@ impl Segment {
     /// Returns every series that has points in the segment.
     pub fn series(&self) -> impl Iterator<Item = SeriesId> {
         self.series.keys().copied()
+    }
+
+    /// Returns how many series have points in the segment.
+    pub fn series_count(&self) -> usize {
+        self.series.len()
     }
 
     /// Adds the points of one series from `start` to `end` to `output`. They can be out of order,
@@ -853,5 +892,33 @@ mod tests {
         }
         // 16 bytes for each point, and a little for each segment and the active one.
         assert!(memory.bytes() < 1_800_000, "{}", memory.bytes());
+    }
+
+    #[test]
+    fn writing_a_segment_counts_by_series_until_it_is_done() {
+        let limits = MemoryLimits {
+            total_bytes: 1 << 20,
+            ..MemoryLimits::default()
+        };
+        let mut memory = Memory::new(limits);
+        for id in 0..1000 {
+            insert(&mut memory, SeriesId(id), 0, 1.0);
+        }
+        let before = memory.bytes();
+        assert!(memory.can_write_active());
+        let working = memory.start_work(1000);
+        let work = 1000 * super::WORK_BYTES_PER_SERIES;
+        assert_eq!(memory.counted_bytes(), before + work);
+        // Writes still have the same room, since merges are what makes some.
+        assert_eq!(memory.bytes(), before);
+        memory.end_work(working);
+        assert_eq!(memory.counted_bytes(), before);
+
+        // A segment of these series no longer fits while something else takes most of the memory.
+        let other =
+            memory.start_work((limits.total_bytes - before) / super::WORK_BYTES_PER_SERIES - 100);
+        assert!(!memory.can_write_active());
+        memory.end_work(other);
+        assert!(memory.can_write_active());
     }
 }

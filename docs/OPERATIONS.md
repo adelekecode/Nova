@@ -422,10 +422,12 @@ memory. From that it chooses a level, and uses less at each one:
 | 0 | | Uses the limits from the start | Nothing |
 | 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory | A large answer can wait longer for room, and fail with `MEMORY_LIMIT` |
 | 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
-| 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once. Every 5 seconds, stops the query that holds the most memory. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
+| 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
-a segment is full, as usual, and at level 3 at once.
+a segment is full, as usual, and at level 3 at once. Writing a segment, and merging segments, takes about 400 bytes for
+each series in it until it is done. `nova_memory_bytes` includes that, but writes don't wait for it, because merges are
+what makes room for them when series fill the memory.
 
 Files that the kernel can drop at once count as left, since they would only fill the memory up otherwise. Levels start
 early, so that Nova has time to free memory before the container's limit.
