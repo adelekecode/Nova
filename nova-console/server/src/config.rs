@@ -14,6 +14,8 @@ pub struct Config {
     /// are when they sign in, and it decides whether cookies need HTTPS.
     pub web_url: Url,
     pub database_url: String,
+    /// Checks whose certificate Postgres has. Without it, the connection is encrypted, as `sslmode=require` does.
+    pub database_ca_file: Option<PathBuf>,
     /// `None` until the keys are set. Everything but signing in works without them.
     pub github: Option<GithubKeys>,
     pub github_url: Url,
@@ -22,6 +24,8 @@ pub struct Config {
     pub claude: Option<Claude>,
     pub nova_server: PathBuf,
     pub data_dir: PathBuf,
+    /// `None` without `BACKUP_URL`.
+    pub backups: Option<crate::backup::Backups>,
 }
 
 pub struct GithubKeys {
@@ -73,12 +77,14 @@ impl Config {
             listen: listen.parse().context("LISTEN or PORT is not valid")?,
             web_url,
             database_url: setting("DATABASE_URL").context("DATABASE_URL is not set")?,
+            database_ca_file: setting("DATABASE_CA_FILE").map(PathBuf::from),
             github,
             github_url: or("GITHUB_URL", "https://github.com").parse()?,
             github_api_url: or("GITHUB_API_URL", "https://api.github.com").parse()?,
             claude,
             nova_server: or("NOVA_SERVER", "../target/release/nova-server").into(),
             data_dir: or("DATA_DIR", "data").into(),
+            backups: crate::backup::Backups::load(setting)?,
         })
     }
 

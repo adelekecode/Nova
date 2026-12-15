@@ -1,0 +1,78 @@
+# Builds the console's server for every change on `dev` and starts it on the VPS. Without the VPS_ secrets it only
+# builds. nova-console/deploy/README.md says how to set them.
+name: Console
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "nova-console/server/**"
+      - "nova-console/deploy/**"
+      - ".github/workflows/console.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, and none is cut off in the middle.
+concurrency:
+  group: console-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            nova-console/server
+
+      - name: Build
+        run: |
+          cargo build --release --locked -p nova-server
+          cargo build --release --locked --manifest-path nova-console/server/Cargo.toml
+          mkdir -p image/data
+          cp target/release/nova-server nova-console/server/target/release/nova-console image/
+          docker build -f nova-console/deploy/Dockerfile -t nova-console:latest image
+          docker save nova-console:latest | gzip > image.tar.gz
+
+      - name: Deploy
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USER: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT }}
+          SSHPASS: ${{ secrets.VPS_PASSWORD }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          FOLDER: ${{ secrets.VPS_FOLDER }}
+        run: |
+          if [ -z "$HOST" ]; then
+            echo "::notice::VPS_HOST isn't set, so the console was built but not deployed."
+            exit 0
+          fi
+          folder="${FOLDER:-/srv/nova-console}"
+          sudo apt-get install -y -qq sshpass > /dev/null
+          mkdir -p ~/.ssh
+          # Only this VPS, as it introduced itself once. Nobody can pretend to be it and receive the password.
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The password comes from SSHPASS, so it never shows in a list of running programs.
+          options=(-o StrictHostKeyChecking=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no)
+          remote="$USER@$HOST"
+          sshpass -e ssh "${options[@]}" -p "${PORT:-22}" "$remote" "mkdir -p '$folder/caddy'"
+          sshpass -e scp "${options[@]}" -P "${PORT:-22}" image.tar.gz nova-console/deploy/compose.yaml \
+            nova-console/deploy/update.sh "$remote:$folder/"
+          sshpass -e scp "${options[@]}" -P "${PORT:-22}" nova-console/deploy/caddy/Caddyfile \
+            "$remote:$folder/caddy/"
+          sshpass -e ssh "${options[@]}" -p "${PORT:-22}" "$remote" "sh '$folder/update.sh'"

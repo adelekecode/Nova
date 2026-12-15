@@ -49,22 +49,7 @@ async fn find_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<User>> {
     let Some(token) = cookie(headers, SESSION) else {
         return Ok(None);
     };
-    let client = app.postgres.get().await?;
-    let statement = client
-        .prepare_cached(
-            "SELECT users.id, login, name, avatar_url FROM sessions JOIN users ON users.id = user_id
-             WHERE token_hash = $1 AND expires_at > now()",
-        )
-        .await?;
-    let row = client
-        .query_opt(&statement, &[&secret::hash(token)])
-        .await?;
-    Ok(row.map(|row| User {
-        id: row.get(0),
-        login: row.get(1),
-        name: row.get(2),
-        avatar_url: row.get(3),
-    }))
+    app.cache.user(&app.postgres, &secret::hash(token)).await
 }
 
 /// Tells the website who is signed in, and what it needs to know before anybody is.
@@ -87,6 +72,7 @@ pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiRes
                 &[&secret::hash(token)],
             )
             .await?;
+        app.cache.remove_session(&secret::hash(token));
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     set_cookie(&mut response, &app.config, SESSION, "", "/", 0);
@@ -269,14 +255,24 @@ async fn sign_in(app: &App, account: &Account) -> anyhow::Result<String> {
     transaction
         .execute("DELETE FROM sessions WHERE expires_at < now()", &[])
         .await?;
-    transaction
-        .execute(
+    let expires_at: i64 = transaction
+        .query_one(
             "INSERT INTO sessions (token_hash, user_id, expires_at)
-             VALUES ($1, $2, now() + make_interval(days => $3))",
+             VALUES ($1, $2, now() + make_interval(days => $3))
+             RETURNING (extract(epoch FROM expires_at) * 1000)::bigint",
             &[&secret::hash(&token), &user, &SESSION_DAYS],
         )
-        .await?;
+        .await?
+        .get(0);
     transaction.commit().await?;
+    let user = User {
+        id: user,
+        login: account.login.clone(),
+        name: account.name.clone(),
+        avatar_url: account.avatar_url.clone(),
+    };
+    app.cache
+        .add_session(secret::hash(&token), user, expires_at);
     Ok(token)
 }
 

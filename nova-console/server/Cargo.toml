@@ -14,20 +14,27 @@ publish = false
 anyhow = "1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
 deadpool-postgres = "0.15"
 dotenvy = "0.15"
+flate2 = "1.0"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
+hmac = "0.12"
 nova-client = { path = "../../crates/client" }
 nova-protocol = { path = "../../crates/protocol" }
 nova-types = { path = "../../crates/types" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1.45", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "decompression-gzip", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
