@@ -15,10 +15,11 @@ use proptest::{
 };
 
 use crate::{
-    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, NameList, ParseError,
-    QueryCommand, RetentionCommand, RetentionList, TopCommand, WriteCommand, next_word, parse,
-    parse_arguments, parse_list, parse_result, parse_retention_list, write_list, write_result,
-    write_retention_list,
+    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ListedRollup, NameList,
+    ParseError, QueryCommand, RetentionCommand, RetentionList, RollupCommand, RollupDefinition,
+    TopCommand, WriteCommand, next_word, parse, parse_arguments, parse_list, parse_result,
+    parse_retention_list, parse_rollup_list, write_functions, write_list, write_result,
+    write_retention_list, write_rollup_list,
 };
 
 fn metric() -> impl Strategy<Value = MetricName> {
@@ -154,6 +155,66 @@ fn retention_command() -> impl Strategy<Value = RetentionCommand> {
     ]
 }
 
+/// The words of a `ROLLUP` command, with keywords in mixed case and the options in another order.
+fn rollup_words(command: &RollupCommand) -> Vec<String> {
+    let words = match command {
+        RollupCommand::List => vec![],
+        RollupCommand::Set { definition, name } => {
+            let mut words = vec![
+                "set".to_owned(),
+                selector_text(&definition.selector),
+                "KEEP".to_owned(),
+                definition.limit.to_string(),
+                "of".to_owned(),
+                write_functions(&definition.functions),
+                "Every".to_owned(),
+                definition.width.to_string(),
+            ];
+            if let Some(name) = name {
+                words.extend(["AS".to_owned(), name.clone()]);
+            }
+            words
+        }
+        RollupCommand::Remove { name } => vec!["REMOVE".to_owned(), name.clone()],
+    };
+    std::iter::once("ROLLUP".to_owned()).chain(words).collect()
+}
+
+fn rollup_command() -> impl Strategy<Value = RollupCommand> {
+    let functions = vec(
+        select(vec![
+            Function::Min,
+            Function::Max,
+            Function::Sum,
+            Function::Count,
+        ]),
+        1..4,
+    )
+    .prop_map(|mut functions| {
+        functions.sort_by_key(|function| *function as u8);
+        functions.dedup();
+        functions
+    });
+    let width = (1_u64..1_000).prop_map(|minutes| Retention::from_millis(minutes * 60_000));
+    let name = option::of("[a-z][a-z0-9:_]{0,20}");
+    let set = (selector(), width, functions, retention(), name).prop_map(
+        |(selector, width, functions, limit, name)| RollupCommand::Set {
+            definition: RollupDefinition {
+                selector,
+                width,
+                functions,
+                limit,
+            },
+            name,
+        },
+    );
+    prop_oneof![
+        Just(RollupCommand::List),
+        set,
+        "[a-z][a-z0-9:_]{0,20}".prop_map(|name| RollupCommand::Remove { name }),
+    ]
+}
+
 fn list() -> impl Strategy<Value = ListCommand> {
     let selectors = || option::of(selector());
     let names = prop_oneof![
@@ -223,6 +284,7 @@ fn command() -> impl Strategy<Value = Command> {
         query().prop_map(Command::Query),
         query().prop_map(Command::Explain),
         retention_command().prop_map(Command::Retention),
+        rollup_command().prop_map(Command::Rollup),
         list().prop_map(Command::List),
         top().prop_map(Command::Top),
         option::of(selector()).prop_map(Command::Memory),
@@ -299,6 +361,7 @@ fn words(command: &Command) -> Vec<String> {
                 .chain(words)
                 .collect()
         }
+        Command::Rollup(command) => rollup_words(command),
         Command::Backup(command) => match command {
             BackupCommand::Start { name } => ["BACKUP", "Start"]
                 .map(str::to_owned)
@@ -425,6 +488,8 @@ fn plausible_word() -> impl Strategy<Value = String> {
         "BY",
         "COMBINED",
         "RETENTION",
+        "ROLLUP",
+        "EVERY",
         "LIST",
         "TOP",
         "MEMORY",
@@ -497,7 +562,7 @@ proptest! {
     /// Errors repeat parts of a request, which end up in terminals and logs.
     #[test]
     fn errors_are_short_and_harmless(
-        name in select(vec!["", "WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "LIST", "TOP", "MEMORY", "BACKUP"]),
+        name in select(vec!["", "WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "ROLLUP", "LIST", "TOP", "MEMORY", "BACKUP"]),
         arguments in vec(prop_oneof![argument(), text()], 0..5),
     ) {
         let mut all = vec![name];
@@ -511,7 +576,7 @@ proptest! {
     /// What a program passes on as one argument can't add words to a command, whatever it is.
     #[test]
     fn no_argument_gives_more_than_one_word(
-        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "DELETE", "LIST", "TOP", "MEMORY", "BACKUP"]),
+        name in select(vec!["WRITE", "BATCH", "RANGE", "QUERY", "RETENTION", "ROLLUP", "DELETE", "LIST", "TOP", "MEMORY", "BACKUP"]),
         arguments in vec(argument(), 0..8),
     ) {
         let mut all = vec![name];
@@ -582,6 +647,29 @@ proptest! {
     ) {
         let list = RetentionList { default, rules };
         prop_assert_eq!(parse_retention_list(&write_retention_list(&list)), Ok(list));
+    }
+
+    #[test]
+    fn rollup_lists_round_trip(
+        rollups in vec(
+            (rollup_command(), "[a-z][a-z0-9:_]{0,20}", option::of(any::<i64>()), option::of(any::<i64>()), any::<u64>()),
+            0..4,
+        ),
+    ) {
+        let rollups: Vec<_> = rollups
+            .into_iter()
+            .filter_map(|(command, name, complete, frozen, waiting_segments)| match command {
+                RollupCommand::Set { definition, .. } => Some(ListedRollup {
+                    name,
+                    definition,
+                    complete,
+                    frozen,
+                    waiting_segments,
+                }),
+                _ => None,
+            })
+            .collect();
+        prop_assert_eq!(parse_rollup_list(&write_rollup_list(&rollups)), Ok(rollups));
     }
 
     #[test]

@@ -272,7 +272,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_new_series_per_second",
             "How many series one client address can create per second once it has created 100000 at once. Writes \
-             that create more wait, and others don't. 0 turns this off, for example for a large import",
+             that create more wait, and others don't. The values of rollups have the same limit. 0 turns this off, for \
+             example for a large import",
             |config| &mut config.limits.max_new_series_per_second,
         ),
         setting(

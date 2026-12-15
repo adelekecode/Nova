@@ -46,6 +46,7 @@ problems! {
     Certificate => "certificate",
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
+    RollupFailed => "rollup-failed",
 }
 
 #[cfg(test)]

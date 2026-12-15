@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use nova_protocol::{BackupCommand, Command, RetentionCommand, parse, shown};
+use nova_protocol::{BackupCommand, Command, RetentionCommand, RollupCommand, parse, shown};
 use rustix::net::sockopt;
 use thiserror::Error;
 use tokio::{
@@ -319,6 +319,7 @@ fn only_reads(command: &str) -> bool {
             | Command::Query(_)
             | Command::Explain(_)
             | Command::Retention(RetentionCommand::List)
+            | Command::Rollup(RollupCommand::List)
             | Command::List(_)
             | Command::Top(_)
             | Command::Memory(_)
@@ -852,6 +853,7 @@ pub mod tests {
             "QUERY cpu 0 9",
             "EXPLAIN QUERY cpu 0 9",
             "RETENTION",
+            "ROLLUP",
             "LIST METRICS",
             "TOP METRICS",
             "MEMORY",
@@ -864,6 +866,8 @@ pub mod tests {
             "BATCH cpu 1 2",
             "RETENTION SET cpu 1d",
             "RETENTION REMOVE cpu",
+            "ROLLUP SET cpu EVERY 5m",
+            "ROLLUP REMOVE cpu:5m",
             "DELETE cpu ALL",
             "BACKUP START",
             "RANGE cpu",

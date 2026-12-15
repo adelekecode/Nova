@@ -9,6 +9,7 @@ pub const COMMANDS: &[&str] = &[
     "QUERY",
     "EXPLAIN",
     "RETENTION",
+    "ROLLUP",
     "LIST",
     "TOP",
     "MEMORY",
@@ -110,6 +111,7 @@ pub fn following(words: &[&str]) -> Following {
             Some(_) => Following::default(),
         },
         "RETENTION" => retention(arguments),
+        "ROLLUP" => rollup(arguments),
         "DELETE" => delete(arguments),
         "BACKUP" => backup(arguments),
         "IMPORT" => match arguments {
@@ -177,6 +179,66 @@ fn retention(arguments: &[&str]) -> Following {
             ..positional(&["<selector>", "<limit>"], arguments)
         },
         "REMOVE" => positional(&["<selector>"], arguments),
+        _ => Following::default(),
+    }
+}
+
+fn rollup(arguments: &[&str]) -> Following {
+    const OPTIONS: &[&str] = &["[OF <function>,...]", "[KEEP <limit>]", "[AS <name>]"];
+    let Some((action, arguments)) = arguments.split_first() else {
+        return Following {
+            keywords: &["SET", "REMOVE"],
+            arguments: &[
+                "[SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>] | REMOVE <name>]",
+            ],
+        };
+    };
+    match action.to_ascii_uppercase().as_str() {
+        "REMOVE" => positional(&["<name>"], arguments),
+        "SET" if arguments.is_empty() => Following::arguments(&[
+            "<selector>",
+            "EVERY <width>",
+            "[OF <function>,...]",
+            "[KEEP <limit>]",
+            "[AS <name>]",
+        ]),
+        "SET" if arguments.len() % 2 == 0 => {
+            match arguments[arguments.len() - 1].to_ascii_uppercase().as_str() {
+                "EVERY" => Following::arguments(&["<width>"]),
+                "OF" => Following {
+                    keywords: &["MIN", "MAX", "SUM", "COUNT"],
+                    arguments: &["<function>,..."],
+                },
+                "KEEP" => Following {
+                    keywords: &["FOREVER"],
+                    arguments: &["<limit>"],
+                },
+                "AS" => Following::arguments(&["<name>"]),
+                _ => Following::default(),
+            }
+        }
+        "SET" => {
+            let options = arguments[1..].iter().step_by(2);
+            if options
+                .clone()
+                .any(|option| option.eq_ignore_ascii_case("EVERY"))
+            {
+                Following {
+                    keywords: &["OF", "KEEP", "AS"],
+                    arguments: OPTIONS,
+                }
+            } else {
+                Following {
+                    keywords: &["EVERY", "OF", "KEEP", "AS"],
+                    arguments: &[
+                        "EVERY <width>",
+                        "[OF <function>,...]",
+                        "[KEEP <limit>]",
+                        "[AS <name>]",
+                    ],
+                }
+            }
+        }
         _ => Following::default(),
     }
 }
@@ -496,6 +558,42 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_a_rollup_still_needs() {
+        for (words, expected) in [
+            (
+                "ROLLUP",
+                "[SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>] | REMOVE <name>]",
+            ),
+            (
+                "ROLLUP set",
+                "<selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]",
+            ),
+            (
+                "ROLLUP SET cpu",
+                "EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]",
+            ),
+            ("ROLLUP SET cpu every", "<width>"),
+            (
+                "ROLLUP SET cpu EVERY 5m",
+                "[OF <function>,...] [KEEP <limit>] [AS <name>]",
+            ),
+            (
+                "ROLLUP SET cpu KEEP 1y",
+                "EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]",
+            ),
+            ("ROLLUP SET cpu EVERY 5m of", "<function>,..."),
+            ("ROLLUP SET cpu EVERY 5m KEEP", "<limit>"),
+            ("ROLLUP SET cpu EVERY 5m AS", "<name>"),
+            ("ROLLUP SET cpu EVERY 5m THEN", ""),
+            ("ROLLUP REMOVE", "<name>"),
+            ("ROLLUP REMOVE cpu:5m", ""),
+            ("ROLLUP THINGS", ""),
+        ] {
+            assert_eq!(missing(words), expected, "{words}");
+        }
+    }
+
+    #[test]
     fn knows_what_a_backup_still_needs() {
         for (words, expected) in [
             ("BACKUP", "START [<name>] | STATUS"),
@@ -560,6 +658,9 @@ mod tests {
             "RETENTION",
             "RETENTION SET cpu FOREVER",
             "RETENTION REMOVE cpu",
+            "ROLLUP",
+            "ROLLUP SET cpu EVERY 5m OF MIN,MAX KEEP 1y AS cpu_5m",
+            "ROLLUP REMOVE cpu_5m",
             "LIST METRICS",
             "LIST LABELS LIMIT 5",
             "LIST VALUES host cpu AFTER a LIMIT 5",

@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use nova_engine::{Durability, Engine, LimitFile};
+use nova_engine::{Durability, Engine, EngineOptions, LimitFile};
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
     Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory, check_exposure,
@@ -428,7 +428,12 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     for place in [&plain, &encrypted, &http].into_iter().flatten() {
         place.try_it()?;
     }
-    let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
+    // Rollups create series no faster than one client may.
+    let options = EngineOptions {
+        max_new_series_per_second: config.limits.max_new_series_per_second,
+        ..config.engine
+    };
+    let engine = Engine::open_with_options(&config.data_dir, options).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
             "failed to open the database in {}",

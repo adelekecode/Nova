@@ -294,6 +294,9 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         Command::Backup(_) => {
             return Err(ApiError::invalid("Backups can't be made here."));
         }
+        Command::Rollup(_) => {
+            return Err(ApiError::invalid("Rollups can't be used here yet."));
+        }
     };
     let took_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     instance.count_query(took_us);

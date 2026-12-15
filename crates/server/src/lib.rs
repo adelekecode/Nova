@@ -19,6 +19,7 @@ mod problems;
 mod queries;
 mod redis;
 mod reload;
+mod rollups;
 mod slots;
 mod status;
 mod timeseries;
