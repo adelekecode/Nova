@@ -1587,6 +1587,7 @@ pub mod tests {
         fs,
         hash::Hash,
         io::Error,
+        panic::{self, AssertUnwindSafe},
         path::{Path, PathBuf},
         sync::{
             Arc, Mutex,
@@ -1605,7 +1606,8 @@ pub mod tests {
     use super::{DiskSegment, Stage};
     use crate::{
         Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions, UnclearStart,
-        inspect_logs, logs, repair_logs, retention::tests::wait_until,
+        inspect_logs, logs, repair_logs,
+        retention::tests::{DAY, START, Setup, let_it_run, read, wait_until, write},
     };
 
     /// The mark at the end of a complete log, with its header.
@@ -2450,6 +2452,59 @@ pub mod tests {
         wait_until("the note to go", || stored() == 0);
         assert_eq!(engine.status().gaps, 0);
         check(&engine, &model, "without the note");
+    }
+
+    /// A note that can't be stored stops nothing. Reads still say that points are missing, and the note is stored
+    /// after the next start, when the block is found again.
+    #[test]
+    fn a_note_that_cant_be_stored_is_stored_after_the_next_start() {
+        format_warnings();
+        let directory = tempdir().unwrap();
+        let open = || Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1.len();
+        let engine = open();
+        let mut model = Model::new();
+        let first = one_segment(&engine, &mut model);
+        // A file can't replace a directory that has something in it.
+        let gaps = directory.path().join("GAPS");
+        fs::create_dir_all(gaps.join("in the way")).unwrap();
+        damage_block(&first, 0);
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        wait_until("a note about the block", || {
+            engine.shared.gaps.notes().len() == 1
+        });
+        wait_until("the attempt to store it", || {
+            engine.shared.signals.is_waiting()
+        });
+        assert!(gaps.is_dir());
+        assert!(engine.range(&series(1), i64::MIN, i64::MAX).is_ok());
+        drop(engine);
+
+        fs::remove_dir_all(&gaps).unwrap();
+        let engine = open();
+        assert!(engine.range(&series(0), i64::MIN, i64::MAX).is_ok());
+        wait_until("the note", || stored() == 1);
+        assert_eq!(engine.status().gaps, 1);
+    }
+
+    /// A write that panicked while it held the log leaves the lock poisoned. Old points still move to disk.
+    #[test]
+    fn old_points_move_to_disk_after_a_write_panicked() {
+        let directory = tempdir().unwrap();
+        let setup = Setup::default();
+        let engine = setup.open(directory.path());
+        write(&engine, "cpu", [START]);
+        let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _log = engine.shared.lock_log();
+            panic!("a write failed");
+        }));
+        assert!(panicked.is_err() && engine.shared.log.is_poisoned());
+        let_it_run(&engine);
+        assert_eq!(engine.disk_segment_count(), 0);
+
+        setup.clock.advance(DAY);
+        wait_until("the points on disk", || engine.disk_segment_count() == 1);
+        assert_eq!(read(&engine, "cpu"), [START]);
     }
 
     /// A block whose segment can't be opened when it is read again is noted as one that is still damaged.

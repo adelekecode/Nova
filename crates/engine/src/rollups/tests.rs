@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use nova_storage::MAX_BLOCK_POINTS;
 use nova_types::{Point, Retention, STALE_MARKER};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
@@ -662,6 +663,102 @@ fn a_deletion_while_values_are_calculated_applies_to_them() {
     settle(&setup, &opened);
     assert!(calls.load(Ordering::SeqCst) > 0);
     assert_eq!(minutes(&opened, ""), [(START, [1.0, 1.0, 2.0, 2.0])]);
+    engine.lock().unwrap().take();
+}
+
+/// Returns whether the only segment being written again is the one with the points of `cpu`.
+fn is_removing_cpu(engine: &Engine) -> bool {
+    let files = engine.shared.lock_files();
+    let segments = files.store.segments().iter();
+    let inputs: Vec<_> = segments
+        .filter(|segment| files.notes.is_in_merge(segment))
+        .collect();
+    inputs.len() == 1 && inputs[0].get(&key("cpu")).is_some()
+}
+
+/// A deletion that arrives while expired points are removed makes a rollup need more of them than the removal knew.
+/// The removal is given up, and done again once the rollup has calculated its values again.
+#[test]
+fn a_deletion_during_a_removal_gives_the_removal_up() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 2 * MAX_BLOCK_POINTS,
+        ..Setup::default()
+    };
+    // Two periods of an hour, both over.
+    let first = START - 2 * HOUR;
+    let engine = Arc::new(Mutex::new(None::<Arc<Engine>>));
+    let is_armed = Arc::new(AtomicBool::new(false));
+    // While set, the rollup can't calculate values again for the deletion.
+    let is_holding = Arc::new(AtomicBool::new(false));
+    let call = {
+        let engine = Arc::clone(&engine);
+        let (is_armed, is_holding) = (Arc::clone(&is_armed), Arc::clone(&is_holding));
+        move |stage| {
+            let is_rollup = std::thread::current().name() == Some("nova-rollup");
+            if stage == Stage::Append && is_rollup && is_holding.load(Ordering::SeqCst) {
+                return Err(io::Error::other("held up"));
+            }
+            if stage == Stage::MergeWritten {
+                // Any later merge comes after the removal that the deletion arrived in was given up.
+                is_holding.store(false, Ordering::SeqCst);
+                let engine = engine.lock().unwrap().clone();
+                let is_due = |engine: &Arc<Engine>| {
+                    is_armed.load(Ordering::SeqCst) && is_removing_cpu(engine)
+                };
+                if let Some(engine) = engine.filter(is_due) {
+                    is_armed.store(false, Ordering::SeqCst);
+                    is_holding.store(true, Ordering::SeqCst);
+                    // The period that it cuts keeps a point, so its values have to be calculated again.
+                    let last = first + 75 * MINUTE;
+                    delete(&engine, (last, last)).unwrap();
+                }
+            }
+            Ok(())
+        }
+    };
+    let opened = Arc::new(setup.open_with(directory.path(), call));
+    *engine.lock().unwrap() = Some(Arc::clone(&opened));
+    opened.set_rollup(rollup("cpu", HOUR)).unwrap();
+    // One segment, with a full block in the first period, and two points in the second that are the next block.
+    let block = i64::try_from(MAX_BLOCK_POINTS).unwrap();
+    let sum = f64::from(u32::try_from(MAX_BLOCK_POINTS).unwrap());
+    for start in (0..block).step_by(1024) {
+        write(
+            &opened,
+            "cpu",
+            (start..start + 1024).map(|point| first + point),
+        );
+    }
+    write(&opened, "cpu", [first + HOUR, first + 75 * MINUTE]);
+    // A round of the rollup is due after an hour.
+    setup.clock.advance(HOUR);
+    settle(&setup, &opened);
+    assert_eq!(values(&opened, "cpu:1h:sum"), [(first, sum)]);
+
+    // The block of the first period expires once the rollup is done with a newer point.
+    is_armed.store(true, Ordering::SeqCst);
+    setup.clock.advance(DAY - 2 * HOUR);
+    let now = setup.clock.now().wall;
+    write(&opened, "cpu", [now]);
+    settle(&setup, &opened);
+    let has_expired = || {
+        let segments = opened.shared.lock_files().store.segments().to_vec();
+        segments.iter().any(|segment| {
+            let series = segment.get(&key("cpu"));
+            series.is_some_and(|series| series.blocks(first, first + HOUR - 1).len() > 0)
+        })
+    };
+    wait_until("the expired points to go", || {
+        roll(&opened);
+        !has_expired()
+    });
+    assert!(!is_armed.load(Ordering::SeqCst));
+    roll(&opened);
+    assert_eq!(
+        values(&opened, "cpu:1h:sum"),
+        [(first, sum), (first + HOUR, 1.0)]
+    );
     engine.lock().unwrap().take();
 }
 
