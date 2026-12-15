@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -72,8 +72,9 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
-    /// The series of writes that are being stored. They may not have any points yet.
-    storing: Vec<SeriesId>,
+    /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
+    /// add theirs while others read, which is why this has a lock of its own.
+    storing: Mutex<Vec<SeriesId>>,
     /// When the log last said that writes are refused.
     warned: Option<Instant>,
     /// Whether new series have to leave room for points. Those that were stored earlier don't.
@@ -147,7 +148,7 @@ impl Memory {
             disk_index_bytes: 0,
             description_bytes: 0,
             deletions: Arc::default(),
-            storing: Vec::new(),
+            storing: Mutex::default(),
             warned: None,
             limits_series: false,
             max_series: usize::MAX,
@@ -292,12 +293,17 @@ impl Memory {
     }
 
     /// Keeps series in the index until [`Memory::finish_storing`], even if they have no points.
-    pub fn start_storing(&mut self, series: impl IntoIterator<Item = SeriesId>) {
-        self.storing.extend(series);
+    pub fn start_storing(&self, series: impl IntoIterator<Item = SeriesId>) {
+        let mut storing = self.storing.lock().unwrap_or_else(PoisonError::into_inner);
+        storing.extend(series);
     }
 
     pub fn finish_storing(&mut self) {
-        self.storing.clear();
+        self.storing_mut().clear();
+    }
+
+    fn storing_mut(&mut self) -> &mut Vec<SeriesId> {
+        self.storing.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Removes those of some series from the index that have no points, for example because a write to
@@ -316,7 +322,7 @@ impl Memory {
     /// Removes those of some series from the index that have no points in memory. The caller has made
     /// sure that they have none on disk. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
-        let storing: HashSet<_> = self.storing.iter().copied().collect();
+        let storing: HashSet<_> = self.storing_mut().iter().copied().collect();
         let mut removed = 0;
         for key in series {
             let Some(id) = self.index.id(key) else {
