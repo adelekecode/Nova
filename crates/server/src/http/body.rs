@@ -88,6 +88,12 @@ impl Pool {
     }
 }
 
+/// Takes a part of some memory away, so that only enough for `bytes` is left.
+pub fn split_off(permit: &mut OwnedSemaphorePermit, bytes: usize) -> Option<OwnedSemaphorePermit> {
+    let kept = bytes.div_ceil(PERMIT_BYTES);
+    permit.split(permit.num_permits().saturating_sub(kept))
+}
+
 /// Keeps memory reserved.
 struct Reserved<'a> {
     _permit: OwnedSemaphorePermit,
@@ -100,9 +106,20 @@ pub struct Received<'a> {
     _reserved: Reserved<'a>,
 }
 
+/// What has arrived of a body, if nothing was reserved for it yet. It is at most a few kilobytes more than was needed.
+pub struct Start(Vec<u8>);
+
+impl Start {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// The body of a request, as it arrives.
 pub struct RequestBody {
     body: Incoming,
+    /// How many bytes the client said that there are.
+    announced: Option<usize>,
     is_complete: bool,
     /// Whether the client only sends it once somebody reads it.
     waits_for_permission: bool,
@@ -110,11 +127,18 @@ pub struct RequestBody {
 
 impl RequestBody {
     pub fn new(body: Incoming, waits_for_permission: bool) -> Self {
+        let announced = body.size_hint().exact();
         Self {
+            announced: announced.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
             is_complete: body.is_end_stream(),
             body,
             waits_for_permission,
         }
+    }
+
+    /// Returns how long it is, if the client said so.
+    pub fn announced(&self) -> Option<usize> {
+        self.announced
     }
 
     /// Reads all of it. Memory for it is reserved before that.
@@ -125,8 +149,7 @@ impl RequestBody {
         wait: Duration,
         reserved: &'a Gauge,
     ) -> Result<Received<'a>, Failure> {
-        let announced = self.body.size_hint().exact();
-        let announced = announced.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+        let announced = self.announced;
         if announced.is_some_and(|bytes| bytes > max_bytes) {
             return Err(too_large(max_bytes));
         }
@@ -135,21 +158,62 @@ impl RequestBody {
             _permit: memory.reserve(size, wait).await?,
             _counted: reserved.enter_many(size as u64),
         };
-        let mut bytes = Vec::with_capacity(announced.unwrap_or(0));
+        let bytes = Vec::with_capacity(announced.unwrap_or(0));
+        let too_large = || too_large(max_bytes);
+        Ok(Received {
+            bytes: self
+                .collect(bytes, usize::MAX, max_bytes, too_large)
+                .await?,
+            _reserved: reserved,
+        })
+    }
+
+    /// Reads only as much as needed for the first few bytes. There are fewer if the body is shorter.
+    pub async fn start(&mut self, bytes: usize) -> Result<Start, Failure> {
+        // At least one part is always taken, and the reader limits how large one is.
+        let too_large = || too_large(usize::MAX);
+        let start = self.collect(Vec::new(), bytes, usize::MAX, too_large);
+        start.await.map(Start)
+    }
+
+    /// Reads everything after the start, for which memory must be reserved. It is an error if all of it has more than
+    /// `max_bytes`.
+    pub async fn rest(
+        &mut self,
+        start: Start,
+        max_bytes: usize,
+        too_large: impl FnOnce() -> Failure,
+    ) -> Result<Vec<u8>, Failure> {
+        let Start(mut bytes) = start;
+        if bytes.len() > max_bytes {
+            return Err(too_large());
+        }
+        bytes.reserve_exact(self.announced.unwrap_or(0).saturating_sub(bytes.len()));
+        self.collect(bytes, usize::MAX, max_bytes, too_large).await
+    }
+
+    /// Adds what arrives to some bytes, until there are `wanted` or the body ends.
+    async fn collect(
+        &mut self,
+        mut bytes: Vec<u8>,
+        wanted: usize,
+        max_bytes: usize,
+        too_large: impl FnOnce() -> Failure,
+    ) -> Result<Vec<u8>, Failure> {
         let mut until = Instant::now() + BODY_TIMEOUT;
         loop {
+            if bytes.len() >= wanted {
+                return Ok(bytes);
+            }
             let Ok(part) = timeout_at(until, self.next()).await else {
                 let message = "the body of the request took too long to arrive";
                 return Err(Refusal::new("TIMEOUT", message).into());
             };
             let Some(part) = part? else {
-                return Ok(Received {
-                    bytes,
-                    _reserved: reserved,
-                });
+                return Ok(bytes);
             };
-            if bytes.len() + part.len() > max_bytes {
-                return Err(too_large(max_bytes));
+            if part.len() > max_bytes - bytes.len() {
+                return Err(too_large());
             }
             bytes.extend_from_slice(&part);
             let length = u32::try_from(part.len()).unwrap_or(u32::MAX);

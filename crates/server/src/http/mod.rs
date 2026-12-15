@@ -6,7 +6,9 @@
 mod body;
 mod json;
 mod points;
+mod prometheus;
 mod read_json;
+mod store;
 mod stream;
 mod text;
 
@@ -29,8 +31,10 @@ use hyper::{
 };
 use nova_metrics::Entered;
 use nova_protocol::{parse_query, times::now};
-use points::{Malformed, Outcome, Writer, memory_for, parse_lines};
+use points::{Malformed, memory_for, parse_lines};
+pub use prometheus::Metrics as PrometheusMetrics;
 use read_json::parse_json;
+use store::{Outcome, Writer};
 use stream::{Progress, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -54,8 +58,6 @@ const MAX_HEADERS: usize = 100;
 const MAX_WRONG_PASSWORDS: u32 = 3;
 /// If points take more memory than this, they are read on a thread where that doesn't hold up other connections.
 const MAX_BYTES_AT_ONCE: usize = 64 * 1024;
-/// When to try again, in seconds.
-const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
 const TEXT: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
@@ -84,6 +86,7 @@ impl Http {
 enum Action {
     Write,
     Query,
+    Prometheus,
     Health,
     Ready,
 }
@@ -107,7 +110,7 @@ struct Route {
 }
 
 /// Everything there is. Each outside system gets paths that begin with its name, and code of its own.
-const ROUTES: [Route; 4] = [
+const ROUTES: [Route; 5] = [
     Route {
         path: "/v1/write",
         methods: "POST",
@@ -119,6 +122,12 @@ const ROUTES: [Route; 4] = [
         methods: "GET, POST",
         right: Right::Read,
         action: Action::Query,
+    },
+    Route {
+        path: "/prometheus/api/v1/write",
+        methods: "POST",
+        right: Right::Write,
+        action: Action::Prometheus,
     },
     Route {
         path: "/health",
@@ -283,28 +292,23 @@ impl std::error::Error for Evicted {}
 #[derive(Debug)]
 pub struct Failure {
     refusal: Refusal,
-    status: StatusCode,
+    /// Set if it isn't the usual one for the code.
+    status: Option<StatusCode>,
     /// The line of the body that is malformed.
     line: Option<usize>,
     /// How many points were stored anyway.
     points: Option<usize>,
-    /// The methods that the path has.
-    methods: Option<&'static str>,
+    /// Something more for the head of the answer, such as the methods that the path has.
+    header: Option<(HeaderName, HeaderValue)>,
     /// Whether the connection has to end.
     is_last: bool,
 }
 
 impl Failure {
     fn new(status: StatusCode, refusal: Refusal) -> Self {
-        // What comes after these can't be understood, or isn't wanted.
-        let is_last = matches!(refusal.code, "TIMEOUT" | "TOO_MANY_ATTEMPTS");
         Self {
-            refusal,
-            status,
-            line: None,
-            points: None,
-            methods: None,
-            is_last,
+            status: Some(status),
+            ..Self::from(refusal)
         }
     }
 
@@ -312,16 +316,20 @@ impl Failure {
     fn unavailable(refusal: Refusal) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, refusal)
     }
-
-    /// A write that failed. Unlike a query, it can be a matter of time.
-    fn of_write(refusal: Refusal) -> Self {
-        Self::new(status(refusal.code, true), refusal)
-    }
 }
 
 impl From<Refusal> for Failure {
     fn from(refusal: Refusal) -> Self {
-        Self::new(status(refusal.code, false), refusal)
+        // What comes after these can't be understood, or isn't wanted.
+        let is_last = matches!(refusal.code, "TIMEOUT" | "TOO_MANY_ATTEMPTS");
+        Self {
+            refusal,
+            status: None,
+            line: None,
+            points: None,
+            header: None,
+            is_last,
+        }
     }
 }
 
@@ -349,6 +357,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RULE",
             "INVALID_TEXT",
             "NO_PASSWORD_SET",
+            "SERIES_REFUSED",
         ],
     ),
     (StatusCode::UNAUTHORIZED, &["NOAUTH", "WRONGPASS"]),
@@ -384,9 +393,42 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
     ),
 ];
 
-fn status(code: &str, is_write: bool) -> StatusCode {
-    // A query needs too much memory, or finds damage. A write only has to wait until it works again.
-    if is_write && matches!(code, "MEMORY_LIMIT" | "IO") {
+/// Who waits for the answer of a path, and has to understand from the status whether to try again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reader {
+    Query,
+    Write,
+    /// It repeats a request only after a status from 500, and otherwise drops the data for good.
+    Prometheus,
+}
+
+impl Reader {
+    fn of(path: &str) -> Self {
+        match ROUTES.iter().find(|route| route.path == path) {
+            Some(route) => match route.action {
+                Action::Write => Self::Write,
+                Action::Prometheus => Self::Prometheus,
+                Action::Query | Action::Health | Action::Ready => Self::Query,
+            },
+            None => Self::Query,
+        }
+    }
+}
+
+fn status(code: &str, reader: Reader) -> StatusCode {
+    let can_work_later = match reader {
+        // It needs too much memory, or finds damage.
+        Reader::Query => false,
+        Reader::Write => matches!(code, "MEMORY_LIMIT" | "IO"),
+        // Nobody looked at the password, or the network is slow.
+        Reader::Prometheus => {
+            matches!(
+                code,
+                "MEMORY_LIMIT" | "IO" | "TOO_MANY_ATTEMPTS" | "TIMEOUT"
+            )
+        }
+    };
+    if can_work_later {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     let mut statuses = STATUSES.iter();
@@ -410,7 +452,7 @@ impl<'a> Session<'a> {
         let mut is_last = !body.finish().await;
         let mut response = result.unwrap_or_else(|failure| {
             is_last |= failure.is_last;
-            self.refuse(&failure)
+            self.refuse(failure, Reader::of(head.uri.path()))
         });
         let headers = response.headers_mut();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -425,28 +467,37 @@ impl<'a> Session<'a> {
         Ok(response)
     }
 
-    fn refuse(&self, failure: &Failure) -> Response<Answer> {
+    fn refuse(&self, failure: Failure, reader: Reader) -> Response<Answer> {
         let Failure {
             refusal,
             status,
             line,
             points,
-            methods,
+            header,
             ..
         } = failure;
-        let body = json::write_error(refusal, *line, *points);
-        let mut response = self.response(*status, JSON, body);
-        let extra: Option<(HeaderName, HeaderValue)> = match *status {
+        let status = status.unwrap_or_else(|| self::status(refusal.code, reader));
+        let (kind, body) = match reader {
+            // Others show the text to people, as it is.
+            Reader::Prometheus => (TEXT, format!("{}: {}\n", refusal.code, refusal.message)),
+            Reader::Query | Reader::Write => (JSON, json::write_error(&refusal, line, points)),
+        };
+        let mut response = self.response(status, kind, body);
+        let extra: Option<(HeaderName, HeaderValue)> = match status {
             StatusCode::UNAUTHORIZED => Some((
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"nova\", charset=\"UTF-8\""),
             )),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                Some((header::RETRY_AFTER, RETRY_AFTER))
+                let is_disk = matches!(refusal.code, "DISK_FULL" | "IO");
+                let seconds = if is_disk { "5" } else { "1" };
+                Some((header::RETRY_AFTER, HeaderValue::from_static(seconds)))
             }
-            _ => methods.map(|methods| (header::ALLOW, HeaderValue::from_static(methods))),
+            _ => None,
         };
-        response.headers_mut().extend(extra);
+        response
+            .headers_mut()
+            .extend(extra.into_iter().chain(header));
         response
     }
 
@@ -467,8 +518,8 @@ impl<'a> Session<'a> {
         let action = match self.route(head).await {
             Ok(action) => action,
             Err(failure) => {
-                let kind = match failure.status {
-                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => RequestKind::Auth,
+                let kind = match failure.refusal.code {
+                    "NOAUTH" | "WRONGPASS" | "TOO_MANY_ATTEMPTS" => RequestKind::Auth,
                     _ => RequestKind::Invalid,
                 };
                 metrics.count_error(kind, failure.refusal.code);
@@ -478,6 +529,7 @@ impl<'a> Session<'a> {
         let kind = match action {
             Action::Write => RequestKind::HttpWrite,
             Action::Query => RequestKind::HttpQuery,
+            Action::Prometheus => RequestKind::PrometheusWrite,
             Action::Health => return Ok(self.check(self.services.monitor.health(), "ok\n")),
             Action::Ready => return Ok(self.check(self.services.monitor.readiness(), "ready\n")),
         };
@@ -486,6 +538,7 @@ impl<'a> Session<'a> {
         let started = std::time::Instant::now();
         let result = match action {
             Action::Write => self.write(head, body).await,
+            Action::Prometheus => self.receive(head, body).await,
             _ => self.query(head, body).await,
         };
         request.duration.record(started.elapsed());
@@ -514,7 +567,7 @@ impl<'a> Session<'a> {
             let message = format!("{} only understands {}", route.path, route.methods);
             let refusal = Refusal::new("UNKNOWN_COMMAND", message);
             let mut failure = Failure::new(StatusCode::METHOD_NOT_ALLOWED, refusal);
-            failure.methods = Some(route.methods);
+            failure.header = Some((header::ALLOW, HeaderValue::from_static(route.methods)));
             return Err(failure);
         }
         Ok(route.action)
@@ -679,9 +732,13 @@ impl<'a> Session<'a> {
             failure
         })?;
         let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
-        let Outcome { stored, refusal } = points.store(&mut writer).await;
-        if let Some(refusal) = refusal {
-            let mut failure = Failure::of_write(refusal);
+        let Outcome {
+            stored,
+            limit,
+            failure,
+        } = writer.store(&mut points.stored()).await;
+        if let Some(refusal) = failure.or(limit) {
+            let mut failure = Failure::from(refusal);
             failure.points = Some(stored);
             return Err(failure);
         }
@@ -761,7 +818,7 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{STATUSES, status};
+    use super::{Reader, STATUSES, status};
     use crate::{Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
 
     /// Documented codes that mean that something is wrong in the server.
@@ -779,7 +836,7 @@ mod tests {
             .collect();
         assert!(documented.len() > 30, "{documented:?}");
         for code in &documented {
-            let is_problem = status(code, false) == StatusCode::INTERNAL_SERVER_ERROR;
+            let is_problem = status(code, Reader::Query) == StatusCode::INTERNAL_SERVER_ERROR;
             assert_eq!(is_problem, PROBLEMS.contains(code), "{code} needs a status");
         }
         let known = STATUSES.iter().flat_map(|(_, codes)| codes.iter());
