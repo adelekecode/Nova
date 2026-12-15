@@ -1,7 +1,7 @@
 //! Carries out commands, whatever protocol they arrived in.
 
 use std::{
-    fmt::{self, Display},
+    fmt::{self, Display, Write as _},
     sync::Arc,
 };
 
@@ -142,12 +142,7 @@ pub async fn execute(command: Read, services: &Services) -> Result<Reply, Refusa
         Read::Ping => return Ok(Reply::Simple("PONG".to_owned())),
         Read::Range { series, start, end } => {
             let points = read_range(engine, &series, start, end).await?;
-            let body = points
-                .iter()
-                .map(|point| format!("{} {}", point.timestamp, point.value))
-                .collect::<Vec<_>>()
-                .join(";");
-            format!("POINTS {} {body}", points.len())
+            range_answer(&points)
         }
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Retention(command) => return execute_retention(command, engine).await,
@@ -234,6 +229,21 @@ async fn delete(command: DeleteCommand, engine: &SharedEngine) -> Result<Reply, 
 }
 
 /// Reads a range, on a thread where blocking on the disk doesn't hold up connections if it needs to.
+/// Writes the answer to `RANGE` into one string, without a string for each point.
+fn range_answer(points: &[Point]) -> String {
+    const FAILED: &str = "writing to a string never fails";
+    // A timestamp in milliseconds and a short value take about this much.
+    let mut answer = String::with_capacity(16 + points.len() * 24);
+    write!(answer, "POINTS {} ", points.len()).expect(FAILED);
+    for (index, point) in points.iter().enumerate() {
+        if index > 0 {
+            answer.push(';');
+        }
+        write!(answer, "{} {}", point.timestamp, point.value).expect(FAILED);
+    }
+    answer
+}
+
 async fn read_range(
     engine: &Engine,
     series: &SeriesKey,
@@ -247,4 +257,30 @@ async fn read_range(
     task::spawn_blocking(move || read.finish())
         .await
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_types::Point;
+
+    use super::range_answer;
+
+    #[test]
+    fn the_answer_to_range_lists_each_point_once() {
+        let points = [
+            Point::new(-5, 1.5),
+            Point::new(0, -0.0),
+            Point::new(1_700_000_000_000, 1e300),
+            Point::new(i64::MAX, f64::NAN),
+        ];
+        assert_eq!(range_answer(&[]), "POINTS 0 ");
+        assert_eq!(range_answer(&points[..1]), "POINTS 1 -5 1.5");
+        assert_eq!(
+            range_answer(&points),
+            format!(
+                "POINTS 4 -5 1.5;0 -0;1700000000000 {};9223372036854775807 NaN",
+                1e300
+            )
+        );
+    }
 }
