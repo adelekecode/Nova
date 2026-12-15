@@ -269,16 +269,25 @@ pub async fn read(command: Read, queries: &Queries, version: Version) -> Result<
             return Err(Refusal::new(error.code(), error));
         }
         let mut found = HashMap::new();
+        let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
         if !wanted.is_empty() {
             let query = wanted.query(series.clone());
             let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-            let series = runner.query(&query)?.series.into_iter();
-            found.extend(series.map(|found| (found.key, found.points)));
+            let result = runner.query(&query)?;
+            for gap in result.incomplete {
+                missing.entry(gap.series).or_default().push(gap.range);
+            }
+            found.extend(
+                result
+                    .series
+                    .into_iter()
+                    .map(|found| (found.key, found.points)),
+            );
         }
         // Also series without any points.
         let mut points = |series: &SeriesKey| {
             let points = found.remove(series).unwrap_or_default();
-            wanted.answer(points)
+            wanted.answer(points, &missing.remove(series).unwrap_or_default())
         };
         Ok(match labels {
             None => points(&series[0]),
@@ -320,8 +329,9 @@ impl Wanted {
         Query::new(Selection::Series(series), range, operation)
     }
 
-    /// Returns the points of one series as they are answered.
-    fn answer(&self, points: Vec<Point>) -> Reply {
+    /// Returns the points of one series as they are answered. Buckets in which points of the series are `missing`
+    /// are left out: what they would say, such as a sum or a maximum, could be wrong.
+    fn answer(&self, points: Vec<Point>, missing: &[TimeRange]) -> Reply {
         let sample = |point: &Point| {
             Reply::Array(vec![
                 Reply::Integer(point.timestamp),
@@ -337,7 +347,17 @@ impl Wanted {
             limits.all(|&(min, max)| min <= point.value && point.value <= max)
         };
         let buckets = options.aggregation;
-        let points = points.into_iter().filter(is_wanted).map(|mut point| {
+        let is_whole = |point: &Point| {
+            let Some(buckets) = buckets else {
+                return true;
+            };
+            let end = point.timestamp.saturating_add(buckets.width - 1);
+            let overlaps =
+                |range: &TimeRange| range.start() <= end && point.timestamp <= range.end();
+            !missing.iter().any(overlaps)
+        };
+        let points = points.into_iter().filter(is_whole).filter(is_wanted);
+        let points = points.map(|mut point| {
             if let Some(buckets) = buckets {
                 point.timestamp = buckets.timestamp(point.timestamp);
             }
@@ -424,5 +444,69 @@ fn show_labels(
             )
         }
         Version::Three => Reply::Map(labels),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nova_protocol::{
+        parse_result,
+        resp::{Reply, Version},
+        timeseries,
+    };
+    use nova_query::Limits;
+
+    use super::{Prepared, read};
+    use crate::queries::{
+        Answer, Queries,
+        tests::{command, with_damaged_block},
+    };
+
+    #[tokio::test]
+    async fn buckets_with_missing_points_are_left_out() {
+        let (_directory, engine) = with_damaged_block().await;
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
+        let answer = queries
+            .answer(command("QUERY cpu 0 199"), Answer::Result)
+            .await
+            .unwrap();
+        let [missing] = &parse_result(&answer).unwrap().incomplete[..] else {
+            panic!("{answer}");
+        };
+
+        let words = ["cpu", "0", "199", "AGGREGATION", "sum", "75"].map(str::to_owned);
+        let command = timeseries::parse("TS.RANGE", &words).unwrap();
+        let Ok(Prepared::Read(command)) = Prepared::new(command) else {
+            unreachable!()
+        };
+        let Reply::Array(buckets) = read(command, &queries, Version::Two).await.unwrap() else {
+            unreachable!()
+        };
+        let found: Vec<_> = buckets
+            .iter()
+            .map(|bucket| match bucket {
+                Reply::Array(parts) => match parts[..] {
+                    [Reply::Integer(start), Reply::Double(sum)] => (start, sum),
+                    _ => panic!("{bucket:?}"),
+                },
+                _ => panic!("{bucket:?}"),
+            })
+            .collect();
+        // Each time from 0 to 199 has the value 1, so the sum of a bucket is the number of its times.
+        let whole = [(0, 75.0), (75, 75.0), (150, 50.0)];
+        let range = missing.range;
+        let expected: Vec<_> = whole
+            .into_iter()
+            .filter(|&(start, _)| start + 74 < range.start() || range.end() < start)
+            .collect();
+        assert_eq!(
+            found,
+            expected,
+            "points from {} to {} are missing",
+            range.start(),
+            range.end()
+        );
     }
 }

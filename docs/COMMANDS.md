@@ -80,7 +80,8 @@ SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
 `nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
 error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
-points that can't be read.
+points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
+them, rather than answer a sum that is too small.
 
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run

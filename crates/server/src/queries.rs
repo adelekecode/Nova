@@ -278,7 +278,7 @@ impl Drop for CancelOnDrop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -289,7 +289,7 @@ mod tests {
     use nova_query::Limits;
     use nova_storage::Segment;
     use nova_types::{Point, SeriesKey};
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use tokio::{
         task,
         time::{sleep, timeout},
@@ -297,7 +297,7 @@ mod tests {
 
     use super::{Answer, IncompleteAnswers, Queries};
 
-    fn command(text: &str) -> QueryCommand {
+    pub(crate) fn command(text: &str) -> QueryCommand {
         match parse(text).unwrap() {
             Command::Query(query) => query,
             command => panic!("expected a query, not {command:?}"),
@@ -382,8 +382,9 @@ mod tests {
         assert!(stopped < full / 2, "{stopped:?} of {full:?}");
     }
 
-    #[tokio::test]
-    async fn answers_say_which_points_they_lack() {
+    /// Returns a database whose series `cpu` has the value 1 at each time from 0 to 199, in two segments, with the
+    /// one from 0 to 99 damaged.
+    pub(crate) async fn with_damaged_block() -> (TempDir, Arc<Engine>) {
         let directory = tempdir().unwrap();
         let limits = EngineLimits {
             memory: MemoryLimits {
@@ -394,26 +395,36 @@ mod tests {
         };
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let cpu: SeriesKey = "cpu".parse().unwrap();
-        let points = (0..200).map(|time| (cpu.clone(), Point::new(time, 1.0)));
-        engine
-            .commit(vec![PreparedWrite::batch(points).unwrap()])
-            .unwrap();
-        while engine.disk_segment_count() == 0 {
-            sleep(Duration::from_millis(1)).await;
+        for (count, times) in [(1, 0..100), (2, 100..200)] {
+            let points = times.map(|time| (cpu.clone(), Point::new(time, 1.0)));
+            engine
+                .commit(vec![PreparedWrite::batch(points).unwrap()])
+                .unwrap();
+            while engine.disk_segment_count() < count {
+                sleep(Duration::from_millis(1)).await;
+            }
         }
         let files = std::fs::read_dir(directory.path().join("segments")).unwrap();
-        let path = files
+        let mut segments: Vec<_> = files
             .map(|file| file.unwrap().path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
-            .unwrap();
-        let segment = Segment::open(&path).unwrap();
+            .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
+            .collect();
+        segments.sort();
+        let path = &segments[0];
+        let segment = Segment::open(path).unwrap();
         let series = segment.series().next().unwrap();
         let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
         let position = usize::try_from(block.file_range().start).unwrap();
-        let mut bytes = std::fs::read(&path).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
         bytes[position] ^= 1;
-        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        (directory, engine)
+    }
 
+    #[tokio::test]
+    async fn answers_say_which_points_they_lack() {
+        let (_directory, engine) = with_damaged_block().await;
+        let cpu: SeriesKey = "cpu".parse().unwrap();
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = || command("QUERY cpu 0 1000");
         let answer = queries.answer(query(), Answer::Result).await.unwrap();
