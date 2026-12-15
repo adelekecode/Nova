@@ -8,6 +8,7 @@ use std::{
 
 use nova_protocol::{parse_list, parse_result, parse_retention_list, parse_top_answer, write_name};
 use nova_query::Incomplete;
+use nova_types::Point;
 
 use crate::data::{Answer, TOP_NUMBERS};
 
@@ -214,17 +215,20 @@ fn format_series(response: &str, color: bool) -> Option<String> {
     let series = &answer.series;
     let mut output = String::new();
     for result in series {
-        let rows: Vec<(String, String)> = result
+        let _ = writeln!(output, "{}", colorize(color, "36", &result.key.to_string()));
+        // Without a string for each point.
+        let width = result
             .points
             .iter()
-            .map(|point| (point.timestamp.to_string(), point.value.to_string()))
-            .collect();
-        let _ = writeln!(
-            output,
-            "{}\n{}",
-            colorize(color, "36", &result.key.to_string()),
-            format_table(&rows)
-        );
+            .map(|point| width_of(point.timestamp))
+            .max()
+            .unwrap_or(0);
+        let width = width.max("timestamp".len()) + 2;
+        let _ = writeln!(output, "{:<width$}value", "timestamp");
+        for Point { timestamp, value } in &result.points {
+            let _ = writeln!(output, "{timestamp:<width$}{value}");
+        }
+        output.push('\n');
     }
     let points: usize = series.iter().map(|result| result.points.len()).sum();
     let total = format!("({} series, {points} points)", series.len());
@@ -238,6 +242,15 @@ fn format_series(response: &str, color: bool) -> Option<String> {
         ));
     }
     Some(output)
+}
+
+/// Returns how many characters a timestamp takes, without writing it.
+fn width_of(timestamp: i64) -> usize {
+    let digits = timestamp
+        .unsigned_abs()
+        .checked_ilog10()
+        .map_or(1, |power| power as usize + 1);
+    digits + usize::from(timestamp < 0)
 }
 
 /// Formats timestamps and values as a table that ends with a line break.
@@ -410,6 +423,15 @@ mod tests {
         assert_eq!(
             format_response("POINTS 2 1 2.5;100000 3.5", plain_output()),
             "timestamp  value\n1          2.5\n100000     3.5\n(2 points)"
+        );
+    }
+
+    #[test]
+    fn columns_of_series_fit_their_longest_timestamp() {
+        assert_eq!(
+            format_response("SERIES 1 cpu 3 -5 1 0 2 1700000000000 3", plain_output()),
+            "cpu\ntimestamp      value\n-5             1\n0              2\n1700000000000  3\n\n\
+             (1 series, 3 points)"
         );
     }
 

@@ -28,12 +28,15 @@ use std::os::fd::AsRawFd;
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
 use nova_index::Matcher;
-use nova_storage::sync::watch::{Synced, Watch, watch};
+use nova_storage::{
+    LogEnd, UnclearStart, inspect,
+    sync::watch::{Synced, Watch, watch},
+};
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
 use crate::{
-    Description, DiskLimits, Engine, EngineError, EngineOptions, Hook,
+    Description, DiskLimits, Durability, Engine, EngineError, EngineOptions, Hook,
     checkpoint::tests::{is_long, keeps, limits},
     retention::Moment,
 };
@@ -69,6 +72,9 @@ struct State {
     files: Vec<Contents>,
     now: BTreeMap<PathBuf, Node>,
     durable: BTreeMap<PathBuf, Node>,
+    /// If not zero, unsynchronized contents are lost or kept as whole pages, in this many random mixes. See
+    /// [`Unsynced::Pages`].
+    mixes: u64,
 }
 
 /// What became of contents that were not synchronized.
@@ -80,7 +86,14 @@ enum Unsynced {
     Half,
     /// The size was kept, but nothing else.
     Zeros,
+    /// Each page of [`PAGE`] bytes that was changed has its new contents, its old ones, or zeros if it is beyond the old end.
+    /// Any of them can be written while one before it isn't. The size is the old one, the new one, or any page in
+    /// between. The number chooses one such mix.
+    Pages(u64),
 }
+
+/// What a system writes back to the disk as one piece, in any order.
+const PAGE: usize = 4096;
 
 /// By the positions in [`State::files`].
 type Fates = HashMap<usize, Unsynced>;
@@ -130,10 +143,41 @@ impl State {
                 kept.push(changed.iter().copied().filter(|path| path != one).collect());
             }
         }
-        let fates = self.fates();
+        let fates = if self.mixes > 0 {
+            self.page_fates()
+        } else {
+            self.fates()
+        };
         kept.iter()
             .flat_map(|kept| fates.iter().map(|fates| self.tree(kept, fates)))
             .collect()
+    }
+
+    /// Returns the files whose contents aren't all durable.
+    fn unsynced(&self) -> BTreeSet<usize> {
+        let nodes = self.now.values().chain(self.durable.values());
+        nodes
+            .filter_map(|node| match node {
+                Node::File(file) => Some(*file),
+                Node::Directory => None,
+            })
+            .filter(|&file| self.files[file].now != self.files[file].durable)
+            .collect()
+    }
+
+    /// Returns what can become of the files that are not synchronized, as pages. All are lost or kept, or each has a
+    /// mix of its own.
+    fn page_fates(&self) -> Vec<Fates> {
+        let files = self.unsynced();
+        let all = |fate| files.iter().map(|&file| (file, fate)).collect();
+        let mut fates: Vec<Fates> = vec![all(Unsynced::Lost), all(Unsynced::Kept)];
+        for mix in 0..self.mixes {
+            let mixed = files
+                .iter()
+                .map(|&file| (file, Unsynced::Pages(mix * 7_919 + file as u64)));
+            fates.push(mixed.collect());
+        }
+        fates
     }
 
     /// Returns what can become of the files that are not synchronized. Each one has its own fate.
@@ -262,6 +306,7 @@ impl Contents {
     fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
         let added = self.now.strip_prefix(&self.durable[..]);
         match (unsynced, added) {
+            (Unsynced::Pages(mix), _) => self.pages(mix),
             (Unsynced::Kept, _) => self.now.clone(),
             (Unsynced::Half, Some(added)) => [&self.durable, &added[..added.len() / 2]].concat(),
             (Unsynced::Zeros, Some(added)) if !is_log => {
@@ -272,11 +317,59 @@ impl Contents {
     }
 }
 
+impl Contents {
+    /// See [`Unsynced::Pages`].
+    fn pages(&self, mix: u64) -> Vec<u8> {
+        let mut random = Random(mix);
+        let (now, durable) = (&self.now, &self.durable);
+        let longest = now.len().max(durable.len());
+        let page = |bytes: &[u8], start: usize| {
+            let mut page = bytes.get(start..).unwrap_or_default().to_vec();
+            page.resize(PAGE, 0);
+            page
+        };
+        let mut contents = Vec::with_capacity(longest + PAGE);
+        for start in (0..longest).step_by(PAGE) {
+            let (changed, before) = (page(now, start), page(durable, start));
+            let choices = if start >= durable.len() { 3 } else { 2 };
+            contents.extend(match random.below(choices) {
+                0 if changed != before => changed,
+                2 => vec![0; PAGE],
+                _ => before,
+            });
+        }
+        // The old size, the new one, or the end of a page between them.
+        let (shorter, longer) = (now.len().min(durable.len()), longest);
+        let mut sizes = vec![durable.len(), now.len()];
+        sizes.extend((shorter.div_ceil(PAGE)..longer.div_ceil(PAGE)).map(|pages| pages * PAGE));
+        let size = sizes[random.below(sizes.len())].min(longest);
+        contents.truncate(size);
+        contents
+    }
+}
+
+/// The `SplitMix64` generator, so that each mix is the same every time.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let value = (value ^ (value >> 31)) % u64::try_from(limit).unwrap();
+        usize::try_from(value).unwrap()
+    }
+}
+
 /// How many steps of a test are stored, at least and at most.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 struct Progress {
     confirmed: usize,
     started: usize,
+    /// Steps that were confirmed before the log was last synchronized. With [`Durability::Fast`], only these must be
+    /// kept.
+    durable: usize,
 }
 
 /// What a test finds after something went wrong.
@@ -305,6 +398,8 @@ struct Inner {
     /// Whether to collect images.
     images: Option<Images>,
     space: Space,
+    /// How often a log was synchronized while images were collected.
+    log_syncs: usize,
 }
 
 /// Whether the disk still has space.
@@ -341,6 +436,7 @@ impl Disk {
                 progress,
                 images: collect.then(Images::default),
                 space,
+                log_syncs: 0,
             }),
         });
         let watched = Arc::clone(&disk);
@@ -411,6 +507,15 @@ impl Disk {
                         return Some(Err(io::ErrorKind::StorageFull.into()));
                     }
                     contents.sync();
+                    let is_log = inner.state.now.iter().any(|(path, node)| {
+                        *node == Node::File(file)
+                            && path.extension().is_some_and(|extension| extension == "wal")
+                    });
+                    if is_log {
+                        // Every confirmed step was in the file when it was read above.
+                        inner.progress.durable = inner.progress.confirmed;
+                        inner.log_syncs += 1;
+                    }
                 }
             }
         }
@@ -704,7 +809,7 @@ impl Step {
                 seen.limits.insert((*name).to_owned(), retention);
             }
             Self::Delete(name, start, end) => {
-                let points = seen.points.get_mut(*name).unwrap();
+                let points = seen.points.entry((*name).to_owned()).or_default();
                 points.retain(|time, _| !(start..=end).contains(&time));
                 seen.points.retain(|_, points| !points.is_empty());
             }
@@ -761,6 +866,12 @@ fn wait_until_idle(engine: &Engine) {
     wait_until(&|| signals.is_waiting());
 }
 
+/// The same as [`wait_until_idle`], but says what the background thread still does instead of ending the test.
+fn settle(engine: &Engine) -> Result<(), String> {
+    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_until_idle(engine)));
+    waited.map_err(|_| format!("never idle: {:?}", engine.status()))
+}
+
 struct Test {
     options: EngineOptions,
     steps: Vec<Step>,
@@ -813,31 +924,42 @@ impl Test {
             disk.collect("the next attempt");
             assert!(error.is_disk_full() && disk.make_room(), "{error}");
         }
-        disk.lock().progress.confirmed = number + 1;
+        let mut disk = disk.lock();
+        disk.progress.confirmed = number + 1;
+        if self.options.durability != Durability::Fast {
+            disk.progress.durable = number + 1;
+        }
     }
 
     /// Opens a database in some state, and checks that everything confirmed is there. Then goes on
     /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
     fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
         let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect, Space::Plenty);
-        let result = self.open(&disk).and_then(|engine| {
+        let result = check_marks(&disk.database()).and_then(|()| self.open(&disk));
+        let result = result.and_then(|engine| {
             let seen = look(&engine);
-            let Progress { confirmed, started } = image.progress;
-            let found = (confirmed..=started).find(|&steps| self.expected[steps] == seen);
+            let Progress {
+                started, durable, ..
+            } = image.progress;
+            let found = (durable..=started).find(|&steps| self.expected[steps] == seen);
+            if found.is_none() && self.is_mix(durable, started, &seen) {
+                return Ok(());
+            }
             let found = found.ok_or_else(|| {
                 let older = self.expected.iter().position(|expected| *expected == seen);
-                format!("after {confirmed} to {started} steps, {older:?} are left")
+                format!("after {durable} to {started} steps, {older:?} are left")
             })?;
             // From now on, it has to stay like this.
             disk.lock().progress = Progress {
                 confirmed: found,
                 started: found,
+                durable: found,
             };
-            wait_until_idle(&engine);
+            settle(&engine)?;
             disk.collect("going on");
             if found < self.steps.len() {
                 self.step(&engine, &disk, found);
-                wait_until_idle(&engine);
+                settle(&engine)?;
                 disk.collect("going on");
                 if look(&engine) != self.expected[found + 1] {
                     return Err("the next step is not visible".to_owned());
@@ -850,6 +972,34 @@ impl Test {
         let problem = problem.map(|problem| format!("{}: {problem}", image.context));
         let images = disk.lock().images.take();
         (problem, images.unwrap_or_default())
+    }
+
+    /// Returns whether some changes after the last synchronization of the log are there, and others not. With
+    /// [`Durability::Fast`], writes can be lost while changes to other files that came later are kept. The writes that
+    /// are kept must still be the first ones, without a gap.
+    fn is_mix(&self, durable: usize, started: usize, seen: &Seen) -> bool {
+        let later = &self.steps[durable..started];
+        if self.options.durability != Durability::Fast || later.len() > 10 {
+            return false;
+        }
+        (0_u32..1 << later.len()).any(|kept| {
+            let is_kept = |index: usize| kept & (1 << index) != 0;
+            let mut writes =
+                (0..later.len()).filter(|&index| matches!(later[index], Step::Write(_)));
+            let kept_writes = writes.clone().take_while(|&index| is_kept(index)).count();
+            if writes.nth(kept_writes).is_some() && writes.any(is_kept) {
+                return false;
+            }
+            let mut mixed = self.expected[durable].clone();
+            for (_, step) in later
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| is_kept(*index))
+            {
+                step.expect(&mut mixed);
+            }
+            mixed == *seen
+        })
     }
 
     /// Recovers all images. Returns the problems with how often each occurred, and further images.
@@ -885,6 +1035,36 @@ impl Test {
         let (problems, images, _) = results.into_inner().unwrap();
         (problems, images)
     }
+}
+
+/// Checks that every mark that is left in a log is true: everything before the position that it names is intact.
+fn check_marks(database: &Path) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(database) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "wal") {
+            continue;
+        }
+        // Whether the rest is as it should be is up to a start.
+        let Ok(report) = inspect(&path, LogEnd::Open, UnclearStart::Refuse) else {
+            continue;
+        };
+        let unfinished = report.unfinished.clone().into_iter();
+        let damage = report.damage.iter().map(|damage| damage.bytes.clone());
+        let first = damage.chain(unfinished).map(|bytes| bytes.start).min();
+        for (offset, mark) in &report.marks {
+            if mark.synced > *offset || first.is_some_and(|first| first < mark.synced) {
+                let name = path.file_name().unwrap().to_string_lossy();
+                return Err(format!(
+                    "{name} has a mark at {offset} for {}, but is damaged from {first:?}",
+                    mark.synced
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1026,4 +1206,109 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     );
     let (problems, _) = test.recover_all(&of_each_kind(images), false);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Writes that are larger than a page, so that what wasn't synchronized can be in several of them.
+fn large_steps() -> Vec<Step> {
+    let large = |name, start: i64| {
+        let points = (start..start + 400)
+            .map(move |time| (name, time, f64::from(i32::try_from(time).unwrap()) / 7.0));
+        Step::Write(points.collect())
+    };
+    let mut steps = steps();
+    steps.insert(2, large("cpu", 100));
+    steps.insert(7, large("mem.used", 1_000));
+    steps.insert(13, large(SERIES[2], 2_000));
+    steps.push(large("cpu", 3_000));
+    steps
+}
+
+/// Loses power the way real systems do: of what wasn't synchronized, whole pages are kept or not, in any order, and the
+/// size of a file may be right or wrong. Nova must start by itself, keep everything that was synchronized, and show the
+/// state after some number of steps, so nothing that was never written. Private until the log recovers by itself.
+fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
+    let mut test = Test::new(large_steps());
+    test.options.durability = durability;
+    // Each large write fills a few segments, and not a hundred.
+    test.options.limits = limits(150);
+    // The log is synchronized now and then while steps run.
+    test.options.max_unsynced = Duration::from_millis(5);
+    let state = State {
+        mixes: 12,
+        ..State::default()
+    };
+    let (disk, watch) = Disk::new(state, Progress::default(), true, Space::Plenty);
+    let engine = test.open(&disk).unwrap();
+    for number in 0..test.steps.len() {
+        let synced = disk.lock().log_syncs;
+        test.step(&engine, &disk, number);
+        // Only a synchronization of the log makes a write durable. Without one, losing power could take everything, and
+        // this would test nothing. It comes within max_unsynced, which is short, so the long limit doesn't depend on
+        // the speed of the machine.
+        let started = Instant::now();
+        while matches!(test.steps[number], Step::Write(_)) && disk.lock().log_syncs == synced {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the log was never synchronized"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        wait_until_idle(&engine);
+        disk.collect("the next step");
+    }
+    assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    assert!(engine.metrics().merge_seconds.count() > 0);
+    drop(engine);
+    drop(watch);
+    let images = disk.lock().images.take().unwrap();
+    let (problems, _) = test.recover_all(&images.after_losing_power, false);
+    println!(
+        "{durability}: {} images, {} problems",
+        images.after_losing_power.len(),
+        problems.values().sum::<usize>()
+    );
+    problems
+}
+
+#[test]
+fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept() {
+    let mut problems = BTreeMap::new();
+    for durability in [Durability::Group, Durability::Fast] {
+        for (problem, count) in lose_pages(durability) {
+            problems.insert(format!("{durability}: {problem}"), count);
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn pages_are_kept_or_lost_as_a_whole() {
+    let contents = Contents {
+        now: vec![1; 3 * PAGE + 10],
+        durable: vec![1; PAGE + 5],
+        dropped: None,
+    };
+    let mut seen = HashSet::new();
+    for mix in 0..200 {
+        let after = contents.pages(mix);
+        // What was synchronized is always there.
+        assert!(
+            after.len() >= PAGE + 5 && after[..PAGE + 5] == contents.durable[..],
+            "{mix}"
+        );
+        for page in after[PAGE..].chunks(PAGE) {
+            assert!(
+                page.iter().all(|&byte| byte == page[0]) || page.starts_with(&[1; 5]),
+                "{mix}"
+            );
+        }
+        seen.insert(after);
+    }
+    // Several sizes, and pages that are kept after one that isn't.
+    assert!(seen.len() > 10, "{}", seen.len());
+    assert!(
+        seen.iter().any(|after| after.len() == 3 * PAGE + 10
+            && after[2 * PAGE] == 0
+            && after[3 * PAGE] == 1)
+    );
 }

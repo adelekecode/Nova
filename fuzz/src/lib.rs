@@ -130,7 +130,7 @@ pub fn write_file(name: &str, contents: &[u8]) -> PathBuf {
 /// Random bytes almost never have a valid checksum, so nearly all of them would be rejected at the
 /// first frame. The input is therefore read as a list of parts, each a kind, a length, and that
 /// many bytes. Even kinds become the payload of a frame with a correct header, and odd kinds are
-/// copied as they are.
+/// copied as they are. If the first kind is 255, its part becomes the salt of a salted log.
 ///
 /// # Panics
 ///
@@ -138,19 +138,47 @@ pub fn write_file(name: &str, contents: &[u8]) -> PathBuf {
 #[must_use]
 pub fn write_log(mut input: &[u8]) -> (PathBuf, Vec<u8>) {
     let mut log = Vec::new();
+    let mut salt = None;
     while let [kind, len, rest @ ..] = input {
         let (part, rest) = rest.split_at(rest.len().min(usize::from(*len)));
-        if kind.is_multiple_of(2) {
-            log.extend_from_slice(b"NVW1");
-            log.extend_from_slice(&u32::from(*len).to_le_bytes());
-            log.extend_from_slice(&crc32fast::hash(part).to_le_bytes());
+        if *kind == 255 && log.is_empty() {
+            let chosen = Input(part).array();
+            salt = Some(u32::from_le_bytes(chosen));
+            log = salted_start(chosen);
+        } else {
+            if kind.is_multiple_of(2) {
+                log.extend_from_slice(&header(salt, u32::from(*len), crc32fast::hash(part)));
+            }
+            log.extend_from_slice(part);
         }
-        log.extend_from_slice(part);
         input = rest;
     }
 
     let path = write_file("nova.wal", &log);
     (path, log)
+}
+
+fn salted_start(salt: [u8; 4]) -> Vec<u8> {
+    let mut copy = [&[0xFB, 0xFF, 2, 0][..], &salt].concat();
+    copy.extend_from_slice(&crc32fast::hash(&copy).to_le_bytes());
+    let payload = [&copy[..], &[0; 4072], &copy].concat();
+    let header = header(None, 4096, crc32fast::hash(&payload));
+    [&header[..], &payload].concat()
+}
+
+fn header(salt: Option<u32>, len: u32, payload_checksum: u32) -> [u8; 12] {
+    let fields = [len, payload_checksum].map(u32::to_le_bytes);
+    let mut header = [0; 12];
+    if let Some(salt) = salt {
+        header[..8].copy_from_slice(fields.as_flattened());
+        let mut hasher = crc32fast::Hasher::new_with_initial(salt);
+        hasher.update(&header[..8]);
+        header[8..].copy_from_slice(&hasher.finalize().to_le_bytes());
+    } else {
+        header[..4].copy_from_slice(b"NVW1");
+        header[4..].copy_from_slice(fields.as_flattened());
+    }
+    header
 }
 
 /// Reads a whole file.

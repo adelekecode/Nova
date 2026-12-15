@@ -100,6 +100,46 @@ async fn store_large_series(address: SocketAddr) {
     );
 }
 
+/// A long answer that comes first takes the place of the output, and one that follows is added to it.
+#[tokio::test]
+async fn long_answers_arrive_whole_and_in_order() {
+    let (address, shutdown, server) = start_server().await;
+    let batches: Vec<_> = (0..20)
+        .map(|batch| {
+            (0..500).fold("BATCH".to_owned(), |command, index| {
+                format!("{command} long {} 1.5", batch * 500 + index)
+            })
+        })
+        .collect();
+    let commands: Vec<_> = batches.iter().map(String::as_str).collect();
+    assert!(
+        send_all(address, &commands)
+            .await
+            .iter()
+            .all(|answer| answer == "OK")
+    );
+
+    let points = (0..10_000).map(|timestamp| format!(" {timestamp} 1.5"));
+    let expected = format!("SERIES 1 long 10000{}", points.collect::<String>());
+    assert!(expected.len() > 64 * 1024);
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let query = "QUERY long 0 99999\n";
+    stream
+        .write_all(format!("{query}PING\n{query}").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    for wanted in [expected.as_str(), "PONG", expected.as_str()] {
+        let answer = timeout(Duration::from_secs(10), lines.next_line()).await;
+        assert!(
+            answer.unwrap().unwrap().unwrap() == wanted,
+            "an answer is not what it should be"
+        );
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
 /// Sends requests without reading any response until the connection fails. Counts those that were sent.
 async fn request_without_reading(stream: &mut TcpStream, sent: &AtomicUsize) -> std::io::Error {
     loop {
@@ -278,10 +318,10 @@ async fn reports_structured_errors_over_tcp() {
         send(address, "NOPE").await,
         "ERR UNKNOWN_COMMAND unknown command. Nova only stores time series, and docs/COMMANDS.md lists its commands"
     );
-    let oversized_batch = format!("BATCH{}", " a 1 1".repeat(900));
+    let oversized_batch = format!("BATCH{}", " a 1 1".repeat(1_800));
     assert_eq!(
         send(address, &oversized_batch).await,
-        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 16384 encoded bytes; split it into \
+        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 32768 encoded bytes; split it into \
          smaller batches"
     );
 
@@ -746,7 +786,7 @@ async fn queries_select_and_aggregate_series() {
     assert!(
         explained.starts_with(
             "EXPLAIN series_considered=3 chunks_read=3 chunks_pruned=0 chunks_from_statistics=0 \
-             points_scanned=3 points_returned=1 peak_memory_bytes="
+             chunks_lost=0 points_scanned=3 points_returned=1 peak_memory_bytes="
         ),
         "{explained}"
     );

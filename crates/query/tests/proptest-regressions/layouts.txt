@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7f893e2c80a52a9233f603d29f3eb9b7d6720dd55a0c409582ac675e482c5108 # shrinks to chunks = [TestChunk { first_timestamp: 2, last_timestamp: 11, count: 10, statistics: None, timestamps: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11], values: [NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN] }], width = None, range = (-9223372036854775808, 9223372036854775807)

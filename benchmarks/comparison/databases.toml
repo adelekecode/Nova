@@ -17,11 +17,11 @@ image = "nova-nova"
 data = "/data"
 ready = "tcp:7422:PING"
 environment = { NOVA_ALLOW_WITHOUT_PASSWORD = "true", NOVA_MAX_NEW_SERIES_PER_SECOND = "0" }
-default.promise = "after"
-default.loses = "nothing"
+default.promise = "before"
+default.loses = "1 second"
 after.arguments = ["--durability", "group", "--max-memory-bytes", "{half_memory_gb}GiB"]
 after.loses = "nothing"
-before.arguments = ["--durability", "unsafe", "--max-memory-bytes", "{half_memory_gb}GiB"]
+before.arguments = ["--durability", "fast", "--max-memory-bytes", "{half_memory_gb}GiB"]
 before.loses = "1 second"
 
 [redis]

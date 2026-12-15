@@ -148,7 +148,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - run: cargo test --workspace --all-features
+      # Runs the test programs side by side, which is the slowest part here. See .config/nextest.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --profile ci
+      # cargo-nextest doesn't run the examples in the documentation.
+      - run: cargo test --workspace --all-features --doc
 
   memory:
     name: Little memory and another program that takes more
@@ -158,6 +164,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo build --release --locked -p nova-server
       # Nova and the other program share 1 GiB, and the other one takes up to 700 MiB of it.
       - run: sudo python3 scripts/memory_pressure.py target/release/nova-server --work "$RUNNER_TEMP/memory"
@@ -167,6 +175,58 @@ jobs:
         with:
           name: memory-pressure
           path: ${{ runner.temp }}/memory/nova.log
+
+  service:
+    name: Install as a service of systemd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p nova-server -p nova-cli
+      # The unit can only be checked where its program and user exist, so after installing.
+      - name: Install, start, and check the unit
+        run: |
+          sudo scripts/install.sh target/debug/nova-server target/debug/nova-cli
+          systemd-analyze verify /etc/systemd/system/nova-server.service
+          systemd-analyze security --no-pager nova-server
+      - name: Install again, which changes nothing
+        run: |
+          pid=$(systemctl show --property MainPID --value nova-server)
+          output=$(sudo scripts/install.sh target/debug/nova-server target/debug/nova-cli)
+          echo "$output"
+          grep --quiet "nothing changed, and Nova runs" <<<"$output"
+          [[ $(systemctl show --property MainPID --value nova-server) == "$pid" ]]
+      - name: Start again by itself after a kill, with every confirmed point
+        run: |
+          [[ $(nova-cli --raw WRITE cpu.usage 1000 1.5) == OK ]]
+          pid=$(systemctl show --property MainPID --value nova-server)
+          sudo systemctl kill --signal SIGKILL nova-server
+          for _ in {1..60}; do
+            new=$(systemctl show --property MainPID --value nova-server)
+            if [[ $new != 0 && $new != "$pid" ]] && nova-cli PING >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          [[ $(systemctl show --property NRestarts --value nova-server) == 1 ]]
+          [[ $(nova-cli --raw RANGE cpu.usage 0 2000) == "POINTS 1 1000 1.5" ]]
+      - name: Write nowhere but in /var/lib/nova
+        run: |
+          pid=$(systemctl show --property MainPID --value nova-server)
+          sudo find /var/lib/nova -maxdepth 1 | sort
+          [[ $(sudo stat --format %U /var/lib/nova) == nova ]]
+          # In the server's view of the files, /etc is read-only, even for root. A failing `!` wouldn't fail the step.
+          if sudo nsenter --target "$pid" --mount touch /etc/nova-was-here 2>/dev/null; then
+            echo "The server could write in /etc"
+            exit 1
+          fi
+      - name: Stop cleanly
+        run: |
+          sudo systemctl stop nova-server
+          [[ $(systemctl show --property Result --value nova-server) == success ]]
+      - name: Show what the service wrote
+        if: failure()
+        run: sudo journalctl --unit nova-server --no-pager
 
   minimum-rust:
     name: Minimum supported Rust version

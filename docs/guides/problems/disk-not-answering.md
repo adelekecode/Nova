@@ -9,7 +9,7 @@ and clients wait. Typical reasons are a network disk that lost its connection, o
 
 ## Is data at risk?
 
-Not yet. Writes that wait aren't confirmed. With `durability = "unsafe"`, confirmed writes of the last second may not be
+Not yet. Writes that wait aren't confirmed. With `durability = "fast"`, confirmed writes of the last second may not be
 on disk, and are lost if the machine is switched off now.
 
 ## What to do

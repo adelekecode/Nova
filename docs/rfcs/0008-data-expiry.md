@@ -116,7 +116,8 @@ The file `RULES` in the data directory, with numbers in little-endian order:
 | Each rule | The limit in milliseconds as a `u64`, where 0 means forever. The length of the selector as a `u32`, and its text |
 | End | CRC-32 of all rules as a `u32` |
 
-Every change writes a new file and swaps it in. Without the file, there are no rules. If it is damaged, the server
+Every change writes a new file and swaps it in, and then does the same for its
+[second copy](0001-segment-storage.md#second-copies) `RULES.2`. Without the file, there are no rules. If both copies are damaged, the server
 doesn't start, because guessing a rule could delete data. A file that is missing can't be noticed, so a backup has to
 include it. Other kinds of rules, such as for rollups, can be added
 with a new version.
@@ -194,7 +195,7 @@ seconds, while 9 of 12 million points expired in four segments of which each had
 | Nothing expires, two runs | 4,065 and 4,000 | 13 and 17 ms | 33 and 49 ms |
 | 9 million points are removed, two runs | 4,011 and 4,010 | 16 and 20 ms | 25 and 24 ms |
 
-Removing them took about a second, and the database shrank from 84 to 22 MiB. With `unsafe`, where writes don't wait
+Removing them took about a second, and the database shrank from 84 to 22 MiB. With `fast`, where writes don't wait
 for the disk, runs of the same kind differed by more than the two kinds did, so no effect could be seen.
 
 Many series that expire at once do cause a pause. The index is cleaned up in one go, and writes and reads wait for

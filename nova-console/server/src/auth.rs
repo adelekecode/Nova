@@ -1,6 +1,7 @@
 //! Signing in with GitHub, and staying signed in.
 //!
-//! GitHub's token is used once, to ask who somebody is, and never stored.
+//! GitHub's token is used once, to ask who somebody is, and never stored. When an account is deleted, it is also
+//! used to take back the console's access to the GitHub account.
 
 use std::sync::Arc;
 
@@ -15,10 +16,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    App,
+    App, account,
     config::{Config, GithubKeys},
     error::{ApiError, ApiResult},
-    limits::LIMITS,
+    limits::Plan,
     secret,
 };
 
@@ -49,32 +50,22 @@ async fn find_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<User>> {
     let Some(token) = cookie(headers, SESSION) else {
         return Ok(None);
     };
-    let client = app.postgres.get().await?;
-    let statement = client
-        .prepare_cached(
-            "SELECT users.id, login, name, avatar_url FROM sessions JOIN users ON users.id = user_id
-             WHERE token_hash = $1 AND expires_at > now()",
-        )
-        .await?;
-    let row = client
-        .query_opt(&statement, &[&secret::hash(token)])
-        .await?;
-    Ok(row.map(|row| User {
-        id: row.get(0),
-        login: row.get(1),
-        name: row.get(2),
-        avatar_url: row.get(3),
-    }))
+    app.cache.user(&app.postgres, &secret::hash(token)).await
 }
 
 /// Tells the website who is signed in, and what it needs to know before anybody is.
 pub async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let user = find_user(&app, &headers).await?;
+    let plan = user
+        .as_ref()
+        .map_or(Plan::Free, |user| app.cache.plan(user.id));
     Ok(Json(json!({
         "user": user,
         "can_sign_in": app.config.github.is_some(),
         "has_assistant": app.config.claude.is_some(),
-        "limits": LIMITS,
+        "can_upgrade": app.config.billing.is_some(),
+        "plan": plan,
+        "limits": plan.limits(),
     })))
 }
 
@@ -87,17 +78,35 @@ pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiRes
                 &[&secret::hash(token)],
             )
             .await?;
+        app.cache.remove_session(&secret::hash(token));
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     set_cookie(&mut response, &app.config, SESSION, "", "/", 0);
     Ok(response)
 }
 
-/// Sends somebody to GitHub.
-pub async fn start(State(app): State<Arc<App>>) -> ApiResult<Response> {
+#[derive(Deserialize)]
+pub struct Starting {
+    /// The secret of a deletion of the account, which GitHub has to confirm.
+    deletion: Option<String>,
+}
+
+/// Sends somebody to GitHub, to sign in, or to confirm that their account is deleted.
+pub async fn start(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(starting): Query<Starting>,
+) -> ApiResult<Response> {
     let Some(keys) = &app.config.github else {
         return Ok(back_with(&app, "not-set-up"));
     };
+    // Only the person who asked for it, from the console itself, can start a deletion.
+    if let Some(deletion) = &starting.deletion {
+        let user = find_user(&app, &headers).await?;
+        if !user.is_some_and(|user| account::is_asked(deletion, user.id)) {
+            return Ok(back_to_account(&app, "expired"));
+        }
+    }
     let (state, verifier) = (secret::random()?, secret::random()?);
     let mut url = app.config.github_url.clone();
     url.set_path("/login/oauth/authorize");
@@ -109,7 +118,10 @@ pub async fn start(State(app): State<Arc<App>>) -> ApiResult<Response> {
         .append_pair("code_challenge", &secret::challenge(&verifier))
         .append_pair("code_challenge_method", "S256");
     let mut response = Redirect::to(url.as_str()).into_response();
-    let value = format!("{state}.{verifier}");
+    let value = match &starting.deletion {
+        Some(deletion) => format!("{state}.{verifier}.{deletion}"),
+        None => format!("{state}.{verifier}"),
+    };
     set_cookie(&mut response, &app.config, SIGNING_IN, &value, "/auth", 600);
     Ok(response)
 }
@@ -126,6 +138,14 @@ pub async fn callback(
     headers: HeaderMap,
     Query(returned): Query<Returned>,
 ) -> Response {
+    let deletion = cookie(&headers, SIGNING_IN)
+        .and_then(|value| value.splitn(3, '.').nth(2))
+        .map(str::to_owned);
+    if let Some(deletion) = deletion {
+        let mut response = delete_account(&app, &headers, returned, &deletion).await;
+        set_cookie(&mut response, &app.config, SIGNING_IN, "", "/auth", 0);
+        return response;
+    }
     let mut response = match finish(&app, &headers, returned).await {
         Ok(token) => {
             let mut response =
@@ -140,19 +160,62 @@ pub async fn callback(
     response
 }
 
+/// The second step of deleting an account, after GitHub confirmed who it is.
+async fn delete_account(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    returned: Returned,
+    deletion: &str,
+) -> Response {
+    let Some(user) = account::take(deletion) else {
+        return back_to_account(app, "expired");
+    };
+    let (account, token) = match confirm(app, headers, returned).await {
+        Ok(confirmed) => confirmed,
+        Err(reason) => return back_to_account(app, reason),
+    };
+    match account::delete(app, user, account.id, &token).await {
+        Ok(()) => {
+            let goodbye = format!("{}/signin?deleted=1", app.config.web_origin());
+            let mut response = Redirect::to(&goodbye).into_response();
+            set_cookie(&mut response, &app.config, SESSION, "", "/", 0);
+            response
+        }
+        Err(account::Refusal::OtherAccount) => back_to_account(app, "other-account"),
+        Err(account::Refusal::Billing) => back_to_account(app, "billing"),
+        Err(account::Refusal::Failed) => back_to_account(app, "failed"),
+    }
+}
+
 /// Returns the token of a new session, or the reason that the page for signing in explains.
 async fn finish(
     app: &App,
     headers: &HeaderMap,
     returned: Returned,
 ) -> Result<String, &'static str> {
+    let (account, _) = confirm(app, headers, returned).await?;
+    let failed = |error: anyhow::Error| {
+        tracing::warn!(error = format!("{error:#}"), "signing in failed");
+        "failed"
+    };
+    sign_in(app, &account).await.map_err(failed)
+}
+
+/// Who GitHub says somebody is, and GitHub's token.
+async fn confirm(
+    app: &App,
+    headers: &HeaderMap,
+    returned: Returned,
+) -> Result<(Account, String), &'static str> {
     let Some(keys) = &app.config.github else {
         return Err("not-set-up");
     };
     // There is no code if somebody chose "Cancel" at GitHub.
     let code = returned.code.ok_or("cancelled")?;
-    let expected = cookie(headers, SIGNING_IN).and_then(|value| value.split_once('.'));
-    let (state, verifier) = expected.ok_or("expired")?;
+    let mut expected = cookie(headers, SIGNING_IN).unwrap_or_default().split('.');
+    let (Some(state), Some(verifier)) = (expected.next(), expected.next()) else {
+        return Err("expired");
+    };
     // Without this, a stranger could sign somebody in to the stranger's account.
     if returned.state.as_deref() != Some(state) {
         return Err("expired");
@@ -164,10 +227,7 @@ async fn finish(
         );
         "failed"
     };
-    let account = ask_github(app, keys, &code, verifier)
-        .await
-        .map_err(failed)?;
-    sign_in(app, &account).await.map_err(failed)
+    ask_github(app, keys, &code, verifier).await.map_err(failed)
 }
 
 struct Account {
@@ -183,7 +243,7 @@ async fn ask_github(
     keys: &GithubKeys,
     code: &str,
     verifier: &str,
-) -> anyhow::Result<Account> {
+) -> anyhow::Result<(Account, String)> {
     #[derive(Deserialize)]
     struct Token {
         access_token: Option<String>,
@@ -242,13 +302,14 @@ async fn ask_github(
     let email = emails
         .into_iter()
         .find(|email| email.primary && email.verified);
-    Ok(Account {
+    let account = Account {
         id: profile.id,
         login: profile.login,
         name: profile.name.filter(|name| !name.trim().is_empty()),
         email: email.map(|email| email.email),
         avatar_url: profile.avatar_url.filter(|url| url.starts_with("https://")),
-    })
+    };
+    Ok((account, token))
 }
 
 async fn sign_in(app: &App, account: &Account) -> anyhow::Result<String> {
@@ -269,19 +330,34 @@ async fn sign_in(app: &App, account: &Account) -> anyhow::Result<String> {
     transaction
         .execute("DELETE FROM sessions WHERE expires_at < now()", &[])
         .await?;
-    transaction
-        .execute(
+    let expires_at: i64 = transaction
+        .query_one(
             "INSERT INTO sessions (token_hash, user_id, expires_at)
-             VALUES ($1, $2, now() + make_interval(days => $3))",
+             VALUES ($1, $2, now() + make_interval(days => $3))
+             RETURNING (extract(epoch FROM expires_at) * 1000)::bigint",
             &[&secret::hash(&token), &user, &SESSION_DAYS],
         )
-        .await?;
+        .await?
+        .get(0);
     transaction.commit().await?;
+    let user = User {
+        id: user,
+        login: account.login.clone(),
+        name: account.name.clone(),
+        avatar_url: account.avatar_url.clone(),
+    };
+    app.cache
+        .add_session(secret::hash(&token), user, expires_at);
     Ok(token)
 }
 
 fn callback_url(config: &Config) -> String {
     format!("{}/auth/github/callback", config.web_origin())
+}
+
+fn back_to_account(app: &App, reason: &str) -> Response {
+    let url = format!("{}/app/account?deletion={reason}", app.config.web_origin());
+    Redirect::to(&url).into_response()
 }
 
 fn back_with(app: &App, reason: &str) -> Response {

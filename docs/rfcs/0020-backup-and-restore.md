@@ -348,7 +348,7 @@ The documentation explains which of them are safe:
 | | Safe? |
 | --- | --- |
 | Copying the directory while the server is stopped | Yes, if everything is copied |
-| A snapshot of the whole file system, as ZFS, LVM, or cloud disks make it | Yes, if it covers the data directory at one moment. It is like losing power: with `unsafe`, the last writes can be missing |
+| A snapshot of the whole file system, as ZFS, LVM, or cloud disks make it | Yes, if it covers the data directory at one moment. It is like losing power: with `fast`, the last writes can be missing |
 | `cp`, `tar`, or `rsync` while the server is running | No |
 
 ## Part 2: Faster backups

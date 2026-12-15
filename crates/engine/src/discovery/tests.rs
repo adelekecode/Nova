@@ -299,6 +299,9 @@ fn memory_is_divided_among_series() {
     engine
         .create_series(key("cpu"), describe(&[("room", "hall")]))
         .unwrap();
+    // Background work after the flush, such as the copy of a segment's index, changes the memory that each part
+    // uses. The three readings have to see the same state.
+    crate::checkpoint::tests::wait_until_idle(&engine);
     let use_of = |selector: Option<&str>| {
         let selector = selector.map(|text| text.parse().unwrap());
         let (limits, cancellation) = (Limits::default(), Cancellation::new());

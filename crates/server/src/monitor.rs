@@ -11,7 +11,7 @@ use std::{
 };
 
 use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
-use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels, Stopwatch};
+use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
@@ -66,7 +66,6 @@ struct Serving {
     logins: Option<Arc<Logins>>,
 }
 
-/// Says how short memory is, for the status.
 /// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
@@ -91,6 +90,7 @@ fn describe_addresses(
     line("http", &http);
 }
 
+/// Says how short memory is, for the status.
 const fn memory_level(level: u8) -> &'static str {
     match level {
         0 => "no",
@@ -260,7 +260,7 @@ impl Monitor {
             );
             line("memory_heaps", &crate::heaps::describe());
             line("durability", &engine.durability());
-            if engine.durability() == Durability::Unsafe {
+            if engine.durability() == Durability::Fast {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
                 line(
                     "unsynced_ms",
@@ -277,6 +277,11 @@ impl Monitor {
             line("gaps", &status.gaps);
             line("points_missing", &status.missing_points);
             line("segment_file_bytes", &status.disk_bytes);
+            if !status.damaged_logs.is_empty() {
+                let kept: u64 = status.damaged_logs.iter().map(|log| log.kept_bytes).sum();
+                line("damaged_logs", &status.damaged_logs.len());
+                line("damaged_log_file_bytes", &kept);
+            }
             if let Some(disk) = &status.disk {
                 line("log_file_bytes", &disk.log_bytes);
                 line(
@@ -345,6 +350,19 @@ impl Monitor {
         }
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
+        }
+        for log in &status.damaged_logs {
+            // A missing log has nothing that could be kept.
+            let text = if log.writes == 0 && log.kept_bytes == 0 {
+                format!("the writes in {} are lost, because {}", log.log, log.reason)
+            } else {
+                format!(
+                    "writes can be missing from {}, because {}. Its {} intact writes with {} points are in the \
+                     database, and its files are kept with {} bytes",
+                    log.log, log.reason, log.writes, log.points, log.kept_bytes
+                )
+            };
+            problems.push((Problem::DamagedLog, text));
         }
         let certificate = self.addresses.get().and_then(|it| it.certificate.as_ref());
         let certificate = certificate.and_then(Certificate::problem);
@@ -549,13 +567,13 @@ pub struct ServerMetrics {
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
+    /// Writes that their connection stored, because no other write was waiting.
+    pub writes_without_writer: Counter,
     #[cfg(feature = "tls")]
     pub tls_failures: crate::tls::Failures,
     pub queries_running: Gauge,
     /// Time that queries waited for others before they ran.
     pub query_wait: Durations,
-    /// Time that writes waited because their address creates many series.
-    pub new_series_wait: Stopwatch,
     /// Points that successful queries read.
     pub query_points_scanned: Counter,
     /// Queries whose answers lack points that can't be read, also if they were refused because of that.
@@ -637,6 +655,11 @@ impl ServerMetrics {
             "Client connections that were accepted.",
             self.connections_accepted.get(),
         );
+        text.counter(
+            "nova_writes_without_writer",
+            "Writes that their connection stored, because no other write was waiting.",
+            self.writes_without_writer.get(),
+        );
 
         let labels = RequestKind::NAMES.map(|name| [("command", name)]);
         let requests = || labels.iter().map(|label| &label[..]).zip(&self.requests);
@@ -649,11 +672,6 @@ impl ServerMetrics {
             "nova_commands_in_progress",
             "Commands being executed, including those that wait.",
             requests().map(|(labels, request)| (labels, request.running.get())),
-        );
-        text.counter(
-            "nova_new_series_wait_seconds",
-            "Time that writes waited because their address creates many series.",
-            self.new_series_wait.total().as_secs_f64(),
         );
         let errors = self.lock_errors().clone();
         let errors: Vec<_> = errors
@@ -712,7 +730,7 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
     text.histogram(
         "nova_log_append_duration_seconds",
-        "Time to write each group to the log, and to synchronize it unless the durability is unsafe.",
+        "Time to write each group to the log, and to synchronize it unless the durability is fast.",
         &metrics.log_append_seconds,
     );
     text.histogram(
@@ -739,6 +757,21 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_log_sync_failures",
         "Failed attempts to synchronize writes that were acknowledged before.",
         metrics.log_sync_failures.get(),
+    );
+    text.counter(
+        "nova_copies_healed",
+        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
+        metrics.copies_healed.get(),
+    );
+    text.counter(
+        "nova_log_cut_bytes",
+        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
+        metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
     );
     text.counter(
         "nova_memory_wait_seconds",
@@ -781,6 +814,10 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.merge_failures.get(),
     );
     write_removal_metrics(metrics, text);
+    write_read_metrics(metrics, text);
+}
+
+fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     text.counter(
         "nova_blocks_read",
         "Blocks that reads needed from segments on disk.",
@@ -877,6 +914,20 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
         status.disk_bytes,
     );
     text.gauge(
+        "nova_damaged_logs",
+        "Logs in which writes can be missing. Nova keeps them until someone deletes them.",
+        status.damaged_logs.len(),
+    );
+    text.gauge(
+        "nova_damaged_log_file_bytes",
+        "Size of the files that are kept for damaged logs.",
+        status
+            .damaged_logs
+            .iter()
+            .map(|log| log.kept_bytes)
+            .sum::<u64>(),
+    );
+    text.gauge(
         "nova_deletions_waiting",
         "Deletions with points that may still be in a file. Reads leave them out.",
         status.waiting_deletions,
@@ -951,9 +1002,7 @@ mod tests {
     use super::{BACKGROUND_STOPPED, Monitor, RequestKind, WRITER_STOPPED};
     use crate::{
         ServerLimits,
-        logins::Origin,
-        new_series::NewSeries,
-        writer::{Parts, Payment, WriteQueue},
+        writer::{Parts, WriteQueue},
     };
 
     #[test]
@@ -1021,18 +1070,10 @@ mod tests {
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
         monitor.start(&engine, ServerLimits::default(), None);
-        let (queue, task) = WriteQueue::start(
-            Arc::clone(&engine),
-            Arc::clone(&monitor),
-            Arc::new(NewSeries::new(0)),
-        );
+        let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
-        let payment = Payment {
-            origin: Origin::new([10, 0, 0, 1].into()),
-            series: 1,
-        };
         let parts = Parts::Ready(vec![write.unwrap()]);
-        for commit in queue.submit(parts, vec![payment]).await {
+        for commit in queue.submit(parts).await {
             commit.unwrap().wait().await.unwrap();
         }
         assert!(monitor.health().is_ok());

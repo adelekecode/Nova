@@ -152,7 +152,7 @@ prepare() {
     # Also for the functions that this calls.
     local limit=() moved=0
     echo "Preparing $prepared_segments segments of $prepared_points points"
-    start_server prepare "$work/prepared" "$without_merges" --durability unsafe \
+    start_server prepare "$work/prepared" "$without_merges" --durability fast \
         --max-segment-points "$prepared_points" --max-segment-bytes 1000000000
     # All in one run, because another one would write the same timestamps again. These are other series than those of
     # the load. Stopped below.

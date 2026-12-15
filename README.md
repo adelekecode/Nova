@@ -125,22 +125,25 @@ Every result can be repeated with the tools in this repository.
 
 ### Writing
 
-By default, a write is confirmed once it is on disk. Writes that arrive together share that work, so more clients
-are served without making anyone wait much longer:
+By default, a write is confirmed before it is on disk, as Redis does with its usual settings. If the machine loses
+power, the writes of the last second can be lost; if only Nova ends, none are, and Nova starts again by itself either
+way:
+
+| 64 clients | `fast` (default) | `group` |
+| --- | ---: | ---: |
+| One point per request | 167,209 per second | 7,846 per second |
+| 37 points per request | 3,296,907 per second | 271,898 per second |
+| Typical wait, one point | 0.4 ms | 8 ms |
+
+With `durability = "group"`, a write is confirmed once it is on disk. Writes that arrive together share that work, so
+more clients are served without making anyone wait much longer:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/writes-dark.svg">
-  <img src="docs/images/writes-light.svg" alt="With 1, 16, and 64 clients, the default mode confirms 218, 2,016, and 7,846 writes per second with a typical wait of 5, 8, and 8 ms. With a disk sync for every write, it is 204, 216, and 219 writes per second, with a wait of 5, 76, and 292 ms." width="100%">
+  <img src="docs/images/writes-light.svg" alt="With 1, 16, and 64 clients, the mode group confirms 218, 2,016, and 7,846 writes per second with a typical wait of 5, 8, and 8 ms. With a disk sync for every write, it is 204, 216, and 219 writes per second, with a wait of 5, 76, and 292 ms." width="100%">
 </picture>
 
-Sending 37 points in each request raises the default mode to 270,000 points per second. If losing the last second
-of data after a power failure is acceptable, the `unsafe` mode confirms writes before they are on disk:
-
-| 64 clients | Safe (default) | `unsafe` |
-| --- | ---: | ---: |
-| One point per request | 7,846 per second | 167,209 per second |
-| 37 points per request | 271,898 per second | 3,296,907 per second |
-| Typical wait, one point | 8 ms | 0.4 ms |
+Sending 37 points in each request raises `group` to 270,000 points per second.
 
 ### Reading
 

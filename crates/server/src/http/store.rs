@@ -1,27 +1,17 @@
 //! Storing the points of one request, which can be more than one record of the log holds.
 
-use std::{collections::VecDeque, time::Duration};
+use std::collections::VecDeque;
 
 use nova_engine::PreparedWrite;
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep_until},
-};
 
 use crate::{
     Services,
     commands::Refusal,
-    logins::Origin,
-    new_series::NewSeries,
-    writer::{Commit, CommitError, Parts, Payment},
+    writer::{Commit, CommitError, Parts},
 };
 
 /// Most parts of one request that wait to be stored at the same time. Each is at most as large as a record.
 const MAX_WAITING: usize = 64;
-
-/// How long one request waits in all because its address creates many series. Its body takes memory that others need,
-/// and many clients don't wait much longer for an answer.
-const MAX_SERIES_WAIT: Duration = Duration::from_secs(10);
 
 /// Points that are read in parts, so that they aren't all in memory twice.
 pub trait Source {
@@ -59,31 +49,18 @@ pub struct Outcome {
 /// Passes on the writes of one request.
 pub struct Writer<'a> {
     services: &'a Services,
-    origin: Origin,
-    shutdown: watch::Receiver<bool>,
-    /// How much longer it can wait for new series.
-    wait_left: Duration,
 }
 
 impl<'a> Writer<'a> {
-    pub const fn new(
-        services: &'a Services,
-        origin: Origin,
-        shutdown: watch::Receiver<bool>,
-    ) -> Self {
-        Self {
-            services,
-            origin,
-            shutdown,
-            wait_left: MAX_SERIES_WAIT,
-        }
+    pub const fn new(services: &'a Services) -> Self {
+        Self { services }
     }
 
     /// Stores all points, and waits for that.
     ///
     /// If some can't be stored because they would create too many series, all others are. After any other failure,
     /// nothing more is tried, since the client has to send everything again anyway.
-    pub async fn store<S: Source>(&mut self, source: &mut S) -> Outcome {
+    pub async fn store<S: Source>(&self, source: &mut S) -> Outcome {
         let mut outcome = Outcome::default();
         let mut waiting: VecDeque<(S::Part, usize, Commit)> = VecDeque::new();
         loop {
@@ -123,12 +100,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Stores each series of a part for itself, after there were too many. Some of them may exist already.
-    async fn store_series<S: Source>(
-        &mut self,
-        source: &mut S,
-        part: &S::Part,
-        outcome: &mut Outcome,
-    ) {
+    async fn store_series<S: Source>(&self, source: &mut S, part: &S::Part, outcome: &mut Outcome) {
         let mut commits = Vec::new();
         for piece in source.series(part) {
             match self.submit(piece.write).await {
@@ -153,65 +125,12 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Queues a write, once its address can create the series in it.
-    async fn submit(&mut self, write: Result<PreparedWrite, Refusal>) -> Result<Commit, Refusal> {
-        let write = write?;
-        let Services {
-            engine,
-            queue,
-            new_series,
-            monitor,
-            ..
-        } = self.services;
-        let (series, due) = new_series.pay_for(engine, self.origin, &write);
-        let mut paid = Paid {
-            new_series,
-            payment: Payment {
-                origin: self.origin,
-                series,
-            },
-            is_queued: false,
-        };
-        let mut parts = Parts::Ready(vec![write]);
-        // The server only stops once this write is stored, which doesn't take long.
-        let is_stopping = *self.shutdown.borrow();
-        if let Some(due) = due.filter(|_| !is_stopping) {
-            let started = Instant::now();
-            let wait = due.saturating_duration_since(started);
-            let Some(left) = self.wait_left.checked_sub(wait) else {
-                let message = "this address creates more series than max_new_series_per_second; \
-                               send everything again later";
-                return Err(Refusal::new("DEADLINE_EXCEEDED", message));
-            };
-            self.wait_left = left;
-            parts = parts.pack();
-            tokio::select! {
-                () = sleep_until(due) => {}
-                _ = self.shutdown.wait_for(|stop| *stop) => {}
-            }
-            monitor.metrics.new_series_wait.add(started.elapsed());
-        }
-        let mut commits = queue.submit(parts, vec![paid.payment]).await;
-        let commit = commits.pop().unwrap_or(Err(CommitError::Stopped))?;
-        paid.is_queued = true;
-        Ok(commit)
-    }
-}
-
-/// Gives back what was taken from the budget of an address if the write is never queued, for example because the client
-/// leaves.
-struct Paid<'a> {
-    new_series: &'a NewSeries,
-    payment: Payment,
-    is_queued: bool,
-}
-
-impl Drop for Paid<'_> {
-    fn drop(&mut self) {
-        if !self.is_queued {
-            let Payment { origin, series } = self.payment;
-            self.new_series.settle(origin, series, 0);
-        }
+    /// Queues a write.
+    async fn submit(&self, write: Result<PreparedWrite, Refusal>) -> Result<Commit, Refusal> {
+        let parts = Parts::Ready(vec![write?]);
+        let mut commits = self.services.queue.submit(parts).await;
+        let commit = commits.pop().unwrap_or(Err(CommitError::Stopped));
+        commit.map_err(Refusal::from)
     }
 }
 
