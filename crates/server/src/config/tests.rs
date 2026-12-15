@@ -120,6 +120,10 @@ fn defaults_stay_the_same() {
         http_max_body_bytes: 4_194_304,
         password_file: None,
         allow_without_password: false,
+        tls_listen: None,
+        tls_cert_file: None,
+        tls_key_file: None,
+        http_tls: false,
         no_banner: false,
         limits: ServerLimits {
             max_connections: 1_024,

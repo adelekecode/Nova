@@ -42,6 +42,8 @@ problems! {
     /// Files are damaged so that the database can't be opened again, which only a backup can find out while it runs.
     SegmentsUnusable => "segments-unusable",
     BackupDamaged => "backup-damaged",
+    /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
+    Certificate => "certificate",
 }
 
 #[cfg(test)]

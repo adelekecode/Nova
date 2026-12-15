@@ -12,12 +12,12 @@ use std::{
     thread,
 };
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use nova_engine::{Durability, Engine, LimitFile};
 use nova_server::{
-    HttpAddress, Monitor, PASSWORD_VARIABLE, Password, ServerConfig, add_options,
-    check_backup_directory, check_exposure, check_http, is_reachable, load_config, print_banner,
+    Addresses, Certificate, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password, ServerConfig,
+    add_options, check_backup_directory, check_exposure, check_http, is_reachable, load_config, print_banner,
     read_password, serve, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
@@ -188,9 +188,11 @@ async fn execute(
 /// What the server needs before it opens the database.
 struct Prepared {
     password: Option<Password>,
-    addresses: Vec<SocketAddr>,
-    status_addresses: Vec<SocketAddr>,
-    http_addresses: Vec<SocketAddr>,
+    certificate: Option<Certificate>,
+    plain: Option<Place>,
+    encrypted: Option<Place>,
+    http: Option<Place>,
+    status: Option<Place>,
 }
 
 /// Checks everything that can be checked without changing anything.
@@ -199,55 +201,63 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
         config.password_file.as_deref(),
         std::env::var(PASSWORD_VARIABLE),
     )?;
-    let addresses = resolve("listen", &config.listen).await?;
-    check_exposure(
-        &addresses,
-        password.is_some(),
-        config.allow_without_password,
-    )?;
-    if password.is_none() && addresses.iter().any(is_reachable) {
-        warn!(
-            listen = config.listen,
-            "there is no password: everyone who can connect may read and change all data"
-        );
+    let certificate = read_certificate(config)?;
+    check_http(config.http_listen.is_some())?;
+
+    let plain = (config.listen != OFF).then_some(config.listen.as_str());
+    ensure!(
+        plain.is_some() || config.tls_listen.is_some(),
+        "listen can only be {OFF} if tls_listen is set"
+    );
+    let plain = Place::look_up("listen", plain).await?;
+    let encrypted = Place::look_up("tls_listen", config.tls_listen.as_deref()).await?;
+    let http = Place::look_up("http_listen", config.http_listen.as_deref()).await?;
+    let status = Place::look_up("status_listen", config.status_listen.as_deref()).await?;
+    let places = [&plain, &encrypted, &http, &status];
+    let mut places: Vec<_> = places.into_iter().flatten().collect();
+    while let Some(place) = places.pop() {
+        for other in &places {
+            ensure!(
+                !place.overlaps(other),
+                "{} can't be used: {} is also the address in {}",
+                place.setting,
+                place.text,
+                other.setting
+            );
+        }
     }
-    let status_addresses = match &config.status_listen {
-        Some(address) => resolve("status_listen", address).await?,
-        None => Vec::new(),
-    };
-    if let Some(address) = &config.status_listen
-        && status_addresses.iter().any(is_reachable)
+
+    let needs_login = password.is_some();
+    for place in [&plain, &encrypted, &http].into_iter().flatten() {
+        check_exposure(&place.addresses, needs_login, config.allow_without_password)?;
+        if !place.is_reachable() {
+            continue;
+        }
+        let (setting, address) = (place.setting, &place.text);
+        if !needs_login {
+            warn!(
+                setting,
+                address,
+                "there is no password: everyone who can connect may read and change all data"
+            );
+        }
+        let is_encrypted = setting == "tls_listen" || (setting == "http_listen" && config.http_tls);
+        if !is_encrypted {
+            warn!(
+                setting,
+                address,
+                "connections to this address aren't encrypted: everyone on the way can read passwords and data"
+            );
+        }
+    }
+    if let Some(place) = &status
+        && place.is_reachable()
     {
         warn!(
-            status_listen = address,
+            status_listen = place.text,
             "everyone who can connect to the status address may read it"
         );
     }
-    let http_addresses = match &config.http_listen {
-        Some(address) => {
-            check_http(true)?;
-            let http_addresses = resolve("http_listen", address).await?;
-            // With port 0, the system chooses another one each time.
-            let is_taken = |taken: &SocketAddr| taken.port() != 0 && http_addresses.contains(taken);
-            ensure!(
-                !addresses.iter().chain(&status_addresses).any(is_taken),
-                "http_listen can't be used: {address} is also the address of another setting"
-            );
-            check_exposure(
-                &http_addresses,
-                password.is_some(),
-                config.allow_without_password,
-            )?;
-            if http_addresses.iter().any(is_reachable) {
-                warn!(
-                    http_listen = address,
-                    "HTTP isn't encrypted: everyone on the way can read passwords and data"
-                );
-            }
-            http_addresses
-        }
-        None => Vec::new(),
-    };
     if let Some(directory) = &config.backup_dir
         && let Some(warning) = check_backup_directory(directory, &config.data_dir)?
     {
@@ -261,36 +271,123 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     }
     Ok(Prepared {
         password,
-        addresses,
-        status_addresses,
-        http_addresses,
+        certificate,
+        plain,
+        encrypted,
+        http,
+        status,
     })
+}
+
+/// Reads the certificate, if the settings name one, and warns if clients don't accept it.
+fn read_certificate(config: &ServerConfig) -> anyhow::Result<Option<Certificate>> {
+    let is_needed = config.tls_listen.is_some() || config.http_tls;
+    let (certificate, key) = match (&config.tls_cert_file, &config.tls_key_file) {
+        (Some(certificate), Some(key)) => (certificate, key),
+        (None, None) => {
+            ensure!(
+                !is_needed,
+                "encrypted connections need a certificate. Set tls_cert_file and tls_key_file"
+            );
+            return Ok(None);
+        }
+        (Some(_), None) => bail!("tls_cert_file also needs tls_key_file"),
+        (None, Some(_)) => bail!("tls_key_file also needs tls_cert_file"),
+    };
+    let read = Certificate::read(certificate, key)?;
+    if let Some(problem) = read.problem() {
+        warn!(tls_cert_file = %certificate.display(), "{problem}");
+    }
+    if !is_needed {
+        warn!("nothing is encrypted with the certificate. Set tls_listen or http_tls to use it");
+    }
+    Ok(Some(read))
+}
+
+/// An address to listen on that was looked up.
+struct Place {
+    setting: &'static str,
+    /// The value of the setting.
+    text: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl Place {
+    /// Looks up the value of a setting, if it has one.
+    async fn look_up(setting: &'static str, text: Option<&str>) -> anyhow::Result<Option<Self>> {
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            setting,
+            text: text.to_owned(),
+            addresses: resolve(setting, text).await?,
+        }))
+    }
+
+    fn is_reachable(&self) -> bool {
+        self.addresses.iter().any(is_reachable)
+    }
+
+    /// Returns whether both can be the same address. With port 0, the system chooses another one each time.
+    fn overlaps(&self, other: &Self) -> bool {
+        let is_same =
+            |address: &SocketAddr| address.port() != 0 && other.addresses.contains(address);
+        self.addresses.iter().any(is_same)
+    }
+
+    fn try_it(&self) -> anyhow::Result<()> {
+        try_address(&self.addresses).map_err(|error| self.explain(error))
+    }
+
+    /// Listens on the first address that is free. They were looked up before, so that the name can't stand for others by
+    /// now.
+    async fn bind(&self) -> anyhow::Result<TcpListener> {
+        let bound = TcpListener::bind(&*self.addresses).await;
+        bound.map_err(|error| self.explain(error))
+    }
+
+    /// Says what to do if another program has the address, which is usually a server that runs already.
+    fn explain(&self, error: io::Error) -> anyhow::Error {
+        let address = &self.text;
+        let text = if error.kind() == ErrorKind::AddrInUse {
+            format!(
+                "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
+                 address with --{}",
+                self.setting.replace('_', "-")
+            )
+        } else {
+            format!("failed to listen on {address}")
+        };
+        anyhow::Error::new(error).context(text)
+    }
 }
 
 /// Serves the database until the process is asked to stop.
 async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // The database stays untouched if this fails.
+    let prepared = prepare(&config).await?;
     let Prepared {
         password,
-        addresses,
-        status_addresses,
-        http_addresses,
-    } = prepare(&config).await?;
+        certificate,
+        plain,
+        encrypted,
+        http,
+        status,
+    } = prepared;
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
     let monitor = Arc::new(Monitor::default());
     // Before opening the engine, since replaying logs can take a while.
-    if let Some(address) = &config.status_listen {
-        let listener = bind("status_listen", address, &status_addresses).await?;
+    if let Some(place) = &status {
+        let listener = place.bind().await?;
         info!(status_address = %listener.local_addr()?, "Nova answers status requests");
         tokio::spawn(serve_status(listener, Arc::clone(&monitor)));
     }
-    // If another program has the address, the database stays untouched, and nobody waits for its logs.
-    try_address(&addresses).map_err(|error| explain_bind_error(error, "listen", &config.listen))?;
-    if let Some(address) = &config.http_listen {
-        try_address(&http_addresses)
-            .map_err(|error| explain_bind_error(error, "http_listen", address))?;
+    // If another program has an address, the database stays untouched, and nobody waits for its logs.
+    for place in [&plain, &encrypted, &http].into_iter().flatten() {
+        place.try_it()?;
     }
     let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
         let damaged = error.is_log_damage();
@@ -320,25 +417,36 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         });
     }
     info!(data_dir = %config.data_dir.display(), "opened the database");
-    let listener = bind("listen", &config.listen, &addresses).await?;
-    let http = match &config.http_listen {
-        Some(address) => Some(HttpAddress {
-            listener: bind("http_listen", address, &http_addresses).await?,
+    let mut addresses = Addresses::default();
+    if let Some(place) = &plain {
+        addresses.plain = Some(place.bind().await?);
+    }
+    // Without the feature, there is never a certificate.
+    #[cfg(feature = "tls")]
+    if let (Some(place), Some(certificate)) = (&encrypted, &certificate) {
+        addresses.encrypted = Some((place.bind().await?, certificate.clone()));
+    }
+    if let Some(place) = &http {
+        addresses.http = Some(HttpAddress {
+            listener: place.bind().await?,
+            certificate: certificate.filter(|_| config.http_tls),
             max_body_bytes: config.http_max_body_bytes,
             allow_any_host: config.allow_without_password,
-        }),
-        None => None,
-    };
+        });
+    }
 
     if !config.no_banner {
-        print_banner(&config.listen, &config.data_dir);
+        let main = plain.or(encrypted);
+        print_banner(
+            &main.map_or(config.listen, |place| place.text),
+            &config.data_dir,
+        );
     }
 
     let limits = config.limits;
     info!("{}", limits.concurrent_queries());
     serve(
-        listener,
-        http,
+        addresses,
         engine,
         limits,
         password.as_ref(),
@@ -398,32 +506,6 @@ fn try_one_address(address: SocketAddr) -> io::Result<()> {
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.bind(address)
-}
-
-/// Listens on the first address that is free. They were looked up before, so that the name can't stand for
-/// others by now.
-async fn bind(
-    setting: &str,
-    address: &str,
-    addresses: &[SocketAddr],
-) -> anyhow::Result<TcpListener> {
-    TcpListener::bind(addresses)
-        .await
-        .map_err(|error| explain_bind_error(error, setting, address))
-}
-
-/// Says what to do if another program has the address, which is usually a server that runs already.
-fn explain_bind_error(error: io::Error, setting: &str, address: &str) -> anyhow::Error {
-    let text = if error.kind() == ErrorKind::AddrInUse {
-        format!(
-            "another program uses {address} already, maybe another Nova server. Stop it, or choose another \
-             address with --{}",
-            setting.replace('_', "-")
-        )
-    } else {
-        format!("failed to listen on {address}")
-    };
-    anyhow::Error::new(error).context(text)
 }
 
 /// Returns a future that resolves on Ctrl-C or on `SIGTERM`, which service managers and container

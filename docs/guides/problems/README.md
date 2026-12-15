@@ -30,6 +30,8 @@ curl -s http://127.0.0.1:7423/status
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |
+| **Encryption** | | |
+| [The certificate expires soon, or isn't valid](certificate.md) | No | Replace the certificate, and restart Nova |
 
 If nothing is wrong, there is no line that starts with `problem:`. The log has most of these too, with the page as
 `see`.

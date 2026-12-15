@@ -97,6 +97,41 @@ Deleting doesn't reach copies: older backups, and the originals that [`repair`](
 still have the points. Delete those yourself if you have to.
 [RFC 0013](rfcs/0013-deleting-points.md) has the details.
 
+## On a network that you don't control
+
+On the internet, in a cloud, or in any network where others could read what is sent, Nova needs three things: a
+password, encryption, and addresses that only open what clients need. This is all of it:
+
+```toml
+# nova.toml
+listen = "127.0.0.1:7422"      # not encrypted, so only for this computer
+tls_listen = "0.0.0.0:7425"    # encrypted, for all others
+tls_cert_file = "/etc/nova/cert.pem"
+tls_key_file = "/etc/nova/key.pem"
+password_file = "/etc/nova/password"
+# Only if clients write or query over HTTP:
+# http_listen = "0.0.0.0:7480"
+# http_tls = true
+# Only for monitoring, which has no password:
+# status_listen = "127.0.0.1:7423"
+```
+
+1. **Make a password** with `nova-server password`, as [below](#passwords). Without one, Nova refuses to listen on an
+   address that other machines can reach.
+2. **Get a certificate.** If the server has a name on the internet, get one from an issuer such as Let's Encrypt. Clients
+   then trust it without a file: `nova-cli --address nova.example:7425 --tls`. Otherwise, [make one](#encryption) and
+   give its file to each client.
+3. **Choose the addresses.** Only `tls_listen` should be reachable from other machines. Keep `listen` on `127.0.0.1`, or
+   set it to `off`. A plain connection to it sends the password as it is, so anyone on the way can read it. Over HTTP,
+   set `http_tls = true`. Keep `status_listen` on `127.0.0.1` or a network that you trust, as everyone who reaches it
+   can see the metrics.
+4. **Check the firewall.** Open only the port of `tls_listen`, and of `http_listen` if you use it. With Docker, write the
+   address of a port that should stay private, as in `127.0.0.1:7422:7422`, because Docker opens ports past firewalls
+   such as `ufw`.
+
+At the start, the log names every address that Nova listens on. Check from another machine that only the ones you meant
+answer. What this still doesn't protect against is listed in the [security policy](../SECURITY.md).
+
 ## Passwords
 
 Nova only listens on an address that other machines can reach if it has a password. Make one and start the server
@@ -127,13 +162,56 @@ file can't contain it either.
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
 - A client has 10 seconds to log in. At most 128 connections, and half of `max_connections`, can be waiting for that.
 
-**Connections aren't encrypted yet.** Others on the network can read the password, so use a network that you trust or
-an encrypted tunnel, such as SSH or WireGuard.
+**Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
+trust, or [encrypt the connections](#encryption).
 
 In a container, Nova runs as user 65532, who needs to be able to read the file. With Compose on Linux, a secret keeps the
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
 the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
 password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+
+## Encryption
+
+Nova can encrypt connections on an address of their own. It needs a certificate, which says who the server is, and the
+key that belongs to it:
+
+```toml
+# nova.toml
+listen = "127.0.0.1:7422"      # for programs on this computer
+tls_listen = "0.0.0.0:7425"    # for all others
+tls_cert_file = "/etc/nova/cert.pem"
+tls_key_file = "/etc/nova/key.pem"
+password_file = "/etc/nova/password"
+```
+
+- **On `tls_listen`, every connection is encrypted.** Nova's own protocol and that of Redis work as they do without.
+- **On `listen`, none is.** Set it to `off` if there should only be encrypted ones.
+- [HTTP](HTTP.md) is encrypted with `http_tls = true`, for which the same certificate is used.
+- Encryption doesn't replace the password. It hides what is sent, but doesn't say who sends it.
+
+**Where the certificate comes from.** If the server has a name on the internet, programs such as Certbot get one for
+free. `tls_cert_file` is then the file that usually is called `fullchain.pem`. In a network of your own, make one, with the
+name or the address that clients use:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem -subj /CN=nova \
+  -addext "subjectAltName=DNS:nova.example,IP:192.168.0.10" -addext "basicConstraints=critical,CA:FALSE"
+```
+
+Nobody knows that certificate, so each client needs the file `cert.pem` as one that it trusts. For `redis-cli`, that is
+`redis-cli --tls --cacert cert.pem -h nova.example -p 7425`. Keep `key.pem` on the server, and only let its user read it.
+
+- Nova uses TLS 1.3 and 1.2, with what the library `rustls` regards as safe. There are no settings for that.
+- The server reads the files once, so **a new certificate needs a restart.** At the start, it warns if the certificate
+  has expired or will in the next 14 days. `/status` and the metric `nova_certificate_expiry_timestamp_seconds` show
+  until when it is valid.
+- A client has 10 seconds to agree on the encryption and to log in.
+- A client that doesn't encrypt its connection to `tls_listen` gets the error `TLS_NEEDED`. If a connection can't be
+  encrypted for another reason, the log says why, at most once a minute, and `nova_errors_total` counts it with the code
+  `TLS_FAILED`.
+
+Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
+`--no-default-features --features http`.
 
 ## Monitoring
 
@@ -458,7 +536,7 @@ the directory, or write `./~/` to use it.
 
 | Setting | Default | Values | Meaning |
 | --- | --- | --- | --- |
-| `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts TCP connections |
+| `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
 | `backup_dir` | not set | a path | Directory in which `BACKUP START` makes backups. It must exist, and should be on another disk than the data. Off by default |
 | `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. Anyone who can reach it can read them |
@@ -466,6 +544,10 @@ the directory, or write `./~/` to use it.
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
+| `tls_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a certificate |
+| `tls_cert_file` | not set | a path | File with the certificate of this server and those that it was issued with, as PEM |
+| `tls_key_file` | not set | a path | File with the key that belongs to the certificate, as PEM without a passphrase |
+| `http_tls` | `false` | true or false | Only accept encrypted connections on the address in http_listen, with the same certificate |
 | `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
 | `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever, or in a restored database the limit that it had before. The command RETENTION sets other limits for some series |

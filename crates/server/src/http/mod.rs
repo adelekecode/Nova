@@ -16,7 +16,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
 };
 
 use body::{Answer, Received, RequestBody, RequestMemory, too_large};
@@ -41,7 +40,7 @@ use tokio::{
 };
 
 use crate::{
-    ServerLimits, Services,
+    LOGIN_TIMEOUT, ServerLimits, Services,
     commands::Refusal,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
@@ -51,7 +50,6 @@ use crate::{
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 /// How long a client has to log in, if it needs to. Waiting because of wrong passwords doesn't count.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The connection is closed after this many wrong passwords.
 const MAX_WRONG_PASSWORDS: u32 = 3;
 /// If points take more memory than this, they are read on a thread where that doesn't hold up other connections.
@@ -149,15 +147,26 @@ pub fn read_everything(text: &str) {
 /// Refuses a connection because there are too many.
 pub async fn reject(stream: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
     let refusal = Refusal::new("TOO_MANY_CONNECTIONS", "maximum connection limit reached");
-    let body = json::write_error(&refusal, None, None);
-    let length = body.len();
-    let answer = format!(
-        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\
-         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
-    );
+    let answer = last_answer("503 Service Unavailable\r\nRetry-After: 1", &refusal);
     stream.write_all(answer.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
+}
+
+/// Returns the answer to a client that doesn't encrypt its connection although it has to.
+#[cfg(feature = "tls")]
+pub fn refuse_unencrypted(refusal: &Refusal) -> String {
+    last_answer("400 Bad Request", refusal)
+}
+
+/// Returns a whole answer, for a connection that ends with it.
+fn last_answer(status: &str, refusal: &Refusal) -> String {
+    let body = json::write_error(refusal, None, None);
+    let length = body.len();
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: {length}\r\n\r\n{body}"
+    )
 }
 
 /// Answers requests until the client leaves, the server shuts down, or another client needs the place.
@@ -183,7 +192,7 @@ pub async fn serve(
         limits,
         slot,
         guest: Mutex::new(services.logins.as_ref().map(|_| Guest {
-            until: Instant::now() + LOGIN_TIMEOUT,
+            until: slot.accepted() + LOGIN_TIMEOUT,
             _counted: metrics.connections_before_login.enter(),
         })),
         known: Mutex::default(),
@@ -322,6 +331,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
     (
         StatusCode::BAD_REQUEST,
         &[
+            "TLS_NEEDED",
             "WRONG_ARITY",
             "INVALID_ARGUMENT",
             "INVALID_METRIC",
@@ -758,10 +768,10 @@ mod tests {
     };
 
     use super::{STATUSES, status};
-    use crate::{HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
+    use crate::{Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
 
     /// Documented codes that mean that something is wrong in the server.
-    const PROBLEMS: [&str; 3] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED"];
+    const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
 
     #[test]
     fn every_documented_code_has_a_status() {
@@ -800,6 +810,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let http = HttpAddress {
                 listener,
+                certificate: None,
                 max_body_bytes: 4 * 1024 * 1024,
                 allow_any_host: false,
             };
@@ -808,9 +819,13 @@ mod tests {
                 ..ServerLimits::default()
             };
             let monitor = Arc::new(Monitor::default());
+            let addresses = Addresses {
+                plain: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
+                http: Some(http),
+                ..Addresses::default()
+            };
             tokio::spawn(serve(
-                TcpListener::bind("127.0.0.1:0").await.unwrap(),
-                Some(http),
+                addresses,
                 Arc::clone(&engine),
                 limits,
                 None,

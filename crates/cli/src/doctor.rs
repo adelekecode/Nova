@@ -1,5 +1,7 @@
 //! The `DOCTOR` command, which checks the connection.
 
+use std::io::ErrorKind;
+
 use crate::{
     connection::{Access, Client, SendError, connection_hint},
     output::{Format, OutputMode, colorize, format_response, printable},
@@ -20,8 +22,11 @@ pub async fn run_doctor(access: Access, output: OutputMode) -> bool {
         Err(SendError::Connect { source, .. }) => {
             let detail = format!("{address} ({source})");
             print_line(output, Status::Fail, "tcp connect", &detail);
-            println!();
-            println!("{}", connection_hint(&address));
+            // Otherwise, there is a server, but it isn't the right one, or doesn't encrypt anything.
+            if source.kind() != ErrorKind::InvalidData {
+                println!();
+                println!("{}", connection_hint(&address));
+            }
             false
         }
         Err(error) => {
@@ -63,6 +68,15 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
     };
     if let Some((status, detail)) = login {
         print_line(output, status, "login", &detail);
+    }
+
+    if client.access().encryption.is_some() {
+        print_line(
+            output,
+            Status::Ok,
+            "encryption",
+            "the connection is encrypted",
+        );
     }
 
     let mut healthy = true;

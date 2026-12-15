@@ -135,8 +135,9 @@ machine 127.0.0.1 login default password <password>
 curl --netrc-file nova-netrc http://127.0.0.1:7424/v1/query --data-binary 'cpu.usage -1h now'
 ```
 
-**Requests aren't encrypted.** Others on the network can read the password and the data. Use a network that you trust, an
-encrypted tunnel, or a proxy such as Caddy on the same machine that encrypts connections.
+**Requests aren't encrypted unless you turn that on.** Others on the network could read the password and the data. With a
+[certificate](OPERATIONS.md#encryption) and `http_tls = true`, every request has to use `https://`. A proxy such as Caddy on
+the same machine can do that too.
 
 A connection can be used for many requests. One without a login is closed after 10 seconds, or after three wrong
 passwords.
