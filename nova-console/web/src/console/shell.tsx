@@ -37,6 +37,7 @@ export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["", "Overview", "overview"],
   ["explore", "Explore", "explore"],
   ["dashboards", "Dashboards", "dashboards"],
+  ["alerts", "Alerts", "bell"],
   ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],

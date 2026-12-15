@@ -1,3 +1,4 @@
+import { AlertsPage } from "../console/alerts.tsx";
 import { Navigate, Route, Routes } from "react-router";
 import { Databases } from "../console/databases.tsx";
 import { AccountPage } from "../console/account.tsx";
@@ -30,6 +31,7 @@ export default function Console() {
           <Route index element={<Overview />} />
           <Route path="explore" element={<Explore />} />
           <Route path="dashboards/:dashboard?" element={<DashboardsPage />} />
+          <Route path="alerts" element={<AlertsPage />} />
           <Route path="data" element={<DataPage />} />
           <Route path="query" element={<QueryPage />} />
           <Route path="import" element={<ImportPage />} />

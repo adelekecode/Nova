@@ -39,6 +39,8 @@ pub struct Limits {
     pub saved_queries: usize,
     pub dashboards: usize,
     pub charts: usize,
+    /// Alert rules of an account, in all its databases together.
+    pub alerts: usize,
 }
 
 /// What somebody pays for. Pro is given by a subscription that has access, and Free otherwise.
@@ -82,6 +84,7 @@ pub const FREE: Limits = Limits {
     saved_queries: 50,
     dashboards: 10,
     charts: 12,
+    alerts: 3,
 };
 
 /// For $4.80 a month. Generous where it costs little (time, series, requests), and careful with memory and the
@@ -106,6 +109,7 @@ pub const PRO: Limits = Limits {
     saved_queries: 200,
     dashboards: 25,
     charts: 24,
+    alerts: 25,
 };
 
 /// Allows a number of requests per second, and twice as many at once after a pause.
@@ -173,6 +177,7 @@ mod tests {
             pro.query_ms >= free.query_ms && pro.assistant_questions >= free.assistant_questions
         );
         assert!(pro.dashboards >= free.dashboards && pro.charts >= free.charts);
+        assert!(pro.alerts >= free.alerts);
         assert_eq!(MOST, Plan::Pro.limits());
     }
 

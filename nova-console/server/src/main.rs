@@ -1,11 +1,13 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
 mod account;
+mod alerts;
 mod assistant;
 mod auth;
 mod backup;
 mod billing;
 mod cache;
+mod channels;
 mod claude;
 mod command;
 mod config;
@@ -128,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(start_databases(Arc::clone(&app)));
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
+    tokio::spawn(alerts::keep(Arc::clone(&app)));
     tokio::spawn(usage::record(Arc::clone(&instances)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
@@ -227,6 +230,18 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/databases/{id}/overview", get(overview::show))
         .route("/account/deletion", post(account::ask))
+        .route("/channels", get(channels::list).post(channels::create))
+        .route("/channels/{channel}", delete(channels::delete))
+        .route("/channels/{channel}/test", post(channels::test))
+        .route(
+            "/databases/{id}/alerts",
+            get(alerts::list).post(alerts::create),
+        )
+        .route("/databases/{id}/alerts/preview", post(alerts::preview))
+        .route(
+            "/databases/{id}/alerts/{alert}",
+            put(alerts::change).delete(alerts::delete),
+        )
         .route("/billing", get(billing::show))
         .route("/billing/checkout", post(billing::checkout))
         .route("/billing/portal", post(billing::portal))

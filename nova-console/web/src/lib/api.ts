@@ -117,6 +117,7 @@ export type Limits = {
   saved_queries: number;
   dashboards: number;
   charts: number;
+  alerts: number;
 };
 export type User = {
   id: string;
@@ -162,6 +163,31 @@ export type Database = {
 };
 export type Metric = { name: string; series: number; course: Point[] | null };
 export type Label = { name: string; values: string[]; has_more: boolean };
+export type AlertHow = "avg" | "min" | "max" | "sum" | "count" | "rate" | "last";
+export type AlertCondition = "above" | "below" | "missing";
+export type AlertRule = {
+  name: string;
+  selector: string;
+  function: AlertHow;
+  window_ms: number;
+  condition: AlertCondition;
+  threshold: number;
+  for_ms: number;
+  channel_ids: string[];
+  is_enabled: boolean;
+};
+/** A series whose condition holds. For a missing series, the value is how long it has been silent, in ms. */
+export type AlertState = { series: string; is_firing: boolean; since: number; value: number | null };
+export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
+export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
+export type Alerts = { alerts: Alert[]; events: AlertEvent[] };
+export type AlertPreview = {
+  series: number;
+  breached: number;
+  readings: { series: string; value: number; is_breached: boolean }[];
+  sentence: string;
+};
+export type Channel = { id: string; kind: "discord" | "slack" | "webhook"; name: string; where: string; secret: string | null };
 export type Key = {
   id: string;
   name: string;
