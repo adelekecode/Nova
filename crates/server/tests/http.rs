@@ -549,10 +549,18 @@ async fn users_can_only_do_what_they_have_the_right_to() {
                 assert_eq!(answer.code(), "NOPERM");
             }
         }
+        for (login, status) in [(writer, 204), (reader, 403), (admin, 403)] {
+            let answer = prometheus::send_one(&mut client, login).await;
+            assert_eq!(answer.status, status, "Prometheus: {answer:?}");
+            // Prometheus gets plain text.
+            if status == 403 {
+                assert!(answer.body.starts_with("NOPERM: "), "{answer:?}");
+            }
+        }
         // There is no `default`.
         assert_eq!(client.post("/v1/query", "", "cpu 0 5").await.status, 401);
     }
-    assert_eq!(server.points(), 1);
+    assert_eq!(server.points(), 2);
 }
 
 #[tokio::test]
