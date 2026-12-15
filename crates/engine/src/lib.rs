@@ -73,7 +73,7 @@ const LOCK_FILE_NAME: &str = "nova.lock";
 const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 /// Series that a search by labels takes at once while it holds a lock.
 const SERIES_PER_LOCK: usize = 1024;
-/// Points in memory always take up to this much before they are moved to disk, so that segments aren't tiny.
+/// Points in memory that [`Engine::seal_now`] moves to disk take at least this much, so that segments aren't tiny.
 pub const LEAST_MEMORY_TARGET: usize = 1024 * 1024;
 /// A replay looks whether it has to make room each time that it has read this many points.
 const REPLAY_CHECK_POINTS: usize = 1024;
@@ -874,14 +874,6 @@ impl Engine {
     ) -> Result<RangeRead, EngineError> {
         // Comparing the series with selectors can take long, so only new ones are left for later.
         self.start_range_after(&self.shared.deletions(), series, start, end)
-    }
-
-    /// Moves points to disk sooner while memory is short on the machine: once those that arrived last take `bytes`,
-    /// but at least [`LEAST_MEMORY_TARGET`]. `None` moves them at the usual size again. This changes neither the log
-    /// nor what a confirmed write means.
-    pub fn set_memory_target(&self, bytes: Option<usize>) {
-        let bytes = bytes.map_or(usize::MAX, |bytes| bytes.max(LEAST_MEMORY_TARGET));
-        self.shared.write_memory().set_point_target(bytes);
     }
 
     /// Moves the points that arrived last to disk now, if they take at least [`LEAST_MEMORY_TARGET`]. Writes go on in
@@ -1885,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn points_move_to_disk_sooner_while_memory_is_short() {
+    fn points_move_to_disk_at_once_while_memory_is_short() {
         let directory = tempdir().unwrap();
         let engine = Engine::open(directory.path()).unwrap();
         let write = |name: &str, count: i64| {
@@ -1905,15 +1897,12 @@ mod tests {
         let before = active();
         assert!(before > super::LEAST_MEMORY_TARGET, "{before}");
 
-        // Now and with the next write.
         engine.seal_now();
         assert_eq!(active(), 0);
-        engine.set_memory_target(Some(1));
-        write("cpu", 100_000).unwrap();
-        assert!(active() < before, "{}", active());
-        engine.set_memory_target(None);
-        write("cpu", 100_000).unwrap();
-        assert!(active() >= before);
+        // Not while there is too little to be worth a segment.
+        write("cpu", 500).unwrap();
+        engine.seal_now();
+        assert!(active() > 0);
 
         // Writes to existing series go on, but none create a series.
         engine.refuse_new_series(true);

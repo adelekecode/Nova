@@ -48,9 +48,9 @@ impl Pressure {
         self.level.load(Relaxed)
     }
 
-    /// What one query may use: half at level 1, and a quarter from level 2 on.
+    /// What one query may use: half at level 2, and a quarter at level 3. Queries give up memory first.
     pub fn query_limits(&self, limits: Limits) -> Limits {
-        let shift = self.level().min(2);
+        let shift = query_steps(self.level());
         Limits {
             max_memory_bytes: (limits.max_memory_bytes >> shift).max(1),
             ..limits
@@ -284,7 +284,7 @@ pub async fn watch(parts: Parts) {
         if level >= CRITICAL && repeated.is_none_or(|last| now.duration_since(last) >= REPEAT) {
             repeated = Some(now);
             parts.engine.seal_now();
-            parts.queries.stop_oldest();
+            parts.queries.stop_largest();
         } else if level < CRITICAL {
             repeated = None;
         }
@@ -292,16 +292,21 @@ pub async fn watch(parts: Parts) {
     }
 }
 
-/// Changes the limits for a level. Those of the start are those of level 0.
+/// How many times queries are halved at a level, in what each can use and in how many run at once.
+const fn query_steps(level: u8) -> u8 {
+    match level {
+        0 | 1 => 0,
+        2 => 1,
+        _ => 2,
+    }
+}
+
+/// Changes the limits for a level. Those of the start are those of level 0. Queries give up memory first, and writes
+/// keep their share: points move to disk as usual.
 fn apply(parts: &Parts, level: u8) {
-    let memory = parts.engine.limits().memory;
-    // Points move to disk sooner. Without pressure, they do once a segment is full.
-    let base = memory.segment_bytes.min(memory.total_bytes / 8);
-    let target = (level > 0).then(|| base >> level);
-    parts.engine.set_memory_target(target);
     parts.engine.refuse_new_series(level >= 2);
     parts.unsent.set_share(level.min(2));
-    parts.queries.set_concurrency(level.min(2));
+    parts.queries.set_concurrency(query_steps(level));
 }
 
 #[cfg(test)]
@@ -376,8 +381,8 @@ mod tests {
             (memory >> 20, pressure.max_request_bytes(256 << 10) >> 10)
         };
         assert_eq!(at(0), (256, 256));
-        assert_eq!(at(1), (128, 256));
-        assert_eq!(at(2), (64, 64));
+        assert_eq!(at(1), (256, 256));
+        assert_eq!(at(2), (128, 64));
         assert_eq!(at(3), (64, 64));
     }
 

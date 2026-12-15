@@ -188,13 +188,22 @@ impl Queries {
         }
     }
 
-    /// Stops the query that runs longest, which answers with `MEMORY_LIMIT`.
-    pub fn stop_oldest(&self) {
+    /// Stops the query that holds the most memory, or the one that runs longest of those that hold the most. It
+    /// answers with `MEMORY_LIMIT`.
+    pub fn stop_largest(&self) {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(query) = running
+        let candidates = running
             .iter()
-            .find(|query| !query.stopped.load(Ordering::Relaxed))
-        {
+            .filter(|query| !query.stopped.load(Ordering::Relaxed));
+        let largest = candidates.fold(None, |largest: Option<&Running>, query| match largest {
+            Some(other)
+                if other.cancellation.memory_bytes() >= query.cancellation.memory_bytes() =>
+            {
+                Some(other)
+            }
+            _ => Some(query),
+        });
+        if let Some(query) = largest {
             query.stopped.store(true, Ordering::Relaxed);
             query.cancellation.cancel();
         }
@@ -494,7 +503,7 @@ mod tests {
 
     use nova_engine::{Engine, EngineLimits, MemoryLimits, PreparedWrite};
     use nova_protocol::{Command, QueryCommand, parse};
-    use nova_query::{Limits, QueryResult};
+    use nova_query::{Cancellation, Limits, QueryResult};
     use nova_types::{Point, SeriesKey};
     use tempfile::{TempDir, tempdir};
     use tokio::{
@@ -504,7 +513,9 @@ mod tests {
 
     use std::sync::Barrier;
 
-    use super::{Answer, NO_ROOM, Queries, QueryRunner, STOPPED, SharedEngine, Unsent, validate};
+    use super::{
+        Answer, NO_ROOM, Queries, QueryRunner, Running, STOPPED, SharedEngine, Unsent, validate,
+    };
 
     fn command(text: &str) -> QueryCommand {
         match parse(text).unwrap() {
@@ -666,7 +677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_query_that_runs_longest_can_be_stopped() {
+    async fn the_largest_query_can_be_stopped() {
         let (_directory, engine) = with_points(1000);
         let queries = Queries::new(engine, 2, Limits::default(), Arc::default());
         let (started, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
@@ -684,11 +695,45 @@ mod tests {
             })
         };
         task::spawn_blocking(move || started.wait()).await.unwrap();
-        queries.stop_oldest();
+        queries.stop_largest();
         release.wait();
         let refusal = running.await.unwrap().unwrap_err();
         assert_eq!((refusal.code, &*refusal.message), ("MEMORY_LIMIT", STOPPED));
         assert!(queries.running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_query_that_holds_the_most_is_stopped_first() {
+        let (_directory, engine) = with_points(1000);
+        let queries = Queries::new(Arc::clone(&engine), 4, Limits::default(), Arc::default());
+        // Each holds its result at the end, so the one with more points holds more.
+        let ran = |end: i64| {
+            let runner = QueryRunner {
+                engine: Arc::clone(&engine),
+                limits: Limits::default(),
+                cancellation: Cancellation::new(),
+                monitor: Arc::default(),
+            };
+            let query = validate(command(&format!("QUERY cpu 0 {end}"))).unwrap();
+            runner.query(&query).unwrap();
+            runner.cancellation
+        };
+        let (small, large, smaller) = (ran(9), ran(999), ran(0));
+        assert!(large.memory_bytes() > small.memory_bytes());
+        for (id, cancellation) in [&small, &large, &smaller].into_iter().enumerate() {
+            queries.running.lock().unwrap().push(Running {
+                id: id as u64,
+                cancellation: cancellation.clone(),
+                stopped: Arc::default(),
+            });
+        }
+        queries.stop_largest();
+        let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
+        assert_eq!(cancelled, [false, true, false]);
+        // The next one is the largest of those that aren't stopped yet.
+        queries.stop_largest();
+        let cancelled = [&small, &large, &smaller].map(Cancellation::is_cancelled);
+        assert_eq!(cancelled, [true, true, false]);
     }
 
     #[tokio::test]

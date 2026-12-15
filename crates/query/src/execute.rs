@@ -79,7 +79,7 @@ impl<'a> Execution<'a> {
     }
 
     /// Gives back memory that was accounted for with [`Execution::hold_memory`], and no more than that.
-    pub const fn release_memory(&mut self, bytes: u64) {
+    pub fn release_memory(&mut self, bytes: u64) {
         self.budget.release_memory(bytes);
     }
 

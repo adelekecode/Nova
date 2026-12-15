@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -59,9 +59,15 @@ impl Clock for SystemClock {
     }
 }
 
-/// Stops a running query from another thread. Clones control the same query.
+/// Stops a running query from another thread, and says how much memory it holds. Clones control the same query.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    cancelled: AtomicBool,
+    memory_bytes: AtomicU64,
+}
 
 impl Cancellation {
     /// Creates a cancellation that has not been requested yet.
@@ -72,13 +78,19 @@ impl Cancellation {
 
     /// Asks the query to stop. This cannot be undone.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.cancelled.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether the query was asked to stop.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Returns the memory that the query holds now, as it counts it toward `max_memory_bytes`.
+    #[must_use]
+    pub fn memory_bytes(&self) -> u64 {
+        self.0.memory_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -170,11 +182,21 @@ impl<'a> Budget<'a> {
         }
         self.memory_bytes = total;
         self.explain.peak_memory_bytes = self.explain.peak_memory_bytes.max(total);
+        self.show_memory();
         Ok(())
     }
 
     /// Gives back memory taken with [`Budget::hold_memory`].
-    pub const fn release_memory(&mut self, bytes: u64) {
+    pub fn release_memory(&mut self, bytes: u64) {
         self.memory_bytes -= bytes;
+        self.show_memory();
+    }
+
+    /// Lets others see through the cancellation how much the query holds.
+    fn show_memory(&self) {
+        self.cancellation
+            .0
+            .memory_bytes
+            .store(self.memory_bytes, Ordering::Relaxed);
     }
 }

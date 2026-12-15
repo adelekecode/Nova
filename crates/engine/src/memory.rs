@@ -67,8 +67,6 @@ pub struct Memory {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
     disk_index_bytes: usize,
-    /// The newest segment is sealed once its points take this many bytes, if that is less than usual.
-    point_target: usize,
     /// Set while memory is short on the machine, so that no series are created.
     refuses_series: bool,
     /// What the descriptions of series take. They are kept elsewhere.
@@ -149,7 +147,6 @@ impl Memory {
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
-            point_target: usize::MAX,
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
@@ -395,19 +392,13 @@ impl Memory {
 
     /// Returns whether the active segment should be sealed.
     pub fn is_full(&self) -> bool {
-        let bytes = self.limits.segment_bytes.min(self.point_target);
         self.active.points >= self.limits.segment_points.max(1)
-            || (self.active.points > 0 && self.active.bytes() >= bytes)
+            || (self.active.points > 0 && self.active.bytes() >= self.limits.segment_bytes)
     }
 
     /// Returns what the points of the newest segment take.
     pub fn active_bytes(&self) -> usize {
         self.active.bytes()
-    }
-
-    /// Seals the newest segment once its points take this many bytes, if that is less than usual.
-    pub const fn set_point_target(&mut self, bytes: usize) {
-        self.point_target = bytes;
     }
 
     /// Refuses to create series, or allows it again.
