@@ -158,7 +158,7 @@ impl WriteQueue {
         let max_units = max_units(engine.limits().memory.total_bytes);
         let max_writes = match engine.durability() {
             Durability::Always => 1,
-            Durability::Group | Durability::Unsafe => usize::MAX,
+            Durability::Group | Durability::Fast => usize::MAX,
         };
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
@@ -388,7 +388,7 @@ pub struct Commit(oneshot::Receiver<Result<(), CommitError>>);
 
 #[cfg(any(feature = "http", test))]
 impl Commit {
-    /// Waits until the write is visible, and durable unless the mode is [`Durability::Unsafe`].
+    /// Waits until the write is visible, and durable unless the mode is [`Durability::Fast`].
     pub async fn wait(self) -> Result<(), CommitError> {
         self.0.await.map_err(|_| CommitError::Stopped)?
     }

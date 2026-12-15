@@ -56,7 +56,7 @@ impl Server {
     async fn start_with(settings: Settings) -> Self {
         let directory = tempdir().unwrap();
         let mut options = settings.engine;
-        options.durability = Durability::Unsafe;
+        options.durability = Durability::Fast;
         let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
         let nova = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

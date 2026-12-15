@@ -367,7 +367,7 @@ impl Random {
 struct Progress {
     confirmed: usize,
     started: usize,
-    /// Steps that were confirmed before the log was last synchronized. With [`Durability::Unsafe`], only these must be
+    /// Steps that were confirmed before the log was last synchronized. With [`Durability::Fast`], only these must be
     /// kept.
     durable: usize,
 }
@@ -926,7 +926,7 @@ impl Test {
         }
         let mut disk = disk.lock();
         disk.progress.confirmed = number + 1;
-        if self.options.durability != Durability::Unsafe {
+        if self.options.durability != Durability::Fast {
             disk.progress.durable = number + 1;
         }
     }
@@ -975,11 +975,11 @@ impl Test {
     }
 
     /// Returns whether some changes after the last synchronization of the log are there, and others not. With
-    /// [`Durability::Unsafe`], writes can be lost while changes to other files that came later are kept. The writes that
+    /// [`Durability::Fast`], writes can be lost while changes to other files that came later are kept. The writes that
     /// are kept must still be the first ones, without a gap.
     fn is_mix(&self, durable: usize, started: usize, seen: &Seen) -> bool {
         let later = &self.steps[durable..started];
-        if self.options.durability != Durability::Unsafe || later.len() > 10 {
+        if self.options.durability != Durability::Fast || later.len() > 10 {
             return false;
         }
         (0_u32..1 << later.len()).any(|kept| {
@@ -1273,7 +1273,7 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
 #[test]
 fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept() {
     let mut problems = BTreeMap::new();
-    for durability in [Durability::Group, Durability::Unsafe] {
+    for durability in [Durability::Group, Durability::Fast] {
         for (problem, count) in lose_pages(durability) {
             problems.insert(format!("{durability}: {problem}"), count);
         }

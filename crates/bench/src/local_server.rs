@@ -29,10 +29,10 @@ const SERVE_COMMAND: &str = "serve";
 /// How to run a temporary server.
 #[derive(Args, Clone, Copy, Debug)]
 pub struct ServerSettings {
-    /// When the temporary server acknowledges writes: always, group, or unsafe.
-    #[arg(long, default_value_t)]
+    /// When the temporary server acknowledges writes: always, group, or fast, as the server does by default.
+    #[arg(long, default_value_t = Durability::Fast)]
     pub durability: Durability,
-    /// How long writes can stay unsynchronized if the durability is unsafe, in milliseconds.
+    /// How long writes can stay unsynchronized if the durability is fast, in milliseconds.
     #[arg(long, default_value_t = 1000, value_parser = value_parser!(u64).range(1..))]
     pub max_unsynced_ms: u64,
     /// Experimental: run this many independent databases in the temporary server, each with its own

@@ -70,7 +70,9 @@ fn names_can_be_parsed() {
     for durability in Durability::ALL {
         assert_eq!(durability.to_string().parse(), Ok(durability));
     }
-    assert!("Unsafe".parse::<Durability>().is_err());
+    // The old name of fast still works.
+    assert_eq!("unsafe".parse(), Ok(Durability::Fast));
+    assert!("Fast".parse::<Durability>().is_err());
     assert_eq!(Durability::default(), Durability::Group);
 }
 
@@ -99,7 +101,7 @@ fn each_mode_synchronizes_as_often_as_it_promises() {
     for (durability, appends, unsynced) in [
         (Durability::Always, 3, false),
         (Durability::Group, 1, false),
-        (Durability::Unsafe, 1, true),
+        (Durability::Fast, 1, true),
     ] {
         let directory = tempdir().unwrap();
         let options = options(durability, 100, NEVER);
@@ -171,7 +173,7 @@ fn a_commit_counts_the_series_that_each_write_creates() {
 #[test]
 fn writes_become_durable_soon_without_more_writes() {
     let directory = tempdir().unwrap();
-    let options = options(Durability::Unsafe, 100, Duration::from_millis(400));
+    let options = options(Durability::Fast, 100, Duration::from_millis(400));
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let syncs = || engine.metrics().log_sync_seconds.count();
     for time in 0..2 {
@@ -207,7 +209,7 @@ fn writes_wait_for_a_slow_disk_instead_of_breaking_the_promise() {
         }
         Ok(())
     });
-    let options = options(Durability::Unsafe, 100, LIMIT);
+    let options = options(Durability::Fast, 100, LIMIT);
     let engine = Engine::open_with_hook(directory.path(), options, slow).unwrap();
     // Dropped before the engine, which waits for the hook. A failure here would hang otherwise.
     let release = release;
@@ -248,7 +250,7 @@ fn a_failed_synchronization_stops_writes_and_stores_the_points_again() {
         } else {
             NEVER
         };
-        let options = options(Durability::Unsafe, 100, max_unsynced);
+        let options = options(Durability::Fast, 100, max_unsynced);
         let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
         let log = engine.wal_path();
 
@@ -292,7 +294,7 @@ fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
         counted.fetch_add(usize::from(stage == Stage::LogSync), SeqCst);
         Ok(())
     });
-    let options = options(Durability::Unsafe, 100, NEVER);
+    let options = options(Durability::Fast, 100, NEVER);
     let engine = Engine::open_with_hook(directory.path(), options, count).unwrap();
     write(&engine, 0).unwrap();
     assert_eq!(syncs.load(SeqCst), 0);
@@ -373,7 +375,7 @@ fn losing_power_at_any_stage_loses_only_the_last_writes() {
         }
         Ok(())
     });
-    let options = options(Durability::Unsafe, 4, NEVER);
+    let options = options(Durability::Fast, 4, NEVER);
     let engine = Engine::open_with_hook(directory.path(), options, capture).unwrap();
     for time in 0..WRITES {
         write(&engine, time).unwrap();
@@ -443,7 +445,7 @@ fn a_log_also_ends_once_it_is_large() {
 #[test]
 fn nothing_stays_in_danger_while_writes_wait_for_memory() {
     let directory = tempdir().unwrap();
-    let mut options = options(Durability::Unsafe, 100, NEVER);
+    let mut options = options(Durability::Fast, 100, NEVER);
     options.limits.memory.total_bytes = 64 * 1024;
     options.limits.memory.segment_bytes = 8 * 1024;
     let fail = hook(|stage| match stage {
@@ -472,7 +474,7 @@ fn a_late_failure_does_not_affect_the_next_log() {
         }
         Ok(())
     });
-    let options = options(Durability::Unsafe, 2, Duration::from_millis(500));
+    let options = options(Durability::Fast, 2, Duration::from_millis(500));
     let engine = Engine::open_with_hook(directory.path(), options, late).unwrap();
     // Dropped before the engine, which waits for the hook. A failure here would hang otherwise.
     let release = release;
@@ -511,7 +513,7 @@ fn a_late_failure_replaces_the_log_and_is_forgotten() {
         }
         Ok(())
     });
-    let options = options(Durability::Unsafe, 100, Duration::from_millis(50));
+    let options = options(Durability::Fast, 100, Duration::from_millis(50));
     let engine = Engine::open_with_hook(directory.path(), options, late).unwrap();
     let release = release;
     let log = engine.wal_path();
@@ -542,7 +544,7 @@ fn len(path: &Path) -> u64 {
 
 #[test]
 fn each_mode_notes_soon_how_far_the_log_was_synchronized() {
-    for durability in [Durability::Always, Durability::Group, Durability::Unsafe] {
+    for durability in [Durability::Always, Durability::Group, Durability::Fast] {
         let directory = tempdir().unwrap();
         let options = options(durability, 100, Duration::from_millis(20));
         let engine = Engine::open_with_options(directory.path(), options).unwrap();
@@ -572,7 +574,7 @@ fn each_mode_notes_soon_how_far_the_log_was_synchronized() {
 #[test]
 fn closing_and_opening_note_that_everything_is_durable() {
     let directory = tempdir().unwrap();
-    let options = options(Durability::Unsafe, 100, NEVER);
+    let options = options(Durability::Fast, 100, NEVER);
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let path = engine.wal_path();
     write(&engine, 1).unwrap();
@@ -605,7 +607,7 @@ fn closing_and_opening_note_that_everything_is_durable() {
 #[test]
 fn a_replaced_log_says_that_it_is_complete() {
     let directory = tempdir().unwrap();
-    let options = options(Durability::Unsafe, 100, NEVER);
+    let options = options(Durability::Fast, 100, NEVER);
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let first = engine.wal_path();
     write(&engine, 1).unwrap();
@@ -628,7 +630,7 @@ fn no_marks_follow_a_failed_synchronization() {
         Stage::LogSync if failing.load(SeqCst) => Err(Error::other("injected failure")),
         _ => Ok(()),
     });
-    let options = options(Durability::Unsafe, 100, Duration::from_millis(20));
+    let options = options(Durability::Fast, 100, Duration::from_millis(20));
     let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
     let path = engine.wal_path();
     fail.store(true, SeqCst);

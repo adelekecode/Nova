@@ -25,7 +25,7 @@ const SETTINGS: [(&str, &str, &str, Change); 29] = [
     ("password_file", "/a", "/b", |config| config.password_file = Some("/b".into())),
     ("allow_without_password", "false", "true", |config| config.allow_without_password = true),
     ("no_banner", "false", "true", |config| config.no_banner = true),
-    ("durability", "always", "unsafe", |config| config.engine.durability = Durability::Unsafe),
+    ("durability", "always", "fast", |config| config.engine.durability = Durability::Fast),
     ("max_unsynced_ms", "1", "2", |config| config.engine.max_unsynced = millis(2)),
     ("retention", "1d", "2s", |config| config.engine.retention = Retention::from_millis(2_000)),
     ("expiry_delay_ms", "1", "2", |config| config.engine.expiry_delay = millis(2)),
@@ -154,7 +154,7 @@ fn defaults_stay_the_same() {
                     segment_bytes: 67_108_864,
                 },
             },
-            durability: Durability::Group,
+            durability: Durability::Fast,
             max_unsynced: millis(1_000),
             retention: Retention::FOREVER,
             expiry_delay: millis(600_000),
@@ -426,7 +426,7 @@ no_banner in line 2 of nova.toml must be true or false
 listen in line 3 of nova.toml must be a host and a port, such as 127.0.0.1:7422
 \"max_conections\" in line 5 of nova.toml is not a setting. Did you mean max_connections?
 NOVA_DATA_DIR must be a path
-NOVA_DURABILITY must be always, group, or unsafe
+NOVA_DURABILITY must be always, group, or fast
 NOVA_MAX_SERIES must be a whole number of at least 1
 --retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y
 --max-memory-bytes must be a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB
@@ -677,4 +677,37 @@ fn a_config_file_names_the_password_file_but_holds_no_password() {
         assert!(error.contains("password_file"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
     }
+}
+
+#[test]
+fn the_old_name_of_fast_still_works_with_a_warning() {
+    let (config, warnings) = load_all(None, &[], &[]).unwrap();
+    assert_eq!(
+        (config.engine.durability, warnings.len()),
+        (Durability::Fast, 0)
+    );
+    for (variables, options, origin) in [
+        (
+            &[("NOVA_DURABILITY", "unsafe")][..],
+            &[][..],
+            "NOVA_DURABILITY",
+        ),
+        (&[], &["--durability", "unsafe"][..], "--durability"),
+    ] {
+        let (config, warnings) = load_all(None, variables, options).unwrap();
+        assert_eq!(config.engine.durability, Durability::Fast);
+        let expected = format!(
+            "{origin} is \"unsafe\", the old name of \"fast\", which means the same. Write \"fast\" instead"
+        );
+        assert_eq!(warnings, [expected]);
+    }
+    let (config, warnings) = load_all(Some("durability = \"unsafe\""), &[], &[]).unwrap();
+    assert_eq!(config.engine.durability, Durability::Fast);
+    assert!(
+        warnings[0].contains("the old name of \"fast\""),
+        "{warnings:?}"
+    );
+    // Group and always stay as they were.
+    let config = load(None, &[("NOVA_DURABILITY", "group")], &[]).unwrap();
+    assert_eq!(config.engine.durability, Durability::Group);
 }

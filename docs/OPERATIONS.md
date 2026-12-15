@@ -74,18 +74,19 @@ The modes differ in what happens when the machine loses power:
 | Mode | Confirmed | After losing power |
 | --- | --- | --- |
 | `always` | after a disk sync for each write | Nothing is lost |
-| `group` (default) | after a disk sync that waiting writes share | Nothing is lost |
-| `unsafe` | before the disk sync | The last writes are lost |
+| `group` | after a disk sync that waiting writes share | Nothing is lost |
+| `fast` (default) | before the disk sync, as Redis does | The writes of the last moments are lost |
 
-With `unsafe`, confirmed writes that can be lost were all made within one second, or the period that
-`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. Only use it for data that you
-can afford to lose.
+With `fast`, confirmed writes that can be lost were all made within one second, or the period that
+`--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. If only Nova ends, nothing is lost. Use
+`group` for data where even the last second matters. `unsafe`, the old name of `fast`, still works, with a warning in
+the log.
 
 In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).
 
 How fast writes are depends on how long the disk takes for a sync, so measure it on yours. On an Apple M4 laptop, where
 that is 4 to 5 ms, one client that waits for each answer stores about 220 points per second with `group` and 34,000 with
-`unsafe`. With 64 clients, it is 7,800 and 167,000
+`fast`. With 64 clients, it is 7,800 and 167,000
 ([results](../benchmarks/results/2026-12-13-durability-modes/README.md)). Sending points in batches helps in every
 mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 
@@ -605,8 +606,8 @@ the directory, or write `./~/` to use it.
 | `http_tls` | `false` | true or false | Only accept encrypted connections on the address in http_listen, with the same certificate |
 | `status_tls` | `false` | true or false | Only accept encrypted connections on the address in status_listen, with the same certificate |
 | `status_allow_without_password` | `false` | true or false | Let everyone who can connect to the address in status_listen read /metrics and /status, although there is a password |
-| `durability` | `group` | always, group, or unsafe | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group, the default), or before (unsafe). With unsafe, losing power loses acknowledged writes |
-| `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is unsafe, in milliseconds |
+| `durability` | `fast` | always, group, or fast | When writes are acknowledged: after a disk synchronization each (always), after one that they share (group), or before (fast, the default). With fast, losing power loses the acknowledged writes of the last moments, as with Redis; if only Nova ends, none are lost |
+| `max_unsynced_ms` | `1000` | a whole number of at least 1 | How far back the writes can go that are lost with the power if the durability is fast, in milliseconds |
 | `retention` | `forever` | forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y | How long points are kept, counted from their timestamps, such as 12h, 30d, or 1y. The units are ms, s, m, h, d, w, and y. The default is forever. The command RETENTION sets other limits for some series |
 | `expiry_delay_ms` | `600000` | a whole number | Expired points are never returned, but only deleted once the clock and the limits haven't been changed for this long, in milliseconds. Until then, a mistake can be undone |
 | `warn_free_disk_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Free bytes on the disk below which Nova warns, or 0 for no warning. The default is 5 GiB, but at most 15% of the disk |

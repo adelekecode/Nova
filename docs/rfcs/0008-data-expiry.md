@@ -194,7 +194,7 @@ seconds, while 9 of 12 million points expired in four segments of which each had
 | Nothing expires, two runs | 4,065 and 4,000 | 13 and 17 ms | 33 and 49 ms |
 | 9 million points are removed, two runs | 4,011 and 4,010 | 16 and 20 ms | 25 and 24 ms |
 
-Removing them took about a second, and the database shrank from 84 to 22 MiB. With `unsafe`, where writes don't wait
+Removing them took about a second, and the database shrank from 84 to 22 MiB. With `fast`, where writes don't wait
 for the disk, runs of the same kind differed by more than the two kinds did, so no effect could be seen.
 
 Many series that expire at once do cause a pause. The index is cleaned up in one go, and writes and reads wait for
