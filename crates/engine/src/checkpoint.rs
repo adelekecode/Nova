@@ -487,6 +487,9 @@ pub struct Checkpointer {
     was_short: bool,
     /// When to look for expired and deleted points next.
     expiry_at: Instant,
+    /// How many merged segments were given up because what their plan relied on changed. A plan for removing points
+    /// ends then, and the next one starts from what is true now.
+    given_up: u64,
     /// Segments whose index has no copy yet.
     without_index_copy: Vec<Arc<DiskSegment>>,
     /// When to try again to read segments that couldn't be read, if there are any.
@@ -545,6 +548,7 @@ impl Checkpointer {
             has_made_room: false,
             was_short: false,
             expiry_at: Instant::now(),
+            given_up: 0,
             without_index_copy,
             unusable_at,
             unusable_tries: 0,
@@ -1118,8 +1122,12 @@ impl Checkpointer {
         // One that can't be written again must not keep others from being deleted.
         let mut blocked = self.damaged.clone();
         let mut first_error = None;
-        // Until the rules or the clock change. Without limits, only deleted points are removed.
-        while plan.cutoffs().is_none() || self.is_current(plan.cutoffs()) {
+        let given_up = self.given_up;
+        // Until the rules or the clock change, or the plan is out of date. Without limits, only deleted points are
+        // removed.
+        while self.given_up == given_up
+            && (plan.cutoffs().is_none() || self.is_current(plan.cutoffs()))
+        {
             let segments = {
                 let files = self.shared.lock_files();
                 plan.set_busy(files.notes.in_round().clone());
@@ -1418,8 +1426,8 @@ impl Checkpointer {
     /// Lets the merged segment, if there is one, replace its inputs. Then removes the series from the index
     /// that have no points left.
     ///
-    /// If points were left out that may be needed now, because the rules or the clock were changed, it is
-    /// given up instead.
+    /// If points were left out that may be needed now, because the rules or the clock were changed, or because a
+    /// rollup needs them, it is given up instead. Whoever planned it has to plan again.
     fn use_merged(&mut self) -> Result<(), EngineError> {
         let Some(mut merged) = self.merged.take() else {
             return Ok(());
@@ -1429,6 +1437,8 @@ impl Checkpointer {
                 Ok(true) => merged.is_live = true,
                 Ok(false) => {
                     self.shared.lock_files().notes.start_merge(&[]);
+                    self.given_up += 1;
+                    self.expiry_at = Instant::now();
                     return Ok(());
                 }
                 Err(error) => {

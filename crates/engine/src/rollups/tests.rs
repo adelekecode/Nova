@@ -680,6 +680,19 @@ fn is_removing_cpu(engine: &Engine) -> bool {
 /// The removal is given up, and done again once the rollup has calculated its values again.
 #[test]
 fn a_deletion_during_a_removal_gives_the_removal_up() {
+    remove_with_a_deletion(false);
+}
+
+/// A removal that was given up is planned again from what is true now, so it doesn't wait for the rollup. Otherwise,
+/// the segment would be written again and again for as long as the rollup can't calculate its values.
+#[test]
+fn a_removal_that_was_given_up_is_planned_again() {
+    remove_with_a_deletion(true);
+}
+
+/// Removes an expired block of `cpu`, while a deletion arrives during the first attempt. The rollup can't calculate
+/// values again for the deletion until the next merge, or with `is_held` until the block is gone.
+fn remove_with_a_deletion(is_held: bool) {
     let directory = tempdir().unwrap();
     let setup = Setup {
         segment_points: 2 * MAX_BLOCK_POINTS,
@@ -691,9 +704,12 @@ fn a_deletion_during_a_removal_gives_the_removal_up() {
     let is_armed = Arc::new(AtomicBool::new(false));
     // While set, the rollup can't calculate values again for the deletion.
     let is_holding = Arc::new(AtomicBool::new(false));
+    // How often the segment of `cpu` was written again, after the deletion was armed.
+    let rewrites = Arc::new(AtomicUsize::new(0));
     let call = {
         let engine = Arc::clone(&engine);
         let (is_armed, is_holding) = (Arc::clone(&is_armed), Arc::clone(&is_holding));
+        let rewrites = Arc::clone(&rewrites);
         move |stage| {
             let is_rollup = std::thread::current().name() == Some("nova-rollup");
             if stage == Stage::Append && is_rollup && is_holding.load(Ordering::SeqCst) {
@@ -701,17 +717,18 @@ fn a_deletion_during_a_removal_gives_the_removal_up() {
             }
             if stage == Stage::MergeWritten {
                 // Any later merge comes after the removal that the deletion arrived in was given up.
-                is_holding.store(false, Ordering::SeqCst);
+                if !is_held {
+                    is_holding.store(false, Ordering::SeqCst);
+                }
                 let engine = engine.lock().unwrap().clone();
-                let is_due = |engine: &Arc<Engine>| {
-                    is_armed.load(Ordering::SeqCst) && is_removing_cpu(engine)
-                };
-                if let Some(engine) = engine.filter(is_due) {
-                    is_armed.store(false, Ordering::SeqCst);
-                    is_holding.store(true, Ordering::SeqCst);
-                    // The period that it cuts keeps a point, so its values have to be calculated again.
-                    let last = first + 75 * MINUTE;
-                    delete(&engine, (last, last)).unwrap();
+                if let Some(engine) = engine.filter(|engine| is_removing_cpu(engine)) {
+                    rewrites.fetch_add(1, Ordering::SeqCst);
+                    if is_armed.swap(false, Ordering::SeqCst) {
+                        is_holding.store(true, Ordering::SeqCst);
+                        // The period that it cuts keeps a point, so its values have to be calculated again.
+                        let last = first + 75 * MINUTE;
+                        delete(&engine, (last, last)).unwrap();
+                    }
                 }
             }
             Ok(())
@@ -737,6 +754,7 @@ fn a_deletion_during_a_removal_gives_the_removal_up() {
     assert_eq!(values(&opened, "cpu:1h:sum"), [(first, sum)]);
 
     // The block of the first period expires once the rollup is done with a newer point.
+    rewrites.store(0, Ordering::SeqCst);
     is_armed.store(true, Ordering::SeqCst);
     setup.clock.advance(DAY - 2 * HOUR);
     let now = setup.clock.now().wall;
@@ -754,6 +772,14 @@ fn a_deletion_during_a_removal_gives_the_removal_up() {
         !has_expired()
     });
     assert!(!is_armed.load(Ordering::SeqCst));
+    // Once given up, and once done.
+    assert_eq!(rewrites.load(Ordering::SeqCst), 2);
+    assert_eq!(is_holding.load(Ordering::SeqCst), is_held);
+    roll(&opened);
+    assert_eq!(rewrites.load(Ordering::SeqCst), 2);
+
+    // The values follow once the rollup can go on.
+    is_holding.store(false, Ordering::SeqCst);
     roll(&opened);
     assert_eq!(
         values(&opened, "cpu:1h:sum"),
