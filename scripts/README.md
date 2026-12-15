@@ -52,6 +52,22 @@ python3 scripts/compare_benches.py origin/dev origin/faster-aggregation --filter
 Numbers from a laptop settle nothing: [the dedicated Linux server](../benchmarks/README.md) does. `read_path` times each
 stage of reading a block, and whole queries; options after `--` go to Criterion, such as `-- --measurement-time 5`.
 
+## Comparing writes on this machine
+
+`compare_local.py` sends the writes of [the comparison with other databases](../benchmarks/comparison/README.md) with
+Redis's own `redis-benchmark`: TS.ADD from 1 to 500 clients, one at a time or in pipelines. It compares builds of Nova
+with each other, or with Redis, in alternating rounds, and prints writes per second, the server's processor time per
+write, and the median time of a request. It waits while the machine is busy, and stops every server it started.
+
+```bash
+python3 scripts/compare_local.py nova:origin/dev nova:.          # the checkout as it is, against dev
+python3 scripts/compare_local.py nova:. redis --redis-module /path/to/redistimeseries.so
+```
+
+`--durability fast`, the default, lets both lose a second of writes, and `safe` nothing. On macOS, a sync of either
+takes about 5 ms, so `safe` mostly measures the disk. It is for tuning: speed against other databases is measured on
+Linux. Redis needs its time series, which Homebrew's Redis doesn't have.
+
 ## Comparing PromQL with Prometheus
 
 `scripts/compare_prometheus.py` asks Nova and a real Prometheus the same random queries about the same random data. CI
