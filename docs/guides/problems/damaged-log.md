@@ -9,8 +9,9 @@ replaced but that isn't complete, or a log that is missing while later ones are 
 also those after the damage, kept the damaged log as it is, and went on with a new one. `nova_damaged_logs` counts these
 logs.
 
-Damage after the last synchronization isn't this problem. A loss of power leaves that, and none of those writes were
-confirmed, unless `durability` is `fast`. Nova cuts it off by itself, and `nova_log_cut_bytes_total` counts the bytes.
+Damage after the last synchronization isn't this problem. A loss of power leaves that, and Nova cuts it off by itself;
+`nova_log_cut_bytes_total` counts the bytes. With the default `durability = "fast"`, those can be confirmed writes of
+the last moments, as with Redis. With `group` and `always`, none of them were confirmed.
 
 ## Is data at risk?
 
