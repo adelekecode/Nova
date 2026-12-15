@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, SeriesKey, is_stale_marker};
 
 use crate::{
     Aggregation, Cancellation, Clock, Explain, Incomplete, Limits, Operation, Query, QueryError,
@@ -10,7 +10,7 @@ use crate::{
     aggregate::{Partial, Summary},
     bucket::Bucket,
     budget::Budget,
-    merge::{Direction, Merge, POINT_BYTES, Piece},
+    merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
@@ -271,30 +271,38 @@ fn aggregate<S: Source>(
             }
         };
         let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
-        let mut current: Option<(Bucket, Partial)> = None;
-        loop {
-            let piece = merge.next(budget)?;
-            let finished = current.take_if(|(bucket, _)| {
-                piece
-                    .as_ref()
-                    .is_none_or(|piece| piece.first_timestamp() > bucket.end)
-            });
-            if let Some((bucket, partial)) = finished
-                && let Some(summary) = partial.finish()
-            {
-                add_row(rows, bucket.start, &summary, budget)?;
+        let mut buckets = Buckets {
+            query,
+            aggregation,
+            current: None,
+            rows,
+        };
+        while let Some(run) = merge.next_run(budget)? {
+            match run {
+                Run::Statistics {
+                    first_timestamp,
+                    count,
+                    statistics,
+                } => {
+                    // A chunk that only says that the series ended has no bucket.
+                    if statistics.ends == Some(count) {
+                        continue;
+                    }
+                    let (_, partial) = buckets.enter(first_timestamp, budget)?;
+                    partial.add_statistics(count, &statistics)?;
+                }
+                Run::Points(mut timestamps, mut values) => {
+                    // The notes that the series ended aren't measurements. They are rare, so the points between them
+                    // are added at once.
+                    while let Some(end) = values.iter().position(|value| is_stale_marker(*value)) {
+                        buckets.add_points(&timestamps[..end], &values[..end], budget)?;
+                        (timestamps, values) = (&timestamps[end + 1..], &values[end + 1..]);
+                    }
+                    buckets.add_points(timestamps, values, budget)?;
+                }
             }
-            let Some(piece) = piece else { break };
-            if piece.is_end() {
-                continue;
-            }
-            let (_, partial) = current.get_or_insert_with(|| {
-                let timestamp = piece.first_timestamp();
-                let bucket = Bucket::containing(timestamp, aggregation.bucket_width, query.range());
-                (bucket, Partial::new(function))
-            });
-            partial.add(&piece)?;
         }
+        buckets.finish(budget)?;
         merge.close(budget);
     }
 
@@ -309,6 +317,66 @@ fn aggregate<S: Source>(
                 .collect(),
         })
         .collect())
+}
+
+/// The buckets of one series, one after the other.
+struct Buckets<'a> {
+    query: &'a Query,
+    aggregation: &'a Aggregation,
+    current: Option<(Bucket, Partial)>,
+    /// The results of the group, by the start of their bucket.
+    rows: &'a mut BTreeMap<i64, Summary>,
+}
+
+impl Buckets<'_> {
+    /// Returns the bucket that holds a timestamp, after finishing an earlier one.
+    fn enter(
+        &mut self,
+        timestamp: i64,
+        budget: &mut Budget,
+    ) -> Result<&mut (Bucket, Partial), QueryError> {
+        if let Some((bucket, _)) = &self.current
+            && timestamp > bucket.end
+        {
+            self.finish(budget)?;
+        }
+        let (width, range) = (self.aggregation.bucket_width, self.query.range());
+        Ok(self.current.get_or_insert_with(|| {
+            let bucket = Bucket::containing(timestamp, width, range);
+            (bucket, Partial::new(self.aggregation.function))
+        }))
+    }
+
+    /// Adds points that follow those before to their buckets.
+    fn add_points(
+        &mut self,
+        mut timestamps: &[i64],
+        mut values: &[f64],
+        budget: &mut Budget,
+    ) -> Result<(), QueryError> {
+        while let Some(&first) = timestamps.first() {
+            let (bucket, partial) = self.enter(first, budget)?;
+            let count = match bucket.end.checked_add(1) {
+                Some(end) => count_before(timestamps, end),
+                None => timestamps.len(),
+            };
+            let (in_bucket, rest) = timestamps.split_at(count);
+            let (of_bucket, other) = values.split_at(count);
+            partial.add_points(in_bucket, of_bucket)?;
+            (timestamps, values) = (rest, other);
+        }
+        Ok(())
+    }
+
+    /// Adds the current bucket to the results.
+    fn finish(&mut self, budget: &mut Budget) -> Result<(), QueryError> {
+        if let Some((bucket, partial)) = self.current.take()
+            && let Some(summary) = partial.finish()
+        {
+            add_row(self.rows, bucket.start, &summary, budget)?;
+        }
+        Ok(())
+    }
 }
 
 fn add_row(

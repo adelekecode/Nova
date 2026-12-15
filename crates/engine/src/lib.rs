@@ -21,6 +21,7 @@ mod required;
 mod reserve;
 mod retention;
 mod segments;
+mod snapshot;
 mod view;
 
 use std::{
@@ -71,6 +72,7 @@ use reserve::Reserve;
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
+pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
 use tracing::{error, warn};
 use view::View;
@@ -634,6 +636,7 @@ impl Engine {
         for segment in store.segments() {
             memory.add_disk_segment(Arc::clone(segment));
         }
+        memory.set_unusable(&store);
         let first_log = store.first_log();
         let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
         let bytes = wal.file_bytes()?;
@@ -990,6 +993,9 @@ impl Engine {
             .deletions()
             .add_since(earlier, series, &mut deletions);
         let id = memory.index.id(series).filter(|_| start <= end);
+        if id.is_some() {
+            memory.check_unusable(series, start, end)?;
+        }
         let mut recent = Vec::new();
         let (disk, sealed) = if let Some(id) = id {
             memory.active().read(id, start, end, &mut recent);
@@ -1319,6 +1325,7 @@ impl Engine {
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
+            unusable_segments: memory.unusable_count(),
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),

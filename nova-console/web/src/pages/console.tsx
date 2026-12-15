@@ -1,5 +1,8 @@
+import { AlertsPage } from "../console/alerts.tsx";
 import { Navigate, Route, Routes } from "react-router";
 import { Databases } from "../console/databases.tsx";
+import { AccountPage } from "../console/account.tsx";
+import { BillingPage } from "../console/billing.tsx";
 import { Connect } from "../console/connect.tsx";
 import { DashboardsPage } from "../console/dashboards.tsx";
 import { DataPage } from "../console/data.tsx";
@@ -22,10 +25,13 @@ export default function Console() {
     <Routes>
       <Route element={<Shell user={session.user} />}>
         <Route index element={<Databases />} />
+        <Route path="billing" element={<BillingPage />} />
+        <Route path="account" element={<AccountPage />} />
         <Route path=":id" element={<DatabaseFrame />}>
           <Route index element={<Overview />} />
           <Route path="explore" element={<Explore />} />
           <Route path="dashboards/:dashboard?" element={<DashboardsPage />} />
+          <Route path="alerts" element={<AlertsPage />} />
           <Route path="data" element={<DataPage />} />
           <Route path="query" element={<QueryPage />} />
           <Route path="import" element={<ImportPage />} />

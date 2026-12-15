@@ -147,6 +147,8 @@ pub enum BlockFault {
     Column(CodecError),
     /// The points are out of order or disagree with the block's statistics.
     Points,
+    /// The file ends before the block. Only a segment whose index was taken from its copy can have that.
+    Missing,
     /// The disk reports that it can't read the bytes. Only a check for a repair returns this. Other reads
     /// fail with [`StorageError::Io`].
     Unreadable,
@@ -158,6 +160,7 @@ impl fmt::Display for BlockFault {
             Self::Checksum => formatter.write_str("checksum mismatch"),
             Self::Column(error) => error.fmt(formatter),
             Self::Points => formatter.write_str("points do not match the index"),
+            Self::Missing => formatter.write_str("the file ends before it"),
             Self::Unreadable => formatter.write_str("the disk can't read it"),
         }
     }

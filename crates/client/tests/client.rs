@@ -277,7 +277,9 @@ async fn retention_can_be_read_and_changed() {
 #[tokio::test]
 async fn a_restart_goes_unnoticed() {
     let directory = tempdir().unwrap();
-    let server = Server::start(directory.path()).await;
+    // Other tests start servers on any free port of 127.0.0.1, and one could take this port while it is free. They
+    // don't use IPv6, which has ports of its own.
+    let server = Server::start_at("[::1]:0", directory.path(), ServerLimits::default()).await;
     let address = server.address.to_string();
     let client = Client::connect(&address).await.unwrap();
     client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
@@ -561,11 +563,15 @@ async fn a_slow_server_does_not_mix_up_answers() {
         assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 1);
     }
 
-    // The same if the caller doesn't want to wait any longer.
+    // The same if the caller doesn't want to wait any longer. It gives up once the answer is held, which can take
+    // longer than writing the point on a busy machine, and the fault would otherwise hold the next answer instead.
     network.fail_after(0, Fault::Hold);
     let series = cpu();
     let write = client.write(&series, Point::new(2, 1.0));
-    assert!(timeout(limit / 4, write).await.is_err());
+    tokio::select! {
+        result = write => panic!("the answer was held, but it came: {result:?}"),
+        () = eventually(|| network.has_failed()) => {}
+    }
     assert_eq!(client.range(&cpu(), ALL).await.unwrap().len(), 2);
 }
 

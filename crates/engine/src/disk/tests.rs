@@ -352,6 +352,29 @@ fn space_is_kept_once_the_disk_fills_up() {
 }
 
 #[test]
+fn space_that_cant_be_kept_is_kept_later() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = open(&setup, directory.path());
+    let reserve = directory.path().join("RESERVE");
+    // The reserve is written there first, and a directory can't be written.
+    let unfinished = directory.path().join("RESERVE.tmp");
+    std::fs::create_dir(&unfinished).unwrap();
+    setup.disk.set_free(11_000);
+    wait_for_look(&engine, 11_000);
+    // Once more, to be sure that it was tried after the look.
+    engine.shared.signals.request();
+    let_it_run(&engine);
+    assert!(!reserve.exists());
+    try_to_write(&engine, "cpu", START).unwrap();
+
+    std::fs::remove_dir(&unfinished).unwrap();
+    engine.shared.signals.request();
+    wait_until("the reserve", || reserve.exists());
+    assert_eq!(std::fs::metadata(&reserve).unwrap().len(), 1_000);
+}
+
+#[test]
 fn how_much_is_kept_depends_on_the_disk() {
     let reserve = |free_bytes, size_bytes, (warn, min)| {
         let limit = |bytes| DiskLimit {
@@ -575,7 +598,12 @@ fn rewriting_leaves_half_of_the_space_below_the_limit() {
     wait_until("the segment", || engine.disk_segment_count() == 1);
     let_it_run(&engine);
     let before = size();
-    let bytes = engine.shared.lock_files().store.segments()[0].file_bytes();
+    let bytes = {
+        let files = engine.shared.lock_files();
+        let segment = &files.store.segments()[0];
+        // The new segment comes with a copy of its index.
+        segment.file_bytes() + segment.index_copy_bytes()
+    };
 
     let set_free = |free: u64| {
         *start.lock().unwrap() = Some((free, before));

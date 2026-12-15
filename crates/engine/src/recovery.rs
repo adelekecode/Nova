@@ -184,12 +184,14 @@ pub fn note_of(log: &Path) -> Option<Note> {
 }
 
 /// Deletes the files that are kept for the note that was found first, and the note, to make room on a full disk. Only
-/// files whose points are in segments, so the start no longer reads the log. Returns that note, if there was one.
+/// files whose points are in segments, so the start no longer reads the log, and never a note about a missing log.
+/// Returns that note, if there was one.
 pub fn remove_oldest_kept(directory: &Path) -> io::Result<Option<Note>> {
     let is_read = |note: &Note| directory.join(&note.log).exists();
     let notes = notes(directory)?.into_iter();
+    // A note about a log that had something, also one whose files a crash already took. Not one about a missing log.
     let oldest = notes
-        .filter(|(note, kept_bytes)| *kept_bytes > 0 && !is_read(note))
+        .filter(|(note, _)| note.bytes > 0 && !is_read(note))
         .min_by_key(|(note, _)| note.found_ms);
     let Some((note, _)) = oldest else {
         return Ok(None);

@@ -1,0 +1,218 @@
+//! The copy of each segment's index, which opens a segment whose start or index is damaged.
+
+use std::{fs, path::Path, sync::Arc};
+
+use nova_storage::{BlockFault, OpenFiles, Segment, SegmentStore, StorageError};
+use tempfile::tempdir;
+
+use crate::layout::{
+    self, SMALLEST, Series, VERSIONS, assert_holds, bits, index_range, sample, write_segment,
+};
+
+/// Writes a segment of a version and the copy of its index, and returns the bytes of the segment.
+fn with_copy(path: &Path, version: u32) -> Vec<u8> {
+    let bytes = layout::segment(version, &sample(), &SMALLEST);
+    fs::write(path, &bytes).unwrap();
+    let segment = Segment::open(path).unwrap();
+    assert!(!segment.uses_index_copy());
+    segment.write_index_copy().unwrap();
+    let written = fs::metadata(copy_of(path)).unwrap().len();
+    assert_eq!(written, segment.index_copy_bytes());
+    bytes
+}
+
+fn copy_of(path: &Path) -> std::path::PathBuf {
+    path.with_extension("index")
+}
+
+/// Reads every block, and returns the points of each, or the fault if it is damaged.
+fn blocks(segment: &Segment) -> Vec<Result<Vec<(i64, u64)>, BlockFault>> {
+    let mut files = OpenFiles::default();
+    let blocks = segment
+        .series()
+        .flat_map(|series| series.blocks(i64::MIN, i64::MAX));
+    let blocks: Vec<_> = blocks.collect();
+    blocks
+        .iter()
+        .map(|block| match block.read_columns(&mut files) {
+            Ok((timestamps, values)) => Ok(timestamps
+                .into_iter()
+                .zip(values.into_iter().map(f64::to_bits))
+                .collect()),
+            Err(StorageError::DamagedBlock(damage)) => Err(damage.fault),
+            Err(error) => panic!("{error}"),
+        })
+        .collect()
+}
+
+fn expected_blocks(series: &[Series]) -> Vec<Vec<(i64, u64)>> {
+    let blocks = series.iter().flat_map(|(_, blocks)| blocks);
+    blocks.map(|points| bits(points)).collect()
+}
+
+#[test]
+fn a_segment_whose_start_or_index_is_damaged_opens_with_the_copy() {
+    for version in VERSIONS {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let intact = with_copy(&path, version);
+        let header_bytes = if version == 1 { 12 } else { 88 };
+        let index = index_range(&intact);
+        let mut used = 0;
+        for position in 0..intact.len() {
+            let mut bytes = intact.clone();
+            bytes[position] ^= 0x01;
+            fs::write(&path, &bytes).unwrap();
+            let segment = Segment::open(&path).unwrap();
+            let is_outside_blocks = position < header_bytes || position >= index.start;
+            if is_outside_blocks {
+                assert!(segment.uses_index_copy(), "{version} {position}");
+                assert_holds(&segment, &sample());
+                assert_eq!(segment.file_bytes(), intact.len() as u64);
+                used += 1;
+                // The copy keeps what it has.
+                let error = segment.write_index_copy().unwrap_err();
+                assert!(error.to_string().contains("only its copy"), "{error}");
+            }
+        }
+        assert!(used > header_bytes, "{version}: {used}");
+    }
+}
+
+#[test]
+fn a_shortened_segment_loses_only_the_blocks_that_are_missing() {
+    for version in VERSIONS {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let intact = with_copy(&path, version);
+        let expected = expected_blocks(&sample());
+        for len in 0..intact.len() {
+            fs::write(&path, &intact[..len]).unwrap();
+            let segment = Segment::open(&path).unwrap();
+            assert!(segment.uses_index_copy(), "{version} {len}");
+            let found = blocks(&segment);
+            assert_eq!(found.len(), expected.len());
+            for (found, expected) in found.iter().zip(&expected) {
+                match found {
+                    Ok(points) => assert_eq!(points, expected, "{version} {len}"),
+                    Err(fault) => assert_eq!(*fault, BlockFault::Missing, "{version} {len}"),
+                }
+            }
+            if len <= 12 {
+                assert!(found.iter().all(Result::is_err), "{version} {len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_copy_is_only_used_if_the_segment_needs_it() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("00000000000000000001.seg");
+    let intact = with_copy(&path, 2);
+    let copy = fs::read(copy_of(&path)).unwrap();
+
+    // A damaged copy changes nothing while the segment is intact.
+    let mut damaged_copy = copy.clone();
+    damaged_copy[40] ^= 0x01;
+    fs::write(copy_of(&path), &damaged_copy).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    assert!(!segment.uses_index_copy());
+    // It is written again from the segment.
+    segment.write_index_copy().unwrap();
+    assert_eq!(fs::read(copy_of(&path)).unwrap(), copy);
+
+    // If both are damaged, the error is that of the segment.
+    let mut damaged = intact.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x01;
+    fs::write(&path, &damaged).unwrap();
+    fs::write(copy_of(&path), &damaged_copy).unwrap();
+    let error = Segment::open(&path).unwrap_err();
+    assert!(matches!(&error, StorageError::Damaged { path: found, .. } if *found == path));
+    fs::remove_file(copy_of(&path)).unwrap();
+    let error = Segment::open(&path).unwrap_err();
+    assert!(matches!(&error, StorageError::Damaged { path: found, .. } if *found == path));
+
+    // A copy of a shorter segment is of another one.
+    let other = directory.path().join("00000000000000000002.seg");
+    let mut sample = sample();
+    sample.truncate(1);
+    fs::write(&other, layout::segment(2, &sample, &SMALLEST)).unwrap();
+    Segment::open(&other).unwrap().write_index_copy().unwrap();
+    fs::rename(copy_of(&other), copy_of(&path)).unwrap();
+    assert!(Segment::open(&path).is_err());
+}
+
+#[test]
+fn a_newer_version_is_never_opened_with_the_copy() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("00000000000000000001.seg");
+    let mut bytes = with_copy(&path, 2);
+    bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+    let checksum = crc32fast::hash(&bytes[..8]);
+    bytes[8..12].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    let error = Segment::open(&path).unwrap_err();
+    assert!(
+        matches!(error, StorageError::UnsupportedVersion { version: 3, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn errors_that_say_nothing_about_the_data_are_not_damage() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("00000000000000000001.seg");
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(Segment::open(&path), Err(StorageError::Io { .. })));
+}
+
+#[test]
+fn stores_write_copies_and_remove_them_with_their_segments() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let mut series = sample();
+    series.truncate(2);
+    let first = Arc::new(write_segment(&mut store, &series));
+    let second = Arc::new(write_segment(&mut store, &series));
+    store
+        .commit(&[Arc::clone(&first), Arc::clone(&second)], 0)
+        .unwrap();
+    let copies = [first.path(), second.path()].map(copy_of);
+    assert!(copies.iter().all(|copy| copy.exists()));
+    assert!(store.take_without_index_copy().is_empty());
+
+    // What the writer wrote is what the segment holds.
+    let written = fs::read(&copies[0]).unwrap();
+    first.write_index_copy().unwrap();
+    assert_eq!(fs::read(&copies[0]).unwrap(), written);
+
+    store.remove(&[Arc::clone(&first)]).unwrap();
+    let first_path = first.path().to_owned();
+    drop(first);
+    assert!(!first_path.exists() && !copies[0].exists());
+
+    // Copies without a live segment are orphans, and so are those that weren't complete.
+    let orphan = directory.path().join("00000000000000000009.index");
+    let incomplete = directory.path().join("00000000000000000002.index.tmp");
+    fs::write(&orphan, b"").unwrap();
+    fs::write(&incomplete, b"").unwrap();
+    fs::remove_file(&copies[1]).unwrap();
+    drop((store, second));
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let mut orphans = store.orphans().to_vec();
+    orphans.sort();
+    assert_eq!(orphans, [incomplete.clone(), orphan.clone()]);
+    store.remove_orphans().unwrap();
+    assert!(!orphan.exists() && !incomplete.exists());
+
+    // A live segment without a copy gets it again.
+    let without = store.take_without_index_copy();
+    assert_eq!(without.len(), 1);
+    assert!(store.take_without_index_copy().is_empty());
+    without[0].write_index_copy().unwrap();
+    assert!(copies[1].exists());
+    let next = write_segment(&mut store, &series);
+    assert!(next.path().ends_with("00000000000000000010.seg"));
+}

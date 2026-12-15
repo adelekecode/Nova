@@ -231,6 +231,7 @@ crates/
 ├── index           Series identity and label lookup
 ├── query           Query planning, aggregation, and limits
 ├── prometheus      Reading what Prometheus sends
+├── prometheus-api  Answering requests as Prometheus does, so that Grafana can use Nova
 ├── promql          Reading, checking, and computing queries in the language of Prometheus
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery

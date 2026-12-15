@@ -1,18 +1,28 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
+mod account;
+mod alerts;
 mod assistant;
 mod auth;
+mod backup;
+mod billing;
+mod cache;
+mod channels;
+mod claude;
 mod command;
 mod config;
 mod dashboards;
 mod databases;
 mod db;
 mod demo;
+mod design;
 mod error;
 mod gateway;
 mod instances;
+mod jobs;
 mod limits;
 mod live;
+mod news;
 mod overview;
 mod sample;
 mod secret;
@@ -43,7 +53,7 @@ use uuid::Uuid;
 use config::Config;
 use error::ApiError;
 use instances::{Instances, SYSTEM};
-use limits::LIMITS;
+use limits::MOST;
 use together::together;
 
 /// Each reads its files and its log, so many at once would only compete for the disk.
@@ -53,10 +63,12 @@ const STARTS_AT_ONCE: usize = 4;
 pub struct App {
     config: Config,
     postgres: deadpool_postgres::Pool,
+    cache: cache::Cache,
     instances: Arc<Instances>,
     samples: sample::Samples,
     demo: demo::Demo,
     http: reqwest::Client,
+    jobs: jobs::Jobs,
 }
 
 #[tokio::main]
@@ -67,8 +79,18 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| "nova_console=info".into()),
         )
         .init();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|command| command == "restore")
+    {
+        return backup::restore(&arguments[1..]).await;
+    }
     let config = Config::load()?;
-    let postgres = db::connect(&config.database_url).await?;
+    let postgres = db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
+    let cache = cache::Cache::load(&postgres)
+        .await
+        .context("can't read the keys and sign-ins")?;
     let instances = Instances::new(&config.nova_server, &config.data_dir).await?;
     instances
         .start(SYSTEM)
@@ -81,11 +103,29 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(App {
         config,
         postgres,
+        cache,
         instances: Arc::clone(&instances),
         samples: sample::Samples::default(),
         demo: demo::Demo::default(),
         http,
+        jobs: jobs::Jobs::default(),
     });
+    // From now on, a database starts with the limits of its owner's plan.
+    let plans = Arc::downgrade(&app);
+    instances.find_plans_with(move |database| {
+        plans.upgrade().map_or(limits::Plan::Free, |app| {
+            app.cache.plan_of_database(database)
+        })
+    });
+    match &app.config.billing {
+        None => info!(
+            "nothing can be bought: BACHS_API_KEY, BACHS_WEBHOOK_SECRET and BACHS_PRO_MONTHLY are not set"
+        ),
+        Some(billing) if billing.discord.is_none() => {
+            info!("billing events aren't told on Discord: DISCORD_BILLING_WEBHOOK is not set");
+        }
+        Some(_) => {}
+    }
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
     }
@@ -93,6 +133,9 @@ async fn main() -> anyhow::Result<()> {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
     tokio::spawn(start_databases(Arc::clone(&app)));
+    tokio::spawn(cache::keep(Arc::clone(&app)));
+    tokio::spawn(backup::keep(Arc::clone(&app)));
+    tokio::spawn(alerts::keep(Arc::clone(&app)));
     tokio::spawn(usage::record(Arc::clone(&instances)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
@@ -110,11 +153,12 @@ async fn main() -> anyhow::Result<()> {
     let stopped = async move {
         tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
     };
-    axum::serve(listener, router(app))
+    axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(stopped)
         .await?;
     info!("stopping all databases");
     let _ = usage::store(&instances).await;
+    let _ = app.cache.store(&app.postgres).await;
     instances.stop_all().await;
     Ok(())
 }
@@ -146,6 +190,7 @@ fn router(app: Arc<App>) -> Router {
     let console = Router::new()
         .route("/session", get(auth::session).delete(auth::sign_out))
         .route("/databases", get(databases::list).post(databases::create))
+        .route("/databases/glance", get(overview::glance))
         .route(
             "/databases/{id}",
             get(databases::get)
@@ -163,6 +208,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/databases/{id}/query", post(databases::query))
         .route("/databases/{id}/command", post(databases::run))
         .route("/databases/{id}/assistant", post(assistant::ask))
+        .route("/databases/{id}/design", post(design::design))
+        .route("/jobs/{job}", get(jobs::show))
         .route("/databases/{id}/live", get(live::watch))
         .route(
             "/databases/{id}/points",
@@ -187,6 +234,22 @@ fn router(app: Arc<App>) -> Router {
             get(dashboards::answers),
         )
         .route("/databases/{id}/overview", get(overview::show))
+        .route("/account/deletion", post(account::ask))
+        .route("/channels", get(channels::list).post(channels::create))
+        .route("/channels/{channel}", delete(channels::delete))
+        .route("/channels/{channel}/test", post(channels::test))
+        .route(
+            "/databases/{id}/alerts",
+            get(alerts::list).post(alerts::create),
+        )
+        .route("/databases/{id}/alerts/preview", post(alerts::preview))
+        .route(
+            "/databases/{id}/alerts/{alert}",
+            put(alerts::change).delete(alerts::delete),
+        )
+        .route("/billing", get(billing::show))
+        .route("/billing/checkout", post(billing::checkout))
+        .route("/billing/portal", post(billing::portal))
         .route(
             "/databases/{id}/keys",
             get(databases::keys).post(databases::create_key),
@@ -214,9 +277,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/auth/github", get(auth::start))
         .route("/auth/github/callback", get(auth::callback))
         .route("/health", get(async || "ok"))
+        // Bachs calls this itself, with a signature in place of a cookie.
+        .route("/billing/webhook", post(billing::webhook))
         .route("/", get(async move || Redirect::to(&website)))
         .fallback(async || ApiError::not_found())
-        .layer(DefaultBodyLimit::max(LIMITS.request_bytes))
+        .layer(DefaultBodyLimit::max(MOST.request_bytes))
         .layer(set(header::CACHE_CONTROL, "no-store"))
         // Nothing here is a page.
         .layer(set(
