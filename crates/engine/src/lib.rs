@@ -322,10 +322,10 @@ impl Resolved {
     }
 }
 
-/// A write that [`Engine::try_commit`] committed.
+/// Writes that [`Engine::try_commit`] committed.
 #[derive(Debug)]
 pub struct DirectCommit {
-    /// The same as the result of [`Engine::commit`] for it.
+    /// The result of each of them. Only storing them can fail, and then it fails for all, as [`Engine::commit`] does.
     pub result: Result<(), EngineError>,
     /// Whether memory or the log is full now. A call of [`Engine::commit`] without writes then starts a new log, which
     /// takes several synchronizations.
@@ -883,7 +883,7 @@ impl Engine {
         }
         #[cfg(test)]
         let writes = match <[PreparedWrite; 1]>::try_from(writes) {
-            Ok([write]) if tests::commits_directly() => match self.try_commit(write) {
+            Ok([write]) if tests::commits_directly() => match self.try_commit(vec![write]) {
                 Ok(commit) => {
                     // As the server does: the writer starts a new log.
                     if commit.is_full {
@@ -891,7 +891,7 @@ impl Engine {
                     }
                     return Ok(vec![commit.result.map(|()| 0)]);
                 }
-                Err(write) => vec![write],
+                Err(writes) => writes,
             },
             Ok(writes) => writes.into(),
             Err(writes) => writes,
@@ -899,60 +899,61 @@ impl Engine {
         self.commit_group(writes)
     }
 
-    /// Commits a write right away if that needs no waiting, no synchronization and no new log, or gives it back
-    /// unchanged. Only in [`Durability::Fast`]. It creates the series of the write if there is room for them already,
-    /// and gives back a write that would be refused, so that refusals are left to [`Engine::commit`].
+    /// Commits writes right away if that needs no waiting, no synchronization and no new log, or gives them back
+    /// unchanged. Only in [`Durability::Fast`]. It creates their series if there is room for them already, and gives
+    /// back writes of which any would be refused, so that refusals are left to [`Engine::commit`].
     ///
-    /// It changes nothing before it decides, so a write that comes back can go to [`Engine::commit`] as it is. The
+    /// It changes nothing before it decides, so writes that come back can go to [`Engine::commit`] as they are. The
     /// order of writes is the order in which they took the log, as with [`Engine::commit`].
     ///
     /// # Errors
     ///
-    /// Gives the write back if it has to wait for [`Engine::commit`].
-    pub fn try_commit(&self, write: PreparedWrite) -> Result<DirectCommit, PreparedWrite> {
+    /// Gives the writes back if they have to wait for [`Engine::commit`].
+    pub fn try_commit(
+        &self,
+        writes: Vec<PreparedWrite>,
+    ) -> Result<DirectCommit, Vec<PreparedWrite>> {
         let shared = &self.shared;
-        if shared.durability != Durability::Fast {
-            return Err(write);
+        if shared.durability != Durability::Fast || writes.is_empty() {
+            return Err(writes);
         }
         // `commit_group` refuses writes to the values of rollups.
         let is_output = {
             let rules = shared.rules.get();
-            let mut series = write.series();
+            let mut series = writes.iter().flat_map(PreparedWrite::series);
             series.any(|series| rules.rollups().with_output(&series.metric).is_some())
         };
         if is_output {
-            return Err(write);
+            return Err(writes);
         }
         // Every check of `commit_group` that can wait, synchronize or start a new log comes first.
         let Some(mut log) = shared.try_lock_log() else {
-            return Err(write);
+            return Err(writes);
         };
         let is_ready = !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
             && log.bytes < MAX_LOG_BYTES;
         if !is_ready {
-            return Err(write);
+            return Err(writes);
         }
         let Some(memory) = shared.try_read_memory() else {
-            return Err(write);
+            return Err(writes);
         };
         if memory.is_full() {
-            return Err(write);
+            return Err(writes);
         }
-        let writes = [write];
         // Most writes are for series that exist. Those are found while queries go on.
         let existing = Resolved::existing(&memory, &writes);
         if let Some(resolved) = &existing {
             memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
         }
         drop(memory);
-        let [write] = writes;
         // Otherwise only commits create series, and this one holds the log.
-        let Some(resolved) = existing.or_else(|| Self::try_create(shared, &write)) else {
-            return Err(write);
+        let Some(resolved) = existing.or_else(|| Self::try_create(shared, &writes)) else {
+            return Err(writes);
         };
-        let frames = [write.frame];
+        let frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
         let result = shared.store(&mut log, &frames, resolved.accepted, resolved.created);
         Ok(DirectCommit {
             is_full: result.as_ref().is_ok_and(|is_full| *is_full),
@@ -960,19 +961,22 @@ impl Engine {
         })
     }
 
-    /// Creates the series of a write that [`Engine::try_commit`] takes, and starts storing it, if there is room for
-    /// them already and nothing would be refused. Otherwise changes nothing.
-    fn try_create(shared: &Shared, write: &PreparedWrite) -> Option<Resolved> {
+    /// Creates the series of writes that [`Engine::try_commit`] takes, and starts storing them, if there is room for
+    /// them already and none would be refused. Otherwise changes nothing.
+    fn try_create(shared: &Shared, writes: &[PreparedWrite]) -> Option<Resolved> {
         let mut memory = shared.try_write_memory()?;
         // Making room takes waiting, which is the writer's.
-        let points = write.points() * memory::POINT_BYTES;
-        let needed = points + memory.index.growth_bytes_of_all(write.series());
+        let points: usize = writes.iter().map(PreparedWrite::points).sum();
+        let series = writes.iter().flat_map(PreparedWrite::series);
+        let needed = points * memory::POINT_BYTES + memory.index.growth_bytes_of_all(series);
         if memory.is_full() || !memory.has_room(needed) {
             return None;
         }
-        let resolved = Resolved::new(&mut memory, std::slice::from_ref(write), false);
-        // What it created for a write that is refused is forgotten already. The writer refuses it again, and says so.
+        let mut resolved = Resolved::new(&mut memory, writes, false);
+        // What it created for a write that is refused is forgotten already, but not what the others created. The
+        // writer refuses that one again, and says so.
         if resolved.results.iter().any(Result::is_err) {
+            memory.forget(resolved.created.drain(..));
             return None;
         }
         memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
