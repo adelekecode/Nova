@@ -1200,6 +1200,8 @@ pub mod tests {
         UnclearStart, inspect_logs, logs, repair_logs, retention::tests::wait_until,
     };
 
+    /// The mark at the end of a complete log, with its header.
+    pub const END_MARK_BYTES: usize = 12 + 19;
     const STAGES: [Stage; 10] = [
         Stage::LogCreated,
         Stage::SegmentWritten,
@@ -1461,7 +1463,9 @@ pub mod tests {
 
         let images = std::mem::take(&mut *images.lock().unwrap());
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
-        assert_eq!(stages.len(), STAGES.len());
+        // Before a new log starts, the mark at the end of the old one is synchronized.
+        let expected = STAGES.into_iter().chain([Stage::LogSync]).collect();
+        assert_eq!(stages, expected);
         let mut nested_stages = HashSet::new();
         let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
         for image in images {
@@ -1828,8 +1832,9 @@ pub mod tests {
     #[test]
     fn closing_does_not_wait_for_a_failing_disk() {
         let directory = tempdir().unwrap();
+        // A new log needs the old one synchronized with its end, as any disk that can take writes does.
         let fail = hook(|stage| match stage {
-            Stage::Append | Stage::Describe => Ok(()),
+            Stage::Append | Stage::Describe | Stage::LogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -1846,7 +1851,11 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated | Stage::SpaceNeeded | Stage::Append | Stage::Describe => Ok(()),
+            Stage::LogCreated
+            | Stage::SpaceNeeded
+            | Stage::Append
+            | Stage::Describe
+            | Stage::LogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -1856,14 +1865,13 @@ pub mod tests {
         }
         drop(engine);
 
-        // Four points in each of the first two logs, which end with a point that is now cut short.
+        // Four points in each of the first two logs, which end with a point that is now cut short, before the mark that
+        // says the log is complete. A start would keep them as they are, and go on. `repair` repairs them.
         for number in 0..2 {
             let path = logs::path(directory.path(), number);
             let log = fs::read(&path).unwrap();
-            fs::write(&path, &log[..log.len() - 1]).unwrap();
+            fs::write(&path, &log[..log.len() - END_MARK_BYTES - 1]).unwrap();
         }
-        let error = Engine::open(directory.path()).err().unwrap();
-        assert!(error.is_log_damage());
         let points = |reports: Vec<nova_storage::LogReport>| -> Vec<_> {
             let summary = |report: &nova_storage::LogReport| (report.points, report.damage.len());
             reports.iter().map(summary).collect()

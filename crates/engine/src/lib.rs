@@ -2388,7 +2388,7 @@ mod tests {
         }
 
         let wal_path = directory.path().join("nova.wal");
-        let valid_len = fs::metadata(&wal_path).unwrap().len();
+        let valid = fs::read(&wal_path).unwrap();
         OpenOptions::new()
             .append(true)
             .open(&wal_path)
@@ -2402,7 +2402,13 @@ mod tests {
                 engine.range(&metric, 0, 300).unwrap(),
                 vec![Point::new(100, 1.0), Point::new(200, 2.0)]
             );
-            assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
+            // The damage is cut off, and a mark follows that says how far the log is synchronized.
+            let log = fs::read(&wal_path).unwrap();
+            assert_eq!(log[..valid.len()], valid[..]);
+            assert_eq!(
+                log.len(),
+                valid.len() + crate::checkpoint::tests::END_MARK_BYTES
+            );
             engine.write(metric.clone(), &Point::new(300, 3.0)).unwrap();
         }
 

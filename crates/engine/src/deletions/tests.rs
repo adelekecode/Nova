@@ -29,7 +29,7 @@ use crate::{
     Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
-        tests::{copy_at_one_moment, damage_block, is_long, keeps},
+        tests::{END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps},
     },
     logs, repair_logs,
     retention::tests::{
@@ -1395,10 +1395,10 @@ fn deletions_survive_the_repair_of_a_log() {
     delete(&engine, "cpu", (1, 2)).unwrap();
     write(&engine, "cpu", [2]);
     drop(engine);
-    // The third point.
+    // The third point, before the mark that says the log is complete.
     let path = logs::path(directory.path(), 0);
     let log = fs::read(&path).unwrap();
-    fs::write(&path, &log[..log.len() - 1]).unwrap();
+    fs::write(&path, &log[..log.len() - END_MARK_BYTES - 1]).unwrap();
     repair_logs(directory.path(), RepairOptions::default()).unwrap();
     let engine = setup.open(directory.path());
     assert_eq!(read(&engine, "cpu"), [2]);
