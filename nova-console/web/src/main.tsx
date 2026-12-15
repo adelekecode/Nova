@@ -12,6 +12,16 @@ import { SignIn } from "./pages/sign-in.tsx";
 const Docs = lazy(() => import("./pages/docs.tsx"));
 const Console = lazy(() => import("./pages/console.tsx"));
 
+// After a new version is out, the parts of the old one are gone, and an open page can't load them. Loading the page
+// again gets the new version. Not more than once in a short time, so a real problem shows instead of a loop.
+addEventListener("vite:preloadError", (event) => {
+  const key = "nova-reloaded-at", last = Number(sessionStorage.getItem(key));
+  if (Date.now() - last < 30_000) return;
+  sessionStorage.setItem(key, String(Date.now()));
+  event.preventDefault();
+  location.reload();
+});
+
 function ScrollToStart() {
   const { pathname, hash } = useLocation();
   useEffect(() => void (hash ? document.getElementById(hash.slice(1))?.scrollIntoView() : scrollTo(0, 0)), [pathname, hash]);
