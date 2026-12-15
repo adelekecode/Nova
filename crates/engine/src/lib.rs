@@ -753,18 +753,7 @@ impl Engine {
         let mut log = shared.lock_log();
         let points: usize = writes.iter().map(|write| write.records.len()).sum();
         shared.sync_if_due(&mut log)?;
-        if let Some(free) = shared.disk_shortage() {
-            let records = writes.iter().flat_map(|write| &write.records);
-            shared.note_refused(records.map(|record| record.point.timestamp));
-            return Err(EngineError::DiskFull(free));
-        }
-        if let Err(error) = shared.leave_earlier_log(&mut log) {
-            if error.is_disk_full() {
-                let records = writes.iter().flat_map(|write| &write.records);
-                shared.note_refused(records.map(|record| record.point.timestamp));
-            }
-            return Err(error);
-        }
+        shared.can_write(&mut log, &writes)?;
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
         let mut needed = points * memory::POINT_BYTES;
@@ -1493,6 +1482,24 @@ impl Shared {
                 "failed to store the note about a damaged log; it is deleted like any other once its points are in segments"
             );
         }
+    }
+
+    /// Fails if writes can't go into the log now: if the disk is full, or the log takes no writes and no new one can be
+    /// started. Refused points are counted if the disk is full.
+    fn can_write(&self, log: &mut ActiveLog, writes: &[PreparedWrite]) -> Result<(), EngineError> {
+        let note_refused = || {
+            let records = writes.iter().flat_map(|write| &write.records);
+            self.note_refused(records.map(|record| record.point.timestamp));
+        };
+        if let Some(free) = self.disk_shortage() {
+            note_refused();
+            return Err(EngineError::DiskFull(free));
+        }
+        self.leave_earlier_log(log).inspect_err(|error| {
+            if error.is_disk_full() {
+                note_refused();
+            }
+        })
     }
 
     /// Stores frames, and makes them durable unless the mode is unsafe.
