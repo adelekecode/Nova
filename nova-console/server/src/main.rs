@@ -4,15 +4,18 @@ mod assistant;
 mod auth;
 mod backup;
 mod cache;
+mod claude;
 mod command;
 mod config;
 mod dashboards;
 mod databases;
 mod db;
 mod demo;
+mod design;
 mod error;
 mod gateway;
 mod instances;
+mod jobs;
 mod limits;
 mod live;
 mod overview;
@@ -60,6 +63,7 @@ pub struct App {
     samples: sample::Samples,
     demo: demo::Demo,
     http: reqwest::Client,
+    jobs: jobs::Jobs,
 }
 
 #[tokio::main]
@@ -99,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         samples: sample::Samples::default(),
         demo: demo::Demo::default(),
         http,
+        jobs: jobs::Jobs::default(),
     });
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
@@ -180,6 +185,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/databases/{id}/query", post(databases::query))
         .route("/databases/{id}/command", post(databases::run))
         .route("/databases/{id}/assistant", post(assistant::ask))
+        .route("/databases/{id}/design", post(design::design))
+        .route("/jobs/{job}", get(jobs::show))
         .route("/databases/{id}/live", get(live::watch))
         .route(
             "/databases/{id}/points",

@@ -177,16 +177,19 @@ export type Answer = { command: string; took_us: number } & (
 );
 /** A query that somebody gave a name. */
 export type SavedQuery = { id: string; name: string; command: string };
-export type ChartView = "chart" | "number" | "table";
+/** Lines, stacked areas, one bar for each series, the newest value, or a table. */
+export type ChartView = "chart" | "area" | "bars" | "number" | "table";
 export type Chart = {
   title: string;
   command: string;
+  /** More commands shown in the same chart, to compare. */
+  also?: string[];
   view: ChartView;
   is_wide: boolean;
 };
 export type Dashboard = { id: string; name: string; charts: Chart[] };
 /** What a chart of a dashboard shows at the moment. The command is the one that was saved. */
-export type ChartAnswer = { command: string; answer?: Answer; error?: string };
+export type ChartAnswer = { command: string; answer?: Answer; also?: Answer[]; error?: string };
 
 export type Question = {
   metric: string;

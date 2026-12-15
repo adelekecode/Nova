@@ -64,7 +64,7 @@ export function Databases() {
             ? `All ${limit} are in use. Delete one to make room.`
             : `${data.length} of ${limit}`}
         </span>
-        <Button icon="plus" onClick={openNew} disabled={isFull}>
+        <Button icon="plus" data-tour="new-database" onClick={openNew} disabled={isFull}>
           New database
         </Button>
       </PageHeader>

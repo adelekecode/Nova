@@ -53,6 +53,86 @@ enum Outcome {
 }
 
 impl Answer {
+    /// A short text of what it found, for Claude to read. A long answer is cut, and says so.
+    pub fn summary(&self) -> String {
+        use std::fmt::Write;
+        const SERIES: usize = 40;
+        const MOST: usize = 6000;
+        let mut text = format!("Command: {}\n", self.command);
+        match &self.result {
+            Outcome::Series { series } => {
+                let _ = writeln!(
+                    text,
+                    "{} series, {} points. Times are milliseconds since 1970.",
+                    series.len(),
+                    self.points()
+                );
+                for one in series.iter().take(SERIES) {
+                    let values: Vec<f64> = one
+                        .points
+                        .iter()
+                        .map(|(_, value)| *value)
+                        .filter(|value| value.is_finite())
+                        .collect();
+                    let Some(((first_time, _), (last_time, last))) =
+                        one.points.first().zip(one.points.last())
+                    else {
+                        let _ = writeln!(text, "{}: no points", one.key);
+                        continue;
+                    };
+                    if one.points.len() <= 12 {
+                        let points: Vec<String> = one
+                            .points
+                            .iter()
+                            .map(|(time, value)| format!("{time}={value}"))
+                            .collect();
+                        let _ = writeln!(text, "{}: {}", one.key, points.join(" "));
+                    } else {
+                        let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+                        let highest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        #[allow(clippy::cast_precision_loss)]
+                        let average = values.iter().sum::<f64>() / values.len().max(1) as f64;
+                        let _ = writeln!(
+                            text,
+                            "{}: {} points from {first_time} to {last_time}, lowest {lowest}, highest {highest}, average {average:.4}, latest {last}",
+                            one.key,
+                            one.points.len(),
+                        );
+                    }
+                }
+                if series.len() > SERIES {
+                    let _ = writeln!(text, "And {} more series.", series.len() - SERIES);
+                }
+            }
+            Outcome::Names { names, has_more } => {
+                let more = if *has_more { ", and more" } else { "" };
+                let _ = writeln!(text, "{}{more}", names.join(", "));
+            }
+            Outcome::Counts { columns, rows } => {
+                let _ = writeln!(text, "{}", columns.join(", "));
+                for (name, numbers) in rows.iter().take(60) {
+                    let numbers: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+                    let _ = writeln!(text, "{name}: {}", numbers.join(", "));
+                }
+            }
+            Outcome::Facts { facts } => {
+                for (name, value) in facts {
+                    let _ = writeln!(text, "{name}: {value}");
+                }
+            }
+            Outcome::Text { text: said } => text.push_str(said),
+        }
+        if text.len() > MOST {
+            let mut end = MOST;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n(cut here, as it is long)");
+        }
+        text
+    }
+
     /// How many points it has, in all series together.
     pub fn points(&self) -> usize {
         match &self.result {

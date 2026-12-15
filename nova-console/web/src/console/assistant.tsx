@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import { call, messageOf, type Answer, type Metric } from "../lib/api.ts";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { messageOf, type Answer, type Metric } from "../lib/api.ts";
 import { plural, value as show } from "../lib/format.ts";
+import { runJob } from "../lib/jobs.ts";
+import { PanelEdge, usePanelWidth } from "../ui/panel.tsx";
+import { VoiceButton } from "../ui/voice.tsx";
 import { Button, IconButton, Problem } from "../ui/basics.tsx";
 import { Command } from "../ui/code.tsx";
 import { Icon } from "../ui/icons.tsx";
@@ -93,6 +96,7 @@ export function useAssistant(
     () => conversations.get(databaseId) ?? [],
   );
   const [isBusy, setBusy] = useState(false);
+  const [step, setStep] = useState<string>();
   const [error, setError] = useState<unknown>();
   const [left, setLeft] = useState<number>();
   const asking = useRef<AbortController>(undefined);
@@ -110,10 +114,10 @@ export function useAssistant(
     const { signal } = (asking.current = new AbortController());
     setTurns(turns);
     setError(undefined);
+    setStep(undefined);
     setBusy(true);
     try {
-      const reply = await call<Reply>(
-        "POST",
+      const reply = await runJob<Reply>(
         `/databases/${databaseId}/assistant`,
         {
           turns: turns
@@ -127,6 +131,7 @@ export function useAssistant(
           clock: String(new Date()).slice(0, 100),
         },
         signal,
+        setStep,
       );
       if (signal.aborted) return;
       setTurns([
@@ -150,6 +155,7 @@ export function useAssistant(
   return {
     turns,
     isBusy,
+    step,
     error,
     left,
     ask: (text: string) => {
@@ -203,8 +209,9 @@ export function AssistantPanel({
   onCommand,
   onClose,
 }: Props) {
-  const { turns, isBusy, error, left, ask, retry, reset } = assistant;
+  const { turns, isBusy, step, error, left, ask, retry, reset } = assistant;
   const [text, setText] = useState("");
+  const panel = usePanelWidth("nova-assistant-width", 400);
   const log = useRef<HTMLDivElement>(null);
   useEffect(() => {
     log.current?.scrollTo({ top: log.current.scrollHeight });
@@ -222,8 +229,10 @@ export function AssistantPanel({
       onKeyDown={(event) => {
         if (event.key === "Escape") onClose();
       }}
-      className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-line bg-surface max-xl:shadow-float sm:w-[24rem] xl:static xl:z-auto xl:w-[22rem] xl:shrink-0 2xl:w-[25rem]"
+      style={{ "--panel": `${panel.width}px` } as CSSProperties}
+      className="fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-line bg-surface max-xl:shadow-float sm:w-[24rem] xl:relative xl:z-auto xl:w-(--panel) xl:shrink-0"
     >
+      <PanelEdge panel={panel} label="Width of the assistant" />
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
         <Icon name="assistant" className="text-accent" />
         <h2 className="title flex-1 text-[15px]">Assistant</h2>
@@ -320,11 +329,20 @@ export function AssistantPanel({
           ),
         )}
         {isBusy && (
-          <p className="breathing text-sm text-muted">
-            Thinking about your data…
+          <p className="breathing flex items-center gap-2 text-sm text-muted">
+            <Icon
+              name="assistant"
+              size={14}
+              className="shrink-0 animate-spin text-accent [animation-duration:2.4s]"
+            />
+            <span className="min-w-0 truncate">
+              {step ?? "Thinking about your data"}…
+            </span>
           </p>
         )}
-        {Boolean(error) && <Problem onRetry={retry}>{messageOf(error)}</Problem>}
+        {Boolean(error) && (
+          <Problem onRetry={retry}>{messageOf(error)}</Problem>
+        )}
         {/* Leaving the page ends a question, but it stays in the conversation. */}
         {!error && !isBusy && turns.at(-1)?.isPerson && (
           <Button look="quiet" size="small" onClick={retry}>
@@ -354,6 +372,7 @@ export function AssistantPanel({
             }}
             className="max-h-40 min-w-0 flex-1 resize-none bg-transparent py-1 text-base [field-sizing:content] outline-none placeholder:text-faint sm:text-sm"
           />
+          <VoiceButton text={text} onText={setText} disabled={isBusy} />
           <button
             type="submit"
             aria-label="Ask"
@@ -372,8 +391,8 @@ export function AssistantPanel({
             </b>
           )}
           Answers come from Claude and can be wrong. It sees your questions, the
-          names in this database, and a summary of the result. It can read, but
-          never change anything.
+          names in this database, and what its own queries find. It can read,
+          but never change anything.
         </p>
       </form>
     </aside>
