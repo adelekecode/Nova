@@ -66,7 +66,6 @@ struct Serving {
     logins: Option<Arc<Logins>>,
 }
 
-/// Says how short memory is, for the status.
 /// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
@@ -91,6 +90,7 @@ fn describe_addresses(
     line("http", &http);
 }
 
+/// Says how short memory is, for the status.
 const fn memory_level(level: u8) -> &'static str {
     match level {
         0 => "no",
