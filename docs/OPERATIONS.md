@@ -427,7 +427,8 @@ memory. From that it chooses a level, and uses less at each one:
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
 a segment is full, as usual, and at level 3 at once. Writing a segment, and merging segments, takes about 400 bytes for
 each series in it until it is done. `nova_memory_bytes` includes that, but writes don't wait for it, because merges are
-what makes room for them when series fill the memory.
+what makes room for them when series fill the memory. It also includes points and indexes that have left for the disk
+or a merge while a query still reads them, until that query ends.
 
 Files that the kernel can drop at once count as left, since they would only fill the memory up otherwise. Levels start
 early, so that Nova has time to free memory before the container's limit.
