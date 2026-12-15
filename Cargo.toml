@@ -50,6 +50,7 @@ rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "
 proptest = { version = "1.7", default-features = false, features = ["std"] }
 regex = { version = "1.12", default-features = false, features = ["std", "unicode"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 rustyline = "17.0"
 rustix = { version = "1.1", default-features = false, features = ["std"] }
 tempfile = "3.20"

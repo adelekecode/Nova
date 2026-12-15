@@ -140,6 +140,7 @@ fn access(arguments: &Arguments) -> anyhow::Result<Access> {
         )?,
         encryption: match &arguments.tls_ca {
             Some(file) => Some(read_certificates(file)?),
+            None if arguments.tls => Some(trust_system()?),
             None => None,
         },
     })
@@ -151,7 +152,17 @@ fn read_certificates(file: &Path) -> anyhow::Result<Encryption> {
         .with_context(|| format!("--tls-ca can't be used: {}", file.display()))
 }
 
+#[cfg(feature = "tls")]
+fn trust_system() -> anyhow::Result<Encryption> {
+    Encryption::trusting_system().context("--tls can't be used, but --tls-ca can")
+}
+
 #[cfg(not(feature = "tls"))]
 fn read_certificates(_file: &Path) -> anyhow::Result<Encryption> {
     anyhow::bail!("--tls-ca can't be used: this program was built without encryption")
+}
+
+#[cfg(not(feature = "tls"))]
+fn trust_system() -> anyhow::Result<Encryption> {
+    anyhow::bail!("--tls can't be used: this program was built without encryption")
 }

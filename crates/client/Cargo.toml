@@ -9,13 +9,14 @@ repository.workspace = true
 
 [features]
 # Encrypted connections. This needs a C compiler.
-tls = ["dep:rustls", "dep:tokio-rustls"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-rustls"]
 
 [dependencies]
 nova-protocol.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
 rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }

@@ -105,7 +105,7 @@ impl Access {
         {
             eprintln!(
                 "Warning: the connection isn't encrypted, so others on the network can read the password and the \
-                 data. If the server has an address for encrypted connections, use that with --tls-ca"
+                 data. If the server has an address for encrypted connections, use that with --tls or --tls-ca"
             );
         }
     }

@@ -96,6 +96,28 @@ fn sends_commands_over_an_encrypted_connection() {
         assert!(error.contains(expected), "{output}{error}");
         assert!(!error.contains("cargo run"), "{error}");
     }
+    // What the system trusts is what this variable says, if there is one.
+    let system = |list: &str| {
+        let mut command = client(address, None);
+        command.arg("--tls").env("SSL_CERT_FILE", file(list));
+        command
+    };
+    let (worked, output, error) = run(system("cert.pem").arg("PING"));
+    assert!(worked, "{output}{error}");
+    // A file that is given is the only one that counts.
+    let mut both = system("other.pem");
+    let (worked, output, error) = run(both.arg("--tls-ca").arg(file("cert.pem")).arg("PING"));
+    assert!(worked, "{output}{error}");
+    for (list, expected) in [
+        ("other.pem", "isn't one that this client trusts"),
+        ("key.pem", "--tls can't be used, but --tls-ca can"),
+        ("missing.pem", "--tls can't be used, but --tls-ca can"),
+    ] {
+        let (worked, output, error) = run(system(list).arg("PING"));
+        assert!(!worked, "{output}{error}");
+        assert!(error.contains(expected), "{output}{error}");
+    }
+
     let (worked, output, _) = run(client(address, Some("other.pem")).arg("DOCTOR"));
     assert!(!worked);
     assert!(

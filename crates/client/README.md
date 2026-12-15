@@ -48,6 +48,9 @@ let client = Options::new("nova.example:7425")
     .await?;
 ```
 
+`Encryption::trusting_system()` trusts what other programs on the computer trust, such as certificates from well-known
+issuers.
+
 If `main` returns an error, as above, Rust prints it in a form for developers, such as
 `Connect { address: "127.0.0.1:7422", .. }`. For a text that is easier to read, use
 [anyhow](https://docs.rs/anyhow), as the examples do.

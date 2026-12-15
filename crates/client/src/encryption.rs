@@ -46,6 +46,33 @@ impl Encryption {
         if roots.is_empty() {
             return Err(invalid("there is no certificate in it"));
         }
+        Self::with_roots(roots)
+    }
+
+    /// Trusts the servers that other programs on this system trust too, so those with a certificate from a well-known
+    /// issuer. On Linux, the variables `SSL_CERT_FILE` and `SSL_CERT_DIR` can say where the list is.
+    ///
+    /// The list is read once, which can take some tenths of a second. Keep the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no list, or no certificate in it can be read.
+    pub fn trusting_system() -> io::Result<Self> {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        // These lists usually have some that are too old or unusual. Without them, fewer servers are trusted.
+        let (usable, _) = roots.add_parsable_certificates(found.certs);
+        if usable == 0 {
+            let reason = match found.errors.first() {
+                Some(error) => format!("the system has no list of certificates to trust: {error}"),
+                None => "the system has no list of certificates to trust".to_owned(),
+            };
+            return Err(io::Error::new(ErrorKind::NotFound, reason));
+        }
+        Self::with_roots(roots)
+    }
+
+    fn with_roots(roots: RootCertStore) -> io::Result<Self> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

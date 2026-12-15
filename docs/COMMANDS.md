@@ -383,16 +383,19 @@ printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 
 ### Encryption
 
-If the server has [an address for encrypted connections](OPERATIONS.md#encryption), give `nova-cli` that address and a file
-with the certificate to trust. `NOVA_TLS_CA` can name it too:
+If the server has [an address for encrypted connections](OPERATIONS.md#encryption), give `nova-cli` that address and say
+which certificates to trust:
 
 ```bash
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls
 cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
 ```
 
-The file is the certificate of the server itself if you made that, and otherwise that of its issuer. On Linux, those of all
-well-known issuers are usually in `/etc/ssl/certs/ca-certificates.crt`. The certificate has to be for the host in the
-address.
+- `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
+- `--tls-ca` only trusts what is in a file. That is the certificate of the server itself if you made it, and otherwise that
+  of its issuer. `NOVA_TLS_CA` can name the file too.
+
+The certificate has to be for the host in the address.
 
 Before `nova-cli` sends a password to another machine without encryption, it warns you. There is no option to trust any
 server.
