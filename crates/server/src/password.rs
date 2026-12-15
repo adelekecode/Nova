@@ -164,6 +164,7 @@ pub fn check_exposure(
         "Nova would accept connections from other machines at {address}, but has no password.
 Do one of these:
   - Set a password with NOVA_PASSWORD_FILE or {PASSWORD_VARIABLE}. `nova-server password` makes one.
+    Several users can have their own with NOVA_USERS_FILE.
   - Listen on 127.0.0.1 only.
   - Set NOVA_ALLOW_WITHOUT_PASSWORD=true if everyone who can connect may read and change all data."
     )

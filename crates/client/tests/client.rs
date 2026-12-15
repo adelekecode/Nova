@@ -360,6 +360,11 @@ async fn logs_in_with_a_password() {
     let wrong = Options::new(&address).password("staple-horse-battery");
     assert_eq!(refusal(wrong).await, "WRONGPASS");
 
+    let named = Options::new(&address).user("default").password(PASSWORD);
+    named.connect().await.unwrap();
+    let other = Options::new(&address).user("ann").password(PASSWORD);
+    assert_eq!(refusal(other).await, "WRONGPASS");
+
     // A client that expects a password should know that there is none.
     server.stop().await;
     let _server = start(&address, None).await;
@@ -370,6 +375,20 @@ async fn logs_in_with_a_password() {
         let error = options.connect().await.unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
         assert!(!shown(&error).contains("horse"), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn names_of_users_cannot_be_other_commands() {
+    let start = || Options::new("127.0.0.1:1").password("correct-horse-battery");
+    for options in [
+        start().user(""),
+        start().user("ann ben"),
+        start().user("ann x\nWRITE planted 1 1"),
+        Options::new("127.0.0.1:1").user("ann"),
+    ] {
+        let error = options.connect().await.unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
 }
 

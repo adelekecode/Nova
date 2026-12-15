@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write,
     sync::{
-        Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime},
@@ -16,7 +16,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
-    problems::Problem,
+    logins::Logins, problems::Problem,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -30,6 +30,8 @@ pub struct Monitor {
     serving: OnceLock<Serving>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
+    /// Why changed files with passwords or certificates can't be used.
+    reload_failure: Mutex<Option<String>>,
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
@@ -58,7 +60,8 @@ struct Serving {
     /// Weak, so that monitoring never keeps the database open.
     engine: Weak<Engine>,
     limits: ServerLimits,
-    has_password: bool,
+    /// Who may connect, if not everyone may.
+    logins: Option<Arc<Logins>>,
 }
 
 impl Default for Monitor {
@@ -69,6 +72,7 @@ impl Default for Monitor {
             phase: Mutex::new(Phase::Starting),
             serving: OnceLock::new(),
             writer_stopped: AtomicBool::new(false),
+            reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
         }
@@ -76,13 +80,18 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    pub(crate) fn start(&self, engine: &SharedEngine, limits: ServerLimits, has_password: bool) {
+    pub(crate) fn start(
+        &self,
+        engine: &SharedEngine,
+        limits: ServerLimits,
+        logins: Option<Arc<Logins>>,
+    ) {
         let engine = SharedEngine::downgrade(engine);
         // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
         let _ = self.serving.set(Serving {
             engine,
             limits,
-            has_password,
+            logins,
         });
         *self.lock_phase() = Phase::Running;
     }
@@ -93,6 +102,21 @@ impl Monitor {
 
     pub(crate) fn stop(&self) {
         *self.lock_phase() = Phase::Stopping;
+    }
+
+    /// Says why changed files with passwords or certificates can't be used, or that they are.
+    pub(crate) fn report_reload(&self, failure: Option<String>) {
+        *self.lock_reload() = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_failure(&self) -> Option<String> {
+        self.lock_reload().clone()
+    }
+
+    fn lock_reload(&self) -> MutexGuard<'_, Option<String>> {
+        let failure = self.reload_failure.lock();
+        failure.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn report_writer_stopped(&self) {
@@ -163,12 +187,11 @@ impl Monitor {
                 "connections_before_login",
                 &metrics.connections_before_login.get(),
             );
-            let password = if serving.has_password {
-                "needed"
-            } else {
-                "none"
-            };
+            let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
+            if let Some(logins) = &serving.logins {
+                line("users", &logins.users());
+            }
             if let Some(addresses) = self.addresses.get() {
                 let encryption = match (addresses.is_plain, addresses.is_encrypted) {
                     (true, true) => "on one of two addresses",
@@ -264,6 +287,13 @@ impl Monitor {
         let mut problems = Vec::new();
         if let Some((problem, text)) = self.fatal_problem() {
             problems.push((problem, text.to_owned()));
+        }
+        if let Some(failure) = &*self.lock_reload() {
+            let text = format!(
+                "changed passwords or certificates can't be used, so the old ones still are: {}",
+                failure.replace('\n', " ")
+            );
+            problems.push((Problem::ReloadFailed, text));
         }
         for (problem, what, failure) in [
             (
@@ -363,7 +393,7 @@ impl Monitor {
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
             write_engine_metrics(engine.metrics(), &mut text);
-            write_engine_status(&engine, &mut text);
+            write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
             if engine.backup_directory().is_some() {
                 write_backup_metrics(&engine, &mut text);
             }
@@ -751,7 +781,7 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, text: &mut Exposition) {
+fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Exposition) {
     let status = engine.status();
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
@@ -809,6 +839,7 @@ fn write_engine_status(engine: &Engine, text: &mut Exposition) {
         ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
+        ("reload", has_reload_failed),
     ];
     let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
     text.gauges(
@@ -885,7 +916,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -912,7 +943,7 @@ mod tests {
         limits.series.series = 1;
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
@@ -934,7 +965,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         let (queue, task) = WriteQueue::start(
             Arc::clone(&engine),
             Arc::clone(&monitor),
@@ -960,7 +991,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), false);
+        monitor.start(&engine, ServerLimits::default(), None);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());

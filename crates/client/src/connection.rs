@@ -98,16 +98,17 @@ impl Connection {
     /// A server without one accepts the connection, says so, and closes it. Without this check, the first
     /// request could get lost that way, and nobody would know whether it was carried out.
     pub async fn open(options: &Options) -> Result<Self, NotOpened> {
-        let password = options.password.as_ref();
+        let (user, password) = (options.user.as_deref(), options.password.as_ref());
         let mut connection = Self {
             stream: Stream::open(options).await?,
             input: Vec::new(),
         };
         let (requests, expected): (_, &[_]) = match password {
-            Some(password) => (
-                format!("AUTH {}\nPING\n", password.reveal()),
-                &["OK", "PONG"],
-            ),
+            Some(password) => {
+                let user = user.unwrap_or("default");
+                let requests = format!("AUTH {user} {}\nPING\n", password.reveal());
+                (requests, &["OK", "PONG"])
+            }
             None => ("PING\n".to_owned(), &["PONG"]),
         };
         let mut answers = Vec::new();

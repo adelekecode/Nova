@@ -279,6 +279,27 @@ impl Resolved {
         }
         resolved
     }
+
+    /// Finds the series of writes if all of them exist and there is room for every write, without changing
+    /// anything. So it only needs the memory for reading.
+    fn existing(memory: &Memory, writes: &[PreparedWrite]) -> Option<Self> {
+        let mut accepted = Vec::with_capacity(writes.len());
+        let mut bytes = 0;
+        for write in writes {
+            bytes += write.points() * memory::POINT_BYTES;
+            memory.check_room(bytes).ok()?;
+            let records = write.records.iter();
+            let found = records
+                .map(|record| Some((memory.index.id(&record.series)?, record.point.clone())));
+            accepted.push(found.collect::<Option<Vec<_>>>()?);
+        }
+        Some(Self {
+            results: writes.iter().map(|_| Ok(0)).collect(),
+            accepted,
+            created: Vec::new(),
+            refused: None,
+        })
+    }
 }
 
 /// A validated and encoded write, ready for [`Engine::commit`].
@@ -801,11 +822,24 @@ impl Engine {
         // then, new series have no points and stay invisible.
         let mut needed = points * memory::POINT_BYTES;
         let mut includes_series = false;
-        let (mut memory, resolved) = loop {
+        // Most writes are for series that exist. Those are found while queries go on, and only creating series
+        // keeps queries out. Only a commit adds points or series, and it holds the log, so what is found stays
+        // true. Merges remove series that have no points, but not those that are being stored.
+        let (memory, resolved) = loop {
             let had_room = shared.make_room(&mut log, needed)?;
             #[cfg(test)]
             if let Some(call) = &shared.hook.made_room {
                 call();
+            }
+            if had_room && !includes_series {
+                let memory = shared.read_memory();
+                if !memory.has_room(needed) {
+                    continue;
+                }
+                if let Some(resolved) = Resolved::existing(&memory, &writes) {
+                    memory.start_storing(resolved.accepted.iter().flatten().map(|(id, _)| *id));
+                    break (None, resolved);
+                }
             }
             let mut memory = shared.write_memory();
             // If the index of a segment has just taken up the room, merging can make some again. This ends, because no
@@ -817,7 +851,7 @@ impl Engine {
             let can_make_more = had_room && !includes_series;
             let mut resolved = Resolved::new(&mut memory, &writes, can_make_more);
             if !can_make_more || resolved.refused.is_none() {
-                break (memory, resolved);
+                break (Some(memory), resolved);
             }
             memory.forget(resolved.created.drain(..));
             let series = writes.iter().flat_map(PreparedWrite::series);
@@ -835,15 +869,15 @@ impl Engine {
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
-        if let Some(full) = refused {
-            memory.warn_of_refusal(full);
+        let mut new_keys = Vec::new();
+        if let Some(mut memory) = memory {
+            if let Some(full) = refused {
+                memory.warn_of_refusal(full);
+            }
+            memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
+            let keys = created.iter().map(|id| memory.index.shared_key(*id));
+            new_keys.extend(keys);
         }
-        memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
-        let new_keys: Vec<_> = created
-            .iter()
-            .map(|id| memory.index.shared_key(*id))
-            .collect();
-        drop(memory);
 
         let appended = shared.append(&mut log, &frames);
         let mut memory = shared.write_memory();
