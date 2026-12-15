@@ -13,6 +13,7 @@ use std::{
 
 use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
 use nova_types::{Point, SeriesKey};
+use nova_wal::to_earlier_format;
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
 
@@ -164,7 +165,7 @@ fn a_log_with_a_damaged_start_is_only_repaired_if_its_format_is_known() {
     let _alone = run_alone();
     let directory = damaged_database();
     let wal_path = directory.path().join("nova.wal");
-    let earlier = fs::read(&wal_path).unwrap();
+    let earlier = to_earlier_format(&fs::read(&wal_path).unwrap());
     let repaired = run(directory.path(), &["repair", "--apply"]);
     assert_eq!(repaired.status.code(), Some(0));
     let current = fs::read(&wal_path).unwrap();

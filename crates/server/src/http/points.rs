@@ -494,12 +494,12 @@ mod tests {
             .map(|name| format!("{name}=\"{long}\""))
             .collect();
         let many =
-            (0..5_000).map(|time| format!("cpu {time} 1\nm{{host=\"{}\"}} {time} 2", time % 7));
+            (0..10_000).map(|time| format!("cpu {time} 1\nm{{host=\"{}\"}} {time} 2", time % 7));
         let large = (0..9).map(|time| format!("large{{{}}} {time} 3", labels.join(",")));
         let text: Vec<_> = many.chain(large).collect();
         let points = parse_lines(&text.join("\n")).unwrap();
         points.check();
-        assert_eq!(points.all.len(), 10_009);
+        assert_eq!(points.all.len(), 20_009);
         assert!(points.parts().count() > 10);
     }
 }

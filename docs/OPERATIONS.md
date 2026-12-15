@@ -220,7 +220,7 @@ This also keeps the original log, so nothing is lost for good. Nova never does t
 **A damaged start.** A log begins with what Nova needs to read the rest, twice. If one of the two is damaged, the repair loses
 nothing. If both are, nothing in this log can be read, and you need a backup.
 
-Logs of earlier versions have no such start. If the beginning is so damaged that it's unclear which kind of log it is,
+Logs of earlier versions have no such start, but the first start of this version replaces them. If the beginning is so damaged that it's unclear which kind of log it is,
 `--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
 
 ```bash

@@ -7,7 +7,11 @@ use std::{fs, path::Path};
 
 use nova_engine::{Engine, EngineError, EngineLimits, MemoryLimits};
 use nova_types::{Point, SeriesKey};
+use nova_wal::to_earlier_format;
 use tempfile::tempdir;
+
+/// Bytes of a log without writes. Only a complete one gets its name, so no crash leaves less.
+const EMPTY: usize = 4108;
 
 /// The visible points of each series in [`SERIES`].
 type State = Vec<Vec<Point>>;
@@ -38,12 +42,20 @@ fn state(engine: &Engine) -> State {
         .collect()
 }
 
+/// Returns the log and the lengths of it as an earlier version of Nova would have written them.
+fn earlier(log: &[u8], checkpoints: &[(usize, State)]) -> (Vec<u8>, Vec<(usize, State)>) {
+    // Each write takes the same space in both.
+    let checkpoints = checkpoints.iter().cloned();
+    let checkpoints = checkpoints.map(|(len, state)| (len - EMPTY, state));
+    (to_earlier_format(log), checkpoints.collect())
+}
+
 /// Builds a log of single writes, batches, and an overwrite. Returns its bytes, along with the log
 /// length and visible state after each operation, starting from an empty database.
 fn build_log() -> (Vec<u8>, Vec<(usize, State)>) {
     let directory = tempdir().unwrap();
     let engine = Engine::open(directory.path()).unwrap();
-    let mut checkpoints = vec![(0, state(&engine))];
+    let mut checkpoints = vec![(EMPTY, state(&engine))];
     let operations: [&[(&str, i64, f64)]; 7] = [
         &[("cpu", 100, 1.5)],
         &[("cpu", 200, 2.5), ("mem.used", 100, 80.0)],
@@ -83,19 +95,25 @@ fn open_with_log(directory: &Path, log: &[u8]) -> Result<Engine, EngineError> {
 #[test]
 fn log_cut_at_every_byte_recovers_all_complete_writes() {
     let (log, checkpoints) = build_log();
+    check_cuts(EMPTY, &log, &checkpoints, true);
+    let (log, checkpoints) = earlier(&log, &checkpoints);
+    check_cuts(0, &log, &checkpoints, false);
+}
 
-    for cut in 0..=log.len() {
+fn check_cuts(start: usize, log: &[u8], checkpoints: &[(usize, State)], goes_on: bool) {
+    for cut in start..=log.len() {
         let directory = tempdir().unwrap();
         let (complete_len, expected) = checkpoints.iter().rfind(|(len, _)| *len <= cut).unwrap();
 
         let engine = open_with_log(directory.path(), &log[..cut])
             .unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
         assert_eq!(&state(&engine), expected, "cut at {cut}");
-        assert_eq!(
-            fs::read(engine.wal_path()).unwrap(),
-            log[..*complete_len],
-            "cut at {cut}"
-        );
+        let active = fs::read(engine.wal_path()).unwrap();
+        if goes_on {
+            assert_eq!(active, log[..*complete_len], "cut at {cut}");
+        } else {
+            assert_eq!(active.len(), EMPTY, "cut at {cut}");
+        }
 
         let small = tempdir().unwrap();
         fs::write(small.path().join("nova.wal"), &log[..cut]).unwrap();
@@ -115,13 +133,38 @@ fn log_cut_at_every_byte_recovers_all_complete_writes() {
 
 #[test]
 fn log_damaged_at_any_bit_is_refused_and_left_untouched() {
+    let (log, checkpoints) = build_log();
+    // Nearly all of the start are zeros that look the same.
+    check_damage(&log, (0..30).chain(2000..2002).chain(4090..log.len()));
+    let (log, _) = earlier(&log, &checkpoints);
+    check_damage(&log, 0..log.len());
+}
+
+/// A crash never leaves such a log, but a copy can be cut short.
+#[test]
+fn a_log_that_was_cut_in_its_start_is_refused_or_empty() {
     let (log, _) = build_log();
+    for cut in [1, 12, 13, 14, 24, 100, 4095, 4096, EMPTY - 1] {
+        let directory = tempdir().unwrap();
+        let result = open_with_log(directory.path(), &log[..cut]);
+        // That is how long it takes to see that it's a start.
+        if cut < 14 {
+            assert!(state(&result.unwrap()).iter().all(Vec::is_empty));
+        } else {
+            assert_eq!(result.err().unwrap().code(), "CORRUPT", "cut at {cut}");
+            let found = fs::read(directory.path().join("nova.wal")).unwrap();
+            assert_eq!(found, log[..cut]);
+        }
+    }
+}
+
+fn check_damage(log: &[u8], bytes: impl Iterator<Item = usize>) {
     let directory = tempdir().unwrap();
     let mut undetected = Vec::new();
 
-    for byte in 0..log.len() {
+    for byte in bytes {
         for bit in 0..8 {
-            let mut damaged = log.clone();
+            let mut damaged = log.to_vec();
             damaged[byte] ^= 1 << bit;
             let refused = match open_with_log(directory.path(), &damaged) {
                 Ok(_) => false,

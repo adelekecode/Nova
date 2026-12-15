@@ -234,7 +234,7 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 
 Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
 a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 16 KiB, requests are capped at 256 KiB, the server
+frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
 allows up to 1,024 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
 all connections are in use and another client needs one.
@@ -273,8 +273,8 @@ timestamp order regardless of the order they were written or replayed from the W
 
 `BATCH` validates every point before execution, persists the batch in one checksummed WAL frame,
 and makes the points visible only after that frame is stored. Duplicate `(series, timestamp)` pairs
-inside a batch use the last value in command order. A batch must fit in one 16 KiB frame, where
-each point takes 18 bytes plus its metric name and labels: about 600 points with 9-character names.
+inside a batch use the last value in command order. A batch must fit in one 32 KiB frame, where
+each point takes 18 bytes plus its metric name and labels: about 1,200 points with 9-character names.
 That is usually reached long before the limit on requests.
 
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nova_storage::{LogEnd, Wal, WalError};
+use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError};
 
 use crate::EngineError;
 
@@ -88,8 +88,8 @@ pub fn live(directory: &Path, first_log: u64) -> Result<Vec<LiveLog>, EngineErro
         }
     }
 
-    // A log is replaced only after all of its writes are durable. A crash while the new log was
-    // being created can leave it empty, though, with more writes to the old one after that.
+    // A log is replaced only after all of its writes are durable. If that is interrupted once the new log exists, it
+    // has no writes, though, and the old one can get more after that.
     let mut later_are_empty = true;
     let mut logs = Vec::with_capacity(live.len());
     for number in live.into_iter().rev() {
@@ -120,6 +120,21 @@ pub fn remove_before(directory: &Path, first_log: u64) -> Result<(), WalError> {
     Ok(())
 }
 
+/// Removes what is left of logs whose creation was interrupted. None of them had any writes.
+pub fn remove_unfinished(directory: &Path) -> Result<(), WalError> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let log = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(UNFINISHED_LOG_SUFFIX));
+        if log.and_then(parse_name).is_some() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes a log whose contents are in segments. Log 0 is replaced by a marker, which stops older
 /// versions of Nova from taking the directory for an empty database.
 pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
@@ -137,6 +152,9 @@ pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
         Err(error) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod earlier_tests;
 
 #[cfg(test)]
 mod tests {

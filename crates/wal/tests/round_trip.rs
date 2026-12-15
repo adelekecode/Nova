@@ -1,6 +1,12 @@
 //! Random logs: whatever is written is read back, and damage costs only the writes it hits.
 
-use std::{collections::BTreeMap, fs, ops::Range, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    ops::Range,
+    path::Path,
+};
 
 use nova_types::{
     LabelSet, MAX_LABEL_VALUE_BYTES, MAX_METRIC_NAME_BYTES, MetricName, Point, SeriesKey,
@@ -76,11 +82,33 @@ fn create_log(path: &Path, salt: Option<u32>) -> usize {
     log.len()
 }
 
+/// Returns frames as earlier versions of Nova wrote them. Both formats have the same payloads.
+fn plain(frames: &[WalFrame]) -> Vec<u8> {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    Wal::create(&path).unwrap().write_frames(frames).unwrap();
+    let log = fs::read(&path).unwrap();
+    let mut rest = &log[log.len() - frames.iter().map(WalFrame::size).sum::<usize>()..];
+    let mut plain = Vec::new();
+    for frame in frames {
+        let (bytes, after) = rest.split_at(frame.size());
+        // The checksum over the header makes room for magic bytes.
+        plain.extend([b"NVW1", &bytes[..8], &bytes[12..]].concat());
+        rest = after;
+    }
+    plain
+}
+
 /// Adds one frame for each write to a log, and returns where in the file each of them is.
-fn write_log(path: &Path, writes: &[Vec<WalRecord>]) -> Vec<Range<usize>> {
+fn write_log(path: &Path, salt: Option<u32>, writes: &[Vec<WalRecord>]) -> Vec<Range<usize>> {
     let mut end = usize::try_from(fs::metadata(path).unwrap().len()).unwrap();
     let frames: Vec<_> = writes.iter().map(|records| frame(records)).collect();
-    Wal::open(path).unwrap().append_frames(&frames).unwrap();
+    if salt.is_some() {
+        Wal::open(path).unwrap().append_frames(&frames).unwrap();
+    } else {
+        let mut log = OpenOptions::new().append(true).open(path).unwrap();
+        log.write_all(&plain(&frames)).unwrap();
+    }
     let ranges = frames.iter().map(|frame| {
         let start = end;
         end += frame.size();
@@ -118,7 +146,7 @@ proptest! {
         let mut len = create_log(&path, salt);
         for writes in &appends {
             // Opening the log again each time must not disturb what is already there.
-            len = write_log(&path, writes).last().map_or(len, |range| range.end);
+            len = write_log(&path, salt, writes).last().map_or(len, |range| range.end);
         }
 
         let writes = appends.concat();
@@ -143,7 +171,7 @@ proptest! {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         let start = create_log(&path, salt);
-        let ranges = write_log(&path, &writes);
+        let ranges = write_log(&path, salt, &writes);
         let cut = start + cut.index(ranges[ranges.len() - 1].end - start + 1);
         let complete = ranges.iter().filter(|range| range.end <= cut).count();
         let complete_len = ranges[..complete].last().map_or(start, |range| range.end);
@@ -164,7 +192,7 @@ proptest! {
         prop_assert_eq!(exact(&replay(&path, LogEnd::Open).unwrap()), &expected[..]);
         prop_assert_eq!(fs::metadata(&path).unwrap().len(), complete_len as u64);
 
-        write_log(&path, std::slice::from_ref(&later));
+        write_log(&path, salt, std::slice::from_ref(&later));
         expected.extend(exact(&later));
         prop_assert_eq!(exact(&replay(&path, LogEnd::Closed).unwrap()), expected);
     }
@@ -178,7 +206,7 @@ proptest! {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nova.wal");
         create_log(&path, salt);
-        let ranges = write_log(&path, &writes);
+        let ranges = write_log(&path, salt, &writes);
         let mut log = fs::read(&path).unwrap();
         // One changed byte per write is always noticed. More could cancel each other out.
         let damage: BTreeMap<_, _> = damage

@@ -175,7 +175,8 @@ fn an_engine_watches_its_disk() {
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
     let log = std::fs::metadata(directory.path().join("nova.wal")).unwrap();
     assert_eq!(engine.status().disk.unwrap().log_bytes, log.len());
-    assert!(log.len() > 0);
+    // Without the point, it would have 4,108.
+    assert!(log.len() > 4108);
 }
 
 // How an engine uses the limits.

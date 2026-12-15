@@ -411,26 +411,27 @@ fn a_log_also_ends_once_it_is_large() {
     let size = |engine: &Engine| fs::metadata(engine.wal_path()).unwrap().len();
 
     let engine = open();
-    assert_eq!(log(&engine), (0, 0));
+    let start = size(&engine);
+    assert_eq!(log(&engine), (0, start));
     write(&engine, 1).unwrap();
-    let one = size(&engine);
+    let one = size(&engine) - start;
     assert!(one > 0);
-    assert_eq!(log(&engine), (0, one));
+    assert_eq!(log(&engine), (0, start + one));
     drop(engine);
     // What was written before the start counts, too.
     let engine = open();
     write(&engine, 2).unwrap();
-    assert_eq!(size(&engine), 2 * one);
-    assert_eq!(log(&engine), (0, 2 * one));
+    assert_eq!(size(&engine), start + 2 * one);
+    assert_eq!(log(&engine), (0, start + 2 * one));
 
     // The first write after this reaches the limit, and the next one is in a new log.
     engine.shared.lock_log().bytes = MAX_LOG_BYTES - 2 * one;
     write(&engine, 3).unwrap();
     assert_eq!(log(&engine), (0, MAX_LOG_BYTES - one));
     write(&engine, 4).unwrap();
-    assert_eq!(log(&engine), (1, 0));
+    assert_eq!(log(&engine), (1, start));
     write(&engine, 5).unwrap();
-    assert_eq!(log(&engine), (1, one));
+    assert_eq!(log(&engine), (1, start + one));
     assert_eq!(timestamps(&engine), [1, 2, 3, 4, 5]);
     drop(engine);
     assert_eq!(timestamps(&open()), [1, 2, 3, 4, 5]);

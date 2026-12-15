@@ -585,6 +585,7 @@ impl Engine {
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log())?;
+        logs::remove_unfinished(directory)?;
 
         let last_deletion = deletions.last_log();
         memory.description_bytes = descriptions.bytes();
@@ -593,14 +594,11 @@ impl Engine {
             memory.add_disk_segment(Arc::clone(segment));
         }
         let logs = logs::live(directory, store.first_log())?;
-        let (number, wal, bytes) = match logs.last() {
-            Some(last) => {
-                let wal = Wal::open(&last.path)?;
-                let bytes = fs::metadata(&last.path).map_err(WalError::from)?.len();
-                (last.number, wal, bytes)
-            }
-            None => (0, Wal::create(logs::path(directory, 0))?, 0),
+        let (number, wal) = match logs.last() {
+            Some(last) => (last.number, Wal::open(&last.path)?),
+            None => (0, Wal::create(logs::path(directory, 0))?),
         };
+        let bytes = wal.file_bytes()?;
         if let Some(missing) = last_deletion.filter(|&last| last > number) {
             // New writes would go to a log that counts as older than the deletion.
             return Err(EngineError::MissingLog(logs::path(directory, missing)));
@@ -736,6 +734,13 @@ impl Engine {
             let records = writes.iter().flat_map(|write| &write.records);
             shared.note_refused(records.map(|record| record.point.timestamp));
             return Err(EngineError::DiskFull(free));
+        }
+        if let Err(error) = shared.leave_earlier_log(&mut log) {
+            if error.is_disk_full() {
+                let records = writes.iter().flat_map(|write| &write.records);
+                shared.note_refused(records.map(|record| record.point.timestamp));
+            }
+            return Err(error);
         }
         // Reads can run while the log is synchronized, so the lock is taken again afterwards. Until
         // then, new series have no points and stay invisible.
@@ -1329,9 +1334,15 @@ impl Shared {
             if position + 1 < logs.len() {
                 self.write_memory().seal(Some(log.number + 1));
                 self.signals.request();
-            } else if is_split {
+                continue;
+            }
+            let mut active = self.lock_log();
+            if let Err(error) = self.leave_earlier_log(&mut active) {
+                // Queries work without it, and so does what can free space on a full disk.
+                warn!(%error, "failed to start a new log; writes are refused until it works");
+            } else if is_split && active.number == log.number {
                 // Otherwise every restart would replay this log in full until the next checkpoint.
-                self.replace_log(&mut self.lock_log());
+                self.replace_log(&mut active);
             }
         }
         Ok(())
@@ -1377,6 +1388,19 @@ impl Shared {
         result
     }
 
+    /// Starts a new log if an earlier version of Nova wrote the current one, because nothing can be added to that.
+    fn leave_earlier_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        if log.wal.takes_writes() {
+            return Ok(());
+        }
+        let result = self.try_replace_log(log);
+        if result.is_err() {
+            self.metrics.log_failures.increment();
+        }
+        self.lock_failures().log = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
     /// Starts a new log and seals the points of the old one, so that they can move to disk.
     ///
     /// The old log is made durable first, because recovery relies on every log but the last being
@@ -1396,10 +1420,11 @@ impl Shared {
         self.sync_contents(log)?;
         let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
         self.reach(Stage::LogCreated)?;
+        let bytes = wal.file_bytes()?;
         *log = ActiveLog {
             number,
             wal,
-            bytes: 0,
+            bytes,
             is_stuck: false,
             is_suspect: false,
         };
@@ -1738,7 +1763,7 @@ mod tests {
         time::Duration,
     };
 
-    use nova_storage::{Wal, WalError, WalFrame, WalRecord};
+    use nova_storage::{WalError, WalFrame, WalRecord};
     use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 

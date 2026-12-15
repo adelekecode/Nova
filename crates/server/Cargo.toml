@@ -36,6 +36,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
+nova-wal = { workspace = true, features = ["earlier-format"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

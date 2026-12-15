@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{Monitor, SharedEngine, logins::Origin, new_series::NewSeries};
 
-/// Most writes committed together. Each takes at most about 16 KiB in the log, so this also bounds
+/// Most writes committed together. Each takes at most about 32 KiB in the log, so this also bounds
 /// the log space one group uses. Connections wait for queue space beyond it.
 const MAX_GROUP_WRITES: usize = 1024;
 

@@ -1,8 +1,8 @@
 //! The two formats of a log, and how to tell them apart. RFC 0003 specifies both.
 //!
 //! A plain log begins with its first write. A salted log begins with a start of fixed length, which holds a random
-//! number, the salt. Each frame of it has a checksum over its header, which begins from the salt. A repair writes
-//! salted logs, and everything else still creates plain ones.
+//! number, the salt. Each frame of it has a checksum over its header, which begins from the salt. Earlier versions of
+//! Nova wrote plain logs. They can still be read, but nothing is added to them.
 
 use std::io;
 
@@ -10,8 +10,10 @@ use crc32fast::Hasher;
 
 use crate::{HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, payload};
 
-/// Maximum length of a payload in a salted log, in bytes.
-pub const MAX_SALTED_PAYLOAD_BYTES: u32 = 32 * 1024;
+/// Maximum length of a payload in a plain log, in bytes.
+///
+/// With a larger one, a damaged length could look like a write that was cut off.
+pub const MAX_PLAIN_PAYLOAD_BYTES: u32 = 16 * 1024;
 /// Length of the start of a salted log, in bytes.
 ///
 /// It is a plain frame with a marker that earlier versions don't know, so that they refuse to open the log.
@@ -44,8 +46,8 @@ pub enum Format {
 impl Format {
     pub const fn max_payload_bytes(self) -> u32 {
         match self {
-            Self::Plain => MAX_PAYLOAD_BYTES,
-            Self::Salted(_) => MAX_SALTED_PAYLOAD_BYTES,
+            Self::Plain => MAX_PLAIN_PAYLOAD_BYTES,
+            Self::Salted(_) => MAX_PAYLOAD_BYTES,
         }
     }
 
@@ -163,7 +165,7 @@ pub fn recognize(window: &[u8]) -> Start {
 fn declared_len(window: &[u8]) -> Option<usize> {
     (window.len() >= HEADER_BYTES)
         .then(|| field(window, 4))
-        .filter(|&len| len <= MAX_PAYLOAD_BYTES)
+        .filter(|&len| len <= MAX_PLAIN_PAYLOAD_BYTES)
         .map(|len| len as usize)
 }
 

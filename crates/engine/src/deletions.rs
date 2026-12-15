@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
+    fmt,
     ops::RangeInclusive,
     path::Path,
     sync::{Arc, MutexGuard},
@@ -16,7 +16,7 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, WalError,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, Wal,
     load_deletions, segment_number, store_deletions,
 };
 use nova_types::{MatchKind, MetricName, Selector, SeriesKey};

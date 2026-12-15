@@ -85,7 +85,8 @@ report damage.
 **Repair.** The operating system can write unsynchronized parts of a log in any order. After losing power,
 the log can therefore have a gap that looks like any other damage, and Nova refuses to open it.
 `nova-server repair --apply` keeps every intact write. With `group` this can only affect one group that was
-never acknowledged. With `unsafe` it is much more likely, so plan for it.
+never acknowledged. With `unsafe` it is much more likely, so plan for it. The beginning of a log, without which nothing in it can
+be read, is durable in every mode before the first write.
 
 ## Compatibility
 

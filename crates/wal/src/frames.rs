@@ -7,7 +7,7 @@ use crc32fast::Hasher;
 
 use crate::{
     DAMAGED_START, HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, WalError, WalRecord,
-    format::{Format, MAX_SALTED_PAYLOAD_BYTES, START_BYTES, Start, header_checksum, recognize},
+    format::{Format, MAX_PLAIN_PAYLOAD_BYTES, START_BYTES, Start, header_checksum, recognize},
     payload,
 };
 
@@ -121,9 +121,7 @@ fn parse_salted(window: &[u8], salt: u32) -> Frame {
         return Frame::Unfinished;
     };
     let [len, payload_checksum, checksum] = fields(header);
-    if !(1..=MAX_SALTED_PAYLOAD_BYTES).contains(&len)
-        || header_checksum(&header[..8], salt) != checksum
-    {
+    if !(1..=MAX_PAYLOAD_BYTES).contains(&len) || header_checksum(&header[..8], salt) != checksum {
         return damaged("damaged header");
     }
     let Some(contents) = rest.get(..len as usize) else {
@@ -150,7 +148,7 @@ fn parse_plain(window: &[u8], offset: u64) -> Frame {
         return damaged("invalid magic bytes");
     }
     let [_, len, checksum] = fields(header);
-    if len > MAX_PAYLOAD_BYTES {
+    if len > MAX_PLAIN_PAYLOAD_BYTES {
         return damaged("payload exceeds limit");
     }
     let Some(contents) = rest.get(..len as usize) else {

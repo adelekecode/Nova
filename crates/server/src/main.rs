@@ -102,7 +102,7 @@ impl From<LostFile> for LimitFile {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum LogFormat {
     /// The one that earlier versions of Nova wrote, without a start.
     Earlier,

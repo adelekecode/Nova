@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# Lets tests make logs as earlier versions of Nova wrote them.
+earlier-format = []
 # Lets tests take the place of the disk, and know what losing power would undo.
 watch-sync = []
 

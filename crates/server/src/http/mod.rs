@@ -743,7 +743,7 @@ mod tests {
     use std::{future, net::SocketAddr, sync::Arc, time::Duration};
 
     use hyper::StatusCode;
-    use nova_engine::Engine;
+    use nova_engine::{Engine, PreparedWrite};
     use tempfile::{TempDir, tempdir};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -975,10 +975,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_leaves_while_it_waits_frees_everything() {
-        let server = Server::start(100).await;
+        // So many series fit into one part of a write.
+        let part = PreparedWrite::MAX_BATCH_BYTES
+            / PreparedWrite::point_size(&"b{n=\"9999\"}".parse().unwrap());
+        let server = Server::start(part / 4).await;
         server.write("a", 1_000).await;
         // The first part is stored at once. The second one waits for about four seconds because of it.
-        let waiting = server.send("b", 800).await;
+        let waiting = server.send("b", 2 * part).await;
         let connections = &server.monitor.metrics.http_connections;
         sleep(Duration::from_millis(300)).await;
         assert_eq!(connections.get(), 1);
@@ -994,6 +997,8 @@ mod tests {
         let (answer, time) = server.write("c", 100).await;
         assert!(answer.ends_with("{\"points\":100}\n"), "{answer}");
         assert!(time < Duration::from_secs(7), "{time:?}");
-        assert!(before < 1_800, "{before}");
+        let most = PreparedWrite::MAX_BATCH_BYTES
+            / PreparedWrite::point_size(&"b{n=\"0\"}".parse().unwrap());
+        assert!(before <= 1_000 + most, "{before}");
     }
 }

@@ -25,10 +25,12 @@ pub use repair::{
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const HEADER_BYTES: usize = 12;
+/// Added to the name of a log until its start is durable. Such a file has no writes, and can be removed.
+pub const UNFINISHED_LOG_SUFFIX: &str = ".new";
 const UNFINISHED_IN_CLOSED_LOG: WalError = WalError::Corrupt("unfinished frame in a closed log");
 const DAMAGED_START: WalError = WalError::Corrupt("damaged start of the log");
-/// Maximum length of the payload of a WAL frame that is written, in bytes. A point of any valid series fits.
-pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
+/// Maximum length of the payload of a WAL frame, in bytes. A point of any valid series fits.
+pub const MAX_PAYLOAD_BYTES: u32 = 32 * 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
@@ -203,7 +205,10 @@ impl WalError {
 }
 
 impl Wal {
-    /// Opens or creates a WAL file. New writes are added in the format that it has.
+    /// Opens a WAL file, or creates it if it doesn't exist.
+    ///
+    /// A log from an earlier version can be opened too, but takes no more writes. This includes an empty file, because
+    /// only earlier versions leave one. See [`Wal::takes_writes`].
     ///
     /// # Errors
     ///
@@ -214,15 +219,10 @@ impl Wal {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            let error = io::Error::new(io::ErrorKind::InvalidInput, "a log must be a regular file");
-            return Err(error.into());
+        if file_len(path)?.is_none() {
+            return Self::create(path);
         }
+        let file = OpenOptions::new().append(true).read(true).open(path)?;
         let format = FrameReader::new(&file).begin()?;
         Ok(Self {
             log: FrameLog::new(Arc::new(file)),
@@ -230,19 +230,53 @@ impl Wal {
         })
     }
 
-    /// Creates a WAL file whose name is durable when this returns.
+    /// Creates a WAL file without writes. It is durable when this returns, and so is its name.
+    ///
+    /// The file has its name only once its start is durable, so a crash never leaves a part of one. A file that has no
+    /// writes is replaced, because an earlier attempt can have failed after that.
     ///
     /// # Errors
     ///
-    /// Returns [`WalError::Io`] when the file cannot be created, or already has contents.
+    /// Returns [`WalError::Io`] when the file cannot be created, can have writes, or isn't a regular file.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref();
-        let wal = Self::open(path)?;
-        if wal.log.file.metadata()?.len() > 0 {
+        if file_len(path)?.is_some() && Self::has_frames(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        sync::parent(path)?;
-        Ok(wal)
+        let salt = format::random_salt()?;
+        let unfinished = repair::with_suffix(path, UNFINISHED_LOG_SUFFIX);
+        // After an attempt whose synchronization failed, the system can have dropped its pages for good, even if the next
+        // one succeeds. So each attempt begins with a new file.
+        match std::fs::remove_file(&unfinished) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let mut file = File::create(&unfinished)?;
+        file.write_all(&format::encode_start(salt))?;
+        sync::file(&file)?;
+        drop(file);
+        repair::replace_file(path, &unfinished)?;
+        let file = OpenOptions::new().append(true).read(true).open(path)?;
+        Ok(Self {
+            log: FrameLog::new(Arc::new(file)),
+            format: Format::Salted(salt),
+        })
+    }
+
+    /// Returns whether writes can be added. An earlier version of Nova wrote the log if not, and a new one has to be
+    /// created for them.
+    #[must_use]
+    pub const fn takes_writes(&self) -> bool {
+        matches!(self.format, Format::Salted(_))
+    }
+
+    /// Returns the length of the file in bytes. A log without writes has some already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the system can't tell.
+    pub fn file_bytes(&self) -> Result<u64, WalError> {
+        Ok(LogFile::len(&self.log.file)?)
     }
 
     /// Makes an existing WAL file and its name durable.
@@ -369,6 +403,10 @@ impl Wal {
         frames: impl IntoIterator<Item = &'a WalFrame>,
         sync: bool,
     ) -> Result<(), WalError> {
+        if !self.takes_writes() {
+            let error = "nothing can be added to a log of an earlier version";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, error).into());
+        }
         let mut bytes = Vec::new();
         for frame in frames {
             let [len, checksum] = [4, 8].map(|position| format::field(&frame.0, position));
@@ -545,6 +583,39 @@ impl<F: LogFile> FrameLog<F> {
     }
 }
 
+/// Returns an intact log as an earlier version of Nova would have written it. Nothing else creates such logs anymore.
+///
+/// # Panics
+///
+/// Panics if the log isn't intact.
+#[cfg(feature = "earlier-format")]
+#[must_use]
+pub fn to_earlier_format(log: &[u8]) -> Vec<u8> {
+    let mut rest = &log[START_BYTES..];
+    let mut earlier = Vec::new();
+    while !rest.is_empty() {
+        let [len, checksum] = [0, 4].map(|position| format::field(rest, position));
+        let (frame, after) = rest.split_at(HEADER_BYTES + len as usize);
+        earlier.extend_from_slice(&Format::Plain.header(len, checksum));
+        earlier.extend_from_slice(&frame[HEADER_BYTES..]);
+        rest = after;
+    }
+    earlier
+}
+
+/// Returns the length of a log, or `None` if it doesn't exist. Anything but a regular file is an error.
+fn file_len(path: &Path) -> io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a log must be a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid_len)?;
@@ -565,8 +636,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalFrame,
-        WalRecord,
+        FrameLog, HEADER_BYTES, LogFile, MAGIC, START_BYTES, Wal, WalError, WalFrame, WalRecord,
+        format::MAX_PLAIN_PAYLOAD_BYTES,
     };
 
     /// A real file whose writes, syncs, and truncations can be made to fail.
@@ -639,15 +710,11 @@ mod tests {
         MetricName::new(metric).unwrap().into()
     }
 
-    /// Returns a complete, valid frame holding one point at `timestamp`.
+    /// Returns a complete, valid frame of a plain log, holding one point at `timestamp`.
     fn frame(timestamp: i64) -> Vec<u8> {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("nova.wal");
-        Wal::open(&path)
+        WalFrame::record(&series("cpu.usage"), &Point::new(timestamp, 1.5))
             .unwrap()
-            .append(&series("cpu.usage"), &Point::new(timestamp, 1.5))
-            .unwrap();
-        fs::read(path).unwrap()
+            .0
     }
 
     fn replayed_timestamps(path: &Path) -> Vec<i64> {
@@ -859,13 +926,13 @@ mod tests {
         };
         let mut wal = Wal::open(&path).unwrap();
 
-        // Each record takes 27 bytes after a 4-byte batch header, so 606 fit in 16 KiB.
-        let error = wal.append_batch(&vec![record.clone(); 607]).unwrap_err();
+        // Each record takes 27 bytes after a 4-byte batch header, so 1213 fit in 32 KiB.
+        let error = wal.append_batch(&vec![record.clone(); 1214]).unwrap_err();
         assert!(matches!(error, WalError::BatchTooLarge));
-        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(wal.file_bytes().unwrap(), START_BYTES as u64);
 
-        wal.append_batch(&vec![record; 606]).unwrap();
-        assert_eq!(Wal::replay(&path).unwrap().len(), 606);
+        wal.append_batch(&vec![record; 1213]).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 1213);
     }
 
     #[test]
@@ -961,7 +1028,8 @@ mod tests {
         let valid_len = fs::metadata(&path).unwrap().len();
 
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
+        file.seek(SeekFrom::Start((START_BYTES + HEADER_BYTES) as u64))
+            .unwrap();
         file.write_all(&[0xFF]).unwrap();
         crate::sync::file(&file).unwrap();
         drop(file);
@@ -997,7 +1065,7 @@ mod tests {
         let path = directory.path().join("nova.wal");
         let mut file = File::create(&path).unwrap();
         file.write_all(&MAGIC).unwrap();
-        file.write_all(&(MAX_PAYLOAD_BYTES + 1).to_le_bytes())
+        file.write_all(&(MAX_PLAIN_PAYLOAD_BYTES + 1).to_le_bytes())
             .unwrap();
         file.write_all(&0_u32.to_le_bytes()).unwrap();
         crate::sync::file(&file).unwrap();

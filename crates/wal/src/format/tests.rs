@@ -141,7 +141,7 @@ fn the_bytes_of_a_salted_log_are_fixed() {
     .concat();
     assert_eq!(fs::read(&path).unwrap(), written);
 
-    // Nova reads longer labels, but doesn't write them yet.
+    // Nova only writes this kind if a label needs it, but reads it with any.
     fs::write(&path, [&written[..], BATCH_WITH_LONG_LABELS].concat()).unwrap();
     let [first, second] = batch;
     let expected = [single, first, second, labeled.clone(), labeled];
@@ -636,6 +636,78 @@ fn only_an_empty_log_or_an_intact_start_has_no_frames() {
     ] {
         let (_directory, path) = log_file(&log);
         assert_eq!(Wal::has_frames(&path).unwrap(), expected, "{}", log.len());
+    }
+}
+
+#[test]
+fn only_a_log_without_writes_is_replaced() {
+    let start = encode_start(SALT);
+    let mut damaged = start.clone();
+    damaged[2000] ^= 0x01;
+    let padded = [points(Format::Plain, &[1]), vec![0; 4075]].concat();
+    assert_eq!(padded.len(), START_BYTES);
+    for (log, is_replaced) in [
+        (Vec::new(), true),
+        (start.clone(), true),
+        (points(Format::Plain, &[1]), false),
+        (padded, false),
+        (framed(Format::Plain, &[0; 4096]), false),
+        (salted_log(&[1]), false),
+        (damaged, false),
+        (start_with(&COPY_OF_VERSION_3), false),
+        (start[..100].to_vec(), false),
+    ] {
+        let (directory, path) = log_file(&log);
+        let result = Wal::create(&path);
+        let found = fs::read(&path).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        if is_replaced {
+            let wal = result.unwrap();
+            assert!(wal.takes_writes());
+            assert_eq!(wal.file_bytes().unwrap(), START_BYTES as u64);
+            assert_ne!(found, start, "every log needs its own salt");
+            assert!(!Wal::has_frames(&path).unwrap());
+        } else {
+            let Err(WalError::Io(error)) = result else {
+                panic!("a log with {} bytes was replaced", log.len());
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(found, log);
+        }
+    }
+}
+
+#[test]
+fn creating_a_log_can_be_repeated_after_it_failed() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let unfinished = directory.path().join("nova.wal.new");
+    // It can't be written there, so the log never gets its name.
+    fs::create_dir(&unfinished).unwrap();
+    assert!(Wal::create(&path).is_err());
+    assert!(!path.exists());
+    fs::remove_dir(&unfinished).unwrap();
+
+    // What a crash can leave is longer than a start here, and none of it may stay.
+    fs::write(&unfinished, vec![b'x'; 2 * START_BYTES]).unwrap();
+    let mut wal = Wal::create(&path).unwrap();
+    wal.append(&"cpu".parse().unwrap(), &Point::new(1, 1.5))
+        .unwrap();
+    assert_eq!(timestamps(&path), [1]);
+    assert!(!unfinished.exists());
+}
+
+#[test]
+fn nothing_is_added_to_a_plain_log() {
+    let series: SeriesKey = "cpu".parse().unwrap();
+    for written in [&[][..], &[1, 2]] {
+        let log = points(Format::Plain, written);
+        let (_directory, path) = log_file(&log);
+        let mut wal = Wal::open(&path).unwrap();
+        assert!(!wal.takes_writes());
+        assert!(wal.append(&series, &Point::new(3, 1.5)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), log);
+        assert_eq!(timestamps(&path), written);
     }
 }
 

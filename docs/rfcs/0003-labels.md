@@ -66,8 +66,9 @@ The largest payload grows from 1 KiB to 16 KiB, so that a point of any valid ser
 
 ### Salted logs
 
-*Added in December 2026.* Each entry has a checksum over its header, so Nova always knows where it ends. Nova reads logs of
-this kind, and `nova-server repair` writes them.
+*Added in December 2026.* Each entry has a checksum over its header, so Nova always knows where it ends. Nova writes all logs
+like this. It can still read earlier ones, but never adds to them: the next start moves their points to a segment, and begins
+a new log.
 
 Such a log begins with a start of 4,108 bytes. It is a frame as above with a payload of 4,096 bytes, so that earlier builds
 refuse to open the log:
@@ -92,7 +93,14 @@ After that, each frame is:
 | variable | Payload |
 
 The payload is the same as above, with one more kind. `FC FF` is a batch with labels, where the number of labels and all
-lengths take 2 bytes. `FB FF` and `FD FF` are damage in these frames.
+lengths take 2 bytes. Nova only writes it if one of them doesn't fit into a byte. `FB FF` and `FD FF` are damage in these frames.
+
+Names in these logs can be longer than those that clients can write today, see
+[RFC 0016](0016-longer-names-and-labels.md#what-readers-accept).
+
+**A log gets its name once its start is durable.** Nova writes it to a file that ends in `.new`, synchronizes that, renames it, and
+synchronizes the directory. So a crash never leaves a log with a part of its start, and no write can become durable before it. The
+next start removes such a file. A log that has nothing but its start has no writes, and can be replaced.
 
 If a payload is damaged, a repair leaves out exactly this frame and goes on where it ends. So if bytes are missing in the
 middle of the file, which is rare, the write after them is lost too.
@@ -113,7 +121,8 @@ was lowered since.
 ## Compatibility
 
 - **Upgrading** needs no steps.
-- **Downgrading** works until the log holds a series with labels, or a batch larger than 1 KiB. An
+- **Downgrading** isn't possible once Nova has started with the database, because it then begins a [salted log](#salted-logs).
+  An earlier version refuses to start, says that the log is from a newer one, and changes nothing. Before salted logs, it worked until the log holds a series with labels, or a batch larger than 1 KiB. An
   earlier version then refuses to start and leaves the log alone. It wrongly calls the log damaged, and
   **its `repair --apply` would remove the newer records**. It keeps the original log as a backup.
 - **Later versions** can add record kinds under the reserved values. This version and later ones report
