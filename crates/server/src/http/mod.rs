@@ -45,6 +45,7 @@ use crate::{
     commands::Refusal,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
+    queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
 };
 
@@ -72,11 +73,12 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(max_body_bytes: usize, allow_any_host: bool) -> Self {
+    /// Bodies take up to half of `waiting_bytes` together, and their points up to all of it.
+    pub fn new(max_body_bytes: usize, allow_any_host: bool, waiting_bytes: usize) -> Self {
         Self {
             max_body_bytes,
             allow_any_host,
-            memory: RequestMemory::default(),
+            memory: RequestMemory::new(waiting_bytes),
         }
     }
 }
@@ -700,16 +702,18 @@ impl<'a> Session<'a> {
         }
         let command = parse_query(text, now()).map_err(Refusal::from)?;
         let queries = &self.services.queries;
-        let answer = queries
-            .answer_with(command, |result, _| json::write_result(&result.series))
-            .await?;
-        let wait = self.limits.client_idle_timeout;
-        let Some(room) = self.services.unsent.hold(answer.len(), wait).await else {
-            let message = "there is no room for the answer, because of those that other clients don't read; \
-                           try again later";
-            let refusal = Refusal::new("MEMORY_LIMIT", message);
-            return Err(Failure::unavailable(refusal));
-        };
+        let answered = queries
+            .answer_with(command, JSON_POINT_BYTES, |result, _| {
+                json::write_result(&result.series)
+            })
+            .await;
+        let Answered { answer, room } = answered.map_err(|refusal| {
+            // Clients of other connections don't take their answers. That passes.
+            if refusal.message == NO_ROOM {
+                return Failure::unavailable(refusal);
+            }
+            Failure::from(refusal)
+        })?;
         let answer = Answer::new(answer, Some(room), self.progress.clone());
         let mut response = Response::new(answer);
         response.headers_mut().insert(header::CONTENT_TYPE, JSON);
@@ -751,7 +755,7 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{STATUSES, status};
+    use super::{STATUSES, body::MAX_BODIES_BYTES, status};
     use crate::{HttpAddress, Monitor, ServerLimits, SharedEngine, serve};
 
     /// Documented codes that mean that something is wrong in the server.
@@ -799,6 +803,7 @@ mod tests {
             };
             let limits = ServerLimits {
                 max_new_series_per_second,
+                max_waiting_bytes: 2 * MAX_BODIES_BYTES,
                 ..ServerLimits::default()
             };
             let monitor = Arc::new(Monitor::default());

@@ -381,8 +381,8 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 1 GiB | 4 | 256 MiB |
 | 64 | 64 GiB | 63 | 15.75 GiB |
 
-The system reports slightly less memory than a machine has, so the number can be one lower. While Nova writes the text of an
-answer, it can need more memory than the table says, up to about 100 MB for a query with a million points.
+The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
@@ -390,8 +390,10 @@ set. This is the memory of the machine, or of its container or service if that h
 - `max_memory_bytes` is at most a third of it, so 2 GiB from 6 GiB on.
 - `max_query_memory_bytes` is at most a sixteenth of it, so 256 MiB from 4 GiB on. The 4 queries that always run at once
   can then use a quarter of the memory together.
-- Neither goes below 16 MiB by itself, and neither is ever raised. A number that is set always counts, even if it is the
-  default.
+- Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
+  points. That is 128 MiB from 2 GiB on.
+- None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
+  the default.
 
 | Memory | `max_memory_bytes` | `max_query_memory_bytes` |
 | ---: | ---: | ---: |

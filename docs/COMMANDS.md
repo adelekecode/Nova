@@ -263,8 +263,14 @@ wait for points to move to disk. Nova keeps an index of every file in memory, wi
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
 nothing is left to merge. The message and the log say how much each takes. Then raise `max_memory_bytes`, or
-[keep points for a shorter time](#retention). The limit doesn't cover responses being built, so reading millions of
-points at once needs extra memory.
+[keep points for a shorter time](#retention). A start reads the logs within the same limit, and moves points to disk
+on the way as writes do.
+
+Reads have [limits of their own](OPERATIONS.md#configuration-file). `RANGE` has those of a query: it returns at most
+`max_query_result_points` points, and is refused with `RESULT_LIMIT` otherwise, so read a long range in parts. The text
+of an answer counts toward `max_query_memory_bytes` together with the result. An answer that waits for its client counts
+toward the memory for such answers, and if those of other clients leave no room for it, it is refused with
+`MEMORY_LIMIT`. Try it again later then.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -301,7 +307,7 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query needs more than a [limit](OPERATIONS.md#configuration-file) allows |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |

@@ -19,9 +19,9 @@ use tokio::{
 use super::{Failure, stream::Progress};
 use crate::{commands::Refusal, connection::Held};
 
-/// How much memory the bodies of all requests can take together, and how much their points.
-const MAX_BODIES_BYTES: usize = if cfg!(test) { 8 } else { 64 } * 1024 * 1024;
-const MAX_POINTS_BYTES: usize = 2 * MAX_BODIES_BYTES;
+/// How much memory the bodies of all requests can take together in tests, and how much their points.
+#[cfg(test)]
+pub const MAX_BODIES_BYTES: usize = 8 * 1024 * 1024;
 /// One permit stands for this many bytes.
 const PERMIT_BYTES: usize = 1024;
 /// How long a client has for a body. Each time that another [`BYTES_PER_SECOND`] arrived, it has a second more.
@@ -44,11 +44,12 @@ pub struct RequestMemory {
     pub points: Pool,
 }
 
-impl Default for RequestMemory {
-    fn default() -> Self {
+impl RequestMemory {
+    /// Bodies can take half of `bytes` together, and their points all of it.
+    pub fn new(bytes: usize) -> Self {
         Self {
-            bodies: Pool::new(MAX_BODIES_BYTES),
-            points: Pool::new(MAX_POINTS_BYTES),
+            bodies: Pool::new(bytes / 2),
+            points: Pool::new(bytes),
         }
     }
 }

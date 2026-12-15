@@ -133,6 +133,7 @@ fn defaults_stay_the_same() {
                 max_memory_bytes: 268_435_456,
                 timeout: millis(30_000),
             },
+            max_waiting_bytes: 134_217_728,
         },
         engine: EngineOptions {
             limits: EngineLimits {
@@ -206,6 +207,19 @@ fn limits_for_memory_follow_a_machine_with_little() {
     // Never below 16 MiB, which can hardly work.
     let (total, query, _) = memory_limits("", Some(32 * MIB));
     assert_eq!((total, query), (16 << 20, 16 * MIB));
+
+    // Answers that wait for clients, and requests over HTTP, follow too.
+    let waiting = |memory| {
+        load_on(None, &[], &[], memory)
+            .unwrap()
+            .0
+            .limits
+            .max_waiting_bytes
+    };
+    assert_eq!(waiting(None), 128 << 20);
+    assert_eq!(waiting(Some(64 << 30)), 128 << 20);
+    assert_eq!(waiting(Some(1 << 30)), 64 << 20);
+    assert_eq!(waiting(Some(32 * MIB)), 16 << 20);
 
     // A number that was set always counts, also if it is the default.
     assert_eq!(

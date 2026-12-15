@@ -570,6 +570,8 @@ const MEMORY_PART: u64 = 3;
 /// One query can use one in so many bytes of the memory, if `max_query_memory_bytes` isn't set. So the 4 queries that
 /// always run at once use a quarter of it.
 const QUERY_MEMORY_PART: u64 = 16;
+/// Answers that wait for clients can use one in so many bytes of the memory, and requests over HTTP as much.
+const WAITING_PART: u64 = 16;
 /// Nova doesn't lower a limit for memory below this by itself, since less can hardly work.
 const LEAST_FOLLOWED_BYTES: u64 = 16 << 20;
 
@@ -823,6 +825,9 @@ impl Loader {
                 lowered.push(format!("max_query_memory_bytes to {} MiB", followed >> 20));
             }
         }
+        // This isn't a setting, so it isn't in the note either.
+        let waiting = &mut self.config.limits.max_waiting_bytes;
+        *waiting = (*waiting).min(usize::try_from(follow(WAITING_PART)).unwrap_or(usize::MAX));
         if !lowered.is_empty() {
             self.config.memory_note = Some(format!(
                 "Nova lowered {}, because this process can use {} MiB of memory",

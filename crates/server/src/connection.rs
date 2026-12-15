@@ -10,6 +10,7 @@
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
+    mem,
     pin::Pin,
     sync::{
         Arc,
@@ -28,12 +29,10 @@ use nova_protocol::{
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
 use nova_types::SeriesKey;
-#[cfg(feature = "http")]
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::{Notify, Semaphore, SemaphorePermit, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::{self, sleep_until, timeout},
 };
 
@@ -73,18 +72,20 @@ const MAX_GUEST_UNSENT_BYTES: usize = 256 * 1024;
 /// The connection is closed after this many wrong passwords.
 const MAX_WRONG_PASSWORDS: u32 = 3;
 
-/// How many bytes of answers can wait in this way for all clients together, without the first
+/// How many bytes of answers can wait in this way for all clients together in tests, without the first
 /// [`MAX_OUTPUT_BYTES`] of each.
 const MAX_TOTAL_UNSENT_BYTES: usize = if cfg!(test) {
     2 * 1024 * 1024
 } else {
-    128 * 1024 * 1024
+    crate::MAX_WAITING_BYTES
 };
 
 /// The memory for answers that clients don't take yet, without the first few bytes of each.
 #[derive(Debug)]
 pub struct Unsent {
     bytes: AtomicUsize,
+    /// The most that they can take.
+    limit: AtomicUsize,
     /// Wakes connections that wait for room.
     freed: Notify,
     /// Lets one connection at a time go on without room.
@@ -93,20 +94,26 @@ pub struct Unsent {
 
 impl Default for Unsent {
     fn default() -> Self {
-        Self {
-            bytes: AtomicUsize::new(0),
-            freed: Notify::new(),
-            turn: Arc::new(Semaphore::new(1)),
-        }
+        Self::new(MAX_TOTAL_UNSENT_BYTES)
     }
 }
 
 impl Unsent {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            limit: AtomicUsize::new(limit),
+            freed: Notify::new(),
+            turn: Arc::new(Semaphore::new(1)),
+        }
+    }
+
     /// Takes more memory. Returns false, and changes nothing, if there would be too many bytes in all.
     fn take(&self, bytes: usize) -> bool {
+        let limit = self.limit.load(Ordering::Relaxed);
         let add = |total: usize| {
             let total = total.checked_add(bytes)?;
-            (total <= MAX_TOTAL_UNSENT_BYTES).then_some(total)
+            (total <= limit).then_some(total)
         };
         let added = self
             .bytes
@@ -115,12 +122,11 @@ impl Unsent {
     }
 
     /// Takes memory for one answer, for which this waits if there isn't enough. Returns `None` if that takes too long.
-    #[cfg(feature = "http")]
     pub async fn hold(self: &Arc<Self>, bytes: usize, wait: Duration) -> Option<Held> {
         let held = |bytes, turn| Held {
             total: Arc::clone(self),
             bytes,
-            _turn: turn,
+            turn,
         };
         let bytes = bytes.saturating_sub(MAX_OUTPUT_BYTES);
         let turn = Arc::clone(&self.turn).acquire_owned();
@@ -153,7 +159,7 @@ struct Reservation<'a> {
     total: &'a Unsent,
     bytes: usize,
     /// Set while more answers wait than there is room for.
-    turn: Option<SemaphorePermit<'a>>,
+    turn: Option<OwnedSemaphorePermit>,
 }
 
 impl Reservation<'_> {
@@ -169,6 +175,14 @@ impl Reservation<'_> {
         self.turn = None;
         true
     }
+
+    /// Takes over the memory that was taken for an answer, which is now part of those of this connection.
+    fn adopt(&mut self, mut held: Held) {
+        self.bytes += mem::take(&mut held.bytes);
+        if let Some(turn) = held.turn.take() {
+            self.turn = Some(turn);
+        }
+    }
 }
 
 impl Drop for Reservation<'_> {
@@ -178,15 +192,13 @@ impl Drop for Reservation<'_> {
 }
 
 /// The memory of an answer that was finished before any of it is sent.
-#[cfg(feature = "http")]
 pub struct Held {
     total: Arc<Unsent>,
     bytes: usize,
     /// Set if there are more answers than there is room for.
-    _turn: Option<OwnedSemaphorePermit>,
+    turn: Option<OwnedSemaphorePermit>,
 }
 
-#[cfg(feature = "http")]
 impl Drop for Held {
     fn drop(&mut self) {
         self.total.free(self.bytes);
@@ -457,7 +469,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     async fn wait_for_room(&mut self) -> anyhow::Result<()> {
         let total = self.reservation.total;
         let stall_timeout = self.limits.client_idle_timeout;
-        let turn = total.turn.acquire();
+        let turn = Arc::clone(&total.turn).acquire_owned();
         tokio::pin!(turn);
         let mut until = time::Instant::now() + stall_timeout;
         loop {
@@ -581,7 +593,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
-                commands::execute(command, self.services).await
+                let answered = commands::execute(command, self.services).await;
+                return self.finish_answered(kind, started, answered);
             }
             Err(refusal) => {
                 self.finish_writes().await;
@@ -589,6 +602,23 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
         };
         self.finish(kind, started, result);
+    }
+
+    /// Answers a request whose answer took memory, which this connection takes over once it has the answer.
+    fn finish_answered(
+        &mut self,
+        kind: RequestKind,
+        started: Instant,
+        answered: Result<(Reply, Option<Held>), Refusal>,
+    ) {
+        let (result, room) = match answered {
+            Ok((reply, room)) => (Ok(reply), room),
+            Err(refusal) => (Err(refusal), None),
+        };
+        self.finish(kind, started, result);
+        if let Some(room) = room {
+            self.reservation.adopt(room);
+        }
     }
 
     /// Carries out one of the time-series commands of Redis, or starts to.
@@ -634,7 +664,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Some(Protocol::Resp(version)) => version,
                     _ => Version::default(),
                 };
-                timeseries::read(command, &self.services.queries, version).await
+                let answered = timeseries::read(command, &self.services.queries, version).await;
+                let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
+                return self.finish_answered(kind, started, answered);
             }
             Err(refusal) => {
                 self.finish_writes().await;
@@ -668,7 +700,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
         // Earlier writes can be what creates one of them.
         self.finish_pending().await;
-        let mut creations = std::mem::take(&mut self.creations);
+        let mut creations = mem::take(&mut self.creations);
         self.creation_bytes = 0;
         let mut is_new = Vec::with_capacity(creations.len());
         let mut series = Vec::with_capacity(creations.len());
@@ -1314,7 +1346,7 @@ mod tests {
         let (mut first, mut second) = (reservation(), reservation());
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES - 10));
         assert!(second.resize(10));
-        second.turn = Some(total.turn.try_acquire().unwrap());
+        second.turn = Some(Arc::clone(&total.turn).try_acquire_owned().unwrap());
         assert!(!second.resize(11));
         assert!(total.turn.try_acquire().is_err());
         // What was refused changes nothing, and what is given back can be used by others.

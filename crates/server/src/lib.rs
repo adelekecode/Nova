@@ -74,6 +74,8 @@ pub type SharedEngine = Arc<Engine>;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Maximum number of concurrently active TCP connections.
 pub const MAX_CONNECTIONS: usize = 1024;
+/// Default for [`ServerLimits::max_waiting_bytes`].
+pub const MAX_WAITING_BYTES: usize = 128 * 1024 * 1024;
 /// How long a client can be idle before its connection can be closed to make room for another, in
 /// milliseconds.
 pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
@@ -103,6 +105,10 @@ pub struct ServerLimits {
     pub max_new_series_per_second: usize,
     /// What a single query may use.
     pub query: Limits,
+    /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
+    /// of requests over HTTP may take half as much together, and their points as much. Nova lowers it on machines
+    /// with little memory.
+    pub max_waiting_bytes: usize,
 }
 
 impl Default for ServerLimits {
@@ -115,6 +121,7 @@ impl Default for ServerLimits {
             max_concurrent_queries: None,
             max_new_series_per_second: MAX_NEW_SERIES_PER_SECOND,
             query: Limits::default(),
+            max_waiting_bytes: MAX_WAITING_BYTES,
         }
     }
 }
@@ -255,9 +262,13 @@ pub async fn serve(
     };
     monitor.has_http.store(http.is_some(), Ordering::Relaxed);
     tokio::pin!(shutdown);
-    let shared = http
-        .as_ref()
-        .map(|http| http::Http::new(http.max_body_bytes, http.allow_any_host));
+    let shared = http.as_ref().map(|http| {
+        http::Http::new(
+            http.max_body_bytes,
+            http.allow_any_host,
+            limits.max_waiting_bytes,
+        )
+    });
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
     let logins = password.map(Logins::new).transpose()?.map(Arc::new);
@@ -379,18 +390,20 @@ impl Services {
             Arc::clone(monitor),
             Arc::clone(&new_series),
         );
+        let unsent = Arc::new(Unsent::new(limits.max_waiting_bytes));
         let queries = Queries::new(
             Arc::clone(engine),
             limits.concurrent_queries().number,
             limits.query,
             Arc::clone(monitor),
-        );
+        )
+        .with_answers(Arc::clone(&unsent), limits.client_idle_timeout);
         let services = Self {
             engine: Arc::clone(engine),
             queue,
             queries,
             monitor: Arc::clone(monitor),
-            unsent: Arc::default(),
+            unsent,
             new_series,
             logins,
         };
