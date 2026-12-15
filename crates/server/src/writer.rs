@@ -41,9 +41,13 @@ struct QueuedWrites {
 }
 
 enum Reply {
+    /// What became of the only one.
+    #[cfg(any(feature = "http", test))]
     One(oneshot::Sender<Result<(), CommitError>>),
     /// What became of each, in order.
     All(oneshot::Sender<Vec<Result<(), CommitError>>>),
+    /// Nobody waits for the answers anymore.
+    Nobody,
 }
 
 /// Series that were taken from the budget of an address, because a write could create them.
@@ -306,15 +310,12 @@ impl Collector {
 
     /// Hands over what was collected to the writer.
     pub async fn hand_over(&mut self) {
-        let Some(queued) = self.take() else {
+        if self.writes.is_empty() {
             return;
-        };
-        let count = queued.writes.len();
+        }
+        let count = self.writes.len();
         let (reply, result) = oneshot::channel();
-        let queued = QueuedWrites {
-            reply: Reply::All(reply),
-            ..queued
-        };
+        let queued = self.take(Reply::All(reply));
         // If the writer has stopped, the reply never comes, which says so.
         let _ = self.queue.sender.send(queued).await;
         self.handed_over.push_back((count, result));
@@ -339,18 +340,14 @@ impl Collector {
             .unwrap_or(Err(CommitError::Stopped))
     }
 
-    /// Takes what was collected, as a message for the writer without its reply.
-    fn take(&mut self) -> Option<QueuedWrites> {
-        if self.writes.is_empty() {
-            return None;
-        }
-        let (reply, _) = oneshot::channel();
-        Some(QueuedWrites {
+    /// Takes what was collected, as a message for the writer.
+    fn take(&mut self, reply: Reply) -> QueuedWrites {
+        QueuedWrites {
             writes: mem::take(&mut self.writes),
             payments: mem::take(&mut self.payments),
             memory: self.memory.take(),
-            reply: Reply::One(reply),
-        })
+            reply,
+        }
     }
 }
 
@@ -358,9 +355,10 @@ impl Drop for Collector {
     /// The client sent these writes, and the server has accepted them, so they are stored even if nobody waits for
     /// the answer anymore. Only if the writer can't take them, their address gets back what they paid.
     fn drop(&mut self) {
-        let Some(queued) = self.take() else {
+        if self.writes.is_empty() {
             return;
-        };
+        }
+        let queued = self.take(Reply::Nobody);
         if let Err(error) = self.queue.sender.try_send(queued) {
             let queued = match error {
                 mpsc::error::TrySendError::Full(queued)
@@ -464,12 +462,14 @@ fn commit_groups(
             }
             // The client may have disconnected while its write was in progress.
             match reply {
+                #[cfg(any(feature = "http", test))]
                 Reply::One(reply) => {
                     let _ = reply.send(answers.pop().unwrap_or(Err(CommitError::Stopped)));
                 }
                 Reply::All(reply) => {
                     let _ = reply.send(answers);
                 }
+                Reply::Nobody => {}
             }
         }
     }
