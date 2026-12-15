@@ -1,5 +1,6 @@
 //! Nova's single-node time-series engine.
 
+mod backup;
 mod checkpoint;
 mod counting;
 mod deletions;
@@ -18,6 +19,7 @@ mod required;
 mod reserve;
 mod retention;
 mod segments;
+mod utc;
 mod view;
 
 use std::{
@@ -33,6 +35,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use backup::Backups;
+pub use backup::{
+    BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
+};
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use counting::most_counted;
 pub use deletions::MAX_DELETIONS;
@@ -52,8 +58,8 @@ use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
 pub use nova_storage::{
-    CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport, LostBlock,
-    MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
+    Backup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment, LogRepair, LogReport,
+    LostBlock, MisdescribedBlock, RepairedSegment, SegmentCheck, StorageError,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -67,6 +73,7 @@ pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 use thiserror::Error;
 use tracing::warn;
+pub use utc::UtcTime;
 use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";
@@ -117,6 +124,9 @@ struct Shared {
     signals: Arc<Signals>,
     /// Missing on systems that don't tell how much space is left.
     disk: Option<DiskWatch>,
+    /// They also apply to the disk with the backups.
+    disk_limits: DiskLimits,
+    backups: Backups,
     reserve: Reserve,
     /// The newest timestamp of writes that the disk had no space for. See
     /// [`Shared::newest`].
@@ -160,6 +170,9 @@ struct Hook {
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
+    /// Replaces looking at the disk with the backups.
+    #[cfg(test)]
+    backup_disk: Option<Box<dyn Fn() -> nova_storage::DiskSpace + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -460,6 +473,16 @@ pub enum EngineError {
         .0.display()
     )]
     MissingDescriptions(PathBuf),
+    /// There is too little space for a backup, or the database needs the space that it takes up. The message says
+    /// which. There is no backup, and the database isn't affected.
+    #[error("{0}")]
+    BackupDiskFull(String),
+    /// A backup can't have everything that was confirmed. The message says why.
+    #[error("{0}")]
+    BackupFailed(String),
+    /// A backup was given up because of [`Engine::stop_backups`].
+    #[error("the backup was given up and removed, because the server is stopping")]
+    BackupStopped,
     /// A supplied range was inverted.
     #[error("range start must be less than or equal to range end")]
     InvalidRange,
@@ -494,6 +517,9 @@ impl EngineError {
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
+            Self::BackupDiskFull(_) => "BACKUP_DISK_FULL",
+            Self::BackupFailed(_) => "BACKUP_FAILED",
+            Self::BackupStopped => "BACKUP_STOPPED",
             Self::InvalidRange => "INVALID_RANGE",
             Self::DataDirectoryLocked(_) => "DATA_DIRECTORY_LOCKED",
         }
@@ -562,7 +588,7 @@ impl Engine {
             max_unsynced,
             retention,
             expiry_delay,
-            disk,
+            disk: disk_limits,
         } = options.into();
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
@@ -613,7 +639,8 @@ impl Engine {
         #[cfg(test)]
         let look = hook.disk.take().unwrap_or(look);
         let woken = Arc::clone(&signals);
-        let disk = DiskWatch::start(disk, look, move || woken.request()).map_err(WalError::from)?;
+        let disk =
+            DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
@@ -637,6 +664,8 @@ impl Engine {
             directory: directory.to_owned(),
             signals,
             disk,
+            disk_limits,
+            backups: Backups::default(),
             reserve: Reserve::new(directory),
             newest_refused: AtomicI64::new(i64::MIN),
             metrics: EngineMetrics::default(),

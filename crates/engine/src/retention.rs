@@ -210,7 +210,7 @@ impl SharedRules {
     }
 }
 
-fn to_stored(rules: &[RetentionRule]) -> Vec<StoredRule> {
+pub fn to_stored(rules: &[RetentionRule]) -> Vec<StoredRule> {
     let stored = |rule: &RetentionRule| StoredRule {
         selector: rule.selector.to_string(),
         retention_ms: rule.retention.millis().map_or(0, std::num::NonZero::get),

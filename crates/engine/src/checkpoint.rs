@@ -37,7 +37,7 @@ const FIRST_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 };
 // Tests wait for the next attempt, so it must not be far away after many failures.
-const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
+pub const MAX_CHECKPOINT_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(60)
@@ -101,6 +101,12 @@ pub enum Stage {
     DeletionsRetired,
     /// Acknowledged writes are about to be synchronized.
     LogSync,
+    /// Everything that a backup needs is before the active log.
+    BackupCut,
+    /// A backup knows which segments, rules, deletions, and descriptions it has.
+    BackupCaptured,
+    /// One of the segments is in the backup.
+    BackupSegmentCopied,
     /// Writes are about to be added to the log. Their series exist, but may not have any points.
     #[cfg(test)]
     Append,
@@ -201,6 +207,11 @@ impl Signals {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Waits until the background thread has done something, but not longer than some time. It can also return early.
+    pub fn wait_for_change(&self, time: Duration) {
+        let _ = self.progress.wait_timeout(self.lock(), time);
     }
 
     /// Waits for some time. Returns whether the engine closes.

@@ -258,7 +258,9 @@ impl Drop for BackupWriter {
 
 /// Returns an error unless this can be the name of a backup. It must not lead to another directory, or look like the
 /// name of something else here.
-fn check_name(name: &str) -> Result<(), StorageError> {
+/// Returns whether a backup can have a name. One that is incomplete has another kind of name.
+#[must_use]
+pub fn is_backup_name(name: &str) -> bool {
     let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
     let partial = PARTIAL_SUFFIX.as_bytes();
     // Some file systems don't distinguish upper and lower case.
@@ -266,7 +268,11 @@ fn check_name(name: &str) -> Result<(), StorageError> {
         .as_bytes()
         .last_chunk::<{ PARTIAL_SUFFIX.len() }>()
         .is_some_and(|end| end.eq_ignore_ascii_case(partial));
-    if name.is_empty() || !name.bytes().all(is_allowed) || name.starts_with('.') || is_partial {
+    !name.is_empty() && name.bytes().all(is_allowed) && !name.starts_with('.') && !is_partial
+}
+
+fn check_name(name: &str) -> Result<(), StorageError> {
+    if !is_backup_name(name) {
         return Err(StorageError::InvalidInput(
             "the name of a backup can have letters, digits, `-`, `_`, and `.`, but can't start with a dot or end \
              with `.partial`",
