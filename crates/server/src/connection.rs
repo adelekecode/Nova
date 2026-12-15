@@ -721,8 +721,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let kind = timeseries::Prepared::kind(&command);
         let running = self.services.monitor.metrics.request(kind).running.enter();
         let engine = &self.services.engine;
+        // Only a write that can create its series, or one after others that do, needs to know whether it exists. It
+        // takes a lock that the writer needs too.
         let existing = match &command {
-            TimeSeriesCommand::Add { series, .. } => engine.has_series(series),
+            TimeSeriesCommand::Add {
+                series, options, ..
+            } if *options != CreateOptions::default() || !self.creations.is_empty() => {
+                engine.has_series(series)
+            }
             _ => false,
         };
         let result = match timeseries::Prepared::new(command) {
