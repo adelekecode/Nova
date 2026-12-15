@@ -914,8 +914,9 @@ fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
     let old = START - 3 * DAY;
     write(&engine, "a", [old, old + 1, START, START + 1]);
     write(&engine, "b", [old, old + 1, old + 2, START]);
-    wait_until("a segment to be cleaned", || {
-        engine.metrics().expired_points.get() > 0
+    // The second segment waits for a sweep after the failure, which takes longer on a busy machine.
+    wait_until("both segments to be cleaned", || {
+        engine.metrics().expired_points.get() >= 3
     });
     let_it_run(&engine);
     assert_eq!(engine.metrics().expired_points.get(), 3);

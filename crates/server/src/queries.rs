@@ -853,7 +853,8 @@ mod tests {
         };
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let cpu: SeriesKey = "cpu".parse().unwrap();
-        let writes = (0..1_000).map(|batch| {
+        // Enough points that the query takes many times longer than stopping it, also on a busy machine.
+        let writes = (0..4_000).map(|batch| {
             let times = batch * 600..(batch + 1) * 600;
             PreparedWrite::batch(times.map(|time| (cpu.clone(), Point::new(time, 1.0)))).unwrap()
         });
