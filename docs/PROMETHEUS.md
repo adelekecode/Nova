@@ -125,6 +125,8 @@ Nova counts on its own side, on the [status address](OPERATIONS.md#monitoring):
 
 - **Series that ended.** When a target disappears, Prometheus writes down that its series ended. Nova keeps this note, and
   leaves it out of all [queries](rfcs/0002-query-semantics.md#series-that-ended).
+- **-0 arrives as 0.** Prometheus leaves out a value that equals 0 when it sends, and `-0` equals 0, so Nova can't know
+  its sign. Every other value arrives exactly, also NaN and infinity.
 - **Old data.** Nova takes samples of any age. Those that are older than the [retention](OPERATIONS.md#data-expiry) are
   never visible.
 - **Two Prometheus servers** that collect the same need a label that differs, with `external_labels`. Otherwise every

@@ -64,8 +64,13 @@ def key(labels):
 
 
 def bits(value):
-    """Two values are the same if this is. How a NaN is written doesn't say which one it is."""
-    return "nan" if math.isnan(value) else struct.pack("<d", value)
+    """Two values are the same if this is. How a NaN is written doesn't say which one it is.
+
+    Prometheus doesn't send a value that equals 0, and -0 does, so Nova receives 0 then.
+    """
+    if math.isnan(value):
+        return "nan"
+    return struct.pack("<d", 0.0 if value == 0 else value)
 
 
 class Target:
