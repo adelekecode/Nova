@@ -1,0 +1,18 @@
+[package]
+name = "nova-prometheus"
+description = "Reads what Prometheus sends to databases that keep its data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nova-types.workspace = true
+snap.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

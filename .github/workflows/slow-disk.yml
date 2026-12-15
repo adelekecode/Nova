@@ -1,7 +1,10 @@
-# Measures what merging large segments costs writes on slow disks. Only starts by hand. See scripts/README.md.
+# Measures what merging large segments costs writes on slow disks, once a week and by hand. See scripts/README.md.
 name: Slow disks
 
 on:
+  # Mondays, after the scheduled checks, since it takes long and changes rarely.
+  schedule:
+    - cron: "47 5 * * 1"
   workflow_dispatch:
 
 permissions:

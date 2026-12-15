@@ -22,6 +22,10 @@ Nova has not had a release yet.
   [What they mean](docs/OPERATIONS.md#configuration-file)
 - **Points can be written and queried over HTTP**, with `curl` or any other program. `http_listen` sets an address for it.
   It is off by default. [How to use it](docs/HTTP.md)
+- **Prometheus can send its data to Nova**, with two lines in its configuration. If Nova can't store one of the series, all
+  others are stored, and the log of Prometheus says why. [How to set it up](docs/PROMETHEUS.md)
+- Queries leave out the notes with which Prometheus says that a series ended. These are values with exactly the bits
+  `0x7ff0000000000002`, which can't be written as text.
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
@@ -150,7 +154,8 @@ Nova has not had a release yet.
 - `nova-cli` exits with status 1 if the server refused a command. Before, it was 0.
 - `CHART` in `nova-cli` draws a range of time in the terminal, and `LIVE` the last minutes of a metric again and
   again. `TOP` shows the server, and `LATENCY` how long answers take.
-- `nova-bench` measures write throughput and latency.
+- `nova-bench` measures write throughput and latency. It also keeps several requests in flight, sends `TS.ADD`,
+  `PING`, and reads of the newest point, and shows the processor time of each request.
 
 ### Changed
 

@@ -3,7 +3,7 @@
 
 use std::{ops::Range, sync::Arc};
 
-use nova_types::{LabelSet, MetricName, SeriesKey, Sum, is_stale_marker};
+use nova_types::{Bounds, LabelSet, MetricName, SeriesKey, Sum, is_stale_marker};
 
 use crate::format::{ByteReader, HEADER_BYTES};
 
@@ -48,15 +48,15 @@ impl BlockStats {
         {
             return None;
         }
-        let numbers = || values.iter().copied().filter(|value| !value.is_nan());
-        let markers = values.iter().filter(|value| is_stale_marker(**value));
+        let bounds = Bounds::of(values);
+        let (min, max) = bounds.range.unwrap_or((NO_NUMBERS, NO_NUMBERS));
         Some(Self {
             start: *timestamps.first()?,
             end: *timestamps.last()?,
             count: u32::try_from(timestamps.len()).ok()?,
-            min: numbers().min_by(f64::total_cmp).unwrap_or(NO_NUMBERS),
-            max: numbers().max_by(f64::total_cmp).unwrap_or(NO_NUMBERS),
-            markers: u32::try_from(markers.count()).ok(),
+            min,
+            max,
+            markers: u32::try_from(bounds.markers).ok(),
             sum: None,
             last: values.last().copied(),
         })
