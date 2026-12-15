@@ -195,7 +195,7 @@ fn select<S: Source>(
             && let Some(piece) = merge.next(budget)?
         {
             budget.return_point()?;
-            budget.hold_memory(POINT_BYTES)?;
+            make_room(&mut points, budget)?;
             points.push(match piece {
                 Piece::Point(point) => point,
                 Piece::Statistics {
@@ -225,6 +225,18 @@ fn select<S: Source>(
         });
     }
     Ok(results)
+}
+
+/// Makes room for one more point in a list, and counts what growing it takes before it grows. A list that only
+/// grows when it is full doubles, so up to half of it would be uncounted otherwise.
+fn make_room(points: &mut Vec<Point>, budget: &mut Budget) -> Result<(), QueryError> {
+    if points.len() < points.capacity() {
+        return Ok(());
+    }
+    let more = points.capacity().max(4);
+    budget.hold_memory(more as u64 * POINT_BYTES)?;
+    points.reserve_exact(more);
+    Ok(())
 }
 
 /// Aggregates each series by bucket, and combines the series of each group.
