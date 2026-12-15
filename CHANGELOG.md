@@ -29,6 +29,9 @@ Nova has not had a release yet.
 - **A password.** Set it with `password_file` or `NOVA_PASSWORD`, and make one with `nova-server password`. Clients log
   in with `AUTH`. Guessing is slowed down for the address that tries. Errors never show the password, even if it was
   given in place of the path of its file. [How to use it](docs/OPERATIONS.md#passwords)
+- **Encrypted connections**, on an address of their own in `tls_listen`, for Nova's own protocol and Redis clients.
+  `http_tls` encrypts HTTP. Nova needs a certificate for that. `nova-cli` has `--tls` and
+  `--tls-ca`, and the Rust client `Options::encryption` with the feature `tls`. [How to use it](docs/OPERATIONS.md#encryption)
 - `nova-cli` logs in with a password from `--password-file`, `NOVA_PASSWORD_FILE`, or `NOVA_PASSWORD`, and otherwise
   asks for it. [How it works](docs/COMMANDS.md#passwords)
 - Redis clients work with Nova, with versions 2 and 3 of their protocol. They can use all of Nova's commands, and

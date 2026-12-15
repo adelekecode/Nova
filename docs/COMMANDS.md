@@ -305,6 +305,8 @@ identifier that a client can match on without parsing the human-readable message
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long. Over HTTP, also a write that [creates too many series](HTTP.md#writing) |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
+| `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
+| `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
@@ -379,6 +381,25 @@ input is accepted and reuses one connection:
 ```bash
 printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
 ```
+
+### Encryption
+
+If the server has [an address for encrypted connections](OPERATIONS.md#encryption), give `nova-cli` that address and say
+which certificates to trust:
+
+```bash
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls
+cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
+```
+
+- `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
+- `--tls-ca` only trusts what is in a file. That is the certificate of the server itself if you made it, and otherwise that
+  of its issuer. `NOVA_TLS_CA` can name the file too.
+
+The certificate has to be for the host in the address.
+
+Before `nova-cli` sends a password to another machine without encryption, it warns you. There is no option to trust any
+server.
 
 ### Passwords
 

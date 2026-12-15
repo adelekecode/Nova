@@ -12,8 +12,10 @@ yanked = "deny"
 # of these.
 allow = [
     "Apache-2.0",
+    # For encryption, accepted in RFC 0010: aws-lc-sys and subtle, which rustls needs with either provider.
     "BSD-3-Clause",
     "BSL-1.0",
+    "ISC",
     "MIT",
     "Unicode-3.0",
 ]

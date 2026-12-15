@@ -7,7 +7,7 @@ mod prometheus;
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use nova_engine::{Durability, Engine, EngineOptions};
-use nova_server::{HttpAddress, Monitor, Password, ServerLimits, serve};
+use nova_server::{Addresses, HttpAddress, Monitor, Password, ServerLimits, serve};
 use nova_types::SeriesKey;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -62,6 +62,7 @@ impl Server {
         let (stop, stopped) = oneshot::channel();
         let http = HttpAddress {
             listener,
+            certificate: None,
             max_body_bytes: settings.max_body_bytes.unwrap_or(4 * 1024 * 1024),
             allow_any_host: settings.allow_any_host,
         };
@@ -71,13 +72,16 @@ impl Server {
                 let _ = stopped.await;
                 Ok(())
             };
-            let password = password.as_ref();
+            let addresses = Addresses {
+                plain: Some(nova),
+                http: Some(http),
+                ..Addresses::default()
+            };
             serve(
-                nova,
-                Some(http),
+                addresses,
                 shared,
                 settings.limits,
-                password,
+                password.as_ref(),
                 monitor,
                 until,
             )
