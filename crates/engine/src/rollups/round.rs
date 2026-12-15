@@ -12,7 +12,7 @@ use nova_query::{
     Selection, SystemClock, TimeRange,
 };
 use nova_storage::{OpenFiles, RollupFunctions, Segment, SegmentBlock, StorageError};
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, STALE_MARKER, SeriesKey};
 use tracing::warn;
 
 use super::RollupRule;
@@ -74,6 +74,8 @@ struct Calculated {
     /// What they were calculated for. Some of these periods may have no points.
     runs: Vec<Run>,
     periods: Vec<PeriodSummary>,
+    /// Periods whose values are stored, but whose points all became markers, so their values become markers too.
+    ended: Vec<i64>,
 }
 
 /// Calculates values from some segments, or for some periods.
@@ -282,19 +284,30 @@ impl<'a> Round<'a> {
         if self.waiting.is_empty() {
             self.seen = self.shared.deletions();
         }
-        let periods = self.summarize(&key, &runs)?;
-        if periods.is_empty() {
+        let (periods, empty) = self.summarize(&key, &runs)?;
+        let ended = self.stored(&key, &empty)?;
+        if periods.is_empty() && ended.is_empty() {
             return Ok(());
         }
-        self.waiting_values += periods.len() * self.rule.outputs.len();
-        self.waiting.push(Calculated { key, runs, periods });
+        self.waiting_values += (periods.len() + ended.len()) * self.rule.outputs.len();
+        self.waiting.push(Calculated {
+            key,
+            runs,
+            periods,
+            ended,
+        });
         Ok(())
     }
 
-    /// Calculates the values from the points as they are now.
-    fn summarize(&self, key: &SeriesKey, runs: &[Run]) -> Result<Vec<PeriodSummary>, Halt> {
+    /// Calculates the values from the points as they are now. Also returns the periods that have no points that count,
+    /// and could still have values from before.
+    fn summarize(
+        &self,
+        key: &SeriesKey,
+        runs: &[Run],
+    ) -> Result<(Vec<PeriodSummary>, Vec<i64>), Halt> {
         let (Some(&(first, _)), Some(&(_, last))) = (runs.first(), runs.last()) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let selection = || Selection::Series(vec![key.clone()]);
         let stop = &self.shared.rollup_signals.stop;
@@ -326,7 +339,7 @@ impl<'a> Round<'a> {
 
         let blocks_read = Counter::default();
         let reader = view.reader(&blocks_read);
-        let mut periods = Vec::new();
+        let (mut periods, mut empty) = (Vec::new(), Vec::new());
         let mut skipped = 0;
         // Those that are left, the next one last.
         let mut left: Vec<Run> = runs.iter().rev().copied().collect();
@@ -348,12 +361,19 @@ impl<'a> Round<'a> {
                         gaps.all(|gap| gap.end() < start || gap.start() > end)
                     };
                     let found = summaries.series.into_iter();
-                    for period in found.flat_map(|series| series.periods) {
-                        if is_complete(period.start) {
-                            periods.push(period);
-                        } else {
-                            skipped += 1;
+                    let mut found = found.flat_map(|series| series.periods).peekable();
+                    let mut start = first;
+                    loop {
+                        let period = found.next_if(|period| period.start == start);
+                        match period {
+                            _ if !is_complete(start) => skipped += 1,
+                            Some(period) => periods.push(period),
+                            None => empty.push(start),
                         }
+                        if start >= last {
+                            break;
+                        }
+                        start += width;
                     }
                 }
                 Err(error) if is_damage(&error) => {
@@ -379,7 +399,44 @@ impl<'a> Round<'a> {
             );
             self.shared.metrics.rollup_skipped_periods.add(skipped);
         }
-        Ok(periods)
+        Ok((periods, empty))
+    }
+
+    /// Returns those of some periods that have values, which are always stored together.
+    fn stored(&self, key: &SeriesKey, periods: &[i64]) -> Result<Vec<i64>, Halt> {
+        let (Some(&first), Some(&last)) = (periods.first(), periods.last()) else {
+            return Ok(Vec::new());
+        };
+        let Some((_, output)) = self.rule.outputs(&key.labels).into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let range = TimeRange::new(first, last).map_err(failed)?;
+        let selection = Selection::Series(vec![output]);
+        let query = Query::new(selection, range, Operation::Points).map_err(failed)?;
+        let cutoffs = Cutoffs::none(self.shared.rules.get());
+        let stop = &self.shared.rollup_signals.stop;
+        let mut execution = Execution::new(&LIMITS, &SystemClock, stop);
+        let read_memory = || self.shared.read_memory();
+        let deletions = self.shared.deletions();
+        let view = View::open(&query, &mut execution, &cutoffs, &deletions, read_memory)
+            .map_err(failed)?;
+        let blocks_read = Counter::default();
+        let stored = match execution.run(&query, &view.reader(&blocks_read)) {
+            Ok(result) => result.series,
+            // Then the values stay as they are, like those of points that can't be read.
+            Err(error) if is_damage(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(failed(error)),
+        };
+        // Markers are left out, so values that are markers already aren't found again.
+        let stored: BTreeSet<i64> = stored
+            .iter()
+            .flat_map(|series| series.points.iter().map(|point| point.timestamp))
+            .collect();
+        Ok(periods
+            .iter()
+            .copied()
+            .filter(|period| stored.contains(period))
+            .collect())
     }
 
     /// Stores what was calculated. If some of the points were deleted in the meantime, it is calculated again first.
@@ -469,12 +526,20 @@ impl<'a> Round<'a> {
                 outputs.len()
             };
             let periods = (MAX_FRAME_BYTES / bytes).max(1);
+            let ended = calculated.ended.iter().map(|&start| (start, None));
+            let calculated = calculated.periods.iter();
+            let all: Vec<_> = calculated
+                .map(|period| (period.start, Some(period)))
+                .chain(ended)
+                .collect();
             for outputs in outputs.chunks(functions) {
-                for periods in calculated.periods.chunks(periods) {
-                    let values = periods.iter().flat_map(|period| {
-                        outputs.iter().map(|(function, key)| {
-                            let value = value(period, *function);
-                            (key.clone(), Point::new(period.start, value))
+                for periods in all.chunks(periods) {
+                    let values = periods.iter().flat_map(|&(start, period)| {
+                        outputs.iter().map(move |(function, key)| {
+                            let value = period.map_or(f64::from_bits(STALE_MARKER), |period| {
+                                value(period, *function)
+                            });
+                            (key.clone(), Point::new(start, value))
                         })
                     });
                     writes.push(PreparedWrite::batch(values)?);

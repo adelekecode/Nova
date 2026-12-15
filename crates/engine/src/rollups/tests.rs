@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use nova_types::{Point, Retention};
+use nova_types::{Point, Retention, STALE_MARKER};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -1005,4 +1005,42 @@ fn a_damaged_block_leaves_out_only_the_periods_that_need_it() {
     );
     assert!(engine.metrics().rollup_skipped_periods.get() >= 2);
     assert_eq!(engine.status().rollup_failure, None);
+}
+
+#[test]
+fn markers_dont_count() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    let end = f64::from_bits(STALE_MARKER);
+    write_values(
+        &engine,
+        "cpu",
+        [
+            (START, 2.0),
+            (START + MINUTE, 3.0),
+            (START + MINUTE + 1, end),
+            (START + 2 * MINUTE, end),
+            (START + 3 * MINUTE, 4.0),
+        ],
+    );
+    // So that the last minute is over.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    let before = minutes(&engine, "");
+    assert_eq!(
+        before,
+        [
+            (START, [2.0, 2.0, 2.0, 1.0]),
+            (START + MINUTE, [3.0, 3.0, 3.0, 1.0]),
+            (START + 3 * MINUTE, [4.0, 4.0, 4.0, 1.0]),
+        ]
+    );
+
+    // A marker replaces the only point of the first minute, which then has no value anymore.
+    write_values(&engine, "cpu", [(START, end)]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, ""), before[1..]);
 }
