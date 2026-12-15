@@ -673,6 +673,9 @@ impl Checkpointer {
     fn has_room_for(&mut self, inputs: &[Arc<DiskSegment>], bytes: u64) -> bool {
         // Only one is written again alone, and only to remove points from it.
         let frees_space = inputs.len() == 1;
+        // The new segment gets a copy of its index as well, which is at most as large as those of the inputs.
+        let copies: u64 = inputs.iter().map(|input| input.index_copy_bytes()).sum();
+        let bytes = bytes + copies;
         let has_room = self.shared.has_room_for_file(bytes, frees_space);
         self.is_waiting_for_room |= !has_room;
         has_room

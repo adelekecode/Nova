@@ -205,6 +205,13 @@ impl Segment {
         self.file_bytes
     }
 
+    /// Returns the size of the copy of the index, which is written next to the file.
+    #[must_use]
+    pub const fn index_copy_bytes(&self) -> u64 {
+        let (start, blocks_end) = self.index_parts;
+        index_copy::copy_bytes(start, self.file_bytes - blocks_end)
+    }
+
     /// Deletes the file once nothing uses this segment anymore, so that reads which already started
     /// can finish.
     pub(crate) fn remove_when_unused(&self) {

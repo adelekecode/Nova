@@ -16,6 +16,8 @@ fn with_copy(path: &Path, version: u32) -> Vec<u8> {
     let segment = Segment::open(path).unwrap();
     assert!(!segment.uses_index_copy());
     segment.write_index_copy().unwrap();
+    let written = fs::metadata(copy_of(path)).unwrap().len();
+    assert_eq!(written, segment.index_copy_bytes());
     bytes
 }
 

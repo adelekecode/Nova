@@ -85,6 +85,13 @@ fn part(bytes: &[u8], start: u64, len: usize) -> Option<&[u8]> {
     bytes.get(start..start.checked_add(len)?)
 }
 
+/// Returns the size of the copy of an index, from the lengths of the start and the end of the segment that it keeps.
+#[must_use]
+pub const fn copy_bytes(head: u64, tail: u64) -> u64 {
+    // The header, both parts, and the checksum of the parts.
+    HEADER_BYTES as u64 + head + tail + 4
+}
+
 /// Durably writes the copy of a segment's index, replacing one that is there.
 ///
 /// # Errors
@@ -172,7 +179,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{HEADER_BYTES, Image, copy_path, read, write};
+    use super::{HEADER_BYTES, Image, copy_bytes, copy_path, read, write};
     use crate::StorageError;
 
     #[test]
@@ -185,6 +192,8 @@ mod tests {
         );
         let image = Image::new(20, vec![1, 2, 3], vec![7, 8, 9, 10]).unwrap();
         write(&segment, &image).unwrap();
+        let written = std::fs::metadata(copy_path(&segment)).unwrap().len();
+        assert_eq!(written, copy_bytes(3, 4));
         let copy = read(&segment).unwrap();
         assert_eq!(copy.segment_len(), 20);
         let mut buffer = [0; 3];
