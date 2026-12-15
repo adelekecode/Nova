@@ -106,6 +106,10 @@ impl Segment {
             }
             Err(error) => return Err(error),
         };
+        Ok(Self::with_index(path, index, uses_copy))
+    }
+
+    fn with_index(path: PathBuf, index: Index, uses_copy: bool) -> Self {
         let Index {
             series,
             file_bytes,
@@ -115,7 +119,7 @@ impl Segment {
         let points = blocks().map(|block| u64::from(block.count())).sum();
         let first = blocks().map(BlockEntry::start).min();
         let last = blocks().map(BlockEntry::end).max();
-        Ok(Self {
+        Self {
             path,
             series,
             points,
@@ -124,13 +128,30 @@ impl Segment {
             index_parts,
             uses_copy,
             is_replaced: AtomicBool::new(false),
-        })
+        }
+    }
+
+    /// Opens only the copy of a segment's index, without the segment, for example because that is missing. Its
+    /// series and their times can be used, but reading points fails.
+    pub(crate) fn open_index_copy(
+        path: PathBuf,
+        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Result<Self, StorageError> {
+        let copy = index_copy::read(&path)?;
+        let index = read_index(&path, &copy, share)?;
+        Ok(Self::with_index(path, index, true))
     }
 
     /// Returns whether the index in the file is damaged, so that the copy of it is used.
     #[must_use]
     pub const fn uses_index_copy(&self) -> bool {
         self.uses_copy
+    }
+
+    /// Returns whether the file with the copy of the index exists. It may still be damaged.
+    #[must_use]
+    pub fn has_index_copy(&self) -> bool {
+        index_copy::copy_path(&self.path).exists()
     }
 
     /// Writes the copy of the index again from the file, after reading it back as a check. The copy can be missing
@@ -620,7 +641,7 @@ impl Positioned for Image {
 
 /// Returns whether an error opening a segment means that its start or index is damaged, so that the copy of its
 /// index may help. A newer version is no damage, and errors such as too many open files say nothing about the data.
-fn is_damage(error: &StorageError) -> bool {
+pub(crate) fn is_damage(error: &StorageError) -> bool {
     match error {
         StorageError::Damaged { .. } => true,
         StorageError::Io { source, .. } => is_unreadable(source),

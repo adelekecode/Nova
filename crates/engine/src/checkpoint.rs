@@ -17,7 +17,7 @@ use std::{
 
 use nova_storage::{Keep as KeptPoints, Segment as DiskSegment, StorageError};
 use nova_types::SeriesKey;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     EngineError, Shared,
@@ -61,6 +61,16 @@ const ROOM_PERIOD: Duration = if cfg!(test) {
 const KEYS_PER_LOCK: usize = 4096;
 /// How many copies of indexes are written in one round, so that other work doesn't wait long.
 const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+/// When segments that can't be read are tried again, after the start or the last attempt. The last pause repeats.
+const UNUSABLE_RETRIES: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(10); 3]
+} else {
+    [
+        Duration::from_secs(10),
+        Duration::from_secs(60),
+        Duration::from_secs(60 * 60),
+    ]
+};
 /// How often to look for expired and deleted points.
 const EXPIRY_PERIOD: Duration = if cfg!(test) {
     Duration::from_millis(5)
@@ -422,6 +432,10 @@ pub struct Checkpointer {
     expiry_at: Instant,
     /// Segments whose index has no copy yet.
     without_index_copy: Vec<Arc<DiskSegment>>,
+    /// When to try again to read segments that couldn't be read, if there are any.
+    unusable_at: Option<Instant>,
+    /// How often that was tried.
+    unusable_tries: usize,
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
@@ -438,6 +452,17 @@ impl Checkpointer {
                 warn!(path = %segment.path().display(), "the index of a segment is damaged, so its copy is used");
             }
         }
+        for segment in files.store.unusable() {
+            let is_known = segment.index.is_some();
+            warn!(
+                path = %segment.path.display(),
+                error = %segment.error,
+                is_known,
+                "a segment can't be read, so reads that may need it fail until it can"
+            );
+        }
+        let unusable_at =
+            (!files.store.unusable().is_empty()).then(|| Instant::now() + UNUSABLE_RETRIES[0]);
         drop(files);
         let settling = Settling::start(shared.rules.get(), shared.now());
         // There can be segments to merge already.
@@ -458,6 +483,8 @@ impl Checkpointer {
             was_short: false,
             expiry_at: Instant::now(),
             without_index_copy,
+            unusable_at,
+            unusable_tries: 0,
             settling,
             memory_since: None,
         };
@@ -474,6 +501,7 @@ impl Checkpointer {
             let is_early = shared.signals.take_merge_early();
             let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
             self.try_checkpoint();
+            self.retry_unusable();
             self.keep_reserve();
             self.was_short = shared.read_memory().is_short();
             // Also after a failure. Deleting expired segments can make the room that was missing.
@@ -510,6 +538,47 @@ impl Checkpointer {
         }
     }
 
+    /// Tries again to read the segments that couldn't be read, if it is time for that.
+    fn retry_unusable(&mut self) {
+        if self.unusable_at.is_none_or(|time| time > Instant::now()) {
+            return;
+        }
+        let mut files = self.shared.lock_files();
+        let mut memory = self.shared.write_memory();
+        let opened = files.store.retry_unusable(|key| memory.index.share(key));
+        for segment in &opened {
+            info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
+            memory.insert_disk_segment(Arc::clone(segment), files.store.segments());
+            if !segment.has_index_copy() {
+                self.without_index_copy.push(Arc::clone(segment));
+            }
+        }
+        memory.set_unusable(&files.store);
+        #[cfg(test)]
+        {
+            // Memory also has segments that aren't in the manifest yet, but the others are in the same order.
+            let order = files.store.segments();
+            let disk = memory.disk();
+            let live = disk
+                .iter()
+                .filter(|segment| order.iter().any(|live| Arc::ptr_eq(live, segment)));
+            let live: Vec<_> = live.collect();
+            assert!(
+                live.len() == order.len() && live.iter().zip(order).all(|(a, b)| Arc::ptr_eq(a, b))
+            );
+        }
+        let is_left = !files.store.unusable().is_empty();
+        drop(memory);
+        drop(files);
+        self.unusable_tries += 1;
+        let pause = UNUSABLE_RETRIES[self.unusable_tries.min(UNUSABLE_RETRIES.len() - 1)];
+        self.unusable_at = is_left.then(|| Instant::now() + pause);
+        if !opened.is_empty() {
+            // They may have to be merged.
+            self.shared.signals.request();
+        }
+    }
+
     fn next_wait(&self) -> Wait {
         if let Some(pause) = self.checkpoint_retry.delay {
             return Wait::Pause(pause);
@@ -517,6 +586,7 @@ impl Checkpointer {
         let expiry_at = self.can_remove_points().then_some(self.expiry_at);
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
+        let next = next.into_iter().chain(self.unusable_at).min();
         next.map_or(Wait::Request, Wait::RequestUntil)
     }
 
@@ -757,7 +827,11 @@ impl Checkpointer {
 
     /// Removes expired and deleted points from the segments on disk, as long as that is worthwhile.
     fn remove_points(&mut self) -> Result<(), EngineError> {
-        if Instant::now() < self.expiry_at || !self.can_remove_points() {
+        // A segment that can't be read may hold earlier values of expired points, or deleted points.
+        if Instant::now() < self.expiry_at
+            || !self.can_remove_points()
+            || self.unusable_at.is_some()
+        {
             return Ok(());
         }
         self.expiry_at = Instant::now() + EXPIRY_PERIOD;
@@ -908,11 +982,15 @@ impl Checkpointer {
                 removed = Err(error);
             }
             self.keep_reserve();
-            let segments = self.shared.lock_files().store.segments().to_vec();
-            let sizes = segments.iter().map(|segment| {
+            let files = self.shared.lock_files();
+            let segments = files.store.segments().to_vec();
+            // These stay as they are while one before them can't be read, so that the order of segments is kept.
+            let older = files.store.older_than_unusable();
+            drop(files);
+            let sizes = segments.iter().enumerate().map(|(position, segment)| {
                 let is_damaged = self.damaged.contains(segment.path());
                 // This keeps it and the segments on either side of it apart.
-                if is_damaged {
+                if is_damaged || position < older {
                     FINISHED_BYTES
                 } else {
                     segment.file_bytes()
@@ -935,7 +1013,8 @@ impl Checkpointer {
                 return removed;
             };
             let keep = Keep {
-                cutoffs: self.removable(),
+                // An older segment that can't be read may hold earlier values of expired points.
+                cutoffs: self.removable().filter(|_| self.unusable_at.is_none()),
                 older: segments[..range.start].to_vec(),
             };
             if !self.merge_or_skip(inputs, &keep)? {
@@ -1934,6 +2013,81 @@ pub mod tests {
         let live = paths(&engine);
         assert!(live.contains(&written[0]));
         assert!(live.iter().all(|path| copy(path).exists()), "{live:?}");
+    }
+
+    /// A segment that is missing doesn't stop the start. Reads that may need it fail, the others work, and so do
+    /// writes and merges of newer segments. Once it is back, everything is as if it had never been missing.
+    #[test]
+    fn a_segment_that_cant_be_read_is_left_out_until_it_can() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let mut model = Model::new();
+        let mut operations = operations().into_iter();
+        for operation in operations.by_ref() {
+            apply(&engine, &mut model, &operation);
+            wait_until_idle(&engine);
+            if engine.disk_segment_count() == 2 {
+                break;
+            }
+        }
+        let first = engine.shared.read_memory().disk()[0].path().to_owned();
+        drop(engine);
+        let held = DiskSegment::open(&first).unwrap();
+        let copy = first.with_extension("index");
+        let elsewhere = |path: &Path| directory.path().join(path.file_name().unwrap());
+        let is_corrupt = |result: Result<Vec<Point>, EngineError>| matches!(result, Err(EngineError::Storage(error)) if error.code() == "CORRUPT");
+
+        // Without the copy of its index, it could have points of any series.
+        fs::rename(&first, elsewhere(&first)).unwrap();
+        fs::rename(&copy, elsewhere(&copy)).unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        assert_eq!(
+            (
+                engine.status().unusable_segments,
+                engine.disk_segment_count()
+            ),
+            (1, 1)
+        );
+        for index in 0..SERIES.len() {
+            assert!(is_corrupt(engine.range(&series(index), i64::MIN, i64::MAX)));
+        }
+        drop(engine);
+
+        // With it, only reads of what it has fail.
+        fs::rename(elsewhere(&copy), &copy).unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        for operation in operations {
+            apply(&engine, &mut model, &operation);
+        }
+        // Newer segments are written and merged as usual.
+        wait_until("points to move to disk", || {
+            engine.shared.read_memory().oldest_sealed().is_none()
+        });
+        for (index, name) in SERIES.iter().enumerate() {
+            for (start, end) in [(i64::MIN, i64::MAX), (3, 12), (7, 7), (20, 30)] {
+                let found = engine.range(&series(index), start, end);
+                let has = held.get(&series(index));
+                if has.is_some_and(|series| series.blocks(start, end).len() > 0) {
+                    assert!(is_corrupt(found), "{name} {start}..{end}");
+                } else {
+                    let expected: Vec<_> = model
+                        .range((index, start)..=(index, end))
+                        .map(|(&(_, timestamp), &value)| Point::new(timestamp, value))
+                        .collect();
+                    assert_eq!(found.unwrap(), expected, "{name} {start}..{end}");
+                }
+            }
+        }
+
+        fs::rename(elsewhere(&first), &first).unwrap();
+        wait_until("the segment to be read again", || {
+            engine.status().unusable_segments == 0
+        });
+        wait_until_idle(&engine);
+        check(&engine, &model, "once it is back");
+        drop(engine);
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        check(&engine, &model, "after a restart");
     }
 
     proptest! {

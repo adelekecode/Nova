@@ -215,6 +215,13 @@ Nova reads the index from the copy and goes on. The log says so. Only blocks tha
 The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
 the start.
 
+**A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
+place, and the log names it. Reads that may need its points fail with `CORRUPT`: if the copy of its index can still be
+read, only those of the series and times it holds, and otherwise all reads of points on disk. Writes go on. Nova tries
+the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
+nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
+`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+
 If another part of a segment is damaged, the server still starts, but reads that need that part fail with `CORRUPT` and
 name the file. The same command finds and repairs this. Stop the server first:
 
