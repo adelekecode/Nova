@@ -785,6 +785,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-prometheus-api"
+version = "0.1.0"
+dependencies = [
+ "nova-engine",
+ "nova-promql",
+ "nova-query",
+ "nova-storage",
+ "nova-types",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nova-promql"
 version = "0.1.0"
 dependencies = [

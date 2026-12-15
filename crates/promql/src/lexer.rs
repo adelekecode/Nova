@@ -320,8 +320,16 @@ fn underscores_are_between_digits(written: &str) -> bool {
     })
 }
 
-/// Reads a duration such as `1h30m`. Returns `None` if it isn't written like one.
-fn parse_duration(written: &str) -> Option<Result<i64, String>> {
+/// Reads a duration such as `1h30m`, in milliseconds. Returns `None` if it isn't written like one.
+///
+/// # Errors
+///
+/// Says that it is longer than Prometheus allows.
+#[must_use]
+pub fn parse_duration(written: &str) -> Option<Result<i64, String>> {
+    if written.is_empty() {
+        return None;
+    }
     let mut rest = written;
     let mut allowed = UNITS;
     let mut total = Some(0_i64);
