@@ -1055,6 +1055,15 @@ async fn replica_promote_goes_through_the_voters() {
     // Only a replica can ask.
     let refused = ask(primary.address, &["REPLICA PROMOTE FORCE"]).await;
     assert!(refused[0].starts_with("ERR FAILOVER_ON "), "{refused:?}");
+    // The old primary lost nothing, so it can follow the new one. The new one can't follow anybody while it votes.
+    let rejoin = format!("REPLICA OF {}", addresses[1]);
+    assert_eq!(ask(primary.address, &[&rejoin]).await, ["OK"]);
+    wait_until("the old primary has the new write", || {
+        primary.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    let refused = ask(replica.address, &[&format!("REPLICA OF {}", addresses[0])]).await;
+    assert!(refused[0].starts_with("ERR FAILOVER_ON "), "{refused:?}");
     primary.stop().await;
     replica.stop().await;
     witness.stop().await;
@@ -1149,4 +1158,109 @@ async fn replica_promote_alone_lets_a_primary_without_a_majority_write() {
     let refused = ask(primary.address, &["REPLICA PROMOTE ALONE"]).await;
     assert!(refused[0].starts_with("ERR NOT_REPLICA "), "{refused:?}");
     primary.stop().await;
+}
+
+/// After a planned promotion, `REPLICA OF` makes the old primary a replica of the new one: it shares every change, so
+/// it goes on where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_makes_a_replaced_primary_follow_the_new_one() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    let old = primary.hub.as_ref().unwrap();
+    wait_until("the old primary hears it", || old.role() == Role::Replaced).await;
+    write(replica.address, "cpu", 4..=5).await;
+
+    let answers = ask(
+        primary.address,
+        &[
+            &format!("REPLICA OF {}", replica.address),
+            "WRITE cpu 9 1.5",
+        ],
+    )
+    .await;
+    assert_eq!(answers[0], "OK");
+    assert!(answers[1].starts_with("ERR READ_ONLY "), "{answers:?}");
+    assert_eq!(old.role(), Role::Replica);
+    wait_until("the old primary has the new writes", || {
+        primary.timestamps("cpu") == [1, 2, 3, 4, 5]
+    })
+    .await;
+    write(replica.address, "cpu", 6..=6).await;
+    wait_until("it keeps following", || {
+        primary.timestamps("cpu").len() == 6
+    })
+    .await;
+    // Asking again changes nothing, and the new primary can't follow itself.
+    let again = format!("REPLICA OF {}", replica.address);
+    assert_eq!(ask(primary.address, &[&again]).await, ["OK"]);
+    let refused = ask(
+        replica.address,
+        &[&format!("REPLICA OF {}", replica.address)],
+    )
+    .await;
+    assert!(
+        refused[0].starts_with("ERR PRIMARY_UNREACHABLE "),
+        "{refused:?}"
+    );
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    write(replica.address, "cpu", 7..=7).await;
+    primary.stop().await;
+    replica.stop().await;
+}
+
+/// An old primary that wrote after the replica was promoted has changes that the new one lacks. `REPLICA OF` says how
+/// many, and changes nothing: the old primary keeps accepting writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_refuses_a_primary_with_changes_that_the_other_lacks() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=2).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    // The replica is cut off, the old primary goes on, and the replica is promoted while the old primary is away.
+    let settings = replica_settings(&primary);
+    replica.stop().await;
+    write(primary.address, "cpu", 3..=5).await;
+    primary.stop().await;
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    assert_eq!(
+        ask(replica.address, &["REPLICA PROMOTE FORCE"]).await,
+        ["OK"]
+    );
+    write(replica.address, "cpu", 10..=10).await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(primary.timestamps("cpu"), [1, 2, 3, 4, 5]);
+
+    let answers = ask(
+        primary.address,
+        &[&format!("REPLICA OF {}", replica.address)],
+    )
+    .await;
+    assert!(answers[0].starts_with("ERR DIVERGED "), "{answers:?}");
+    assert!(
+        answers[0].contains("has 3 changes after position 2 "),
+        "{answers:?}"
+    );
+    let old = primary.hub.as_ref().unwrap();
+    assert_eq!(old.role(), Role::Primary);
+    write(primary.address, "cpu", 6..=6).await;
+    // A server that refuses to be followed leaves it as it was too.
+    let refused = ask(primary.address, &["REPLICA OF 127.0.0.1:1"]).await;
+    assert!(
+        refused[0].starts_with("ERR PRIMARY_UNREACHABLE "),
+        "{refused:?}"
+    );
+    write(primary.address, "cpu", 7..=7).await;
+    primary.stop().await;
+    replica.stop().await;
 }

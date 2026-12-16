@@ -13,6 +13,7 @@ mod frames;
 mod lag;
 mod primary;
 mod promote;
+mod rejoin;
 mod replica;
 mod report;
 #[cfg(test)]
@@ -96,7 +97,11 @@ pub struct Prepared {
     copied: Option<copy::About>,
     max_lag_ms: Option<u64>,
     failover: Option<failover::Plan>,
+    connect: Connect,
 }
+
+/// Makes the settings for following the primary at an address, from the settings of this server.
+type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
 
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
 /// replication is off for this server. A replica puts a copy that it received from its primary in place of its data
@@ -191,7 +196,12 @@ pub fn prepare(
     } else {
         None
     };
+    let connect: Connect = {
+        let settings = settings.clone();
+        Arc::new(move |address: &str| client_options(address, &settings))
+    };
     Ok(Some(Prepared {
+        connect,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory)),
@@ -418,6 +428,8 @@ pub struct Hub {
     promotion_requests: Mutex<Option<mpsc::Receiver<promote::Promotion>>>,
     /// Automatic failover, if it is on.
     voting: Option<failover::Voting>,
+    /// How to follow another primary, for `REPLICA OF`.
+    connect: Connect,
 }
 
 impl Hub {
@@ -432,6 +444,7 @@ impl Hub {
             copied,
             max_lag_ms,
             failover,
+            connect,
         } = prepared;
         let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
@@ -457,6 +470,7 @@ impl Hub {
             promotions,
             promotion_requests: Mutex::new(Some(promotion_requests)),
             voting: failover.map(failover::Voting::new),
+            connect,
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {

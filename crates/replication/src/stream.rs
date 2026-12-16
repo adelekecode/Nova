@@ -165,6 +165,8 @@ pub enum Message {
     Last(Position),
     /// 17
     Refused { refusal: Refusal, text: String },
+    /// 18: the two histories split, and these are the primary's terms, so that the replica can tell where.
+    Diverged { terms: Terms, text: String },
 }
 
 impl Message {
@@ -183,6 +185,7 @@ impl Message {
             Self::State(_) => 15,
             Self::Last(_) => 16,
             Self::Refused { .. } => 17,
+            Self::Diverged { .. } => 18,
         }
     }
 }
@@ -278,6 +281,10 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         }
         Message::Refused { refusal, text } => {
             out.u8(refusal.to_byte()).text(text);
+        }
+        Message::Diverged { terms, text } => {
+            add_terms(&mut out, terms);
+            out.text(text);
         }
     }
     let len = count(buffer.len() - begin - 4);
@@ -404,6 +411,10 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         16 => Message::Last(input.position()?),
         17 => Message::Refused {
             refusal: Refusal::from_byte(input.u8()?),
+            text: input.text()?.to_owned(),
+        },
+        18 => Message::Diverged {
+            terms: read_terms(input)?,
             text: input.text()?.to_owned(),
         },
         kind => return Err(DecodeError::UnknownKind(kind)),

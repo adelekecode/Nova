@@ -390,6 +390,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "FAILOVER_ON",
             "WITNESS",
             "NOT_REPLICA",
+            "DIVERGED",
             "COPY_INCOMPLETE",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
@@ -444,6 +445,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "REPLACED",
             "PRIMARY_UNREACHABLE",
             "PROMOTE_FAILED",
+            "REPLICA_OF_FAILED",
         ],
     ),
 ];
