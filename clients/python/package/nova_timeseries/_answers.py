@@ -26,12 +26,69 @@ class Series(NamedTuple):
     points: list[Point]
 
 
+class Missing(NamedTuple):
+    """Points of a series that could be in an answer, but can't be read on the server."""
+
+    name: str
+    metric: str
+    labels: dict[str, str]
+    start: int
+    """The first time in which points are missing."""
+    end: int
+    """The last time in which points are missing."""
+    points: int | None
+    """How many are missing at most, or ``None`` if that isn't known."""
+
+
+class QueryAnswer(list[Series]):
+    """The series of an answer to a query. If points that it needs can't be read on the server, it comes without them,
+    and ``incomplete`` says which. A sum or a count over that time can be too small."""
+
+    def __init__(self, series: list[Series] | None = None, incomplete: list[Missing] | None = None) -> None:
+        super().__init__(series or [])
+        self.incomplete: list[Missing] = incomplete or []
+
+
+_MAX_INCOMPLETE = 100
+
+
 class Retention(NamedTuple):
     """How long points are kept. Limits are texts such as ``30d`` or ``forever``."""
 
     default: str
     rules: dict[str, str]
     """The limit for each selector that has one."""
+
+
+class Rollup(NamedTuple):
+    """A rollup, as ``ROLLUP`` lists it. Times are in milliseconds since 1970, and ``None`` if they aren't set yet."""
+
+    name: str
+    selector: str
+    width: str
+    """Such as ``1m``."""
+    functions: list[str]
+    """Those of ``MIN``, ``MAX``, ``SUM``, and ``COUNT`` whose values are kept."""
+    limit: str
+    """How long the values are kept, such as ``365d`` or ``forever``. The server writes years in days."""
+    complete: int | None
+    """Every point before this time is in the values."""
+    frozen: int | None
+    """Values before this time can't change anymore."""
+    waiting_segments: int
+    """How many files still have points that may not be in the values."""
+
+
+class Backup(NamedTuple):
+    """A complete backup, as ``BACKUP START`` describes it."""
+
+    name: str
+    points: int
+    bytes: int
+    damaged_blocks: int
+    """Blocks of points that were damaged in the database, and so are in the backup."""
+    unusable_segments: int
+    """Files of the database so damaged that it couldn't be opened again. Only a backup finds them while Nova runs."""
 
 
 _METRIC = re.compile(r"[A-Za-z0-9_.:-]{1,255}")
@@ -118,11 +175,11 @@ def parse_points(answer: object) -> list[Point]:
     return points
 
 
-def parse_query(answer: object) -> list[Series]:
+def parse_query(answer: object) -> QueryAnswer:
     """Reads the answer to ``QUERY``."""
     text = to_text(answer)
     words = _words(text)
-    result = []
+    result = QueryAnswer()
     try:
         if words[0] != "SERIES":
             raise _malformed(text)
@@ -135,6 +192,19 @@ def parse_query(answer: object) -> list[Series]:
             points = [Point(int(time), float(value)) for time, value in zip(times, values)]
             result.append(Series(name, *parse_series(name), points))
             position = end
+        if position < len(words):
+            listed = _count(words[position + 1])
+            if words[position] != "INCOMPLETE" or not 0 < listed <= _MAX_INCOMPLETE:
+                raise _malformed(text)
+            position += 2
+            for _ in range(listed):
+                name, start, end, points = words[position : position + 4]
+                times = (int(start), int(end))
+                if times[0] > times[1]:
+                    raise _malformed(text)
+                missing_points = None if points == "-" else _count(points)
+                result.incomplete.append(Missing(name, *parse_series(name), *times, missing_points))
+                position += 4
     except (ValueError, IndexError):
         raise _malformed(text) from None
     if position != len(words):
@@ -161,12 +231,81 @@ def parse_retention(answer: object) -> Retention:
     return Retention(words[1], dict(zip(words[3::2], words[4::2])))
 
 
+# How many words describe a rollup. Later versions can add more.
+_ROLLUP_WORDS = 8
+
+
+def parse_rollups(answer: object) -> list[Rollup]:
+    """Reads the answer to ``ROLLUP``."""
+    text = to_text(answer)
+    words = _words(text)
+    try:
+        if words[0] != "ROLLUPS":
+            raise _malformed(text)
+        count, rest = int(words[1]), words[2:]
+        if count == 0 and not rest:
+            return []
+        size = len(rest) // count if count > 0 else 0
+        if size < _ROLLUP_WORDS or size * count != len(rest):
+            raise _malformed(text)
+        rollups = []
+        for start in range(0, len(rest), size):
+            name, selector, width, functions, limit, complete, frozen, waiting = rest[start : start + _ROLLUP_WORDS]
+            rollups.append(
+                Rollup(name, selector, width, functions.split(","), limit, _time(complete), _time(frozen), int(waiting))
+            )
+    except (ValueError, IndexError):
+        raise _malformed(text) from None
+    return rollups
+
+
+def _time(word: str) -> int | None:
+    return None if word == "-" else int(word)
+
+
+def parse_backup(answer: object) -> Backup:
+    """Reads the answer to ``BACKUP START``."""
+    text = to_text(answer)
+    words = text.split(" ")
+    try:
+        if words[0] != "BACKUP" or len(words) < 6:
+            raise _malformed(text)
+        return Backup(words[1], *(int(word) for word in words[2:6]))
+    except ValueError:
+        raise _malformed(text) from None
+
+
+def parse_backup_status(answer: object) -> dict[str, str]:
+    """Reads the answer to ``BACKUP STATUS``."""
+    text = to_text(answer)
+    # The message is the last field, and can have spaces.
+    head, has_message, message = text.partition(" message=")
+    kind, *fields = head.split(" ")
+    if kind != "BACKUPS" or not all("=" in field for field in fields):
+        raise _malformed(text)
+    status = dict(field.split("=", 1) for field in fields)
+    if has_message:
+        status["message"] = message
+    return status
+
+
+def is_ok(answer: object) -> bool:
+    """Whether the server answered ``OK``, which redis-py can turn into ``True``."""
+    return answer is True or (isinstance(answer, (bytes, str)) and to_text(answer) == "OK")
+
+
 def _words(text: str) -> list[str]:
     words = _WORD.findall(text)
     # The search skips what isn't a word.
     if " ".join(words) != text:
         raise _malformed(text)
     return words
+
+
+def _count(word: str) -> int:
+    if not word.isascii() or not word.isdigit():
+        raise ValueError(word)
+    return int(word)
 
 
 def _malformed(answer: object) -> MalformedAnswer:

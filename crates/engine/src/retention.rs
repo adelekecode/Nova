@@ -8,14 +8,18 @@ use std::{
 };
 
 use nova_index::Matcher;
-use nova_storage::{StoredRule, load_rules};
-use nova_types::{MatchKind, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
+use nova_storage::{Segment, StoredRule, StoredRules, load_rules};
+use nova_types::{MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
-use crate::{EngineError, descriptions::Descriptions};
+use crate::{
+    AppliedLimit, EngineError,
+    descriptions::Descriptions,
+    rollups::{self, MAX_ROLLUPS, Needs, Rollups},
+};
 
 /// Most rules in one database, since each can be compared with every series of its metric.
 pub const MAX_RETENTION_RULES: usize = 1000;
-/// Most regular expressions in all rules together. Each can take up to 256 KiB of memory.
+/// Most regular expressions in all rules together, also those for rollups. Each can take up to 256 KiB of memory.
 const MAX_RULE_PATTERNS: usize = 100;
 
 /// How long to keep the points of some series, instead of the limit for the whole database.
@@ -39,6 +43,8 @@ pub struct Rules {
     /// Limits that clients gave when they created series. These are added without new rules, because there are
     /// usually no points yet that they could apply to. Otherwise, see [`SharedRules::renew`].
     descriptions: Arc<Descriptions>,
+    /// Which values are kept for each period. They have limits of their own.
+    rollups: Arc<Rollups>,
 }
 
 impl Rules {
@@ -49,6 +55,7 @@ impl Rules {
     fn new(
         default: Retention,
         mut rules: Vec<RetentionRule>,
+        rollups: Arc<Rollups>,
         descriptions: Arc<Descriptions>,
     ) -> Result<Self, EngineError> {
         let matchers = || rules.iter().flat_map(|rule| &rule.selector.matchers);
@@ -56,9 +63,11 @@ impl Rules {
             let reason = format!("`{}` is not a valid label name", matcher.name);
             return Err(EngineError::InvalidRule(reason));
         }
-        let is_pattern = |kind| matches!(kind, MatchKind::Regex | MatchKind::NotRegex);
-        let patterns = matchers().filter(|matcher| is_pattern(matcher.kind));
-        if rules.len() > MAX_RETENTION_RULES || patterns.count() > MAX_RULE_PATTERNS {
+        let patterns = rules.iter().map(|rule| rollups::patterns(&rule.selector));
+        if rules.len() > MAX_RETENTION_RULES
+            || rollups.len() > MAX_ROLLUPS
+            || patterns.sum::<usize>() + rollups.patterns() > MAX_RULE_PATTERNS
+        {
             return Err(EngineError::RuleLimit);
         }
 
@@ -86,7 +95,12 @@ impl Rules {
             by_metric: Arc::new(by_metric),
             shortest,
             descriptions,
+            rollups,
         })
+    }
+
+    pub const fn rollups(&self) -> &Arc<Rollups> {
+        &self.rollups
     }
 
     /// Returns whether finding the limits of many series of a metric can take long.
@@ -97,13 +111,33 @@ impl Rules {
     }
 
     /// Returns how long the points of a series are kept.
-    fn of(&self, key: &SeriesKey) -> Retention {
-        if let Some(retention) = self.descriptions.retention(key) {
-            return retention;
+    pub fn of(&self, key: &SeriesKey) -> Retention {
+        if let Some(rule) = self.rollups.with_output(&key.metric) {
+            return rule.rollup.retention;
         }
+        let described = self.descriptions.retention(key);
+        described.unwrap_or_else(|| self.rule_for(key).map_or(self.default, |rule| rule.1))
+    }
+
+    /// Returns the rule that applies to a series without a limit of its own.
+    fn rule_for(&self, key: &SeriesKey) -> Option<&(Matcher, Retention)> {
         let rules = self.by_metric.get(&key.metric).into_iter().flatten();
         let mut matching = rules.filter(|(matcher, _)| matcher.matches(key));
-        matching.next().map_or(self.default, |rule| rule.1)
+        matching.next()
+    }
+
+    /// Returns where the limit of a series comes from.
+    pub fn applied_to(&self, key: &SeriesKey) -> AppliedLimit {
+        if let Some(rule) = self.rollups.with_output(&key.metric) {
+            return AppliedLimit::Rollup(rule.rollup.name.clone());
+        }
+        if self.descriptions.retention(key).is_some() {
+            return AppliedLimit::Series;
+        }
+        let rule = self.rule_for(key);
+        rule.map_or(AppliedLimit::Default, |(matcher, _)| {
+            AppliedLimit::Rule(matcher.selector().clone())
+        })
     }
 
     pub const fn default_retention(&self) -> Retention {
@@ -116,7 +150,8 @@ impl Rules {
     }
 
     fn shortest(&self) -> Retention {
-        self.shortest.min(self.descriptions.shortest())
+        let own = self.shortest.min(self.descriptions.shortest());
+        own.min(self.rollups.shortest())
     }
 
     /// Returns the rules in a fixed order.
@@ -137,18 +172,36 @@ impl Rules {
 #[derive(Debug)]
 pub struct SharedRules {
     current: RwLock<Arc<Rules>>,
+    /// The default limit in the file, which stays there although the setting can be another.
+    stored_default: Option<u64>,
     /// Locked while the rules change.
     change: Mutex<()>,
 }
 
 impl SharedRules {
-    /// Reads the rules of a database.
+    /// Returns what the file holds if these are the rules.
+    pub fn to_stored(&self, rules: &[RetentionRule], rollups: &Rollups) -> StoredRules {
+        let (rollups, next_rollup) = rollups.to_stored();
+        StoredRules {
+            limits: to_stored(rules),
+            rollups,
+            next_rollup,
+            default_ms: self.stored_default,
+        }
+    }
+
+    /// Reads the rules of a database. The one for all other series is in the file if the database was restored from a
+    /// backup, but `default` comes before it if it is set.
     pub fn load(
         directory: &Path,
-        default: Retention,
+        default: Option<Retention>,
         descriptions: Arc<Descriptions>,
     ) -> Result<Self, EngineError> {
-        let rules = load_rules(directory)?.into_iter().map(|rule| {
+        let stored = load_rules(directory)?;
+        let stored_default = stored.default_ms;
+        let default = default.or_else(|| stored_default.map(Retention::from_millis));
+        let default = default.unwrap_or(Retention::FOREVER);
+        let rules = stored.limits.into_iter().map(|rule| {
             let selector = rule.selector.parse().map_err(|error| {
                 EngineError::InvalidRule(format!("`{}` was stored, but {error}", rule.selector))
             })?;
@@ -158,9 +211,11 @@ impl SharedRules {
             })
         });
         let rules = rules.collect::<Result<_, EngineError>>()?;
-        let rules = Rules::new(default, rules, descriptions)?;
+        let rollups = Rollups::load(stored.rollups, stored.next_rollup)?;
+        let rules = Rules::new(default, rules, Arc::new(rollups), descriptions)?;
         Ok(Self {
             current: RwLock::new(Arc::new(rules)),
+            stored_default,
             change: Mutex::new(()),
         })
     }
@@ -183,26 +238,27 @@ impl SharedRules {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
-    /// Changes the list of rules, on disk first, which `store` does. Nothing changes if `change` returns
-    /// false.
+    /// Changes the rules, on disk first, which `store` does. Nothing changes if `change` returns false or an error.
     pub fn change(
         &self,
-        store: impl Fn(&[StoredRule]) -> Result<(), EngineError>,
-        change: impl FnOnce(&mut Vec<RetentionRule>) -> bool,
+        store: impl Fn(&StoredRules) -> Result<(), EngineError>,
+        change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
     ) -> Result<bool, EngineError> {
         let _changing = self.hold();
         let before = self.get();
         let mut rules = before.list();
-        if !change(&mut rules) {
+        let mut rollups = Rollups::clone(&before.rollups);
+        if !change(&mut rules, &mut rollups)? {
             return Ok(false);
         }
-        let stored = to_stored(&rules);
+        let stored = self.to_stored(&rules, &rollups);
         let descriptions = Arc::clone(&before.descriptions);
-        let rules = Arc::new(Rules::new(before.default, rules, descriptions)?);
+        let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
+        let rules = Arc::new(rules);
         if let Err(error) = store(&stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that
             // were refused could apply after a restart.
-            let _ = store(&to_stored(&before.list()));
+            let _ = store(&self.to_stored(&before.list(), &before.rollups));
             return Err(error);
         }
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
@@ -223,16 +279,64 @@ fn to_stored(rules: &[RetentionRule]) -> Vec<StoredRule> {
 pub struct Cutoffs {
     rules: Arc<Rules>,
     now: i64,
+    /// Not set where points are only hidden or counted, and not removed.
+    needs: Option<Arc<Needs>>,
 }
 
 impl Cutoffs {
     pub const fn new(rules: Arc<Rules>, now: i64) -> Self {
-        Self { rules, now }
+        Self {
+            rules,
+            now,
+            needs: None,
+        }
+    }
+
+    /// Returns these for removing points, which rollups may still need.
+    pub fn with_needs(self, needs: Needs) -> Self {
+        let needs = Some(Arc::new(needs));
+        Self { needs, ..self }
+    }
+
+    /// Returns limits under which nothing has expired.
+    pub const fn none(rules: Arc<Rules>) -> Self {
+        Self::new(rules, i64::MIN)
+    }
+
+    pub fn rollups(&self) -> &Rollups {
+        &self.rules.rollups
+    }
+
+    pub fn needs(&self) -> Option<&Needs> {
+        self.needs.as_deref()
     }
 
     /// Returns the first timestamp of a series that has not expired.
     pub fn of(&self, key: &SeriesKey) -> i64 {
         self.rules.of(key).cutoff(self.now)
+    }
+
+    /// Returns the first timestamp of a series to keep in a segment. That can be earlier, if a rollup needs some points
+    /// that have expired.
+    pub fn of_in(&self, key: &SeriesKey, segment: &Segment) -> i64 {
+        let limit = self.rules.of(key);
+        let cutoff = limit.cutoff(self.now);
+        self.needs.as_ref().map_or(cutoff, |needs| {
+            let mut rollups = self.rollups().of(key).peekable();
+            if cutoff == i64::MIN || rollups.peek().is_none() {
+                return cutoff;
+            }
+            needs.first_needed(rollups, key, segment, |complete| {
+                limit.cutoff(self.now.min(complete))
+            })
+        })
+    }
+
+    /// Returns the last timestamp of a series that reads can see. Values of rollups are hidden until their period is
+    /// complete.
+    pub fn last_visible(&self, key: &SeriesKey) -> i64 {
+        let rule = self.rollups().with_output(&key.metric);
+        rule.map_or(i64::MAX, |rule| rule.times.last_visible())
     }
 
     /// Returns whether calculating this for many series of a metric can take long.
@@ -246,7 +350,7 @@ impl Cutoffs {
         Arc::ptr_eq(&self.rules, &earlier.rules) && self.now >= earlier.now
     }
 
-    /// Returns a timestamp from which no point of any series has expired.
+    /// Returns a timestamp from which no point of any series has expired. Nothing from then on is ever removed.
     pub fn latest(&self) -> i64 {
         self.rules.shortest().cutoff(self.now)
     }

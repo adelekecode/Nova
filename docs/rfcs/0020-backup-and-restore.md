@@ -1,6 +1,7 @@
 # RFC 0020: Backup and restore
 
-- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. Part 1 is implemented, except for `--allow-damage`. The
+  [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 10 (issue N-26)
 
 ## Problem
@@ -40,7 +41,7 @@ The setting `backup_dir` names a directory for all backups. Without it, backups 
 
 | Command for a running server | Answer |
 | --- | --- |
-| `BACKUP START [<name>]` | `BACKUP <name> <points> <bytes> <damaged blocks>`, once it is complete |
+| `BACKUP START [<name>]` | `BACKUP <name> <points> <bytes> <damaged blocks> <unusable segments>`, once it is complete. The last number counts files of the database with a [damaged index or length](#damage) |
 | `BACKUP STATUS` | Whether one is running and how far it is, and how the last one ended |
 
 | Command without a server | What it does |
@@ -69,9 +70,9 @@ nova-cli BACKUP START
 - `backup_dir` must not be in the data directory. It should be on another disk, or be copied to one, because a
   backup on the same disk is lost with it.
 
-`nova-cli` exits with 0 for a backup without damage, with 3 for [one with damage](#damage), and with 1 if there is
-none. It isn't 2, because that also stands for a mistake in the command line, and nobody should take that for a
-backup.
+`nova-cli` exits with 0 for a backup without damage, with 3 if [something is damaged](#damage), and with 1 if there is
+none. `check-backup` and `restore` do the same. It isn't 2, because that also stands for a mistake in the command
+line, and nobody should take that for a backup.
 
 ### Free space
 
@@ -348,7 +349,7 @@ The documentation explains which of them are safe:
 | | Safe? |
 | --- | --- |
 | Copying the directory while the server is stopped | Yes, if everything is copied |
-| A snapshot of the whole file system, as ZFS, LVM, or cloud disks make it | Yes, if it covers the data directory at one moment. It is like losing power: with `unsafe`, the last writes can be missing |
+| A snapshot of the whole file system, as ZFS, LVM, or cloud disks make it | Yes, if it covers the data directory at one moment. It is like losing power: with `fast`, the last writes can be missing |
 | `cp`, `tar`, or `rsync` while the server is running | No |
 
 ## Part 2: Faster backups
@@ -430,13 +431,16 @@ This needs its own details before it is built, above all together with replicati
 - `nova_backup_duration_seconds`, `nova_backup_bytes_total`, and `nova_backup_failures_total`.
 - `/status` shows the last backup, and warns if it failed or held damage.
 
-After a restart, the time of the last success is read from the newest complete backup in `backup_dir`.
+After a restart, the time of the last success is read from the newest complete backup in `backup_dir`. This happens in
+the background, so that a disk that is slow or away doesn't hold up the start. For the same reason, the server starts
+with a warning if `backup_dir` doesn't exist. It isn't created, because the backups would then be on the wrong disk.
 
 ## Security
 
-`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md). A backup holds all data, so it
-needs the same protection as the database. It has no passwords, and the documentation says that the file with the
-users has to be saved separately. Deleted and expired points stay in old backups until those are deleted.
+`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md), once there are rights. A backup
+holds all data, so it needs the same protection as the database. It has no passwords, and the documentation says that
+the file with the users has to be saved separately. Deleted and expired points stay in old backups until those are
+deleted.
 
 A restore doesn't trust what it reads: lengths are checked before memory is reserved, names of files before
 anything is written, and the contents by the same code that opens a database.

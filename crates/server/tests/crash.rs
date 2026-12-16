@@ -220,7 +220,7 @@ fn acknowledged_writes_survive_repeated_crashes() {
 /// Losing power can undo writes in this mode, but the end of the process can't.
 #[test]
 fn acknowledged_writes_survive_crashes_before_they_are_synchronized() {
-    let arguments = ["--durability", "unsafe", "--max-segment-points", "100"];
+    let arguments = ["--durability", "fast", "--max-segment-points", "100"];
     stop_repeatedly(tempdir().unwrap().path(), &arguments, 20);
 }
 

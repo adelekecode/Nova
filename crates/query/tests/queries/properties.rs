@@ -305,7 +305,7 @@ proptest! {
 
 /// Adds multiples of 2^-80 as integers. Rounding the values to those changes them far less than
 /// the tolerance of the test.
-fn exact_sum(values: &[f64]) -> f64 {
+pub fn exact_sum(values: &[f64]) -> f64 {
     let scale = 2_f64.powi(80);
     #[expect(clippy::cast_possible_truncation, reason = "values are at most 1e6")]
     let sum: i128 = values.iter().map(|value| (value * scale) as i128).sum();

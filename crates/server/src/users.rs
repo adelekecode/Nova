@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, anyhow, bail, ensure};
 use nova_protocol::{
-    Command, DEFAULT_USER, Login, RetentionCommand, timeseries::TimeSeriesCommand,
+    Command, DEFAULT_USER, Login, RetentionCommand, RollupCommand, timeseries::TimeSeriesCommand,
 };
 use sha2::{Digest as _, Sha256};
 use toml::{
@@ -92,11 +92,18 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             | Command::Top(_)
             | Command::Memory(_)
             | Command::Info
-            | Command::Retention(RetentionCommand::List) => Some(Right::Read),
+            | Command::Retention(RetentionCommand::List)
+            | Command::Rollup(RollupCommand::List) => Some(Right::Read),
             Command::Write { .. } | Command::Batch { .. } => Some(Right::Write),
             // Keeping points for a millisecond deletes them too.
             Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
-            | Command::Delete(_) => Some(Right::Admin),
+            | Command::Delete(_)
+            // A backup has all data, and fills a disk.
+            | Command::Backup(_)
+            // Rollups keep points until their values are calculated, and removing one ends its values.
+            | Command::Rollup(RollupCommand::Set { .. } | RollupCommand::Remove { .. }) => {
+                Some(Right::Admin)
+            }
         },
         Request::TimeSeries(command) => match command {
             TimeSeriesCommand::Get(_)

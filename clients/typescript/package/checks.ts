@@ -201,6 +201,28 @@ await check("shows the retention", async () => {
   deepStrictEqual(rules.find(({ selector }) => selector.startsWith(`${run}.`)), { selector: `${run}.rule{room="a b"}`, limit: "30d" });
 });
 
+await check("keeps rollups", async () => {
+  const selector = `${run}.rolled{room="a b"}`, name = `${run}.rolled:1m`;
+  // The second time changes nothing.
+  for (let time = 0; time < 2; time++) await nova.setRollup(selector, "1m", { functions: ["MAX", "COUNT"], keep: "1y", name });
+  const found = (await nova.rollups()).filter((rollup) => rollup.name === name);
+  deepStrictEqual(found.map(({ selector, width, functions, limit }) => ({ selector, width, functions, limit })), [
+    { selector, width: "1m", functions: ["MAX", "COUNT"], limit: "365d" },
+  ]);
+  await nova.removeRollup(name);
+  deepStrictEqual((await nova.rollups()).filter((rollup) => rollup.name === name), []);
+});
+
+await check("makes backups", async () => {
+  // The server of these checks has a directory for backups. See check.py.
+  const backup = await nova.backup(`${run}-backup`);
+  deepStrictEqual([backup.name, backup.damagedBlocks, backup.unusableSegments], [`${run}-backup`, 0, 0]);
+  ok(backup.points > 0, JSON.stringify(backup));
+  const status = await nova.backupStatus();
+  deepStrictEqual([status["running"], status["last"], status["last_result"]], ["none", `${run}-backup`, "complete"]);
+  await rejects(nova.backup(`${run}-backup`), ServerError);
+});
+
 await check("reports points that the server refuses, and stores the others", async () => {
   // The server of these checks allows 2,000 series for a metric. See check.py.
   const metric = `${run}.limit`;

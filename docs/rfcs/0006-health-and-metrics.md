@@ -59,6 +59,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_prometheus_refused_total` | counter | What Nova couldn't store of that, by `reason`. Also counts native histograms and exemplars |
 | `nova_promql_unsupported{name}` | counter | Queries in PromQL that were refused because Nova doesn't support this part of them |
 | `nova_connections_accepted_total` | counter | Accepted connections |
+| `nova_writes_without_writer_total` | counter | Writes that their connection stored, because no other write was waiting. Only with `fast` |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |
@@ -66,13 +67,18 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
 | `nova_points_written_total` | counter | Points that were stored and acknowledged |
-| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `unsafe` |
+| `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `fast` |
 | `nova_log_append_writes` | histogram | Writes in each group |
 | `nova_log_written_bytes_total` | counter | Bytes added to logs |
 | `nova_log_append_failures_total` | counter | Groups that could not be stored |
-| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `unsafe` |
+| `nova_log_sync_duration_seconds` | histogram | Time of synchronizations that writes don't wait for, with `fast` |
 | `nova_log_sync_failures_total` | counter | Failed attempts |
+| `nova_log_cut_bytes_total` | counter | Bytes that a start cut from the end of a log, because they were damaged and never synchronized |
+| `nova_damaged_logs_removed_total` | counter | Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full |
+| `nova_damaged_logs` | gauge | Logs in which writes can be missing. Nova keeps them until someone deletes them |
+| `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
+| `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
 | `nova_new_series_wait_seconds_total` | counter | Time that writes waited because their address creates many series |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
@@ -86,6 +92,15 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_deletions_total` | counter | [Deletions](0013-deleting-points.md) that were accepted |
 | `nova_deletions_waiting` | gauge | Deletions whose points may still be in a file |
 | `nova_points_deleted_total`, `nova_series_deleted_total` | counter | Points that were removed because they were deleted, and series without any points left |
+| `nova_backup_last_success_timestamp_seconds` | gauge | Time of the newest complete [backup](0020-backup-and-restore.md), or 0 if there is none. This and the next four are only there if the server has a directory for backups |
+| `nova_backup_damaged_blocks` | gauge | Blocks in it that were damaged in the database |
+| `nova_backup_duration_seconds` | gauge | How long the last one took. Missing after a restart, or if it failed |
+| `nova_backup_bytes_total` | counter | Bytes of complete backups |
+| `nova_backup_failures_total` | counter | Backups that failed |
+| `nova_rollup_lag_seconds{rollup}` | gauge | Age of the time before which every point is in a [rollup](0019-rollups.md). Missing while it catches up |
+| `nova_rollup_points_total` | counter | Values of rollups that were stored |
+| `nova_rollup_late_points_total` | counter | Points that arrived after something of their period was deleted, so that no rollup has them |
+| `nova_rollup_skipped_periods_total` | counter | Periods that a rollup left as they were, because a block of their points is damaged |
 | `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
@@ -97,7 +112,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |
-| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, `merge`, or `reload` |
+| `nova_failing` | gauge | Whether the last attempt failed, by `task`: `log`, `sync`, `checkpoint`, `merge`, `reload`, or `rollup` |
 | `nova_certificate_expiry_timestamp_seconds` | gauge | Until when clients accept the certificate. Missing without one |
 
 Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue

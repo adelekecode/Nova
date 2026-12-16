@@ -19,7 +19,8 @@ use crate::{ActiveLog, Shared, checkpoint::Stage};
 /// When a write is acknowledged.
 ///
 /// The end of the process never loses an acknowledged write. The modes differ in what happens when the
-/// machine loses power or its operating system fails.
+/// machine loses power or its operating system fails. The engine defaults to [`Durability::Group`], so that a program
+/// that embeds it loses nothing unless it asks for that; the server defaults to [`Durability::Fast`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Durability {
     /// After a synchronization of its own. No acknowledged write is lost, and a failed synchronization
@@ -28,13 +29,15 @@ pub enum Durability {
     /// After a synchronization that it shares with other writes. No acknowledged write is lost.
     #[default]
     Group,
-    /// Before it is synchronized. Acknowledged writes can be lost, up to those of a period that
-    /// [`EngineOptions::max_unsynced`](crate::EngineOptions::max_unsynced) limits.
-    Unsafe,
+    /// Before it is synchronized, as Redis does. Losing power loses acknowledged writes, up to those of a period that
+    /// [`EngineOptions::max_unsynced`](crate::EngineOptions::max_unsynced) limits. The end of the process loses none.
+    Fast,
 }
 
 impl Durability {
-    const ALL: [Self; 3] = [Self::Always, Self::Group, Self::Unsafe];
+    const ALL: [Self; 3] = [Self::Always, Self::Group, Self::Fast];
+    /// What [`Durability::Fast`] was called before it became the default. [`Durability::from_str`] still accepts it.
+    pub const OLD_FAST_NAME: &'static str = "unsafe";
 
     /// Returns the name that [`Durability::from_str`] accepts.
     #[must_use]
@@ -42,7 +45,7 @@ impl Durability {
         match self {
             Self::Always => "always",
             Self::Group => "group",
-            Self::Unsafe => "unsafe",
+            Self::Fast => "fast",
         }
     }
 }
@@ -55,13 +58,16 @@ impl fmt::Display for Durability {
 
 /// The name of a durability mode was not known.
 #[derive(Debug, Error, Eq, PartialEq)]
-#[error("durability must be always, group, or unsafe")]
+#[error("durability must be always, group, or fast")]
 pub struct UnknownDurability;
 
 impl FromStr for Durability {
     type Err = UnknownDurability;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name == Self::OLD_FAST_NAME {
+            return Ok(Self::Fast);
+        }
         let mut modes = Self::ALL.into_iter();
         modes
             .find(|mode| mode.name() == name)
@@ -112,13 +118,18 @@ impl Shared {
 
     /// Synchronizes the log before more writes are added, if earlier ones must not wait any longer.
     ///
-    /// This keeps the promise of [`Durability::Unsafe`] however slow the disk is. While the disk
+    /// This keeps the promise of [`Durability::Fast`] however slow the disk is. While the disk
     /// fails, it refuses writes.
     pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        if log.is_suspect || self.unsynced_for() >= self.max_unsynced {
+        if self.is_sync_due(log) {
             self.sync_log(log)?;
         }
         Ok(())
+    }
+
+    /// Returns whether [`Shared::sync_if_due`] would synchronize the log.
+    pub fn is_sync_due(&self, log: &ActiveLog) -> bool {
+        log.is_suspect || self.unsynced_for() >= self.max_unsynced
     }
 
     /// Makes everything in the log durable.
@@ -168,6 +179,40 @@ impl Shared {
         // a segment.
         if log.number == number {
             self.finish_sync(&mut log, started, &result);
+            // Writes that follow would add it anyway, but there may be none for a while.
+            if result.is_ok() {
+                self.mark_log(&mut log);
+            }
+        }
+    }
+
+    /// Notes in the log how far it was synchronized, if that changed since the last mark.
+    pub fn mark_log(&self, log: &mut ActiveLog) {
+        // What the system said about it is not to be trusted anymore.
+        if log.is_suspect {
+            return;
+        }
+        let before = log.wal.bytes();
+        if let Err(error) = log.wal.mark() {
+            warn!(%error, "failed to note in the log how far it was synchronized");
+        }
+        let bytes = log.wal.bytes() - before;
+        self.metrics.log_bytes.add(bytes);
+        log.bytes += bytes;
+    }
+
+    /// Makes what a start found in the log durable, and notes that in it. A loss of power can't take it anymore then.
+    pub fn sync_after_start(&self) {
+        let mut log = self.lock_log();
+        // Reading the log can have removed an unfinished write from its end.
+        let result = log.wal.reread_length().and_then(|()| log.wal.flush());
+        log.bytes = log.wal.bytes();
+        match result {
+            Ok(()) => self.mark_log(&mut log),
+            Err(error) => {
+                warn!(%error, "failed to synchronize the log; writes are refused until it succeeds");
+                log.is_suspect = true;
+            }
         }
     }
 
@@ -189,15 +234,27 @@ impl Shared {
     }
 }
 
-/// Starts the thread that synchronizes the log while writes don't wait for it.
-pub fn start_syncer(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
+/// How long a sync may go without a mark when no writes follow. See [`nova_storage::Mark`].
+pub const MARK_PERIOD: Duration = Duration::from_secs(1);
+
+/// Starts the thread that synchronizes the log while writes don't wait for it, if `sync` is set. In any case, it notes
+/// in the log how far it was synchronized when no writes follow.
+pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()>> {
     // Half of the limit for waiting, and half for the disk. Writes only wait if that isn't enough.
-    let period = (shared.max_unsynced / 2).max(Duration::from_millis(1));
+    let period = if sync {
+        (shared.max_unsynced / 2).max(Duration::from_millis(1))
+    } else {
+        MARK_PERIOD
+    };
     thread::Builder::new()
         .name("nova-log-sync".into())
         .spawn(move || {
             while !shared.signals.wait_for_stop(period) {
-                shared.sync_in_background();
+                if sync {
+                    shared.sync_in_background();
+                } else {
+                    shared.mark_log(&mut shared.lock_log());
+                }
             }
             let _ = shared.sync_log(&mut shared.lock_log());
         })

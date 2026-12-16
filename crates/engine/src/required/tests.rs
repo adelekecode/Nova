@@ -12,7 +12,9 @@ use tempfile::tempdir;
 
 use super::{LimitFile, find_missing};
 use crate::{
-    Description, Engine, EngineError, EngineOptions, inspect_segments,
+    Description, Engine, EngineError, EngineOptions,
+    checkpoint::tests::{remove_both, second_copy, write_both},
+    inspect_segments,
     retention::tests::{Setup, key, key_selector, read, wait_until, write},
 };
 
@@ -91,14 +93,14 @@ fn a_database_is_not_opened_without_its_limits() {
         let intact = fs::read(&path).unwrap();
         assert!(find_missing(directory, file).unwrap().is_none());
 
-        fs::remove_file(&path).unwrap();
+        remove_both(&path);
         // A start would remove this, but it has to leave everything alone.
         fs::write(directory.join("segments/00000000000000000009.seg.tmp"), "").unwrap();
         let before = contents(directory);
         let code = format!("MISSING_{file}");
         for error in [
             open(directory).err().unwrap(),
-            inspect_segments(directory, Retention::FOREVER).unwrap_err(),
+            inspect_segments(directory, None).unwrap_err(),
         ] {
             assert_eq!(error.code(), code);
             let command = format!("nova-server repair --without {file} --apply");
@@ -113,12 +115,12 @@ fn a_database_is_not_opened_without_its_limits() {
         assert_eq!(error.code(), "DATA_DIRECTORY_LOCKED");
         assert_eq!(contents(directory), before);
 
-        // A backup helps, and then nothing is missing.
+        // A backup helps, and then nothing is missing. The second copy is written again from it.
         fs::write(&path, &intact).unwrap();
         drop(missing);
         assert!(has_limit(&open(directory).unwrap(), file, "cpu"));
 
-        fs::remove_file(&path).unwrap();
+        remove_both(&path);
         let missing = find_missing(directory, file).unwrap().unwrap();
         missing.give_up().unwrap();
         assert!(find_missing(directory, file).unwrap().is_none());
@@ -128,7 +130,7 @@ fn a_database_is_not_opened_without_its_limits() {
             set_limit(&engine, file, "cpu").unwrap();
             drop(engine);
             assert!(has_limit(&open(directory).unwrap(), file, "cpu"));
-            fs::remove_file(&path).unwrap();
+            remove_both(&path);
             find_missing(directory, file)
                 .unwrap()
                 .unwrap()
@@ -150,7 +152,7 @@ fn a_damaged_file_is_not_given_up() {
         assert_eq!(error.code(), "DATA_DIRECTORY_LOCKED");
         set_limit(&engine, file, "cpu").unwrap();
         drop(engine);
-        fs::write(directory.join(file.to_string()), "damaged").unwrap();
+        write_both(&directory.join(file.to_string()), b"damaged");
         assert_eq!(open(directory).err().unwrap().code(), "CORRUPT");
         assert!(find_missing(directory, file).unwrap().is_none());
     }
@@ -169,7 +171,7 @@ fn files_that_exist_already_are_required_from_the_next_manifest_on() {
             selector: "cpu".to_owned(),
             retention_ms,
         };
-        store_rules(directory, &[rule]).unwrap();
+        store_rules(directory, &vec![rule].into()).unwrap();
         let description = StoredDescription {
             series: "mem".to_owned(),
             retention_ms: Some(retention_ms),
@@ -185,7 +187,7 @@ fn files_that_exist_already_are_required_from_the_next_manifest_on() {
     // Opening alone changes nothing, so earlier builds can still open it, and nothing has to exist.
     assert_eq!(fs::read(&manifest).unwrap(), before);
     for file in BOTH {
-        fs::remove_file(directory.join(file.to_string())).unwrap();
+        remove_both(&directory.join(file.to_string()));
         assert!(find_missing(directory, file).unwrap().is_none());
     }
     drop(setup.open(directory));
@@ -234,4 +236,51 @@ fn a_database_whose_last_limit_was_removed_can_be_opened() {
     drop(engine);
     assert_eq!(required(directory.path()), RequiredFiles::RULES);
     assert!(open(directory.path()).unwrap().retention_rules().is_empty());
+}
+
+/// One copy of each small file is enough. A start writes the other one again, and keeps a damaged one in `damaged/`.
+#[test]
+fn one_copy_of_each_small_file_is_enough() {
+    let directory = tempdir().unwrap();
+    let directory = directory.path();
+    let engine = open(directory).unwrap();
+    for file in BOTH {
+        set_limit(&engine, file, "cpu").unwrap();
+    }
+    engine.delete_series(key("cpu"), 0, 1).unwrap();
+    drop(engine);
+    let paths = ["segments/MANIFEST", "RULES", "DELETIONS", "DESCRIPTIONS"]
+        .map(|name| directory.join(name));
+    let is_whole = || {
+        let engine = open(directory).unwrap();
+        let healed = engine.metrics().copies_healed.get();
+        assert!(BOTH.into_iter().all(|file| has_limit(&engine, file, "cpu")));
+        drop(engine);
+        for path in &paths {
+            assert_eq!(
+                fs::read(path).unwrap(),
+                fs::read(second_copy(path)).unwrap(),
+                "{}",
+                path.display()
+            );
+        }
+        healed
+    };
+    assert_eq!(is_whole(), 0);
+
+    // The first copies are damaged, and then the second ones are missing.
+    for path in &paths {
+        fs::write(path, b"damaged").unwrap();
+    }
+    assert_eq!(is_whole(), 4);
+    let kept = fs::read_dir(directory.join("damaged")).unwrap();
+    let kept: Vec<_> = kept
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(kept, [b"damaged"; 4]);
+    for path in &paths {
+        fs::remove_file(second_copy(path)).unwrap();
+    }
+    assert_eq!(is_whole(), 4);
+    assert_eq!(is_whole(), 0);
 }

@@ -53,6 +53,10 @@ curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query
 - **Labels that only [`TS.CREATE`](REDIS.md) stored** can't be used in PromQL, and aren't in lists.
 - The answer has no notes such as that a name doesn't look like a counter.
 - An [error](#errors) never comes with a part of the result.
+- **Points that can't be read are left out, and `warnings` names them**, as Grafana shows: the series, and the time in
+  seconds from the first to the last of them. Values that need them, such as a sum, are then missing or wrong. The first
+  ten times are named, and a count stands for the others. The setting `incomplete_answers = "refuse"` turns such an
+  answer into an error with the code `INCOMPLETE`. [Why points can't be read](OPERATIONS.md#repairing-damaged-segments)
 
 ### Errors
 

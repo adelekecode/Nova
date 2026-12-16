@@ -59,6 +59,10 @@ Server commands:
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
+  ROLLUP
+  ROLLUP SET <selector> EVERY <width> [OF <function>,...] [KEEP <limit>] [AS <name>]
+                       Keep the MIN, MAX, SUM, and COUNT of each period, or some of them
+  ROLLUP REMOVE <name>
   LIST METRICS
   LIST LABELS [<selector>]
   LIST VALUES <label> [<selector>]
@@ -69,6 +73,9 @@ Server commands:
   DELETE <series> ALL
   DELETE MATCHING <selector> <start> <end>
   DELETE MATCHING <selector> ALL
+  BACKUP START [<name>]
+                       Wait until a backup is complete, which can take hours
+  BACKUP STATUS
   INFO
 
 Files:

@@ -6,9 +6,9 @@
 use std::fmt::{self, Write as _};
 
 use nova_protocol::{
-    NameList, RetentionList, parse_list, parse_result, parse_retention_list, parse_top_answer,
+    NameList, QueryAnswer, RetentionList, parse_backup, parse_backup_status, parse_list,
+    parse_result, parse_retention_list, parse_top_answer,
 };
-use nova_query::SeriesResult;
 use nova_types::{Point, SeriesKey};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::json;
@@ -24,7 +24,7 @@ pub enum Answer<'a> {
     /// The points of one series.
     Points(Vec<Point>),
     /// The result of a query.
-    Series(Vec<SeriesResult>),
+    Series(QueryAnswer),
     /// Names and values, such as those of `INFO`.
     Fields(Vec<(&'a str, &'a str)>),
     /// How long points are kept.
@@ -52,6 +52,8 @@ impl<'a> Answer<'a> {
                 .map(|field| field.split_once('='))
                 .collect::<Option<_>>()
                 .map(Self::Fields),
+            "BACKUP" => backup_fields(answer).map(Self::Fields),
+            "BACKUPS" => parse_backup_status(answer).map(Self::Fields),
             "RETENTION" => parse_retention_list(answer).ok().map(Self::Retention),
             "LIST" => parse_list(answer).ok().map(Self::Names),
             "TOP" => parse_top_answer(answer).ok().map(Self::Top),
@@ -67,8 +69,9 @@ impl<'a> Answer<'a> {
                 Ok(json!({"error": {"code": code, "message": message}}).to_string())
             }
             Self::Points(points) => serde_json::to_string(&json_points(points)),
-            Self::Series(series) => {
-                let series: Vec<_> = series
+            Self::Series(answer) => {
+                let series: Vec<_> = answer
+                    .series
                     .iter()
                     .map(|result| JsonSeries {
                         metric: result.key.metric.as_str(),
@@ -123,9 +126,9 @@ impl<'a> Answer<'a> {
                     );
                 }
             }
-            Self::Series(series) => {
+            Self::Series(answer) => {
                 csv.push_str("series,timestamp,value");
-                for result in series {
+                for result in &answer.series {
                     let key = csv_field(&result.key.to_string());
                     for point in &result.points {
                         let value = Value(point.value);
@@ -181,6 +184,23 @@ impl<'a> Answer<'a> {
 fn write_to(text: &mut String, arguments: fmt::Arguments<'_>) {
     text.write_fmt(arguments)
         .expect("writing to a string never fails");
+}
+
+/// The fields with text that can look like a number.
+const TEXTS: [&str; 5] = ["git", "name", "running", "last", "newest"];
+
+/// Names the words in the answer to `BACKUP START`.
+pub fn backup_fields(answer: &str) -> Option<Vec<(&str, &str)>> {
+    parse_backup(answer).ok()?;
+    let names = [
+        "name",
+        "points",
+        "bytes",
+        "damaged_blocks",
+        "unusable_segments",
+    ];
+    let words = answer.split_ascii_whitespace().skip(1);
+    Some(names.into_iter().zip(words).collect())
 }
 
 fn parse_points(rest: &str) -> Option<Vec<Point>> {
@@ -264,8 +284,8 @@ impl Serialize for Fields<'_> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (name, value) in self.0 {
             match value.parse::<u64>() {
-                // A commit can consist of digits only, and still isn't a number.
-                Ok(number) if *name != "git" => map.serialize_entry(name, &number)?,
+                // A commit or the name of a backup can consist of digits only, and still isn't a number.
+                Ok(number) if !TEXTS.contains(name) => map.serialize_entry(name, &number)?,
                 _ => map.serialize_entry(name, value)?,
             }
         }
@@ -377,6 +397,20 @@ mod tests {
                 "INFO version=0.1.0 git=1234567 points=2",
                 r#"{"version":"0.1.0","git":"1234567","points":2}"#,
                 Some("name,value\nversion,0.1.0\ngit,1234567\npoints,2"),
+            ),
+            (
+                "BACKUP 20261214 5 60 0 1",
+                r#"{"name":"20261214","points":5,"bytes":60,"damaged_blocks":0,"unusable_segments":1}"#,
+                Some(
+                    "name,value\nname,20261214\npoints,5\nbytes,60\ndamaged_blocks,0\nunusable_segments,1",
+                ),
+            ),
+            (
+                "BACKUPS running=none last=1 last_result=IO message=no disk, at all",
+                r#"{"running":"none","last":"1","last_result":"IO","message":"no disk, at all"}"#,
+                Some(
+                    "name,value\nrunning,none\nlast,1\nlast_result,IO\nmessage,\"no disk, at all\"",
+                ),
             ),
             (
                 "ERR INVALID_NUMBER invalid number",

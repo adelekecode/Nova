@@ -5,12 +5,14 @@
 
 use std::{
     borrow::Borrow,
+    cell::OnceCell,
     collections::{
         BTreeMap,
         Bound::{Excluded, Unbounded},
         HashMap, HashSet,
         hash_map::Entry,
     },
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
@@ -58,6 +60,15 @@ impl Description {
             }
         }
         Ok(())
+    }
+
+    fn to_stored(&self, series: &SeriesKey) -> StoredDescription {
+        let limit = self.retention;
+        StoredDescription {
+            series: series.to_string(),
+            retention_ms: limit.map(|limit| limit.millis().map_or(0, std::num::NonZero::get)),
+            labels: self.labels.clone(),
+        }
     }
 
     pub(crate) fn label(&self, name: &str) -> Option<&str> {
@@ -127,6 +138,8 @@ fn names_in<'a>(
 #[derive(Debug, Default)]
 struct State {
     by_series: HashMap<Arc<SeriesKey>, Arc<Description>>,
+    /// In the order in which they were added, which is also that of the file.
+    in_order: Vec<Arc<SeriesKey>>,
     /// In order, like labels and their values, so that they can be listed in parts. Nothing is ever removed
     /// from these lists, so a position in one keeps its meaning.
     by_metric: BTreeMap<MetricName, Vec<Arc<SeriesKey>>>,
@@ -261,14 +274,9 @@ impl Descriptions {
             }
         }
 
-        let stored = accepted.iter().map(|(_, series, description)| {
-            let limit = description.retention;
-            StoredDescription {
-                series: series.to_string(),
-                retention_ms: limit.map(|limit| limit.millis().map_or(0, std::num::NonZero::get)),
-                labels: description.labels.clone(),
-            }
-        });
+        let stored = accepted
+            .iter()
+            .map(|(_, series, description)| description.to_stored(series));
         let stored: Vec<_> = stored.collect();
         let mut accepted = accepted.into_iter();
         let mut next = 0;
@@ -317,6 +325,21 @@ impl Descriptions {
         self.read().shortest
     }
 
+    pub fn len(&self) -> usize {
+        self.read().in_order.len()
+    }
+
+    /// Returns some of them as they are stored, by their place in the order in which they were added. It never changes.
+    pub fn stored(&self, range: Range<usize>) -> Vec<StoredDescription> {
+        let state = self.read();
+        let series = state.in_order.get(range).unwrap_or_default().iter();
+        let stored = series.filter_map(|series| {
+            let description = state.by_series.get(series)?;
+            Some(description.to_stored(series))
+        });
+        stored.collect()
+    }
+
     /// Estimates the memory that all descriptions use, in bytes.
     pub fn bytes(&self) -> usize {
         self.read().bytes
@@ -349,11 +372,20 @@ impl Descriptions {
         series.skip(skipped).take(count).cloned().collect()
     }
 
+    /// Returns whether a series of a metric was described.
+    pub fn has_metric(&self, metric: &MetricName) -> bool {
+        self.read().by_metric.contains_key(metric)
+    }
+
     /// Returns whether a series satisfies all filters, with the labels of its key or its description.
     pub fn matches(&self, series: &SeriesKey, filters: &[LabelFilter]) -> bool {
-        let description = self.get(series);
+        // Only looked up if a label isn't in the key.
+        let description = OnceCell::new();
         filters.iter().all(|filter| {
-            let described = || description.as_deref()?.label(&filter.name);
+            let described = || {
+                let description = description.get_or_init(|| self.get(series));
+                description.as_deref()?.label(&filter.name)
+            };
             filter.matches(series.labels.get(&filter.name).or_else(described))
         })
     }
@@ -483,6 +515,7 @@ impl State {
             return;
         };
         self.bytes += growth;
+        self.in_order.push(Arc::clone(&series));
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));

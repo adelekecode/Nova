@@ -11,7 +11,7 @@ use nova_protocol::{
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
 /// every line would be rejected at its first word.
-const STARTS: [&str; 16] = [
+const STARTS: [&str; 17] = [
     "",
     "WRITE ",
     "BATCH ",
@@ -28,6 +28,7 @@ const STARTS: [&str; 16] = [
     "MEMORY ",
     "DELETE ",
     "DELETE MATCHING ",
+    "BACKUP START ",
 ];
 
 fuzz_target!(|line: &str| {
@@ -76,9 +77,9 @@ fuzz_target!(|line: &str| {
 
     for start in ["", "SERIES 1 "] {
         if let Ok(result) = parse_result(&format!("{start}{line}")) {
-            let written = write_result(&result);
+            let written = write_result(&result.series, &result.incomplete);
             let again = parse_result(&written).expect("a written result can be read");
-            assert_eq!(write_result(&again), written);
+            assert_eq!(write_result(&again.series, &again.incomplete), written);
         }
     }
 

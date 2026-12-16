@@ -49,6 +49,11 @@ for series in nova.query("temperature", day, end, "MAX"):
 for start, value in nova.query("clicks", day, end, "SUM", "EVERY", 30 * minute)[0].points:
     print("clicks from minute", (start - day) // minute, value)
 
+# If points can't be read on the server, an answer comes without them and says which.
+answer = nova.query("temperature", day, end, "AVG")
+for missing in answer.incomplete:
+    print("lacks", missing.name, "from", missing.start, "to", missing.end)
+
 # See what is there, and how long it is kept.
 print("rooms", nova.values("room"))
 print("kept", nova.retention().default)
@@ -101,6 +106,25 @@ After `write()` alone, a point is only in the memory of your program:
 there twice. This is why the writer repeats batches, and you can write `error.points` again too. There is one exception:
 if another program writes a different value for the same series and time meanwhile, or deletes it, then repeating
 brings back yours. This can't happen if every series has one source, as with most measurements.
+
+## Rollups and backups
+
+These need the right `admin`. [COMMANDS.md](../../../docs/COMMANDS.md#rollups) describes them.
+
+```py
+# Keep the largest value and the number of points of each minute for a year.
+nova.set_rollup("temperature", "1m", functions=["MAX", "COUNT"], keep="1y")
+print(nova.rollups())
+nova.remove_rollup("temperature:1m")
+
+# Returns once the backup is complete, which can take hours.
+slow = Nova(redis.Redis(host="localhost", port=7422, socket_timeout=None))
+print(slow.backup("2026-12-15"))
+print(nova.backup_status()["newest"])
+```
+
+The server needs a directory for backups, as [OPERATIONS.md](../../../docs/OPERATIONS.md#backups) describes. If the
+connection is lost, the backup goes on, and `backup_status()` tells how it ended.
 
 ## Good to know
 

@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-use nova_protocol::{Command, RetentionCommand, parse, shown};
+use nova_protocol::{BackupCommand, Command, RetentionCommand, RollupCommand, parse, shown};
+use rustix::net::sockopt;
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -26,6 +27,8 @@ use crate::{login::Login, output::without_controls};
 /// How long opening a connection can take. An answer can take as long as it needs, because a query can
 /// be long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection is silent until the system asks whether the server is still there.
+const KEEPALIVE: Duration = Duration::from_secs(60);
 /// How often a person can type the password before a command is given up.
 const MAX_QUESTIONS: usize = 3;
 
@@ -51,6 +54,12 @@ pub enum SendError {
          or not, so it was not sent again"
     )]
     UnknownOutcome(#[source] io::Error),
+    /// A backup was started, and the server makes it without anybody who waits for it.
+    #[error(
+        "the connection was lost before the backup was complete. If the server still runs, it goes on. Run \
+         BACKUP STATUS to see how far it is or how it ended"
+    )]
+    UnknownBackup(#[source] io::Error),
     /// The server carried out nothing.
     #[error(
         "the server needs a password. Put it into a file and give its name with --password-file or \
@@ -228,6 +237,9 @@ impl Client {
                     return Ok(answer);
                 }
                 Err(error) => {
+                    if starts_backup(command) {
+                        return Err(SendError::UnknownBackup(error));
+                    }
                     if !only_reads(command) {
                         return Err(SendError::UnknownOutcome(error));
                     }
@@ -307,10 +319,19 @@ fn only_reads(command: &str) -> bool {
             | Command::Query(_)
             | Command::Explain(_)
             | Command::Retention(RetentionCommand::List)
+            | Command::Rollup(RollupCommand::List)
             | Command::List(_)
             | Command::Top(_)
             | Command::Memory(_)
+            | Command::Backup(BackupCommand::Status)
             | Command::Info)
+    )
+}
+
+fn starts_backup(command: &str) -> bool {
+    matches!(
+        parse(command),
+        Ok(Command::Backup(BackupCommand::Start { .. }))
     )
 }
 
@@ -357,6 +378,10 @@ impl Connection {
 
     async fn open_slowly(access: &Access) -> io::Result<Self> {
         let stream = TcpStream::connect(&access.address).await?;
+        // An answer can take hours. Without this, a firewall could forget the connection meanwhile, and a server that
+        // is gone wouldn't be noticed. Where the system doesn't know it, everything else still works.
+        let _ = sockopt::set_socket_keepalive(&stream, true)
+            .and_then(|()| sockopt::set_tcp_keepidle(&stream, KEEPALIVE));
         let is_remote = !stream.peer_addr()?.ip().to_canonical().is_loopback();
         let (reader, writer): (
             Box<dyn AsyncRead + Send + Unpin>,
@@ -860,9 +885,11 @@ pub mod tests {
             "QUERY cpu 0 9",
             "EXPLAIN QUERY cpu 0 9",
             "RETENTION",
+            "ROLLUP",
             "LIST METRICS",
             "TOP METRICS",
             "MEMORY",
+            "BACKUP STATUS",
         ] {
             assert!(only_reads(command), "{command}");
         }
@@ -871,7 +898,10 @@ pub mod tests {
             "BATCH cpu 1 2",
             "RETENTION SET cpu 1d",
             "RETENTION REMOVE cpu",
+            "ROLLUP SET cpu EVERY 5m",
+            "ROLLUP REMOVE cpu:5m",
             "DELETE cpu ALL",
+            "BACKUP START",
             "RANGE cpu",
             "",
         ] {

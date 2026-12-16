@@ -202,6 +202,10 @@ The answer has every series that fits, sorted by time:
 
 Add `.points()` at the end if you expect one series and only want its points: `await nova.query(…).newest(1).points()`.
 
+If points that an answer needs can't be read on the server, it comes without them, and its `incomplete` lists the series
+and the times in which points are missing: `(await nova.query("temperature").last("24h").max()).incomplete`. A sum or a
+count over such a time can be too small. `.points()` doesn't say this.
+
 Labels can have more than one value:
 
 ```ts
@@ -231,6 +235,22 @@ app.get("/chart", async (request, response) => {
 Anything that isn't a text or a number is refused, such as the objects that some web frameworks make of `?page[x]=`. **Don't put
 such text into `matches`, `queryLine`, or `command`.** It also shouldn't choose the name of a metric or label, because
 someone could then ask for any.
+
+### Rollups and backups
+
+These need the right `admin`. [COMMANDS.md](../../../docs/COMMANDS.md#rollups) describes them.
+
+```ts
+await nova.setRollup("temperature", "1m", { functions: ["MAX", "COUNT"], keep: "1y" }); // The largest value of each minute, for a year
+console.log(await nova.rollups());
+await nova.removeRollup("temperature:1m");
+
+console.log(await nova.backup("2026-12-15")); // Waits until it is complete, at most 24 hours unless you give a timeout
+console.log((await nova.backupStatus())["newest"]);
+```
+
+The server needs a directory for backups, as [OPERATIONS.md](../../../docs/OPERATIONS.md#backups) describes. If the connection is
+lost, the backup goes on, and `backupStatus()` tells how it ended.
 
 ### The commands of Nova
 

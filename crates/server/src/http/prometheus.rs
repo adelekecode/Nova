@@ -104,7 +104,7 @@ impl Session<'_> {
         let request = request.map_err(refuse_body)?;
 
         let mut samples = Unstored::new(&request);
-        let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
+        let writer = Writer::new(self.services);
         let outcome = writer.store(&mut samples).await;
         let Outcome {
             stored, failure, ..

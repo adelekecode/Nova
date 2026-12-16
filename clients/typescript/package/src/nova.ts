@@ -1,11 +1,22 @@
-import { readList, readName, readQuery, readRetention, readSeriesName, splitWords } from "./answers.ts";
+import {
+  readBackup,
+  readBackupStatus,
+  readList,
+  readName,
+  readQuery,
+  readRetention,
+  readRollups,
+  readSeriesName,
+  splitWords,
+  unexpected,
+} from "./answers.ts";
 import { type Address, type Command, Connections, isLoginRefused, type Open } from "./connection.ts";
 import { type NovaError, NotStored, type ServerError } from "./errors.ts";
 import { checkCount, checkDuration, checkText, quoted, shown } from "./names.ts";
 import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
-import type { Duration, Labels, Measurement, NewMeasurement, Retention, Series, SeriesName, Time } from "./types.ts";
+import type { Backup, Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Rollup, SeriesName, Time } from "./types.ts";
 import { measurementOf, refusedError, Writer } from "./writer.ts";
 
 const DEFAULT_PORT = 7422;
@@ -190,7 +201,7 @@ export class Nova {
    * Sends a query as it would be written in `nova-cli`, such as `QUERY temperature 0 1800000000000 MAX BY room`. Times are in
    * milliseconds. Don't put text from somebody else into the line: `query()` is there for that.
    */
-  async queryLine(line: string): Promise<Series[]> {
+  async queryLine(line: string): Promise<QueryAnswer> {
     const command = lineWords(line);
     if (command[0]?.toUpperCase() !== "QUERY") throw new RangeError("queryLine() needs a line that starts with QUERY. command() takes any other");
     return readQuery(await this.#read(command));
@@ -238,6 +249,53 @@ export class Nova {
     return readRetention(await this.#read(["RETENTION"]));
   }
 
+  /** Every rollup, and how far it is. */
+  async rollups(): Promise<Rollup[]> {
+    return readRollups(await this.#read(["ROLLUP"]));
+  }
+
+  /**
+   * Adds a rollup, or changes how long the values of one are kept. Needs the right `admin`.
+   *
+   * ```ts
+   * await nova.setRollup("cpu", "1m", { functions: ["MAX", "COUNT"], keep: "1y" });
+   * ```
+   *
+   * The width is such as `"1m"`, the functions are those of `MIN`, `MAX`, `SUM`, and `COUNT` (all of them if there are none),
+   * and the limit is such as `"30d"`. COMMANDS.md in Nova's repository describes them.
+   */
+  async setRollup(selector: string, every: string, options: { functions?: string[]; keep?: string; name?: string } = {}): Promise<void> {
+    const words = ["ROLLUP", "SET", checkText(selector, "a selector"), "EVERY", checkText(every, "the width")];
+    if (options.functions?.length) words.push("OF", options.functions.map((name) => checkText(name, "a function")).join(","));
+    if (options.keep !== undefined) words.push("KEEP", checkText(options.keep, "the limit"));
+    if (options.name !== undefined) words.push("AS", checkText(options.name, "the name"));
+    // Sent again, it changes nothing.
+    expectOk(await this.#read(words));
+  }
+
+  /** Stops a rollup. Its values stay, as ordinary series. Needs the right `admin`. */
+  async removeRollup(name: string): Promise<void> {
+    expectOk(await this.#read(["ROLLUP", "REMOVE", checkText(name, "the name")], false));
+  }
+
+  /**
+   * Makes a backup with this name in the server's directory for backups, and returns once it is complete. Needs the right
+   * `admin`.
+   *
+   * That can take hours, so this waits for `timeout`, `"24h"` by default. If the connection is lost, the backup goes on, and
+   * `backupStatus()` tells how it ended.
+   */
+  async backup(name: string, options: { timeout?: Duration } = {}): Promise<Backup> {
+    const timeout = checkTimer(options.timeout ?? "24h", "timeout");
+    // Sent again, it would be refused, because the name is taken.
+    return readBackup(await this.#read(["BACKUP", "START", checkText(name, "the name")], false, timeout));
+  }
+
+  /** Whether a backup is being made, how the last one ended, and which is the newest, with the fields that COMMANDS.md lists. */
+  async backupStatus(): Promise<Record<string, string>> {
+    return readBackupStatus(await this.#read(["BACKUP", "STATUS"]));
+  }
+
   /** Makes sure that the server answers. */
   async ping(): Promise<void> {
     await this.#read(["PING"]);
@@ -275,9 +333,9 @@ export class Nova {
     }
   }
 
-  async #read(command: Command, isRepeatable?: boolean): Promise<string> {
+  async #read(command: Command, isRepeatable?: boolean, timeout?: number): Promise<string> {
     this.#checkOpen();
-    return this.#connections.read(command, isRepeatable);
+    return this.#connections.read(command, isRepeatable, timeout);
   }
 
   /** Reads a list to its end, in as many parts as the server makes of it. */
@@ -359,6 +417,10 @@ class Call implements Owner {
     this.reason = reason ?? this.reason;
     this.#resolve();
   }
+}
+
+function expectOk(answer: string): void {
+  if (answer !== "OK") throw unexpected(answer);
 }
 
 function checkTimer(duration: Duration, name: string): number {

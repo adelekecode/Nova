@@ -35,6 +35,7 @@ cannot be compressed by column.
 ├── nova-00000000000000000001.wal     log 1
 └── segments/
     ├── MANIFEST                      which segments are live
+    ├── MANIFEST.2                    its second copy
     ├── 00000000000000000001.seg
     └── 00000000000000000002.seg
 ```
@@ -156,12 +157,16 @@ with one bit for each. Without one of them, the database doesn't open.
 | 0 | `DELETIONS`, see [RFC 0013](0013-deleting-points.md#files) |
 | 1 | `RULES`, see [RFC 0008](0008-data-expiry.md#a-lost-file) |
 | 2 | `DESCRIPTIONS`, see [RFC 0009](0009-redis-clients.md#the-file-descriptions) |
+| 3 | `GAPS`, notes about points that can't be read, see [Operations](../OPERATIONS.md#repairing-damaged-segments) |
 
 A file is always durable before a manifest requires it, and Nova never deletes it. So a file can exist without its bit, but a
 bit without its file means that the file was lost. Every new manifest has the bits of the one before it.
 
 A bit that a build doesn't know is an error with `UNSUPPORTED_VERSION`, like a newer version, and not damage. As long as no
 file is required, version 1 is written, and version 2 without any bit is damage.
+
+**Version 3** also has the state of each rollup. [RFC 0019](0019-rollups.md#manifest-next-version) describes it. It is only
+written if there are any.
 
 ## Reading
 
@@ -194,6 +199,24 @@ one.
 A new store writes an empty manifest before it can create a segment. Segments without a manifest
 therefore mean that the manifest was lost, which is an error. Treating it as a new database would hide
 the data.
+
+### Second copies
+
+The manifest has a second copy, `MANIFEST.2`, and so do `RULES`, `DELETIONS`, and `DESCRIPTIONS` in the data
+directory. Each change replaces the first copy as above, and then the second. So both hold the same, or the second is one
+change behind. The bytes of both are those of the file, so builds that don't know the copies ignore the second.
+
+- **Reading** takes the intact copy that the file says is newer: the manifest with the higher generation, and
+  `DESCRIPTIONS` with more records. Otherwise it takes the first, which is written first. A copy that is found damaged is
+  read once more first, after asking the system to forget its cached pages.
+- **At a start**, before anything else, every copy that is missing, damaged, or older is written again from the other
+  one. A damaged copy is read again after a second and after ten more first, and then kept in `damaged/` before it is
+  replaced. A file that has no intact copy, or a copy from a newer version, stops the start, and nothing is changed.
+  The log names each copy, and `nova_copies_healed_total` counts them.
+- **A backup** has one copy of each file. A database restored from it writes the second at its first start.
+
+This helps against one copy that is damaged or deleted, but not against a disk that confirms writes it never made: it can
+lose the newest version of both, which are written milliseconds apart.
 
 ## Checkpoints
 
@@ -241,7 +264,8 @@ reserves that value. Older versions refuse to open it, although they call it dam
 4. Replay the remaining logs in order. There must be no gap, and the first log must exist unless the
    database is new. An unfinished frame may be truncated only if every later log is empty. Rotation
    happens after a synchronization, so anywhere else it is damage. A later log can exist and be empty
-   if an attempt to rotate failed and writes to the earlier one continued.
+   if an attempt to rotate failed and writes to the earlier one continued. "Empty" means that it has no writes:
+   since December 2026, every log [begins with 4,108 bytes](0003-labels.md#salted-logs) of its own.
 
 Recovered points go to memory, which wins over segments. If they fill a segment, it is written to disk
 during the replay, so a log can be larger than memory. Such segments are committed together once the
@@ -387,7 +411,7 @@ out. It also doesn't cover:
 - expiry, which rewrites and deletes segments,
 - repairs,
 - a synchronization that fails,
-- other durability modes than `group`. RFC 0007 covers `unsafe` with a simpler simulation.
+- other durability modes than `group`. RFC 0007 covers `fast` with a simpler simulation.
 
 No test cuts the power of a real machine.
 

@@ -1,0 +1,764 @@
+//! Rules that keep values for each period, such as the maximum of every minute, for longer than the points.
+//!
+//! `docs/rfcs/0019-rollups.md` describes what they mean. Their values are ordinary series, whose metric is the name of the
+//! rollup and a function, such as `cpu:1m:max`.
+
+mod needs;
+mod roller;
+mod round;
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    },
+};
+
+pub use needs::{Frozen, Needs, Notes, divisions};
+use nova_index::{IndexError, IndexLimits, Matcher, Patterns};
+pub use nova_storage::RollupFunctions;
+use nova_storage::{DeletedValues, RollupProgress, SegmentStore, StoredRollup, rules_path};
+use nova_types::{
+    LabelSet, MatchKind, MetricName, Retention, Selector, SeriesId, SeriesKey, is_valid_label_name,
+};
+pub use roller::{Roller, RollupSignals};
+use tracing::info;
+
+use crate::{Engine, EngineError, RetentionRule, Shared, deletions::Target};
+
+/// Most rollups in one database.
+pub const MAX_ROLLUPS: usize = 100;
+/// The shortest period, one second.
+const MIN_WIDTH_MS: i64 = 1000;
+/// The longest period, 31 days.
+const MAX_WIDTH_MS: i64 = 31 * 24 * 60 * 60 * 1000;
+/// Series to look at while writes have to wait.
+const SERIES_PER_LOCK: usize = 1024;
+/// What the names of the values end with.
+const FUNCTIONS: [(RollupFunctions, &str); 4] = [
+    (RollupFunctions::MIN, "min"),
+    (RollupFunctions::MAX, "max"),
+    (RollupFunctions::SUM, "sum"),
+    (RollupFunctions::COUNT, "count"),
+];
+
+/// Which values to keep for each period, and of which series.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rollup {
+    /// What the metric of each value starts with.
+    pub name: String,
+    /// Which series have values.
+    pub selector: Selector,
+    /// The length of a period in milliseconds. Periods are aligned to timestamp zero.
+    pub width_ms: i64,
+    /// What is kept for each period.
+    pub functions: RollupFunctions,
+    /// How long the values are kept. Neither [`EngineOptions::retention`](crate::EngineOptions::retention) nor a
+    /// [`RetentionRule`] applies to them.
+    pub retention: Retention,
+}
+
+impl Rollup {
+    /// Returns the name that a rollup has if none is given, such as `cpu:1m`.
+    #[must_use]
+    pub fn default_name(metric: &MetricName, width_ms: i64) -> String {
+        let width = Retention::from_millis(width_ms.unsigned_abs());
+        format!("{metric}:{width}")
+    }
+}
+
+/// How far a rollup is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RollupStatus {
+    pub rollup: Rollup,
+    /// Every point that arrived before this time is in the rollup, in Unix milliseconds. Not set while a new rollup
+    /// catches up.
+    pub complete: Option<i64>,
+    /// Values of periods that start before this time can't change anymore. Not set if all of them can.
+    pub frozen: Option<i64>,
+    /// How many segments on disk have points that aren't in the rollup, or may have some.
+    pub waiting_segments: usize,
+}
+
+/// What reads have to know about the values of a rollup.
+#[derive(Debug)]
+pub struct Times {
+    last_visible: AtomicI64,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            last_visible: AtomicI64::new(i64::MIN),
+        }
+    }
+}
+
+impl Times {
+    /// Returns the last timestamp whose period is complete, or [`i64::MIN`].
+    pub fn last_visible(&self) -> i64 {
+        self.last_visible.load(Relaxed)
+    }
+
+    /// Shows values up to a timestamp. Those that could be seen before stay visible.
+    pub fn show_until(&self, last: i64) {
+        self.last_visible.fetch_max(last, Relaxed);
+    }
+}
+
+/// A rollup that is ready to be used.
+#[derive(Debug)]
+pub struct RollupRule {
+    /// The number by which the manifest knows it.
+    pub number: u64,
+    /// It doesn't calculate anything anymore, and is only left until the manifest doesn't have it either.
+    pub is_removed: bool,
+    /// When it was created. Points that had expired by then don't count, because some may have been removed before.
+    pub created: i64,
+    pub rollup: Rollup,
+    pub times: Arc<Times>,
+    matcher: Matcher,
+    /// The metrics of the values, with their functions.
+    outputs: Vec<(RollupFunctions, MetricName)>,
+}
+
+impl RollupRule {
+    fn new(rollup: Rollup, created: i64) -> Result<Self, EngineError> {
+        let refuse = |reason: String| Err(EngineError::InvalidRollup(reason));
+        if !(MIN_WIDTH_MS..=MAX_WIDTH_MS).contains(&rollup.width_ms) {
+            return refuse("a period must be from 1s to 31d long".to_owned());
+        }
+        if rollup.functions.is_empty() {
+            return refuse("there is no function".to_owned());
+        }
+        let mut matchers = rollup.selector.matchers.iter();
+        if let Some(matcher) = matchers.find(|matcher| !is_valid_label_name(&matcher.name)) {
+            return refuse(format!("`{}` is not a valid label name", matcher.name));
+        }
+        Ok(Self {
+            outputs: output_metrics(&rollup.name, rollup.functions)?,
+            matcher: Matcher::compile(rollup.selector.clone())?,
+            number: 0,
+            is_removed: false,
+            created,
+            times: Arc::default(),
+            rollup,
+        })
+    }
+
+    /// Returns whether a series has values.
+    pub fn selects(&self, key: &SeriesKey) -> bool {
+        self.matcher.matches(key)
+    }
+
+    /// Returns the series for the values of a series, each with its function.
+    pub fn outputs(&self, labels: &LabelSet) -> Vec<(RollupFunctions, SeriesKey)> {
+        let outputs = self.outputs.iter();
+        let output = outputs
+            .map(|(function, metric)| (*function, SeriesKey::new(metric.clone(), labels.clone())));
+        output.collect()
+    }
+
+    /// Returns the start of the period that has a timestamp. For the earliest timestamps, that can't be represented, so
+    /// it is the first one that can be.
+    pub const fn period(&self, timestamp: i64) -> i64 {
+        timestamp.saturating_sub(timestamp.rem_euclid(self.rollup.width_ms))
+    }
+
+    /// Returns the last timestamp of the period that has a timestamp, which can't be represented for the last ones.
+    pub const fn period_end(&self, timestamp: i64) -> i64 {
+        let offset = timestamp.rem_euclid(self.rollup.width_ms);
+        timestamp.saturating_add(self.rollup.width_ms - 1 - offset)
+    }
+
+    /// Returns the start of the first period that lies entirely at or after a timestamp.
+    pub const fn first_whole_period(&self, timestamp: i64) -> i64 {
+        let start = self.period(timestamp);
+        if start == timestamp {
+            start
+        } else {
+            start.saturating_add(self.rollup.width_ms)
+        }
+    }
+
+    fn patterns(&self) -> usize {
+        patterns(&self.rollup.selector)
+    }
+
+    fn metrics(&self) -> impl Iterator<Item = &MetricName> {
+        self.outputs.iter().map(|(_, metric)| metric)
+    }
+
+    /// Returns whether a metric has the name of the rollup or of one of its values.
+    fn owns(&self, metric: &str) -> bool {
+        metric == self.rollup.name || self.metrics().any(|output| output.as_str() == metric)
+    }
+}
+
+/// Counts the regular expressions in a selector.
+pub fn patterns(selector: &Selector) -> usize {
+    let is_pattern = |kind| matches!(kind, MatchKind::Regex | MatchKind::NotRegex);
+    let matchers = selector.matchers.iter();
+    matchers.filter(|matcher| is_pattern(matcher.kind)).count()
+}
+
+/// Returns the metrics of the values of a rollup, with their functions.
+pub fn output_metrics(
+    name: &str,
+    functions: RollupFunctions,
+) -> Result<Vec<(RollupFunctions, MetricName)>, EngineError> {
+    let kept = FUNCTIONS.into_iter();
+    let kept = kept.filter(|(function, _)| functions.contains(*function));
+    let metrics = kept.map(|(function, suffix)| {
+        let metric = MetricName::new(format!("{name}:{suffix}"));
+        Ok((function, metric.map_err(|_| invalid_name(name))?))
+    });
+    metrics.collect()
+}
+
+fn invalid_name(name: &str) -> EngineError {
+    EngineError::RollupName(format!(
+        "`{name}` can't be the name of a rollup. With `:count` at its end, it must be a valid metric name of at most \
+         255 bytes"
+    ))
+}
+
+/// All rollups. This never changes, so that a query can keep it.
+#[derive(Clone, Debug, Default)]
+pub struct Rollups {
+    /// In the order of their numbers.
+    list: Vec<Arc<RollupRule>>,
+    /// The names of all that aren't removed, and the metrics of their values.
+    by_output: HashMap<String, Arc<RollupRule>>,
+    /// Those that aren't removed, by the metric of their series.
+    by_metric: HashMap<MetricName, Vec<Arc<RollupRule>>>,
+    /// See [`StoredRules::next_rollup`](nova_storage::StoredRules::next_rollup).
+    next: u64,
+}
+
+impl Rollups {
+    fn new(list: Vec<Arc<RollupRule>>, next: u64) -> Self {
+        // Numbers start again once nothing can refer to the earlier ones.
+        let next = if list.is_empty() { 0 } else { next };
+        let mut by_output = HashMap::new();
+        let mut by_metric: HashMap<_, Vec<_>> = HashMap::new();
+        for rule in list.iter().filter(|rule| !rule.is_removed) {
+            by_output.insert(rule.rollup.name.clone(), Arc::clone(rule));
+            for metric in rule.metrics() {
+                by_output.insert(metric.as_str().to_owned(), Arc::clone(rule));
+            }
+            let metric = rule.rollup.selector.metric.clone();
+            by_metric.entry(metric).or_default().push(Arc::clone(rule));
+        }
+        Self {
+            list,
+            by_output,
+            by_metric,
+            next,
+        }
+    }
+
+    /// Reads the rollups in the file of rules.
+    pub fn load(stored: Vec<StoredRollup>, next: u64) -> Result<Self, EngineError> {
+        let list = stored.into_iter().map(|stored| {
+            let invalid = |reason: &dyn std::fmt::Display| {
+                EngineError::InvalidRollup(format!("`{}` was stored, but {reason}", stored.name))
+            };
+            let rollup = Rollup {
+                selector: stored.selector.parse().map_err(|error| invalid(&error))?,
+                width_ms: i64::try_from(stored.width_ms).map_err(|error| invalid(&error))?,
+                retention: Retention::from_millis(stored.retention_ms),
+                functions: stored.functions,
+                name: stored.name,
+            };
+            Ok(Arc::new(RollupRule {
+                number: stored.number,
+                is_removed: stored.is_removed,
+                ..RollupRule::new(rollup, stored.created)?
+            }))
+        });
+        Ok(Self::new(list.collect::<Result<_, EngineError>>()?, next))
+    }
+
+    /// Returns what the file of rules holds for these, and the next number.
+    pub fn to_stored(&self) -> (Vec<StoredRollup>, u64) {
+        let stored = self.list.iter().map(|rule| StoredRollup {
+            number: rule.number,
+            is_removed: rule.is_removed,
+            width_ms: rule.rollup.width_ms.unsigned_abs(),
+            retention_ms: rule.rollup.retention.millis().map_or(0, u64::from),
+            created: rule.created,
+            functions: rule.rollup.functions,
+            selector: rule.rollup.selector.to_string(),
+            name: rule.rollup.name.clone(),
+        });
+        (stored.collect(), self.next)
+    }
+
+    /// Returns whether there are none that aren't removed, so that nothing else has to be asked.
+    pub fn is_empty(&self) -> bool {
+        self.by_output.is_empty()
+    }
+
+    /// Returns all that aren't removed, in the order in which they were created.
+    pub fn active(&self) -> impl Iterator<Item = &Arc<RollupRule>> {
+        self.list.iter().filter(|rule| !rule.is_removed)
+    }
+
+    /// Returns the numbers of those that are removed, but may still be in the manifest.
+    pub fn removed(&self) -> impl Iterator<Item = u64> {
+        let removed = self.list.iter().filter(|rule| rule.is_removed);
+        removed.map(|rule| rule.number)
+    }
+
+    /// Returns the rollup with a number, also if it is removed.
+    pub fn get(&self, number: u64) -> Option<&Arc<RollupRule>> {
+        let position = self.list.binary_search_by_key(&number, |rule| rule.number);
+        self.list.get(position.ok()?)
+    }
+
+    /// Returns those that aren't removed and select a series.
+    pub fn of<'a>(&'a self, key: &'a SeriesKey) -> impl Iterator<Item = &'a Arc<RollupRule>> {
+        let candidates = self.by_metric.get(&key.metric).into_iter().flatten();
+        candidates.filter(|rule| rule.selects(key))
+    }
+
+    /// Returns the rollup whose name or values a metric belongs to.
+    pub fn with_output(&self, metric: &MetricName) -> Option<&Arc<RollupRule>> {
+        // All of them have one, so that most metrics need no search.
+        if self.is_empty() || !metric.as_str().contains(':') {
+            return None;
+        }
+        self.by_output.get(metric.as_str())
+    }
+
+    /// Returns the shortest limit for values.
+    pub fn shortest(&self) -> Retention {
+        let limits = self.active().map(|rule| rule.rollup.retention);
+        limits.min().unwrap_or(Retention::FOREVER)
+    }
+
+    /// Counts the regular expressions in all of them.
+    pub fn patterns(&self) -> usize {
+        self.list.iter().map(|rule| rule.patterns()).sum()
+    }
+
+    pub const fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Returns whether there are any, also removed ones that may still be in the manifest.
+    pub const fn has_any(&self) -> bool {
+        !self.list.is_empty()
+    }
+
+    /// Adds one, or gives the one that has the same name another limit.
+    fn set(&mut self, mut rule: RollupRule) {
+        let mut list = self.list.clone();
+        let is_same = |earlier: &&mut Arc<RollupRule>| {
+            !earlier.is_removed && earlier.rollup.name == rule.rollup.name
+        };
+        let mut next = self.next;
+        if let Some(earlier) = list.iter_mut().find(is_same) {
+            rule.number = earlier.number;
+            rule.created = earlier.created;
+            rule.times = Arc::clone(&earlier.times);
+            *earlier = Arc::new(rule);
+        } else {
+            rule.number = next;
+            next += 1;
+            list.push(Arc::new(rule));
+        }
+        *self = Self::new(list, next);
+    }
+
+    /// Marks one as removed.
+    fn start_removing(&mut self, number: u64) -> Result<(), EngineError> {
+        let list = self.list.iter().map(|rule| {
+            if rule.number != number {
+                return Ok(Arc::clone(rule));
+            }
+            Ok(Arc::new(RollupRule {
+                number,
+                is_removed: true,
+                ..RollupRule::new(rule.rollup.clone(), rule.created)?
+            }))
+        });
+        *self = Self::new(list.collect::<Result<_, EngineError>>()?, self.next);
+        Ok(())
+    }
+
+    /// Fails if the manifest knows a rollup that the file of rules lacks. Both are from different times then.
+    pub fn check_progress(
+        &self,
+        directory: &Path,
+        store: &SegmentStore,
+    ) -> Result<(), EngineError> {
+        let mut known = store.rollups().iter();
+        if known.all(|progress| self.get(progress.number).is_some()) {
+            return Ok(());
+        }
+        Err(EngineError::MissingRules(rules_path(directory)))
+    }
+
+    /// Forgets those that were removed, once the manifest doesn't have them anymore.
+    pub fn forget_removed(&mut self, numbers: &[u64]) {
+        let mut list = self.list.clone();
+        list.retain(|rule| !(rule.is_removed && numbers.contains(&rule.number)));
+        *self = Self::new(list, self.next);
+    }
+}
+
+impl Engine {
+    /// Returns the rollups and how far they are, in the order in which they were created.
+    #[must_use]
+    pub fn rollups(&self) -> Vec<RollupStatus> {
+        let rules = self.shared.rules.get();
+        let files = self.shared.lock_files();
+        let (store, notes) = (&files.store, &files.notes);
+        let status = |rule: &Arc<RollupRule>| {
+            let mut progress = store.rollups().iter();
+            let progress = progress.find(|progress| progress.number == rule.number);
+            let progress = progress.copied();
+            let progress = progress.unwrap_or_else(|| RollupProgress::new(rule.number));
+            let done = store.readable_before(progress.done_segments);
+            let segments = store.segments()[done..].iter();
+            let waiting = segments.filter(|segment| !notes.is_covered(segment, rule.number));
+            let is_set = |time: &i64| *time > i64::MIN;
+            RollupStatus {
+                rollup: rule.rollup.clone(),
+                complete: Some(progress.complete).filter(is_set),
+                frozen: Some(progress.frozen).filter(is_set),
+                waiting_segments: waiting.count(),
+            }
+        };
+        rules.rollups().active().map(status).collect()
+    }
+
+    /// Adds a rollup, or changes how long the values of one are kept. It is durable and in effect when this returns.
+    ///
+    /// Its values cover the points that are there already. They can't be read before all of those are in them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::RollupExists`] if there is another one with this name that isn't the same except for the
+    /// limit, [`EngineError::RollupName`] if series have such a name already or the name is not valid,
+    /// [`EngineError::InvalidRollup`] if the rest of it makes no sense, or the error of the limit that its values would
+    /// exceed. Nothing changes then, and neither if the rollup can't be stored.
+    pub fn set_rollup(&self, mut rollup: Rollup) -> Result<(), EngineError> {
+        rollup.selector = rollup.selector.normalized();
+        let shared = &self.shared;
+        // No write can create a series with one of its names in the meantime, and no other rollup can be added.
+        let _no_writes = shared.lock_log();
+        let newest = shared.newest();
+        let created = newest.map_or(i64::MIN, |newest| newest.min(shared.now().wall));
+        let rule = RollupRule::new(rollup, created)?;
+        let name = rule.rollup.name.clone();
+        let rules = shared.rules.get();
+        let mut existing = rules.rollups().active();
+        if let Some(existing) = existing.find(|existing| existing.rollup.name == name) {
+            let is_same = Rollup {
+                retention: rule.rollup.retention,
+                ..existing.rollup.clone()
+            } == rule.rollup;
+            if !is_same {
+                return Err(EngineError::RollupExists(name));
+            }
+        } else {
+            if let Some(free) = shared.disk_shortage() {
+                return Err(EngineError::DiskFull(free));
+            }
+            shared.check_new_rollup(rules.rollups(), &rule)?;
+        }
+        shared.change_rules(|_, rollups| {
+            rollups.set(rule);
+            Ok(true)
+        })?;
+        shared.add_rollups_to_store()?;
+        shared.rollup_signals.request();
+        info!(name, "set a rollup");
+        Ok(())
+    }
+
+    /// Removes a rollup. Its values become ordinary series, and rules are added that keep them for as long as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnknownRollup`] if there is none with this name, [`EngineError::RuleLimit`] if there are too
+    /// many rules, or another error if the change can't be stored.
+    pub fn remove_rollup(&self, name: &str) -> Result<(), EngineError> {
+        // Values that are being calculated must not be written once clients can write to the same series.
+        let _no_writes = self.shared.lock_log();
+        let rules = self.shared.rules.get();
+        let mut active = rules.rollups().active();
+        let rule = active
+            .find(|rule| rule.rollup.name == name)
+            .ok_or_else(|| EngineError::UnknownRollup(name.to_owned()))?;
+        self.shared.change_rules(|limits, rollups| {
+            for metric in rule.metrics() {
+                let selector = Selector {
+                    metric: metric.clone(),
+                    matchers: Vec::new(),
+                };
+                limits.retain(|limit| limit.selector != selector);
+                limits.push(RetentionRule {
+                    selector,
+                    retention: rule.rollup.retention,
+                });
+            }
+            rollups.start_removing(rule.number)?;
+            Ok(true)
+        })?;
+        info!(name, "removed a rollup");
+        // If this fails, the thread tries it again.
+        let _ = self.shared.finish_removing_rollups();
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Returns an error if a metric is for the values of a rollup, which only Nova itself can change.
+    pub fn check_no_output(&self, metric: &MetricName) -> Result<(), EngineError> {
+        let rules = self.rules.get();
+        match rules.rollups().with_output(metric) {
+            Some(rule) => Err(EngineError::RollupOutput(rule.rollup.name.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns an error unless a rollup with a new name can be added. Nothing can be written meanwhile.
+    fn check_new_rollup(&self, existing: &Rollups, rule: &RollupRule) -> Result<(), EngineError> {
+        let Rollup { name, selector, .. } = &rule.rollup;
+        if let Some(other) = existing.with_output(&selector.metric) {
+            return Err(EngineError::InvalidRollup(format!(
+                "the series are values of the rollup `{}`. Use the series that those come from",
+                other.rollup.name
+            )));
+        }
+        let mut sources = existing.active().map(|other| &other.rollup.selector.metric);
+        if rule.owns(selector.metric.as_str()) || sources.any(|metric| rule.owns(metric.as_str())) {
+            return Err(EngineError::InvalidRollup(format!(
+                "`{name}` is the name of series that a rollup is for"
+            )));
+        }
+        // One that is still being removed has series with its names.
+        let names = || {
+            rule.metrics()
+                .map(MetricName::as_str)
+                .chain([name.as_str()])
+        };
+        let mut others = existing.list.iter();
+        if others.any(|other| names().any(|name| other.owns(name))) {
+            return Err(name_in_use(name));
+        }
+        for name in names() {
+            let metric = MetricName::new(name).map_err(|_| invalid_name(name))?;
+            let selector = Selector {
+                metric,
+                matchers: Vec::new(),
+            };
+            let has_points = !self
+                .read_memory()
+                .index
+                .select_without_patterns(&selector)
+                .is_empty();
+            if has_points || self.descriptions.has_metric(&selector.metric) {
+                return Err(name_in_use(name));
+            }
+        }
+        self.check_room_for_values(rule)
+    }
+
+    /// Returns an error if the values of all series that a rollup selects now don't fit into the limits.
+    fn check_room_for_values(&self, rule: &RollupRule) -> Result<(), EngineError> {
+        let patterns = Patterns::compile(&rule.rollup.selector)?;
+        let selector = &rule.rollup.selector;
+        let ids = self.read_memory().index.select_without_patterns(selector);
+        let (mut count, mut bytes) = (0, 0);
+        for ids in ids.chunks(SERIES_PER_LOCK) {
+            let memory = self.read_memory();
+            let found = ids.iter().filter_map(|&id| {
+                let key = memory.index.shared_key(id)?;
+                // The values have the same labels, so they take about as much.
+                let bytes = memory.index.series_bytes(&key)?;
+                Some((key, bytes))
+            });
+            let found: Vec<_> = found.collect();
+            drop(memory);
+            for (_, series_bytes) in found.iter().filter(|(key, _)| patterns.matches(key)) {
+                count += 1;
+                bytes += series_bytes * rule.outputs.len();
+            }
+        }
+        let IndexLimits {
+            series,
+            series_per_metric,
+            ..
+        } = self.limits.series;
+        if count > series_per_metric {
+            return Err(EngineError::Index(IndexError::MetricSeriesLimit {
+                metric: rule.outputs[0].1.clone(),
+                limit: series_per_metric,
+            }));
+        }
+        let memory = self.read_memory();
+        if memory.index.len() + count * rule.outputs.len() > series {
+            return Err(EngineError::Index(IndexError::SeriesLimit {
+                limit: series,
+            }));
+        }
+        memory.check_room_with(memory.description_bytes + 2 * bytes)
+    }
+
+    /// Returns whether points of a series that a rollup selects aren't on disk yet.
+    pub fn has_points_in_memory(&self, rule: &RollupRule) -> bool {
+        let selector = &rule.rollup.selector;
+        let ids = self.read_memory().index.select_without_patterns(selector);
+        ids.chunks(SERIES_PER_LOCK).any(|ids| {
+            let memory = self.read_memory();
+            // Regular expressions can be slow, so they are only compared with the few that have points.
+            let mut with_points = ids.iter().filter(|&&id| memory.has_points(&[id]));
+            with_points
+                .any(|&id: &SeriesId| memory.index.key(id).is_some_and(|key| rule.selects(key)))
+        })
+    }
+
+    /// Returns the values that have to be deleted with some points. Nothing can be written while this is used.
+    pub fn values_of(&self, target: &Target, start: i64, end: i64) -> ValuesToDelete {
+        let rules = self.rules.get();
+        let rollups = rules.rollups().active();
+        let concerned = rollups.filter(|rule| {
+            rule.rollup.selector.metric == *target.metric() && self.has_values(rule, target)
+        });
+        ValuesToDelete {
+            range: (start, end),
+            rules: concerned.cloned().collect(),
+        }
+    }
+
+    /// Returns whether a rollup has values for a series that a deletion includes.
+    fn has_values(&self, rule: &RollupRule, target: &Target) -> bool {
+        // Every series has the values of all functions.
+        let metric = rule.outputs[0].1.clone();
+        if let Target::Series(series) = target {
+            let output = SeriesKey::new(metric, series.labels.clone());
+            return self.read_memory().index.id(&output).is_some();
+        }
+        let selector = Selector {
+            metric,
+            matchers: Vec::new(),
+        };
+        let ids = self.read_memory().index.select_without_patterns(&selector);
+        ids.chunks(SERIES_PER_LOCK).any(|ids| {
+            let memory = self.read_memory();
+            let keys = ids.iter().filter_map(|&id| memory.index.shared_key(id));
+            let keys: Vec<_> = keys.collect();
+            drop(memory);
+            keys.iter().any(|key| target.includes_labels(&key.labels))
+        })
+    }
+
+    /// Makes sure that the store knows every rollup. The rules must be durable already.
+    pub fn add_rollups_to_store(&self) -> Result<(), EngineError> {
+        let rules = self.rules.get();
+        let store = &mut self.lock_files().store;
+        for rule in rules.rollups().active() {
+            let mut known = store.rollups().iter();
+            if !known.any(|known| known.number == rule.number) {
+                store.add_rollup(rule.number)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes on with rollups that were marked as removed: first, the manifest forgets them, and then the file of rules.
+    /// In the other order, a rollup in the manifest could lack its rule.
+    pub fn finish_removing_rollups(&self) -> Result<(), EngineError> {
+        let rules = self.rules.get();
+        let removed: Vec<_> = rules.rollups().removed().collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        for &number in &removed {
+            let mut files = self.settled_files()?;
+            self.with_reserve(|| Ok(files.store.remove_rollup(number)?))?;
+        }
+        self.change_rules(|_, rollups| {
+            rollups.forget_removed(&removed);
+            Ok(true)
+        })?;
+        Ok(())
+    }
+}
+
+/// The values of rollups that come from deleted points.
+pub struct ValuesToDelete {
+    range: (i64, i64),
+    rules: Vec<Arc<RollupRule>>,
+}
+
+impl ValuesToDelete {
+    /// Returns what the file of deletions holds for them.
+    pub fn to_stored(&self) -> Vec<DeletedValues> {
+        let (start, end) = self.range;
+        let stored = |rule: &Arc<RollupRule>| {
+            let (first, last) = (rule.period(start), rule.period(end));
+            DeletedValues {
+                name: rule.rollup.name.clone(),
+                functions: rule.rollup.functions,
+                start: first,
+                end: last,
+                recalculate_first: first < start || (first == last && end < rule.period_end(end)),
+                recalculate_last: first < last && end < rule.period_end(end),
+            }
+        };
+        self.rules.iter().map(stored).collect()
+    }
+
+    /// Fails if a value would have to be calculated again whose points are gone.
+    pub fn check_frozen(&self, progress: &[RollupProgress]) -> Result<(), EngineError> {
+        for (rule, values) in self.rules.iter().zip(self.to_stored()) {
+            let mut progress = progress.iter();
+            let progress = progress.find(|progress| progress.number == rule.number);
+            let Some(RollupProgress { frozen, .. }) = progress else {
+                continue;
+            };
+            if (values.recalculate_first && values.start < *frozen)
+                || (values.recalculate_last && values.end < *frozen)
+            {
+                return Err(EngineError::RollupFrozen {
+                    name: rule.rollup.name.clone(),
+                    range: self.whole_periods(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the smallest larger range that has only whole periods of every rollup.
+    fn whole_periods(&self) -> Option<(i64, i64)> {
+        let (mut start, mut end) = self.range;
+        // The widths can be such that only a very long range has that.
+        for _ in 0..1000 {
+            let starts = self.rules.iter().map(|rule| rule.period(start));
+            let ends = self.rules.iter().map(|rule| rule.period_end(end));
+            let next = (starts.min()?, ends.max()?);
+            if next == (start, end) {
+                return (start > i64::MIN && end < i64::MAX).then_some(next);
+            }
+            (start, end) = next;
+        }
+        None
+    }
+}
+
+fn name_in_use(name: &str) -> EngineError {
+    EngineError::RollupName(format!(
+        "there are series with the name `{name}` already. Give the rollup another one with AS"
+    ))
+}
+
+#[cfg(test)]
+mod tests;

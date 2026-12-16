@@ -30,11 +30,14 @@ NOTICES = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNO
 KNOWN = {
     "MIT": ["Permission is hereby granted, free of charge", "shall be included in all copies"],
     "BSD-3-Clause": ["Redistribution and use in source and binary forms", "Neither the name"],
+    "BSD-2-Clause": ["Redistribution and use in source and binary forms", "Redistributions in binary form must reproduce"],
     "ISC": ["Permission to use, copy, modify, and/or distribute this software for any"],
     "Unicode-3.0": ["UNICODE LICENSE V3"],
     "BSL-1.0": ["Boost Software License"],
     "Apache-2.0": ["Apache License", "Version 2.0, January 2004", "TERMS AND CONDITIONS"],
 }
+# Packages that build code of others, which has a license of its own besides the package's, and the file with it.
+BUNDLED = {"tikv-jemalloc-sys": ("BSD-2-Clause", "jemalloc/COPYING")}
 # Packages of the standard library that no program for these systems contains. It lists them for all systems.
 ELSEWHERE = re.compile(r"(cc|shlex|getopts|rand.*|windows.*|wasi|hermit-abi|r-efi.*|fortanix-.*|dlmalloc|unwinding)-\d")
 LINE = "=" * 100
@@ -89,7 +92,12 @@ def dependencies() -> dict[str, tuple[str, dict[str, str]]]:
         if package["license_file"]:
             names.add(package["license_file"])
         files = {name: (directory / name).read_text(encoding="utf-8") for name in sorted(names)}
-        found[f"{package['name']} {package['version']}"] = (package["license"] or "unknown", files)
+        expression = package["license"] or "unknown"
+        if package["name"] in BUNDLED:
+            license, name = BUNDLED[package["name"]]
+            files[name] = (directory / name).read_text(encoding="utf-8")
+            expression = f"({expression}) AND {license}"
+        found[f"{package['name']} {package['version']}"] = (expression, files)
     assert found and not wanted, f"these packages weren't found: {wanted}"
     return found
 

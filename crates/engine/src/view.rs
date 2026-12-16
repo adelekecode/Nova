@@ -18,8 +18,9 @@ use nova_types::{Selector, SeriesId, SeriesKey};
 
 use crate::{
     deletions::{Deletion, Deletions, Hidden},
+    gaps::{self, GapBook},
     is_hidden,
-    memory::{Memory, Segment},
+    memory::{Memory, Segment, Unusable},
     retention::Cutoffs,
 };
 
@@ -35,6 +36,8 @@ pub struct View {
     series: Vec<VisibleSeries>,
     /// Oldest first.
     disk: Arc<Vec<Arc<DiskSegment>>>,
+    /// Live segments that can't be read.
+    unusable: Arc<Vec<Unusable>>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
 }
@@ -44,6 +47,8 @@ pub struct VisibleSeries {
     key: Arc<SeriesKey>,
     id: SeriesId,
     start: i64,
+    /// The last timestamp that the query can see.
+    end: i64,
     /// What was deleted from it.
     deletions: Vec<Arc<Deletion>>,
 }
@@ -53,6 +58,8 @@ pub struct VisibleSeries {
 pub struct Visible {
     /// The first timestamp that has not expired.
     pub start: i64,
+    /// The last timestamp that can be seen. Values of rollups are hidden until their period is complete.
+    pub end: i64,
     /// What was deleted from it.
     pub deletions: Vec<Arc<Deletion>>,
 }
@@ -61,6 +68,7 @@ impl Visible {
     pub fn new(key: &SeriesKey, cutoffs: &Cutoffs, deletions: &Deletions) -> Self {
         Self {
             start: cutoffs.of(key),
+            end: cutoffs.last_visible(key),
             deletions: deletions.of(key),
         }
     }
@@ -165,13 +173,11 @@ impl View {
             range,
         } in found
         {
-            let (start, end) = (range.start().max(visible.start), range.end());
+            let start = range.start().max(visible.start);
+            let end = range.end().min(visible.end);
             if start > end {
                 continue;
             }
-            memory
-                .check_unusable(&key, start, end)
-                .map_err(storage_error)?;
             deletions.add_since(earlier, &key, &mut visible.deletions);
             // Nothing is ever deleted from the active segment.
             let bytes = recent.copy_last(memory.active(), id, start, end, last);
@@ -180,6 +186,7 @@ impl View {
                 key,
                 id,
                 start,
+                end,
                 deletions: visible.deletions,
             });
         }
@@ -189,6 +196,7 @@ impl View {
         Ok(Self {
             series,
             disk: memory.disk(),
+            unusable: memory.unusable(),
             memory: segments,
         })
     }
@@ -204,6 +212,7 @@ impl View {
             view: self,
             blocks_read,
             files: RefCell::default(),
+            gaps: None,
         }
     }
 }
@@ -213,6 +222,35 @@ pub struct Reader<'a> {
     view: &'a View,
     blocks_read: &'a Counter,
     files: RefCell<OpenFiles<'a>>,
+    /// Without this, a damaged block fails the query.
+    gaps: Option<LostBlocks<'a>>,
+}
+
+/// What a reader needs to go on without blocks that can't be read.
+struct LostBlocks<'a> {
+    book: &'a GapBook,
+    /// Counts blocks that were read again.
+    repeated: &'a Counter,
+    /// When the query started, in Unix milliseconds.
+    noticed_ms: i64,
+}
+
+impl<'a> Reader<'a> {
+    /// Goes on without blocks that can't be read, and notes them in a book.
+    #[must_use]
+    pub const fn with_gaps(
+        mut self,
+        book: &'a GapBook,
+        repeated: &'a Counter,
+        noticed_ms: i64,
+    ) -> Self {
+        self.gaps = Some(LostBlocks {
+            book,
+            repeated,
+            noticed_ms,
+        });
+        self
+    }
 }
 
 /// Does what can take long for every series that satisfies a selector's simple conditions: matches its
@@ -272,8 +310,18 @@ impl<'a> Source for Reader<'a> {
 
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
         let start = series.start.max(range.start());
-        // Series that expired before the end of the range are not part of the view.
-        TimeRange::new(start, range.end()).unwrap_or(range)
+        // Series that expired before the end of the range are not part of the view, and neither are those of which
+        // nothing can be seen yet.
+        TimeRange::new(start, range.end().min(series.end)).unwrap_or(range)
+    }
+
+    fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        let unusable = self.view.unusable.iter();
+        let missing =
+            unusable.filter_map(|segment| segment.missing(&series.key, range.start(), range.end()));
+        let ranges = missing
+            .filter_map(|((start, end), points)| Some((TimeRange::new(start, end).ok()?, points)));
+        ranges.collect()
     }
 
     fn chunks(
@@ -345,9 +393,15 @@ impl<'a> Source for Reader<'a> {
         let (timestamps, values) = match chunk {
             Chunk::Disk(block, _) => {
                 self.blocks_read.increment();
-                let (timestamps, values) = block
-                    .read_columns(&mut self.files.borrow_mut())
-                    .map_err(storage_error)?;
+                let files = &mut self.files.borrow_mut();
+                let (timestamps, values) = match &self.gaps {
+                    Some(lost) => {
+                        gaps::read_block(lost.book, lost.repeated, files, block, lost.noticed_ms)
+                            .map_err(storage_error)?
+                            .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
+                    }
+                    None => block.read_columns(files).map_err(storage_error)?,
+                };
                 (Cow::Owned(timestamps), Cow::Owned(values))
             }
             Chunk::InOrder(timestamps, values) => {

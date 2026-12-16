@@ -6,6 +6,7 @@ mod connection;
 mod data;
 mod doctor;
 mod editor;
+mod ending;
 mod login;
 mod names;
 mod notes;
@@ -49,6 +50,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         let error = Arguments::command().error(ErrorKind::UnknownArgument, mistake);
         error.exit();
     }
+    // Before the password is asked for, or anything else changes the terminal. Without signals, nova-cli still works.
+    let _ = ending::put_back_on_signals();
     let terminal = io::stdout().is_terminal();
     // Commands from a pipe can't wait for a person.
     let has_person = io::stdin().is_terminal();
@@ -126,6 +129,8 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     .map_err(explain_any)?;
     Ok(match outcome {
+        // Not 2, which also stands for a mistake in the command line. Nobody should take that for a backup.
+        Outcome::Damaged => ExitCode::from(3),
         Outcome::Refused => ExitCode::FAILURE,
         Outcome::Done | Outcome::Quit => ExitCode::SUCCESS,
     })

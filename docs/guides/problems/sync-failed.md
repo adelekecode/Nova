@@ -4,7 +4,7 @@
 problem: acknowledged writes are not durable, and new ones are refused: Input/output error (os error 5); see docs/guides/problems/sync-failed.md
 ```
 
-The disk couldn't store what Nova had already confirmed. This mostly happens with `durability = "unsafe"`, where writes
+The disk couldn't store what Nova had already confirmed. This mostly happens with `durability = "fast"`, where writes
 are confirmed first. Nova refuses new writes with `IO`, and tries again.
 
 ## Is data at risk?

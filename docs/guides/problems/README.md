@@ -17,12 +17,18 @@ curl -s http://127.0.0.1:7423/status
 | [Confirmed writes aren't durable](sync-failed.md) | **Yes** | **Don't restart.** Save what you need, and repair the disk |
 | [Points can't be moved from memory to disk](checkpoint-failed.md) | No | Read the reason, which mostly is the disk |
 | [Segments can't be merged or cleaned](merge-failed.md) | If a file is damaged | Make a copy, then look with `nova-server repair` |
+| [Rollups can't be calculated](rollup-failed.md) | No | Read the reason, which mostly is the disk or a limit on series |
+| [Writes can be missing from a damaged log](damaged-log.md) | **Some may be lost** | Find out what is missing, then delete the kept files |
 | **The disk** | | |
 | [Writes are refused, because the disk is almost full](disk-full.md) | No | Make room |
 | [The disk is filling up](disk-filling-up.md) | No | Find out what takes the space |
 | [Cleaning up waits for space](waiting-for-room.md) | No | Make room |
 | [The free space of the disk is unknown](disk-unknown.md) | No | Check that the disk is there |
 | [The disk doesn't answer](disk-not-answering.md) | Not yet | Check the disk, and wait |
+| **Backups** | | |
+| [The last backup failed](backup-failed.md) | No | Read the reason, which mostly is space |
+| [The database can't be opened again after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
+| [The newest backup has damaged blocks](backup-damaged.md) | **Yes** | Keep older backups |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

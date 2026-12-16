@@ -33,15 +33,22 @@ problems! {
     DiskUnknown => "disk-unknown",
     MemoryShort => "memory-short",
     ManySeries => "many-series",
+    /// Writes can be missing from a log that a start found damaged or missing.
+    DamagedLog => "damaged-log",
     /// Merging segments, or removing points from them, needs more space than there is.
     WaitingForRoom => "waiting-for-room",
     DiskFull => "disk-full",
     DiskFillingUp => "disk-filling-up",
     DiskNotAnswering => "disk-not-answering",
+    BackupFailed => "backup-failed",
+    /// Files are damaged so that the database can't be opened again, which only a backup can find out while it runs.
+    SegmentsUnusable => "segments-unusable",
+    BackupDamaged => "backup-damaged",
     /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
     Certificate => "certificate",
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
+    RollupFailed => "rollup-failed",
 }
 
 #[cfg(test)]

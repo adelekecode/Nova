@@ -8,13 +8,28 @@ Nova has not had a release yet.
 
 ### Added
 
+- **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
+  never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
+  `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
+  [What it does](docs/OPERATIONS.md#a-damaged-log)
 - **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
   says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
-- **The server starts even if a segment is missing or can't be read.** Reads that may need its points fail with
-  `CORRUPT`, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
+- **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
+  them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
+- **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it
+  is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
+  which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and
+  `nova_reads_repeated_total`.
+- **Answers say which points they lack.** If points that a query needs can't be read, the answer of `QUERY` ends with
+  `INCOMPLETE` and the series and times, `/v1/query` has the field `incomplete`, `nova-cli` shows a line below the
+  answer, and the Rust client has `QueryAnswer::incomplete`. Clients of earlier versions refuse such an answer. The
+  setting `incomplete_answers = "refuse"` turns these answers into the error `INCOMPLETE`. `EXPLAIN` shows
+  `chunks_lost`, and `/metrics` has `nova_incomplete_answers_total`. `TS.RANGE` and `TS.MRANGE` with `AGGREGATION`
+  leave out buckets that lack points, rather than answer a sum that is too small. PromQL names them in `warnings`.
+
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words.
@@ -23,6 +38,9 @@ Nova has not had a release yet.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
   times in seconds. [When it does](docs/COMMANDS.md#command-line-client)
+- **Backups of a database in use.** Set `backup_dir`, and make one with `BACKUP START`. `nova-server check-backup` says
+  whether it can be restored, and `nova-server restore` creates a database from it. Points that had expired stay away.
+  [How to make one every night](docs/OPERATIONS.md#backups)
 - `nova-server check-config` checks the settings without starting the server.
   [How to use it](docs/OPERATIONS.md#configuration-file)
 - Settings that count bytes can have a unit, such as `1GiB`, and paths can start with `~/`.
@@ -93,8 +111,10 @@ Nova has not had a release yet.
   `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`. `EXPLAIN QUERY` shows what a query
   costs.
 - `durability` selects when writes are confirmed: after a disk sync each (`always`), after one that they
-  share (`group`, the default and the behavior so far), or before it (`unsafe`). **With `unsafe`, losing power
-  loses confirmed writes**, at most those of one period of `max_unsynced_ms`. `INFO` shows the mode.
+  share (`group`), or before it (`fast`, the default, as in Redis). **With `fast`, losing power loses confirmed
+  writes**, at most those of one period of `max_unsynced_ms`; if only Nova ends, none are lost. Set
+  `durability = "group"` to confirm writes only once they are on disk. The old name `unsafe` still works, with a
+  warning. `INFO` and `/status` show the mode. [What each mode promises](docs/OPERATIONS.md#durability)
 - Nova warns before its disk is full, below 5 GiB of free space, and **refuses writes with `DISK_FULL` below 512 MiB**.
   Both are less on small disks. Reads go on, and `DELETE` and expiry can still make room then. If a server has that little
   space now, it stops accepting writes after an upgrade. `min_free_disk_bytes = 0` turns this off, and
@@ -169,12 +189,42 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
+  without first making a reply for each point. The answers are the same, byte for byte.
+- **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with
+  two heaps. It has four arenas and gives freed pages back after about a second. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
+  again to set `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_`. `/status` shows `memory_allocator` instead of
+  `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
+  same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every
+  arm64 system, whatever its page size.
+- **`TS.MGET` writes its answer straight from the newest points**, without first making a reply for each series,
+  label and point. The answer is the same, byte for byte.
+- **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
+  query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
+  same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
+  answer that lacks points is still counted and refused where `incomplete_answers` says so.
+- **Answers in the protocol of Redis are written faster.** Whole numbers and values are written without Rust's general
+  formatting, which took a tenth of the processor time of `TS.RANGE`. They are written exactly as before.
+- **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
+  is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
+  queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
+  that it doesn't hold up other connections.
+- **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
+  startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
+  that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or
+  `LimitNOFILE` for systemd).
+- **Writes that create series no longer wait**, however many a client creates. The memory that series take is still
+  limited by `max_memory_bytes` and `max_series`, and new series are refused when memory runs short.
+  `max_new_series_per_second` and `NOVA_MAX_NEW_SERIES_PER_SECOND` have no effect anymore, and Nova starts with a
+  warning if they are set. `/metrics` no longer has `nova_new_series_wait_seconds`.
 - **If Nova has a password and other machines can reach the address in `status_listen`, `/metrics` and `/status` need a
   login** with the right `read`. If Prometheus or another program reads them from another machine, give it a user with
   `basic_auth`, or set `status_allow_without_password` to keep them open. Nothing changes where `status_listen` isn't
   set, which is the default, or where only the same machine can reach it, as with Nova Console. `/health` and `/ready`
   stay open. [How to set it up](docs/OPERATIONS.md#monitoring)
 - `status_tls` encrypts that address.
+- **The Rust client's `query` returns a `QueryAnswer`.** Iterating over it gives the series as before, and its field
+  `series` has them as a list.
 - **Nova doesn't start without a password on an address that other machines can reach**, and neither does its
   container. Set a password, or set `allow_without_password`. Earlier builds ignore the password in the
   environment, and are then open to everyone.
@@ -190,15 +240,12 @@ Nova has not had a release yet.
 - A command is ignored if the connection ends before its line does, because a part of it may be missing.
 - The reference for commands and for running a server moved from the README to `docs/COMMANDS.md` and
   `docs/OPERATIONS.md`.
-- A batch can take 16 KiB in the log instead of 1 KiB.
+- A batch can take 32 KiB in the log instead of 1 KiB.
 - A log ends once it has 1 GiB, and not only after 1,000,000 points or 64 MiB in memory. This limits how long a start
   takes. Only series with long labels reach it.
 - Writes that arrive at the same time share one disk sync, which raises throughput with many clients.
   Every write is still synchronized before it is acknowledged.
 - `max_memory_bytes` is 2 GiB by default, and not 1 GiB. Set it to a lower number on machines with less than 4 GiB.
-- One client address can create 100,000 series at once, and then 1,000 per second. Writes that create more wait, and
-  others don't. A series with long labels counts several times. `max_new_series_per_second` changes the limit, and 0
-  turns it off.
 - Series can take at most three quarters of `max_memory_bytes`, counted with their entry in the index of a file. A write
   that would create more is refused with `SERIES_MEMORY_LIMIT`, and existing series still take points.
 - Writes that wait to be stored take at most 64 MiB of memory together, or a sixteenth of `max_memory_bytes` if that is
@@ -212,6 +259,9 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
+  view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
+  the number of the signal. A Linux CI job checks this in a pseudo-terminal.
 - **Losing power could lose confirmed writes in rare cases.** A new database could disappear as a whole, because
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
@@ -224,6 +274,12 @@ Nova has not had a release yet.
   as well, even if merging files would have made some. Such a write now waits for the merge too.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
+- `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+- **The log has a new format.** Each entry has a checksum over its header, so Nova always knows where it ends. The first start moves
+  everything from an earlier log to a segment and begins a new one, so it needs a little space on the disk. **Earlier builds then
+  refuse to open the database.** If the start of a log is so damaged that its format is unclear, the repair changes
+  nothing, unless `--assume-log-format` says which one it is.
 - A failed write, for example on a full disk, no longer leaves a partial record that makes the log
   unreadable at the next startup.
 - A damaged length in the log is reported as damage. Before, it could cause that record and everything

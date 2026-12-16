@@ -1,5 +1,6 @@
 //! Nova's checksummed, append-only write-ahead log.
 
+mod format;
 mod frames;
 mod payload;
 mod repair;
@@ -9,28 +10,84 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
+use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
-pub use repair::{DamagedRange, LogRepair, LogReport, inspect, repair};
+pub use repair::{
+    DamagedRange, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
+    UnknownRecords, inspect, read_for_start, repair,
+};
 
 const MAGIC: [u8; 4] = *b"NVW1";
 const HEADER_BYTES: usize = 12;
+/// Added to the name of a log until its start is durable. Such a file has no writes, and can be removed.
+pub const UNFINISHED_LOG_SUFFIX: &str = ".new";
 const UNFINISHED_IN_CLOSED_LOG: WalError = WalError::Corrupt("unfinished frame in a closed log");
-/// Maximum WAL frame payload length, in bytes. A point of any valid series fits.
-pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
+const DAMAGED_START: WalError = WalError::Corrupt("damaged start of the log");
+/// Maximum length of the payload of a WAL frame, in bytes. A point of any valid series fits.
+pub const MAX_PAYLOAD_BYTES: u32 = 32 * 1024;
 
 /// An append-only write-ahead log.
 pub struct Wal {
     log: FrameLog<Arc<File>>,
+    format: Format,
+    /// The length of the file, as far as this log wrote it.
+    len: u64,
+    synced: Arc<Synced>,
+    /// The position in the last mark.
+    marked: u64,
+    /// See [`Wal::refuse_writes`].
+    is_kept: bool,
+}
+
+/// How far a log was synchronized. It is shared with its [`LogSync`].
+#[derive(Default)]
+struct Synced {
+    /// Everything before this position is durable.
+    len: AtomicU64,
+    /// Whether a write or a sync failed. Then it's unclear what is durable, so no marks follow anymore.
+    has_failed: AtomicBool,
+}
+
+impl Synced {
+    /// Notes what a write or a sync did, which made everything before `len` durable if it worked.
+    fn update<T, E>(&self, result: Result<T, E>, len: u64) -> Result<T, E> {
+        if result.is_ok() {
+            self.len.fetch_max(len, Ordering::Relaxed);
+        } else {
+            self.has_failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+/// Says how far a log was synchronized. Nova adds one to a salted log after a sync, in front of the next writes.
+///
+/// It is true from the moment it is written. So it needs no sync of its own: if it can be read, it is right.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mark {
+    /// Everything before this position in the log was synchronized.
+    pub synced: u64,
+    /// When the mark was written, in milliseconds since 1970.
+    pub time_ms: i64,
+    /// Whether the log was complete, and a new one was about to replace it.
+    pub is_last: bool,
 }
 
 /// Synchronizes a log while it takes more writes. See [`Wal::write_frames`].
-pub struct LogSync(Arc<File>);
+pub struct LogSync {
+    file: Arc<File>,
+    synced: Arc<Synced>,
+}
 
 impl LogSync {
     /// Makes everything durable that was written before this call.
@@ -40,7 +97,9 @@ impl LogSync {
     /// Returns an error if that is uncertain. A later success doesn't make it certain, because some
     /// systems drop what they failed to write and then report success.
     pub fn sync(&self) -> Result<(), WalError> {
-        sync::file(&self.0)?;
+        // Only what was there before the sync began is durable afterwards.
+        let len = self.synced.update(self.file.metadata(), 0)?.len();
+        self.synced.update(sync::file(&self.file), len)?;
         Ok(())
     }
 }
@@ -65,6 +124,9 @@ pub enum LogEnd {
 }
 
 /// An encoded, checksummed unit of the log that is recovered completely or not at all.
+///
+/// This is how a plain log has it. A salted log has another header of the same size, which is only known once the log
+/// is.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalFrame(Vec<u8>);
 
@@ -75,7 +137,8 @@ impl WalFrame {
     ///
     /// Returns an error if the record cannot be encoded.
     pub fn record(series: &SeriesKey, point: &Point) -> Result<Self, WalError> {
-        Self::new(&payload::encode_point(series, point)?)
+        let size = payload::point_size(series);
+        Self::encode(size, |payload| payload::add_point(payload, series, point))
     }
 
     /// Encodes multiple points as one atomic frame.
@@ -84,7 +147,11 @@ impl WalFrame {
     ///
     /// Returns [`WalError::BatchTooLarge`] when the batch does not fit in one frame.
     pub fn batch(records: &[WalRecord]) -> Result<Self, WalError> {
-        Self::new(&payload::encode_batch(records)?)
+        let size = 4 + records
+            .iter()
+            .map(|record| payload::record_size(&record.series))
+            .sum::<usize>();
+        Self::encode(size, |payload| payload::add_batch(payload, records))
     }
 
     /// How many bytes the points of a batch can take. A batch also says what it is and how many points it has.
@@ -111,18 +178,40 @@ impl WalFrame {
         payload::decode(&self.0[HEADER_BYTES..])
     }
 
+    /// Returns a frame with any payload, as a newer version could write it. Only tests need this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload is too long.
+    #[cfg(feature = "earlier-format")]
+    pub fn with_payload(payload: &[u8]) -> Result<Self, WalError> {
+        Self::new(payload)
+    }
+
     fn new(payload: &[u8]) -> Result<Self, WalError> {
+        Self::encode(payload.len(), |frame| {
+            frame.extend_from_slice(payload);
+            Ok(())
+        })
+    }
+
+    /// Makes a frame whose payload `add` writes after the room for the header, so that it isn't copied. `size` is how
+    /// many bytes that takes at most.
+    fn encode(
+        size: usize,
+        add: impl FnOnce(&mut Vec<u8>) -> Result<(), WalError>,
+    ) -> Result<Self, WalError> {
+        let mut frame = Vec::with_capacity(HEADER_BYTES + size);
+        frame.resize(HEADER_BYTES, 0);
+        add(&mut frame)?;
+        let payload = &frame[HEADER_BYTES..];
         // A single record always fits, so only a batch can exceed the limit.
         let payload_len = u32::try_from(payload.len())
             .ok()
             .filter(|&len| len <= MAX_PAYLOAD_BYTES)
             .ok_or(WalError::BatchTooLarge)?;
-
-        let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&MAGIC);
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        frame.extend_from_slice(payload);
+        let header = Format::Plain.header(payload_len, crc32fast::hash(payload));
+        frame[..HEADER_BYTES].copy_from_slice(&header);
         Ok(Self(frame))
     }
 }
@@ -146,6 +235,13 @@ pub enum WalError {
     /// repairing the log would lose the record.
     #[error("the log has records from a newer version of Nova; open it with that version")]
     UnsupportedRecord,
+    /// The start of the log is so damaged that it's unclear in which of two formats the rest is. [`repair`] only
+    /// assumes one if [`RepairOptions::unclear`] says so.
+    #[error("the start of the log is damaged, so its format can't be told")]
+    UnclearStart,
+    /// Both copies of what is needed to read the log are damaged.
+    #[error("the start of the log is damaged in both places, and nothing can be read without it")]
+    LostStart,
     /// The log only marks that its contents were moved. See [`Wal::mark_moved`].
     #[error("the contents of this log were moved to segments, which are missing")]
     Moved,
@@ -172,7 +268,7 @@ impl WalError {
         match self {
             Self::Io(error) if is_disk_full(error) => "DISK_FULL",
             Self::Io(_) => "IO",
-            Self::Corrupt(_) => "CORRUPT",
+            Self::Corrupt(_) | Self::UnclearStart | Self::LostStart => "CORRUPT",
             Self::BatchTooLarge => "BATCH_TOO_LARGE",
             Self::UnsupportedRecord => "UNSUPPORTED_RECORD",
             Self::Moved => "MISSING_SEGMENT",
@@ -188,39 +284,120 @@ impl WalError {
 }
 
 impl Wal {
-    /// Opens or creates a WAL file.
+    /// Opens a WAL file, or creates it if it doesn't exist.
+    ///
+    /// A log from an earlier version can be opened too, but takes no more writes. This includes an empty file, because
+    /// only earlier versions leave one. See [`Wal::takes_writes`].
     ///
     /// # Errors
     ///
-    /// Returns [`WalError::Io`] when the directory or file cannot be opened.
+    /// Returns [`WalError::Io`] when the directory or file cannot be opened, or isn't a regular file. Returns another
+    /// error when its start is damaged, or from a newer version.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(path)?;
-        Ok(Self {
-            log: FrameLog::new(Arc::new(file)),
-        })
+        if file_len(path)?.is_none() {
+            return Self::create(path);
+        }
+        let file = OpenOptions::new().append(true).read(true).open(path)?;
+        let format = FrameReader::new(&file).begin()?;
+        let len = file.metadata()?.len();
+        Ok(Self::with(file, format, len))
     }
 
-    /// Creates a WAL file whose name is durable when this returns.
+    fn with(file: File, format: Format, len: u64) -> Self {
+        // A salted log gets its name only once its start is durable. What follows may not be.
+        let synced = match format {
+            Format::Salted(_) => len.min(START_BYTES as u64),
+            Format::Plain => 0,
+        };
+        Self {
+            log: FrameLog::new(Arc::new(file)),
+            format,
+            len,
+            synced: Arc::new(Synced {
+                len: AtomicU64::new(synced),
+                has_failed: AtomicBool::new(false),
+            }),
+            marked: synced,
+            is_kept: false,
+        }
+    }
+
+    /// Creates a WAL file without writes. It is durable when this returns, and so is its name.
+    ///
+    /// The file has its name only once its start is durable, so a crash never leaves a part of one. A file that has no
+    /// writes is replaced, because an earlier attempt can have failed after that.
     ///
     /// # Errors
     ///
-    /// Returns [`WalError::Io`] when the file cannot be created, or already has contents.
+    /// Returns [`WalError::Io`] when the file cannot be created, can have writes, or isn't a regular file.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref();
-        let wal = Self::open(path)?;
-        if wal.log.file.metadata()?.len() > 0 {
+        if file_len(path)?.is_some() && Self::has_frames(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        sync::parent(path)?;
-        Ok(wal)
+        let salt = format::random_salt()?;
+        let unfinished = repair::with_suffix(path, UNFINISHED_LOG_SUFFIX);
+        // After an attempt whose synchronization failed, the system can have dropped its pages for good, even if the next
+        // one succeeds. So each attempt begins with a new file.
+        match std::fs::remove_file(&unfinished) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let mut file = File::create(&unfinished)?;
+        file.write_all(&format::encode_start(salt))?;
+        sync::file(&file)?;
+        drop(file);
+        repair::replace_file(path, &unfinished)?;
+        let file = OpenOptions::new().append(true).read(true).open(path)?;
+        Ok(Self::with(file, Format::Salted(salt), START_BYTES as u64))
+    }
+
+    /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
+    /// it is, and a new one has to be created for them.
+    #[must_use]
+    pub const fn takes_writes(&self) -> bool {
+        matches!(self.format, Format::Salted(_)) && !self.is_kept
+    }
+
+    /// Makes sure that nothing is added to the log anymore, not even a mark. A start does this with a damaged log that
+    /// it keeps as it is.
+    pub const fn refuse_writes(&mut self) {
+        self.is_kept = true;
+    }
+
+    /// Returns the length of the file in bytes. A log without writes has some already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the system can't tell.
+    pub fn file_bytes(&self) -> Result<u64, WalError> {
+        Ok(LogFile::len(&self.log.file)?)
+    }
+
+    /// Learns the length of the file again, after something else cut it, as [`Wal::replay_each`] does with an
+    /// unfinished write. Nothing may be written in the meantime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the system can't tell.
+    pub fn reread_length(&mut self) -> Result<(), WalError> {
+        // What the log remembers of its file is outdated too.
+        self.log.len = None;
+        self.len = self.synced.update(self.file_bytes(), 0)?;
+        self.synced.len.fetch_min(self.len, Ordering::Relaxed);
+        self.marked = self.marked.min(self.len);
+        Ok(())
+    }
+
+    /// Returns the length of the file as this log wrote it, marks included. Unlike [`Wal::file_bytes`], it asks no
+    /// system.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.len
     }
 
     /// Makes an existing WAL file and its name durable.
@@ -236,6 +413,22 @@ impl Wal {
         sync::file(&OpenOptions::new().append(true).open(path)?)?;
         sync::parent(path)?;
         Ok(())
+    }
+
+    /// Returns whether a WAL file can have writes, including an unfinished or a damaged one. It has none if it is empty,
+    /// or if it only has the intact start of a salted log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be read.
+    pub fn has_frames(path: impl AsRef<Path>) -> Result<bool, WalError> {
+        let mut reader = FrameReader::new(File::open(path)?);
+        let window = reader.window()?;
+        if window.is_empty() {
+            return Ok(false);
+        }
+        let is_salted = matches!(recognize(window), Start::Salted(_));
+        Ok(!is_salted || window.len() > START_BYTES)
     }
 
     /// Replaces a WAL file whose contents were stored elsewhere with a small marker.
@@ -331,12 +524,92 @@ impl Wal {
         frames: impl IntoIterator<Item = &'a WalFrame>,
         sync: bool,
     ) -> Result<(), WalError> {
+        if !self.takes_writes() {
+            let error = "nothing can be added to a log of an earlier version, or to a damaged one";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, error).into());
+        }
         let mut bytes = Vec::new();
         for frame in frames {
-            bytes.extend_from_slice(&frame.0);
+            let [len, checksum] = [4, 8].map(|position| format::field(&frame.0, position));
+            bytes.extend_from_slice(&self.format.header(len, checksum));
+            bytes.extend_from_slice(&frame.0[HEADER_BYTES..]);
         }
-        if !bytes.is_empty() {
-            self.log.append(&bytes, sync)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // Only a sync since the last mark is news.
+        let mark = self
+            .next_mark(false)
+            .filter(|mark| mark.synced > self.marked);
+        let bytes = match mark {
+            Some(mark) => [self.encode_mark(mark), bytes].concat(),
+            None => bytes,
+        };
+        self.write(&bytes, mark, sync)
+    }
+
+    /// Adds a mark if the log was synchronized since the last one, without synchronizing it. Nova does this when no
+    /// writes follow for a while.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mark can't be written.
+    pub fn mark(&mut self) -> Result<(), WalError> {
+        if let Some(mark) = self
+            .next_mark(false)
+            .filter(|mark| mark.synced > self.marked)
+        {
+            self.write(&self.encode_mark(mark), Some(mark), false)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a mark that says that the log is complete. Nova does this before a new log replaces this one, and
+    /// synchronizes the log after it. If writes follow nonetheless, because that failed, a later mark says so again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mark can't be written.
+    pub fn end(&mut self) -> Result<(), WalError> {
+        // An empty log stays one. Nothing could be missing from it, because it is synchronized before the next.
+        if self.len <= START_BYTES as u64 {
+            return Ok(());
+        }
+        if let Some(mark) = self.next_mark(true) {
+            self.write(&self.encode_mark(mark), Some(mark), false)?;
+        }
+        Ok(())
+    }
+
+    /// Returns what a mark would say now, or `None` if the log can't have marks.
+    fn next_mark(&self, is_last: bool) -> Option<Mark> {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let synced = self.synced.len.load(Ordering::Relaxed);
+        let can_mark = !self.synced.has_failed.load(Ordering::Relaxed) && self.takes_writes();
+        can_mark.then(|| Mark {
+            synced,
+            time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
+            is_last,
+        })
+    }
+
+    fn encode_mark(&self, mark: Mark) -> Vec<u8> {
+        let payload = payload::encode_mark(mark);
+        let checksum = crc32fast::hash(&payload);
+        #[expect(clippy::cast_possible_truncation, reason = "a mark has 19 bytes")]
+        let header = self.format.header(payload.len() as u32, checksum);
+        [&header[..], &payload].concat()
+    }
+
+    fn write(&mut self, bytes: &[u8], mark: Option<Mark>, sync: bool) -> Result<(), WalError> {
+        let len = self.len + bytes.len() as u64;
+        self.synced
+            .update(self.log.append(bytes, sync), if sync { len } else { 0 })?;
+        self.len = len;
+        if let Some(mark) = mark {
+            self.marked = mark.synced;
         }
         Ok(())
     }
@@ -344,7 +617,10 @@ impl Wal {
     /// Returns a handle that can synchronize this log from another thread.
     #[must_use]
     pub fn syncer(&self) -> LogSync {
-        LogSync(Arc::clone(&self.log.file))
+        LogSync {
+            file: Arc::clone(&self.log.file),
+            synced: Arc::clone(&self.synced),
+        }
     }
 
     /// Flushes pending WAL writes through Nova's durability boundary.
@@ -353,7 +629,7 @@ impl Wal {
     ///
     /// Returns an error if buffered data cannot be flushed or synchronized.
     pub fn flush(&mut self) -> Result<(), WalError> {
-        self.log.sync()?;
+        self.synced.update(self.log.sync(), self.len)?;
         Ok(())
     }
 
@@ -391,22 +667,26 @@ impl Wal {
         }
 
         let mut reader = FrameReader::new(File::open(path)?);
+        let format = reader.begin()?;
         loop {
+            let offset = reader.offset();
             let window = reader.window()?;
             if window.is_empty() {
                 break;
             }
-            match parse(window) {
+            match parse(format, window, offset, false) {
                 Frame::Complete { len, records } => {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
+                Frame::Mark { len, .. } => reader.advance(len),
                 Frame::Unfinished if end == LogEnd::Closed => return Err(UNFINISHED_IN_CLOSED_LOG),
                 Frame::Unfinished => {
-                    repair_tail(path, reader.offset())?;
+                    repair_tail(path, offset)?;
                     break;
                 }
-                Frame::Damaged(error) => return Err(error),
+                Frame::Unknown { .. } => return Err(WalError::UnsupportedRecord),
+                Frame::Damaged { error, .. } => return Err(error),
             }
         }
 
@@ -502,12 +782,60 @@ impl<F: LogFile> FrameLog<F> {
     }
 }
 
+/// Returns an intact log as an earlier version of Nova would have written it. Nothing else creates such logs anymore.
+///
+/// # Panics
+///
+/// Panics if the log isn't intact.
+#[cfg(feature = "earlier-format")]
+#[must_use]
+pub fn to_earlier_format(log: &[u8]) -> Vec<u8> {
+    let mut rest = &log[START_BYTES..];
+    let mut earlier = Vec::new();
+    while !rest.is_empty() {
+        let [len, checksum] = [0, 4].map(|position| format::field(rest, position));
+        let (frame, after) = rest.split_at(HEADER_BYTES + len as usize);
+        // Earlier versions wrote no marks.
+        if !payload::is_mark(&frame[HEADER_BYTES..]) {
+            earlier.extend_from_slice(&Format::Plain.header(len, checksum));
+            earlier.extend_from_slice(&frame[HEADER_BYTES..]);
+        }
+        rest = after;
+    }
+    earlier
+}
+
+/// Returns the length of a log, or `None` if it doesn't exist. Anything but a regular file is an error.
+fn file_len(path: &Path) -> io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a log must be a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Cuts a log at `len`, and makes that durable. A start does this when what follows was never synchronized.
+///
+/// # Errors
+///
+/// Returns an error if the log can't be cut.
+pub fn cut(path: &Path, len: u64) -> Result<(), WalError> {
+    repair_tail(path, len)
+}
+
 fn repair_tail(path: &Path, valid_len: u64) -> Result<(), WalError> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid_len)?;
     sync::file(&file)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod marks_tests;
 
 #[cfg(test)]
 mod tests {
@@ -522,8 +850,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FrameLog, HEADER_BYTES, LogFile, MAGIC, MAX_PAYLOAD_BYTES, Wal, WalError, WalFrame,
-        WalRecord,
+        FrameLog, HEADER_BYTES, LogFile, MAGIC, START_BYTES, Wal, WalError, WalFrame, WalRecord,
+        format::MAX_PLAIN_PAYLOAD_BYTES,
     };
 
     /// A real file whose writes, syncs, and truncations can be made to fail.
@@ -596,15 +924,11 @@ mod tests {
         MetricName::new(metric).unwrap().into()
     }
 
-    /// Returns a complete, valid frame holding one point at `timestamp`.
+    /// Returns a complete, valid frame of a plain log, holding one point at `timestamp`.
     fn frame(timestamp: i64) -> Vec<u8> {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("nova.wal");
-        Wal::open(&path)
+        WalFrame::record(&series("cpu.usage"), &Point::new(timestamp, 1.5))
             .unwrap()
-            .append(&series("cpu.usage"), &Point::new(timestamp, 1.5))
-            .unwrap();
-        fs::read(path).unwrap()
+            .0
     }
 
     fn replayed_timestamps(path: &Path) -> Vec<i64> {
@@ -816,13 +1140,13 @@ mod tests {
         };
         let mut wal = Wal::open(&path).unwrap();
 
-        // Each record takes 27 bytes after a 4-byte batch header, so 606 fit in 16 KiB.
-        let error = wal.append_batch(&vec![record.clone(); 607]).unwrap_err();
+        // Each record takes 27 bytes after a 4-byte batch header, so 1213 fit in 32 KiB.
+        let error = wal.append_batch(&vec![record.clone(); 1214]).unwrap_err();
         assert!(matches!(error, WalError::BatchTooLarge));
-        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(wal.file_bytes().unwrap(), START_BYTES as u64);
 
-        wal.append_batch(&vec![record; 606]).unwrap();
-        assert_eq!(Wal::replay(&path).unwrap().len(), 606);
+        wal.append_batch(&vec![record; 1213]).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 1213);
     }
 
     #[test]
@@ -918,7 +1242,8 @@ mod tests {
         let valid_len = fs::metadata(&path).unwrap().len();
 
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
+        file.seek(SeekFrom::Start((START_BYTES + HEADER_BYTES) as u64))
+            .unwrap();
         file.write_all(&[0xFF]).unwrap();
         crate::sync::file(&file).unwrap();
         drop(file);
@@ -954,7 +1279,7 @@ mod tests {
         let path = directory.path().join("nova.wal");
         let mut file = File::create(&path).unwrap();
         file.write_all(&MAGIC).unwrap();
-        file.write_all(&(MAX_PAYLOAD_BYTES + 1).to_le_bytes())
+        file.write_all(&(MAX_PLAIN_PAYLOAD_BYTES + 1).to_le_bytes())
             .unwrap();
         file.write_all(&0_u32.to_le_bytes()).unwrap();
         crate::sync::file(&file).unwrap();

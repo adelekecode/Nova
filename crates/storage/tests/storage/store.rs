@@ -11,6 +11,8 @@ use crate::layout::{
 
 const FIRST: &str = "00000000000000000001.seg";
 const SECOND: &str = "00000000000000000002.seg";
+const FIRST_INDEX: &str = "00000000000000000001.index";
+const SECOND_INDEX: &str = "00000000000000000002.index";
 
 fn one_point(value: f64) -> Vec<Series> {
     vec![(key("cpu.usage", &[]), vec![points(&[(1, value)])])]
@@ -207,7 +209,10 @@ fn missing_files() {
     assert_eq!((store.segments().len(), store.numbers()), (1, vec![1]));
     drop(store);
 
+    // The other copy of the manifest is used.
     fs::remove_file(directory.path().join("MANIFEST")).unwrap();
+    drop(SegmentStore::open(directory.path()).unwrap());
+    fs::remove_file(directory.path().join("MANIFEST.2")).unwrap();
     let error = SegmentStore::open(directory.path()).unwrap_err();
     assert_eq!(error.code(), "MISSING_MANIFEST");
     assert_eq!(
@@ -254,8 +259,43 @@ fn damage_to_any_byte_of_the_manifest_is_reported() {
 fn manifests_of_newer_versions_are_refused() {
     let directory = tempdir().unwrap();
     let mut contents = layout::manifest(1, 0, &[]);
-    contents[..layout::HEADER_BYTES].copy_from_slice(&layout::header(*b"NVMF", 3));
+    contents[..layout::HEADER_BYTES].copy_from_slice(&layout::header(*b"NVMF", 4));
     fs::write(directory.path().join("MANIFEST"), contents).unwrap();
     let error = SegmentStore::open(directory.path()).unwrap_err();
     assert_eq!(error.code(), "UNSUPPORTED_VERSION");
+}
+
+/// Whoever copies a segment may need its file for hours, and can't keep the index in memory for that long.
+#[test]
+fn a_file_stays_for_as_long_as_something_needs_it() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let first = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    let second = Arc::new(write_segment(&mut store, &one_point(2.0)));
+    store.commit(&[Arc::clone(&first)], 1).unwrap();
+    let file = Arc::clone(first.file());
+    assert_eq!(
+        (file.path(), file.bytes()),
+        (first.path(), first.file_bytes())
+    );
+    assert!(!file.is_replaced());
+
+    store
+        .replace(std::slice::from_ref(&first), &second)
+        .unwrap();
+    assert!(file.is_replaced());
+    let index = Arc::downgrade(&first);
+    drop(first);
+    assert!(index.upgrade().is_none());
+    let reopened = file.open().unwrap();
+    assert_holds(&reopened, &one_point(1.0));
+    drop(file);
+    assert_holds(&reopened, &one_point(1.0));
+    // Each segment has a copy of its index next to it, which goes with the segment.
+    assert_eq!(
+        names(directory.path()),
+        [FIRST_INDEX, FIRST, SECOND_INDEX, SECOND, "MANIFEST"]
+    );
+    drop(reopened);
+    assert_eq!(names(directory.path()), [SECOND_INDEX, SECOND, "MANIFEST"]);
 }

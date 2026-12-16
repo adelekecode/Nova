@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
+    fmt,
     ops::RangeInclusive,
     path::Path,
     sync::{Arc, MutexGuard},
@@ -16,13 +16,18 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion, StoredTarget, WalError,
-    load_deletions, segment_number, store_deletions,
+    DeletedValues, RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion,
+    StoredTarget, Wal, load_deletions, segment_number, store_deletions,
 };
-use nova_types::{MatchKind, MetricName, Selector, SeriesKey};
+use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
 use tracing::info;
 
-use crate::{ActiveLog, Engine, EngineError, Shared, checkpoint::Stage, logs};
+use crate::{
+    ActiveLog, Engine, EngineError, Shared,
+    checkpoint::Stage,
+    logs,
+    rollups::{self, Notes, output_metrics},
+};
 
 /// Most deletions whose points may still be in a file, since reads have to consider all of them.
 pub const MAX_DELETIONS: usize = 10_000;
@@ -44,6 +49,11 @@ pub enum Target {
     /// Exactly one series.
     Series(SeriesKey),
     Matching(Matcher),
+    /// The values of a rollup for these series.
+    Values {
+        metrics: Vec<MetricName>,
+        of: Arc<Self>,
+    },
 }
 
 impl Target {
@@ -51,17 +61,31 @@ impl Target {
         Ok(Self::Matching(Matcher::compile(selector)?))
     }
 
-    fn metric(&self) -> &MetricName {
+    /// Returns the metric that the client named.
+    pub fn metric(&self) -> &MetricName {
         match self {
             Self::Series(series) => &series.metric,
             Self::Matching(matcher) => &matcher.selector().metric,
+            Self::Values { of, .. } => of.metric(),
         }
     }
 
-    fn includes(&self, key: &SeriesKey) -> bool {
+    pub fn includes(&self, key: &SeriesKey) -> bool {
         match self {
             Self::Series(series) => series == key,
             Self::Matching(matcher) => matcher.matches(key),
+            Self::Values { metrics, of } => {
+                metrics.contains(&key.metric) && of.includes_labels(&key.labels)
+            }
+        }
+    }
+
+    /// Returns whether this includes the series with some labels and the metric that the client named.
+    pub fn includes_labels(&self, labels: &LabelSet) -> bool {
+        match self {
+            Self::Series(series) => series.labels == *labels,
+            Self::Matching(matcher) => matcher.matches_labels(|name| labels.get(name)),
+            Self::Values { of, .. } => of.includes_labels(labels),
         }
     }
 
@@ -70,17 +94,17 @@ impl Target {
         match (self, other) {
             (_, Self::Series(series)) => self.includes(series),
             (Self::Matching(this), Self::Matching(other)) => this.selector() == other.selector(),
-            (Self::Series(_), Self::Matching(_)) => false,
+            (Self::Series(_), Self::Matching(_))
+            | (Self::Values { .. }, _)
+            | (_, Self::Values { .. }) => false,
         }
     }
 
     fn patterns(&self) -> usize {
-        let Self::Matching(matcher) = self else {
-            return 0;
-        };
-        let is_pattern = |kind| matches!(kind, MatchKind::Regex | MatchKind::NotRegex);
-        let matchers = matcher.selector().matchers.iter();
-        matchers.filter(|matcher| is_pattern(matcher.kind)).count()
+        match self {
+            Self::Matching(matcher) => rollups::patterns(matcher.selector()),
+            Self::Series(_) | Self::Values { .. } => 0,
+        }
     }
 
     /// Returns whether the stored text means exactly this. If it didn't, the database could not be opened again,
@@ -90,6 +114,7 @@ impl Target {
         match self {
             Self::Series(series) => text.parse().as_ref() == Ok(series),
             Self::Matching(matcher) => text.parse().as_ref() == Ok(matcher.selector()),
+            Self::Values { .. } => false,
         }
     }
 }
@@ -99,6 +124,7 @@ impl fmt::Display for Target {
         match self {
             Self::Series(series) => series.fmt(formatter),
             Self::Matching(matcher) => matcher.selector().fmt(formatter),
+            Self::Values { of, .. } => write!(formatter, "values of {of}"),
         }
     }
 }
@@ -117,9 +143,44 @@ pub struct Deletion {
     start: i64,
     end: i64,
     target: Arc<Target>,
+    /// What else is deleted, because it comes from these points.
+    values: Vec<DeletedValues>,
+    /// The same as deletions with the same identifier. A rollup has its own periods, so the times are others.
+    of_values: Vec<Arc<Self>>,
 }
 
 impl Deletion {
+    /// Prepares the deletions of values. Must be called whenever something else has changed.
+    fn prepare_values(&mut self) -> Result<(), EngineError> {
+        let deletions = self.values.iter().map(|values| {
+            let metrics = output_metrics(&values.name, values.functions)?;
+            Ok(Arc::new(Self {
+                start: values.start,
+                end: values.end,
+                target: Arc::new(Target::Values {
+                    metrics: metrics.into_iter().map(|(_, metric)| metric).collect(),
+                    of: Arc::clone(&self.target),
+                }),
+                values: Vec::new(),
+                of_values: Vec::new(),
+                ..*self
+            }))
+        });
+        self.of_values = deletions.collect::<Result<_, EngineError>>()?;
+        Ok(())
+    }
+
+    pub const fn target(&self) -> &Arc<Target> {
+        &self.target
+    }
+
+    /// Returns the values that are deleted as well and have to be calculated again for some periods.
+    pub fn waiting_values(&self) -> impl Iterator<Item = &DeletedValues> {
+        let is_waiting =
+            |values: &&DeletedValues| values.recalculate_first || values.recalculate_last;
+        self.values.iter().filter(is_waiting)
+    }
+
     pub const fn id(&self) -> u64 {
         self.id
     }
@@ -152,9 +213,19 @@ impl Deletion {
 
     /// Returns whether the other deletion makes no difference next to this later one.
     fn replaces(&self, earlier: &Self) -> bool {
+        let covers = |earlier: &DeletedValues| {
+            self.values.iter().any(|values| {
+                values.name == earlier.name
+                    && values.functions.contains(earlier.functions)
+                    && values.start <= earlier.start
+                    && values.end >= earlier.end
+            })
+        };
         self.start <= earlier.start
             && self.end >= earlier.end
             && self.target.includes_all_of(&earlier.target)
+            && earlier.values.iter().all(covers)
+            && earlier.waiting_values().next().is_none()
     }
 }
 
@@ -177,11 +248,20 @@ impl Deletions {
         for deletion in &list {
             let deletions = match deletion.target.as_ref() {
                 Target::Series(series) => by_series.entry(series.clone()).or_default(),
-                Target::Matching(_) => by_metric
+                Target::Matching(_) | Target::Values { .. } => by_metric
                     .entry(deletion.target.metric().clone())
                     .or_default(),
             };
             deletions.push(Arc::clone(deletion));
+            for of_values in &deletion.of_values {
+                let Target::Values { metrics, .. } = of_values.target.as_ref() else {
+                    continue;
+                };
+                for metric in metrics {
+                    let deletions = by_metric.entry(metric.clone()).or_default();
+                    deletions.push(Arc::clone(of_values));
+                }
+            }
         }
         Self {
             list,
@@ -210,7 +290,7 @@ impl Deletions {
                     Target::matching(selector)?
                 }
             };
-            list.push(Arc::new(Deletion {
+            let mut deletion = Deletion {
                 id,
                 first_log: deletion.first_log,
                 first_segment: deletion.first_segment,
@@ -218,13 +298,17 @@ impl Deletions {
                 start: deletion.start,
                 end: deletion.end,
                 target: Arc::new(target),
-            }));
+                values: deletion.rollups,
+                of_values: Vec::new(),
+            };
+            deletion.prepare_values()?;
+            list.push(Arc::new(deletion));
         }
         let last_id = list.len() as u64;
         Ok(Self::new(list, last_id))
     }
 
-    fn to_stored(&self) -> Vec<StoredDeletion> {
+    pub fn to_stored(&self) -> Vec<StoredDeletion> {
         let stored = |deletion: &Arc<Deletion>| StoredDeletion {
             first_log: deletion.first_log,
             first_segment: deletion.first_segment,
@@ -233,8 +317,9 @@ impl Deletions {
             end: deletion.end,
             target: match deletion.target.as_ref() {
                 Target::Series(series) => StoredTarget::Series(series.to_string()),
-                Target::Matching(matcher) => StoredTarget::Matching(matcher.selector().to_string()),
+                target => StoredTarget::Matching(target.to_string()),
             },
+            rollups: deletion.values.clone(),
         };
         self.list.iter().map(stored).collect()
     }
@@ -287,9 +372,48 @@ impl Deletions {
         let newer = newer.take_while(|deletion| deletion.id > earlier.last_id);
         deletions.extend(
             newer
+                .flat_map(|deletion| std::iter::once(deletion).chain(&deletion.of_values))
                 .filter(|deletion| deletion.target.includes(key))
                 .cloned(),
         );
+    }
+
+    pub const fn last_id(&self) -> u64 {
+        self.last_id
+    }
+
+    /// Returns whether points of a metric were deleted since an earlier version of the list.
+    pub fn concern_since(&self, earlier: &Self, metric: &MetricName) -> bool {
+        let newer = self.list.iter().rev();
+        let mut newer = newer.take_while(|deletion| deletion.id > earlier.last_id);
+        newer.any(|deletion| deletion.target.metric() == metric)
+    }
+
+    /// Returns those with values that have to be calculated again.
+    pub fn waiting(&self) -> impl Iterator<Item = &Arc<Deletion>> {
+        let is_waiting = |deletion: &&Arc<Deletion>| deletion.waiting_values().next().is_some();
+        self.list.iter().filter(is_waiting)
+    }
+
+    /// Returns these after the values of a rollup were calculated again for a deletion.
+    fn recalculated(&self, id: u64, rollup: &str) -> Result<Self, EngineError> {
+        let mut list = self.list.clone();
+        for deletion in list.iter_mut().filter(|deletion| deletion.id == id) {
+            let mut changed = Deletion {
+                target: Arc::clone(&deletion.target),
+                values: deletion.values.clone(),
+                of_values: Vec::new(),
+                ..**deletion
+            };
+            for values in &mut changed.values {
+                if values.name == rollup {
+                    (values.recalculate_first, values.recalculate_last) = (false, false);
+                }
+            }
+            changed.prepare_values()?;
+            *deletion = Arc::new(changed);
+        }
+        Ok(Self::new(list, self.last_id))
     }
 
     /// Returns whether there is room for another one.
@@ -302,6 +426,8 @@ impl Deletions {
             selectors += usize::from(matches!(*deletion.target, Target::Matching(_)));
             patterns += deletion.target.patterns();
             bytes += deletion.target.to_string().len();
+            let names = deletion.values.iter().map(|values| values.name.len());
+            bytes += names.sum::<usize>();
         }
         count <= MAX_DELETIONS
             && selectors <= MAX_SELECTORS
@@ -310,7 +436,7 @@ impl Deletions {
     }
 
     /// Returns these deletions with another one, without those that make no difference anymore.
-    fn with(&self, mut deletion: Deletion) -> Self {
+    fn with(&self, mut deletion: Deletion) -> Result<Self, EngineError> {
         deletion.id = self.last_id + 1;
         let (replaced, mut list): (Vec<_>, Vec<_>) = self
             .list
@@ -320,8 +446,9 @@ impl Deletions {
         // Repeating a deletion doesn't give it more time.
         let times = replaced.iter().map(|earlier| earlier.time);
         deletion.time = times.fold(deletion.time, i64::min);
+        deletion.prepare_values()?;
         list.push(Arc::new(deletion));
-        Self::new(list, self.last_id + 1)
+        Ok(Self::new(list, self.last_id + 1))
     }
 
     fn without(&self, ids: &HashSet<u64>) -> Self {
@@ -421,14 +548,17 @@ impl Hidden {
 /// segments can be stored while it isn't certain which deletions a restart would find.
 pub struct Files {
     pub store: SegmentStore,
+    /// What is known about the segments, and who is working on them.
+    pub notes: Notes,
     /// The last deletion failed, but might be in the file. If the process ended now, it could take effect.
     is_uncertain: bool,
 }
 
 impl Files {
-    pub const fn new(store: SegmentStore) -> Self {
+    pub fn new(store: SegmentStore) -> Self {
         Self {
             store,
+            notes: Notes::default(),
             is_uncertain: false,
         }
     }
@@ -484,8 +614,9 @@ impl Shared {
         if !target.can_be_stored() {
             return Err(EngineError::InvalidDeletion);
         }
+        self.check_no_output(target.metric())?;
         let target = Arc::new(target);
-        let deletion = |first_log, first_segment| Deletion {
+        let deletion = |first_log, first_segment, values| Deletion {
             id: 0,
             first_log,
             first_segment,
@@ -493,6 +624,8 @@ impl Shared {
             start,
             end,
             target: Arc::clone(&target),
+            values,
+            of_values: Vec::new(),
         };
 
         // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
@@ -501,14 +634,21 @@ impl Shared {
         self.signals.wait_for_progress(|_| !is_crowded());
         let mut log = self.lock_log();
         self.signals.wait_for_progress(|_| !is_crowded());
-        // Nobody else adds one while the log is locked.
-        if is_crowded() || !self.deletions().has_room_for(&deletion(0, 0)) {
+        // Nobody else adds one while the log is locked, and neither a rollup nor values.
+        let values = self.values_of(&target, start, end);
+        let has_room = || {
+            let deletion = deletion(0, 0, values.to_stored());
+            self.deletions().has_room_for(&deletion)
+        };
+        if is_crowded() || !has_room() {
             return Err(EngineError::DeletionLimit);
         }
 
         // Everything that was written so far is now in an older log, or in a segment that was started already.
-        self.start_log_for_deletion(&mut log)?;
+        self.start_empty_log(&mut log)?;
         let mut files = self.settled_files()?;
+        // Nothing can expire anymore that is needed to calculate some values again.
+        values.check_frozen(files.store.rollups())?;
         let current = self.deletions();
         if !files
             .store
@@ -520,8 +660,8 @@ impl Shared {
             self.with_reserve(|| Ok(files.store.require(RequiredFiles::DELETIONS)?))?;
             self.reach(Stage::DeletionsRequired)?;
         }
-        let deletion = deletion(log.number, files.store.next_segment());
-        let deletions = Arc::new(current.with(deletion));
+        let deletion = deletion(log.number, files.store.next_segment(), values.to_stored());
+        let deletions = Arc::new(current.with(deletion)?);
         files.is_uncertain = true;
         let stored = self
             .store_deletions(&deletions)
@@ -538,15 +678,30 @@ impl Shared {
         self.metrics.deletions.increment();
         info!(%target, start, end, "deleted points");
         self.signals.request();
+        self.rollup_signals.request();
+        Ok(())
+    }
+
+    /// Notes that the values of a rollup were calculated again for a deletion. They must be durable already.
+    pub fn finish_recalculation(
+        &self,
+        files: &mut Files,
+        id: u64,
+        rollup: &str,
+    ) -> Result<(), EngineError> {
+        let deletions = Arc::new(self.deletions().recalculated(id, rollup)?);
+        // It doesn't matter if a restart does it again.
+        self.store_deletions(&deletions)?;
+        files.is_uncertain = false;
+        self.write_memory().set_deletions(deletions);
         Ok(())
     }
 
     /// Makes sure that the active log has no writes yet, so that its number tells older ones from newer ones.
-    fn start_log_for_deletion(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+    pub fn start_empty_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let path = logs::path(&self.directory, log.number);
         // The log can have writes that memory lacks, if it was replayed or if undoing a failed write failed.
-        let is_unused = self.read_memory().active().is_empty()
-            && fs::metadata(path).map_err(WalError::from)?.len() == 0;
+        let is_unused = self.read_memory().active().is_empty() && !Wal::has_frames(path)?;
         if is_unused {
             return Ok(());
         }

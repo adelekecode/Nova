@@ -2,14 +2,15 @@
 
 use std::fmt::Write;
 
-use nova_protocol::{estimated_bytes, write_value};
-use nova_query::SeriesResult;
-use nova_types::Point;
+use nova_protocol::{MAX_INCOMPLETE, estimated_bytes, write_value};
+use nova_query::{Incomplete, SeriesResult};
+use nova_types::{Point, SeriesKey};
 
 use crate::commands::Refusal;
 
-/// Writes the result of a query.
-pub fn write_result(series: &[SeriesResult]) -> String {
+/// Writes the result of a query. If points can't be read, `incomplete` lists at most [`MAX_INCOMPLETE`] of the times
+/// in which they are missing.
+pub fn write_result(series: &[SeriesResult], incomplete: &[Incomplete]) -> String {
     // JSON adds about a dozen bytes to each point.
     let points: usize = series.iter().map(|series| series.points.len()).sum();
     let mut text = String::with_capacity(estimated_bytes(series) + 12 * points);
@@ -18,18 +19,8 @@ pub fn write_result(series: &[SeriesResult]) -> String {
         if index > 0 {
             text.push(',');
         }
-        text.push_str(r#"{"metric":"#);
-        write_text(&mut text, key.metric.as_str());
-        text.push_str(r#","labels":{"#);
-        for (index, (name, value)) in key.labels.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
-            }
-            write_text(&mut text, name);
-            text.push(':');
-            write_text(&mut text, value);
-        }
-        text.push_str(r#"},"points":["#);
+        write_key(&mut text, key);
+        text.push_str(r#","points":["#);
         for (index, Point { timestamp, value }) in points.iter().enumerate() {
             if index > 0 {
                 text.push(',');
@@ -45,8 +36,54 @@ pub fn write_result(series: &[SeriesResult]) -> String {
         }
         text.push_str("]}");
     }
-    text.push_str("]}\n");
+    text.push(']');
+    if !incomplete.is_empty() {
+        text.push_str(r#","incomplete":["#);
+        let listed = &incomplete[..incomplete.len().min(MAX_INCOMPLETE)];
+        for (
+            index,
+            Incomplete {
+                series,
+                range,
+                points,
+            },
+        ) in listed.iter().enumerate()
+        {
+            if index > 0 {
+                text.push(',');
+            }
+            write_key(&mut text, series);
+            let _ = write!(
+                text,
+                r#","start":{},"end":{},"points":"#,
+                range.start(),
+                range.end()
+            );
+            let _ = match points {
+                Some(points) => write!(text, "{points}}}"),
+                None => write!(text, "null}}"),
+            };
+        }
+        text.push(']');
+    }
+    text.push_str("}\n");
     text
+}
+
+/// Writes the start of an object with a series' metric and labels.
+fn write_key(text: &mut String, key: &SeriesKey) {
+    text.push_str(r#"{"metric":"#);
+    write_text(text, key.metric.as_str());
+    text.push_str(r#","labels":{"#);
+    for (index, (name, value)) in key.labels.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        write_text(text, name);
+        text.push(':');
+        write_text(text, value);
+    }
+    text.push('}');
 }
 
 /// Writes how many points were stored.
@@ -87,7 +124,8 @@ fn write_text(output: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use nova_query::SeriesResult;
+    use nova_protocol::MAX_INCOMPLETE;
+    use nova_query::{Incomplete, SeriesResult, TimeRange};
     use nova_types::Point;
 
     use super::{write_error, write_result};
@@ -109,7 +147,7 @@ mod tests {
         let points = values.iter().map(|&value| Point::new(i64::MIN, value));
         let key = r#"cpu{a="x\"\\ü"}"#.parse().unwrap();
         let points = points.collect();
-        let text = write_result(&[SeriesResult { key, points }]);
+        let text = write_result(&[SeriesResult { key, points }], &[]);
         let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
         let series = &answer["series"][0];
         assert_eq!(series["metric"], "cpu");
@@ -124,14 +162,35 @@ mod tests {
             };
             assert!(found.to_bits() == value.to_bits() || (found.is_nan() && value.is_nan()));
         }
-        assert_eq!(write_result(&[]), "{\"series\":[]}\n");
+        assert_eq!(write_result(&[], &[]), "{\"series\":[]}\n");
         let series = [SeriesResult {
             key: r#"cpu{host="a"}"#.parse().unwrap(),
             points: vec![Point::new(-5, 1.5), Point::new(7, f64::NAN)],
         }];
         assert_eq!(
-            write_result(&series),
+            write_result(&series, &[]),
             "{\"series\":[{\"metric\":\"cpu\",\"labels\":{\"host\":\"a\"},\"points\":[[-5,1.5],[7,\"NaN\"]]}]}\n"
+        );
+    }
+
+    #[test]
+    fn missing_points_are_listed_next_to_the_series() {
+        let missing = |points| Incomplete {
+            series: r#"cpu{host="a"}"#.parse().unwrap(),
+            range: TimeRange::new(-1, 5).unwrap(),
+            points,
+        };
+        let all = vec![missing(Some(3)); MAX_INCOMPLETE + 1];
+        let text = write_result(&[], &[missing(None), missing(Some(3))]);
+        assert_eq!(
+            text,
+            "{\"series\":[],\"incomplete\":[{\"metric\":\"cpu\",\"labels\":{\"host\":\"a\"},\"start\":-1,\"end\":5,\
+             \"points\":null},{\"metric\":\"cpu\",\"labels\":{\"host\":\"a\"},\"start\":-1,\"end\":5,\"points\":3}]}\n"
+        );
+        let answer: serde_json::Value = serde_json::from_str(&write_result(&[], &all)).unwrap();
+        assert_eq!(
+            answer["incomplete"].as_array().unwrap().len(),
+            MAX_INCOMPLETE
         );
     }
 

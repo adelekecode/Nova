@@ -79,6 +79,8 @@
   --color-*: initial;
   --color-transparent: transparent;
   --color-current: currentColor;
+  /* For text and glass on the few dark panels that look the same in both themes. */
+  --color-white: #fff;
   --color-ground: var(--ground);
   --color-surface: var(--surface);
   --color-sunken: var(--sunken);
@@ -136,6 +138,28 @@
 .breathing { animation: pulse 1.6s ease-in-out infinite; }
 dialog::backdrop { background: rgb(8 10 21 / 55%); }
 dialog[open] { animation: arrive 160ms ease-out; }
+
+/* The faint NOVA behind the footer: letters with real depth that sway and ripple. */
+.footer-mark { --mark-side: #6f7dff; --mark-deep: #11142b; perspective: 1100px; }
+[data-theme="light"] .footer-mark, :root:not([data-theme="dark"]) .footer-mark { --mark-deep: #4a3f8f; }
+[data-theme="dark"] .footer-mark { --mark-deep: #0a0c1c; }
+.footer-mark-tilt {
+  transform-style: preserve-3d;
+  transform: rotateX(18deg);
+}
+.footer-mark-sway { transform-style: preserve-3d; animation: footer-sway 18s ease-in-out infinite alternate; }
+.footer-mark-letter { position: relative; display: inline-block; transform-style: preserve-3d; animation: footer-wave 6s ease-in-out infinite; }
+.footer-mark-face {
+  position: relative; display: block;
+  background-image: linear-gradient(112deg, transparent 38%, rgb(255 255 255 / 0.55) 50%, transparent 62%), linear-gradient(100deg, #6f7dff, #e0609b 60%, #ffa24d);
+  background-size: 300% 100%, 400% 100%;
+  background-position: 160% 0, var(--x) 0;
+  background-clip: text; -webkit-background-clip: text; color: transparent;
+  animation: footer-sheen 9s ease-in-out infinite;
+}
+@keyframes footer-sway { from { transform: rotateY(-11deg); } to { transform: rotateY(11deg); } }
+@keyframes footer-wave { 0%, 100% { transform: translateZ(0) translateY(0); } 50% { transform: translateZ(60px) translateY(-5%); } }
+@keyframes footer-sheen { 0%, 35% { background-position: 160% 0, var(--x) 0; } 75%, 100% { background-position: -60% 0, var(--x) 0; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }

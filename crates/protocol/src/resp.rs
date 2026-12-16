@@ -88,7 +88,9 @@ pub fn read_request(input: &[u8], max_bytes: usize) -> Result<Start<'_>, Malform
     }
     // Every argument takes at least the six bytes of an empty one.
     reader.require(count.saturating_mul(6), max_bytes)?;
-    let mut arguments = Vec::new();
+    // Room for those whose bytes can be there already, so that an unfinished request reserves no more than it sent.
+    let present = (reader.input.len() - reader.position) / 6;
+    let mut arguments = Vec::with_capacity(count.min(present));
     for remaining in (0..count).rev() {
         let Some(length) = reader.header(b'$')? else {
             return reader.incomplete((remaining + 1) * 6, max_bytes);
@@ -197,6 +199,8 @@ pub enum Reply {
     Array(Vec<Reply>),
     /// Names with values. Version 2 has no maps, so it gets an array of both in turns.
     Map(Vec<(Reply, Reply)>),
+    /// A reply that a [`Writer`] wrote, in the version that it is sent in.
+    Written(Vec<u8>),
 }
 
 impl Reply {
@@ -211,7 +215,7 @@ impl Reply {
         match (self, version) {
             (Self::Simple(text), _) => push_line(output, '+', text),
             (Self::Error(text), _) => push_line(output, '-', text),
-            (Self::Integer(number), _) => push_number(output, b':', number),
+            (Self::Integer(number), _) => push_number(output, b':', *number),
             (Self::Bulk(text), _) => push_bytes(output, text.as_bytes()),
             (Self::Bytes(bytes), _) => push_bytes(output, bytes),
             (Self::Null, Version::Two) => output.extend_from_slice(b"$-1\r\n"),
@@ -235,7 +239,71 @@ impl Reply {
                     value.write(version, output);
                 }
             }
+            (Self::Written(bytes), _) => output.extend_from_slice(bytes),
         }
+    }
+}
+
+/// Writes a reply part by part, as [`Reply::write`] would write it, without a [`Reply`] for each part. Long answers
+/// take much less work and memory so.
+pub struct Writer {
+    output: Vec<u8>,
+    version: Version,
+}
+
+impl Writer {
+    /// Starts a reply of about `capacity` bytes.
+    #[must_use]
+    pub fn new(version: Version, capacity: usize) -> Self {
+        Self {
+            output: Vec::with_capacity(capacity),
+            version,
+        }
+    }
+
+    /// The version that the reply is written in.
+    #[must_use]
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Starts an array of `items`, which are written next.
+    pub fn array(&mut self, items: usize) {
+        push_number(&mut self.output, b'*', items);
+    }
+
+    /// Starts a map of `entries`, whose names and values are written next, in turns.
+    pub fn map(&mut self, entries: usize) {
+        match self.version {
+            Version::Two => push_number(&mut self.output, b'*', entries * 2),
+            Version::Three => push_number(&mut self.output, b'%', entries),
+        }
+    }
+
+    /// Writes any text, as [`Reply::Bulk`].
+    pub fn bulk(&mut self, text: &str) {
+        push_bytes(&mut self.output, text.as_bytes());
+    }
+
+    /// Writes a whole number, as [`Reply::Integer`].
+    pub fn integer(&mut self, number: i64) {
+        push_number(&mut self.output, b':', number);
+    }
+
+    /// Writes a value, as [`Reply::Double`].
+    pub fn double(&mut self, value: f64) {
+        Reply::Double(value).write(self.version, &mut self.output);
+    }
+
+    /// Writes a reply that was made as a whole.
+    pub fn reply(&mut self, reply: &Reply) {
+        reply.write(self.version, &mut self.output);
+    }
+
+    /// Returns the written reply.
+    #[must_use]
+    pub fn finish(self) -> Reply {
+        Reply::Written(self.output)
     }
 }
 
@@ -257,21 +325,88 @@ fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Adds a line with a whole number. Numbers have no line breaks, so they are written as they are, without a
 /// string of their own.
-fn push_number(output: &mut Vec<u8>, kind: u8, number: impl std::fmt::Display) {
+fn push_number(output: &mut Vec<u8>, kind: u8, number: impl itoa::Integer) {
     output.push(kind);
-    // Writing to a list of bytes never fails.
-    let _ = write!(output, "{number}\r\n");
+    output.extend_from_slice(itoa::Buffer::new().format(number).as_bytes());
+    output.extend_from_slice(b"\r\n");
 }
 
 /// Adds a line with a value, with as few digits as are needed to read it back.
 fn push_double(output: &mut Vec<u8>, kind: u8, value: f64) {
+    output.push(kind);
     if value.is_nan() {
-        push_number(output, kind, "nan");
+        output.extend_from_slice(b"nan");
     } else if value.is_infinite() {
-        push_number(output, kind, if value > 0.0 { "inf" } else { "-inf" });
+        output.extend_from_slice(if value > 0.0 { b"inf" } else { b"-inf" });
     } else {
-        push_number(output, kind, value);
+        let mut buffer = ryu::Buffer::new();
+        let written = buffer.format_finite(value);
+        if significant_digits(written) < 16 {
+            push_decimal(output, written);
+        } else {
+            // Two numbers of 16 or 17 digits can be equally close to the value. Rust takes the larger one and Ryū the
+            // even one, so these are written as Rust writes them. Shorter ones can't be: their next neighbor is
+            // further from the value than the next value is.
+            let _ = write!(output, "{value}");
+        }
     }
+    output.extend_from_slice(b"\r\n");
+}
+
+/// Counts the digits of a written number from the first that isn't zero to the last that isn't.
+fn significant_digits(written: &str) -> usize {
+    let mantissa = written.split(['e', 'E']).next().unwrap_or(written);
+    let digits = mantissa
+        .trim_start_matches(['-', '0', '.'])
+        .trim_end_matches(['0', '.']);
+    digits.bytes().filter(u8::is_ascii_digit).count()
+}
+
+/// Adds a value that is written with as few digits as are needed, such as `1.5`, `1e300` or `-2.5e-7`, without an
+/// exponent, as Rust writes it with `{}`: `1.5`, `1` followed by 300 zeros, or `-0.00000025`.
+fn push_decimal(output: &mut Vec<u8>, written: &str) {
+    let (sign, unsigned) = written
+        .strip_prefix('-')
+        .map_or(("", written), |unsigned| ("-", unsigned));
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent: isize = exponent.parse().unwrap_or(0);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if exponent == 0 && !fraction.is_empty() && !fraction.ends_with('0') {
+        // Most values, such as 12.25, are written the same either way.
+        output.extend_from_slice(written.as_bytes());
+        return;
+    }
+    // The digits without the point, and how many of them are before it.
+    let digits = whole.bytes().chain(fraction.bytes());
+    let leading = digits.clone().take_while(|&digit| digit == b'0').count();
+    let digits: Vec<u8> = digits.skip(leading).collect();
+    let point = whole.len().cast_signed() + exponent - leading.cast_signed();
+    let digits = without_last_zeros(&digits);
+    output.extend_from_slice(sign.as_bytes());
+    if digits.is_empty() {
+        output.push(b'0');
+    } else if point <= 0 {
+        output.extend_from_slice(b"0.");
+        output.extend(std::iter::repeat_n(b'0', point.unsigned_abs()));
+        output.extend_from_slice(digits);
+    } else if point.unsigned_abs() >= digits.len() {
+        output.extend_from_slice(digits);
+        output.extend(std::iter::repeat_n(
+            b'0',
+            point.unsigned_abs() - digits.len(),
+        ));
+    } else {
+        let (before, after) = digits.split_at(point.unsigned_abs());
+        output.extend_from_slice(before);
+        output.push(b'.');
+        output.extend_from_slice(after);
+    }
+}
+
+/// Leaves out the zeros at the end of digits.
+fn without_last_zeros(digits: &[u8]) -> &[u8] {
+    let end = digits.iter().rposition(|&digit| digit != b'0');
+    &digits[..end.map_or(0, |last| last + 1)]
 }
 
 #[cfg(test)]
@@ -455,7 +590,62 @@ mod tests {
         assert!(looks < 30, "{looks}");
     }
 
+    /// Values are written as Rust writes them with `{}`, however small, large or odd they are.
+    #[test]
+    fn values_are_written_as_rust_writes_them() {
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            0.1 + 0.2,
+            12.25,
+            1e15,
+            1e16,
+            1e17,
+            1.5e300,
+            1e-5,
+            1e-7,
+            2.5e-7,
+            -5e-324,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            9_007_199_254_740_993.0,
+            123_456.789,
+        ];
+        for value in values {
+            assert_eq!(
+                written(&Reply::Double(value), Version::Two),
+                format!("+{value}\r\n")
+            );
+        }
+        for number in [0, -1, i64::MIN, i64::MAX] {
+            assert_eq!(
+                written(&Reply::Integer(number), Version::Two),
+                format!(":{number}\r\n")
+            );
+        }
+    }
+
     proptest! {
+        #[test]
+        fn any_value_is_written_as_rust_writes_it(
+            bits in any::<u64>(),
+            hundredths in any::<i32>(),
+            // Values of 16 or 17 digits with few bits after the point, which are often halfway between two numbers.
+            (whole, shift) in (1_u64 << 50..1 << 53, 1..12_i32),
+        ) {
+            #[allow(clippy::cast_precision_loss)]
+            let halfway = whole as f64 / 2_f64.powi(shift);
+            for value in [f64::from_bits(bits), f64::from(hundredths) / 100.0, halfway] {
+                if value.is_finite() {
+                    prop_assert_eq!(written(&Reply::Double(value), Version::Three), format!(",{value}\r\n"));
+                }
+            }
+        }
+
         /// Requests are read however they are cut, and never take bytes of the next one.
         #[test]
         fn requests_round_trip(
