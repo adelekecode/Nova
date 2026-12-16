@@ -390,7 +390,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "FAILOVER_ON",
             "WITNESS",
             "NOT_REPLICA",
-            "DIVERGED",
+            "CHANGES_LOST",
             "COPY_INCOMPLETE",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",

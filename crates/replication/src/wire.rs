@@ -145,6 +145,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Fails unless everything was read.
+    /// Whether every field was read.
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn finish(&self) -> Result<(), Damaged> {
         if self.0.is_empty() {
             Ok(())

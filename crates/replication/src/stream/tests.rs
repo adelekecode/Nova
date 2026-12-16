@@ -17,23 +17,27 @@ fn file(path: &str) -> CopiedFile {
 }
 
 fn every_kind() -> Vec<Message> {
-    let join = |last| {
+    let join = |last, wants_copy| {
         Message::Join(JoinRequest {
             server: ServerId::from_bytes([3; 16]),
             name: "replica-1".to_owned(),
             stream: StreamId::from_bytes([4; 16]),
             last,
             newest_record: 2,
+            wants_copy,
         })
     };
     vec![
-        join(None),
-        join(Some(LastChange {
-            term: 2,
-            term_id: TermId::from_bytes([2; 16]),
-            position: Position::new(49_000),
-            checksum: 17,
-        })),
+        join(None, false),
+        join(
+            Some(LastChange {
+                term: 2,
+                term_id: TermId::from_bytes([2; 16]),
+                position: Position::new(49_000),
+                checksum: 17,
+            }),
+            true,
+        ),
         Message::Confirm(Position::new(12)),
         Message::Have(vec![file("segments/1.seg"), file("RULES")]),
         Message::TakeOver,

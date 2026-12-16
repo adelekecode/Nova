@@ -40,6 +40,9 @@ pub struct JoinRequest {
     pub last: Option<LastChange>,
     /// The highest kind of record in a log that it understands.
     pub newest_record: u8,
+    /// It asks for a new copy whatever it has, since its own changes split from the primary's and were set aside.
+    /// Sent only when set, so that an older primary reads every other `JOIN`.
+    pub wants_copy: bool,
 }
 
 /// `STATE`: what the primary sends every second, also while nothing is written.
@@ -229,6 +232,9 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
                     .position(last.position)
                     .u32(last.checksum),
             };
+            if join.wants_copy {
+                out.u8(1);
+            }
         }
         Message::Confirm(position) | Message::Last(position) => {
             out.position(*position);
@@ -361,12 +367,14 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
             } else {
                 None
             };
+            let wants_copy = !input.is_empty() && input.flag()?;
             Message::Join(JoinRequest {
                 server,
                 name,
                 stream,
                 last,
                 newest_record,
+                wants_copy,
             })
         }
         2 => Message::Confirm(input.position()?),

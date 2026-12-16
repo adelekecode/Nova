@@ -7,6 +7,7 @@
 //! ones arrive while the disk is busy. A third task sends what it confirms. They talk through channels, and nothing
 //! that a client writes waits for any of them.
 
+pub mod aside;
 mod copy;
 mod failover;
 mod frames;
@@ -98,6 +99,7 @@ pub struct Prepared {
     max_lag_ms: Option<u64>,
     failover: Option<failover::Plan>,
     connect: Connect,
+    wants_copy: bool,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
@@ -190,6 +192,7 @@ pub fn prepare(
     } else if state.role != Role::Witness {
         nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
     }
+    let wants_copy = rejoin::wants_copy(directory, state.role)?;
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = if state.role == Role::Replica {
         Some(client_options(&state.address, settings)?)
@@ -202,6 +205,7 @@ pub fn prepare(
     };
     Ok(Some(Prepared {
         connect,
+        wants_copy,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory)),
@@ -430,6 +434,8 @@ pub struct Hub {
     voting: Option<failover::Voting>,
     /// How to follow another primary, for `REPLICA OF`.
     connect: Connect,
+    /// Set once this replica's own changes were set aside, until it has a new copy.
+    wants_copy: AtomicBool,
 }
 
 impl Hub {
@@ -445,6 +451,7 @@ impl Hub {
             max_lag_ms,
             failover,
             connect,
+            wants_copy,
         } = prepared;
         let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
@@ -471,6 +478,7 @@ impl Hub {
             promotion_requests: Mutex::new(Some(promotion_requests)),
             voting: failover.map(failover::Voting::new),
             connect,
+            wants_copy: AtomicBool::new(wants_copy),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -644,6 +652,15 @@ impl Hub {
     #[must_use]
     pub fn has_copy(&self) -> bool {
         *self.copy_ready.borrow()
+    }
+
+    /// Returns whether this replica lacks data that it can follow from: it has none yet, waits for a copy to be put in
+    /// place, or set its own changes aside and waits for a new copy. Such a replica can't be promoted or stand.
+    #[must_use]
+    pub fn lacks_data(&self) -> bool {
+        self.lock_state().stream.is_none()
+            || self.has_copy()
+            || self.wants_copy.load(Ordering::Relaxed)
     }
 
     /// Waits until a copy from the primary waits to be put in place.
@@ -840,6 +857,7 @@ impl Hub {
             stream,
             last,
             newest_record: NEWEST_RECORD,
+            wants_copy: self.wants_copy.load(Ordering::Relaxed),
         })
     }
 

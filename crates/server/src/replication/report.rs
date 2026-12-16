@@ -138,7 +138,7 @@ impl Hub {
         if self.role() != Role::Replica {
             return Ok(());
         }
-        if self.lock_state().stream.is_none() || self.has_copy() {
+        if self.lacks_data() {
             return Err("waiting for the data of the primary");
         }
         let Some(max) = self.max_lag_ms else {

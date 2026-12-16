@@ -428,3 +428,42 @@ fn a_damaged_command_from_a_primary_is_refused() {
     assert_eq!(error.code(), "CORRUPT");
     assert_eq!(replica.replication_position(), Some(0));
 }
+
+#[test]
+fn a_change_is_described_as_the_commands_that_make_it_again() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let week = Retention::from_millis(7 * 24 * 60 * 60 * 1000);
+    engine
+        .write(key("cpu{host=\"a\"}"), &Point::new(5, 1.5))
+        .unwrap();
+    engine.delete_series(key("cpu"), 2, 3).unwrap();
+    engine
+        .delete_series(key("mem"), i64::MIN, i64::MAX)
+        .unwrap();
+    engine
+        .delete_matching(selector("cpu{host=~\"a.*\"}"), i64::MIN, i64::MAX)
+        .unwrap();
+    engine.set_retention(selector("mem"), week).unwrap();
+    assert!(engine.remove_retention(selector("mem")).unwrap());
+
+    let lines: Vec<_> = changes_after(&engine, 0)
+        .iter()
+        .flat_map(|change| super::describe_change(change).unwrap())
+        .collect();
+    let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "WRITE cpu{host=\"a\"} 5 1.5",
+            "DELETE cpu 2 3",
+            "DELETE mem ALL",
+            "DELETE MATCHING cpu{host=~\"a.*\"} ALL",
+            &format!("RETENTION SET mem {week}"),
+            "RETENTION REMOVE mem",
+        ]
+    );
+    assert_eq!(lines[0].timestamp, Some(5));
+    assert!(lines[1..].iter().all(|line| line.timestamp.is_none()));
+    assert!(super::describe_change(b"not a change").is_err());
+}

@@ -128,13 +128,13 @@ pub fn install(
         .and_then(|name| name.to_str())
         .unwrap_or(nova_replication::STATE_FILE_NAME);
     // What a voter stored has to outlive the data: a voter that forgot its vote could vote twice in a term. Changes that
-    // only an old primary had stay too.
+    // only an old primary had stay too. The file that asks for this copy goes with the old data.
     let keep = [
         state_name,
         COPIED_NAME,
         nova_replication::failover::VOTES_FILE_NAME,
         super::failover::OFF_FILE_NAME,
-        super::rejoin::REPLACED_DIRECTORY,
+        super::aside::REPLACED_DIRECTORY,
     ];
     let Some(about) = About::read(&incoming.join(ABOUT_NAME))? else {
         if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {

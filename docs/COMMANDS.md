@@ -374,14 +374,32 @@ commands need the right `admin`.
 
 `REPLICA OF <address>` makes a replica follow another primary, and makes an old primary a replica of the new one, also
 one that still accepts writes because it never heard of the promotion. First it asks the other server whether it has
-every change of this one, and changes nothing unless it does:
+every change of this one. An old primary stops accepting writes before it asks, and accepts them again if the answer is
+an error.
 
-- **If it does,** the answer is `OK`, and this server follows it from where it is, also after a restart. An old
-  primary stops accepting writes before it asks, and accepts them again if the answer is no.
+- **If it does,** the answer is `OK`, and this server follows it from where it is, also after a restart.
 - **If this server has changes that the other one lacks,** such as the last writes of an old primary that weren't
-  copied before a forced promotion, the answer is `DIVERGED`, with how many there are. Keep the data directory if they
-  matter, and start a new replica with an empty one.
+  copied before a forced promotion, it writes them to a file of their own in the directory `replaced` of its data
+  directory, such as `replaced/3-20261216T104500Z.changes`, and gets a new copy of the other server's data. The answer
+  is `OK`, then how many changes and points there are, over which time, and the name of the file. The log says the
+  same. Until the copy is in place, which needs a restart as for any replica, this server can't be promoted.
+- **If its logs don't have all of those changes anymore,** they can't be set aside, and the answer is `CHANGES_LOST`.
+  Nothing changed. Keep the data directory if they matter, and start a new replica with an empty one.
 - **If the other server doesn't answer or refuses,** the answer is `PRIMARY_UNREACHABLE`.
+
+`nova-server changes <file>` prints what such a file has as commands, such as `WRITE` and `DELETE`, one change after
+another. Nothing is sent: somebody may have written a newer value since, so you decide which to send again to the
+primary. It needs no setting, and the file stays as it is:
+
+```
+$ nova-server changes /var/lib/nova/replaced/3-20261216T104500Z.changes
+# The changes after position 48210 that only this server had, as commands. ...
+# change 48211
+WRITE cpu{host="a"} 1797417900000 0.42
+# change 48212
+DELETE cpu{host="b"} 1797417000000 1797417900000
+# 2 changes with 1 point from 2026-12-16 10:45:00 UTC to 2026-12-16 10:45:00 UTC
+```
 
 With failover on, a primary can't follow another server, since the voters choose the primary; a server that the voters
 replaced can. It needs the right `admin`.
@@ -509,8 +527,8 @@ identifier that a client can match on without parsing the human-readable message
 | `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary. A primary that hands over to a replica answers the same |
 | `REPLACED` | A replica [took over](#promoting-a-replica) from this server, which accepts no writes. The message names it |
 | `NOT_REPLICA` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to one that can't follow another now |
-| `DIVERGED` | `REPLICA OF`: this server has changes that the other one lacks. The message says how many. Nothing changed |
-| `REPLICA_OF_FAILED` | `REPLICA OF` couldn't store the new role. The message says why |
+| `CHANGES_LOST` | `REPLICA OF`: this server has changes that the other one lacks, and its logs don't have all of them anymore, so they can't be set aside. Nothing changed |
+| `REPLICA_OF_FAILED` | `REPLICA OF` couldn't set changes aside or store the new role. The message says why |
 | `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
 | `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |

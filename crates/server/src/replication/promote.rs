@@ -122,9 +122,9 @@ impl Hub {
                 Ok(Reply::ok())
             }
             ReplicaCommand::Of(address) => {
-                let message = self.follow_other(&address).await?;
+                let (message, set_aside) = self.follow_other(&address).await?;
                 info!(message, "REPLICA OF");
-                Ok(Reply::ok())
+                Ok(set_aside.map_or_else(Reply::ok, |text| Reply::Simple(format!("OK {text}"))))
             }
         }
     }
@@ -146,7 +146,7 @@ impl Hub {
                     ))
                 };
             }
-            Role::Replica if self.lock_state().stream.is_none() || self.has_copy() => {
+            Role::Replica if self.lacks_data() => {
                 return Err(copy_incomplete());
             }
             Role::Replica | Role::HandingOver | Role::Replaced => {}
@@ -209,7 +209,7 @@ impl Hub {
                 ));
             }
         }
-        if self.lock_state().stream.is_none() || self.has_copy() {
+        if self.lacks_data() {
             return Err(copy_incomplete());
         }
         if through_voters && force {
