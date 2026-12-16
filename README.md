@@ -22,11 +22,11 @@ answers questions about them quickly. It takes what made Redis last: one small s
 predictable speed, and a design that a person can understand. Everything below the commands is built for
 time series.
 
-| **7,800** | **270,000** | **3.3 million** | **0.06 ms** | **3 to 7 bytes** |
+| **9 of 9** | **6 of 9** | **519,000** | **0.06 ms** | **3 to 7 bytes** |
 | :---: | :---: | :---: | :---: | :---: |
-| writes per second, each on disk before it is confirmed | points per second in batches, just as safe | points per second if a second of data may be lost | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
+| cases in which Nova writes faster than Redis, if a second may be lost | cases in which it does, if nothing may be lost | points per second in batches on a shared Linux machine, 1.86 times Redis's | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
 
-<div align="center"><sub>Measured on a laptop, until a server replaces these. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
+<div align="center"><sub>Writes: Nova and Redis 8.12.2 on the same GitHub machine. Reads and storage: a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
 
 > [!WARNING]
 > Nova is pre-alpha software and has no release yet. File formats and commands will change. Don't use it
@@ -101,6 +101,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
 | **Prometheus** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
+| **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
@@ -118,13 +119,40 @@ The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned
 
 ## How fast is it?
 
-**These are results from a laptop, and a server will replace them.** It is an Apple M4 with 16 GB of memory, with
-clients and server on the same machine. Nova is made for Linux servers, whose disks can be much faster or slower. A
-[comparison with other databases](benchmarks/comparison/README.md) on such a server is prepared and hasn't run yet.
+### Against Redis
 
-Every result can be repeated with the tools in this repository.
+Nova and Redis 8.12.2 with its time series, on the same shared GitHub machine, with the same load and the same promise
+about a loss of power. Clients send `TS.ADD`, which both understand, to 100,000 series, and some send several writes
+before they wait for the answers. The figures are Nova's writes per second as a share of Redis's:
 
-### Writing
+| Clients | Writes sent together | A second may be lost | Nothing may be lost |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | **1.15×** | 0.89× |
+| 50 | 1 | **1.54×** | **1.22×** |
+| 500 | 1 | **1.48×** | **1.71×** |
+| 1 | 16 | **1.26×** | 0.91× |
+| 50 | 16 | **1.63×** | **1.45×** |
+| 500 | 16 | **1.81×** | **1.61×** |
+| 1 | 100 | **1.48×** | 0.79× |
+| 50 | 100 | **1.86×** | **1.77×** |
+| 500 | 100 | **1.38×** | **1.48×** |
+
+If a second may be lost, Nova writes faster in every case, at up to 519,000 points per second. If nothing may be lost,
+a single client waits for the disk with every write in both databases, and Redis is a little ahead. With more clients,
+Nova saves the writes that arrive together at once, and is up to 1.77 times as fast. In batches, Nova also takes less
+processor time for each point than Redis.
+
+This ran once on a shared machine, so the ratios matter more than the exact figures. Every figure, the setup, and the
+raw results are in the [full report](benchmarks/results/2026-12-16-redis-comparison/README.md). The
+[comparison with other databases](benchmarks/comparison/README.md) on a dedicated Linux server comes next.
+
+### On a laptop
+
+The rest are results from an Apple M4 with 16 GB of memory, from 13 December, with clients and server on the same
+machine. Nova has become faster since, and these will be measured again on a server. Every result can be repeated with
+the tools in this repository.
+
+#### Writing
 
 By default, a write is confirmed before it is on disk, as Redis does with its usual settings. If the machine loses
 power, the writes of the last second can be lost; if only Nova ends, none are, and Nova starts again by itself either
@@ -146,7 +174,7 @@ more clients are served without making anyone wait much longer:
 
 Sending 37 points in each request raises `group` to 270,000 points per second.
 
-### Reading
+#### Reading
 
 From 8 million points in 2,000 series, most of them on disk:
 
@@ -158,7 +186,7 @@ From 8 million points in 2,000 series, most of them on disk:
 | Hourly average of 200 series | 800,000 | 22 ms |
 | Hourly average for each region, all data | 8,000,000 | 244 ms |
 
-### Storing
+#### Storing
 
 Compression depends on the data. Steady server metrics take the least space, and prices that jump around the most:
 

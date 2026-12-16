@@ -195,6 +195,10 @@ Nova has not had a release yet.
   `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
   same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every
   arm64 system, whatever its page size.
+- **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
+  is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
+  queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
+  that it doesn't hold up other connections.
 - **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
   startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
   that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or
@@ -245,6 +249,9 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
+  view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
+  the number of the signal. A Linux CI job checks this in a pseudo-terminal.
 - **Losing power could lose confirmed writes in rare cases.** A new database could disappear as a whole, because
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
