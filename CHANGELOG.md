@@ -198,7 +198,8 @@ Nova has not had a release yet.
 
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
-  number rather than by their whole name. On the machine of the comparison, one server took 1.8 million points a
+  number rather than by their whole name. Points that come a little late, as they do when several clients write at
+  once, go straight between the others. On the machine of the comparison, one server took over 2 million points a
   second where it took 1 million. The series take part of the memory that bodies of requests over HTTP have, a
   sixteenth of it.
 - **Points move from memory to disk within 10 seconds**, and not only once a segment is full. A server that gets few
