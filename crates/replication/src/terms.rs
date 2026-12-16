@@ -88,6 +88,33 @@ impl Terms {
         term
     }
 
+    /// Adds the term that the voters of automatic failover chose, with their number, at `start`, and returns it. Fails
+    /// unless the number is higher than the last one, by at most [`MAX_TERM_JUMP`].
+    ///
+    /// # Errors
+    ///
+    /// Says why the number can't follow the last term.
+    pub fn begin_numbered(
+        &mut self,
+        number: u64,
+        id: TermId,
+        start: Position,
+    ) -> Result<Term, &'static str> {
+        let last = self.last();
+        if number <= last.number || number - last.number > MAX_TERM_JUMP {
+            return Err(
+                "the voters chose a term whose number doesn't follow the last term of this server",
+            );
+        }
+        let term = Term {
+            number,
+            id,
+            start: start.max(last.start),
+        };
+        self.0.push(term);
+        Ok(term)
+    }
+
     /// Returns the term with this number and ID, and where the next one begins, if there is one.
     fn find(&self, number: u64, id: TermId) -> Option<(Term, Option<Position>)> {
         let index = self.0.iter().position(|term| term.number == number)?;
@@ -193,6 +220,27 @@ mod tests {
             }),
             newest_record: 1,
         }
+    }
+
+    #[test]
+    fn the_voters_number_may_skip_terms_but_never_go_back() {
+        let mut terms = history();
+        assert!(
+            terms
+                .begin_numbered(2, id(3), Position::new(50_000))
+                .is_err()
+        );
+        assert!(
+            terms
+                .begin_numbered(3 + MAX_TERM_JUMP, id(3), Position::new(50_000))
+                .is_err()
+        );
+        let term = terms
+            .begin_numbered(5, id(3), Position::new(50_000))
+            .unwrap();
+        assert_eq!((term.number, term.start), (5, Position::new(50_000)));
+        assert_eq!(Terms::new(terms.as_slice().to_vec()).unwrap(), terms);
+        assert_eq!(terms.term_of(Position::new(50_001)).number, 5);
     }
 
     #[test]

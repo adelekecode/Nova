@@ -33,13 +33,21 @@ const WAITING_CHANGES: usize = 4;
 
 /// Follows the primary until the server shuts down or this replica is promoted. Connects again after a failure.
 pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    let (Some(options), Some(mut promotions)) = (hub.follow.clone(), hub.take_promotions()) else {
+    if hub.follow_options().is_none() {
+        return;
+    }
+    let Some(mut promotions) = hub.take_promotions() else {
         return;
     };
+    let mut retarget = hub.retarget.subscribe();
     let mut pause = FIRST_PAUSE;
     loop {
+        let Some(options) = hub.follow_options() else {
+            return;
+        };
+        retarget.mark_unchanged();
         let result = tokio::select! {
-            result = follow_once(&hub, &options, &mut promotions) => result,
+            result = follow_once(&hub, &options, &mut promotions, &mut retarget) => result,
             _ = shutdown.changed() => return,
         };
         hub.note_following(|following| following.connected = false);
@@ -60,6 +68,11 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         if hub.role() != Role::Replica {
             return;
         }
+        // The voters chose another primary: it is likely there already.
+        if retarget.has_changed().unwrap_or(false) {
+            pause = FIRST_PAUSE;
+            continue;
+        }
         let paused = sleep(pause);
         tokio::pin!(paused);
         loop {
@@ -76,6 +89,7 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                         promotion.into_answer().send(Err(hub.unreachable()));
                     }
                 }
+                _ = retarget.changed() => break,
                 _ = shutdown.changed() => return,
             }
         }
@@ -85,9 +99,10 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
 
 /// Becomes the primary at once, and answers.
 async fn promote_now(hub: &Arc<Hub>, promotion: Promotion) {
+    let elected = promotion.elected;
     let promoted = {
         let hub = Arc::clone(hub);
-        tokio::task::spawn_blocking(move || hub.become_primary()).await
+        tokio::task::spawn_blocking(move || hub.become_primary(elected)).await
     };
     let result = match promoted {
         Ok(Ok(term)) => Ok(promoted_message(&term)),
@@ -176,11 +191,13 @@ async fn follow_once(
     hub: &Arc<Hub>,
     options: &nova_client::Options,
     promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
 ) -> anyhow::Result<Option<Promotion>> {
-    let (writer, mut messages, mut expected) = match start(hub, options, promotions).await? {
-        Started::Follow(writer, messages, after) => (writer, messages, after),
-        Started::Ended(promotion) => return Ok(promotion),
-    };
+    let (writer, mut messages, mut expected) =
+        match start(hub, options, promotions, retarget).await? {
+            Started::Follow(writer, messages, after) => (writer, messages, after),
+            Started::Ended(promotion) => return Ok(promotion),
+        };
     info!(position = %expected, "following the primary");
     let confirmed = Arc::new(AtomicU64::new(expected.get()));
     let (outgoing, to_send) = mpsc::channel(WAITING_CHANGES);
@@ -210,8 +227,7 @@ async fn follow_once(
             && confirmed.load(Ordering::Relaxed) >= last.get()
         {
             let handover = handover.take().expect("a handover is under way");
-            drop(changes);
-            (&mut storer.0).await??;
+            store_rest(changes, &mut storer).await??;
             return take_over(hub, handover.answer, control, &mut sender).await;
         }
         let until = handover
@@ -223,14 +239,17 @@ async fn follow_once(
             Some(promotion) = promotions.recv() => {
                 if promotion.force {
                     // What arrived is stored first, and nothing after it.
-                    drop(changes);
-                    if let Err(error) = (&mut storer.0).await? {
+                    if let Err(error) = store_rest(changes, &mut storer).await? {
                         warn!(error = format!("{error:#}"), "the last changes of the primary weren't stored");
                     }
                     return Ok(Some(promotion));
                 }
                 ask_to_take_over(promotion, &mut handover, &control).await?;
                 continue;
+            }
+            _ = retarget.changed(), if handover.is_none() => {
+                store_rest(changes, &mut storer).await??;
+                return Ok(None);
             }
             () = sleep_until(until), if handover.is_some() => {
                 give_up(handover.take().expect("a handover is under way"), &control).await?;
@@ -274,6 +293,15 @@ async fn follow_once(
 }
 
 /// How a connection to the primary begins.
+/// Stores what arrived, and nothing after it.
+async fn store_rest(
+    changes: mpsc::Sender<Vec<Vec<u8>>>,
+    storer: &mut Stopping<anyhow::Result<()>>,
+) -> Result<anyhow::Result<()>, tokio::task::JoinError> {
+    drop(changes);
+    (&mut storer.0).await
+}
+
 enum Started {
     /// The changes of the primary follow the given position.
     Follow(Writer, Messages<Reader>, Position),
@@ -287,6 +315,7 @@ async fn start(
     hub: &Arc<Hub>,
     options: &nova_client::Options,
     promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
 ) -> anyhow::Result<Started> {
     let joining = join(hub, options);
     tokio::pin!(joining);
@@ -300,6 +329,7 @@ async fn start(
                 }
                 promotion.into_answer().send(Err(hub.unreachable()));
             }
+            _ = retarget.changed() => return Ok(Started::Ended(None)),
         }
     };
     let (mut messages, copy) = match joined {
@@ -385,7 +415,7 @@ async fn take_over(
 ) -> anyhow::Result<Option<Promotion>> {
     let promoted = {
         let hub = Arc::clone(hub);
-        tokio::task::spawn_blocking(move || hub.become_primary()).await?
+        tokio::task::spawn_blocking(move || hub.become_primary(None)).await?
     };
     let term = match promoted {
         Ok(term) => term,

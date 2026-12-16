@@ -614,6 +614,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             .flatten()
     }
 
+    /// Refuses to confirm a write while this primary holds no lease from the voters of automatic failover.
+    fn lease_refusal(&self) -> Option<Refusal> {
+        self.services.replication.as_ref()?.lease_refusal()
+    }
+
     /// Refuses all but logging in, `VOTE`, and `REPLICA` on a witness, which has no data.
     fn refuse_on_witness(&self, request: &redis::Request) -> Option<Refusal> {
         let hub = self.services.replication.as_ref()?;
@@ -1200,6 +1205,16 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Err(error) => Err(error),
                 };
                 stored.push(result.map_err(Refusal::from));
+            }
+            // A primary confirms writes only while the voters still take it for the primary.
+            if stored.iter().any(Result::is_ok)
+                && let Some(refusal) = self.lease_refusal()
+            {
+                for result in &mut stored {
+                    if result.is_ok() {
+                        *result = Err(refusal.clone());
+                    }
+                }
             }
             let metrics = &self.services.monitor.metrics;
             let count = |code| metrics.count_error(write.kind, code);

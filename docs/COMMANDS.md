@@ -369,6 +369,21 @@ would part ways for good. A replica that is still receiving a copy of the data c
 again, in a new term. Other replicas don't follow the new primary by themselves yet: start them with a new data
 directory and `replica_of` set to it. Both commands need the right `admin`.
 
+### Automatic failover
+
+With the setting [`failover`](OPERATIONS.md#settings) `"on"` and three voters, such as a primary, a replica, and a
+witness, the voters take a replica for the primary when the old one is gone for about 5 seconds, as [RFC
+0026](rfcs/0026-automatic-failover.md) describes:
+
+- The primary accepts writes only while a majority of the voters confirm it, and refuses them with `NO_MAJORITY`
+  otherwise. A primary that is cut off stops within `failover_lease_ms`.
+- The replica that wins becomes the primary in a new term, and the other replicas follow it by themselves. The settings
+  `primary_user`, `primary_password_file`, and `primary_tls` count for every voter on every server with data, since any
+  of them may follow another one.
+- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
+  and the new primary lacks stays in its log.
+- `REPLICA PROMOTE` is refused with `FAILOVER_ON`, since the voters choose the primary.
+
 ## Logging in
 
 If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
@@ -474,6 +489,8 @@ identifier that a client can match on without parsing the human-readable message
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover` |
+| `FAILOVER_ON` | `REPLICA PROMOTE` was sent while [automatic failover](#automatic-failover) chooses the primary |
+| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |

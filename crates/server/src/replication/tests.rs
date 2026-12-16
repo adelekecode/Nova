@@ -628,9 +628,18 @@ fn voter_settings(
     voters: &[SocketAddr],
     own: SocketAddr,
 ) -> ReplicationSettings {
+    voter_settings_in(super::FailoverMode::Observe, base, voters, own)
+}
+
+fn voter_settings_in(
+    mode: super::FailoverMode,
+    base: ReplicationSettings,
+    voters: &[SocketAddr],
+    own: SocketAddr,
+) -> ReplicationSettings {
     let mut settings = base;
     settings.failover = super::FailoverSettings {
-        mode: super::FailoverMode::Observe,
+        mode,
         voters: Some(super::Voters(
             voters.iter().map(ToString::to_string).collect(),
         )),
@@ -645,7 +654,7 @@ fn failover_of(server: &Server) -> super::FailoverReport {
     server.hub.as_ref().unwrap().report().failover.unwrap()
 }
 
-/// A primary, a replica, and a witness, which vote in this order.
+/// A primary, a replica, and a witness or another replica, which vote in this order.
 struct Voters {
     servers: [Server; 3],
     addresses: [SocketAddr; 3],
@@ -653,6 +662,31 @@ struct Voters {
 }
 
 async fn start_voters() -> Voters {
+    start_voters_in(super::FailoverMode::Observe, true).await
+}
+
+/// The settings of the voter at `index`.
+fn voters_settings(
+    mode: super::FailoverMode,
+    with_witness: bool,
+    addresses: &[SocketAddr; 3],
+    index: usize,
+) -> ReplicationSettings {
+    let base = match index {
+        0 => primary_settings(),
+        2 if with_witness => ReplicationSettings::default(),
+        _ => ReplicationSettings {
+            replica_of: Some(addresses[0].to_string()),
+            replica_name: Some(format!("replica {index}")),
+            ..ReplicationSettings::default()
+        },
+    };
+    let mut settings = voter_settings_in(mode, base, addresses, addresses[index]);
+    settings.failover.witness = with_witness && index == 2;
+    settings
+}
+
+async fn start_voters_in(mode: super::FailoverMode, with_witness: bool) -> Voters {
     let listeners = [
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -662,19 +696,9 @@ async fn start_voters() -> Voters {
         .each_ref()
         .map(|listener| listener.local_addr().unwrap());
     let directories = [data_directory(), data_directory(), data_directory()];
-    let replica_of = ReplicationSettings {
-        replica_of: Some(addresses[0].to_string()),
-        ..ReplicationSettings::default()
-    };
-    let bases = [
-        primary_settings(),
-        replica_of,
-        ReplicationSettings::default(),
-    ];
     let mut index = 0;
     let servers = listeners.map(|listener| {
-        let mut settings = voter_settings(bases[index].clone(), &addresses, addresses[index]);
-        settings.failover.witness = index == 2;
+        let settings = voters_settings(mode, with_witness, &addresses, index);
         let directory = directories[index].path();
         index += 1;
         Server::start_on(listener, directory, &settings, EngineOptions::default())
@@ -806,4 +830,150 @@ async fn failover_is_refused_where_it_cannot_work() {
     let refused = ask(server.address, &["VOTE 1 1 2"]).await;
     assert!(refused[0].starts_with("ERR FAILOVER_OFF "), "{refused:?}");
     server.stop().await;
+}
+
+/// Writes once, and returns the answer.
+async fn try_write(address: SocketAddr, series: &str, timestamp: i64) -> String {
+    let request = format!("WRITE {series} {timestamp} 1.5");
+    ask(address, &[&request]).await.remove(0)
+}
+
+/// Waits until a write to `address` is confirmed, and returns how long that took.
+async fn wait_for_write(address: SocketAddr, series: &str, timestamp: i64) -> Duration {
+    let started = Instant::now();
+    loop {
+        let answer = try_write(address, series, timestamp).await;
+        if answer == "OK" {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no write was confirmed: {answer}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_aside() {
+    let mode = super::FailoverMode::On;
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = start_voters_in(mode, true).await;
+    // Writes wait for a lease, then go through.
+    wait_for_write(primary.address, "cpu", 1).await;
+    write(primary.address, "cpu", 2..=3).await;
+    let refused = ask(
+        replica.address,
+        &["REPLICA PROMOTE", "REPLICA PROMOTE FORCE"],
+    )
+    .await;
+    assert!(
+        refused
+            .iter()
+            .all(|answer| answer.starts_with("ERR FAILOVER_ON ")),
+        "{refused:?}"
+    );
+    wait_until("the replica has every write", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+
+    primary.stop().await;
+    let stopped = Instant::now();
+    wait_until("the replica becomes the primary", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    let taken_over = wait_for_write(replica.address, "cpu", 4).await;
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    assert!(
+        stopped.elapsed() < Duration::from_secs(4),
+        "the first write was confirmed after {:?}, {taken_over:?} after the promotion",
+        stopped.elapsed()
+    );
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    wait_until("the witness takes the replica for the primary", || {
+        failover_of(&witness).primary == Some(addresses[1].to_string())
+    })
+    .await;
+
+    // The old primary comes back with its disk, learns of the new term, and refuses writes from then on.
+    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let settings = voters_settings(mode, true, &addresses, 0);
+    let old = Server::start_on(
+        listener,
+        directories[0].path(),
+        &settings,
+        EngineOptions::default(),
+    );
+    let answer = try_write(old.address, "cpu", 5).await;
+    assert!(
+        answer.starts_with("ERR NO_MAJORITY ") || answer.starts_with("ERR REPLACED "),
+        "{answer}"
+    );
+    wait_until("the old primary steps aside", || {
+        old.hub.as_ref().unwrap().role() == Role::Replaced
+    })
+    .await;
+    let answer = try_write(old.address, "cpu", 5).await;
+    assert!(answer.starts_with("ERR REPLACED "), "{answer}");
+    assert!(answer.contains(&addresses[1].to_string()), "{answer}");
+    write(replica.address, "cpu", 5..=6).await;
+    old.stop().await;
+    // Also after a restart.
+    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let old = Server::start_on(
+        listener,
+        directories[0].path(),
+        &settings,
+        EngineOptions::default(),
+    );
+    assert_eq!(old.hub.as_ref().unwrap().role(), Role::Replaced);
+    old.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_other_replica_follows_the_new_primary() {
+    let Voters {
+        servers: [primary, first, second],
+        addresses,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, false).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("both replicas have the write", || {
+        first.timestamps("cpu") == [1] && second.timestamps("cpu") == [1]
+    })
+    .await;
+    primary.stop().await;
+    let replicas = [&first, &second];
+    wait_until("a replica becomes the primary", || {
+        replicas
+            .iter()
+            .any(|server| server.hub.as_ref().unwrap().role() == Role::Primary)
+    })
+    .await;
+    let (winner, other) = if first.hub.as_ref().unwrap().role() == Role::Primary {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    wait_for_write(winner.address, "cpu", 2).await;
+    wait_until("the other replica follows the new primary", || {
+        other.timestamps("cpu") == [1, 2]
+    })
+    .await;
+    let address = winner.address.to_string();
+    let refused = ask(other.address, &["WRITE cpu 3 1"]).await;
+    assert!(
+        refused[0].starts_with("ERR READ_ONLY ") && refused[0].contains(&address),
+        "{refused:?}"
+    );
+    let _ = addresses;
+    first.stop().await;
+    second.stop().await;
 }
