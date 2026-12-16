@@ -1,5 +1,6 @@
-# Shows that the scripts in benchmarks/comparison work, by starting every database and measuring Nova for a few seconds.
-# No number from here counts, because these machines are shared. Only runs when someone starts it.
+# Shows that the scripts in benchmarks/comparison work, by starting every database and measuring Nova for a few seconds,
+# and Nova and Redis for writes with pipelines and for queries over the same data. These machines are shared, so the
+# numbers show how the databases compare, not what a dedicated server does. Only runs when someone starts it.
 name: Comparison
 
 on:
@@ -16,7 +17,7 @@ jobs:
   trial:
     name: Start every database
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -56,6 +57,8 @@ jobs:
           }
           measure --only nova --tests late,reads
           measure --only nova,redis --tests pipeline
+          # 8,640,000 points are loaded first, and each query runs for 10 seconds, so that slow ones run often enough.
+          measure --only nova,redis --tests queries --seconds 10
 
       # Also after a failed run, so that the runs that worked are seen and kept.
       - name: Write the report
