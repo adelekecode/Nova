@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use nova_engine::{Description, Engine, EngineError, PreparedWrite};
+use nova_engine::{Description, Engine, EngineError, Latest, PreparedWrite};
 use nova_protocol::{
     resp::{Reply, Version},
     timeseries::{CreateOptions, NewPoint, RangeOptions, Search, ShownLabels, TimeSeriesCommand},
@@ -264,6 +264,33 @@ pub async fn read(
 /// Reads what a command asks for.
 fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Reply, Refusal> {
     let engine = &runner.engine;
+    let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    // The newest point of each series is usually known without a query.
+    match command {
+        Read::One(series, Wanted::Newest) => {
+            if !engine.has_series(series) {
+                return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
+            }
+            let point = engine
+                .latest(series, limits, cancellation)
+                .map_err(refuse)?;
+            return Ok(Wanted::Newest.answer(point.into_iter().collect(), &[]));
+        }
+        Read::Many(search, Wanted::Newest) => {
+            let found = engine.latest_matching(&search.filters, limits, cancellation);
+            let rows = found
+                .map_err(refuse)?
+                .into_iter()
+                .map(|Latest { series, point }| {
+                    let labels = show_labels(engine, &series, &search.labels, version);
+                    let points = Wanted::Newest.answer(point.into_iter().collect(), &[]);
+                    (Reply::Bulk(series.to_string()), labels, points)
+                });
+            return Ok(Wanted::Newest.table(rows, version));
+        }
+        Read::One(..) | Read::Many(..) => {}
+    }
     let (series, wanted, labels) = match command {
         Read::One(series, wanted) => {
             if !engine.has_series(series) {
