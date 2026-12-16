@@ -143,9 +143,12 @@ enum LogFormat {
     Current,
 }
 
+/// See [`heaps`].
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: heaps::Allocator = tikv_jemallocator::Jemalloc;
+
 fn main() -> anyhow::Result<ExitCode> {
-    // Before anything else, while this is the only thread.
-    let not_limited = heaps::limit();
     // Other programs and files get no colors, nor does anyone who doesn't want them.
     let has_colors = io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -181,14 +184,13 @@ fn main() -> anyhow::Result<ExitCode> {
         &options,
     )?;
     let runtime = start_runtime(&config.limits).context("failed to start the threads")?;
-    runtime.block_on(execute(arguments.command, config, warnings, not_limited))
+    runtime.block_on(execute(arguments.command, config, warnings))
 }
 
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
     warnings: Vec<String>,
-    not_limited: Option<io::Error>,
 ) -> anyhow::Result<ExitCode> {
     match command {
         Some(Command::Repair {
@@ -241,11 +243,7 @@ async fn execute(
     if let Some(note) = &config.memory_note {
         info!("{note}");
     }
-    if let Some(error) = not_limited {
-        let (heaps, large) = (heaps::HEAPS_VARIABLE, heaps::LARGE_VARIABLE);
-        warn!(%error, "Nova couldn't start again with {heaps} and {large}, so glibc keeps more memory");
-    }
-    info!(heaps = %heaps::describe(), "how glibc keeps memory for threads");
+    info!(allocator = %heaps::describe(), "what keeps Nova's memory");
     if config.engine.durability == Durability::Fast {
         info!(
             max_unsynced = ?config.engine.max_unsynced,
