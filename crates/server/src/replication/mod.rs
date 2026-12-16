@@ -8,6 +8,7 @@
 //! that a client writes waits for any of them.
 
 mod copy;
+mod failover;
 mod frames;
 mod lag;
 mod primary;
@@ -39,6 +40,11 @@ use tracing::{info, warn};
 
 use crate::{SharedEngine, commands::Refusal};
 
+pub use failover::vote;
+pub use failover::{
+    FailoverMode, FailoverReport, FailoverSettings, Voters, accepted as accepted_vote, parse_vote,
+    serve_voter,
+};
 pub use primary::serve_replica;
 pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
@@ -77,6 +83,7 @@ pub struct ReplicationSettings {
     pub primary_tls: bool,
     pub primary_tls_ca: Option<PathBuf>,
     pub primary_allow_unencrypted: bool,
+    pub failover: FailoverSettings,
 }
 
 /// What [`prepare`] found before the engine opens.
@@ -88,6 +95,7 @@ pub struct Prepared {
     name: String,
     copied: Option<copy::About>,
     max_lag_ms: Option<u64>,
+    failover: Option<failover::Plan>,
 }
 
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
@@ -111,9 +119,34 @@ pub fn prepare(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
     };
+    let witness = settings.failover.witness;
     let mut state = match stored {
+        Some(state) if (state.role == Role::Witness) != witness => {
+            if witness {
+                bail!(
+                    "{} belongs to a server with data, and a witness needs a directory of its own",
+                    directory.display()
+                );
+            }
+            bail!(
+                "{} belongs to a witness. Set witness, or give this server another directory",
+                directory.display()
+            );
+        }
         Some(state) => {
             warn_if_settings_differ(&state, settings);
+            state
+        }
+        None if witness => {
+            if has_data(directory)? {
+                bail!(
+                    "a witness has no data, and {} has some, so give the witness a directory of its own",
+                    directory.display()
+                );
+            }
+            let mut state = ReplicationState::new_primary()?;
+            state.role = Role::Witness;
+            state.stream = StreamId::NONE;
             state
         }
         None => match &settings.replica_of {
@@ -132,18 +165,19 @@ pub fn prepare(
                 state
             }
             None if settings.enabled => ReplicationState::new_primary()?,
-            None => return Ok(None),
+            None => return off(settings),
         },
     };
     if state.role == Role::Off {
-        return Ok(None);
+        return off(settings);
     }
+    let failover = failover::plan(directory, &settings.failover)?;
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     save(&path, &state)?;
     if state.role == Role::Replica {
         copy::install(directory, &path, &mut state)?;
-    } else {
+    } else if state.role != Role::Witness {
         nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
     }
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
@@ -162,7 +196,16 @@ pub fn prepare(
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
+        failover,
     }))
+}
+
+/// Replication is off, which failover needs.
+fn off(settings: &ReplicationSettings) -> anyhow::Result<Option<Prepared>> {
+    if settings.failover.mode != FailoverMode::Off {
+        bail!("failover needs replication: set replication, or replica_of on a replica");
+    }
+    Ok(None)
 }
 
 impl Prepared {
@@ -365,6 +408,8 @@ pub struct Hub {
     promotions: mpsc::Sender<promote::Promotion>,
     /// What that task takes when it starts.
     promotion_requests: Mutex<Option<mpsc::Receiver<promote::Promotion>>>,
+    /// Automatic failover, if it is on.
+    voting: Option<failover::Voting>,
 }
 
 impl Hub {
@@ -378,6 +423,7 @@ impl Hub {
             name,
             copied,
             max_lag_ms,
+            failover,
         } = prepared;
         let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
@@ -401,6 +447,7 @@ impl Hub {
             kept_bytes: AtomicU64::new(0),
             promotions,
             promotion_requests: Mutex::new(Some(promotion_requests)),
+            voting: failover.map(failover::Voting::new),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -452,6 +499,35 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Returns how many milliseconds this replica was behind its primary when it last heard from it, if it did.
+    fn lag_at_last_contact_ms(&self) -> Option<u64> {
+        let own = Position::new(self.engine.replication_position().unwrap_or(0));
+        let mut following = self.lock_following();
+        following.primary.as_ref()?;
+        Some(following.lag.behind_ms(own, 0))
+    }
+
+    /// Returns whether this server only votes, and has no data.
+    #[must_use]
+    pub fn is_witness(&self) -> bool {
+        self.role() == Role::Witness
+    }
+
+    /// Lets another voter in with `VOTE`, if failover is on.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't.
+    pub fn admit_voter(&self, lowest: u32, highest: u32, place: usize) -> Result<usize, Refusal> {
+        match &self.voting {
+            Some(voting) => voting.admit(lowest, highest, place),
+            None => Err(Refusal::new(
+                "FAILOVER_OFF",
+                "the setting failover isn't on for this server",
+            )),
+        }
     }
 
     /// Returns whether a copy from the primary waits to be put in place, which the server does when it starts again.

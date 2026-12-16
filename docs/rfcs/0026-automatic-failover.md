@@ -362,8 +362,9 @@ It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 c
 
 ## Changes while building it
 
-Step 1 of the rollout is built: `crates/replication/src/failover` holds the votes and leases without a network, and a
-simulation checks them. These came up, and the code follows them:
+Steps 1 and 2 of the rollout are built: `crates/replication/src/failover` holds the votes and leases without a
+network, and a simulation checks them, and the server votes with them in `failover = "observe"`. These came up, and the
+code follows them:
 
 | What the RFC said | What Nova does, and why |
 | --- | --- |
@@ -374,6 +375,14 @@ simulation checks them. These came up, and the code follows them:
 | `VOTES` | Its parts are as listed, which makes **104 bytes** |
 | The primary refuses to vote while it holds a lease | It refuses while it **sends rounds**, as a voter that confirmed one would, so a primary that only lost its answers still doesn't vote for another server |
 | The checker of the simulation finds planted mistakes | It finds a lease counted from the answer, and a vote without the extra second. A vote answered before `VOTES` is stored can't be found there: after a restart, a voter waits a whole lease before its first vote, which also protects that case. A test checks the order of storing and answering instead |
+| Step 2: the server votes, with `failover = "observe"` | Built. `failover = "on"` is refused at the start until step 3 |
+| `VOTE <lowest> <highest>` | `VOTE <lowest> <highest> <place>`: the sender's **place in the list**, counted from 1. Each voter sends its messages over the connection that it opened, and only reads on the ones that others opened, so the receiver needs to know who sends |
+| How a voter knows which entry of `voters` is its own | The entry whose port it listens on, at an address of this machine. With `0.0.0.0`, an address counts if the machine can bind it |
+| The witness sends `LEASE` and `VOTED` | It sends `BEAT` too, with no history, so that every voter knows which others it can reach, for `nova_failover_voters_reachable` |
+| The witness's `VOTES` has the stream | A new witness learns it from the first voter with the same list, and stores it. Its `REPLICATION` has the new role `witness`, with its ID |
+| A witness answers logging in, `VOTE`, `REPLICA`, and `/status` | Also `PING`, which load balancers use. Everything else gets the error `WITNESS`. It refuses to start with `http_listen` |
+| `voters_user`, `voters_password_file`, `voters_tls_ca` | Also `voters_tls` and `voters_allow_unencrypted`, as for a replica and its primary. A voter on another machine needs one of them |
+| `REPLICA` shows failover | It shows the mode, the term, the primary that the voters know, the lease left on the primary, how many voters it reaches, and whether failover fails. Why it fails is in `/status`, since `REPLICA` answers one line |
 
 ## Alternatives
 

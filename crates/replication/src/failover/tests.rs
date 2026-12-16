@@ -743,3 +743,37 @@ fn a_vote_is_stored_before_it_leaves_and_holds_after_a_restart() {
     )));
     assert!(!out.iter().any(|output| matches!(output, Output::Store(_))));
 }
+
+#[test]
+fn a_new_witness_learns_the_stream_from_the_first_voter_with_the_same_list() {
+    let sim = Sim::new(3, THREE);
+    let mut setup = sim.slots[2].setup.clone();
+    assert!(setup.witness);
+    let stream = setup.stream;
+    setup.stream = StreamId::NONE;
+    let votes = Votes::new(StreamId::NONE, setup.checksum, 0);
+    let mut node = Node::new(setup.clone(), votes, false, History::default(), 1, 0);
+    let envelope = Envelope {
+        stream,
+        voters: setup.checksum,
+        term: 1,
+        sender: ServerId::from_bytes([9; 16]),
+    };
+    // Another list teaches it nothing.
+    let other = Envelope {
+        voters: VotersChecksum([1; 32]),
+        ..envelope
+    };
+    node.receive(0, &other, VoterMessage::Release, 0);
+    assert!(node.stream().is_none());
+    let out = node.receive(0, &envelope, VoterMessage::Release, 0);
+    assert_eq!(node.stream(), stream);
+    assert!(matches!(out.first(), Some(Output::Store(votes)) if votes.stream == stream));
+    // Then it holds on to it.
+    let another = Envelope {
+        stream: StreamId::from_bytes([8; 16]),
+        ..envelope
+    };
+    node.receive(0, &another, VoterMessage::Release, 0);
+    assert_eq!(node.stream(), stream);
+}

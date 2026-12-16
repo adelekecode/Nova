@@ -30,6 +30,8 @@ pub enum Request {
     Connection(Connection),
     /// A replica asks to follow, in one of these versions of the protocol. Only in Nova's own protocol.
     Replicate(u32, u32),
+    /// Another voter of automatic failover connects, in one of these versions, from its place in the list of voters.
+    Vote(u32, u32, usize),
     /// `REPLICA`: shows where replication stands, or promotes a replica.
     Replica(ReplicaCommand),
 }
@@ -42,7 +44,7 @@ impl Request {
             Self::TimeSeries(command) => Prepared::kind(command),
             Self::Info => RequestKind::Info,
             Self::Login(_) => RequestKind::Auth,
-            Self::Connection(_) | Self::Replicate(..) => RequestKind::Connection,
+            Self::Connection(_) | Self::Replicate(..) | Self::Vote(..) => RequestKind::Connection,
             Self::Replica(_) => RequestKind::Replica,
         }
     }

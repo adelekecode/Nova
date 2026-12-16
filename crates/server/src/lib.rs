@@ -51,7 +51,10 @@ pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, re
 pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
-pub use replication::{Hub, Prepared, ReplicationSettings, prepare as prepare_replication};
+pub use replication::{
+    FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters,
+    prepare as prepare_replication,
+};
 use slots::{Slot, Slots};
 pub use status::{StatusAddress, serve_status};
 pub use tls::Certificate;
@@ -551,11 +554,13 @@ struct Stopped(task::JoinHandle<()>);
 
 /// Starts what replication does next to the connections: following a primary, and measuring the kept logs. Each is a
 /// task of its own, which ends with the server.
-fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 2] {
+fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 3] {
     let measuring = replication::measure(Arc::clone(&hub), shutdown.clone());
+    let voting = replication::vote(Arc::clone(&hub), shutdown.clone());
     let following = replication::follow(hub, shutdown.clone());
     [
         Stopped(task::spawn(measuring)),
+        Stopped(task::spawn(voting)),
         Stopped(task::spawn(following)),
     ]
 }

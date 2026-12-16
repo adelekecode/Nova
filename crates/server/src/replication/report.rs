@@ -12,7 +12,7 @@ use nova_metrics::{Exposition, Labels};
 use nova_replication::{Position, Role};
 use tokio::{sync::watch, task, time::interval};
 
-use super::Hub;
+use super::{FailoverReport, Hub};
 
 /// How often the logs that are kept for replicas are measured.
 const MEASURE_EVERY: Duration = Duration::from_secs(10);
@@ -46,6 +46,8 @@ pub struct Report {
     pub replicas: Vec<ReplicaReport>,
     /// The primary that this server follows, if it is a replica.
     pub primary: Option<PrimaryReport>,
+    /// Automatic failover, if it is on.
+    pub failover: Option<FailoverReport>,
 }
 
 /// A replica, as its primary sees it.
@@ -122,6 +124,7 @@ impl Hub {
             copies: COPIES.load(Relaxed),
             replicas: replicas.collect(),
             primary,
+            failover: self.voting.as_ref().map(super::failover::Voting::report),
         }
     }
 
@@ -149,6 +152,27 @@ impl Hub {
     }
 }
 
+impl Hub {
+    /// Fails unless this server accepts writes: the primary, with a lease if failover is on.
+    ///
+    /// # Errors
+    ///
+    /// Says why it isn't the primary.
+    pub fn primary_readiness(&self) -> Result<(), &'static str> {
+        if !self.role().accepts_writes() {
+            return Err("not the primary");
+        }
+        match self.voting.as_ref().map(super::failover::Voting::report) {
+            Some(failover)
+                if failover.mode == super::FailoverMode::On && failover.lease_left().is_zero() =>
+            {
+                Err("the primary holds no lease from the voters")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -160,6 +184,14 @@ impl Report {
         self.primary
             .as_ref()
             .is_some_and(|primary| !primary.connected || primary.failure.is_some())
+    }
+
+    /// Whether automatic failover can't do its work: too few voters can be reached, or `VOTES` can't be stored.
+    #[must_use]
+    pub fn is_failover_failing(&self) -> Option<bool> {
+        self.failover
+            .as_ref()
+            .map(|failover| failover.failing.is_some())
     }
 
     /// Describes it for people, a line for each fact.
@@ -194,6 +226,26 @@ impl Report {
                     replica.confirmed, replica.behind_changes, replica.behind_ms
                 ),
             );
+        }
+        if let Some(failover) = &self.failover {
+            line("failover", failover.mode.to_string());
+            line("failover_term", failover.term.to_string());
+            if let Some(primary) = &failover.primary {
+                line("failover_primary", primary.clone());
+            }
+            if failover.is_primary {
+                line(
+                    "failover_lease_ms",
+                    failover.lease_left().as_millis().to_string(),
+                );
+            }
+            line(
+                "failover_voters_reachable",
+                format!("{} of {}", failover.reachable, failover.voters),
+            );
+            if let Some(failing) = &failover.failing {
+                line("failover_failing", failing.clone());
+            }
         }
         lines
     }
@@ -269,6 +321,35 @@ impl Report {
                 let seconds = *value as f64 / 1000.0;
                 (labels.as_slice() as Labels, seconds)
             }),
+        );
+        if let Some(failover) = &self.failover {
+            failover.write_metrics(text);
+        }
+    }
+}
+
+impl FailoverReport {
+    /// Writes the metrics of automatic failover.
+    pub fn write_metrics(&self, text: &mut Exposition) {
+        text.gauge(
+            "nova_failover_term",
+            "The highest term of automatic failover that this voter knows.",
+            self.term,
+        );
+        text.gauge(
+            "nova_failover_lease_seconds",
+            "On the primary, how long its lease lasts still. 0 means that it can't confirm writes.",
+            self.lease_left().as_secs_f64(),
+        );
+        text.gauge(
+            "nova_failover_voters_reachable",
+            "How many voters answered within a lease, this one included.",
+            self.reachable,
+        );
+        text.counter(
+            "nova_failovers_total",
+            "Elections that this server won.",
+            self.wins,
         );
     }
 }
