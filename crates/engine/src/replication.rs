@@ -12,7 +12,11 @@ use std::{
 use nova_storage::{Change, LogPosition, LogSync, Wal, WalError, WalFrame, read_changes};
 use tracing::info;
 
-use crate::{ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared, logs};
+use crate::{
+    ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
+    commands::{Command, Record},
+    logs,
+};
 
 /// How to give changes positions. See [`EngineOptions::replication`](crate::EngineOptions::replication).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,6 +357,14 @@ impl Engine {
         let mut log = shared.lock_log();
         for payload in payloads {
             let frame = WalFrame::from_payload(payload)?;
+            if let Some(command) = frame.command() {
+                let command = Command::decode(command)?;
+                // A deletion waits for points to reach the disk, without the log.
+                drop(log);
+                shared.run(&command, Record::Given(payload))?;
+                log = shared.lock_log();
+                continue;
+            }
             let write = PreparedWrite {
                 records: frame.records()?,
                 frame,

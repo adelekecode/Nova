@@ -23,8 +23,9 @@ use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
 use tracing::info;
 
 use crate::{
-    ActiveLog, Engine, EngineError, Shared,
+    ActiveLog, Engine, EngineError, Shared, WalError,
     checkpoint::Stage,
+    commands::{Command, Record},
     logs,
     rollups::{self, Notes, output_metrics},
 };
@@ -115,6 +116,23 @@ impl Target {
             Self::Series(series) => text.parse().as_ref() == Ok(series),
             Self::Matching(matcher) => text.parse().as_ref() == Ok(matcher.selector()),
             Self::Values { .. } => false,
+        }
+    }
+}
+
+/// Returns what a command deletes.
+pub fn deletion_of(command: &Command) -> Result<(Target, i64, i64), EngineError> {
+    match command {
+        Command::DeleteSeries { series, start, end } => {
+            Ok((Target::Series(series.clone()), *start, *end))
+        }
+        Command::DeleteMatching {
+            selector,
+            start,
+            end,
+        } => Ok((Target::matching(selector.clone())?, *start, *end)),
+        Command::SetRetention { .. } | Command::RemoveRetention { .. } => {
+            Err(WalError::Corrupt("the command deletes nothing").into())
         }
     }
 }
@@ -586,7 +604,8 @@ impl Engine {
         start: i64,
         end: i64,
     ) -> Result<(), EngineError> {
-        self.shared.delete(Target::Series(series), start, end)
+        let command = Command::DeleteSeries { series, start, end };
+        self.shared.delete(&command, Record::New)
     }
 
     /// Deletes a time range from every series that satisfies a selector, in one step. See
@@ -601,13 +620,19 @@ impl Engine {
         start: i64,
         end: i64,
     ) -> Result<(), EngineError> {
-        let target = Target::matching(selector.normalized())?;
-        self.shared.delete(target, start, end)
+        let command = Command::DeleteMatching {
+            selector: selector.normalized(),
+            start,
+            end,
+        };
+        self.shared.delete(&command, Record::New)
     }
 }
 
 impl Shared {
-    fn delete(&self, target: Target, start: i64, end: i64) -> Result<(), EngineError> {
+    /// Carries out a deletion. A record of it goes into the log, with replication.
+    pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
+        let (target, start, end) = deletion_of(command)?;
         if start > end {
             return Err(EngineError::InvalidRange);
         }
@@ -615,6 +640,43 @@ impl Shared {
             return Err(EngineError::InvalidDeletion);
         }
         self.check_no_output(target.metric())?;
+
+        // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
+        // their number low. It mostly happens here, where no write has to wait as well.
+        let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
+        self.signals.wait_for_progress(|_| !is_crowded());
+        let mut log = self.lock_log();
+        self.finish_command(&mut log)?;
+        self.delete_locked(&mut log, target, (start, end), command, record)
+    }
+
+    /// Does the part of [`Shared::delete`] that needs the log. If the log has a record of it, and something fails
+    /// after that, it is carried out again before anything else is written.
+    pub fn delete_locked(
+        &self,
+        log: &mut ActiveLog,
+        target: Target,
+        (start, end): (i64, i64),
+        command: &Command,
+        record: Record<'_>,
+    ) -> Result<(), EngineError> {
+        let mut in_log = matches!(record, Record::Logged);
+        let result = self.delete_and_log(log, target, (start, end), command, record, &mut in_log);
+        if result.is_err() && in_log {
+            log.unfinished = Some(command.clone());
+        }
+        result
+    }
+
+    fn delete_and_log(
+        &self,
+        log: &mut ActiveLog,
+        target: Target,
+        (start, end): (i64, i64),
+        command: &Command,
+        record: Record<'_>,
+        in_log: &mut bool,
+    ) -> Result<(), EngineError> {
         let target = Arc::new(target);
         let deletion = |first_log, first_segment, values| Deletion {
             id: 0,
@@ -627,12 +689,7 @@ impl Shared {
             values,
             of_values: Vec::new(),
         };
-
-        // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
-        // their number low. It mostly happens here, where no write has to wait as well.
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
-        self.signals.wait_for_progress(|_| !is_crowded());
-        let mut log = self.lock_log();
         self.signals.wait_for_progress(|_| !is_crowded());
         // Nobody else adds one while the log is locked, and neither a rollup nor values.
         let values = self.values_of(&target, start, end);
@@ -645,10 +702,12 @@ impl Shared {
         }
 
         // Everything that was written so far is now in an older log, or in a segment that was started already.
-        self.start_empty_log(&mut log)?;
+        self.start_empty_log(log)?;
         let mut files = self.settled_files()?;
         // Nothing can expire anymore that is needed to calculate some values again.
         values.check_frozen(files.store.rollups())?;
+        // The record is the first change of the new log, so a start can tell whether the deletion was stored.
+        *in_log = self.log_command(log, command, record)?;
         let current = self.deletions();
         if !files
             .store
@@ -674,12 +733,20 @@ impl Shared {
         files.is_uncertain = false;
         self.write_memory().set_deletions(deletions);
         drop(files);
-        drop(log);
         self.metrics.deletions.increment();
         info!(%target, start, end, "deleted points");
         self.signals.request();
         self.rollup_signals.request();
         Ok(())
+    }
+
+    /// Returns whether the last log begins with a deletion that the list lacks, because the process ended before it
+    /// was stored. A deletion whose log is still the active one stays in the list, so a stored one is always found.
+    pub fn lacks_deletion_of(&self, log: u64) -> bool {
+        !self
+            .deletions()
+            .iter()
+            .any(|deletion| deletion.first_log == log)
     }
 
     /// Notes that the values of a rollup were calculated again for a deletion. They must be durable already.
@@ -728,7 +795,21 @@ impl Shared {
         files: &mut Files,
         finished: &HashSet<u64>,
     ) -> Result<(), EngineError> {
-        let deletions = Arc::new(self.deletions().without(finished));
+        let current = self.deletions();
+        let mut finished = finished.clone();
+        if self.replication.get().is_some() {
+            // With replication, a deletion is a record at the start of a log. While that log is the last one, a start
+            // relies on finding the deletion in the list, so that the record isn't carried out again.
+            let active = self.read_memory().active().log();
+            let is_active = |deletion: &Arc<Deletion>| deletion.first_log >= active;
+            for deletion in current.iter().filter(|deletion| is_active(deletion)) {
+                finished.remove(&deletion.id);
+            }
+            if finished.is_empty() {
+                return Ok(());
+            }
+        }
+        let deletions = Arc::new(current.without(&finished));
         // It doesn't matter if a restart finds those that were finished.
         self.store_deletions(&deletions)?;
         files.is_uncertain = false;

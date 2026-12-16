@@ -85,6 +85,13 @@ impl Server {
     async fn stop(self) {
         let _ = self.stop.send(());
         self.task.await.unwrap();
+        // A change that a replica is storing holds the engine until it is stored.
+        let engine = self.engine;
+        drop(self.hub);
+        wait_until("nobody else uses the engine", || {
+            Arc::strong_count(&engine) == 1
+        })
+        .await;
     }
 
     fn timestamps(&self, series: &str) -> Vec<i64> {
@@ -325,6 +332,52 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
         replica.timestamps("cpu").len() == 10
     })
     .await;
+
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletions_and_retention_rules_reach_a_replica() {
+    let primary_directory = data_directory();
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+
+    let answers = ask(
+        primary.address,
+        &[
+            "DELETE cpu 2 3",
+            "RETENTION SET mem 3650d",
+            "DELETE MATCHING cpu 5 5",
+        ],
+    )
+    .await;
+    assert!(
+        answers.iter().all(|answer| answer.starts_with("OK")),
+        "{answers:?}"
+    );
+    write(primary.address, "cpu", 6..=6).await;
+    wait_until("the replica has the deletions", || {
+        replica.timestamps("cpu") == [1, 4, 6]
+    })
+    .await;
+    assert_eq!(replica.engine.retention_rules().len(), 1);
+    assert_eq!(
+        replica.engine.replication_position(),
+        primary.engine.replication_position()
+    );
+
+    // A replica that restarts keeps them, and doesn't carry them out again.
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 2..=2).await;
+    wait_until("the replica caught up after a restart", || {
+        replica.timestamps("cpu") == [1, 2, 4, 6]
+    })
+    .await;
+    assert_eq!(replica.engine.retention_rules().len(), 1);
 
     replica.stop().await;
     primary.stop().await;

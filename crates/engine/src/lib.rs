@@ -2,6 +2,7 @@
 
 mod backup;
 mod checkpoint;
+mod commands;
 mod copies;
 mod counting;
 mod deletions;
@@ -51,6 +52,7 @@ pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
 use checkpoint::{Checkpointer, Signals, Stage};
+use commands::{Command, Record};
 pub use copies::{
     COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
     MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
@@ -198,6 +200,9 @@ struct ActiveLog {
     changes: u64,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
+    /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
+    /// else is written.
+    unfinished: Option<Command>,
 }
 
 impl ActiveLog {
@@ -217,6 +222,7 @@ impl ActiveLog {
             position,
             changes: 0,
             term,
+            unfinished: None,
         }
     }
 }
@@ -854,6 +860,7 @@ impl Engine {
         engine.shared.note_missing(&missing)?;
         engine.shared.replay(&logs)?;
         engine.shared.start_positions(replication)?;
+        engine.shared.finish_last_command()?;
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
         engine.roller = Some(Roller::start(Arc::clone(&engine.shared))?);
@@ -1090,6 +1097,7 @@ impl Shared {
     ) -> Result<Stored, EngineError> {
         let shared = self;
         let points: usize = writes.iter().map(|write| write.records.len()).sum();
+        shared.finish_command(log)?;
         shared.sync_if_due(log)?;
         if origin == Origin::Rollup {
             if let Some(free) = shared.disk_shortage_for_values() {
@@ -1369,18 +1377,11 @@ impl Engine {
         selector: Selector,
         retention: Retention,
     ) -> Result<(), EngineError> {
-        let selector = selector.normalized();
-        self.shared.change_rules(|rules, rollups| {
-            if let Some(rule) = rollups.with_output(&selector.metric) {
-                return Err(EngineError::RollupOutput(rule.rollup.name.clone()));
-            }
-            rules.retain(|rule| rule.selector != selector);
-            rules.push(RetentionRule {
-                selector,
-                retention,
-            });
-            Ok(true)
-        })?;
+        let command = Command::SetRetention {
+            selector: selector.normalized(),
+            retention,
+        };
+        self.shared.run(&command, Record::New)?;
         Ok(())
     }
 
@@ -1390,12 +1391,10 @@ impl Engine {
     ///
     /// Returns an error if the change can't be stored.
     pub fn remove_retention(&self, selector: Selector) -> Result<bool, EngineError> {
-        let selector = selector.normalized();
-        self.shared.change_rules(|rules, _| {
-            let before = rules.len();
-            rules.retain(|rule| rule.selector != selector);
-            Ok(rules.len() < before)
-        })
+        let command = Command::RemoveRetention {
+            selector: selector.normalized(),
+        };
+        self.shared.run(&command, Record::New)
     }
 
     /// Creates a series without any points, with labels to find it by and a limit for its points. This is
@@ -1991,7 +1990,9 @@ impl Shared {
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
+        let unfinished = log.unfinished.take();
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
+        log.unfinished = unfinished;
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }
