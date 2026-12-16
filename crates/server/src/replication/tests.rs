@@ -453,3 +453,161 @@ async fn both_sides_report_how_far_the_replica_is_behind() {
     drop(hub);
     replica.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_promotion_loses_nothing_and_the_old_primary_refuses_writes() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 5
+    })
+    .await;
+    let answers = ask(
+        primary.address,
+        &["REPLICA PROMOTE", "REPLICA promote force now"],
+    )
+    .await;
+    assert_eq!(
+        answers[0],
+        "ERR NOT_REPLICA this server is the primary already"
+    );
+    assert!(
+        answers[1].starts_with("ERR INVALID_ARGUMENT unknown form of REPLICA"),
+        "{}",
+        answers[1]
+    );
+
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    let (old, new) = (primary.hub.as_ref().unwrap(), replica.hub.as_ref().unwrap());
+    assert_eq!(new.role(), Role::Primary);
+    wait_until("the old primary hears it", || old.role() == Role::Replaced).await;
+    // Both agree on the terms: the second begins after the last change of the first.
+    let terms = new.lock_state().terms.clone();
+    assert_eq!(terms.last().number, 2);
+    assert_eq!(terms.last().start.get(), 5);
+    assert_eq!(old.lock_state().terms, terms);
+
+    write(replica.address, "cpu", 6..=6).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6]);
+    let answers = ask(primary.address, &["WRITE cpu 7 1.5", "REPLICA"]).await;
+    assert_eq!(
+        answers[0],
+        "ERR REPLACED another server took over: the replica test. This one accepts no writes"
+    );
+    assert!(
+        answers[1].starts_with("REPLICA role=replaced position=5 "),
+        "{}",
+        answers[1]
+    );
+    let answer = &ask(replica.address, &["REPLICA"]).await[0];
+    assert!(
+        answer.starts_with("REPLICA role=primary position=6 "),
+        "{answer}"
+    );
+
+    // The old primary keeps refusing writes after a restart.
+    primary.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Replaced);
+    let answer = &ask(primary.address, &["WRITE cpu 7 1.5"]).await[0];
+    assert!(answer.starts_with("ERR REPLACED"), "{answer}");
+    primary.stop().await;
+    replica.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_its_primary_a_replica_is_only_promoted_with_force() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears that it is up to date", || {
+        hub.report().primary.unwrap().behind_changes == Some(0)
+    })
+    .await;
+    let address = primary.address;
+    primary.stop().await;
+    wait_until("the replica notices", || !hub.following().connected).await;
+
+    let answer = &ask(replica.address, &["REPLICA PROMOTE"]).await[0];
+    let expected = format!(
+        "ERR PRIMARY_UNREACHABLE {address} doesn't answer. This replica has everything up to "
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    assert!(
+        answer.ends_with("Make sure that the old server is off, then use REPLICA PROMOTE FORCE")
+    );
+    assert_eq!(hub.role(), Role::Replica);
+
+    assert_eq!(
+        ask(replica.address, &["replica promote force"]).await,
+        ["OK"]
+    );
+    assert_eq!(hub.role(), Role::Primary);
+    write(replica.address, "cpu", 6..=7).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6, 7]);
+    drop(hub);
+    replica.stop().await;
+
+    // A replica that never had the data of a primary can't become one.
+    let directory = data_directory();
+    let settings = ReplicationSettings {
+        replica_of: Some(address.to_string()),
+        ..ReplicationSettings::default()
+    };
+    let replica = Server::start(directory.path(), &settings).await;
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(answer.starts_with("ERR COPY_INCOMPLETE"), "{answer}");
+    replica.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_that_hands_over_refuses_writes_until_the_replica_gives_up() {
+    let directory = data_directory();
+    let primary = Server::start(directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let last = tokio::task::spawn_blocking({
+        let hub = Arc::clone(&hub);
+        move || hub.begin_handover()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(last.map(nova_replication::Position::get), Some(3));
+    assert_eq!(hub.begin_handover().unwrap(), None);
+    let answers = ask(primary.address, &["WRITE cpu 4 1.5", "REPLICA PROMOTE"]).await;
+    assert_eq!(
+        answers[0],
+        "ERR READ_ONLY this server is handing over, and accepts no writes"
+    );
+    assert!(
+        answers[1].starts_with("ERR NOT_REPLICA this server is handing over."),
+        "{}",
+        answers[1]
+    );
+    hub.end_handover().unwrap();
+    write(primary.address, "cpu", 4..=4).await;
+
+    // An operator can also make it the primary again, in a new term.
+    hub.begin_handover().unwrap();
+    assert_eq!(
+        ask(primary.address, &["REPLICA PROMOTE FORCE"]).await,
+        ["OK"]
+    );
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(hub.lock_state().terms.last().number, 2);
+    write(primary.address, "cpu", 5..=5).await;
+    assert_eq!(primary.timestamps("cpu"), [1, 2, 3, 4, 5]);
+    // Without replication, there is nothing to show.
+    drop(hub);
+    primary.stop().await;
+    let directory = data_directory();
+    let plain = Server::start(directory.path(), &ReplicationSettings::default()).await;
+    let answer = &ask(plain.address, &["REPLICA"]).await[0];
+    assert!(answer.starts_with("ERR REPLICATION_OFF"), "{answer}");
+    plain.stop().await;
+}

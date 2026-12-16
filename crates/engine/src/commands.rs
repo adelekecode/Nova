@@ -345,6 +345,9 @@ impl Shared {
         command: &Command,
         record: Record<'_>,
     ) -> Result<bool, EngineError> {
+        if log.is_closed && matches!(record, Record::New) {
+            return Err(EngineError::Closed);
+        }
         let frame = match record {
             Record::Logged => return Ok(true),
             Record::New if self.replication.get().is_none() => return Ok(false),

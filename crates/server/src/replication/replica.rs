@@ -9,19 +9,21 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
-use nova_replication::{Message, Position};
+use nova_replication::{Message, Position, Role};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::{interval, sleep, timeout},
+    time::{Instant, interval, sleep, sleep_until, timeout},
 };
 use tracing::{info, warn};
 
 use super::{
     BEAT, Hub, PRIMARY_SILENCE, copy,
     frames::{Messages, send},
+    promote::{Answer, Promotion, TAKE_OVER_TIME, promoted_message},
 };
+use crate::commands::Refusal;
 
 /// The first pause before connecting again, which doubles after each failure up to [`MAX_PAUSE`].
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -29,15 +31,15 @@ const MAX_PAUSE: Duration = Duration::from_secs(10);
 /// How many messages of changes wait to be stored at most. The primary waits beyond that.
 const WAITING_CHANGES: usize = 4;
 
-/// Follows the primary until the server shuts down. Connects again after a failure.
+/// Follows the primary until the server shuts down or this replica is promoted. Connects again after a failure.
 pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    let Some(options) = hub.follow.clone() else {
+    let (Some(options), Some(mut promotions)) = (hub.follow.clone(), hub.take_promotions()) else {
         return;
     };
     let mut pause = FIRST_PAUSE;
     loop {
         let result = tokio::select! {
-            result = follow_once(&hub, &options) => result,
+            result = follow_once(&hub, &options, &mut promotions) => result,
             _ = shutdown.changed() => return,
         };
         hub.note_following(|following| following.connected = false);
@@ -45,23 +47,78 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             return;
         }
         match result {
-            Ok(()) => pause = FIRST_PAUSE,
+            Ok(None) => pause = FIRST_PAUSE,
+            Ok(Some(promotion)) => {
+                promote_now(&hub, promotion).await;
+            }
             Err(error) => {
                 let error = format!("{error:#}");
                 warn!(%error, "can't follow the primary");
                 hub.note_following(|following| following.failure = Some(error));
             }
         }
-        tokio::select! {
-            () = sleep(pause) => {}
-            _ = shutdown.changed() => return,
+        if hub.role() != Role::Replica {
+            return;
+        }
+        let paused = sleep(pause);
+        tokio::pin!(paused);
+        loop {
+            tokio::select! {
+                () = &mut paused => break,
+                Some(promotion) = promotions.recv() => {
+                    // Not connected: only a forced promotion can happen.
+                    if promotion.force {
+                        promote_now(&hub, promotion).await;
+                        if hub.role() != Role::Replica {
+                            return;
+                        }
+                    } else {
+                        promotion.into_answer().send(Err(hub.unreachable()));
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
         }
         pause = (pause * 2).min(MAX_PAUSE);
     }
 }
 
-/// Follows the primary over one connection, until it ends.
-async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<()> {
+/// Becomes the primary at once, and answers.
+async fn promote_now(hub: &Arc<Hub>, promotion: Promotion) {
+    let promoted = {
+        let hub = Arc::clone(hub);
+        tokio::task::spawn_blocking(move || hub.become_primary()).await
+    };
+    let result = match promoted {
+        Ok(Ok(term)) => Ok(promoted_message(&term)),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(error) => Err(error.to_string()),
+    };
+    promotion
+        .into_answer()
+        .send(result.map_err(|error| Refusal::new("PROMOTE_FAILED", error)));
+}
+
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// How the primary answered `JOIN`.
+enum Joined {
+    /// Its changes follow.
+    Follow {
+        writer: Writer,
+        messages: Messages<Reader>,
+        after: Position,
+    },
+    /// A copy of its whole database follows.
+    Copy {
+        messages: Messages<Reader>,
+        copy: Message,
+    },
+}
+
+/// Connects to the primary, and says where this replica is.
+async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Joined> {
     let switched = options
         .switch_protocol("REPLICATE 1 1\n")
         .await
@@ -76,7 +133,7 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
     };
     send(&mut writer, &Message::Join(join)).await?;
     let mut messages = Messages::new(switched.reader, switched.input);
-    let mut expected = match answer(hub, &mut messages).await? {
+    match answer(hub, &mut messages).await? {
         Some(Message::Continue {
             stream,
             terms,
@@ -85,7 +142,11 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
             let hub = Arc::clone(hub);
             tokio::task::spawn_blocking(move || hub.begin_following(stream, terms, after))
                 .await??;
-            after
+            Ok(Joined::Follow {
+                writer,
+                messages,
+                after,
+            })
         }
         Some(Message::Refused { refusal, text }) => {
             bail!("the primary refused with {}: {text}", refusal.code())
@@ -93,15 +154,38 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
         Some(copy @ Message::Copy { .. }) => {
             // The replica sends nothing more, which tells the primary when it may delete the copy.
             writer.shutdown().await?;
-            return copy::receive_copy(hub, &mut messages, copy).await;
+            Ok(Joined::Copy { messages, copy })
         }
         Some(_) => bail!("the primary answered JOIN with an unexpected message"),
         None => bail!("the primary closed the connection"),
+    }
+}
+
+/// A planned promotion that is under way.
+struct Handover {
+    answer: Answer,
+    /// When this replica gives up.
+    until: Instant,
+    /// The last change of the primary, once it said so.
+    last: Option<Position>,
+}
+
+/// Follows the primary over one connection, until it ends. A planned promotion happens here, between two messages of
+/// the primary. Returns a forced promotion, which has to happen once nothing is stored anymore.
+async fn follow_once(
+    hub: &Arc<Hub>,
+    options: &nova_client::Options,
+    promotions: &mut mpsc::Receiver<Promotion>,
+) -> anyhow::Result<Option<Promotion>> {
+    let (writer, mut messages, mut expected) = match start(hub, options, promotions).await? {
+        Started::Follow(writer, messages, after) => (writer, messages, after),
+        Started::Ended(promotion) => return Ok(promotion),
     };
     info!(position = %expected, "following the primary");
     let confirmed = Arc::new(AtomicU64::new(expected.get()));
     let (outgoing, to_send) = mpsc::channel(WAITING_CHANGES);
-    let sender = Stopping(tokio::spawn(send_all(
+    let control = outgoing.clone();
+    let mut sender = Stopping(tokio::spawn(send_all(
         writer,
         to_send,
         Arc::clone(&confirmed),
@@ -115,12 +199,44 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
         Arc::clone(hub),
         to_store,
         outgoing,
-        confirmed,
+        Arc::clone(&confirmed),
     )));
+    let mut handover: Option<Handover> = None;
+    let mut check = interval(HANDOVER_CHECK);
     loop {
+        if let Some(Handover {
+            last: Some(last), ..
+        }) = &handover
+            && confirmed.load(Ordering::Relaxed) >= last.get()
+        {
+            let handover = handover.take().expect("a handover is under way");
+            drop(changes);
+            (&mut storer.0).await??;
+            return take_over(hub, handover.answer, control, &mut sender).await;
+        }
+        let until = handover
+            .as_ref()
+            .map_or_else(far_future, |handover| handover.until);
         let message = tokio::select! {
             message = timeout(PRIMARY_SILENCE, messages.next()) => message,
-            ended = &mut storer.0 => return ended?,
+            ended = &mut storer.0 => return ended?.map(|()| None),
+            Some(promotion) = promotions.recv() => {
+                if promotion.force {
+                    // What arrived is stored first, and nothing after it.
+                    drop(changes);
+                    if let Err(error) = (&mut storer.0).await? {
+                        warn!(error = format!("{error:#}"), "the last changes of the primary weren't stored");
+                    }
+                    return Ok(Some(promotion));
+                }
+                ask_to_take_over(promotion, &mut handover, &control).await?;
+                continue;
+            }
+            () = sleep_until(until), if handover.is_some() => {
+                give_up(handover.take().expect("a handover is under way"), &control).await?;
+                continue;
+            }
+            _ = check.tick(), if handover.as_ref().is_some_and(|handover| handover.last.is_some()) => continue,
         };
         match message.context("the primary sent nothing for 10 seconds")?? {
             Some(Message::Changes { before, payloads }) => {
@@ -130,23 +246,162 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
                 );
                 expected = expected.after(payloads.len() as u64);
                 if changes.send(payloads).await.is_err() {
-                    return (&mut storer.0).await?;
+                    return (&mut storer.0).await?.map(|()| None);
                 }
             }
             Some(Message::State(state)) => {
                 hub.note_primary(state);
             }
-            Some(Message::Last(_)) => {}
+            Some(Message::Last(last)) => {
+                if let Some(handover) = &mut handover {
+                    ensure!(
+                        last == expected,
+                        "the primary handed over at {last}, but sent changes up to {expected}"
+                    );
+                    handover.last = Some(last);
+                }
+            }
             Some(Message::Refused { refusal, text }) => {
                 bail!("the primary stopped with {}: {text}", refusal.code())
             }
             Some(_) => bail!("the primary sent an unexpected message"),
             None => {
                 drop(sender);
-                return Ok(());
+                return Ok(None);
             }
         }
     }
+}
+
+/// How a connection to the primary begins.
+enum Started {
+    /// The changes of the primary follow the given position.
+    Follow(Writer, Messages<Reader>, Position),
+    /// The connection ended with a copy, or a forced promotion arrived first.
+    Ended(Option<Promotion>),
+}
+
+/// Connects to the primary, and receives a copy if it sends one. Until the changes come, only a forced promotion can
+/// happen.
+async fn start(
+    hub: &Arc<Hub>,
+    options: &nova_client::Options,
+    promotions: &mut mpsc::Receiver<Promotion>,
+) -> anyhow::Result<Started> {
+    let joining = join(hub, options);
+    tokio::pin!(joining);
+    // Connecting can take long.
+    let joined = loop {
+        tokio::select! {
+            joined = &mut joining => break joined?,
+            Some(promotion) = promotions.recv() => {
+                if promotion.force {
+                    return Ok(Started::Ended(Some(promotion)));
+                }
+                promotion.into_answer().send(Err(hub.unreachable()));
+            }
+        }
+    };
+    let (mut messages, copy) = match joined {
+        Joined::Follow {
+            writer,
+            messages,
+            after,
+        } => return Ok(Started::Follow(writer, messages, after)),
+        Joined::Copy { messages, copy } => (messages, copy),
+    };
+    let receiving = copy::receive_copy(hub, &mut messages, copy);
+    tokio::pin!(receiving);
+    loop {
+        tokio::select! {
+            received = &mut receiving => return received.map(|()| Started::Ended(None)),
+            Some(promotion) = promotions.recv() => {
+                promotion.into_answer().send(Err(Refusal::new(
+                    "COPY_INCOMPLETE",
+                    "this replica is receiving a new copy of the data, and can't be promoted until it is complete",
+                )));
+            }
+        }
+    }
+}
+
+/// Asks the primary to hand over, unless that happens already.
+async fn ask_to_take_over(
+    promotion: Promotion,
+    handover: &mut Option<Handover>,
+    control: &mpsc::Sender<Message>,
+) -> anyhow::Result<()> {
+    if handover.is_some() {
+        promotion.into_answer().send(Err(Refusal::new(
+            "PROMOTE_FAILED",
+            "a promotion is under way already",
+        )));
+        return Ok(());
+    }
+    info!("asking the primary to hand over");
+    control.send(Message::TakeOver).await?;
+    *handover = Some(Handover {
+        answer: promotion.into_answer(),
+        until: Instant::now() + TAKE_OVER_TIME,
+        last: None,
+    });
+    Ok(())
+}
+
+/// Tells the primary that this replica doesn't take over, since its last changes didn't come in time.
+async fn give_up(handover: Handover, control: &mpsc::Sender<Message>) -> anyhow::Result<()> {
+    warn!("the primary didn't send its last changes in time, so this replica gives up taking over");
+    let text = "the replica gave up taking over".to_owned();
+    control
+        .send(Message::Refused {
+            refusal: nova_replication::Refusal::Failed,
+            text,
+        })
+        .await?;
+    handover.answer.send(Err(Refusal::new(
+        "PROMOTE_FAILED",
+        format!(
+            "the primary didn't send its last changes within {} seconds, so this replica gave up. The primary accepts \
+             writes again",
+            TAKE_OVER_TIME.as_secs()
+        ),
+    )));
+    Ok(())
+}
+
+/// How often a replica that takes over looks whether it has stored the last change.
+const HANDOVER_CHECK: Duration = Duration::from_millis(10);
+
+fn far_future() -> Instant {
+    Instant::now() + Duration::from_secs(86_400)
+}
+
+/// Becomes the primary once every change of the old one is stored, tells it, and answers.
+async fn take_over(
+    hub: &Arc<Hub>,
+    answer: Answer,
+    control: mpsc::Sender<Message>,
+    sender: &mut Stopping<anyhow::Result<()>>,
+) -> anyhow::Result<Option<Promotion>> {
+    let promoted = {
+        let hub = Arc::clone(hub);
+        tokio::task::spawn_blocking(move || hub.become_primary()).await?
+    };
+    let term = match promoted {
+        Ok(term) => term,
+        Err(error) => {
+            answer.send(Err(Refusal::new("PROMOTE_FAILED", format!("{error:#}"))));
+            return Err(error);
+        }
+    };
+    let terms = hub.lock_state().terms.clone();
+    // The old primary refuses writes from now on. If it doesn't hear it, it does so anyway, since it handed over.
+    if control.send(Message::Replaced(terms)).await.is_ok() {
+        drop(control);
+        let _ = timeout(Duration::from_secs(5), &mut sender.0).await;
+    }
+    answer.send(Ok(promoted_message(&term)));
+    Ok(None)
 }
 
 /// Reads how the primary answers JOIN. While it makes a copy, it says every second that it is still there.

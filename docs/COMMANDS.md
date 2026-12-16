@@ -28,6 +28,8 @@ to write and query over HTTP.
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
+| `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
+| `REPLICA PROMOTE [FORCE]` | Make a replica the [primary](#promoting-a-replica) |
 | `REPLICATE <lowest> <highest>` | Only for replicas: turn this connection into a [replication](#replication) stream |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -339,6 +341,34 @@ client needs this command.
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
 
+`REPLICA` shows on one line the role of the server (`off`, `primary`, `replica`, `handing_over`, `replaced`, or
+`installing`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
+it is connected, how many changes and milliseconds it is behind, and how many copies it got. A primary adds one
+`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
+the end. It needs the right `admin`.
+
+### Promoting a replica
+
+`REPLICA PROMOTE`, sent to a replica, makes it the primary without losing a write:
+
+1. The replica asks its primary to hand over. The primary refuses writes from then on, with `READ_ONLY`.
+2. The primary sends its last changes, and the replica stores them.
+3. The replica begins a new term, accepts writes, and answers `OK`.
+4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.
+
+If the primary doesn't send its last changes within 30 seconds, the replica gives up with `PROMOTE_FAILED`, and the
+primary accepts writes again. If the connection breaks after the primary stopped accepting writes, it keeps refusing
+them, since it can't know whether the replica took over.
+
+When the primary doesn't answer, `REPLICA PROMOTE` is refused with `PRIMARY_UNREACHABLE`, which says how recent the data
+of the replica is. **Make sure that the old primary is off**, then send `REPLICA PROMOTE FORCE`: the replica becomes the
+primary with what it has. Writes that only the old primary had are lost, and two primaries that both accept writes
+would part ways for good. A replica that is still receiving a copy of the data can't be promoted at all.
+
+`REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
+again, in a new term. Other replicas don't follow the new primary by themselves yet: start them with a new data
+directory and `replica_of` set to it. Both commands need the right `admin`.
+
 ## Logging in
 
 If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
@@ -435,7 +465,12 @@ identifier that a client can match on without parsing the human-readable message
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
-| `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary |
+| `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary. A primary that hands over to a replica answers the same |
+| `REPLACED` | A replica [took over](#promoting-a-replica) from this server, which accepts no writes. The message names it |
+| `NOT_REPLICA` | `REPLICA PROMOTE` was sent to a server that isn't a replica |
+| `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is |
+| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
+| `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | The replica and the primary have no version of replication in common. The message says which to upgrade |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
