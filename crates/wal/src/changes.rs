@@ -135,6 +135,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!((rest, end), (1, seen[2].0));
+
+        // Nothing durable after `from` gives nothing, and `each` can stop early.
+        let nothing = read_changes(&path, after_first, after_first, |_, _| unreachable!());
+        assert_eq!(nothing.unwrap(), after_first);
+        let mut taken = 0;
+        let end = read_changes(&path, 0, wal.bytes(), |_, _| {
+            taken += 1;
+            taken < 2
+        })
+        .unwrap();
+        assert_eq!((taken, end), (2, seen[1].0));
     }
 
     #[test]
@@ -193,6 +204,69 @@ mod tests {
             crate::repair(&path, crate::LogEnd::Open, crate::RepairOptions::default()).unwrap();
         assert_eq!(repaired.report.writes, 2);
         assert_eq!(timestamps(&path), [1, 2]);
+    }
+
+    /// A salted log whose first frame is a position with another version byte, and `extra` bytes after it.
+    fn log_with_position_version(path: &std::path::Path, version: u8, extra: usize) {
+        let salt = 0x1234_5678;
+        let mut payload = crate::payload::encode_position(&position());
+        payload[2] = version;
+        payload.resize(payload.len() + extra, 0);
+        let mut bytes = crate::format::encode_start(salt);
+        let len = u32::try_from(payload.len()).unwrap();
+        bytes.extend_from_slice(
+            &crate::format::Format::Salted(salt).header(len, crc32fast::hash(&payload)),
+        );
+        bytes.extend_from_slice(&payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_plain_log_has_no_position_and_no_changes() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log.wal");
+        std::fs::write(&path, write(1).0).unwrap();
+        assert_eq!(Wal::read_position(&path).unwrap(), None);
+        assert!(matches!(
+            read_changes(&path, 0, 1 << 20, |_, _| true),
+            Err(crate::WalError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn a_position_of_a_newer_version_stops_the_changes_without_damage() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log.wal");
+        log_with_position_version(&path, 2, 0);
+        assert_eq!(Wal::read_position(&path).unwrap(), None);
+        assert!(matches!(
+            read_changes(&path, 0, 1 << 20, |_, _| true),
+            Err(crate::WalError::UnsupportedRecord)
+        ));
+    }
+
+    #[test]
+    fn a_position_with_version_zero_or_a_wrong_length_is_damage() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log.wal");
+        for (version, extra) in [(0, 0), (1, 3)] {
+            log_with_position_version(&path, version, extra);
+            assert!(Wal::read_position(&path).unwrap_err().is_damage());
+            assert!(
+                read_changes(&path, 0, 1 << 20, |_, _| true)
+                    .unwrap_err()
+                    .is_damage()
+            );
+        }
+    }
+
+    #[test]
+    fn a_payload_that_is_too_large_is_refused() {
+        let payload = vec![0; crate::MAX_PAYLOAD_BYTES as usize + 1];
+        assert!(matches!(
+            WalFrame::from_payload(&payload),
+            Err(crate::WalError::Corrupt(_))
+        ));
     }
 
     #[test]
