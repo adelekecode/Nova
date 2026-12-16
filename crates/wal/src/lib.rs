@@ -172,6 +172,18 @@ impl WalFrame {
         Self::encode(size, |payload| payload::add_point(payload, series, point))
     }
 
+    /// Checks that [`Self::record`] can encode a point of a series, without encoding one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that [`Self::record`] would.
+    pub fn check_record(series: &SeriesKey) -> Result<(), WalError> {
+        if payload::check_point(series)? > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::BatchTooLarge);
+        }
+        Ok(())
+    }
+
     /// Encodes multiple points as one atomic frame.
     ///
     /// # Errors
@@ -209,14 +221,44 @@ impl WalFrame {
         payload::decode(&self.0[HEADER_BYTES..])
     }
 
-    /// Returns a frame with the payload of a write from another log, as replication sends it.
+    /// Encodes a command, such as a deletion. Only salted logs take one. What it holds is up to the engine, which
+    /// reads it back with [`WalFrame::command`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the payload isn't a valid write with points, or one of a newer version.
+    /// Returns an error if the command is empty or too long.
+    pub fn with_command(command: &[u8]) -> Result<Self, WalError> {
+        if command.is_empty() {
+            return Err(WalError::Corrupt("an empty command"));
+        }
+        let payload = payload::encode_command(command);
+        if payload.len() > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::Corrupt("payload exceeds limit"));
+        }
+        Self::new(&payload)
+    }
+
+    /// Returns what a command holds, or `None` if the frame has points.
+    #[must_use]
+    pub fn command(&self) -> Option<&[u8]> {
+        let payload = self.payload();
+        payload::is_command(payload)
+            .then(|| payload::decode_command(payload).ok())
+            .flatten()
+    }
+
+    /// Returns a frame with the payload of a write or a command from another log, as replication sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload isn't a valid write with points or a command, or one of a newer version.
     pub fn from_payload(payload: &[u8]) -> Result<Self, WalError> {
         if payload.len() > MAX_PAYLOAD_BYTES as usize {
             return Err(WalError::Corrupt("payload exceeds limit"));
+        }
+        if payload::is_command(payload) {
+            payload::decode_command(payload)?;
+            return Self::new(payload);
         }
         if payload::decode(payload)?.is_empty() {
             return Err(WalError::Corrupt("a write without points"));
@@ -454,6 +496,46 @@ impl Wal {
             Frame::Position { position, .. } => Ok(Some(position)),
             Frame::Damaged { error, .. } => Err(error),
             _ => Ok(None),
+        }
+    }
+
+    /// Returns the command that a log ends with, if its last change is one. Marks after it don't count, and neither
+    /// does an unfinished frame at the end.
+    ///
+    /// The engine carries out a command and stores its effect elsewhere while the log is locked, so only the last
+    /// change of the last log can be a command whose effect is missing after a crash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or it is damaged or from a newer version.
+    pub fn last_command(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, WalError> {
+        let mut reader = FrameReader::new(File::open(path)?);
+        let format = reader.begin()?;
+        if format == Format::Plain {
+            return Ok(None);
+        }
+        let mut last = None;
+        loop {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(last);
+            }
+            let len = match parse(format, window, offset, false) {
+                Frame::Command { len, command } => {
+                    last = Some(command);
+                    len
+                }
+                Frame::Complete { len, .. } => {
+                    last = None;
+                    len
+                }
+                Frame::Mark { len, .. } | Frame::Position { len, .. } => len,
+                Frame::Unfinished => return Ok(last),
+                Frame::Unknown { .. } => return Err(WalError::UnsupportedRecord),
+                Frame::Damaged { error, .. } => return Err(error),
+            };
+            reader.advance(len);
         }
     }
 
@@ -780,7 +862,12 @@ impl Wal {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
-                Frame::Mark { len, .. } | Frame::Position { len, .. } => reader.advance(len),
+                // A command was carried out when it was written.
+                Frame::Mark { len, .. }
+                | Frame::Position { len, .. }
+                | Frame::Command { len, .. } => {
+                    reader.advance(len);
+                }
                 Frame::Unfinished if end == LogEnd::Closed => return Err(UNFINISHED_IN_CLOSED_LOG),
                 Frame::Unfinished => {
                     repair_tail(path, offset)?;

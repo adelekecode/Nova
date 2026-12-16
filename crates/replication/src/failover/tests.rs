@@ -1,0 +1,822 @@
+//! A simulation of voters: messages are cut, dropped, and delayed, voters crash and pause, and their clocks run at
+//! different speeds. The checker fails if two voters hold a lease at the same moment, or two win the same term.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::*;
+use crate::Position;
+
+/// Random numbers that the seed decides, so that a failure can be repeated.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit.max(1)
+    }
+
+    fn chance(&mut self, per_million: u64) -> bool {
+        self.below(1_000_000) < per_million
+    }
+}
+
+/// One voter in the simulation, with what survives its crashes.
+struct Slot {
+    node: Option<Node>,
+    setup: Setup,
+    stored: Votes,
+    /// What `REPLICATION` says: whether it was the primary.
+    was_primary: bool,
+    history: History,
+    may_stand: bool,
+    /// Its clock runs this many thousandths as fast as the simulation's.
+    rate: u64,
+    offset: Millis,
+    down_until: Millis,
+    paused_until: Millis,
+    restarts: u64,
+}
+
+impl Slot {
+    fn clock(&self, now: Millis) -> Millis {
+        self.offset + now * self.rate / 1000
+    }
+
+    fn running(&self, now: Millis) -> bool {
+        self.node.is_some() && now >= self.paused_until
+    }
+}
+
+struct Delivery {
+    from: usize,
+    to: usize,
+    envelope: Envelope,
+    message: VoterMessage,
+}
+
+/// What a run may do to the voters.
+#[derive(Clone, Copy)]
+struct Chaos {
+    voters: usize,
+    witness: bool,
+    /// Seconds of faults, followed by seconds in which all is well.
+    faulty_seconds: u64,
+    calm_seconds: u64,
+    mistake: Option<Mistake>,
+    /// The largest difference of clock speeds, in thousandths.
+    drift: u64,
+}
+
+struct Sim {
+    random: Random,
+    now: Millis,
+    slots: Vec<Slot>,
+    queue: BTreeMap<(Millis, u64), Delivery>,
+    sent: u64,
+    /// Voters in different groups can't reach each other.
+    groups: Vec<u8>,
+    groups_until: Millis,
+    drop_per_million: u64,
+    longest_delay: Millis,
+    winners: HashMap<u64, usize>,
+    leases_seen: u64,
+    elections_won: u64,
+}
+
+const STEP: Millis = 10;
+
+impl Sim {
+    fn new(seed: u64, chaos: Chaos) -> Self {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let stream = StreamId::from_bytes([7; 16]);
+        let addresses: Vec<String> = (0..chaos.voters)
+            .map(|voter| format!("10.0.0.{voter}:7422"))
+            .collect();
+        let checksum = VotersChecksum::of(&addresses);
+        let first = History {
+            term: 1,
+            position: Position::ZERO,
+        };
+        let slots = (0..chaos.voters)
+            .map(|me| {
+                let witness = chaos.witness && me == chaos.voters - 1;
+                let mut server = [0; 16];
+                server[0] = u8::try_from(me).unwrap() + 1;
+                let setup = Setup {
+                    me,
+                    voters: chaos.voters,
+                    server: ServerId::from_bytes(server),
+                    stream,
+                    checksum,
+                    address: addresses[me].clone(),
+                    witness,
+                    timing: Timing::default(),
+                };
+                let rate = 1000 - chaos.drift / 2 + random.below(chaos.drift + 1);
+                Slot {
+                    node: None,
+                    stored: Votes::new(stream, checksum, 1),
+                    was_primary: me == 0,
+                    history: if witness { History::default() } else { first },
+                    may_stand: !witness,
+                    setup,
+                    rate,
+                    offset: random.below(1_000_000),
+                    down_until: 0,
+                    paused_until: 0,
+                    restarts: 0,
+                }
+            })
+            .collect();
+        let mut sim = Self {
+            random,
+            now: 0,
+            slots,
+            queue: BTreeMap::new(),
+            sent: 0,
+            groups: vec![0; chaos.voters],
+            groups_until: 0,
+            drop_per_million: 0,
+            longest_delay: 5,
+            winners: HashMap::new(),
+            leases_seen: 0,
+            elections_won: 0,
+        };
+        for voter in 0..chaos.voters {
+            sim.start(voter, chaos.mistake);
+        }
+        sim
+    }
+
+    fn start(&mut self, voter: usize, mistake: Option<Mistake>) {
+        let seed = self.random.next();
+        let slot = &mut self.slots[voter];
+        let clock = slot.clock(self.now);
+        let mut node = Node::new(
+            slot.setup.clone(),
+            slot.stored,
+            slot.was_primary,
+            slot.history,
+            seed,
+            clock,
+        );
+        node.mistake = mistake;
+        node.set_history(slot.history, slot.may_stand);
+        slot.node = Some(node);
+        slot.restarts += 1;
+    }
+
+    fn faults(&mut self, mistake: Option<Mistake>) {
+        let voters = self.slots.len();
+        let random = &mut self.random;
+        if self.now >= self.groups_until && random.chance(2_000) {
+            for group in &mut self.groups {
+                *group = u8::try_from(random.below(2)).unwrap();
+            }
+            self.groups_until = self.now + 500 + random.below(12_000);
+        } else if self.now >= self.groups_until {
+            self.groups.fill(0);
+        }
+        if random.chance(1_000) {
+            self.drop_per_million =
+                [0, 0, 50_000, 200_000, 500_000][usize::try_from(random.below(5)).unwrap()];
+            self.longest_delay = [5, 50, 300, 2_000][usize::try_from(random.below(4)).unwrap()];
+        }
+        if random.chance(1_000) {
+            let voter = usize::try_from(random.below(voters as u64)).unwrap();
+            let slot = &mut self.slots[voter];
+            if slot.node.is_some() {
+                slot.node = None;
+                slot.down_until = self.now + 100 + random.below(8_000);
+            }
+        }
+        if random.chance(600) {
+            let voter = usize::try_from(random.below(voters as u64)).unwrap();
+            self.slots[voter].paused_until = self.now + 100 + random.below(9_000);
+        }
+        for voter in 0..voters {
+            if self.slots[voter].node.is_none() && self.now >= self.slots[voter].down_until {
+                self.start(voter, mistake);
+            }
+        }
+    }
+
+    fn calm(&mut self, mistake: Option<Mistake>) {
+        self.groups.fill(0);
+        self.drop_per_million = 0;
+        self.longest_delay = 5;
+        for voter in 0..self.slots.len() {
+            self.slots[voter].paused_until = self.slots[voter].paused_until.min(self.now);
+            if self.slots[voter].node.is_none() {
+                self.start(voter, mistake);
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        let due: Vec<_> = self
+            .queue
+            .range(..=(self.now, u64::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            let delivery = self.queue.remove(&key).unwrap();
+            let slot = &self.slots[delivery.to];
+            if slot.node.is_none() {
+                continue;
+            }
+            if self.now < slot.paused_until {
+                self.sent += 1;
+                self.queue.insert((slot.paused_until, self.sent), delivery);
+                continue;
+            }
+            self.deliver(delivery)?;
+        }
+        for voter in 0..self.slots.len() {
+            if self.slots[voter].running(self.now) {
+                let clock = self.slots[voter].clock(self.now);
+                let out = self.slots[voter].node.as_mut().unwrap().tick(clock);
+                self.carry_out(voter, out)?;
+            }
+        }
+        self.write();
+        self.check()
+    }
+
+    fn deliver(&mut self, delivery: Delivery) -> Result<(), String> {
+        let to = delivery.to;
+        let clock = self.slots[to].clock(self.now);
+        let slot = &mut self.slots[to];
+        let node = slot.node.as_mut().unwrap();
+        // A replica gets the changes of the primary that it follows, as RFC 0021 sends them.
+        if let VoterMessage::Beat(beat) = &delivery.message
+            && beat.primary
+            && !slot.setup.witness
+            && !node.is_primary()
+            && delivery.envelope.term >= node.votes().term
+            && beat.history > slot.history
+        {
+            slot.history = beat.history;
+            node.set_history(slot.history, slot.may_stand);
+        }
+        let out = node.receive(delivery.from, &delivery.envelope, delivery.message, clock);
+        self.carry_out(to, out)
+    }
+
+    fn carry_out(&mut self, voter: usize, out: Vec<Output>) -> Result<(), String> {
+        for output in out {
+            match output {
+                Output::Store(stored) => {
+                    self.slots[voter].stored = stored;
+                    // A crash right after storing loses what would have followed.
+                    if self.random.chance(2_000) {
+                        let pause = 100 + self.random.below(3_000);
+                        let slot = &mut self.slots[voter];
+                        slot.node = None;
+                        slot.down_until = self.now + pause;
+                        return Ok(());
+                    }
+                }
+                Output::Send {
+                    to,
+                    envelope,
+                    message,
+                } => {
+                    if self.groups[voter] != self.groups[to]
+                        || self.random.chance(self.drop_per_million)
+                    {
+                        continue;
+                    }
+                    let delay = 1 + self.random.below(self.longest_delay);
+                    self.sent += 1;
+                    self.queue.insert(
+                        (self.now + delay, self.sent),
+                        Delivery {
+                            from: voter,
+                            to,
+                            envelope,
+                            message,
+                        },
+                    );
+                }
+                Output::Promote { term, .. } => {
+                    if let Some(&winner) = self.winners.get(&term)
+                        && winner != voter
+                    {
+                        return Err(format!("voters {winner} and {voter} both won term {term}"));
+                    }
+                    self.winners.insert(term, voter);
+                    self.elections_won += 1;
+                    let slot = &mut self.slots[voter];
+                    slot.was_primary = true;
+                    slot.history.term = term;
+                }
+                Output::StepDown { .. } => self.slots[voter].was_primary = false,
+                Output::Follow { .. } | Output::Decided { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The primary confirms a write whenever it holds a lease.
+    fn write(&mut self) {
+        for slot in &mut self.slots {
+            if !slot.running(self.now) {
+                continue;
+            }
+            let clock = slot.clock(self.now);
+            let node = slot.node.as_mut().unwrap();
+            if node.is_primary() && node.holds_lease(clock) {
+                slot.history.position = Position::new(slot.history.position.get() + 1);
+                node.set_history(slot.history, slot.may_stand);
+            }
+        }
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        let holders: Vec<usize> = (0..self.slots.len())
+            .filter(|&voter| {
+                let slot = &self.slots[voter];
+                slot.running(self.now)
+                    && slot
+                        .node
+                        .as_ref()
+                        .unwrap()
+                        .holds_lease(slot.clock(self.now))
+            })
+            .collect();
+        if holders.len() > 1 {
+            return Err(format!(
+                "voters {holders:?} hold a lease at {} ms",
+                self.now
+            ));
+        }
+        self.leases_seen += holders.len() as u64;
+        Ok(())
+    }
+
+    fn holder(&self) -> Option<usize> {
+        (0..self.slots.len()).find(|&voter| {
+            let slot = &self.slots[voter];
+            slot.running(self.now)
+                && slot
+                    .node
+                    .as_ref()
+                    .unwrap()
+                    .holds_lease(slot.clock(self.now))
+        })
+    }
+}
+
+/// Runs one simulation, and returns what went wrong, if anything.
+fn run(seed: u64, chaos: Chaos) -> Result<Sim, String> {
+    let mut sim = Sim::new(seed, chaos);
+    let fail = |error: String| format!("seed {seed}: {error}");
+    while sim.now < chaos.faulty_seconds * 1000 {
+        sim.faults(chaos.mistake);
+        sim.step().map_err(fail)?;
+        sim.now += STEP;
+    }
+    sim.calm(chaos.mistake);
+    let end = sim.now + chaos.calm_seconds * 1000;
+    while sim.now < end {
+        sim.step().map_err(fail)?;
+        sim.now += STEP;
+    }
+    Ok(sim)
+}
+
+fn runs() -> u64 {
+    std::env::var("NOVA_FAILOVER_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(60)
+}
+
+const THREE: Chaos = Chaos {
+    voters: 3,
+    witness: true,
+    faulty_seconds: 90,
+    calm_seconds: 30,
+    mistake: None,
+    drift: 200,
+};
+
+#[test]
+fn never_two_leases_or_two_winners_of_a_term_and_a_primary_once_all_is_well() {
+    let mut elections = 0;
+    for (chaos, seeds) in [
+        (THREE, 0..runs()),
+        (
+            Chaos {
+                witness: false,
+                ..THREE
+            },
+            1000..1000 + runs() / 2,
+        ),
+        (Chaos { voters: 5, ..THREE }, 2000..2000 + runs() / 2),
+    ] {
+        for seed in seeds {
+            let sim = run(seed, chaos).unwrap_or_else(|error| panic!("{error}"));
+            assert!(
+                sim.holder().is_some(),
+                "seed {seed}: no primary after {} calm seconds",
+                chaos.calm_seconds
+            );
+            assert!(sim.leases_seen > 0);
+            elections += sim.elections_won;
+        }
+    }
+    // The faults are rough enough that primaries are replaced often.
+    assert!(elections > runs(), "only {elections} elections");
+}
+
+#[test]
+fn a_killed_primary_is_replaced_within_seven_seconds() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, Chaos { drift: 0, ..THREE });
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        sim.slots[0].node = None;
+        sim.slots[0].down_until = Millis::MAX;
+        let killed = sim.now;
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now - killed < 7_000,
+                "seed {seed}: no new primary after 7 s"
+            );
+        }
+        assert_eq!(sim.holder(), Some(1));
+    }
+}
+
+#[test]
+fn a_primary_cut_off_from_the_others_stops_before_a_replica_takes_over() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        sim.groups = vec![1, 0, 0];
+        sim.groups_until = Millis::MAX;
+        let cut = sim.now;
+        let mut stopped = None;
+        while sim.holder() != Some(1) {
+            if stopped.is_none() && sim.holder().is_none() {
+                stopped = Some(sim.now);
+            }
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(sim.now - cut < 10_000, "seed {seed}");
+        }
+        let stopped = stopped.expect("the old primary stopped first");
+        assert!(
+            stopped - cut <= 4_500,
+            "seed {seed}: it stopped after {} ms",
+            stopped - cut
+        );
+    }
+}
+
+#[test]
+fn a_primary_cut_off_from_one_voter_keeps_its_lease() {
+    let mut sim = Sim::new(3, THREE);
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    // The replica no longer hears the primary, but the witness does.
+    sim.groups = vec![0, 1, 0];
+    sim.groups_until = Millis::MAX;
+    while sim.now < 30_000 {
+        sim.step().unwrap();
+        assert_eq!(sim.holder(), Some(0), "at {} ms", sim.now);
+        sim.now += STEP;
+    }
+    assert_eq!(
+        sim.slots[1].stored.term, 1,
+        "the replica raised nobody's term"
+    );
+    assert_eq!(sim.slots[2].stored.term, 1);
+}
+
+#[test]
+fn a_replica_that_may_not_stand_never_takes_over() {
+    let mut sim = Sim::new(5, THREE);
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    sim.slots[1].may_stand = false;
+    let history = sim.slots[1].history;
+    sim.slots[1]
+        .node
+        .as_mut()
+        .unwrap()
+        .set_history(history, false);
+    sim.slots[0].node = None;
+    sim.slots[0].down_until = Millis::MAX;
+    while sim.now < 60_000 {
+        sim.step().unwrap();
+        assert_eq!(sim.holder(), None);
+        sim.now += STEP;
+    }
+}
+
+#[test]
+fn the_replica_with_the_longest_history_wins() {
+    let five = Chaos {
+        voters: 5,
+        drift: 0,
+        ..THREE
+    };
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, five);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        // Replica 2 got further than the others before the primary died.
+        let ahead = History {
+            term: 1,
+            position: Position::new(sim.slots[0].history.position.get() + 100),
+        };
+        sim.slots[2].history = ahead;
+        sim.slots[2].node.as_mut().unwrap().set_history(ahead, true);
+        sim.slots[0].node = None;
+        sim.slots[0].down_until = Millis::MAX;
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(sim.now < 20_000, "seed {seed}");
+        }
+        assert_eq!(sim.holder(), Some(2), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_released_lease_lets_a_replica_take_over_at_once() {
+    let mut sim = Sim::new(9, THREE);
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    let clock = sim.slots[0].clock(sim.now);
+    let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+    assert!(!sim.slots[0].node.as_ref().unwrap().holds_lease(clock));
+    sim.carry_out(0, out).unwrap();
+    sim.slots[0].may_stand = false;
+    let history = sim.slots[0].history;
+    sim.slots[0]
+        .node
+        .as_mut()
+        .unwrap()
+        .set_history(history, false);
+    let released = sim.now;
+    while sim.holder().is_none() {
+        sim.step().unwrap();
+        sim.now += STEP;
+        assert!(
+            sim.now - released < 2_000,
+            "the replica waited for the lease"
+        );
+    }
+    assert_eq!(sim.holder(), Some(1));
+}
+
+/// `REPLICA PROMOTE` makes the replica that it runs on stand at once, once the primary released its lease, though
+/// another replica may also stand. Without `FORCE`, a replica that may not stand doesn't.
+#[test]
+fn a_replica_asked_to_stand_wins_once_the_lease_is_released() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let clock = sim.slots[1].clock(sim.now);
+        sim.slots[1].may_stand = false;
+        let history = sim.slots[1].history;
+        let node = sim.slots[1].node.as_mut().unwrap();
+        node.set_history(history, false);
+        assert!(node.stand_now(clock, false).is_empty(), "seed {seed}");
+        sim.slots[1].may_stand = true;
+        sim.slots[1]
+            .node
+            .as_mut()
+            .unwrap()
+            .set_history(history, true);
+        let clock = sim.slots[0].clock(sim.now);
+        let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+        sim.carry_out(0, out).unwrap();
+        sim.slots[0].may_stand = false;
+        let history = sim.slots[0].history;
+        let node = sim.slots[0].node.as_mut().unwrap();
+        node.set_history(history, false);
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+        let asked = sim.now;
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            // Without the random wait, even if its first `ASK` came before the release.
+            assert!(sim.now - asked < 200, "seed {seed}: nobody won at once");
+        }
+        assert_eq!(sim.holder(), Some(1), "seed {seed}");
+    }
+}
+
+#[test]
+fn voters_of_another_setup_are_refused() {
+    let mut sim = Sim::new(1, THREE);
+    let node = sim.slots[1].node.as_mut().unwrap();
+    let envelope = Envelope {
+        stream: StreamId::from_bytes([8; 16]),
+        voters: VotersChecksum([0; 32]),
+        term: 99,
+        sender: ServerId::from_bytes([9; 16]),
+    };
+    let out = node.receive(0, &envelope, VoterMessage::Release, 0);
+    assert!(matches!(
+        out.as_slice(),
+        [Output::Send {
+            message: VoterMessage::Refused {
+                refusal: Refusal::OtherStream,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert_eq!(node.votes().term, 1);
+    let refused = VoterMessage::Refused {
+        refusal: Refusal::OtherStream,
+        text: String::new(),
+    };
+    assert!(node.receive(0, &envelope, refused, 0).is_empty());
+    // Nor does it listen to itself, or to a voter that isn't in the list.
+    let own = Envelope {
+        stream: StreamId::from_bytes([7; 16]),
+        ..envelope
+    };
+    assert!(node.receive(1, &own, VoterMessage::Release, 0).is_empty());
+    assert!(node.receive(3, &own, VoterMessage::Release, 0).is_empty());
+}
+
+#[test]
+fn a_primary_that_restarts_with_a_newer_term_stored_steps_down() {
+    let setup = Sim::new(0, THREE).slots[0].setup.clone();
+    let mut votes = Votes::new(setup.stream, setup.checksum, 5);
+    votes.voted_for = Some(ServerId::from_bytes([2; 16]));
+    let history = History {
+        term: 4,
+        position: Position::new(10),
+    };
+    let mut node = Node::new(setup.clone(), votes, true, history, 1, 0);
+    assert!(!node.is_primary());
+    assert_eq!(node.tick(0).first(), Some(&Output::StepDown { term: 5 }));
+    // One whose history is newer than its votes stores the term first.
+    let node = Node::new(setup, votes, true, History { term: 6, ..history }, 1, 0);
+    assert!(node.is_primary());
+    assert_eq!(node.votes().term, 6);
+    assert_eq!(node.votes().voted_for, None);
+}
+
+/// Runs until the checker fails, and returns how.
+fn find(mistake: Mistake) -> String {
+    let chaos = Chaos {
+        mistake: Some(mistake),
+        drift: 200,
+        ..THREE
+    };
+    for seed in 0..400 {
+        if let Err(error) = run(seed, chaos) {
+            return error;
+        }
+    }
+    panic!("the simulation didn't find {mistake:?}");
+}
+
+#[test]
+fn the_simulation_finds_a_lease_counted_from_the_answer() {
+    let error = find(Mistake::LeaseFromAnswer);
+    assert!(error.contains("hold a lease"), "{error}");
+}
+
+#[test]
+fn the_simulation_finds_a_vote_without_the_extra_wait() {
+    let error = find(Mistake::NoExtraWait);
+    assert!(error.contains("hold a lease"), "{error}");
+}
+
+#[test]
+fn a_vote_is_stored_before_it_leaves_and_holds_after_a_restart() {
+    let sim = Sim::new(0, THREE);
+    let setup = sim.slots[2].setup.clone();
+    let votes = Votes::new(setup.stream, setup.checksum, 1);
+    let history = History::default();
+    let mut witness = Node::new(setup.clone(), votes, false, history, 1, 0);
+    let envelope = |sender: u8| Envelope {
+        stream: setup.stream,
+        voters: setup.checksum,
+        term: 1,
+        sender: ServerId::from_bytes([sender; 16]),
+    };
+    let ask = |term| {
+        VoterMessage::Ask(Ask {
+            pre: false,
+            term,
+            term_id: TermId::from_bytes([4; 16]),
+            history: History {
+                term: 1,
+                position: Position::new(3),
+            },
+        })
+    };
+    // Right after its start, it waits for any lease to be over.
+    let out = witness.receive(1, &envelope(2), ask(2), 10);
+    assert!(out.iter().any(|output| matches!(
+        output,
+        Output::Decided {
+            reason: Reason::LeaseHeld,
+            ..
+        }
+    )));
+    assert_eq!(witness.votes().term, 1, "a no stores nothing");
+    let out = witness.receive(1, &envelope(2), ask(2), 5_000);
+    let stored = out
+        .iter()
+        .position(|output| matches!(output, Output::Store(_)));
+    let sent = out
+        .iter()
+        .position(|output| matches!(output, Output::Send { .. }));
+    assert!(stored.unwrap() < sent.unwrap(), "{out:?}");
+    let Some(Output::Store(votes)) = stored.map(|index| out[index].clone()) else {
+        unreachable!()
+    };
+    // After a restart, it still voted in term 2, and answers the same candidate again.
+    let mut witness = Node::new(setup.clone(), votes, false, history, 2, 100_000);
+    let out = witness.receive(0, &envelope(1), ask(2), 200_000);
+    assert!(out.iter().any(|output| matches!(
+        output,
+        Output::Decided {
+            reason: Reason::VotedElsewhere,
+            ..
+        }
+    )));
+    let out = witness.receive(1, &envelope(2), ask(2), 200_000);
+    assert!(out.iter().any(|output| matches!(
+        output,
+        Output::Decided {
+            reason: Reason::Yes,
+            ..
+        }
+    )));
+    assert!(!out.iter().any(|output| matches!(output, Output::Store(_))));
+}
+
+#[test]
+fn a_new_witness_learns_the_stream_from_the_first_voter_with_the_same_list() {
+    let sim = Sim::new(3, THREE);
+    let mut setup = sim.slots[2].setup.clone();
+    assert!(setup.witness);
+    let stream = setup.stream;
+    setup.stream = StreamId::NONE;
+    let votes = Votes::new(StreamId::NONE, setup.checksum, 0);
+    let mut node = Node::new(setup.clone(), votes, false, History::default(), 1, 0);
+    let envelope = Envelope {
+        stream,
+        voters: setup.checksum,
+        term: 1,
+        sender: ServerId::from_bytes([9; 16]),
+    };
+    // Another list teaches it nothing.
+    let other = Envelope {
+        voters: VotersChecksum([1; 32]),
+        ..envelope
+    };
+    node.receive(0, &other, VoterMessage::Release, 0);
+    assert!(node.stream().is_none());
+    let out = node.receive(0, &envelope, VoterMessage::Release, 0);
+    assert_eq!(node.stream(), stream);
+    assert!(matches!(out.first(), Some(Output::Store(votes)) if votes.stream == stream));
+    // Then it holds on to it.
+    let another = Envelope {
+        stream: StreamId::from_bytes([8; 16]),
+        ..envelope
+    };
+    node.receive(0, &another, VoterMessage::Release, 0);
+    assert_eq!(node.stream(), stream);
+}

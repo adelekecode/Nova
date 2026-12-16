@@ -1,13 +1,24 @@
 use std::{
+    collections::HashSet,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use nova_types::{Point, SeriesKey};
+use nova_storage::{Wal, WalFrame};
+use nova_types::{Point, Retention, Selector, SeriesKey};
 use tempfile::tempdir;
 
 use super::ReplicationOptions;
-use crate::{Engine, EngineOptions, logs};
+use crate::{
+    Engine, EngineError, EngineOptions, PreparedWrite,
+    checkpoint::{Stage, tests::hook},
+    logs,
+};
 
 const STREAM: [u8; 16] = [5; 16];
 
@@ -33,7 +44,7 @@ fn timestamps(engine: &Engine, series: &str) -> Vec<i64> {
 }
 
 /// Reads every durable change after `after`.
-fn changes_after(engine: &Engine, after: u64) -> Vec<Vec<u8>> {
+pub fn changes_after(engine: &Engine, after: u64) -> Vec<Vec<u8>> {
     let mut cursor = engine
         .find_change(after)
         .unwrap()
@@ -129,6 +140,47 @@ fn positions_survive_a_restart_and_a_new_term_starts_a_new_log() {
 }
 
 #[test]
+fn closed_writes_refuse_all_but_a_primarys_until_they_open_again() {
+    let (directory, primary_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    assert_eq!(engine.close_writes().unwrap(), 1);
+
+    let is_closed = |result: Result<(), EngineError>| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, EngineError::Closed), "{error}");
+        assert_eq!(error.code(), "READ_ONLY");
+    };
+    is_closed(engine.write(key("cpu"), &Point::new(2, 1.0)));
+    let write = PreparedWrite::point(key("cpu"), Point::new(3, 1.0)).unwrap();
+    match engine.try_commit(vec![write]) {
+        Ok(commit) => is_closed(commit.result),
+        // It waits for the writer instead, which refuses it.
+        Err(writes) => is_closed(engine.commit(writes).map(|_| ())),
+    }
+    is_closed(engine.delete_series(key("cpu"), 0, 10));
+    is_closed(engine.set_retention("cpu".parse().unwrap(), "1d".parse().unwrap()));
+    // What a primary sent is still stored.
+    primary.write(key("disk"), &Point::new(1, 1.0)).unwrap();
+    primary.flush().unwrap();
+    assert_eq!(
+        engine.apply_changes(&changes_after(&primary, 0)).unwrap(),
+        2
+    );
+    engine.open_writes();
+    engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 4]);
+    assert_eq!(timestamps(&engine, "disk"), [1]);
+    assert_eq!(engine.replication_position(), Some(3));
+
+    // A new term begins the wait before points expire again.
+    assert_eq!(engine.shared.terms_begun(), 0);
+    engine.start_term(2, [2; 16]).unwrap();
+    assert_eq!(engine.shared.terms_begun(), 1);
+}
+
+#[test]
 fn logs_are_kept_for_replicas_until_they_take_too_much() {
     let directory = tempdir().unwrap();
     let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
@@ -200,4 +252,218 @@ fn a_replica_can_begin_its_stream_after_it_opened() {
     let replica = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
     assert_eq!(replica.replication_position(), Some(3));
     assert_eq!(changes_after(&replica, 0), changes_after(&primary, 0));
+}
+
+/// Counts the changes that are commands, not points.
+fn commands_in(changes: &[Vec<u8>]) -> usize {
+    let frames = changes
+        .iter()
+        .map(|payload| WalFrame::from_payload(payload).unwrap());
+    frames.filter(|frame| frame.command().is_some()).count()
+}
+
+fn selector(text: &str) -> Selector {
+    text.parse().unwrap()
+}
+
+#[test]
+fn deletions_and_rules_reach_a_replica_in_their_place_among_the_points() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    let replica = Engine::open_with_options(replica_directory.path(), options(1 << 30)).unwrap();
+    let years = Retention::from_millis(10 * 365 * 24 * 60 * 60 * 1000);
+
+    for timestamp in 1..=4 {
+        primary
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    primary.set_retention(selector("mem"), years).unwrap();
+    primary.delete_series(key("cpu"), 2, 3).unwrap();
+    primary.write(key("cpu"), &Point::new(3, 2.0)).unwrap();
+    // A rule that isn't there changes nothing, so the log gets nothing either.
+    assert!(!primary.remove_retention(selector("disk")).unwrap());
+    primary.set_retention(selector("disk"), years).unwrap();
+    assert!(primary.remove_retention(selector("disk")).unwrap());
+    primary
+        .delete_matching(selector("cpu{host=~\"a.*\"}"), 0, 0)
+        .unwrap();
+
+    let changes = changes_after(&primary, 0);
+    assert_eq!(changes.len(), 10);
+    assert_eq!(commands_in(&changes), 5);
+    let position = primary.replication_position().unwrap();
+    assert_eq!(replica.apply_changes(&changes).unwrap(), position);
+    // The last change was a deletion, so a replica has every limit once it gets there.
+    assert_eq!(primary.last_limit_change(), position);
+    assert_eq!(replica.last_limit_change(), position);
+    for engine in [&primary, &replica] {
+        assert_eq!(timestamps(engine, "cpu"), [1, 3, 4]);
+        assert_eq!(engine.retention_rules().len(), 1);
+        assert_eq!(engine.retention_rules()[0].selector, selector("mem"));
+    }
+    assert_eq!(
+        replica.change_checksum(position - 1).unwrap(),
+        primary.change_checksum(position - 1).unwrap()
+    );
+    // The replica's log has the same changes, for its own replicas.
+    assert_eq!(changes_after(&replica, 0), changes);
+
+    drop(replica);
+    let replica = Engine::open_with_options(replica_directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(replica.replication_position(), Some(position));
+    assert_eq!(timestamps(&replica, "cpu"), [1, 3, 4]);
+    assert_eq!(replica.retention_rules().len(), 1);
+}
+
+#[test]
+fn without_replication_the_log_gets_no_commands() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    engine.delete_series(key("cpu"), 1, 1).unwrap();
+    engine
+        .set_retention(selector("cpu"), Retention::from_millis(1))
+        .unwrap();
+    let number = engine.shared.lock_log().number;
+    let path = logs::path(directory.path(), number);
+    assert_eq!(Wal::last_command(path).unwrap(), None);
+}
+
+/// The log decides: a change that it has counts, even if its file couldn't be stored.
+#[test]
+fn a_command_whose_file_failed_is_carried_out_before_the_next_write_or_at_a_start() {
+    for is_restart in [false, true] {
+        let directory = tempdir().unwrap();
+        let is_armed = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&is_armed);
+        let failing = hook(move |stage| {
+            if stage == Stage::DeletionStored && armed.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("planned"));
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), options(1 << 30), failing).unwrap();
+        for timestamp in 1..=3 {
+            engine
+                .write(key("cpu"), &Point::new(timestamp, 1.0))
+                .unwrap();
+        }
+        is_armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
+            "IO"
+        );
+        let position = engine.replication_position().unwrap();
+        assert_eq!(position, 4);
+        let engine = if is_restart {
+            drop(engine);
+            Engine::open_with_options(directory.path(), options(1 << 30)).unwrap()
+        } else {
+            engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
+            engine
+        };
+        let expected: &[i64] = if is_restart { &[2, 3] } else { &[2, 3, 4] };
+        assert_eq!(timestamps(&engine, "cpu"), expected, "{is_restart}");
+        assert_eq!(engine.metrics().deletions.get(), 1);
+        // Carrying it out again adds nothing to the log, and the next start doesn't do it a third time.
+        let after = position + u64::from(!is_restart);
+        assert_eq!(engine.replication_position(), Some(after));
+        drop(engine);
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(timestamps(&engine, "cpu"), expected);
+        assert_eq!(engine.metrics().deletions.get(), 0);
+    }
+}
+
+/// A deletion stays listed while its log is the last one, so that a start knows that it was stored.
+#[test]
+fn a_stored_deletion_is_not_carried_out_again_at_a_start() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    engine.delete_series(key("cpu"), 1, 1).unwrap();
+    let id = engine.shared.deletions().iter().next().unwrap().id();
+    let finished = HashSet::from([id]);
+    let retire = || {
+        let mut files = engine.shared.lock_files();
+        engine
+            .shared
+            .retire_deletions(&mut files, &finished)
+            .unwrap();
+        engine.shared.deletions().len()
+    };
+    // Its points can be gone from every file, but its log is still the last one.
+    assert_eq!(retire(), 1);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(engine.metrics().deletions.get(), 0);
+    engine.write(key("cpu"), &Point::new(1, 2.0)).unwrap();
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1]);
+    assert_eq!(engine.metrics().deletions.get(), 0);
+    let id = engine.shared.deletions().iter().next().unwrap().id();
+    let finished = HashSet::from([id]);
+    let retire = || {
+        let mut files = engine.shared.lock_files();
+        engine
+            .shared
+            .retire_deletions(&mut files, &finished)
+            .unwrap();
+        engine.shared.deletions().len()
+    };
+    new_log(&engine);
+    assert_eq!(retire(), 0);
+}
+
+#[test]
+fn a_damaged_command_from_a_primary_is_refused() {
+    let directory = tempdir().unwrap();
+    let replica = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let damaged = WalFrame::with_command(&[1, 0, 0]).unwrap();
+    let error = replica
+        .apply_changes(&[damaged.payload().to_vec()])
+        .unwrap_err();
+    assert_eq!(error.code(), "CORRUPT");
+    assert_eq!(replica.replication_position(), Some(0));
+}
+
+#[test]
+fn a_change_is_described_as_the_commands_that_make_it_again() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let week = Retention::from_millis(7 * 24 * 60 * 60 * 1000);
+    engine
+        .write(key("cpu{host=\"a\"}"), &Point::new(5, 1.5))
+        .unwrap();
+    engine.delete_series(key("cpu"), 2, 3).unwrap();
+    engine
+        .delete_series(key("mem"), i64::MIN, i64::MAX)
+        .unwrap();
+    engine
+        .delete_matching(selector("cpu{host=~\"a.*\"}"), i64::MIN, i64::MAX)
+        .unwrap();
+    engine.set_retention(selector("mem"), week).unwrap();
+    assert!(engine.remove_retention(selector("mem")).unwrap());
+
+    let lines: Vec<_> = changes_after(&engine, 0)
+        .iter()
+        .flat_map(|change| super::describe_change(change).unwrap())
+        .collect();
+    let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "WRITE cpu{host=\"a\"} 5 1.5",
+            "DELETE cpu 2 3",
+            "DELETE mem ALL",
+            "DELETE MATCHING cpu{host=~\"a.*\"} ALL",
+            &format!("RETENTION SET mem {week}"),
+            "RETENTION REMOVE mem",
+        ]
+    );
+    assert_eq!(lines[0].timestamp, Some(5));
+    assert!(lines[1..].iter().all(|line| line.timestamp.is_none()));
+    assert!(super::describe_change(b"not a change").is_err());
 }

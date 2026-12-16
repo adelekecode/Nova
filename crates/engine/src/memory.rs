@@ -2,7 +2,7 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
@@ -10,7 +10,7 @@ use std::{
 
 use nova_index::{IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
-use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
+use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
 use crate::EngineError;
@@ -42,15 +42,24 @@ pub struct MemoryLimits {
     pub segment_points: usize,
     /// Bytes after which a segment is sealed.
     pub segment_bytes: usize,
+    /// How long the first point of a segment can be in memory before the segment is sealed. Zero means as long as it
+    /// takes to reach the other limits.
+    pub segment_age: Duration,
 }
 
 impl Default for MemoryLimits {
-    /// 2 GiB in total, in segments of one million points or 64 MiB.
+    /// 2 GiB in total, in segments of one million points, 64 MiB, or ten seconds.
     fn default() -> Self {
         Self {
             total_bytes: 2 * 1024 * 1024 * 1024,
             segment_points: 1_000_000,
             segment_bytes: 64 * 1024 * 1024,
+            // Tests that take longer would have segments that they don't expect.
+            segment_age: if cfg!(test) {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(10)
+            },
         }
     }
 }
@@ -282,8 +291,15 @@ impl Memory {
         is_careful: bool,
         created: &mut Vec<SeriesId>,
     ) -> Result<Vec<(SeriesId, Point)>, EngineError> {
+        // Points of one series are mostly next to each other, and share its key. Comparing keys that are shared is
+        // quick.
+        let mut last: Option<(&SeriesKey, SeriesId)> = None;
         let known = records.iter().map(|WalRecord { series, point }| {
-            let id = self.index.id(series)?;
+            let id = match last {
+                Some((key, id)) if key == series => id,
+                _ => self.index.id(series)?,
+            };
+            last = Some((series, id));
             Some((id, point.clone()))
         });
         if let Some(known) = known.collect() {
@@ -491,6 +507,19 @@ impl Memory {
         for (id, point) in points {
             self.active.insert(id, &point);
         }
+        if self.active.first_at.is_none() && !self.active.is_empty() {
+            self.active.first_at = Some(Instant::now());
+        }
+    }
+
+    /// Returns whether the first point of the active segment has been in memory for longer than its limit.
+    pub fn is_old(&self) -> bool {
+        let age = self.limits.segment_age;
+        !age.is_zero()
+            && self
+                .active
+                .first_at
+                .is_some_and(|first| first.elapsed() >= age)
     }
 
     /// Returns whether the active segment should be sealed.
@@ -710,13 +739,15 @@ impl Memory {
 /// The points of many series that were written during one period.
 #[derive(Default)]
 pub struct Segment {
-    series: HashMap<SeriesId, Buffer>,
+    series: IdMap<Buffer>,
     points: usize,
     buffer_bytes: usize,
     /// The latest timestamp of any point.
     newest: Option<i64>,
     /// The number of the log that all points are from.
     log: u64,
+    /// When the first point arrived.
+    first_at: Option<Instant>,
 }
 
 impl Segment {

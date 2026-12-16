@@ -14,7 +14,7 @@ use crate::{
 /// The longest message, kind and contents, in bytes.
 pub const MAX_MESSAGE_BYTES: u32 = 1024 * 1024;
 /// The length before a message, and its checksum after it.
-const FRAME_BYTES: usize = 8;
+pub(crate) const FRAME_BYTES: usize = 8;
 /// What a primary may put into one `CHANGES`, so that the message stays within its limit.
 pub const MAX_CHANGES_BYTES: usize = MAX_MESSAGE_BYTES as usize - 64;
 
@@ -40,6 +40,9 @@ pub struct JoinRequest {
     pub last: Option<LastChange>,
     /// The highest kind of record in a log that it understands.
     pub newest_record: u8,
+    /// It asks for a new copy whatever it has, since its own changes split from the primary's and were set aside.
+    /// Sent only when set, so that an older primary reads every other `JOIN`.
+    pub wants_copy: bool,
 }
 
 /// `STATE`: what the primary sends every second, also while nothing is written.
@@ -82,7 +85,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    const fn to_byte(self) -> u8 {
+    pub(crate) const fn to_byte(self) -> u8 {
         match self {
             Self::Diverged => 1,
             Self::OtherStream => 2,
@@ -93,7 +96,7 @@ impl Refusal {
         }
     }
 
-    const fn from_byte(code: u8) -> Self {
+    pub(crate) const fn from_byte(code: u8) -> Self {
         match code {
             1 => Self::Diverged,
             2 => Self::OtherStream,
@@ -137,10 +140,13 @@ pub enum Message {
         terms: Terms,
         after: Position,
     },
-    /// 11: a copy follows. The stream goes on after `position`.
+    /// 11: a copy follows. The stream goes on after `position`, the last change in the copy, whose CRC-32 is
+    /// `checksum`, or 0 if there is none.
     Copy {
         stream: StreamId,
+        terms: Terms,
         position: Position,
+        checksum: u32,
         files: Vec<CopiedFile>,
     },
     /// 12: part of a file of a copy.
@@ -162,6 +168,8 @@ pub enum Message {
     Last(Position),
     /// 17
     Refused { refusal: Refusal, text: String },
+    /// 18: the two histories split, and these are the primary's terms, so that the replica can tell where.
+    Diverged { terms: Terms, text: String },
 }
 
 impl Message {
@@ -180,6 +188,7 @@ impl Message {
             Self::State(_) => 15,
             Self::Last(_) => 16,
             Self::Refused { .. } => 17,
+            Self::Diverged { .. } => 18,
         }
     }
 }
@@ -223,6 +232,9 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
                     .position(last.position)
                     .u32(last.checksum),
             };
+            if join.wants_copy {
+                out.u8(1);
+            }
         }
         Message::Confirm(position) | Message::Last(position) => {
             out.position(*position);
@@ -241,10 +253,14 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         }
         Message::Copy {
             stream,
+            terms,
             position,
+            checksum,
             files,
         } => {
-            out.bytes16(stream.to_bytes()).position(*position);
+            out.bytes16(stream.to_bytes());
+            add_terms(&mut out, terms);
+            out.position(*position).u32(*checksum);
             add_files(&mut out, files);
         }
         Message::Data {
@@ -271,6 +287,10 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         }
         Message::Refused { refusal, text } => {
             out.u8(refusal.to_byte()).text(text);
+        }
+        Message::Diverged { terms, text } => {
+            add_terms(&mut out, terms);
+            out.text(text);
         }
     }
     let len = count(buffer.len() - begin - 4);
@@ -347,12 +367,23 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
             } else {
                 None
             };
+            // Only sent when set, so that each `JOIN` is written in one way.
+            let wants_copy = if input.is_empty() {
+                false
+            } else if input.u8()? == 1 {
+                true
+            } else {
+                return Err(
+                    Damaged("a JOIN ends with something other than asking for a copy").into(),
+                );
+            };
             Message::Join(JoinRequest {
                 server,
                 name,
                 stream,
                 last,
                 newest_record,
+                wants_copy,
             })
         }
         2 => Message::Confirm(input.position()?),
@@ -366,7 +397,9 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         },
         11 => Message::Copy {
             stream: input.stream()?,
+            terms: read_terms(input)?,
             position: input.position()?,
+            checksum: input.u32()?,
             files: read_files(input)?,
         },
         12 => Message::Data {
@@ -395,6 +428,10 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         16 => Message::Last(input.position()?),
         17 => Message::Refused {
             refusal: Refusal::from_byte(input.u8()?),
+            text: input.text()?.to_owned(),
+        },
+        18 => Message::Diverged {
+            terms: read_terms(input)?,
             text: input.text()?.to_owned(),
         },
         kind => return Err(DecodeError::UnknownKind(kind)),
@@ -428,4 +465,4 @@ fn read_files(input: &mut Reader<'_>) -> Result<Vec<CopiedFile>, DecodeError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

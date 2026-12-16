@@ -1043,18 +1043,22 @@ impl Checkpointer {
     fn removable(&mut self) -> Option<Cutoffs> {
         let rules = self.shared.rules.get();
         let now = self.shared.now();
-        let settled = self.settling.check(&rules, now);
+        let settled = self.settling.check(&rules, self.shared.terms_begun(), now);
         if settled < self.shared.expiry_delay || !rules.can_expire() {
             return None;
         }
         let newest = self.shared.newest()?;
-        Some(Cutoffs::new(rules, now.wall.min(newest)))
+        Some(Cutoffs::new(
+            rules,
+            now.wall.min(newest).min(self.shared.removal_time()?),
+        ))
     }
 
     /// Does the same, and includes what rollups still need.
     fn removable_with_needs(&mut self) -> Option<Cutoffs> {
         let cutoffs = self.removable()?;
-        if cutoffs.rollups().is_empty() {
+        // The primary calculates the values of a follower, and its own points are kept until it has.
+        if cutoffs.rollups().is_empty() || self.shared.is_following() {
             return Some(cutoffs);
         }
         let files = self.shared.lock_files();
@@ -1971,6 +1975,7 @@ pub mod tests {
             total_bytes: 256 * 1024,
             segment_points: 10_000,
             segment_bytes: 64 * 1024,
+            segment_age: std::time::Duration::ZERO,
         },
     };
 

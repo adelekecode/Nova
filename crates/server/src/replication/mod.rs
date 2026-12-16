@@ -7,9 +7,16 @@
 //! ones arrive while the disk is busy. A third task sends what it confirms. They talk through channels, and nothing
 //! that a client writes waits for any of them.
 
+pub mod aside;
+mod copy;
+mod failover;
 mod frames;
+mod lag;
 mod primary;
+mod promote;
+mod rejoin;
 mod replica;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -19,9 +26,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -30,13 +37,20 @@ use nova_replication::{
     Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
     StreamState, Terms, decide_join,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{SharedEngine, commands::Refusal};
 
+pub use failover::vote;
+pub use failover::{
+    FailoverMode, FailoverReport, FailoverSettings, Voters, accepted as accepted_vote, parse_vote,
+    serve_voter,
+};
 pub use primary::serve_replica;
+pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
+pub use report::{Report, measure};
 
 /// The versions of the protocol that this server speaks.
 const VERSION: u32 = 1;
@@ -64,11 +78,14 @@ pub struct ReplicationSettings {
     pub replica_of: Option<String>,
     /// How the primary shows this replica.
     pub replica_name: Option<String>,
+    /// How many milliseconds a replica can be behind and still be ready. 0 sets no limit.
+    pub max_lag_ms: u64,
     pub primary_user: Option<String>,
     pub primary_password_file: Option<PathBuf>,
     pub primary_tls: bool,
     pub primary_tls_ca: Option<PathBuf>,
     pub primary_allow_unencrypted: bool,
+    pub failover: FailoverSettings,
 }
 
 /// What [`prepare`] found before the engine opens.
@@ -78,10 +95,19 @@ pub struct Prepared {
     keep_log_bytes: u64,
     follow: Option<nova_client::Options>,
     name: String,
+    copied: Option<copy::About>,
+    max_lag_ms: Option<u64>,
+    failover: Option<failover::Plan>,
+    connect: Connect,
+    wants_copy: bool,
 }
 
+/// Makes the settings for following the primary at an address, from the settings of this server.
+type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
+
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
-/// replication is off for this server.
+/// replication is off for this server. A replica puts a copy that it received from its primary in place of its data
+/// here, and a primary deletes copies that it didn't finish sending.
 ///
 /// # Errors
 ///
@@ -100,9 +126,34 @@ pub fn prepare(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
     };
-    let state = match stored {
+    let witness = settings.failover.witness;
+    let mut state = match stored {
+        Some(state) if (state.role == Role::Witness) != witness => {
+            if witness {
+                bail!(
+                    "{} belongs to a server with data, and a witness needs a directory of its own",
+                    directory.display()
+                );
+            }
+            bail!(
+                "{} belongs to a witness. Set witness, or give this server another directory",
+                directory.display()
+            );
+        }
         Some(state) => {
             warn_if_settings_differ(&state, settings);
+            state
+        }
+        None if witness => {
+            if has_data(directory)? {
+                bail!(
+                    "a witness has no data, and {} has some, so give the witness a directory of its own",
+                    directory.display()
+                );
+            }
+            let mut state = ReplicationState::new_primary()?;
+            state.role = Role::Witness;
+            state.stream = StreamId::NONE;
             state
         }
         None => match &settings.replica_of {
@@ -121,21 +172,40 @@ pub fn prepare(
                 state
             }
             None if settings.enabled => ReplicationState::new_primary()?,
-            None => return Ok(None),
+            None => return off(settings),
         },
     };
     if state.role == Role::Off {
-        return Ok(None);
+        return off(settings);
+    }
+    let mut failover = failover::plan(directory, &settings.failover)?;
+    if let Some(plan) = &mut failover
+        && state.role != Role::Witness
+    {
+        plan.add_follows(|address| client_options(address, settings))?;
     }
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     save(&path, &state)?;
+    if state.role == Role::Replica {
+        copy::install(directory, &path, &mut state)?;
+    } else if state.role != Role::Witness {
+        nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
+    }
+    let wants_copy = rejoin::wants_copy(directory, state.role)?;
+    let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = if state.role == Role::Replica {
         Some(client_options(&state.address, settings)?)
     } else {
         None
     };
+    let connect: Connect = {
+        let settings = settings.clone();
+        Arc::new(move |address: &str| client_options(address, &settings))
+    };
     Ok(Some(Prepared {
+        connect,
+        wants_copy,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory)),
@@ -143,7 +213,18 @@ pub fn prepare(
         state,
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
+        copied,
+        max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
+        failover,
     }))
+}
+
+/// Replication is off, which failover needs.
+fn off(settings: &ReplicationSettings) -> anyhow::Result<Option<Prepared>> {
+    if settings.failover.mode != FailoverMode::Off {
+        bail!("failover needs replication: set replication, or replica_of on a replica");
+    }
+    Ok(None)
 }
 
 impl Prepared {
@@ -153,11 +234,12 @@ impl Prepared {
         if self.state.stream.is_none() {
             return None;
         }
-        Some(options_for(
-            self.state.stream,
-            &self.state.terms,
-            self.keep_log_bytes,
-        ))
+        let mut options = options_for(self.state.stream, &self.state.terms, self.keep_log_bytes);
+        // The data of a replica can begin with a copy, whose logs don't say where the stream is.
+        if let Some(copied) = &self.copied {
+            options.start = copied.position.get();
+        }
+        Some(options)
     }
 
     /// Returns the role that the file has.
@@ -301,6 +383,10 @@ pub struct Following {
     pub failure: Option<String>,
     /// Whether a connection is open.
     pub connected: bool,
+    /// When the primary reached which position, by its clock.
+    lag: lag::Lag,
+    /// When the primary said something last.
+    heard_at: Option<Instant>,
 }
 
 /// A replica that is connected to this primary.
@@ -310,6 +396,8 @@ pub struct Connected {
     pub name: String,
     /// Everything up to this position is on its disk.
     pub confirmed: Position,
+    /// How many milliseconds it is behind.
+    pub behind_ms: u64,
 }
 
 /// What every connection and task of replication shares.
@@ -325,8 +413,29 @@ pub struct Hub {
     slots: Arc<Semaphore>,
     replicas: Mutex<Vec<Connected>>,
     following: Mutex<Following>,
-    follow: Option<nova_client::Options>,
+    /// How this replica connects to its primary. Automatic failover can point it at another one.
+    follow: Mutex<Option<nova_client::Options>>,
+    /// Counts the times that failover pointed this replica at another primary, which ends its connection.
+    retarget: watch::Sender<u64>,
     name: String,
+    /// Where the last copy from the primary ended, if this replica's data began with one.
+    copied: Option<copy::About>,
+    /// Becomes true once a copy from the primary is complete, and the server has to start again to put it in place.
+    copy_ready: watch::Sender<bool>,
+    /// How far behind a replica may be and still be ready.
+    max_lag_ms: Option<u64>,
+    /// What the logs that are kept for replicas take, as last measured. Measuring reads a directory.
+    kept_bytes: AtomicU64,
+    /// Hands `REPLICA PROMOTE` to the task that follows the primary.
+    promotions: mpsc::Sender<promote::Promotion>,
+    /// What that task takes when it starts.
+    promotion_requests: Mutex<Option<mpsc::Receiver<promote::Promotion>>>,
+    /// Automatic failover, if it is on.
+    voting: Option<failover::Voting>,
+    /// How to follow another primary, for `REPLICA OF`.
+    connect: Connect,
+    /// Set once this replica's own changes were set aside, until it has a new copy.
+    wants_copy: AtomicBool,
 }
 
 impl Hub {
@@ -338,8 +447,16 @@ impl Hub {
             keep_log_bytes,
             follow,
             name,
+            copied,
+            max_lag_ms,
+            failover,
+            connect,
+            wants_copy,
         } = prepared;
         let (durable, _) = watch::channel(());
+        // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
+        engine.set_following(!state.role.accepts_writes());
+        let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),
             path,
@@ -350,8 +467,18 @@ impl Hub {
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
             following: Mutex::default(),
-            follow,
+            follow: Mutex::new(follow),
+            retarget: watch::Sender::new(0),
             name,
+            copied,
+            copy_ready: watch::Sender::new(false),
+            max_lag_ms,
+            kept_bytes: AtomicU64::new(0),
+            promotions,
+            promotion_requests: Mutex::new(Some(promotion_requests)),
+            voting: failover.map(failover::Voting::new),
+            connect,
+            wants_copy: AtomicBool::new(wants_copy),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -383,6 +510,165 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns the data directory.
+    fn directory(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn copy_is_ready(&self) {
+        report::count_copy();
+        self.copy_ready.send_replace(true);
+    }
+
+    fn set_read_only(&self, is_read_only: bool) {
+        self.read_only.store(is_read_only, Ordering::Relaxed);
+    }
+
+    /// Takes what `REPLICA PROMOTE` sends to the task that follows the primary. Only that task can.
+    fn take_promotions(&self) -> Option<mpsc::Receiver<promote::Promotion>> {
+        self.promotion_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Returns how many milliseconds this replica was behind its primary when it last heard from it, if it did.
+    fn lag_at_last_contact_ms(&self) -> Option<u64> {
+        let own = Position::new(self.engine.replication_position().unwrap_or(0));
+        let mut following = self.lock_following();
+        following.primary.as_ref()?;
+        Some(following.lag.behind_ms(own, 0))
+    }
+
+    /// Returns how this replica connects to its primary now.
+    fn follow_options(&self) -> Option<nova_client::Options> {
+        self.follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Points this replica at the primary that the voters chose, at `address`. The connection to the old one ends.
+    /// Writes a file, so it runs on a thread for blocking work.
+    fn retarget(&self, address: &str, options: nova_client::Options) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        if state.role != Role::Replica {
+            return Ok(());
+        }
+        let mut following = state.clone();
+        address.clone_into(&mut following.address);
+        save(&self.path, &following)?;
+        *state = following;
+        drop(state);
+        *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
+        self.retarget.send_modify(|count| *count += 1);
+        info!(
+            primary = address,
+            "the voters chose another primary, so this replica follows it"
+        );
+        Ok(())
+    }
+
+    /// Returns whether automatic failover chooses the primary, so that people don't promote replicas.
+    fn failover_promotes(&self) -> bool {
+        self.voting.as_ref().is_some_and(failover::Voting::promotes)
+    }
+
+    /// Asks the voters to elect this replica, and returns the term that they chose.
+    ///
+    /// # Errors
+    ///
+    /// Says why they didn't.
+    pub(super) async fn stand(
+        &self,
+        force: bool,
+    ) -> Result<(u64, nova_replication::TermId), Refusal> {
+        match &self.voting {
+            Some(voting) => voting.stand(force).await,
+            None => Err(Refusal::new("PROMOTE_FAILED", "failover is off")),
+        }
+    }
+
+    /// Turns failover off for good on this server, for `REPLICA PROMOTE ALONE`. Returns `false` if it was off already.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't.
+    pub(super) async fn turn_failover_off(self: &Arc<Self>) -> Result<bool, Refusal> {
+        if self.voting.is_none() {
+            return Ok(false);
+        }
+        let hub = Arc::clone(self);
+        let turned = tokio::task::spawn_blocking(move || {
+            hub.voting
+                .as_ref()
+                .map_or(Ok(false), failover::Voting::turn_off)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error))
+        .and_then(|result| result);
+        turned.map_err(|error| {
+            warn!(error = format!("{error:#}"), "can't turn failover off");
+            Refusal::new("PROMOTE_FAILED", format!("{error:#}"))
+        })
+    }
+
+    /// Gives up the lease of this primary, if it holds one, so that the voters needn't wait for it.
+    pub(super) fn release_lease(&self) {
+        if let Some(voting) = &self.voting {
+            voting.release();
+        }
+    }
+
+    /// Refuses a write unless this primary holds a lease from the voters, if failover needs one. Checked without a
+    /// lock, when a write arrives and when it is confirmed.
+    #[must_use]
+    pub fn lease_refusal(&self) -> Option<Refusal> {
+        self.voting.as_ref()?.lease_refusal()
+    }
+
+    /// Returns whether this server only votes, and has no data.
+    #[must_use]
+    pub fn is_witness(&self) -> bool {
+        self.role() == Role::Witness
+    }
+
+    /// Lets another voter in with `VOTE`, if failover is on.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't.
+    pub fn admit_voter(&self, lowest: u32, highest: u32, place: usize) -> Result<usize, Refusal> {
+        match &self.voting {
+            Some(voting) => voting.admit(lowest, highest, place),
+            None => Err(Refusal::new(
+                "FAILOVER_OFF",
+                "the setting failover isn't on for this server",
+            )),
+        }
+    }
+
+    /// Returns whether a copy from the primary waits to be put in place, which the server does when it starts again.
+    #[must_use]
+    pub fn has_copy(&self) -> bool {
+        *self.copy_ready.borrow()
+    }
+
+    /// Returns whether this replica lacks data that it can follow from: it has none yet, waits for a copy to be put in
+    /// place, or set its own changes aside and waits for a new copy. Such a replica can't be promoted or stand.
+    #[must_use]
+    pub fn lacks_data(&self) -> bool {
+        self.lock_state().stream.is_none()
+            || self.has_copy()
+            || self.wants_copy.load(Ordering::Relaxed)
+    }
+
+    /// Waits until a copy from the primary waits to be put in place.
+    pub async fn wait_for_copy(&self) {
+        let mut ready = self.copy_ready.subscribe();
+        let _ = ready.wait_for(|ready| *ready).await;
+    }
+
     /// Returns the role of this server.
     pub fn role(&self) -> Role {
         self.lock_state().role
@@ -406,14 +692,26 @@ impl Hub {
     /// Refuses a request that would change data, unless this server may.
     pub fn refuse_changes(&self) -> Option<Refusal> {
         if !self.read_only.load(Ordering::Relaxed) {
-            return None;
+            return self.lease_refusal();
         }
         let state = self.lock_state();
-        let message = match state.role {
-            Role::Replica => format!("this server is a replica; write to {}", state.address),
-            role => format!("this server is {}, and accepts no writes", role.name()),
-        };
-        Some(Refusal::new("READ_ONLY", message))
+        Some(match state.role {
+            Role::Replica => Refusal::new(
+                "READ_ONLY",
+                format!("this server is a replica; write to {}", state.address),
+            ),
+            Role::Replaced => Refusal::new(
+                "REPLACED",
+                format!(
+                    "another server took over: the replica {}. This one accepts no writes",
+                    state.address
+                ),
+            ),
+            role => Refusal::new(
+                "READ_ONLY",
+                format!("this server is {}, and accepts no writes", role.name()),
+            ),
+        })
     }
 
     /// Takes the place of a replica that wants to connect.
@@ -476,15 +774,17 @@ impl Hub {
         let decision = decide_join(stream, &terms, end, can_send.then_some(after), join);
         Ok(match decision {
             Decision::Continue { after, check } => {
+                // The terms agree already. The checksum is a second check, which needs the change on both sides: a
+                // replica sends 0 when its data began with a copy whose last change it doesn't know, and a primary
+                // that kept no logs for replicas doesn't have it either.
                 let checksum = match check {
-                    Some(_) => engine.change_checksum(after.get())?,
-                    None => None,
+                    Some(sent) if sent != 0 => engine.change_checksum(after.get())?,
+                    _ => None,
                 };
                 match (check, checksum) {
                     (Some(sent), Some(own)) if sent != own => {
                         Answer::Refuse(nova_replication::Refusal::Diverged)
                     }
-                    (Some(_), None) => Answer::Copy,
                     _ => Answer::Continue {
                         stream,
                         terms,
@@ -503,6 +803,7 @@ impl Hub {
             server,
             name,
             confirmed: after,
+            behind_ms: 0,
         });
         Listed {
             hub: Arc::clone(self),
@@ -510,10 +811,11 @@ impl Hub {
         }
     }
 
-    fn confirm(&self, server: ServerId, position: Position) {
+    fn confirm(&self, server: ServerId, position: Position, behind_ms: u64) {
         let mut replicas = self.lock_replicas();
         if let Some(replica) = replicas.iter_mut().find(|replica| replica.server == server) {
             replica.confirmed = replica.confirmed.max(position);
+            replica.behind_ms = behind_ms;
         }
     }
 
@@ -528,7 +830,13 @@ impl Hub {
                 let checksum = if position == 0 {
                     Some(0)
                 } else {
-                    self.engine.change_checksum(position)?
+                    // The last change of a copy is in no log of this replica.
+                    self.engine.change_checksum(position)?.or_else(|| {
+                        self.copied
+                            .as_ref()
+                            .filter(|copied| copied.position.get() == position)
+                            .map(|copied| copied.checksum)
+                    })
                 };
                 checksum.map(|checksum| {
                     let position = Position::new(position);
@@ -549,6 +857,7 @@ impl Hub {
             stream,
             last,
             newest_record: NEWEST_RECORD,
+            wants_copy: self.wants_copy.load(Ordering::Relaxed),
         })
     }
 
@@ -583,6 +892,20 @@ impl Hub {
 
     fn note_following(&self, change: impl FnOnce(&mut Following)) {
         change(&mut self.lock_following());
+    }
+
+    /// Notes what the primary said about its stream. Points expire by the primary's clock, but only once this replica
+    /// has every change of a limit that the primary had made, since it could otherwise remove points too soon.
+    fn note_primary(&self, state: StreamState) {
+        let position = self.engine.replication_position().unwrap_or(0);
+        if position >= state.last_limit_change.get() {
+            self.engine.note_primary_time(state.clock_ms);
+        }
+        self.note_following(|following| {
+            following.lag.note(state.clock_ms, state.position);
+            following.heard_at = Some(Instant::now());
+            following.primary = Some(state);
+        });
     }
 }
 

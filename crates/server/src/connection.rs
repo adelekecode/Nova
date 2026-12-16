@@ -263,6 +263,14 @@ pub async fn serve(
         session.finish_writes().await;
         if end || *session.shutdown.borrow() {
             session.send().await?;
+            if let (Some(from), Some(hub)) = (session.voting.take(), &services.replication) {
+                let Session {
+                    input, shutdown, ..
+                } = session;
+                let rest = input.bytes[input.start..].to_vec();
+                let hub = Arc::clone(hub);
+                return replication::serve_voter(input.reader, rest, hub, from, shutdown).await;
+            }
             if let (Some(place), Some(hub)) = (session.replicating.take(), &services.replication) {
                 let Session {
                     input,
@@ -390,6 +398,8 @@ struct Session<'a, R, W> {
     shutdown: watch::Receiver<bool>,
     /// Set once the client asked for replication, which takes over the connection.
     replicating: Option<OwnedSemaphorePermit>,
+    /// The place of the voter that sent `VOTE`, whose messages this connection reads after the answer.
+    voting: Option<usize>,
 }
 
 /// A client that has to log in.
@@ -479,6 +489,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             wrong_passwords: 0,
             shutdown,
             replicating: None,
+            voting: None,
         }
     }
 
@@ -570,6 +581,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             self.refuse(request.kind(), right_needed(right)).await;
             return Ok(false);
         }
+        if let Some(refusal) = self.refuse_on_witness(&request) {
+            self.refuse(request.kind(), refusal).await;
+            return Ok(false);
+        }
         if let Some(refusal) = self.refuse_changes(&request) {
             self.refuse(request.kind(), refusal).await;
             return Ok(false);
@@ -578,10 +593,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             redis::Request::Replicate(lowest, highest) => {
                 return Ok(self.start_replicating(lowest, highest).await);
             }
+            redis::Request::Vote(lowest, highest, place) => {
+                return Ok(self.start_voting(lowest, highest, place).await);
+            }
             redis::Request::Connection(command) => return self.manage(command).await,
             redis::Request::Login(login) => return self.authenticate(&login).await,
             redis::Request::Nova(command) => self.execute(command).await,
             redis::Request::Info => self.show_info().await,
+            redis::Request::Replica(command) => self.execute_replica(command).await,
             redis::Request::TimeSeries(command) => self.execute_redis(command).await,
         }
         Ok(false)
@@ -595,15 +614,61 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             .flatten()
     }
 
+    /// Refuses to confirm a write while this primary holds no lease from the voters of automatic failover.
+    fn lease_refusal(&self) -> Option<Refusal> {
+        self.services.replication.as_ref()?.lease_refusal()
+    }
+
+    /// Refuses all but logging in, `VOTE`, and `REPLICA` on a witness, which has no data.
+    fn refuse_on_witness(&self, request: &redis::Request) -> Option<Refusal> {
+        let hub = self.services.replication.as_ref()?;
+        let allowed = matches!(
+            request,
+            redis::Request::Login(_)
+                | redis::Request::Connection(_)
+                | redis::Request::Vote(..)
+                | redis::Request::Replica(_)
+                | redis::Request::Nova(Command::Ping)
+        );
+        (!allowed && hub.is_witness()).then(|| {
+            Refusal::new(
+                "WITNESS",
+                "this server is a witness: it only votes for automatic failover, and has no data",
+            )
+        })
+    }
+
+    /// Answers `VOTE`. Returns whether the connection ends here, as it does when it is switched over.
+    async fn start_voting(&mut self, lowest: u32, highest: u32, place: usize) -> bool {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let admitted = match &self.services.replication {
+            None => Err(replication_off()),
+            Some(hub) => hub.admit_voter(lowest, highest, place),
+        };
+        match admitted {
+            Ok(from) => {
+                self.finish(
+                    RequestKind::Connection,
+                    started,
+                    Ok(Reply::Simple(replication::accepted_vote())),
+                );
+                self.voting = Some(from);
+                true
+            }
+            Err(refusal) => {
+                self.finish(RequestKind::Connection, started, Err(refusal));
+                false
+            }
+        }
+    }
+
     /// Answers `REPLICATE`. Returns whether the connection ends here, as it does when it is switched over.
     async fn start_replicating(&mut self, lowest: u32, highest: u32) -> bool {
         let started = Instant::now();
         self.finish_writes().await;
         let admitted = match &self.services.replication {
-            None => Err(Refusal::new(
-                "REPLICATION_OFF",
-                "the setting replication isn't on for this server",
-            )),
+            None => Err(replication_off()),
             Some(hub) => hub.admit(lowest, highest),
         };
         match admitted {
@@ -720,12 +785,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     let command = match parse_auth(line) {
                         Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
                         None if is_guest => Err(login_needed()),
-                        None => match replication::parse_replicate(line) {
-                            Some(versions) => versions.map(|(lowest, highest)| {
-                                redis::Request::Replicate(lowest, highest)
-                            }),
-                            None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
-                        },
+                        None => parse_line(line),
                     };
                     return Ok(Some(Request { command, length }));
                 }
@@ -952,6 +1012,18 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.finish(RequestKind::Info, started, Ok(reply));
     }
 
+    /// Answers `REPLICA`. A promotion can take up to half a minute, while the replica stores the last changes of its
+    /// primary.
+    async fn execute_replica(&mut self, command: replication::ReplicaCommand) {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let result = match &self.services.replication {
+            None => Err(replication_off()),
+            Some(hub) => hub.execute(command).await,
+        };
+        self.finish(RequestKind::Replica, started, result);
+    }
+
     /// Answers a request, and counts it.
     fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
         let metrics = self.services.monitor.metrics.request(kind);
@@ -1133,6 +1205,16 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Err(error) => Err(error),
                 };
                 stored.push(result.map_err(Refusal::from));
+            }
+            // A primary confirms writes only while the voters still take it for the primary.
+            if stored.iter().any(Result::is_ok)
+                && let Some(refusal) = self.lease_refusal()
+            {
+                for result in &mut stored {
+                    if result.is_ok() {
+                        *result = Err(refusal.clone());
+                    }
+                }
             }
             let metrics = &self.services.monitor.metrics;
             let count = |code| metrics.count_error(write.kind, code);
@@ -1408,6 +1490,28 @@ async fn write_response(
         }
         response = &response[written..];
     }
+}
+
+fn replication_off() -> Refusal {
+    Refusal::new(
+        "REPLICATION_OFF",
+        "the setting replication isn't on for this server",
+    )
+}
+
+/// Parses a line of text that isn't a login.
+fn parse_line(line: &str) -> Result<redis::Request, Refusal> {
+    if let Some(vote) = replication::parse_vote(line) {
+        return vote.map(|(lowest, highest, place)| redis::Request::Vote(lowest, highest, place));
+    }
+    if let Some(versions) = replication::parse_replicate(line) {
+        return versions.map(|(lowest, highest)| redis::Request::Replicate(lowest, highest));
+    }
+    let words: Vec<_> = line.split_ascii_whitespace().collect();
+    if let Some(command) = replication::parse_replica(&words) {
+        return command.map(redis::Request::Replica);
+    }
+    parse(line).map(redis::Request::Nova).map_err(Refusal::from)
 }
 
 #[cfg(test)]

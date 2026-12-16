@@ -248,7 +248,7 @@ nobody can find the password with it.
 | --- | --- |
 | `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, and `BACKUP` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP`, and `REPLICA` |
 | `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
@@ -336,7 +336,8 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | Path | Answer |
 | --- | --- |
 | `/health` | 200, or 503 if the server has to be restarted |
-| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
+| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops. A replica also answers 503 until it has the data of its primary, and while it is further behind than `max_replica_lag_ms` |
+| `/ready?role=primary` | Like `/ready`, and 503 unless the server accepts writes: the primary in [replication](rfcs/0021-replication.md), with a lease from the voters once `failover` is on. For a load balancer that sends writes only there |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
 | `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
@@ -761,6 +762,7 @@ the directory, or write `./~/` to use it.
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
+| `max_segment_age_ms` | `10000` | a whole number | How long the first point of a memory segment can wait before the segment moves to disk, in milliseconds. With 0, it waits until the segment is full |
 | `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
@@ -772,11 +774,23 @@ the directory, or write `./~/` to use it.
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
 | `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
+| `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
 | `primary_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a replica logs in to its primary. It needs the right replicate |
 | `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
 | `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
 | `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
 | `primary_allow_unencrypted` | `false` | true or false | Whether a replica may connect without encryption to a primary on another machine. Off by default |
+| `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md |
+| `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
+| `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
+| `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
+| `failover_stall_ms` | `30000` | a whole number of at least 1000 | How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of a primary and stops standing for one. A disk that is full doesn't count |
+| `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
+| `voters_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a voter logs in to the others. It needs the right replicate |
+| `voters_password_file` | not set | a path | A file with the password with which a voter logs in to the others |
+| `voters_tls` | `false` | true or false | Whether a voter encrypts its connections to the others |
+| `voters_tls_ca` | not set | a path | Certificates that a voter trusts for the others, in PEM. Those of the system by default |
+| `voters_allow_unencrypted` | `false` | true or false | Whether a voter may connect without encryption to others on another machine. Off by default |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.
@@ -810,7 +824,7 @@ set. This is the memory of the machine, or of its container or service if that h
 - `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
-  points. That is 128 MiB from 2 GiB on.
+  points and the series that recent requests named. That is 128 MiB from 2 GiB on.
 - So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
   and other programs.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
@@ -936,7 +950,8 @@ other programs on it.
 - 0 doesn't mean that there is no limit, as it does in some programs. It is only accepted where it has a use: with 0 for
   `expiry_delay_ms`, expired points are deleted without a delay. `warn_free_disk_bytes` and
   `min_free_disk_bytes` turn off the warning and the limit with 0. With 0 for `client_idle_timeout_ms`, a client that waits
-  can lose its connection to another at once.
+  can lose its connection to another at once. With 0 for `max_segment_age_ms`, points stay in memory until a segment is
+  full.
 - The log has a warning for numbers that are so low that they probably aren't meant, such as `1MiB` for
   `max_memory_bytes`, and for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
 - Neither shows the value of an environment variable, because it could be a password.

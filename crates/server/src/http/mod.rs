@@ -5,6 +5,7 @@
 
 mod body;
 mod json;
+mod known;
 mod points;
 mod prometheus;
 mod promql;
@@ -30,10 +31,11 @@ use hyper::{
     server::conn::http1,
     service::service_fn,
 };
+use known::KnownSeries;
 use nova_metrics::Entered;
 use nova_prometheus_api::Endpoint;
 use nova_protocol::{parse_query, times::now};
-use points::{Malformed, memory_for, parse_lines};
+use points::{Malformed, memory_for, parse_lines, read_lines};
 pub use prometheus::Metrics as PrometheusMetrics;
 use read_json::parse_json;
 use store::{Outcome, Writer};
@@ -75,15 +77,20 @@ pub struct Http {
     /// Whether requests can be meant for a host with any name.
     pub allow_any_host: bool,
     memory: RequestMemory,
+    /// Series that recent requests named.
+    known: Arc<KnownSeries>,
 }
 
 impl Http {
-    /// Bodies take up to half of `waiting_bytes` together, and their points up to all of it.
+    /// Bodies take up to a third of `waiting_bytes` together, series that recent requests named a sixteenth, and
+    /// points of requests the rest.
     pub fn new(max_body_bytes: usize, allow_any_host: bool, waiting_bytes: usize) -> Self {
+        let known = waiting_bytes / 16;
         Self {
             max_body_bytes,
             allow_any_host,
-            memory: RequestMemory::new(waiting_bytes),
+            memory: RequestMemory::new(waiting_bytes, known),
+            known: Arc::new(KnownSeries::new(known)),
         }
     }
 }
@@ -379,6 +386,12 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "NO_PASSWORD_SET",
             "REPLICATION_OFF",
             "REPLICATION_VERSION",
+            "FAILOVER_OFF",
+            "FAILOVER_ON",
+            "WITNESS",
+            "NOT_REPLICA",
+            "CHANGES_LOST",
+            "COPY_INCOMPLETE",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
             "SERIES_REFUSED",
@@ -426,8 +439,13 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "BACKUP_FAILED",
             "BACKUP_STOPPED",
             "READ_ONLY",
+            "NO_MAJORITY",
             "NOT_PRIMARY",
             "TOO_MANY_REPLICAS",
+            "REPLACED",
+            "PRIMARY_UNREACHABLE",
+            "PROMOTE_FAILED",
+            "REPLICA_OF_FAILED",
         ],
     ),
 ];
@@ -602,6 +620,14 @@ impl<'a> Session<'a> {
             Action::Prometheus => self.receive(head, body).await,
             Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
             _ => self.query(head, body).await,
+        };
+        // A primary confirms writes only while the voters still take it for the primary.
+        let result = match result {
+            Ok(_) if changes => match replication.and_then(|hub| hub.lease_refusal()) {
+                Some(refusal) => Err(refusal.into()),
+                None => result,
+            },
+            result => result,
         };
         request.duration.record(started.elapsed());
         if let Err(failure) = &result {
@@ -781,7 +807,14 @@ impl<'a> Session<'a> {
         let (text, received) = self.read(head, body, self.http.max_body_bytes).await?;
         // No name of a metric starts like this.
         let is_json = text.trim_ascii_start().starts_with(['[', '{']);
-        let parse = if is_json { parse_json } else { parse_lines };
+        let known = Arc::clone(&self.http.known);
+        let parse = move |text: &str| {
+            if is_json {
+                parse_json(text)
+            } else {
+                read_lines(text, Some(known))
+            }
+        };
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let memory = memory.reserve(bytes, self.limits.query.timeout).await?;

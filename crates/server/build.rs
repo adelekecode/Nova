@@ -4,6 +4,8 @@
 //! archive with no `.git` directory) rather than failing the build. A build that has no `.git`
 //! directory but knows its commit, such as that of the container image, passes it in
 //! `NOVA_COMMIT`.
+//!
+//! It also says whether the build has a sanitizer, which keeps the system's allocator. See `src/heaps.rs`.
 
 use std::{env, process::Command};
 
@@ -16,6 +18,11 @@ fn main() {
         "cargo:rustc-env=NOVA_BUILD_RUSTC_VERSION={}",
         rustc_version()
     );
+    println!("cargo:rustc-check-cfg=cfg(sanitized)");
+    // rustc sets `sanitize` for a build with `-Zsanitizer`, but only a nightly compiler can read it.
+    if env::var_os("CARGO_CFG_SANITIZE").is_some() {
+        println!("cargo:rustc-cfg=sanitized");
+    }
     println!("cargo:rerun-if-env-changed=NOVA_COMMIT");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../.git/HEAD");

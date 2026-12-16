@@ -1,0 +1,143 @@
+{
+  "database": "questdb",
+  "setup": "before",
+  "round": 2,
+  "version": "10.3.0",
+  "settings": [
+    "cairo.commit.mode=adaptive",
+    "table with SYMBOL host INDEX, as its documentation recommends for columns that queries filter on"
+  ],
+  "load": {
+    "batch": 1000,
+    "bytes": 437232297,
+    "client_cpu_seconds": 1.6213490000000004,
+    "clients": 8,
+    "command": "load",
+    "points": 8640000,
+    "points_per_second": 601041.130207458,
+    "request_ms": {
+      "max": 141.025,
+      "p50": 11.31,
+      "p90": 21.021,
+      "p99": 46.806
+    },
+    "requests": 8640,
+    "seconds": 14.375056158,
+    "target": "questdb",
+    "server_cpu_seconds": 29.689999999999998,
+    "server_cpu_us_per_point": 3.436342592592592,
+    "peak_memory_bytes": 1077769216
+  },
+  "settle_seconds": 0.009204864501953125,
+  "disk_bytes": 1222553600,
+  "memory_after_load_bytes": 1045321728,
+  "check": {
+    "checked": {
+      "avg": 20,
+      "raw": 20,
+      "region": 10
+    },
+    "command": "check",
+    "ok": true,
+    "target": "questdb"
+  },
+  "queries": [
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "raw",
+      "ms": {
+        "max": 6.784,
+        "p50": 1.26,
+        "p90": 1.754,
+        "p99": 3.069
+      },
+      "queries": 1000,
+      "queries_per_second": 726.5875230044695,
+      "seconds": 1.3762966859999999,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 3.0000000000000053
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "raw",
+      "ms": {
+        "max": 15.191,
+        "p50": 6.449,
+        "p90": 8.558,
+        "p99": 11.198
+      },
+      "queries": 2000,
+      "queries_per_second": 1223.2462340607797,
+      "seconds": 1.634993793,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 1.653658536585366
+    },
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "avg",
+      "ms": {
+        "max": 7.112,
+        "p50": 3.475,
+        "p90": 4.949,
+        "p99": 6.749
+      },
+      "queries": 300,
+      "queries_per_second": 275.5933366991609,
+      "seconds": 1.088560426,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 7.374999999999998
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "avg",
+      "ms": {
+        "max": 48.952,
+        "p50": 22.076,
+        "p90": 28.019,
+        "p99": 40.619
+      },
+      "queries": 600,
+      "queries_per_second": 351.44183875963245,
+      "seconds": 1.70725262,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 5.693548387096776
+    },
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "region",
+      "ms": {
+        "max": 51.815,
+        "p50": 28.489,
+        "p90": 33.209,
+        "p99": 41.161
+      },
+      "queries": 100,
+      "queries_per_second": 34.993669244556145,
+      "seconds": 2.857659747,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 57.81818181818181
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "region",
+      "ms": {
+        "max": 201.852,
+        "p50": 127.18,
+        "p90": 168.307,
+        "p99": 201.382
+      },
+      "queries": 200,
+      "queries_per_second": 61.46997347191989,
+      "seconds": 3.253621056,
+      "target": "questdb",
+      "server_cpu_ms_per_query": 32.7142857142857
+    }
+  ],
+  "memory_after_queries_bytes": 1486882816
+}

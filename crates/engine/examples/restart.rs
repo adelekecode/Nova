@@ -77,6 +77,8 @@ fn fill(
                 total_bytes: 8 << 30,
                 segment_points,
                 segment_bytes: usize::MAX,
+                // The example measures segments of a given size.
+                segment_age: std::time::Duration::ZERO,
             },
         },
         durability: Durability::Fast,

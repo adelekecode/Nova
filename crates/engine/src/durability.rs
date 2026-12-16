@@ -5,7 +5,10 @@
 use std::{
     fmt, io,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -104,6 +107,66 @@ impl Unsynced {
     }
 }
 
+/// Since when the log's disk has kept a write or a synchronization waiting, so that automatic failover notices a disk
+/// that hangs (RFC 0026). Read without a lock, since a voter asks twice a second.
+#[derive(Debug)]
+pub struct Busy {
+    base: Instant,
+    /// Microseconds after `base`, plus 1, when the oldest wait that hasn't ended began. 0 while nothing waits.
+    since: AtomicU64,
+}
+
+impl Default for Busy {
+    fn default() -> Self {
+        Self {
+            base: Instant::now(),
+            since: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Busy {
+    /// Notes that a wait for the disk begins, unless an older one hasn't ended. It ends when the result is dropped.
+    pub fn wait(&self) -> Waiting<'_> {
+        let micros = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
+        let mark = micros + 1;
+        let started = self
+            .since
+            .compare_exchange(0, mark, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        Waiting {
+            busy: self,
+            mark: if started { mark } else { 0 },
+        }
+    }
+
+    /// Returns for how long the oldest wait that hasn't ended has lasted.
+    pub fn waited(&self) -> Duration {
+        match self.since.load(Ordering::Acquire) {
+            0 => Duration::ZERO,
+            since => self
+                .base
+                .elapsed()
+                .saturating_sub(Duration::from_micros(since - 1)),
+        }
+    }
+}
+
+/// A wait for the disk, which ends when this is dropped.
+pub struct Waiting<'a> {
+    busy: &'a Busy,
+    mark: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.mark != 0 {
+            let since = &self.busy.since;
+            let _ = since.compare_exchange(self.mark, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 impl Shared {
     /// Returns for how long acknowledged writes have not been durable.
     pub fn unsynced_for(&self) -> Duration {
@@ -149,7 +212,9 @@ impl Shared {
             return Ok(());
         }
         let started = Instant::now();
+        let waiting = self.busy.wait();
         let result = self.reach(Stage::LogSync).and_then(|()| log.wal.flush());
+        drop(waiting);
         self.finish_sync(log, started, &result);
         if result.is_ok() {
             *self.lock_unsynced() = Unsynced::default();
@@ -173,7 +238,9 @@ impl Shared {
         drop(log);
 
         let started = Instant::now();
+        let waiting = self.busy.wait();
         let result = self.reach(Stage::LogSync).and_then(|()| syncer.sync());
+        drop(waiting);
         let mut log = self.lock_log();
         // Otherwise the log was synchronized and replaced in the meantime, and its points are moving to
         // a segment.
@@ -241,7 +308,7 @@ impl Shared {
 pub const MARK_PERIOD: Duration = Duration::from_secs(1);
 
 /// Starts the thread that synchronizes the log while writes don't wait for it, if `sync` is set. In any case, it notes
-/// in the log how far it was synchronized when no writes follow.
+/// in the log how far it was synchronized when no writes follow, and seals the active segment once it is old enough.
 pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()>> {
     // Half of the limit for waiting, and half for the disk. Writes only wait if that isn't enough.
     let period = if sync {
@@ -258,6 +325,7 @@ pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()
                 } else {
                     shared.mark_log(&mut shared.lock_log());
                 }
+                shared.seal_if_old();
             }
             let _ = shared.sync_log(&mut shared.lock_log());
         })

@@ -1208,3 +1208,87 @@ fn markers_dont_count() {
     settle(&setup, &engine);
     assert_eq!(minutes(&engine, ""), before[1..]);
 }
+
+#[test]
+fn a_follower_gets_rollups_series_and_values_from_its_primary_and_calculates_nothing() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let primary = setup.open_replicated(primary_directory.path());
+    let replica = setup.open_replicated(replica_directory.path());
+    replica.set_following(true);
+    let description = crate::Description {
+        retention: None,
+        labels: vec![("team".into(), "web".into())],
+    };
+    primary
+        .create_series(key("cpu"), description.clone())
+        .unwrap();
+    primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&primary, "cpu", [(START, 3.0), (START + 10, 5.0)]);
+    write_values(
+        &primary,
+        "cpu",
+        [(START + MINUTE, 7.0), (START + 2 * MINUTE, 1.0)],
+    );
+
+    // The points alone give the follower no values.
+    let points = crate::replication::tests::changes_after(&primary, 0);
+    replica.apply_changes(&points).unwrap();
+    settle(&setup, &replica);
+    assert!(minutes(&replica, "").is_empty());
+    // It wrote nothing of its own.
+    assert_eq!(replica.replication_position(), Some(points.len() as u64));
+    assert_eq!(replica.rollups()[0].rollup, primary.rollups()[0].rollup);
+    assert_eq!(
+        replica.description(&key("cpu")).as_deref(),
+        Some(&description)
+    );
+
+    settle(&setup, &primary);
+    let expected = minutes(&primary, "");
+    assert_eq!(expected.len(), 2);
+    let after = replica.replication_position().unwrap();
+    let values = crate::replication::tests::changes_after(&primary, after);
+    replica.apply_changes(&values).unwrap();
+    roll(&replica);
+    assert_eq!(minutes(&replica, ""), expected);
+    assert_eq!(
+        replica.replication_position(),
+        primary.replication_position()
+    );
+
+    primary.remove_rollup("cpu:1m").unwrap();
+    let after = replica.replication_position().unwrap();
+    let removal = crate::replication::tests::changes_after(&primary, after);
+    replica.apply_changes(&removal).unwrap();
+    assert!(replica.rollups().is_empty());
+}
+
+#[test]
+fn a_follower_removes_old_points_by_its_primarys_clock() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = Setup::default();
+    let primary = setup.open_replicated(primary_directory.path());
+    let replica = setup.open_replicated(replica_directory.path());
+    replica.set_following(true);
+    write(
+        &primary,
+        "cpu",
+        [
+            START - 2 * DAY,
+            START - 2 * DAY + 1,
+            START - DAY - 2,
+            START - DAY - 1,
+        ],
+    );
+    write(&primary, "cpu", [START, START + 1, START + 2, START + 3]);
+    let changes = crate::replication::tests::changes_after(&primary, 0);
+    replica.apply_changes(&changes).unwrap();
+    wait_until("two segments", || replica.disk_segment_count() == 2);
+
+    // Without the primary's time, nothing goes.
+    let_it_run(&replica);
+    assert_eq!(replica.point_count(), 8);
+    replica.note_primary_time(setup.clock.now().wall);
+    wait_until("the old points to go", || replica.point_count() == 4);
+}
