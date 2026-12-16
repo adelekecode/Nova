@@ -102,9 +102,35 @@ Before the report is published, send each project its results and settings, and 
 | Queries during writes | 8 clients read while 64 write |
 | Six kinds of queries | [The same as for Nova](../../docs/rfcs/0005-serving-queries.md#measurements), over 8,000,000 and 1,000,000,000 points |
 | Pipelines | `TS.ADD` with 1, 16, and 100 commands at once, from 1, 50, and 500 clients, for Nova and Redis. This is how people get the highest numbers of Redis |
+| Queries with Redis's commands | For Nova and Redis: 2,000 series with labels and 8,640,000 points, the same in both, then [six queries](#queries-with-rediss-commands) from 1 and 50 clients |
 | More data than memory | A database three times as large as the memory it may use. Otherwise, reads never reach the disk |
 | Costs | Memory, processor time for each point, and space on disk, at once and an hour later, since some tidy up afterwards |
 | Starting again | After a clean stop, and after a kill |
+
+### Queries with Redis's commands
+
+The test `queries` loads the same data into each database with `TS.CREATE ... LABELS` and `TS.MADD`: 2,000 series of a
+day, with a point every 20 seconds, at fixed times. Each series has the labels `region` (8 values), `host` (250),
+`core` (8), and `metric`, which is `cpu` for all. Then `servers.py settle` waits until the database is done with what it
+does by itself after writes. For Nova, that is until no segment waits to be moved to disk, which `/metrics` says, so
+all but the newest points, at most a segment of them, are read from disk. Then come six queries, with `redis-benchmark`
+putting a random series or region in each:
+
+| Query | Command |
+| --- | --- |
+| Latest value of one series | `TS.GET` |
+| Latest value of every series of one region | `TS.MGET FILTER region=...` |
+| One series over the last 10 minutes, every point | `TS.RANGE` |
+| One series over the day, average of each hour | `TS.RANGE - + AGGREGATION avg 3600000` |
+| Every series of one region, average of each hour | `TS.MRANGE - + AGGREGATION avg 3600000 FILTER region=...` |
+| Every series, average of the day | `TS.MRANGE - + AGGREGATION avg 86400000 FILTER metric=cpu` |
+
+Before a query is timed, it runs once with every series or region in place of the random one, and each answer is
+compared with what the script computes from the data, to 1e-9 of each value. A query that any database answers
+differently gets no times in the report, only the difference. Each query runs with 1 client, for its median and
+slowest 1%, and with 50, for how many a database answers each second, and the report gives the server's processor time
+for each query. Reads don't depend on when writes are confirmed, so this runs only with the setup `before`: Nova's
+default, and Redis with `appendfsync everysec`.
 
 **Look at the fixed rates first.** With a fixed rate, waiting counts from when a write was due. The highest throughput
 shows a server at its limit, where nobody wants to run one.
@@ -179,7 +205,7 @@ done
 | `databases.toml` | Version, settings, and promise of each database |
 | `prepare.sh` | Installs what is missing, gets all images, builds Nova and `nova-bench`, and measures the disks |
 | `disk.py` | Measures how long syncs take |
-| `servers.py` | Starts, restarts, and stops one database, and says what it uses |
+| `servers.py` | Starts, restarts, and stops one database, waits until it is done with work in the background, and says what it uses |
 | `run.py` | Runs all tests, and writes the report |
 
 The workflow "Comparison" on GitHub starts every database once and measures Nova for a few seconds. It shows that the
