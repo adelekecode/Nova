@@ -11,6 +11,7 @@ mod copy;
 mod frames;
 mod lag;
 mod primary;
+mod promote;
 mod replica;
 mod report;
 #[cfg(test)]
@@ -33,12 +34,13 @@ use nova_replication::{
     Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
     StreamState, Terms, decide_join,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{SharedEngine, commands::Refusal};
 
 pub use primary::serve_replica;
+pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
 pub use report::{Report, measure};
 
@@ -359,6 +361,10 @@ pub struct Hub {
     max_lag_ms: Option<u64>,
     /// What the logs that are kept for replicas take, as last measured. Measuring reads a directory.
     kept_bytes: AtomicU64,
+    /// Hands `REPLICA PROMOTE` to the task that follows the primary.
+    promotions: mpsc::Sender<promote::Promotion>,
+    /// What that task takes when it starts.
+    promotion_requests: Mutex<Option<mpsc::Receiver<promote::Promotion>>>,
 }
 
 impl Hub {
@@ -374,7 +380,9 @@ impl Hub {
             max_lag_ms,
         } = prepared;
         let (durable, _) = watch::channel(());
-        engine.set_following(state.role == Role::Replica);
+        // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
+        engine.set_following(!state.role.accepts_writes());
+        let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),
             path,
@@ -391,6 +399,8 @@ impl Hub {
             copy_ready: watch::Sender::new(false),
             max_lag_ms,
             kept_bytes: AtomicU64::new(0),
+            promotions,
+            promotion_requests: Mutex::new(Some(promotion_requests)),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -432,6 +442,18 @@ impl Hub {
         self.copy_ready.send_replace(true);
     }
 
+    fn set_read_only(&self, is_read_only: bool) {
+        self.read_only.store(is_read_only, Ordering::Relaxed);
+    }
+
+    /// Takes what `REPLICA PROMOTE` sends to the task that follows the primary. Only that task can.
+    fn take_promotions(&self) -> Option<mpsc::Receiver<promote::Promotion>> {
+        self.promotion_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// Returns whether a copy from the primary waits to be put in place, which the server does when it starts again.
     #[must_use]
     pub fn has_copy(&self) -> bool {
@@ -470,11 +492,23 @@ impl Hub {
             return None;
         }
         let state = self.lock_state();
-        let message = match state.role {
-            Role::Replica => format!("this server is a replica; write to {}", state.address),
-            role => format!("this server is {}, and accepts no writes", role.name()),
-        };
-        Some(Refusal::new("READ_ONLY", message))
+        Some(match state.role {
+            Role::Replica => Refusal::new(
+                "READ_ONLY",
+                format!("this server is a replica; write to {}", state.address),
+            ),
+            Role::Replaced => Refusal::new(
+                "REPLACED",
+                format!(
+                    "another server took over: the replica {}. This one accepts no writes",
+                    state.address
+                ),
+            ),
+            role => Refusal::new(
+                "READ_ONLY",
+                format!("this server is {}, and accepts no writes", role.name()),
+            ),
+        })
     }
 
     /// Takes the place of a replica that wants to connect.

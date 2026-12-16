@@ -205,6 +205,9 @@ struct ActiveLog {
     /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
     /// else is written.
     unfinished: Option<Command>,
+    /// Set while only a primary may change anything, as while this server hands over to a replica. See
+    /// [`Engine::close_writes`].
+    is_closed: bool,
 }
 
 impl ActiveLog {
@@ -225,6 +228,7 @@ impl ActiveLog {
             changes: 0,
             term,
             unfinished: None,
+            is_closed: false,
         }
     }
 }
@@ -586,6 +590,9 @@ pub enum EngineError {
     /// A series was described that exists already.
     #[error("the series already exists")]
     SeriesExists,
+    /// Writes are closed while this server hands over to a replica. Nothing was written.
+    #[error("this server is handing over to a replica and accepts no writes; nothing was written")]
+    Closed,
     /// A series to write has a label that is reserved, or the labels that describe one are malformed.
     #[error("{0}")]
     InvalidLabels(InvalidLabels),
@@ -697,6 +704,7 @@ impl EngineError {
             Self::RollupOutput(_) => "ROLLUP_OUTPUT",
             Self::RollupFrozen { .. } => "ROLLUP_FROZEN",
             Self::SeriesExists => "SERIES_EXISTS",
+            Self::Closed => "READ_ONLY",
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
@@ -999,7 +1007,8 @@ impl Engine {
         let Some(mut log) = shared.try_lock_log() else {
             return Err(writes);
         };
-        let is_ready = !shared.is_sync_due(&log)
+        let is_ready = !log.is_closed
+            && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
             && log.bytes < MAX_LOG_BYTES;
@@ -1115,6 +1124,9 @@ impl Shared {
         origin: Origin,
     ) -> Result<Stored, EngineError> {
         let shared = self;
+        if log.is_closed && origin != Origin::Replica {
+            return Err(EngineError::Closed);
+        }
         let points: usize = writes.iter().map(|write| write.records.len()).sum();
         shared.finish_command(log)?;
         shared.sync_if_due(log)?;
@@ -2085,9 +2097,9 @@ impl Shared {
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
-        let unfinished = log.unfinished.take();
+        let (unfinished, is_closed) = (log.unfinished.take(), log.is_closed);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
-        log.unfinished = unfinished;
+        (log.unfinished, log.is_closed) = (unfinished, is_closed);
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }

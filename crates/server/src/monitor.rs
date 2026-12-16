@@ -577,6 +577,8 @@ pub enum RequestKind {
     Backup,
     Rollup,
     Info,
+    /// `REPLICA`, which shows or changes the role in replication.
+    Replica,
     /// A series was created without points.
     Create,
     /// What clients of Redis ask about the connection itself.
@@ -602,7 +604,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "ping",
         "write",
         "batch",
@@ -617,6 +619,7 @@ impl RequestKind {
         "backup",
         "rollup",
         "info",
+        "replica",
         "create",
         "connection",
         "auth",

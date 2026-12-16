@@ -582,6 +582,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             redis::Request::Login(login) => return self.authenticate(&login).await,
             redis::Request::Nova(command) => self.execute(command).await,
             redis::Request::Info => self.show_info().await,
+            redis::Request::Replica(command) => self.execute_replica(command).await,
             redis::Request::TimeSeries(command) => self.execute_redis(command).await,
         }
         Ok(false)
@@ -600,10 +601,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let started = Instant::now();
         self.finish_writes().await;
         let admitted = match &self.services.replication {
-            None => Err(Refusal::new(
-                "REPLICATION_OFF",
-                "the setting replication isn't on for this server",
-            )),
+            None => Err(replication_off()),
             Some(hub) => hub.admit(lowest, highest),
         };
         match admitted {
@@ -720,12 +718,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     let command = match parse_auth(line) {
                         Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
                         None if is_guest => Err(login_needed()),
-                        None => match replication::parse_replicate(line) {
-                            Some(versions) => versions.map(|(lowest, highest)| {
-                                redis::Request::Replicate(lowest, highest)
-                            }),
-                            None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
-                        },
+                        None => parse_line(line),
                     };
                     return Ok(Some(Request { command, length }));
                 }
@@ -950,6 +943,18 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
         let reply = Reply::Bulk(format!("# Nova\r\n{}", facts.concat()));
         self.finish(RequestKind::Info, started, Ok(reply));
+    }
+
+    /// Answers `REPLICA`. A promotion can take up to half a minute, while the replica stores the last changes of its
+    /// primary.
+    async fn execute_replica(&mut self, command: replication::ReplicaCommand) {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let result = match &self.services.replication {
+            None => Err(replication_off()),
+            Some(hub) => hub.execute(command).await,
+        };
+        self.finish(RequestKind::Replica, started, result);
     }
 
     /// Answers a request, and counts it.
@@ -1408,6 +1413,25 @@ async fn write_response(
         }
         response = &response[written..];
     }
+}
+
+fn replication_off() -> Refusal {
+    Refusal::new(
+        "REPLICATION_OFF",
+        "the setting replication isn't on for this server",
+    )
+}
+
+/// Parses a line of text that isn't a login.
+fn parse_line(line: &str) -> Result<redis::Request, Refusal> {
+    if let Some(versions) = replication::parse_replicate(line) {
+        return versions.map(|(lowest, highest)| redis::Request::Replicate(lowest, highest));
+    }
+    let words: Vec<_> = line.split_ascii_whitespace().collect();
+    if let Some(command) = replication::parse_replica(&words) {
+        return command.map(redis::Request::Replica);
+    }
+    parse(line).map(redis::Request::Nova).map_err(Refusal::from)
 }
 
 #[cfg(test)]

@@ -36,12 +36,24 @@ impl Lag {
         self.notes.back().map(|note| note.1)
     }
 
-    /// Returns how many milliseconds the side that reached `reached` is behind, given the milliseconds since the last
-    /// note. Notes that it has passed are forgotten, except the newest of them.
-    pub fn behind_ms(&mut self, reached: Position, since_last_ms: u64) -> u64 {
+    /// Returns the clock of the newest note whose position the other side reached, and the clock of the last note.
+    /// Returns `None` if it reached none that is kept.
+    pub fn reached_at(&mut self, reached: Position) -> Option<(i64, i64)> {
+        self.forget_passed(reached);
+        let (first, last) = (self.notes.front()?, self.notes.back()?);
+        (first.1 <= reached).then_some((first.0, last.0))
+    }
+
+    fn forget_passed(&mut self, reached: Position) {
         while self.notes.get(1).is_some_and(|next| next.1 <= reached) {
             self.notes.pop_front();
         }
+    }
+
+    /// Returns how many milliseconds the side that reached `reached` is behind, given the milliseconds since the last
+    /// note. Notes that it has passed are forgotten, except the newest of them.
+    pub fn behind_ms(&mut self, reached: Position, since_last_ms: u64) -> u64 {
+        self.forget_passed(reached);
         let (Some(first), Some(last)) = (self.notes.front(), self.notes.back()) else {
             return 0;
         };
@@ -73,7 +85,17 @@ mod tests {
         lag.note(5_000, at(50));
         // At 40, it is where the primary was a second before the last note.
         assert_eq!(lag.behind_ms(at(45), 200), 1_200);
+        assert_eq!(lag.reached_at(at(45)), Some((4_000, 5_000)));
         assert_eq!(lag.behind_ms(at(50), 0), 0);
+        assert_eq!(lag.reached_at(at(50)), Some((5_000, 5_000)));
+    }
+
+    #[test]
+    fn a_side_behind_every_note_has_reached_none() {
+        let mut lag = Lag::default();
+        assert_eq!(lag.reached_at(at(0)), None);
+        lag.note(1_000, at(10));
+        assert_eq!(lag.reached_at(at(9)), None);
     }
 
     #[test]

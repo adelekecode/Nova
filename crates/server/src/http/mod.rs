@@ -386,6 +386,8 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "NO_PASSWORD_SET",
             "REPLICATION_OFF",
             "REPLICATION_VERSION",
+            "NOT_REPLICA",
+            "COPY_INCOMPLETE",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
             "SERIES_REFUSED",
@@ -435,6 +437,9 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "READ_ONLY",
             "NOT_PRIMARY",
             "TOO_MANY_REPLICAS",
+            "REPLACED",
+            "PRIMARY_UNREACHABLE",
+            "PROMOTE_FAILED",
         ],
     ),
 ];

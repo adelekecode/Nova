@@ -15,7 +15,7 @@ use tempfile::tempdir;
 
 use super::ReplicationOptions;
 use crate::{
-    Engine, EngineOptions,
+    Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{Stage, tests::hook},
     logs,
 };
@@ -137,6 +137,47 @@ fn positions_survive_a_restart_and_a_new_term_starts_a_new_log() {
     let engine = Engine::open_with_options(directory.path(), other).unwrap();
     assert_eq!(engine.replication_position(), Some(6));
     assert_eq!(changes_after(&engine, 0).len(), 6);
+}
+
+#[test]
+fn closed_writes_refuse_all_but_a_primarys_until_they_open_again() {
+    let (directory, primary_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    assert_eq!(engine.close_writes().unwrap(), 1);
+
+    let is_closed = |result: Result<(), EngineError>| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, EngineError::Closed), "{error}");
+        assert_eq!(error.code(), "READ_ONLY");
+    };
+    is_closed(engine.write(key("cpu"), &Point::new(2, 1.0)));
+    let write = PreparedWrite::point(key("cpu"), Point::new(3, 1.0)).unwrap();
+    match engine.try_commit(vec![write]) {
+        Ok(commit) => is_closed(commit.result),
+        // It waits for the writer instead, which refuses it.
+        Err(writes) => is_closed(engine.commit(writes).map(|_| ())),
+    }
+    is_closed(engine.delete_series(key("cpu"), 0, 10));
+    is_closed(engine.set_retention("cpu".parse().unwrap(), "1d".parse().unwrap()));
+    // What a primary sent is still stored.
+    primary.write(key("disk"), &Point::new(1, 1.0)).unwrap();
+    primary.flush().unwrap();
+    assert_eq!(
+        engine.apply_changes(&changes_after(&primary, 0)).unwrap(),
+        2
+    );
+    engine.open_writes();
+    engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 4]);
+    assert_eq!(timestamps(&engine, "disk"), [1]);
+    assert_eq!(engine.replication_position(), Some(3));
+
+    // A new term begins the wait before points expire again.
+    assert_eq!(engine.shared.terms_begun(), 0);
+    engine.start_term(2, [2; 16]).unwrap();
+    assert_eq!(engine.shared.terms_begun(), 1);
 }
 
 #[test]

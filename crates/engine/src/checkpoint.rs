@@ -1043,7 +1043,7 @@ impl Checkpointer {
     fn removable(&mut self) -> Option<Cutoffs> {
         let rules = self.shared.rules.get();
         let now = self.shared.now();
-        let settled = self.settling.check(&rules, now);
+        let settled = self.settling.check(&rules, self.shared.terms_begun(), now);
         if settled < self.shared.expiry_delay || !rules.can_expire() {
             return None;
         }

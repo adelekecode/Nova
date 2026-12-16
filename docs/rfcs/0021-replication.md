@@ -689,6 +689,11 @@ These came up while Part 1 was built, and the code follows them:
 | Points expire on a replica by its own clock | They expire by the **primary's clock**, which comes with `STATE` every second, and only once the replica has every change of a limit that the primary had made by then (`last_limit_change`). Until a replica has heard from its primary, nothing expires. Otherwise a replica could remove points that the primary still has, under a limit that it hadn't received yet |
 | `max_replica_lag_ms` has no limit by default | It is **0 by default**, which sets no limit, as `replication_log_bytes = 0` and other settings do |
 | Both sides show the distance in seconds | The primary measures it by its own clock: it notes which change it had each second, and a replica that confirmed a change is behind since the primary had the next one. `nova_replication_copies_total` counts the copies since the process started |
+| `REPLICA` shows the role and the replicas | It shows them on **one line**, as `INFO` does, because the text protocol has one answer per line |
+| A replica that takes over waits for its primary | The **primary closes the log for writes** under the same lock that writes take, so a write that started before can't slip in after the last position. Only the changes that the replica sends back are stored. A promotion is carried out by the task that follows the primary, so nothing else stores changes in the meantime |
+| The old primary stores the address of the new one | It stores the **name** under which the replica joined (`replica_name`), since that is all it knows of it |
+| After a promotion the wait for removing points begins again | It begins again whenever a new term begins, also on a server that was promoted with `FORCE` |
+| Not built yet | `REPLICA OF`, `REPLICA COPY DISCARD`, the new primary calling the old one every second, the wait of 5 seconds at a start, `min_replicas`, and the file `replaced-<term>.changes`. Other replicas don't follow a new primary by themselves |
 
 ## Alternatives
 

@@ -106,27 +106,34 @@ fn rules_are_limited_and_checked() {
 }
 
 #[test]
-fn a_clock_that_was_set_or_new_rules_start_the_wait_again() {
+fn a_clock_that_was_set_new_rules_or_a_new_term_start_the_wait_again() {
     let moment = |wall: i64, seconds| Moment {
         wall: wall * 1000,
         steady: Duration::from_secs(seconds),
     };
     let rules = Arc::new(no_rules());
     let mut settling = Settling::start(Arc::clone(&rules), moment(5000, 10));
-    let mut check = |rules, wall, seconds| settling.check(rules, moment(wall, seconds)).as_secs();
-    assert_eq!(check(&rules, 5060, 70), 60);
+    let mut check = |rules, terms, wall, seconds| {
+        settling
+            .check(rules, terms, moment(wall, seconds))
+            .as_secs()
+    };
+    assert_eq!(check(&rules, 0, 5060, 70), 60);
     // Small corrections are normal.
-    assert_eq!(check(&rules, 5150, 130), 120);
-    assert_eq!(check(&rules, 5180, 190), 180);
+    assert_eq!(check(&rules, 0, 5150, 130), 120);
+    assert_eq!(check(&rules, 0, 5180, 190), 180);
     // Forward, and back again.
-    assert_eq!(check(&rules, 9000, 250), 0);
-    assert_eq!(check(&rules, 9060, 310), 60);
-    assert_eq!(check(&rules, 5300, 370), 0);
-    assert_eq!(check(&rules, 5400, 470), 100);
+    assert_eq!(check(&rules, 0, 9000, 250), 0);
+    assert_eq!(check(&rules, 0, 9060, 310), 60);
+    assert_eq!(check(&rules, 0, 5300, 370), 0);
+    assert_eq!(check(&rules, 0, 5400, 470), 100);
     // Equal rules are still new ones.
     let other = Arc::new(no_rules());
-    assert_eq!(check(&other, 5500, 570), 0);
-    assert_eq!(check(&other, 5600, 670), 100);
+    assert_eq!(check(&other, 0, 5500, 570), 0);
+    assert_eq!(check(&other, 0, 5600, 670), 100);
+    // So is a new term, after a promotion.
+    assert_eq!(check(&other, 1, 5700, 770), 0);
+    assert_eq!(check(&other, 1, 5800, 870), 100);
 }
 
 // How an engine uses the rules.

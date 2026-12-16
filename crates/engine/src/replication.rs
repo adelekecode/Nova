@@ -148,6 +148,9 @@ pub struct Following {
     /// The position after the last change of a rule, a rollup or a deletion. Before an engine knows, the end of the
     /// stream at its start counts.
     last_limit_change: AtomicU64,
+    /// How many terms this engine began since it opened. Each begins the wait before points expire again, because the
+    /// clock and the limits of a new primary only count from then on.
+    terms_begun: AtomicU64,
 }
 
 impl Default for Following {
@@ -156,11 +159,17 @@ impl Default for Following {
             is_on: AtomicBool::new(false),
             primary_time: AtomicI64::new(i64::MIN),
             last_limit_change: AtomicU64::new(0),
+            terms_begun: AtomicU64::new(0),
         }
     }
 }
 
 impl Shared {
+    /// Returns how many terms this engine began since it opened.
+    pub fn terms_begun(&self) -> u64 {
+        self.following.terms_begun.load(Relaxed)
+    }
+
     pub fn is_following(&self) -> bool {
         self.following.is_on.load(Relaxed)
     }
@@ -465,7 +474,32 @@ impl Engine {
         let mut log = self.shared.lock_log();
         log.term = (number, id);
         self.shared.try_replace_log(&mut log)?;
+        self.shared.following.terms_begun.fetch_add(1, Relaxed);
         Ok(log.position.unwrap_or(0))
+    }
+
+    /// Refuses every later write and command, except those of a primary, until [`Engine::open_writes`]. Those that
+    /// hold the log already finish first. Returns the position after the last change, which is durable then.
+    ///
+    /// A primary does this before it hands over to a replica, so that nothing is written after the last change that it
+    /// sends. Writes refused this way fail with [`EngineError::Closed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without replication, or if the log can't be synchronized. Writes are closed even then.
+    pub fn close_writes(&self) -> Result<u64, EngineError> {
+        if self.shared.replication.get().is_none() {
+            return Err(WalError::Corrupt("replication is off").into());
+        }
+        let mut log = self.shared.lock_log();
+        log.is_closed = true;
+        self.shared.sync_contents(&mut log)?;
+        Ok(log.position.map_or(0, |position| position + log.changes))
+    }
+
+    /// Accepts writes again after [`Engine::close_writes`].
+    pub fn open_writes(&self) {
+        self.shared.lock_log().is_closed = false;
     }
 
     /// Sets whether a primary sends this engine its changes. While it does, rollups aren't calculated, because their
