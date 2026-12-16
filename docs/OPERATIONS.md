@@ -811,7 +811,7 @@ set. This is the memory of the machine, or of its container or service if that h
 - `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
-  points. That is 128 MiB from 2 GiB on.
+  points and the series that recent requests named. That is 128 MiB from 2 GiB on.
 - So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
   and other programs.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is

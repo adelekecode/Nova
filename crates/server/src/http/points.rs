@@ -1,12 +1,15 @@
 //! Points that were sent in one request, which can be more than one record of the log holds.
 
-use std::{collections::HashMap, fmt::Write as _, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use nova_engine::PreparedWrite;
 use nova_protocol::{ParseError, parse_point};
 use nova_types::{Point, SeriesKey};
 
-use super::store::{Piece, Source};
+use super::{
+    known::{Known, KnownSeries},
+    store::{Piece, Source},
+};
 use crate::commands::Refusal;
 
 /// Most texts for which the series is remembered while lines are read. The others are read again each time.
@@ -23,6 +26,8 @@ pub struct Points {
     series: Vec<Series>,
     /// Those of a series are next to each other, in the order of their times. No time is there twice.
     all: Vec<(u32, Point)>,
+    /// Where series can be found without reading their names again.
+    known: Option<Arc<KnownSeries>>,
 }
 
 #[derive(Debug)]
@@ -58,6 +63,11 @@ pub struct Malformed {
 
 /// Reads one point from each line. Empty lines are ignored.
 pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
+    read_lines(text, None)
+}
+
+/// Reads one point from each line, and finds series in `known` that recent requests named. Empty lines are ignored.
+pub fn read_lines(text: &str, known: Option<Arc<KnownSeries>>) -> Result<Points, Malformed> {
     let mut builder = Builder::default();
     // Often, many points in a row have the same series.
     let mut written: HashMap<&str, u32> = HashMap::new();
@@ -70,8 +80,10 @@ pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
             let series = if let Some(&series) = written.get(text) {
                 series
             } else {
-                let series = text.parse().map_err(ParseError::from)?;
-                let series = builder.series(&series)?;
+                let series = match &known {
+                    Some(known) => known.read_with(text, |known| builder.known(known))?,
+                    None => builder.known(&Known::read(text)?),
+                };
                 if written.len() == MAX_KNOWN {
                     written.clear();
                 }
@@ -86,7 +98,9 @@ pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
             line: index + 1,
         })?;
     }
-    Ok(builder.finish())
+    let mut points = builder.finish();
+    points.known = known;
+    Ok(points)
 }
 
 /// Collects points in any order.
@@ -96,15 +110,19 @@ pub struct Builder(Points);
 impl Builder {
     /// Returns a number for a series, which can have several. Fails if no point of it can be stored.
     pub fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
-        PreparedWrite::point(key.clone(), Point::new(0, 0.0))?;
+        Ok(self.known(&Known::of(key.clone())?))
+    }
+
+    /// Returns a number for a series that can be stored, which can have several.
+    fn known(&mut self, known: &Known) -> u32 {
         let Points { names, series, .. } = &mut self.0;
         let number = u32::try_from(series.len()).unwrap_or(u32::MAX);
-        write!(names, "{key}").expect("writing to a string never fails");
+        names.push_str(&known.name);
         series.push(Series {
             end: names.len(),
-            size: u32::try_from(PreparedWrite::point_size(key)).unwrap_or(u32::MAX),
+            size: known.size,
         });
-        Ok(number)
+        number
     }
 
     /// Adds a point to the series with a number from [`Self::series`].
@@ -202,7 +220,13 @@ impl Points {
     fn prepare(&self, part: Range<usize>) -> Result<PreparedWrite, Refusal> {
         let mut records = Vec::with_capacity(part.len());
         for points in self.all[part].chunk_by(|one, next| one.0 == next.0) {
-            let key: SeriesKey = self.name(points[0].0).parse().map_err(ParseError::from)?;
+            let name = self.name(points[0].0);
+            let known = self.known.as_ref();
+            let key = known.and_then(|known| known.with(name, |known| known.key.clone()));
+            let key: SeriesKey = match key {
+                Some(key) => key,
+                None => name.parse().map_err(ParseError::from)?,
+            };
             let points = points.iter().map(|(_, point)| (key.clone(), point.clone()));
             records.extend(points);
         }

@@ -196,6 +196,11 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
+  named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
+  number rather than by their whole name. On the machine of the comparison, one server took 1.8 million points a
+  second where it took 1 million. The series take part of the memory that bodies of requests over HTTP have, a
+  sixteenth of it.
 - **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
   without first making a reply for each point. The answers are the same, byte for byte.
 - **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with

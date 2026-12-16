@@ -400,6 +400,18 @@ impl PreparedWrite {
         WalFrame::record_size(series)
     }
 
+    /// Checks that points of a series can be written, as [`Self::point`] does, without preparing one. Returns
+    /// [`Self::point_size`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the series has a label that is reserved, or one of its points can't be encoded.
+    pub fn check(series: &SeriesKey) -> Result<usize, EngineError> {
+        check_writable(series)?;
+        WalFrame::check_record(series)?;
+        Ok(Self::point_size(series))
+    }
+
     /// Prepares a write of one point.
     ///
     /// # Errors

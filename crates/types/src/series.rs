@@ -1,6 +1,13 @@
 //! Series identity: a metric name plus a canonical set of labels.
 
-use std::{borrow::Cow, fmt, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt,
+    hash::{BuildHasherDefault, Hasher},
+    str::FromStr,
+    sync::Arc,
+};
 
 use crate::{InvalidMetricName, MetricName};
 
@@ -32,6 +39,37 @@ pub const STORED_LABEL_BYTES: usize = 2;
 /// Identifies a series inside one database. Identifiers are never reused.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SeriesId(pub u64);
+
+/// A table of series by their identifiers, with a fast [`IdHasher`].
+pub type IdMap<V> = HashMap<SeriesId, V, BuildHasherDefault<IdHasher>>;
+
+/// Hashes identifiers of series fast. Nova picks them itself, one after another, so nobody can choose ones that fall
+/// into the same place of a table. That is why text that clients send needs a slower hash, but identifiers don't.
+///
+/// Different identifiers get different lowest bits, and all bits of an identifier change the highest ones.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdHasher(u64);
+
+impl IdHasher {
+    /// An odd number, so that multiplying by it gives each number of lowest bits once.
+    const FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+}
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(Self::FACTOR);
+        }
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.0 = (self.0 ^ number).wrapping_mul(Self::FACTOR);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// Why a set of labels was rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,9 +104,10 @@ impl std::error::Error for InvalidLabels {}
 
 /// An immutable set of validated labels, sorted by name.
 ///
-/// Two sets with the same labels are equal whatever order they were given in.
+/// Two sets with the same labels are equal whatever order they were given in. A copy shares the labels, so that it
+/// takes no allocation.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct LabelSet(Box<[(String, String)]>);
+pub struct LabelSet(Arc<[(String, String)]>);
 
 impl LabelSet {
     /// Validates and sorts labels.
@@ -104,7 +143,7 @@ impl LabelSet {
         if labels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(InvalidLabels::Duplicate);
         }
-        Ok(Self(labels.into_boxed_slice()))
+        Ok(Self(labels.into()))
     }
 
     /// Returns only the labels with some names.
@@ -145,13 +184,13 @@ impl LabelSet {
 
     /// Returns the number of labels.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.0.len()
     }
 
     /// Returns whether there are no labels.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
@@ -219,7 +258,7 @@ impl SeriesKey {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
         let labels = LabelSet::sorted(copied.collect()).map_err(InvalidSeries::Labels)?;
-        Ok(Self::new(MetricName(metric.to_owned()), labels))
+        Ok(Self::new(MetricName(metric.into()), labels))
     }
 
     /// Returns the size that [`MAX_STORED_SERIES_BYTES`] limits.
