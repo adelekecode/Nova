@@ -2,6 +2,10 @@ These are Nova's own measurements, with everything that you need to judge and re
 
 > **The databases of the console are slower.** They have little memory, share a machine with others, and have [limits](limits) for requests. Every request also travels over the internet, which takes much longer than anything on this page.
 
+## Against VictoriaMetrics, QuestDB and TimescaleDB
+
+The four took the same day of 1,000 series on one shared cloud machine and answered the same three questions. With the promise to lose nothing, Nova wrote the most, 1.06 million points a second, and it used the least memory. VictoriaMetrics wrote 2.6 times as fast as Nova without that promise, and it was ahead on most reads. [All the results](/benchmarks) show every number, where Nova is behind, and how to repeat it.
+
 ## Against Redis
 
 Nova and Redis 8.12.2 with its time series, on the same shared GitHub machine, with the same load and the same promise about a loss of power. Clients send `TS.ADD`, which both understand, to 100,000 series, and some send several writes before they wait for the answers. The figures are Nova's writes per second as a share of Redis's:
