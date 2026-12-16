@@ -111,14 +111,15 @@ impl Hub {
     }
 
     async fn promote(self: &Arc<Self>, force: bool) -> Result<String, Refusal> {
-        if self.failover_promotes() {
-            return Err(Refusal::new(
-                "FAILOVER_ON",
-                "with failover on, the voters choose the primary, and REPLICA PROMOTE through them comes in a later \
-                 version. If the primary is gone, a replica takes over within 7 seconds",
-            ));
-        }
+        let through_voters = self.failover_promotes();
         match self.role() {
+            Role::HandingOver | Role::Replaced if through_voters => {
+                return Err(Refusal::new(
+                    "FAILOVER_ON",
+                    "with failover on, the voters choose the primary, and only a replica can ask them. If no server \
+                     accepts writes, a replica takes over by itself",
+                ));
+            }
             Role::Replica => {}
             Role::HandingOver | Role::Replaced if force => return self.promote_now(None).await,
             role @ (Role::HandingOver | Role::Replaced) => {
@@ -147,6 +148,11 @@ impl Hub {
         }
         if self.lock_state().stream.is_none() || self.has_copy() {
             return Err(copy_incomplete());
+        }
+        if through_voters && force {
+            // The primary is gone, or the person decided not to wait for it: the voters still choose.
+            let (term, id) = self.stand(true).await?;
+            return self.elect(term, id).await;
         }
         let (sender, receiver) = oneshot::channel();
         let promotion = Promotion {
@@ -344,6 +350,10 @@ impl Hub {
     /// Fails when the state of replication or the log can't be stored.
     pub fn become_replaced(&self, terms: Terms, last: Position, name: &str) -> anyhow::Result<()> {
         let mut state = self.lock_state();
+        if state.role == Role::Replaced && self.failover_promotes() {
+            // The voters named the new primary first.
+            return Ok(());
+        }
         ensure!(
             state.role == Role::HandingOver,
             "a replica said that it took over, but this server isn't handing over"
@@ -352,10 +362,15 @@ impl Hub {
         let Some((term, earlier)) = new.split_last() else {
             bail!("the replica sent no terms");
         };
+        let own_number = own.last().map_or(0, |t| t.number);
+        // The voters' term may be more than one above, since elections that nobody won count too.
+        let follows = if self.failover_promotes() {
+            term.number > own_number
+        } else {
+            term.number == own_number + 1
+        };
         ensure!(
-            earlier == own
-                && term.start == last
-                && term.number == own.last().map_or(0, |t| t.number) + 1,
+            earlier == own && term.start == last && follows,
             "the replica took over with terms that don't follow those of this server"
         );
         let mut replaced = state.clone();

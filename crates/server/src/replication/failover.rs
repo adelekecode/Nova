@@ -36,7 +36,7 @@ use nova_replication::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
@@ -397,6 +397,14 @@ impl FailoverReport {
     }
 }
 
+/// A request to stand at once, and where the voter task answers with the term that this replica won.
+struct Stand {
+    force: bool,
+    /// The voter's term when it was asked. Only a primary of a later term was chosen instead.
+    since: u64,
+    answer: oneshot::Sender<Result<(u64, TermId), String>>,
+}
+
 /// What the voter task and the connections share.
 pub struct Voting {
     plan: Plan,
@@ -407,6 +415,11 @@ pub struct Voting {
     clock: Instant,
     /// Until when, by that clock in milliseconds, this primary holds a lease. 0 if it holds none.
     lease_until: AtomicU64,
+    /// Asks the voter task to stand at once, for `REPLICA PROMOTE`.
+    stands: mpsc::Sender<Stand>,
+    stands_taken: Mutex<Option<mpsc::Receiver<Stand>>>,
+    /// Asks the voter task to give up the lease, when this primary hands over to a replica.
+    release: Notify,
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
     pub(super) hung_since: Mutex<Option<Instant>>,
@@ -415,6 +428,7 @@ pub struct Voting {
 impl Voting {
     pub(super) fn new(plan: Plan) -> Self {
         let (inbox, taken) = mpsc::channel(INBOX);
+        let (stands, stands_taken) = mpsc::channel(1);
         let report = FailoverReport {
             mode: plan.mode,
             voters: plan.voters.len(),
@@ -428,6 +442,9 @@ impl Voting {
             report: Mutex::new(report),
             clock: Instant::now(),
             lease_until: AtomicU64::new(0),
+            stands,
+            stands_taken: Mutex::new(Some(stands_taken)),
+            release: Notify::new(),
             #[cfg(test)]
             hung_since: Mutex::new(None),
         }
@@ -459,6 +476,50 @@ impl Voting {
     /// Returns whether the voters choose the primary.
     pub(super) fn promotes(&self) -> bool {
         self.plan.mode == FailoverMode::On
+    }
+
+    /// Asks the voters to elect this replica, for `REPLICA PROMOTE`, and returns the term that they chose. With
+    /// `force`, it stands even if it was too far behind at its last contact with the primary.
+    ///
+    /// # Errors
+    ///
+    /// Says why the voters didn't elect it in time.
+    pub(super) async fn stand(&self, force: bool) -> Result<(u64, TermId), Refusal> {
+        let (answer, elected) = oneshot::channel();
+        if self
+            .stands
+            .try_send(Stand {
+                force,
+                since: u64::MAX,
+                answer,
+            })
+            .is_err()
+        {
+            return Err(Refusal::new(
+                "PROMOTE_FAILED",
+                "the voters don't run, or a promotion is under way already",
+            ));
+        }
+        let timing = self.plan.timing;
+        let wait = Duration::from_millis(2 * (timing.lease_ms + timing.extra_ms));
+        match timeout(wait, elected).await {
+            Ok(Ok(Ok(term))) => Ok(term),
+            Ok(Ok(Err(text))) => Err(Refusal::new("PROMOTE_FAILED", text)),
+            Ok(Err(_)) => Err(Refusal::new("PROMOTE_FAILED", "the voters stopped")),
+            Err(_) => Err(Refusal::new(
+                "PROMOTE_FAILED",
+                format!(
+                    "a majority of the voters didn't elect this replica within {} seconds. They may still choose a \
+                     primary by themselves",
+                    wait.as_secs()
+                ),
+            )),
+        }
+    }
+
+    /// Gives up the primary's lease, so that the voters needn't wait for it to end.
+    pub(super) fn release(&self) {
+        self.release.notify_one();
     }
 
     /// Publishes how long this primary holds its lease, for writes.
@@ -619,14 +680,12 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     let Some(voting) = hub.voting.as_ref() else {
         return;
     };
-    let Some(mut inbox) = voting
-        .taken
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
+    let (Some(mut inbox), Some(mut stands)) = (take(&voting.taken), take(&voting.stands_taken))
     else {
         return;
     };
+    // The request to stand that waits for the voters' answer.
+    let mut standing: Option<Stand> = None;
     let plan = &voting.plan;
     let mut wait = interval(Duration::from_secs(1));
     let (state, witness) = loop {
@@ -677,6 +736,16 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     loop {
         let outputs = tokio::select! {
             _ = ticks.tick() => on_tick(&hub, voting, &mut node, witness, &mut stalled, now()),
+            Some(mut stand) = stands.recv() => {
+                let force = stand.force;
+                stand.since = node.votes().term;
+                standing = Some(stand);
+                node.stand_now(now(), force)
+            }
+            () = voting.release.notified() => {
+                info!("this primary hands over, so it gives up its lease");
+                node.release(now())
+            }
             Some(received) = inbox.recv() => {
                 heard[received.from] = Some(Instant::now());
                 node.receive(received.from, &received.envelope, received.message, now())
@@ -685,7 +754,12 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         };
         // A primary that learned of a newer term stops confirming writes before anything else happens.
         voting.publish_lease(&node, now());
-        let carried = carry_out(&hub, &mut node, &mut following, &outboxes, outputs).await;
+        let mut task = Voter {
+            node: &mut node,
+            following: &mut following,
+            standing: &mut standing,
+        };
+        let carried = carry_out(&hub, &mut task, &outboxes, outputs).await;
         voting.publish_lease(&node, now());
         if let Err(error) = carried {
             warn!(%error, "failover stops: this voter can't store its votes, so it can't vote safely");
@@ -813,10 +887,22 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
 
 /// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
 /// leaves.
+/// Takes what only the voter task uses, once.
+fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// What the voter task changes as it carries out the voter's outputs.
+struct Voter<'a> {
+    node: &'a mut Node,
+    /// The voter that this replica follows, if it is one of them.
+    following: &'a mut Option<usize>,
+    standing: &'a mut Option<Stand>,
+}
+
 async fn carry_out(
     hub: &Arc<Hub>,
-    node: &mut Node,
-    following: &mut Option<usize>,
+    task: &mut Voter<'_>,
     outboxes: &[Option<mpsc::Sender<Vec<u8>>>],
     outputs: Vec<Output>,
 ) -> anyhow::Result<()> {
@@ -824,6 +910,14 @@ async fn carry_out(
         return Ok(());
     };
     let plan = &voting.plan;
+    // Nobody waits for a request to stand that timed out.
+    if task
+        .standing
+        .as_ref()
+        .is_some_and(|stand| stand.answer.is_closed())
+    {
+        *task.standing = None;
+    }
     let mut outputs = std::collections::VecDeque::from(outputs);
     while let Some(output) = outputs.pop_front() {
         match output {
@@ -850,10 +944,15 @@ async fn carry_out(
                         term,
                         "failover would make this server the primary now, but only observes"
                     );
-                } else if let Err(refusal) = take_over(hub, term, term_id).await {
+                } else if let Some(Err(Ok(_))) | None = task
+                    .standing
+                    .take()
+                    .map(|stand| stand.answer.send(Ok((term, term_id))))
+                    && let Err(refusal) = take_over(hub, term, term_id).await
+                {
                     // The others needn't wait for a lease that this server never uses.
                     warn!(term, %refusal, "the voters chose this server, but it can't become the primary");
-                    outputs.extend(node.release(voting.now()));
+                    outputs.extend(task.node.release(voting.now()));
                 }
             }
             Output::StepDown { term } => {
@@ -870,13 +969,17 @@ async fn carry_out(
                 }
             }
             Output::Follow {
-                voter,
+                voter: chosen,
                 term,
                 address,
             } => {
-                info!(term, primary = %address, place = voter + 1, "the voters have a new primary");
-                if voting.promotes() && voter != plan.me {
-                    follow_elected(hub, plan, voter, term, following).await;
+                info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
+                if voting.promotes() && chosen != plan.me {
+                    if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
+                        let text = format!("the voters chose {address} instead");
+                        let _ = stand.answer.send(Err(text));
+                    }
+                    follow_elected(hub, plan, chosen, term, task.following).await;
                 }
             }
             Output::Decided {

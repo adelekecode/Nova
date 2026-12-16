@@ -382,7 +382,11 @@ witness, the voters take a replica for the primary when the old one is gone for 
   of them may follow another one.
 - The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
   and the new primary lacks stays in its log.
-- `REPLICA PROMOTE` is refused with `FAILOVER_ON`, since the voters choose the primary.
+- A primary whose disk has kept writes waiting for `failover_stall_ms` gives up its lease, so a replica takes over.
+- `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
+  voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
+  without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server
+  that isn't a replica, both are refused with `FAILOVER_ON`.
 
 ## Logging in
 
@@ -489,7 +493,7 @@ identifier that a client can match on without parsing the human-readable message
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover` |
-| `FAILOVER_ON` | `REPLICA PROMOTE` was sent while [automatic failover](#automatic-failover) chooses the primary |
+| `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica while [automatic failover](#automatic-failover) chooses the primary |
 | `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |

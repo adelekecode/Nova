@@ -154,6 +154,9 @@ pub struct Node {
     may_stand: bool,
     /// It votes for nobody before this, since it confirmed a lease or started.
     no_vote_until: Millis,
+    /// Until when `REPLICA PROMOTE` asked this voter to stand, so that it stands again at once when the primary
+    /// releases its lease, in case its first `ASK` came before the release.
+    asked_until: Millis,
     /// When it last heard from a primary of its newest term.
     primary_seen_at: Millis,
     primary: Option<usize>,
@@ -210,6 +213,7 @@ impl Node {
             history,
             may_stand: false,
             no_vote_until: now + timing.lease_ms + timing.extra_ms,
+            asked_until: 0,
             primary_seen_at: now,
             primary: None,
             election_at: None,
@@ -304,6 +308,21 @@ impl Node {
             self.role = Role::Follower;
             self.no_vote_until = now;
             self.broadcast(&mut out, &VoterMessage::Release);
+        }
+        out
+    }
+
+    /// Stands at once, for `REPLICA PROMOTE`: without the random wait, and with `force` even if this replica may not
+    /// stand by itself. The others still vote only once the primary's lease is gone or released. Does nothing on a
+    /// witness, on the primary, or while this voter stands already.
+    pub fn stand_now(&mut self, now: Millis, force: bool) -> Vec<Output> {
+        let mut out = std::mem::take(&mut self.pending);
+        if !self.setup.witness && (self.may_stand || force) {
+            self.asked_until = now + self.setup.timing.lease_ms + self.setup.timing.extra_ms;
+            if matches!(self.role, Role::Follower) {
+                self.election_at = None;
+                self.stand(&mut out, now, true);
+            }
         }
         out
     }
@@ -520,6 +539,15 @@ impl Node {
                 if envelope.term == self.votes.term && self.primary == Some(from) {
                     self.no_vote_until = now;
                     self.primary_seen_at = 0;
+                    let trying = match &self.role {
+                        Role::Follower => true,
+                        Role::Candidate(candidacy) => candidacy.pre,
+                        Role::Primary(_) => false,
+                    };
+                    if now < self.asked_until && trying {
+                        self.election_at = None;
+                        self.stand(&mut out, now, true);
+                    }
                 }
             }
             VoterMessage::Ask(_) | VoterMessage::Refused { .. } => {}

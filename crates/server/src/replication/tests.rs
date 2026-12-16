@@ -866,17 +866,6 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     // Writes wait for a lease, then go through.
     wait_for_write(primary.address, "cpu", 1).await;
     write(primary.address, "cpu", 2..=3).await;
-    let refused = ask(
-        replica.address,
-        &["REPLICA PROMOTE", "REPLICA PROMOTE FORCE"],
-    )
-    .await;
-    assert!(
-        refused
-            .iter()
-            .all(|answer| answer.starts_with("ERR FAILOVER_ON ")),
-        "{refused:?}"
-    );
     wait_until("the replica has every write", || {
         replica.timestamps("cpu") == [1, 2, 3]
     })
@@ -1026,6 +1015,69 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
     write(replica.address, "cpu", 3..=4).await;
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
     primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// With failover on, `REPLICA PROMOTE` asks the voters: the primary hands over its last changes and gives up its lease,
+/// and the voters elect the replica at once. Nothing is lost, and the old primary steps aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_promote_goes_through_the_voters() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    write(primary.address, "cpu", 2..=3).await;
+    let asked = Instant::now();
+    let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
+    assert_eq!(answers, ["OK"], "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
+    wait_for_write(replica.address, "cpu", 4).await;
+    wait_until("the old primary steps aside", || {
+        primary.hub.as_ref().unwrap().role() == Role::Replaced
+    })
+    .await;
+    let answer = try_write(primary.address, "cpu", 5).await;
+    assert!(answer.starts_with("ERR REPLACED "), "{answer}");
+    assert!(answer.contains(&addresses[1].to_string()), "{answer}");
+    wait_until("the witness takes the replica for the primary", || {
+        failover_of(&witness).primary == Some(addresses[1].to_string())
+    })
+    .await;
+    // Only a replica can ask.
+    let refused = ask(primary.address, &["REPLICA PROMOTE FORCE"]).await;
+    assert!(refused[0].starts_with("ERR FAILOVER_ON "), "{refused:?}");
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// `REPLICA PROMOTE FORCE` asks the voters too, once the primary is gone, and doesn't wait for the lag limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_promote_force_asks_the_voters_when_the_primary_is_gone() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    primary.stop().await;
+    let answers = ask(replica.address, &["REPLICA PROMOTE FORCE"]).await;
+    assert_eq!(answers, ["OK"]);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    wait_for_write(replica.address, "cpu", 2).await;
     replica.stop().await;
     witness.stop().await;
 }
