@@ -449,6 +449,13 @@ fn show_labels(
     shown: &ShownLabels,
     version: Version,
 ) -> Reply {
+    // Most requests show no labels, and need no description.
+    if matches!(shown, ShownLabels::None) {
+        return match version {
+            Version::Two => Reply::Array(Vec::new()),
+            Version::Three => Reply::Map(Vec::new()),
+        };
+    }
     let description = engine.description(series);
     let described = description
         .iter()

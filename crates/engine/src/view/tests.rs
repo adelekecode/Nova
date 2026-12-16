@@ -159,7 +159,10 @@ fn check_latest(engine: &Engine, model: &Model) {
             .find(|(_, value)| !is_stale_marker(**value));
         let expected = newest.map(|(&time, &value)| Point::new(time, value));
         let latest = engine.latest(series, &Limits::default(), &Cancellation::new());
-        assert_eq!(format!("{:?}", latest.unwrap()), format!("{expected:?}"));
+        assert_eq!(
+            format!("{:?}", latest.unwrap().latest),
+            format!("{expected:?}")
+        );
     }
 }
 
