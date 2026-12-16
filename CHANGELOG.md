@@ -189,6 +189,8 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
+  without first making a reply for each point. The answers are the same, byte for byte.
 - **`TS.MGET` writes its answer straight from the newest points**, without first making a reply for each series,
   label and point. The answer is the same, byte for byte.
 - **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
