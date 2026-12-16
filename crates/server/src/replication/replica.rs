@@ -413,9 +413,30 @@ async fn take_over(
     control: mpsc::Sender<Message>,
     sender: &mut Stopping<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Promotion>> {
+    // With failover on, the voters choose the term, now that the primary gave up its lease.
+    let elected = if hub.failover_promotes() {
+        match hub.stand(false).await {
+            Ok(elected) => Some(elected),
+            Err(refusal) => {
+                warn!(%refusal, "the voters didn't elect this replica, so it doesn't take over");
+                let text = "the voters didn't elect the replica".to_owned();
+                let refused = nova_replication::Refusal::Failed;
+                let _ = control
+                    .send(Message::Refused {
+                        refusal: refused,
+                        text,
+                    })
+                    .await;
+                answer.send(Err(refusal));
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
     let promoted = {
         let hub = Arc::clone(hub);
-        tokio::task::spawn_blocking(move || hub.become_primary(None)).await?
+        tokio::task::spawn_blocking(move || hub.become_primary(elected)).await?
     };
     let term = match promoted {
         Ok(term) => term,

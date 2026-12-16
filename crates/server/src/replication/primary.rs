@@ -97,6 +97,8 @@ pub async fn serve_replica(
                         return refuse(&mut writer, Refusal::NotPrimary, text).await;
                     };
                     info!(replica = name, %last, "a replica takes over");
+                    // It confirms no more writes, so the voters needn't wait for its lease to end.
+                    hub.release_lease();
                     cursor = send_changes(&hub, cursor, &mut writer).await?;
                     ensure!(
                         cursor.position == last.get(),

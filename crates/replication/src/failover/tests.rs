@@ -596,6 +596,49 @@ fn a_released_lease_lets_a_replica_take_over_at_once() {
     assert_eq!(sim.holder(), Some(1));
 }
 
+/// `REPLICA PROMOTE` makes the replica that it runs on stand at once, once the primary released its lease, though
+/// another replica may also stand. Without `FORCE`, a replica that may not stand doesn't.
+#[test]
+fn a_replica_asked_to_stand_wins_once_the_lease_is_released() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let clock = sim.slots[1].clock(sim.now);
+        sim.slots[1].may_stand = false;
+        let history = sim.slots[1].history;
+        let node = sim.slots[1].node.as_mut().unwrap();
+        node.set_history(history, false);
+        assert!(node.stand_now(clock, false).is_empty(), "seed {seed}");
+        sim.slots[1].may_stand = true;
+        sim.slots[1]
+            .node
+            .as_mut()
+            .unwrap()
+            .set_history(history, true);
+        let clock = sim.slots[0].clock(sim.now);
+        let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+        sim.carry_out(0, out).unwrap();
+        sim.slots[0].may_stand = false;
+        let history = sim.slots[0].history;
+        let node = sim.slots[0].node.as_mut().unwrap();
+        node.set_history(history, false);
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+        let asked = sim.now;
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            // Without the random wait, even if its first `ASK` came before the release.
+            assert!(sim.now - asked < 200, "seed {seed}: nobody won at once");
+        }
+        assert_eq!(sim.holder(), Some(1), "seed {seed}");
+    }
+}
+
 #[test]
 fn voters_of_another_setup_are_refused() {
     let mut sim = Sim::new(1, THREE);

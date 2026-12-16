@@ -552,6 +552,28 @@ impl Hub {
         self.voting.as_ref().is_some_and(failover::Voting::promotes)
     }
 
+    /// Asks the voters to elect this replica, and returns the term that they chose.
+    ///
+    /// # Errors
+    ///
+    /// Says why they didn't.
+    pub(super) async fn stand(
+        &self,
+        force: bool,
+    ) -> Result<(u64, nova_replication::TermId), Refusal> {
+        match &self.voting {
+            Some(voting) => voting.stand(force).await,
+            None => Err(Refusal::new("PROMOTE_FAILED", "failover is off")),
+        }
+    }
+
+    /// Gives up the lease of this primary, if it holds one, so that the voters needn't wait for it.
+    pub(super) fn release_lease(&self) {
+        if let Some(voting) = &self.voting {
+            voting.release();
+        }
+    }
+
     /// Refuses a write unless this primary holds a lease from the voters, if failover needs one. Checked without a
     /// lock, when a write arrives and when it is confirmed.
     #[must_use]
