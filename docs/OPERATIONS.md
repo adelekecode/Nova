@@ -784,6 +784,7 @@ the directory, or write `./~/` to use it.
 | `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
 | `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
 | `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
+| `failover_stall_ms` | `30000` | a whole number of at least 1000 | How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of a primary and stops standing for one. A disk that is full doesn't count |
 | `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
 | `voters_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a voter logs in to the others. It needs the right replicate |
 | `voters_password_file` | not set | a path | A file with the password with which a voter logs in to the others |

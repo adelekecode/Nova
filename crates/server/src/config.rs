@@ -439,6 +439,13 @@ fn settings() -> Vec<Setting> {
         )
         .at_least(1),
         setting(
+            "failover_stall_ms",
+            "How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of \
+             a primary and stops standing for one. A disk that is full doesn't count",
+            |config| &mut config.replication.failover.stall_ms,
+        )
+        .at_least(1000),
+        setting(
             "witness",
             "This server only votes for automatic failover, and has no data. It needs a data directory of its own",
             |config| &mut config.replication.failover.witness,
