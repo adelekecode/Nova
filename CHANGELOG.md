@@ -193,7 +193,8 @@ Nova has not had a release yet.
   two heaps. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
   again to set `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_`. `/status` shows `memory_allocator` instead of
   `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
-  same. macOS keeps the system's allocator.
+  same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every
+  arm64 system, whatever its page size.
 - **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
   startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
   that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or

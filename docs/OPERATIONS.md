@@ -863,6 +863,12 @@ The metrics `nova_allocator_allocated_bytes`, `nova_allocator_active_bytes`, `no
 `nova_allocator_retained_bytes` say the same. Active well above allocated means memory is split into small free
 pieces. Resident well above active means freed pages are still to go back.
 
+On arm64, the server is built for pages of 64 KiB, the largest that arm64 systems use, because jemalloc doesn't start
+on a system whose pages are larger than those it was built for. So the same program runs on systems with 4 KiB pages,
+such as most Ubuntu and Debian installations and Amazon's Graviton machines, and on those with 64 KiB pages, such as
+the 64 KiB kernels of Red Hat Enterprise Linux. On a system with 4 KiB pages, jemalloc then takes and gives back memory in steps of 64 KiB, which can
+leave more memory resident than with 4 KiB pages.
+
 ### On a machine with 1 GiB
 
 Nova runs on a machine or in a container with 1 GiB of memory, with nothing to set. Every pull request is tested that
