@@ -10,6 +10,8 @@ use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError};
 
 use crate::{EngineError, recovery};
 
+/// Where logs whose points are in segments stay for replicas that were away (RFC 0021).
+pub const KEPT_DIRECTORY_NAME: &str = "replication";
 /// Log 0 keeps the name it had when there was only one log.
 const FIRST_LOG_NAME: &str = "nova.wal";
 /// Log numbers are padded to the length of the largest one, so names sort by age.
@@ -28,6 +30,93 @@ pub fn path(directory: &Path, number: u64) -> PathBuf {
     } else {
         directory.join(format!("nova-{number:0NUMBER_DIGITS$}.wal"))
     }
+}
+
+/// Returns where a log is kept for replicas once its points are in segments.
+pub fn kept_path(directory: &Path, number: u64) -> PathBuf {
+    let path = path(directory, number);
+    let name = path.file_name().expect("a log has a name");
+    directory.join(KEPT_DIRECTORY_NAME).join(name)
+}
+
+/// Returns where a log is now: in the data directory, or kept for replicas. A log that is in neither is gone.
+pub fn find(directory: &Path, number: u64) -> Option<PathBuf> {
+    [path(directory, number), kept_path(directory, number)]
+        .into_iter()
+        .find(|path| path.is_file() && !matches!(Wal::is_moved(path), Ok(true)))
+}
+
+/// Returns the numbers of all logs that are in the data directory or kept for replicas, in ascending order.
+pub fn all_numbers(directory: &Path) -> io::Result<Vec<u64>> {
+    let mut numbers = list(directory)?;
+    match list(&directory.join(KEPT_DIRECTORY_NAME)) {
+        Ok(kept) => numbers.extend(kept),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    Ok(numbers)
+}
+
+/// Removes a log whose contents are in segments, as [`remove`] does. With `keep`, a log that has a position in the
+/// replication stream moves to [`KEPT_DIRECTORY_NAME`] instead, and the oldest kept ones are deleted until they take at
+/// most `keep` bytes.
+pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), WalError> {
+    let Some(keep) = keep else {
+        return remove(directory, number);
+    };
+    let path = path(directory, number);
+    let has_position = !recovery::has_note(&path)
+        && !matches!(Wal::is_moved(&path), Ok(true))
+        && matches!(Wal::read_position(&path), Ok(Some(_)));
+    if has_position {
+        let kept = kept_path(directory, number);
+        let parent = kept.parent().expect("in a directory");
+        fs::create_dir_all(parent)?;
+        fs::rename(&path, &kept)?;
+    }
+    remove(directory, number)?;
+    trim_kept(directory, keep)?;
+    Ok(())
+}
+
+/// Deletes the oldest logs that are kept for replicas until the rest take at most `keep` bytes.
+pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
+    let kept = directory.join(KEPT_DIRECTORY_NAME);
+    let numbers = match list(&kept) {
+        Ok(numbers) => numbers,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut sizes = Vec::with_capacity(numbers.len());
+    for &number in &numbers {
+        let len = fs::metadata(kept_path(directory, number)).map_or(0, |metadata| metadata.len());
+        sizes.push((number, len));
+    }
+    let mut total: u64 = sizes.iter().map(|(_, len)| len).sum();
+    for (number, len) in sizes {
+        if total <= keep {
+            break;
+        }
+        match fs::remove_file(kept_path(directory, number)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => total -= len,
+        }
+    }
+    Ok(())
+}
+
+/// Returns how many bytes the logs that are kept for replicas take.
+pub fn kept_bytes(directory: &Path) -> u64 {
+    let kept = directory.join(KEPT_DIRECTORY_NAME);
+    let Ok(numbers) = list(&kept) else {
+        return 0;
+    };
+    let sizes = numbers.into_iter().map(|number| {
+        fs::metadata(kept_path(directory, number)).map_or(0, |metadata| metadata.len())
+    });
+    sizes.sum()
 }
 
 /// Parses exactly what [`path`] produces, so that one number never has two names.
@@ -100,11 +189,11 @@ pub fn live(directory: &Path, first_log: u64) -> Result<(Vec<LiveLog>, Vec<u64>)
     Ok((logs, missing))
 }
 
-/// Removes every log before `first_log`, whose contents are in segments.
-pub fn remove_before(directory: &Path, first_log: u64) -> Result<(), WalError> {
+/// Removes every log before `first_log`, whose contents are in segments. With `keep`, see [`retire`].
+pub fn remove_before(directory: &Path, first_log: u64, keep: Option<u64>) -> Result<(), WalError> {
     for number in list(directory)? {
         if number < first_log {
-            remove(directory, number)?;
+            retire(directory, number, keep)?;
         }
     }
     // Restores the marker in case it was deleted by hand.
@@ -222,12 +311,12 @@ mod tests {
         assert_eq!(numbers(4), (vec![4], vec![]));
 
         for _ in 0..2 {
-            remove_before(directory.path(), 4).unwrap();
+            remove_before(directory.path(), 4, None).unwrap();
             assert!(Wal::is_moved(log(0)).unwrap());
             assert!(!log(1).exists() && !log(2).exists() && log(4).exists());
         }
         fs::remove_file(log(0)).unwrap();
-        remove_before(directory.path(), 4).unwrap();
+        remove_before(directory.path(), 4, None).unwrap();
         assert!(Wal::is_moved(log(0)).unwrap());
     }
 }

@@ -165,6 +165,7 @@ fn defaults_stay_the_same() {
                 warn_free_bytes: None,
                 min_free_bytes: None,
             },
+            replication: None,
         },
         memory_note: None,
     };
