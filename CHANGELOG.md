@@ -201,6 +201,10 @@ Nova has not had a release yet.
   number rather than by their whole name. On the machine of the comparison, one server took 1.8 million points a
   second where it took 1 million. The series take part of the memory that bodies of requests over HTTP have, a
   sixteenth of it.
+- **Points move from memory to disk within 10 seconds**, and not only once a segment is full. A server that gets few
+  writes no longer keeps hours of them in memory and in its log, and starts faster after a stop. The new setting
+  `max_segment_age_ms` changes the time, and 0 keeps points in memory until a segment is full, as before.
+  [Settings](docs/OPERATIONS.md#configuration-file)
 - **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
   without first making a reply for each point. The answers are the same, byte for byte.
 - **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with

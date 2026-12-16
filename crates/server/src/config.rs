@@ -305,6 +305,12 @@ fn settings() -> Vec<Setting> {
         .at_least(1)
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
+            "max_segment_age_ms",
+            "How long the first point of a memory segment can wait before the segment moves to disk, in milliseconds. \
+             With 0, it waits until the segment is full",
+            |config| &mut config.engine.limits.memory.segment_age,
+        ),
+        setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
              cores, but at least 4, and not more than can share an eighth of the memory",
