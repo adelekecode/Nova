@@ -189,6 +189,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
+  is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
+  queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
+  that it doesn't hold up other connections.
 - **Nova allows 10,000 connections by default**, as many as Redis, and not 1,024. Each needs an open file, so at
   startup Nova raises its limit for open files to make room for them and for its own files. If the system doesn't allow
   that, Nova allows fewer connections, and the log says how many and how to raise the limit (`ulimit -n`, or
