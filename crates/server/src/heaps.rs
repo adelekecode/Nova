@@ -71,8 +71,9 @@ pub fn describe() -> String {
     let full = version::read().unwrap_or("of an unknown version");
     // Such as 5.4.0-0-g…, of which the first part is enough.
     let release = full.split('-').next().unwrap_or(full);
-    // jemalloc's build can leave a space at the end.
-    let settings = config::malloc_conf::read().unwrap_or("").trim();
+    let settings = config::malloc_conf::read().unwrap_or("");
+    // jemalloc's build can leave a space or a NUL at the end.
+    let settings = settings.trim_matches(|it: char| it.is_whitespace() || it == '\0');
     let returns = if background_thread::read().unwrap_or(false) {
         "a thread of its own gives freed pages back"
     } else {
@@ -98,8 +99,14 @@ mod tests {
         use tikv_jemalloc_ctl::{arenas, config};
 
         // A build without .cargo/config.toml, or with other settings there, would keep much more memory.
-        let settings = config::malloc_conf::read().unwrap().trim();
-        assert!(settings.ends_with(super::SETTINGS), "{settings:?}");
+        let settings = config::malloc_conf::read().unwrap();
+        let given: Vec<&str> = settings
+            .split(',')
+            .map(|it| it.trim_matches(|it: char| it.is_whitespace() || it == '\0'))
+            .collect();
+        for setting in super::SETTINGS.split(',') {
+            assert!(given.contains(&setting), "{setting} isn't in {settings:?}");
+        }
         assert_eq!(arenas::narenas::read().unwrap(), 4);
         assert!(describe().starts_with("jemalloc 5."), "{}", describe());
         assert!(describe().contains("a thread of its own"), "{}", describe());
