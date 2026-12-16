@@ -3,6 +3,7 @@
 //! This crate has no network and no disk. It encodes and checks what servers send each other and store, and decides
 //! what follows from it. The server moves the bytes, so the same code runs in tests that lose, cut, and delay them.
 
+pub mod failover;
 mod ids;
 mod state;
 mod stream;

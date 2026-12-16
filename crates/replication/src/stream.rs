@@ -14,7 +14,7 @@ use crate::{
 /// The longest message, kind and contents, in bytes.
 pub const MAX_MESSAGE_BYTES: u32 = 1024 * 1024;
 /// The length before a message, and its checksum after it.
-const FRAME_BYTES: usize = 8;
+pub(crate) const FRAME_BYTES: usize = 8;
 /// What a primary may put into one `CHANGES`, so that the message stays within its limit.
 pub const MAX_CHANGES_BYTES: usize = MAX_MESSAGE_BYTES as usize - 64;
 
@@ -82,7 +82,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    const fn to_byte(self) -> u8 {
+    pub(crate) const fn to_byte(self) -> u8 {
         match self {
             Self::Diverged => 1,
             Self::OtherStream => 2,
@@ -93,7 +93,7 @@ impl Refusal {
         }
     }
 
-    const fn from_byte(code: u8) -> Self {
+    pub(crate) const fn from_byte(code: u8) -> Self {
         match code {
             1 => Self::Diverged,
             2 => Self::OtherStream,

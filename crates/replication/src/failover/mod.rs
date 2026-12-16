@@ -1,0 +1,747 @@
+//! Votes and leases for automatic failover, as [RFC 0026](../../../../docs/rfcs/0026-automatic-failover.md) describes.
+//!
+//! [`Node`] is one voter. It has no network, no disk, and no clock of its own: the server gives it the time and the
+//! messages that arrive, and carries out what it returns, in order. Storing [`Votes`] must be durable before any later
+//! message leaves. So the same code runs in a simulation that cuts, drops, and delays messages, crashes and pauses
+//! voters, and lets their clocks run at different speeds.
+
+mod messages;
+mod votes;
+
+use std::collections::VecDeque;
+
+pub use messages::{
+    Ask, Beat, Envelope, History, Reason, VoterMessage, decode_voter, encode_voter,
+};
+pub use votes::{VOTES_FILE_NAME, VotersChecksum, Votes};
+
+use crate::{Refusal, ServerId, StreamId, TermId};
+
+/// Milliseconds of a clock that can't be set, from any moment on. Every voter has its own, and never compares it with
+/// another's.
+pub type Millis = u64;
+
+/// How long things take. All voters need the same.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timing {
+    /// How long a primary's lease lasts, counted from when it sent the round that a majority confirmed.
+    pub lease_ms: Millis,
+    /// How much longer a voter waits than the lease before it votes for another server.
+    pub extra_ms: Millis,
+    /// How often servers with data send `BEAT`.
+    pub beat_ms: Millis,
+    /// How long a candidate waits for a majority.
+    pub ask_ms: Millis,
+    /// How long a voter remembers that a replica has a longer history.
+    pub prefer_ms: Millis,
+    /// The longest random wait before a replica asks for votes.
+    pub jitter_ms: Millis,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            lease_ms: 4_000,
+            extra_ms: 1_000,
+            beat_ms: 500,
+            ask_ms: 2_000,
+            prefer_ms: 2_000,
+            jitter_ms: 500,
+        }
+    }
+}
+
+/// What a voter is, and what it knows of the others.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Setup {
+    /// Its place in the list of voters.
+    pub me: usize,
+    /// How many voters there are.
+    pub voters: usize,
+    pub server: ServerId,
+    pub stream: StreamId,
+    pub checksum: VotersChecksum,
+    /// The address at which clients reach it, which it sends when it wins.
+    pub address: String,
+    /// Whether it only votes, and has no data.
+    pub witness: bool,
+    pub timing: Timing,
+}
+
+/// What the server does for a [`Node`], in the order given.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Output {
+    /// Store `VOTES`, durably, before anything that follows.
+    Store(Votes),
+    /// Send a message to the voter at this place in the list.
+    Send {
+        to: usize,
+        envelope: Envelope,
+        message: VoterMessage,
+    },
+    /// It won an election: begin `term` with this ID, as a planned promotion does from its step 5.
+    Promote { term: u64, term_id: TermId },
+    /// It was the primary, and learned of the newer term `term`. It must stop confirming writes at once.
+    StepDown { term: u64 },
+    /// The voter at this place is the primary of `term`, at `address`, as far as this one knows.
+    Follow {
+        voter: usize,
+        term: u64,
+        address: String,
+    },
+    /// It answered a request for its vote, which the server logs.
+    Decided {
+        candidate: usize,
+        pre: bool,
+        term: u64,
+        reason: Reason,
+    },
+}
+
+/// A primary's rounds of `BEAT`, and what the voters confirmed.
+#[derive(Clone, Debug)]
+struct Leases {
+    term: u64,
+    round: u64,
+    /// The rounds that were sent less than a lease ago, with when.
+    sent: VecDeque<(u64, Millis)>,
+    /// For each voter, when the newest round that it confirmed was sent.
+    confirmed: Vec<Option<Millis>>,
+}
+
+/// A replica that asks for votes.
+#[derive(Clone, Debug)]
+struct Candidacy {
+    pre: bool,
+    term: u64,
+    term_id: TermId,
+    yes: Vec<bool>,
+    until: Millis,
+}
+
+#[derive(Clone, Debug)]
+enum Role {
+    Follower,
+    Candidate(Candidacy),
+    Primary(Leases),
+}
+
+/// What a server with data last said about itself.
+#[derive(Clone, Copy, Debug)]
+struct Report {
+    history: History,
+    may_stand: bool,
+    at: Millis,
+}
+
+/// A mistake that the tests plant, to show that the simulation finds it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mistake {
+    /// Count a lease from when the answer came, not from when the round was sent.
+    LeaseFromAnswer,
+    /// Vote, also for itself, as soon as the lease is over, without the extra second.
+    NoExtraWait,
+}
+
+/// One voter.
+#[derive(Clone, Debug)]
+pub struct Node {
+    setup: Setup,
+    votes: Votes,
+    role: Role,
+    history: History,
+    may_stand: bool,
+    /// It votes for nobody before this, since it confirmed a lease or started.
+    no_vote_until: Millis,
+    /// When it last heard from a primary of its newest term.
+    primary_seen_at: Millis,
+    primary: Option<usize>,
+    /// When it asks for votes, once it decided to.
+    election_at: Option<Millis>,
+    next_beat: Millis,
+    reports: Vec<Option<Report>>,
+    random: u64,
+    pending: Vec<Output>,
+    #[cfg(test)]
+    pub(crate) mistake: Option<Mistake>,
+}
+
+impl Node {
+    /// Starts a voter with what it stored, at the time `now`. It was the primary if `primary` is true, and its term
+    /// is the term of its history. It votes for nobody until a lease could be over.
+    ///
+    /// `seed` makes its random waits and the IDs of terms that it wins. It should differ between voters.
+    #[must_use]
+    pub fn new(
+        setup: Setup,
+        mut votes: Votes,
+        primary: bool,
+        history: History,
+        seed: u64,
+        now: Millis,
+    ) -> Self {
+        let mut pending = Vec::new();
+        if history.term > votes.term && !setup.witness {
+            votes.term = history.term;
+            votes.term_id = TermId::NONE;
+            votes.voted_for = None;
+            pending.push(Output::Store(votes));
+        }
+        let role = if primary && history.term == votes.term {
+            Role::Primary(Leases {
+                term: votes.term,
+                round: 0,
+                sent: VecDeque::new(),
+                confirmed: vec![None; setup.voters],
+            })
+        } else {
+            if primary {
+                pending.push(Output::StepDown { term: votes.term });
+            }
+            Role::Follower
+        };
+        let timing = setup.timing;
+        let count = setup.voters;
+        Self {
+            setup,
+            votes,
+            role,
+            history,
+            may_stand: false,
+            no_vote_until: now + timing.lease_ms + timing.extra_ms,
+            primary_seen_at: now,
+            primary: None,
+            election_at: None,
+            next_beat: now,
+            reports: vec![None; count],
+            random: seed | 1,
+            pending,
+            #[cfg(test)]
+            mistake: None,
+        }
+    }
+
+    /// Returns what it stores in `VOTES`.
+    #[must_use]
+    pub const fn votes(&self) -> &Votes {
+        &self.votes
+    }
+
+    /// Returns whether it is the primary, with or without a lease.
+    #[must_use]
+    pub const fn is_primary(&self) -> bool {
+        matches!(self.role, Role::Primary(_))
+    }
+
+    /// Returns whether it asks for votes now.
+    #[must_use]
+    pub const fn is_candidate(&self) -> bool {
+        matches!(self.role, Role::Candidate(_))
+    }
+
+    /// Returns the voter that it takes for the primary of its newest term.
+    #[must_use]
+    pub const fn primary(&self) -> Option<usize> {
+        self.primary
+    }
+
+    /// Notes how much of the stream this server has, and whether it may stand in an election.
+    pub const fn set_history(&mut self, history: History, may_stand: bool) {
+        self.history = history;
+        self.may_stand = may_stand;
+    }
+
+    /// Returns how much longer the primary holds its lease at `now`, or 0 if it holds none. A primary confirms a
+    /// write only while this is above 0, checked when the write is confirmed.
+    #[must_use]
+    pub fn lease_left(&self, now: Millis) -> Millis {
+        let Role::Primary(leases) = &self.role else {
+            return 0;
+        };
+        if leases.term != self.votes.term {
+            return 0;
+        }
+        // Its own vote counts, so it needs one fewer of the others.
+        let needed = self.setup.voters / 2;
+        let mut times: Vec<Millis> = leases
+            .confirmed
+            .iter()
+            .enumerate()
+            .filter(|&(voter, _)| voter != self.setup.me)
+            .filter_map(|(_, sent)| *sent)
+            .collect();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let from = if needed == 0 {
+            Some(now)
+        } else {
+            times.get(needed - 1).copied()
+        };
+        from.map_or(0, |sent| {
+            (sent + self.setup.timing.lease_ms).saturating_sub(now)
+        })
+    }
+
+    /// Returns whether the primary holds a lease at `now`.
+    #[must_use]
+    pub fn holds_lease(&self, now: Millis) -> bool {
+        self.lease_left(now) > 0
+    }
+
+    /// Gives up the lease, for a planned promotion: it confirms no writes from now on, and tells the voters that they
+    /// needn't wait.
+    pub fn release(&mut self, now: Millis) -> Vec<Output> {
+        let mut out = std::mem::take(&mut self.pending);
+        if let Role::Primary(leases) = &mut self.role {
+            leases.confirmed.fill(None);
+            leases.sent.clear();
+            self.role = Role::Follower;
+            self.no_vote_until = now;
+            self.broadcast(&mut out, &VoterMessage::Release);
+        }
+        out
+    }
+
+    /// Lets time pass, and returns what to do.
+    pub fn tick(&mut self, now: Millis) -> Vec<Output> {
+        let mut out = std::mem::take(&mut self.pending);
+        let timing = self.setup.timing;
+        if let Role::Candidate(candidacy) = &self.role
+            && now >= candidacy.until
+        {
+            self.role = Role::Follower;
+            self.election_at = Some(now + self.jitter());
+        }
+        if !self.setup.witness && now >= self.next_beat {
+            self.next_beat = now + timing.beat_ms;
+            self.beat(&mut out, now);
+        }
+        if self.wants_election(now) {
+            match self.election_at {
+                None => self.election_at = Some(now + self.jitter()),
+                Some(at) if now >= at => {
+                    self.election_at = None;
+                    self.stand(&mut out, now, true);
+                }
+                Some(_) => {}
+            }
+        } else if !self.is_candidate() {
+            self.election_at = None;
+        }
+        out
+    }
+
+    fn wants_election(&self, now: Millis) -> bool {
+        let timing = self.setup.timing;
+        #[cfg(test)]
+        let extra_ms = if self.mistake == Some(Mistake::NoExtraWait) {
+            0
+        } else {
+            timing.extra_ms
+        };
+        #[cfg(not(test))]
+        let extra_ms = timing.extra_ms;
+        matches!(self.role, Role::Follower)
+            && !self.setup.witness
+            && self.may_stand
+            && now >= self.primary_seen_at + timing.lease_ms + extra_ms
+            && now + timing.extra_ms - extra_ms >= self.no_vote_until
+    }
+
+    fn beat(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let timing = self.setup.timing;
+        let beat = match &mut self.role {
+            Role::Primary(leases) => {
+                leases.round += 1;
+                leases.sent.push_back((leases.round, now));
+                while leases
+                    .sent
+                    .front()
+                    .is_some_and(|&(_, at)| at + timing.lease_ms <= now)
+                {
+                    leases.sent.pop_front();
+                }
+                // While it sends rounds, it is alive, and votes for nobody else.
+                self.no_vote_until = now + timing.lease_ms + timing.extra_ms;
+                Beat {
+                    primary: true,
+                    history: self.history,
+                    round: leases.round,
+                    may_stand: false,
+                }
+            }
+            Role::Follower | Role::Candidate(_) => Beat {
+                primary: false,
+                history: self.history,
+                round: 0,
+                may_stand: self.may_stand,
+            },
+        };
+        self.broadcast(out, &VoterMessage::Beat(beat));
+    }
+
+    /// Asks the others for votes in the next term: first only whether they would, then for real.
+    fn stand(&mut self, out: &mut Vec<Output>, now: Millis, pre: bool) {
+        let (term, term_id) = match &self.role {
+            Role::Candidate(candidacy) => (candidacy.term, candidacy.term_id),
+            _ => (self.votes.term + 1, self.random_term_id()),
+        };
+        if !pre {
+            self.votes.term = term;
+            self.votes.term_id = term_id;
+            self.votes.voted_for = Some(self.setup.server);
+            out.push(Output::Store(self.votes));
+        }
+        let mut yes = vec![false; self.setup.voters];
+        yes[self.setup.me] = true;
+        self.role = Role::Candidate(Candidacy {
+            pre,
+            term,
+            term_id,
+            yes,
+            until: now + self.setup.timing.ask_ms,
+        });
+        let ask = Ask {
+            pre,
+            term,
+            term_id,
+            history: self.history,
+        };
+        self.broadcast(out, &VoterMessage::Ask(ask));
+        self.count_votes(out, now);
+    }
+
+    fn count_votes(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let Role::Candidate(candidacy) = &self.role else {
+            return;
+        };
+        let count = candidacy.yes.iter().filter(|&&yes| yes).count();
+        if count <= self.setup.voters / 2 {
+            return;
+        }
+        if candidacy.pre {
+            self.stand(out, now, false);
+            return;
+        }
+        let (term, term_id) = (candidacy.term, candidacy.term_id);
+        self.role = Role::Primary(Leases {
+            term,
+            round: 0,
+            sent: VecDeque::new(),
+            confirmed: vec![None; self.setup.voters],
+        });
+        self.primary = Some(self.setup.me);
+        self.history.term = term;
+        out.push(Output::Promote { term, term_id });
+        let address = self.setup.address.clone();
+        self.broadcast(
+            out,
+            &VoterMessage::NewPrimary {
+                term,
+                term_id,
+                address,
+            },
+        );
+        // It asks for its first lease at once.
+        self.next_beat = now + self.setup.timing.beat_ms;
+        self.beat(out, now);
+    }
+
+    /// Handles a message from the voter at place `from`, and returns what to do.
+    pub fn receive(
+        &mut self,
+        from: usize,
+        envelope: &Envelope,
+        message: VoterMessage,
+        now: Millis,
+    ) -> Vec<Output> {
+        let mut out = std::mem::take(&mut self.pending);
+        if from >= self.setup.voters || from == self.setup.me {
+            return out;
+        }
+        if envelope.stream != self.setup.stream || envelope.voters != self.setup.checksum {
+            if !matches!(message, VoterMessage::Refused { .. }) {
+                let text = "this voter belongs to another stream, or has another list of voters"
+                    .to_owned();
+                self.send(
+                    &mut out,
+                    from,
+                    VoterMessage::Refused {
+                        refusal: Refusal::OtherStream,
+                        text,
+                    },
+                );
+            }
+            return out;
+        }
+        if let VoterMessage::Ask(ask) = message {
+            self.answer(&mut out, from, envelope.sender, ask, now);
+            return out;
+        }
+        if envelope.term > self.votes.term {
+            self.learn_term(&mut out, envelope.term);
+        }
+        match message {
+            VoterMessage::Beat(beat) => self.on_beat(&mut out, from, envelope.term, beat, now),
+            VoterMessage::Lease { round } => self.on_lease(from, envelope.term, round, now),
+            VoterMessage::Voted { pre, term, reason } => {
+                if let Role::Candidate(candidacy) = &mut self.role
+                    && candidacy.pre == pre
+                    && candidacy.term == term
+                    && reason == Reason::Yes
+                {
+                    candidacy.yes[from] = true;
+                    self.count_votes(&mut out, now);
+                }
+            }
+            VoterMessage::NewPrimary { term, address, .. } => {
+                if term == self.votes.term {
+                    self.follow(&mut out, from, address, now);
+                }
+            }
+            VoterMessage::Release => {
+                if envelope.term == self.votes.term && self.primary == Some(from) {
+                    self.no_vote_until = now;
+                    self.primary_seen_at = 0;
+                }
+            }
+            VoterMessage::Ask(_) | VoterMessage::Refused { .. } => {}
+        }
+        out
+    }
+
+    /// Stores a newer term, and stops being the primary or a candidate of an older one.
+    fn learn_term(&mut self, out: &mut Vec<Output>, term: u64) {
+        self.votes.term = term;
+        self.votes.term_id = TermId::NONE;
+        self.votes.voted_for = None;
+        out.push(Output::Store(self.votes));
+        if matches!(self.role, Role::Primary(_)) {
+            out.push(Output::StepDown { term });
+        }
+        if !matches!(self.role, Role::Follower) {
+            self.role = Role::Follower;
+        }
+        self.primary = None;
+    }
+
+    fn on_beat(&mut self, out: &mut Vec<Output>, from: usize, term: u64, beat: Beat, now: Millis) {
+        self.reports[from] = Some(Report {
+            history: beat.history,
+            may_stand: beat.may_stand && !beat.primary,
+            at: now,
+        });
+        if !beat.primary {
+            return;
+        }
+        if term < self.votes.term {
+            let text = format!(
+                "term {term} is over; this voter knows term {}",
+                self.votes.term
+            );
+            self.send(
+                out,
+                from,
+                VoterMessage::Refused {
+                    refusal: Refusal::NotPrimary,
+                    text,
+                },
+            );
+            return;
+        }
+        if matches!(self.role, Role::Primary(_)) {
+            // Two primaries in one term can't be: one of them didn't win it.
+            return;
+        }
+        let timing = self.setup.timing;
+        self.no_vote_until = self
+            .no_vote_until
+            .max(now + timing.lease_ms + timing.extra_ms);
+        if self.primary != Some(from) {
+            out.push(Output::Follow {
+                voter: from,
+                term,
+                address: String::new(),
+            });
+        }
+        self.primary = Some(from);
+        self.primary_seen_at = now;
+        self.election_at = None;
+        self.role = Role::Follower;
+        self.send(out, from, VoterMessage::Lease { round: beat.round });
+    }
+
+    fn on_lease(&mut self, from: usize, term: u64, round: u64, now: Millis) {
+        let Role::Primary(leases) = &mut self.role else {
+            return;
+        };
+        if term != leases.term {
+            return;
+        }
+        let Some(&(_, sent)) = leases.sent.iter().find(|&&(sent, _)| sent == round) else {
+            return;
+        };
+        #[cfg(test)]
+        let sent = if self.mistake == Some(Mistake::LeaseFromAnswer) {
+            now
+        } else {
+            sent
+        };
+        #[cfg(not(test))]
+        let _ = now;
+        let confirmed = &mut leases.confirmed[from];
+        *confirmed = Some(confirmed.map_or(sent, |earlier| earlier.max(sent)));
+    }
+
+    fn follow(&mut self, out: &mut Vec<Output>, from: usize, address: String, now: Millis) {
+        if matches!(self.role, Role::Candidate(_)) {
+            self.role = Role::Follower;
+        }
+        self.primary = Some(from);
+        self.primary_seen_at = now;
+        self.election_at = None;
+        out.push(Output::Follow {
+            voter: from,
+            term: self.votes.term,
+            address,
+        });
+    }
+
+    /// Answers a candidate. A no stores nothing, not even the newer term, so that a server that can't win doesn't
+    /// disturb the others.
+    fn answer(
+        &mut self,
+        out: &mut Vec<Output>,
+        from: usize,
+        sender: ServerId,
+        ask: Ask,
+        now: Millis,
+    ) {
+        let reason = self.judge(from, sender, &ask, now);
+        if reason == Reason::Yes && !ask.pre {
+            let changed = self.votes.voted_for != Some(sender) || self.votes.term != ask.term;
+            if self.votes.term < ask.term && matches!(self.role, Role::Primary(_)) {
+                out.push(Output::StepDown { term: ask.term });
+            }
+            self.votes.term = ask.term;
+            self.votes.term_id = ask.term_id;
+            self.votes.voted_for = Some(sender);
+            if changed {
+                out.push(Output::Store(self.votes));
+            }
+            self.role = Role::Follower;
+            self.primary = None;
+            self.primary_seen_at = now;
+            self.election_at = None;
+        }
+        out.push(Output::Decided {
+            candidate: from,
+            pre: ask.pre,
+            term: ask.term,
+            reason,
+        });
+        self.send(
+            out,
+            from,
+            VoterMessage::Voted {
+                pre: ask.pre,
+                term: ask.term,
+                reason,
+            },
+        );
+    }
+
+    fn judge(&self, from: usize, sender: ServerId, ask: &Ask, now: Millis) -> Reason {
+        if ask.term < self.votes.term {
+            return Reason::OldTerm;
+        }
+        if ask.term == self.votes.term {
+            match self.votes.voted_for {
+                Some(voted) if voted == sender && !ask.pre => return Reason::Yes,
+                Some(_) => return Reason::VotedElsewhere,
+                None => {}
+            }
+        }
+        #[cfg(test)]
+        let until = if self.mistake == Some(Mistake::NoExtraWait) {
+            self.no_vote_until
+                .saturating_sub(self.setup.timing.extra_ms)
+        } else {
+            self.no_vote_until
+        };
+        #[cfg(not(test))]
+        let until = self.no_vote_until;
+        if now < until {
+            return Reason::LeaseHeld;
+        }
+        if !self.setup.witness && ask.history < self.history {
+            return Reason::ShorterHistory;
+        }
+        let prefer_ms = self.setup.timing.prefer_ms;
+        let better = self.reports.iter().enumerate().any(|(voter, report)| {
+            voter != from
+                && voter != self.setup.me
+                && report.is_some_and(|report| {
+                    report.may_stand && report.at + prefer_ms > now && report.history > ask.history
+                })
+        });
+        if better {
+            return Reason::BetterReplica;
+        }
+        Reason::Yes
+    }
+
+    fn envelope(&self) -> Envelope {
+        Envelope {
+            stream: self.setup.stream,
+            voters: self.setup.checksum,
+            term: self.votes.term,
+            sender: self.setup.server,
+        }
+    }
+
+    fn send(&self, out: &mut Vec<Output>, to: usize, message: VoterMessage) {
+        out.push(Output::Send {
+            to,
+            envelope: self.envelope(),
+            message,
+        });
+    }
+
+    fn broadcast(&self, out: &mut Vec<Output>, message: &VoterMessage) {
+        for to in (0..self.setup.voters).filter(|&to| to != self.setup.me) {
+            self.send(out, to, message.clone());
+        }
+    }
+
+    /// A random wait before it asks for votes, half as long if no replica told it of a longer history.
+    fn jitter(&mut self) -> Millis {
+        let longest = self.setup.timing.jitter_ms.max(1);
+        let wait = self.next_random() % longest;
+        let best = self
+            .reports
+            .iter()
+            .flatten()
+            .all(|report| report.history <= self.history);
+        if best { wait / 2 } else { wait }
+    }
+
+    fn random_term_id(&mut self) -> TermId {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.next_random().to_le_bytes());
+        bytes[8..].copy_from_slice(&self.next_random().to_le_bytes());
+        bytes[0] |= 1;
+        TermId::from_bytes(bytes)
+    }
+
+    /// xorshift64*: enough to spread waits, and to tell terms apart.
+    const fn next_random(&mut self) -> u64 {
+        self.random ^= self.random >> 12;
+        self.random ^= self.random << 25;
+        self.random ^= self.random >> 27;
+        self.random.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+#[cfg(test)]
+mod tests;
