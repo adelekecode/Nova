@@ -1,7 +1,7 @@
 # RFC 0019: Rollups
 
-- Status: accepted on 14 December 2026, and not implemented yet, except for [its arithmetic](#rollout-of-part-1).
-  The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1) is implemented, and
+  [COMMANDS.md](../COMMANDS.md#rollups) describes it. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 8 (issue N-22)
 
 ## Problem
