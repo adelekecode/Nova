@@ -175,8 +175,11 @@ fn respond(head: &[u8], monitor: &Monitor) -> Response {
     if !matches!(method, "GET" | "HEAD") {
         return response("405 Method Not Allowed", TEXT, "use GET\n", true);
     }
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let (status, content_type, body) = match path {
         "/health" => check(monitor.health(), "ok\n"),
+        // For a load balancer that sends writes only to the primary.
+        "/ready" if query == "role=primary" => check(monitor.primary_readiness(), "primary\n"),
         "/ready" => check(monitor.readiness(), "ready\n"),
         "/metrics" => ("200 OK", Exposition::CONTENT_TYPE, monitor.exposition()),
         "/status" => ("200 OK", TEXT, monitor.describe()),
@@ -212,7 +215,7 @@ fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
     if words.next().is_some() || !version.starts_with("HTTP/1.") {
         return None;
     }
-    Some((method, target.split('?').next()?))
+    Some((method, target))
 }
 
 fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Response {

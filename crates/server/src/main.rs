@@ -477,9 +477,19 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         place.try_it()?;
     }
     tokio::pin!(shutdown);
+    let mut replication_settings = config.replication.clone();
+    if replication_settings.failover.witness && config.http_listen.is_some() {
+        bail!("a witness has no data, so it answers no HTTP requests. Remove http_listen");
+    }
+    // The addresses tell which of the voters this server is.
+    replication_settings.failover.listen = [Some(&config.listen), config.tls_listen.as_ref()]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
     // A replica starts again here once it received a copy of the whole database from its primary.
     loop {
-        let replication = prepare_replication(&config.data_dir, &config.replication)?;
+        let replication = prepare_replication(&config.data_dir, &replication_settings)?;
         let mut engine_options = config.engine;
         engine_options.replication = replication
             .as_ref()

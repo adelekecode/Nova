@@ -472,7 +472,9 @@ identifier that a client can match on without parsing the human-readable message
 | `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
-| `REPLICATION_VERSION` | The replica and the primary have no version of replication in common. The message says which to upgrade |
+| `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
+| `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover` |
+| `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |

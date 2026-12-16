@@ -228,6 +228,12 @@ impl Node {
         &self.votes
     }
 
+    /// Returns the stream that it votes for. A new witness knows none until a voter sends a message.
+    #[must_use]
+    pub const fn stream(&self) -> StreamId {
+        self.setup.stream
+    }
+
     /// Returns whether it is the primary, with or without a lease.
     #[must_use]
     pub const fn is_primary(&self) -> bool {
@@ -312,7 +318,8 @@ impl Node {
             self.role = Role::Follower;
             self.election_at = Some(now + self.jitter());
         }
-        if !self.setup.witness && now >= self.next_beat {
+        // A witness sends `BEAT` too, though it has no history, so that every voter knows which ones it can reach.
+        if now >= self.next_beat {
             self.next_beat = now + timing.beat_ms;
             self.beat(&mut out, now);
         }
@@ -458,6 +465,16 @@ impl Node {
         let mut out = std::mem::take(&mut self.pending);
         if from >= self.setup.voters || from == self.setup.me {
             return out;
+        }
+        // A new witness learns the stream from the first voter with the same list.
+        if self.setup.witness
+            && self.setup.stream.is_none()
+            && !envelope.stream.is_none()
+            && envelope.voters == self.setup.checksum
+        {
+            self.setup.stream = envelope.stream;
+            self.votes.stream = envelope.stream;
+            out.push(Output::Store(self.votes));
         }
         if envelope.stream != self.setup.stream || envelope.voters != self.setup.checksum {
             if !matches!(message, VoterMessage::Refused { .. }) {

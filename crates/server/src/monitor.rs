@@ -219,6 +219,13 @@ impl Monitor {
         self.replication().map_or(Ok(()), |hub| hub.readiness())
     }
 
+    /// Like [`Self::readiness`], and fails unless this server is the primary, with a lease if failover is on.
+    pub(crate) fn primary_readiness(&self) -> Result<(), &'static str> {
+        self.readiness()?;
+        self.replication()
+            .map_or(Ok(()), |hub| hub.primary_readiness())
+    }
+
     /// Describes the server for people.
     pub(crate) fn describe(&self) -> String {
         let mut text = String::new();
@@ -510,6 +517,7 @@ impl Monitor {
             let failing = Failing {
                 reload: self.lock_reload().is_some(),
                 replication: report.as_ref().map(Report::is_failing),
+                failover: report.as_ref().and_then(Report::is_failover_failing),
             };
             write_engine_status(&engine, failing, &mut text);
             if let Some(report) = &report {
@@ -981,6 +989,8 @@ struct Failing {
     reload: bool,
     /// Only with replication.
     replication: Option<bool>,
+    /// Only with automatic failover.
+    failover: Option<bool>,
 }
 
 fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
@@ -1080,7 +1090,8 @@ fn write_failing(status: &EngineStatus, failing: Failing, text: &mut Exposition)
     let replication = failing
         .replication
         .map(|is_failing| ("replication", is_failing));
-    let failing = tasks.into_iter().chain(replication);
+    let failover = failing.failover.map(|is_failing| ("failover", is_failing));
+    let failing = tasks.into_iter().chain(replication).chain(failover);
     let failing: Vec<_> = failing
         .map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)))
         .collect();

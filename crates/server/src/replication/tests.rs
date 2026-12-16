@@ -41,6 +41,17 @@ impl Server {
         settings: &ReplicationSettings,
         options: EngineOptions,
     ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(listener, directory, settings, options)
+    }
+
+    /// Starts a server on an address that was chosen before, as voters need.
+    fn start_on(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+    ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
             replication: prepared.as_ref().and_then(super::Prepared::engine_options),
@@ -48,7 +59,6 @@ impl Server {
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -610,4 +620,190 @@ async fn a_primary_that_hands_over_refuses_writes_until_the_replica_gives_up() {
     let answer = &ask(plain.address, &["REPLICA"]).await[0];
     assert!(answer.starts_with("ERR REPLICATION_OFF"), "{answer}");
     plain.stop().await;
+}
+
+/// Settings for one of three voters, which listens on `own`.
+fn voter_settings(
+    base: ReplicationSettings,
+    voters: &[SocketAddr],
+    own: SocketAddr,
+) -> ReplicationSettings {
+    let mut settings = base;
+    settings.failover = super::FailoverSettings {
+        mode: super::FailoverMode::Observe,
+        voters: Some(super::Voters(
+            voters.iter().map(ToString::to_string).collect(),
+        )),
+        lease_ms: 1_000,
+        listen: vec![own.to_string()],
+        ..super::FailoverSettings::default()
+    };
+    settings
+}
+
+fn failover_of(server: &Server) -> super::FailoverReport {
+    server.hub.as_ref().unwrap().report().failover.unwrap()
+}
+
+/// A primary, a replica, and a witness, which vote in this order.
+struct Voters {
+    servers: [Server; 3],
+    addresses: [SocketAddr; 3],
+    directories: [TempDir; 3],
+}
+
+async fn start_voters() -> Voters {
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let addresses = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    let directories = [data_directory(), data_directory(), data_directory()];
+    let replica_of = ReplicationSettings {
+        replica_of: Some(addresses[0].to_string()),
+        ..ReplicationSettings::default()
+    };
+    let bases = [
+        primary_settings(),
+        replica_of,
+        ReplicationSettings::default(),
+    ];
+    let mut index = 0;
+    let servers = listeners.map(|listener| {
+        let mut settings = voter_settings(bases[index].clone(), &addresses, addresses[index]);
+        settings.failover.witness = index == 2;
+        let directory = directories[index].path();
+        index += 1;
+        Server::start_on(listener, directory, &settings, EngineOptions::default())
+    });
+    Voters {
+        servers,
+        addresses,
+        directories,
+    }
+}
+
+/// Checks that a witness answers only what it may.
+async fn check_witness(witness: &Server) {
+    let answers = ask(
+        witness.address,
+        &["WRITE cpu 4 1", "RANGE cpu 0 10", "PING", "REPLICA"],
+    )
+    .await;
+    assert!(answers[0].starts_with("ERR WITNESS "), "{answers:?}");
+    assert!(answers[1].starts_with("ERR WITNESS "), "{answers:?}");
+    assert_eq!(answers[2], "PONG");
+    assert!(answers[3].contains("role=witness"), "{answers:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = start_voters().await;
+    wait_until("the primary holds a lease from all voters", || {
+        let failover = failover_of(&primary);
+        failover.is_primary && !failover.lease_left().is_zero() && failover.reachable == 3
+    })
+    .await;
+    wait_until("the others take it for the primary", || {
+        [&replica, &witness].iter().all(|server| {
+            let failover = failover_of(server);
+            failover.primary == Some(addresses[0].to_string()) && failover.reachable == 3
+        })
+    })
+    .await;
+    write(primary.address, "cpu", 1..=3).await;
+    check_witness(&witness).await;
+    let shown = ask(primary.address, &["REPLICA"]).await;
+    assert!(
+        shown[0].contains(" failover=observe ") && shown[0].contains(" voters_reachable=3/3 "),
+        "{shown:?}"
+    );
+    assert!(shown[0].contains(" failover_failing=false"), "{shown:?}");
+    // Only voters get in.
+    let refused = ask(primary.address, &["VOTE 1 1 1", "VOTE 1 1 4", "VOTE 2 3 2"]).await;
+    assert!(
+        refused[0].starts_with("ERR INVALID_ARGUMENT "),
+        "{refused:?}"
+    );
+    assert!(
+        refused[1].starts_with("ERR INVALID_ARGUMENT "),
+        "{refused:?}"
+    );
+    assert!(
+        refused[2].starts_with("ERR REPLICATION_VERSION "),
+        "{refused:?}"
+    );
+
+    let term = failover_of(&replica).term;
+    primary.stop().await;
+    let stopped = Instant::now();
+    wait_until("the replica would win an election", || {
+        failover_of(&replica).wins == 1
+    })
+    .await;
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    assert!(
+        stopped.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        stopped.elapsed()
+    );
+    let failover = failover_of(&replica);
+    assert!(failover.is_primary && failover.term > term);
+    wait_until("the witness takes the replica for the primary", || {
+        failover_of(&witness).primary == Some(addresses[1].to_string())
+    })
+    .await;
+    // Observing changes no role.
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    let refused = ask(replica.address, &["WRITE cpu 5 1"]).await;
+    assert!(refused[0].starts_with("ERR READ_ONLY "), "{refused:?}");
+    // The term is stored, and holds after a restart.
+    let stored = std::fs::read(directories[2].path().join("VOTES")).unwrap();
+    let stored = nova_replication::failover::Votes::decode(&stored).unwrap();
+    assert_eq!(stored.term, failover.term);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failover_is_refused_where_it_cannot_work() {
+    let directory = data_directory();
+    let voters: Vec<SocketAddr> = ["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
+        .map(|address| address.parse().unwrap())
+        .into();
+    let settings = voter_settings(ReplicationSettings::default(), &voters, voters[0]);
+    let error = prepare(directory.path(), &settings).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("failover needs replication"),
+        "{error:#}"
+    );
+    // A witness can't use the directory of a server with data, nor the other way round.
+    let settings = voter_settings(primary_settings(), &voters, voters[0]);
+    prepare(directory.path(), &settings).unwrap();
+    let mut witness = settings.clone();
+    witness.failover.witness = true;
+    let error = prepare(directory.path(), &witness).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("directory of its own"),
+        "{error:#}"
+    );
+    let other = data_directory();
+    prepare(other.path(), &witness).unwrap();
+    let error = prepare(other.path(), &settings).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("belongs to a witness"),
+        "{error:#}"
+    );
+    // A server without failover doesn't vote.
+    let server = Server::start(data_directory().path(), &primary_settings()).await;
+    let refused = ask(server.address, &["VOTE 1 1 2"]).await;
+    assert!(refused[0].starts_with("ERR FAILOVER_OFF "), "{refused:?}");
+    server.stop().await;
 }

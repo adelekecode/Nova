@@ -128,6 +128,12 @@ impl Hub {
                 ));
             }
             Role::Installing => return Err(copy_incomplete()),
+            Role::Witness => {
+                return Err(Refusal::new(
+                    "NOT_REPLICA",
+                    "this server is a witness, which has no data",
+                ));
+            }
         }
         if self.lock_state().stream.is_none() || self.has_copy() {
             return Err(copy_incomplete());
@@ -350,6 +356,22 @@ pub fn show(report: &Report) -> String {
             replica.confirmed, replica.behind_changes, replica.behind_ms
         );
         field("replica", &value);
+    }
+    if let Some(failover) = &report.failover {
+        field("failover", &failover.mode);
+        field("failover_term", &failover.term);
+        if let Some(primary) = &failover.primary {
+            field("failover_primary", primary);
+        }
+        if failover.is_primary {
+            field("lease_ms", &failover.lease_left().as_millis());
+        }
+        field(
+            "voters_reachable",
+            &format!("{}/{}", failover.reachable, failover.voters),
+        );
+        // Why it fails is in /status, since this answer ends with the one text that has spaces.
+        field("failover_failing", &failover.failing.is_some());
     }
     if let Some(failure) = failure {
         field("failure", &failure.replace(['\r', '\n'], " "));

@@ -337,6 +337,7 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | --- | --- |
 | `/health` | 200, or 503 if the server has to be restarted |
 | `/ready` | 200 while the server accepts commands, or 503 while it starts or stops. A replica also answers 503 until it has the data of its primary, and while it is further behind than `max_replica_lag_ms` |
+| `/ready?role=primary` | Like `/ready`, and 503 unless the server accepts writes: the primary in [replication](rfcs/0021-replication.md), with a lease from the voters once `failover` is on. For a load balancer that sends writes only there |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
 | `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
@@ -779,6 +780,16 @@ the directory, or write `./~/` to use it.
 | `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
 | `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
 | `primary_allow_unencrypted` | `false` | true or false | Whether a replica may connect without encryption to a primary on another machine. Off by default |
+| `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md |
+| `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
+| `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
+| `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
+| `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
+| `voters_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a voter logs in to the others. It needs the right replicate |
+| `voters_password_file` | not set | a path | A file with the password with which a voter logs in to the others |
+| `voters_tls` | `false` | true or false | Whether a voter encrypts its connections to the others |
+| `voters_tls_ca` | not set | a path | Certificates that a voter trusts for the others, in PEM. Those of the system by default |
+| `voters_allow_unencrypted` | `false` | true or false | Whether a voter may connect without encryption to others on another machine. Off by default |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.

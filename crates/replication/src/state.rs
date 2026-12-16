@@ -31,6 +31,9 @@ pub enum Role {
     Replaced,
     /// Its files are being replaced by a copy.
     Installing,
+    /// It only votes for automatic failover ([RFC 0026](../../../docs/rfcs/0026-automatic-failover.md)), and has no
+    /// data.
+    Witness,
 }
 
 impl Role {
@@ -42,6 +45,7 @@ impl Role {
             Self::HandingOver => 3,
             Self::Replaced => 4,
             Self::Installing => 5,
+            Self::Witness => 6,
         }
     }
 
@@ -53,6 +57,7 @@ impl Role {
             3 => Self::HandingOver,
             4 => Self::Replaced,
             5 => Self::Installing,
+            6 => Self::Witness,
             _ => return None,
         })
     }
@@ -73,6 +78,7 @@ impl Role {
             Self::HandingOver => "handing over",
             Self::Replaced => "replaced",
             Self::Installing => "installing",
+            Self::Witness => "witness",
         }
     }
 }
