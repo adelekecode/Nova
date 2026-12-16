@@ -189,6 +189,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
+  query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
+  same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
+  answer that lacks points is still counted and refused where `incomplete_answers` says so.
 - **Answers in the protocol of Redis are written faster.** Whole numbers and values are written without Rust's general
   formatting, which took a tenth of the processor time of `TS.RANGE`. They are written exactly as before.
 - **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series

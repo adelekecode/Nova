@@ -60,7 +60,7 @@ use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
 use gaps::GapBook;
-pub use latest::Latest;
+pub use latest::{Latest, LatestRead};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;

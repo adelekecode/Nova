@@ -8,8 +8,8 @@
 use std::{borrow::Borrow, cell::OnceCell, sync::Arc};
 
 use nova_query::{
-    Cancellation, Execution, Limits, Operation, Query, QueryError, Selection, SystemClock,
-    TimeRange,
+    Cancellation, Execution, Incomplete, Limits, Operation, Query, QueryError, Selection,
+    SystemClock, TimeRange,
 };
 use nova_storage::{Segment as DiskSegment, SegmentBlock};
 use nova_types::{LabelFilter, Point, SeriesId, SeriesKey, is_stale_marker};
@@ -30,6 +30,27 @@ pub struct Latest {
     pub point: Option<Point>,
 }
 
+/// The newest points of series, and what a query that was needed for some of them found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatestRead<T> {
+    pub latest: T,
+    /// Points that the query couldn't read, as [`QueryResult::incomplete`](nova_query::QueryResult) says. Empty if no
+    /// query was needed.
+    pub incomplete: Vec<Incomplete>,
+    /// How many points the query read, or 0 if none was needed.
+    pub points_scanned: u64,
+}
+
+impl<T> LatestRead<T> {
+    fn map<U>(self, change: impl FnOnce(T) -> U) -> LatestRead<U> {
+        LatestRead {
+            latest: change(self.latest),
+            incomplete: self.incomplete,
+            points_scanned: self.points_scanned,
+        }
+    }
+}
+
 impl Engine {
     /// Returns the newest point of a series that can be read, or `None` if there is none. Points that only say that
     /// the series ended are left out, and so are points that can't be read.
@@ -44,9 +65,9 @@ impl Engine {
         series: &SeriesKey,
         limits: &Limits,
         cancellation: &Cancellation,
-    ) -> Result<Option<Point>, QueryError> {
-        let mut latest = self.latest_of(std::slice::from_ref(series), limits, cancellation)?;
-        Ok(latest.pop().flatten())
+    ) -> Result<LatestRead<Option<Point>>, QueryError> {
+        let read = self.latest_of(std::slice::from_ref(series), limits, cancellation)?;
+        Ok(read.map(|mut latest| latest.pop().flatten()))
     }
 
     /// Returns the series that satisfy all filters, as [`Engine::find_series`] finds them, each with its newest
@@ -62,18 +83,20 @@ impl Engine {
         filters: &[LabelFilter],
         limits: &Limits,
         cancellation: &Cancellation,
-    ) -> Result<Vec<Latest>, QueryError> {
+    ) -> Result<LatestRead<Vec<Latest>>, QueryError> {
         let max_series = limits.max_series;
         // One more than allowed, to notice that there are too many.
         let series = self.find_shared(filters, max_series.saturating_add(1));
         if series.len() > max_series {
             return Err(QueryError::SeriesLimit(max_series));
         }
-        let latest = self.latest_of(&series, limits, cancellation)?;
-        let latest = series.into_iter().zip(latest);
-        Ok(latest
-            .map(|(series, point)| Latest { series, point })
-            .collect())
+        let read = self.latest_of(&series, limits, cancellation)?;
+        Ok(read.map(|latest| {
+            let latest = series.into_iter().zip(latest);
+            latest
+                .map(|(series, point)| Latest { series, point })
+                .collect()
+        }))
     }
 
     /// Returns the newest point of each series, in the same order.
@@ -82,7 +105,7 @@ impl Engine {
         keys: &[K],
         limits: &Limits,
         cancellation: &Cancellation,
-    ) -> Result<Vec<Option<Point>>, QueryError> {
+    ) -> Result<LatestRead<Vec<Option<Point>>>, QueryError> {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         execution.check()?;
         let cutoffs = self.shared.visible();
@@ -104,7 +127,11 @@ impl Engine {
             });
         }
         if unsure.is_empty() {
-            return Ok(latest);
+            return Ok(LatestRead {
+                latest,
+                incomplete: Vec::new(),
+                points_scanned: 0,
+            });
         }
 
         // A query reads the others as they are now, so that all of them are from the same moment.
@@ -136,7 +163,11 @@ impl Engine {
                 latest[positions[position].1] = series.points.into_iter().next_back();
             }
         }
-        Ok(latest)
+        Ok(LatestRead {
+            latest,
+            incomplete: result.incomplete,
+            points_scanned: result.explain.points_scanned,
+        })
     }
 }
 

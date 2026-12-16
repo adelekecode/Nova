@@ -737,7 +737,13 @@ impl Segment {
     /// Returns the point of one series with the latest timestamp up to `end`.
     pub fn newest_until(&self, id: SeriesId, end: i64) -> Option<Point> {
         let buffer = self.series.get(&id)?;
-        let count = buffer.timestamps.partition_point(|&time| time <= end);
+        let timestamps = &buffer.timestamps;
+        // Usually all of them are early enough, which the last one shows without a search.
+        let count = if timestamps.last().is_some_and(|&last| last <= end) {
+            timestamps.len()
+        } else {
+            timestamps.partition_point(|&time| time <= end)
+        };
         let in_order = count
             .checked_sub(1)
             .map(|last| Point::new(buffer.timestamps[last], buffer.values[last]));

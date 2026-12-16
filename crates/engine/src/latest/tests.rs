@@ -85,8 +85,8 @@ fn queried(engine: &Engine, series: &SeriesKey) -> Option<Point> {
 }
 
 fn latest(engine: &Engine, series: &SeriesKey) -> Option<Point> {
-    let latest = engine.latest(series, &Limits::default(), &Cancellation::new());
-    latest.unwrap()
+    let read = engine.latest(series, &Limits::default(), &Cancellation::new());
+    read.unwrap().latest
 }
 
 /// What is known without a query.
@@ -283,10 +283,21 @@ fn damaged_blocks_are_left_out_as_a_query_does() {
     // The index answers, without reading the block.
     assert_eq!(looked(&engine, "cpu"), point(80, 1.0));
     check(&engine, "cpu");
+    let read =
+        |engine: &Engine| engine.latest(&key("cpu"), &Limits::default(), &Cancellation::new());
+    let sure = read(&engine).unwrap();
+    assert_eq!((sure.incomplete.len(), sure.points_scanned), (0, 0));
     // A query reads it once another point is within its time, and goes on without it.
     write(&engine, "cpu", &[(35, 2.0)]);
     assert_eq!(looked(&engine, "cpu"), Newest::Unsure);
     assert_eq!(check(&engine, "cpu"), Some((35, 2.0_f64.to_bits())));
+    // What the query lacked is said, as a query says it.
+    let unsure = read(&engine).unwrap();
+    let [missing] = &unsure.incomplete[..] else {
+        panic!("{unsure:?}");
+    };
+    assert_eq!((missing.range.start(), missing.range.end()), (10, 80));
+    assert!(unsure.points_scanned > 0);
 }
 
 /// Opens an engine that keeps points for a day by a clock that only moves when a test says so. Expired points
@@ -371,7 +382,7 @@ fn series_that_match_are_found_with_their_newest_points() {
 
     let found = |filters: &[LabelFilter], limits: &Limits| {
         let latest = engine.latest_matching(filters, limits, &Cancellation::new());
-        let latest = latest?.into_iter();
+        let latest = latest?.latest.into_iter();
         let latest = latest.map(|latest| (latest.series.to_string(), bits(latest.point)));
         Ok::<_, QueryError>(latest.collect::<Vec<_>>())
     };
@@ -474,7 +485,7 @@ proptest! {
             }
             let filters = [filter("host", &["a", "b"])];
             let found = engine.latest_matching(&filters, &Limits::default(), &Cancellation::new());
-            for latest in found.unwrap() {
+            for latest in found.unwrap().latest {
                 prop_assert_eq!(bits(latest.point), bits(queried(&engine, &latest.series)));
             }
         }
