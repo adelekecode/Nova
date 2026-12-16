@@ -23,6 +23,8 @@ mod redis;
 mod reload;
 mod rollups;
 mod slots;
+#[cfg(unix)]
+mod socket;
 mod status;
 mod timeseries;
 #[cfg(feature = "tls")]
@@ -351,6 +353,12 @@ pub async fn serve(
                 connections.spawn(async move {
                     let http = shared.as_ref();
                     let Some(certificate) = certificate else {
+                        #[cfg(unix)]
+                        let halves = match socket::split(stream) {
+                            Ok(halves) => halves,
+                            Err(error) => return (peer, Err(error.into())),
+                        };
+                        #[cfg(not(unix))]
                         let halves = stream.into_split();
                         return (peer, serve_one(halves, http, &services, stop, limits, &slot).await);
                     };

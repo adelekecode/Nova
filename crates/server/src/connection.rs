@@ -254,6 +254,12 @@ pub async fn serve(
     metrics.connections_accepted.increment();
     let mut session = Session::new(reader, writer, services, shutdown, limits, slot);
     session.forget_login(slot.accepted());
+    // These wait across requests, so that each request needn't start and stop waiting for them again.
+    let evicted = slot.evicted();
+    tokio::pin!(evicted);
+    let mut shutdown = session.shutdown.clone();
+    let stopping = async move { shutdown.wait_for(|&stopping| stopping).await.is_ok() };
+    tokio::pin!(stopping);
     loop {
         let end = session.answer_all().await?;
         if !end && !*session.shutdown.borrow() && session.read_on().await? {
@@ -285,7 +291,7 @@ pub async fn serve(
                 let written = written.map_err(|_| stalled(limits.client_idle_timeout))??;
                 session.note_written(written);
             }
-            () = slot.evicted() => {
+            () = &mut evicted => {
                 session.say_goodbye();
                 session.send().await?;
                 break;
@@ -295,8 +301,9 @@ pub async fn serve(
                 session.send().await?;
                 break;
             }
-            changed = session.shutdown.changed() => {
-                if changed.is_err() {
+            is_stopping = &mut stopping => {
+                // Otherwise the server shuts down, which the next round notices.
+                if !is_stopping {
                     break;
                 }
             }
@@ -1228,7 +1235,10 @@ struct TooLong;
 /// What has arrived but was not used yet.
 struct Input<R> {
     reader: R,
+    /// What was read up to `end`, and room for the next read after it. The room is filled with zeros once
+    /// and then kept, so that a read needn't clear it again.
     bytes: Vec<u8>,
+    end: usize,
     /// Where the part starts that was not used yet.
     start: usize,
     /// How many bytes of that part were searched for the end of a line, without success.
@@ -1245,6 +1255,7 @@ impl<R: AsyncRead + Unpin> Input<R> {
         Self {
             reader,
             bytes: Vec::new(),
+            end: 0,
             start: 0,
             searched: 0,
             needed: 0,
@@ -1254,7 +1265,7 @@ impl<R: AsyncRead + Unpin> Input<R> {
     }
 
     fn rest(&self) -> &[u8] {
-        &self.bytes[self.start..]
+        &self.bytes[self.start..self.end]
     }
 
     fn consume(&mut self, length: usize) {
@@ -1266,7 +1277,7 @@ impl<R: AsyncRead + Unpin> Input<R> {
     /// Returns the next line with its end, or `None` if that hasn't arrived. Fails if the line is longer
     /// than allowed.
     fn line(&mut self, max_bytes: usize) -> Result<Option<&[u8]>, TooLong> {
-        let rest = &self.bytes[self.start..];
+        let rest = &self.bytes[self.start..self.end];
         let end = rest[self.searched..].iter().position(|&byte| byte == b'\n');
         let length = end.map_or(rest.len(), |end| self.searched + end + 1);
         if length > max_bytes {
@@ -1281,14 +1292,19 @@ impl<R: AsyncRead + Unpin> Input<R> {
 
     /// Waits until more arrives, and returns how much. Nothing is lost if this is cancelled.
     async fn fill(&mut self) -> io::Result<usize> {
-        self.bytes.drain(..self.start);
+        self.bytes.copy_within(self.start..self.end, 0);
+        self.end -= self.start;
         self.start = 0;
-        if self.bytes.is_empty() {
-            self.bytes.shrink_to(self.read_bytes);
+        if self.end == 0 && self.bytes.len() > self.read_bytes {
+            self.bytes.truncate(self.read_bytes);
+            self.bytes.shrink_to_fit();
         }
-        self.bytes.reserve(self.read_bytes);
-        let mut limited = (&mut self.reader).take(self.read_bytes as u64);
-        let read = limited.read_buf(&mut self.bytes).await?;
+        let wanted = self.end + self.read_bytes;
+        if self.bytes.len() < wanted {
+            self.bytes.resize(wanted, 0);
+        }
+        let read = self.reader.read(&mut self.bytes[self.end..wanted]).await?;
+        self.end += read;
         self.was_full = read == self.read_bytes;
         self.read_bytes = if self.was_full {
             (self.read_bytes * 2).min(MAX_READ_BYTES)
