@@ -178,6 +178,9 @@ class Nova(Database):
         wait_for(lambda: get("http://127.0.0.1:7423/ready") is not None, "Nova")
 
     def settle(self):
+        # Points move to disk 10 seconds after the first one reached memory, as VictoriaMetrics flushes its own.
+        time.sleep(12)
+
         def waiting():
             for line in get("http://127.0.0.1:7423/metrics").splitlines():
                 if line.startswith("nova_segments_waiting"):
