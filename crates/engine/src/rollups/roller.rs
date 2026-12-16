@@ -492,20 +492,35 @@ impl Shared {
     }
 
     /// Records with which segments a rollup is done. Returns false if that isn't possible now, or not worthwhile because
-    /// there are no new values.
+    /// there are no new values. It isn't possible while a merge holds some of them, so that they are recorded once the
+    /// merge is over, even if there are few of them.
     fn record_round(&self, number: u64, has_values: bool) -> Result<bool, Halt> {
         let covered = |files: &crate::deletions::Files| {
             let mut progress = files.store.rollups().iter();
-            let done = progress.find(|progress| progress.number == number)?;
+            let Some(done) = progress.find(|progress| progress.number == number) else {
+                return (Vec::new(), false);
+            };
             // It can't be done with a segment that can't be read, nor with any after it.
-            let next = files.store.readable_after(done.done_segments).iter();
-            let next = next.take_while(|segment| {
-                files.notes.is_covered(segment, number) && !files.notes.is_in_merge(segment)
-            });
-            Some(next.cloned().collect::<Vec<_>>())
+            let mut next = files
+                .store
+                .readable_after(done.done_segments)
+                .iter()
+                .peekable();
+            let is_covered = |segment: &Arc<Segment>| files.notes.is_covered(segment, number);
+            let is_in_merge = |segment: &Arc<Segment>| files.notes.is_in_merge(segment);
+            let mut segments = Vec::new();
+            while let Some(segment) =
+                next.next_if(|segment| is_covered(segment) && !is_in_merge(segment))
+            {
+                segments.push(Arc::clone(segment));
+            }
+            let is_held = next
+                .peek()
+                .is_some_and(|segment| is_covered(segment) && is_in_merge(segment));
+            (segments, is_held)
         };
-        let found = covered(&self.lock_files()).unwrap_or_default();
-        if !has_values && found.len() < SEGMENTS_PER_ROUND {
+        let (found, is_held) = covered(&self.lock_files());
+        if (!has_values && found.len() < SEGMENTS_PER_ROUND) || (found.is_empty() && is_held) {
             return Ok(false);
         }
         // First, since the manifest must not know about values that could still be lost.
@@ -515,13 +530,13 @@ impl Shared {
         if files.notes.is_backup_starting {
             return Ok(false);
         }
-        let segments = covered(&files).unwrap_or_default();
+        let (segments, is_held) = covered(&files);
         if !segments.is_empty() {
             let files = &mut *files;
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
             self.reach(Stage::RollupRecorded)?;
         }
-        Ok(true)
+        Ok(!is_held)
     }
 
     /// Returns the series that a rollup selects and a deletion includes.

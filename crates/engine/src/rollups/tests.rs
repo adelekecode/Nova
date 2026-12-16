@@ -3,7 +3,7 @@ use std::{
     fs, io,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -18,7 +18,7 @@ use super::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, roller::SEGMENTS_PER_ROUND,
 };
 use crate::{
-    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, RestoreOptions,
+    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, RestoreOptions, Shared,
     checkpoint::{Stage, tests::copy_at_one_moment},
     disk::tests::LIMITS,
     merge_policy::FAN_OUT,
@@ -1060,6 +1060,47 @@ fn merges_keep_segments_apart_that_a_rollup_has_not_done() {
     let points = usize::try_from(16 * count).unwrap();
     assert_eq!(read(&engine, "cpu").len(), points);
     assert_eq!(minutes(&engine, "").len(), points);
+}
+
+#[test]
+fn segments_that_a_merge_holds_are_recorded_once_it_is_over() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let shared: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let call = {
+        let (is_failing, shared) = (Arc::clone(&is_failing), Arc::clone(&shared));
+        move |reached| {
+            if reached == Stage::RollupWritten && is_failing.load(Ordering::SeqCst) {
+                return Err(io::Error::other("held up"));
+            }
+            // The segments that the rollup is done with are merged with the one of its values. While that merge isn't
+            // over yet, the rollup tries again to record them.
+            if reached == Stage::MergeWritten && is_failing.swap(false, Ordering::SeqCst) {
+                let shared = shared.get().and_then(Weak::upgrade).unwrap();
+                let signals = &shared.rollup_signals;
+                signals.request();
+                wait_until("the rollups", || signals.is_idle());
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    shared.set(Arc::downgrade(&engine.shared)).unwrap();
+    for segment in 0..2 {
+        write(
+            &engine,
+            "cpu",
+            (0..4).map(|point| START + (segment * 4 + point) * MINUTE),
+        );
+    }
+    let_it_run(&engine);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    wait_until("the merge", || !is_failing.load(Ordering::SeqCst));
+    settle(&setup, &engine);
+    let store = &engine.shared.lock_files().store;
+    assert_eq!(store.rollups()[0].done_segments, 1);
+    assert_eq!(store.segments().len(), 1);
 }
 
 #[test]
