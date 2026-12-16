@@ -258,7 +258,16 @@ impl Monitor {
                     status.memory_bytes, engine_limits.memory.total_bytes
                 ),
             );
-            line("memory_heaps", &crate::heaps::describe());
+            line("memory_allocator", &crate::heaps::describe());
+            if let Some(usage) = crate::heaps::allocated() {
+                line(
+                    "memory_allocator_bytes",
+                    &format_args!(
+                        "{} allocated, {} active, {} resident",
+                        usage.allocated, usage.active, usage.resident
+                    ),
+                );
+            }
             line("durability", &engine.durability());
             if engine.durability() == Durability::Fast {
                 let (age, limit) = (status.unsynced_for, engine.max_unsynced());
@@ -434,6 +443,28 @@ impl Monitor {
             "Whether the server accepts commands.",
             u8::from(self.readiness().is_ok()),
         );
+        if let Some(usage) = crate::heaps::allocated() {
+            text.gauge(
+                "nova_allocator_allocated_bytes",
+                "Memory in blocks that Nova uses now, as jemalloc counts it.",
+                usage.allocated,
+            );
+            text.gauge(
+                "nova_allocator_active_bytes",
+                "Memory in pages that hold blocks in use. Above the allocated bytes by the free room between them.",
+                usage.active,
+            );
+            text.gauge(
+                "nova_allocator_resident_bytes",
+                "Memory in pages that jemalloc has from the system, with freed pages that it hasn't given back yet.",
+                usage.resident,
+            );
+            text.gauge(
+                "nova_allocator_retained_bytes",
+                "Memory that jemalloc has given back to the system, but keeps as addresses for later.",
+                usage.retained,
+            );
+        }
         text.gauge(
             "nova_memory_level",
             "How short memory is on the machine: 0 if it isn't, up to 3. Nova uses less at each level.",

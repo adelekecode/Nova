@@ -22,11 +22,6 @@ RestartSec=5
 # A stop waits for active connections for up to 5 seconds, and then writes what is in memory to disk.
 TimeoutStopSec=120
 
-# Two heaps of memory for Nova's threads, and large blocks straight from the system. Nova would otherwise start itself
-# again to set them.
-Environment=MALLOC_ARENA_MAX=2
-Environment=MALLOC_MMAP_THRESHOLD_=1048576
-
 # /var/lib/nova, which belongs to the user nova. It is the only place where Nova can write.
 StateDirectory=nova
 StateDirectoryMode=0700
