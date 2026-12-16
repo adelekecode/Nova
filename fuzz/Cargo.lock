@@ -529,6 +529,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "getrandom",
+ "sha2",
  "thiserror",
 ]
 

@@ -836,6 +836,7 @@ dependencies = [
  "crc32fast",
  "getrandom 0.4.3",
  "proptest",
+ "sha2",
  "thiserror",
 ]
 

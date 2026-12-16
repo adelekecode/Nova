@@ -360,6 +360,21 @@ with the goal of below 7 seconds, and the cost of leases for writes, with the go
 
 It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 can be built earlier.
 
+## Changes while building it
+
+Step 1 of the rollout is built: `crates/replication/src/failover` holds the votes and leases without a network, and a
+simulation checks them. These came up, and the code follows them:
+
+| What the RFC said | What Nova does, and why |
+| --- | --- |
+| A replica asks for votes for the next term at once | It first asks with `ASK` marked as a **trial**, which stores nothing anywhere. Only if a majority would vote does it store the next term and ask for real. A replica cut off from the primary, but not from the witness, would otherwise raise the term of every voter again and again, and a voter that knows a newer term refuses the primary's lease |
+| A voter that gets a message with a higher term stores it first | Except an `ASK`: a voter that says no **stores nothing**, for the same reason |
+| `BEAT` has the role, the last term, the position, and the round | It also says whether a replica **may stand**: whether it has the whole copy and isn't too far behind. A voter prefers a replica with a longer history only if that one may stand, so a replica that may not never blocks the others |
+| Every message has the stream, the checksum of the voters, and the highest term | It also has the **ID of the sender**, which `VOTES` keeps for the vote |
+| `VOTES` | Its parts are as listed, which makes **104 bytes** |
+| The primary refuses to vote while it holds a lease | It refuses while it **sends rounds**, as a voter that confirmed one would, so a primary that only lost its answers still doesn't vote for another server |
+| The checker of the simulation finds planted mistakes | It finds a lease counted from the answer, and a vote without the extra second. A vote answered before `VOTES` is stored can't be found there: after a restart, a voter waits a whole lease before its first vote, which also protects that case. A test checks the order of storing and answering instead |
+
 ## Alternatives
 
 N-45 asks for three to be compared. All of them need three machines for the same reason: with two, nobody can tell a
