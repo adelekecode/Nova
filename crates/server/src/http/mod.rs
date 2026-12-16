@@ -387,6 +387,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "REPLICATION_OFF",
             "REPLICATION_VERSION",
             "FAILOVER_OFF",
+            "FAILOVER_ON",
             "WITNESS",
             "NOT_REPLICA",
             "COPY_INCOMPLETE",
@@ -437,6 +438,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "BACKUP_FAILED",
             "BACKUP_STOPPED",
             "READ_ONLY",
+            "NO_MAJORITY",
             "NOT_PRIMARY",
             "TOO_MANY_REPLICAS",
             "REPLACED",
@@ -616,6 +618,14 @@ impl<'a> Session<'a> {
             Action::Prometheus => self.receive(head, body).await,
             Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
             _ => self.query(head, body).await,
+        };
+        // A primary confirms writes only while the voters still take it for the primary.
+        let result = match result {
+            Ok(_) if changes => match replication.and_then(|hub| hub.lease_refusal()) {
+                Some(refusal) => Err(refusal.into()),
+                None => result,
+            },
+            result => result,
         };
         request.duration.record(started.elapsed());
         if let Err(failure) = &result {

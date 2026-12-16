@@ -171,7 +171,12 @@ pub fn prepare(
     if state.role == Role::Off {
         return off(settings);
     }
-    let failover = failover::plan(directory, &settings.failover)?;
+    let mut failover = failover::plan(directory, &settings.failover)?;
+    if let Some(plan) = &mut failover
+        && state.role != Role::Witness
+    {
+        plan.add_follows(|address| client_options(address, settings))?;
+    }
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     save(&path, &state)?;
@@ -394,7 +399,10 @@ pub struct Hub {
     slots: Arc<Semaphore>,
     replicas: Mutex<Vec<Connected>>,
     following: Mutex<Following>,
-    follow: Option<nova_client::Options>,
+    /// How this replica connects to its primary. Automatic failover can point it at another one.
+    follow: Mutex<Option<nova_client::Options>>,
+    /// Counts the times that failover pointed this replica at another primary, which ends its connection.
+    retarget: watch::Sender<u64>,
     name: String,
     /// Where the last copy from the primary ended, if this replica's data began with one.
     copied: Option<copy::About>,
@@ -439,7 +447,8 @@ impl Hub {
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
             following: Mutex::default(),
-            follow,
+            follow: Mutex::new(follow),
+            retarget: watch::Sender::new(0),
             name,
             copied,
             copy_ready: watch::Sender::new(false),
@@ -509,6 +518,47 @@ impl Hub {
         Some(following.lag.behind_ms(own, 0))
     }
 
+    /// Returns how this replica connects to its primary now.
+    fn follow_options(&self) -> Option<nova_client::Options> {
+        self.follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Points this replica at the primary that the voters chose, at `address`. The connection to the old one ends.
+    /// Writes a file, so it runs on a thread for blocking work.
+    fn retarget(&self, address: &str, options: nova_client::Options) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        if state.role != Role::Replica {
+            return Ok(());
+        }
+        let mut following = state.clone();
+        address.clone_into(&mut following.address);
+        save(&self.path, &following)?;
+        *state = following;
+        drop(state);
+        *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
+        self.retarget.send_modify(|count| *count += 1);
+        info!(
+            primary = address,
+            "the voters chose another primary, so this replica follows it"
+        );
+        Ok(())
+    }
+
+    /// Returns whether automatic failover chooses the primary, so that people don't promote replicas.
+    fn failover_promotes(&self) -> bool {
+        self.voting.as_ref().is_some_and(failover::Voting::promotes)
+    }
+
+    /// Refuses a write unless this primary holds a lease from the voters, if failover needs one. Checked without a
+    /// lock, when a write arrives and when it is confirmed.
+    #[must_use]
+    pub fn lease_refusal(&self) -> Option<Refusal> {
+        self.voting.as_ref()?.lease_refusal()
+    }
+
     /// Returns whether this server only votes, and has no data.
     #[must_use]
     pub fn is_witness(&self) -> bool {
@@ -565,7 +615,7 @@ impl Hub {
     /// Refuses a request that would change data, unless this server may.
     pub fn refuse_changes(&self) -> Option<Refusal> {
         if !self.read_only.load(Ordering::Relaxed) {
-            return None;
+            return self.lease_refusal();
         }
         let state = self.lock_state();
         Some(match state.role {

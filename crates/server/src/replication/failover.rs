@@ -7,7 +7,10 @@
 //! keeps a connection to it and sends what the voter task hands it, and each connection from another voter has a task
 //! that reads its messages. Nothing that a client writes waits for any of them, and none waits for a client.
 //!
-//! In this version, failover only observes: it votes, and logs what it would do, but changes no role.
+//! With `failover = "observe"`, it votes and logs what it would do, but changes no role. With `"on"`, a replica that
+//! wins becomes the primary, the old primary refuses writes once it learns of the new term, and other replicas follow
+//! the new primary. A primary confirms a write only while it holds a lease, which the voter task publishes in an atomic
+//! number, so the write path takes no lock for it.
 
 use std::{
     fmt,
@@ -16,13 +19,16 @@ use std::{
     net::{IpAddr, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 use nova_replication::{
-    Position, Role, StreamId,
+    Position, Role, StreamId, TermId,
     failover::{
         Envelope, History, Millis, Node, Output, Setup, Timing, VOTES_FILE_NAME, VoterMessage,
         VotersChecksum, Votes, decode_voter, encode_voter,
@@ -166,6 +172,43 @@ pub struct Plan {
     path: PathBuf,
     /// What `VOTES` held, if it exists.
     stored: Option<Votes>,
+    /// How this server follows each other voter once it is the primary, with `failover = "on"`. Empty otherwise.
+    follows: Vec<Option<nova_client::Options>>,
+}
+
+impl Plan {
+    /// Prepares to follow any other voter, with the settings with which a replica connects to its primary, since the
+    /// voters may choose any of them.
+    ///
+    /// # Errors
+    ///
+    /// Says which voter the settings don't fit.
+    pub(super) fn add_follows(
+        &mut self,
+        make: impl Fn(&str) -> anyhow::Result<nova_client::Options>,
+    ) -> anyhow::Result<()> {
+        if self.mode != FailoverMode::On {
+            return Ok(());
+        }
+        self.follows = self
+            .voters
+            .iter()
+            .enumerate()
+            .map(|(index, address)| {
+                (index != self.me)
+                    .then(|| {
+                        make(address).with_context(|| {
+                            format!(
+                                "with failover on, this server may have to follow the voter {address}, with the \
+                                 settings for a primary"
+                            )
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(())
+    }
 }
 
 /// Checks the settings for failover, and reads `VOTES`. Returns `None` if failover is off.
@@ -177,15 +220,9 @@ pub struct Plan {
 pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Option<Plan>> {
     if settings.mode == FailoverMode::Off {
         if settings.witness {
-            bail!("witness needs the setting failover, observe for now");
+            bail!("witness needs the setting failover");
         }
         return Ok(None);
-    }
-    if settings.mode == FailoverMode::On {
-        bail!(
-            "failover = \"on\" comes in a later version. This one has failover = \"observe\", which votes and logs \
-             what it would do"
-        );
     }
     let Some(Voters(voters)) = &settings.voters else {
         bail!("failover needs the setting voters: the address of every voter, this one included");
@@ -238,6 +275,7 @@ pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Opt
         max_lag_ms: settings.max_lag_ms,
         path,
         stored,
+        follows: Vec::new(),
     }))
 }
 
@@ -360,6 +398,10 @@ pub struct Voting {
     inbox: mpsc::Sender<Received>,
     taken: Mutex<Option<mpsc::Receiver<Received>>>,
     report: Mutex<FailoverReport>,
+    /// The clock of the voter, which can't be set.
+    clock: Instant,
+    /// Until when, by that clock in milliseconds, this primary holds a lease. 0 if it holds none.
+    lease_until: AtomicU64,
 }
 
 impl Voting {
@@ -376,7 +418,42 @@ impl Voting {
             inbox,
             taken: Mutex::new(Some(taken)),
             report: Mutex::new(report),
+            clock: Instant::now(),
+            lease_until: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the time by the voter's clock.
+    fn now(&self) -> Millis {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns whether the voters choose the primary.
+    pub(super) fn promotes(&self) -> bool {
+        self.plan.mode == FailoverMode::On
+    }
+
+    /// Publishes how long this primary holds its lease, for writes.
+    fn publish_lease(&self, node: &Node, now: Millis) {
+        let left = if node.is_primary() {
+            node.lease_left(now)
+        } else {
+            0
+        };
+        let until = if left > 0 { now + left } else { 0 };
+        self.lease_until.store(until, Ordering::Release);
+    }
+
+    /// Refuses a write unless this primary holds a lease, with `failover = "on"`.
+    pub(super) fn lease_refusal(&self) -> Option<Refusal> {
+        if !self.promotes() || self.now() < self.lease_until.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Refusal::new(
+            "NO_MAJORITY",
+            "this server can't confirm with a majority of the voters that it is still the primary, so it accepts no \
+             writes until it can. A write that got this answer may have been stored",
+        ))
     }
 
     fn lock_report(&self) -> MutexGuard<'_, FailoverReport> {
@@ -546,29 +623,8 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         outboxes.push(Some(sender));
         links.spawn(link(options, plan.me, receiver, Arc::clone(&hub), index));
     }
-    let clock = Instant::now();
-    let now = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (history, may_stand) = history_of(&hub, plan, witness);
-    let stream = if witness {
-        plan.stored.map_or(StreamId::NONE, |votes| votes.stream)
-    } else {
-        state.stream
-    };
-    let votes = starting_votes(plan, stream, history.term);
-    let setup = Setup {
-        me: plan.me,
-        voters: plan.voters.len(),
-        server: state.server,
-        stream,
-        checksum: plan.checksum,
-        address: plan.voters[plan.me].clone(),
-        witness,
-        timing: plan.timing,
-    };
-    let primary = state.role == Role::Primary;
-    let seed = seed(&state);
-    let mut node = Node::new(setup, votes, primary, history, seed, now());
-    node.set_history(history, may_stand);
+    let now = || voting.now();
+    let mut node = start_node(&hub, plan, &state, now());
     info!(
         mode = %plan.mode,
         place = plan.me + 1,
@@ -578,6 +634,14 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         "failover votes"
     );
     let mut heard = vec![None; plan.voters.len()];
+    // The voter that this replica follows, if it is one of them.
+    let mut following = (state.role == Role::Replica)
+        .then(|| {
+            plan.voters
+                .iter()
+                .position(|address| *address == state.address)
+        })
+        .flatten();
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -595,7 +659,11 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             }
             _ = shutdown.changed() => break,
         };
-        if let Err(error) = carry_out(voting, &outboxes, outputs).await {
+        // A primary that learned of a newer term stops confirming writes before anything else happens.
+        voting.publish_lease(&node, now());
+        let carried = carry_out(&hub, &mut node, &mut following, &outboxes, outputs).await;
+        voting.publish_lease(&node, now());
+        if let Err(error) = carried {
             warn!(%error, "failover stops: this voter can't store its votes, so it can't vote safely");
             voting.lock_report().failing =
                 Some(format!("can't store {VOTES_FILE_NAME}: {error:#}"));
@@ -603,9 +671,36 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         }
         note(voting, &node, &heard, now());
     }
+    voting.lease_until.store(0, Ordering::Release);
     // Ends the connections to the others.
     drop(outboxes);
     links.shutdown().await;
+}
+
+/// Starts the voter with what this server has and what it stored.
+fn start_node(hub: &Hub, plan: &Plan, state: &ReplicationState, now: Millis) -> Node {
+    let witness = state.role == Role::Witness;
+    let (history, may_stand) = history_of(hub, plan, witness);
+    let stream = if witness {
+        plan.stored.map_or(StreamId::NONE, |votes| votes.stream)
+    } else {
+        state.stream
+    };
+    let votes = starting_votes(plan, stream, history.term);
+    let setup = Setup {
+        me: plan.me,
+        voters: plan.voters.len(),
+        server: state.server,
+        stream,
+        checksum: plan.checksum,
+        address: plan.voters[plan.me].clone(),
+        witness,
+        timing: plan.timing,
+    };
+    let primary = state.role == Role::Primary;
+    let mut node = Node::new(setup, votes, primary, history, seed(state), now);
+    node.set_history(history, may_stand);
+    node
 }
 
 /// The votes with which a voter starts: what it stored, if that is for the same stream.
@@ -657,12 +752,18 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
 /// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
 /// leaves.
 async fn carry_out(
-    voting: &Voting,
+    hub: &Arc<Hub>,
+    node: &mut Node,
+    following: &mut Option<usize>,
     outboxes: &[Option<mpsc::Sender<Vec<u8>>>],
     outputs: Vec<Output>,
 ) -> anyhow::Result<()> {
+    let Some(voting) = hub.voting.as_ref() else {
+        return Ok(());
+    };
     let plan = &voting.plan;
-    for output in outputs {
+    let mut outputs = std::collections::VecDeque::from(outputs);
+    while let Some(output) = outputs.pop_front() {
         match output {
             Output::Store(votes) => {
                 let path = plan.path.clone();
@@ -680,18 +781,31 @@ async fn carry_out(
                     let _ = outbox.try_send(bytes);
                 }
             }
-            Output::Promote { term, .. } => {
+            Output::Promote { term, term_id } => {
                 voting.lock_report().wins += 1;
-                info!(
-                    term,
-                    "failover would make this server the primary now, but only observes"
-                );
+                if !voting.promotes() {
+                    info!(
+                        term,
+                        "failover would make this server the primary now, but only observes"
+                    );
+                } else if let Err(refusal) = take_over(hub, term, term_id).await {
+                    // The others needn't wait for a lease that this server never uses.
+                    warn!(term, %refusal, "the voters chose this server, but it can't become the primary");
+                    outputs.extend(node.release(voting.now()));
+                }
             }
             Output::StepDown { term } => {
-                info!(
-                    term,
-                    "failover would stop writes on this server now, since another voter knows a newer term"
-                );
+                if voting.promotes() {
+                    warn!(
+                        term,
+                        "another voter knows a newer term, so this server confirms no writes until it holds a lease"
+                    );
+                } else {
+                    info!(
+                        term,
+                        "failover would stop writes on this server now, since another voter knows a newer term"
+                    );
+                }
             }
             Output::Follow {
                 voter,
@@ -699,6 +813,9 @@ async fn carry_out(
                 address,
             } => {
                 info!(term, primary = %address, place = voter + 1, "the voters have a new primary");
+                if voting.promotes() && voter != plan.me {
+                    follow_elected(hub, plan, voter, term, following).await;
+                }
             }
             Output::Decided {
                 candidate,
@@ -712,6 +829,54 @@ async fn carry_out(
         }
     }
     Ok(())
+}
+
+/// Makes this replica the primary of the term that the voters elected it in.
+async fn take_over(hub: &Arc<Hub>, term: u64, id: TermId) -> Result<(), Refusal> {
+    let message = hub.elect(term, id).await?;
+    info!(
+        message,
+        "the voters chose this server, so it is the primary now"
+    );
+    Ok(())
+}
+
+/// Acts on the primary that the voters chose: an old primary refuses writes, and a replica follows the new one.
+async fn follow_elected(
+    hub: &Arc<Hub>,
+    plan: &Plan,
+    voter: usize,
+    term: u64,
+    following: &mut Option<usize>,
+) {
+    let address = plan.voters[voter].clone();
+    let result = match hub.role() {
+        Role::Primary | Role::HandingOver => {
+            let hub = Arc::clone(hub);
+            tokio::task::spawn_blocking(move || {
+                hub.become_replaced_by_voters(&address, term).map(drop)
+            })
+            .await
+        }
+        Role::Replica if *following != Some(voter) => {
+            let Some(Some(options)) = plan.follows.get(voter).cloned() else {
+                return;
+            };
+            *following = Some(voter);
+            let hub = Arc::clone(hub);
+            tokio::task::spawn_blocking(move || hub.retarget(&address, options)).await
+        }
+        _ => return,
+    };
+    let failed = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    warn!(
+        error = failed,
+        "can't act on the primary that the voters chose"
+    );
 }
 
 /// Notes where failover stands.
@@ -917,7 +1082,16 @@ mod tests {
         assert_eq!(plan.me, 1);
         assert!(plan.links[1].is_none() && plan.links[0].is_some());
         settings.mode = FailoverMode::On;
-        fails(&settings, "later version");
+        let mut on = super::plan(directory.path(), &settings).unwrap().unwrap();
+        assert!(on.follows.is_empty());
+        on.add_follows(|address| Ok(nova_client::Options::new(address)))
+            .unwrap();
+        assert!(on.follows[1].is_none() && on.follows[2].is_some());
+        let error = on.add_follows(|_| bail!("no password")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("may have to follow the voter 127.0.0.1:7001"),
+            "{error:#}"
+        );
         settings.mode = FailoverMode::Off;
         settings.witness = true;
         fails(&settings, "witness needs");

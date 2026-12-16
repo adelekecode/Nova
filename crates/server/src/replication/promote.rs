@@ -57,6 +57,9 @@ pub fn parse_replica(words: &[&str]) -> Option<Result<ReplicaCommand, Refusal>> 
 /// A request to promote this replica, which the task that follows the primary carries out.
 pub struct Promotion {
     pub force: bool,
+    /// The term that the voters of automatic failover chose, with its ID, when they elected this replica. Such a
+    /// promotion is forced: the old primary is gone, as far as a majority knows.
+    pub elected: Option<(u64, TermId)>,
     answer: Answer,
 }
 
@@ -108,9 +111,16 @@ impl Hub {
     }
 
     async fn promote(self: &Arc<Self>, force: bool) -> Result<String, Refusal> {
+        if self.failover_promotes() {
+            return Err(Refusal::new(
+                "FAILOVER_ON",
+                "with failover on, the voters choose the primary, and REPLICA PROMOTE through them comes in a later \
+                 version. If the primary is gone, a replica takes over within 7 seconds",
+            ));
+        }
         match self.role() {
             Role::Replica => {}
-            Role::HandingOver | Role::Replaced if force => return self.promote_now().await,
+            Role::HandingOver | Role::Replaced if force => return self.promote_now(None).await,
             role @ (Role::HandingOver | Role::Replaced) => {
                 return Err(Refusal::new(
                     "NOT_REPLICA",
@@ -141,6 +151,7 @@ impl Hub {
         let (sender, receiver) = oneshot::channel();
         let promotion = Promotion {
             force,
+            elected: None,
             answer: Answer(Some(sender)),
         };
         if let Err(error) = self.promotions.try_send(promotion) {
@@ -153,7 +164,7 @@ impl Hub {
                 tokio::sync::mpsc::error::TrySendError::Closed(promotion) if force => {
                     // The answer comes from here.
                     promotion.into_answer().0 = None;
-                    self.promote_now().await
+                    self.promote_now(None).await
                 }
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => Err(self.unreachable()),
             };
@@ -163,10 +174,50 @@ impl Hub {
             .unwrap_or_else(|_| Err(Refusal::new("PROMOTE_FAILED", "the server is stopping")))
     }
 
-    /// Becomes the primary at once, for a forced promotion.
-    async fn promote_now(self: &Arc<Self>) -> Result<String, Refusal> {
+    /// Becomes the primary because the voters of automatic failover elected this replica in `term`, with this ID.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't.
+    pub(super) async fn elect(self: &Arc<Self>, term: u64, id: TermId) -> Result<String, Refusal> {
+        if self.role() != Role::Replica {
+            return Err(Refusal::new(
+                "NOT_REPLICA",
+                format!(
+                    "this server is {}, so it can't take over",
+                    self.role().name()
+                ),
+            ));
+        }
+        let (sender, receiver) = oneshot::channel();
+        let promotion = Promotion {
+            force: true,
+            elected: Some((term, id)),
+            answer: Answer(Some(sender)),
+        };
+        match self.promotions.try_send(promotion) {
+            Ok(()) => receiver
+                .await
+                .unwrap_or_else(|_| Err(Refusal::new("PROMOTE_FAILED", "the server is stopping"))),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(Refusal::new(
+                "PROMOTE_FAILED",
+                "a promotion is under way already",
+            )),
+            // Nothing follows the primary.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(promotion)) => {
+                promotion.into_answer().0 = None;
+                self.promote_now(Some((term, id))).await
+            }
+        }
+    }
+
+    /// Becomes the primary at once, for a forced promotion or an election.
+    async fn promote_now(
+        self: &Arc<Self>,
+        elected: Option<(u64, TermId)>,
+    ) -> Result<String, Refusal> {
         let hub = Arc::clone(self);
-        let promoted = tokio::task::spawn_blocking(move || hub.become_primary()).await;
+        let promoted = tokio::task::spawn_blocking(move || hub.become_primary(elected)).await;
         let promoted = promoted
             .map_err(|error| anyhow::anyhow!(error))
             .and_then(|result| result);
@@ -199,18 +250,26 @@ impl Hub {
         Refusal::new("PRIMARY_UNREACHABLE", text)
     }
 
-    /// Makes this server the primary of a new term that begins at its last change, and accepts writes. Synchronizes
-    /// the log and writes files, so it runs on a thread for blocking work.
+    /// Makes this server the primary of a new term that begins at its last change, and accepts writes. The term is
+    /// the next one, or the one that the voters `elected` it in. Synchronizes the log and writes files, so it runs on a
+    /// thread for blocking work.
     ///
     /// # Errors
     ///
     /// Fails when the state of replication or the log can't be stored.
-    pub fn become_primary(&self) -> anyhow::Result<Term> {
+    pub fn become_primary(&self, elected: Option<(u64, TermId)>) -> anyhow::Result<Term> {
         let mut state = self.lock_state();
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();
-        let id = TermId::random().context("the system has no random numbers")?;
-        let term = promoted.terms.begin(id, at);
+        let term = if let Some((number, id)) = elected {
+            promoted
+                .terms
+                .begin_numbered(number, id, at)
+                .map_err(|error| anyhow::anyhow!(error))?
+        } else {
+            let id = TermId::random().context("the system has no random numbers")?;
+            promoted.terms.begin(id, at)
+        };
         promoted.role = Role::Primary;
         if state.role != Role::Replica {
             promoted.address = String::new();
@@ -219,7 +278,7 @@ impl Hub {
         save(&self.path, &promoted)?;
         *state = promoted;
         drop(state);
-        let start = self.engine.start_term(term.number, id.to_bytes())?;
+        let start = self.engine.start_term(term.number, term.id.to_bytes())?;
         ensure!(
             start == at.get(),
             "the new term began at {start}, but the last change was {at}"
@@ -310,6 +369,42 @@ impl Hub {
             "a replica took over, so this server refuses writes"
         );
         Ok(())
+    }
+}
+
+impl Hub {
+    /// Stops accepting writes because the voters of automatic failover elected another server, at `address`, in a
+    /// newer term, and refuses writes from now on, also after a restart. Returns whether it was the primary. Writes
+    /// files, so it runs on a thread for blocking work.
+    ///
+    /// What it wrote after the new term began stays in its log. The new primary lacks it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the state of replication or the log can't be stored.
+    pub fn become_replaced_by_voters(&self, address: &str, term: u64) -> anyhow::Result<bool> {
+        let mut state = self.lock_state();
+        if !matches!(state.role, Role::Primary | Role::HandingOver)
+            || term <= state.terms.last().number
+        {
+            return Ok(false);
+        }
+        self.set_read_only(true);
+        let mut replaced = state.clone();
+        replaced.role = Role::Replaced;
+        address.clone_into(&mut replaced.address);
+        save(&self.path, &replaced)?;
+        *state = replaced;
+        drop(state);
+        self.engine.set_following(true);
+        let last = self.engine.close_writes()?;
+        warn!(
+            term,
+            primary = address,
+            position = last,
+            "the voters chose another primary, so this server refuses writes"
+        );
+        Ok(true)
     }
 }
 
