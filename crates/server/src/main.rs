@@ -144,7 +144,7 @@ enum LogFormat {
 }
 
 /// See [`heaps`].
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(sanitized)))]
 #[global_allocator]
 static ALLOCATOR: heaps::Allocator = tikv_jemallocator::Jemalloc;
 

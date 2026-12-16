@@ -10,17 +10,18 @@
 //! Nova. With four arenas and a second, Nova used less memory under pressure than with glibc, and no more processor
 //! time. The settings are given when jemalloc is built, in `.cargo/config.toml`.
 //!
-//! Other systems keep their own allocator.
+//! Other systems keep their own allocator, and so does a build with a sanitizer, which has to see every allocation.
+//! jemalloc would also start its thread without the sanitizer, which then crashes when that thread allocates.
 
 /// jemalloc's settings, as `.cargo/config.toml` gives them to its build.
 pub const SETTINGS: &str = "dirty_decay_ms:1000,narenas:4";
 
 /// The server's own allocator, which `main.rs` makes its global one. Other programs that use this library, such as
 /// the client, keep the system's. Its tests use the server's.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(sanitized)))]
 pub type Allocator = tikv_jemallocator::Jemalloc;
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(target_os = "linux", not(sanitized), test))]
 #[global_allocator]
 static ALLOCATOR: Allocator = tikv_jemallocator::Jemalloc;
 
@@ -38,7 +39,7 @@ pub struct Usage {
 }
 
 /// Returns what jemalloc keeps now, or `None` on systems where Nova doesn't use it.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(sanitized)))]
 #[must_use]
 pub fn allocated() -> Option<Usage> {
     use tikv_jemalloc_ctl::{epoch, stats};
@@ -56,14 +57,14 @@ pub fn allocated() -> Option<Usage> {
 }
 
 /// Other systems keep their own allocator.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), sanitized))]
 #[must_use]
 pub const fn allocated() -> Option<Usage> {
     None
 }
 
 /// Says which allocator keeps Nova's memory.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(sanitized)))]
 #[must_use]
 pub fn describe() -> String {
     use tikv_jemalloc_ctl::{background_thread, config, version};
@@ -83,7 +84,7 @@ pub fn describe() -> String {
 }
 
 /// Says which allocator keeps Nova's memory.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), sanitized))]
 #[must_use]
 pub fn describe() -> String {
     "the system's own".to_owned()
@@ -94,7 +95,7 @@ mod tests {
     use super::{allocated, describe};
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(sanitized)))]
     fn jemalloc_keeps_the_memory_on_linux() {
         use tikv_jemalloc_ctl::{config, opt};
 
@@ -120,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), sanitized))]
     fn other_systems_keep_their_own_allocator() {
         assert_eq!(describe(), "the system's own");
         assert_eq!(allocated(), None);
