@@ -567,6 +567,30 @@ impl Hub {
         }
     }
 
+    /// Turns failover off for good on this server, for `REPLICA PROMOTE ALONE`. Returns `false` if it was off already.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't.
+    pub(super) async fn turn_failover_off(self: &Arc<Self>) -> Result<bool, Refusal> {
+        if self.voting.is_none() {
+            return Ok(false);
+        }
+        let hub = Arc::clone(self);
+        let turned = tokio::task::spawn_blocking(move || {
+            hub.voting
+                .as_ref()
+                .map_or(Ok(false), failover::Voting::turn_off)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error))
+        .and_then(|result| result);
+        turned.map_err(|error| {
+            warn!(error = format!("{error:#}"), "can't turn failover off");
+            Refusal::new("PROMOTE_FAILED", format!("{error:#}"))
+        })
+    }
+
     /// Gives up the lease of this primary, if it holds one, so that the voters needn't wait for it.
     pub(super) fn release_lease(&self) {
         if let Some(voting) = &self.voting {

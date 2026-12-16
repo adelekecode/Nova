@@ -1081,3 +1081,72 @@ async fn replica_promote_force_asks_the_voters_when_the_primary_is_gone() {
     replica.stop().await;
     witness.stop().await;
 }
+
+/// With two of three voters gone, no majority is left, and `REPLICA PROMOTE` can't win. `REPLICA PROMOTE ALONE` makes
+/// the replica the primary without votes, and keeps failover off on it, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_promote_alone_needs_no_voters_and_keeps_failover_off() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    primary.stop().await;
+    witness.stop().await;
+    let refused = ask(replica.address, &["REPLICA PROMOTE FORCE"]).await;
+    assert!(refused[0].starts_with("ERR PROMOTE_FAILED "), "{refused:?}");
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    let answers = ask(replica.address, &["REPLICA PROMOTE ALONE", "REPLICA"]).await;
+    assert_eq!(answers[0], "OK");
+    assert!(answers[1].contains(" failover=off "), "{answers:?}");
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    write(replica.address, "cpu", 2..=3).await;
+    assert!(
+        directories[1]
+            .path()
+            .join(super::failover::OFF_FILE_NAME)
+            .exists()
+    );
+    replica.stop().await;
+    // After a restart, it doesn't vote, and needs no lease to accept writes.
+    let settings = voters_settings(super::FailoverMode::On, true, &addresses, 1);
+    let again = Server::start(directories[1].path(), &settings).await;
+    assert_eq!(again.hub.as_ref().unwrap().role(), Role::Primary);
+    write(again.address, "cpu", 4..=4).await;
+    assert_eq!(again.timestamps("cpu"), [1, 2, 3, 4]);
+    let refused = ask(again.address, &["VOTE 1 1 1"]).await;
+    assert!(refused[0].starts_with("ERR FAILOVER_OFF "), "{refused:?}");
+    again.stop().await;
+}
+
+/// A primary that lost a majority of the voters refuses writes, until `REPLICA PROMOTE ALONE` turns failover off on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_promote_alone_lets_a_primary_without_a_majority_write() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    replica.stop().await;
+    witness.stop().await;
+    wait_until("the primary's lease runs out", || {
+        primary.hub.as_ref().unwrap().lease_refusal().is_some()
+    })
+    .await;
+    let answer = try_write(primary.address, "cpu", 2).await;
+    assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
+    assert_eq!(
+        ask(primary.address, &["REPLICA PROMOTE ALONE"]).await,
+        ["OK"]
+    );
+    write(primary.address, "cpu", 3..=3).await;
+    let refused = ask(primary.address, &["REPLICA PROMOTE ALONE"]).await;
+    assert!(refused[0].starts_with("ERR NOT_REPLICA "), "{refused:?}");
+    primary.stop().await;
+}
