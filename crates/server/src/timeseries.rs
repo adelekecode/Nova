@@ -19,7 +19,7 @@ use crate::{
     SharedEngine,
     commands::Refusal,
     monitor::RequestKind,
-    queries::{Answered, Queries, REPLY_POINT_BYTES},
+    queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
     writer::Parts,
 };
 
@@ -250,58 +250,68 @@ pub async fn read(
     queries: &Queries,
     version: Version,
 ) -> Result<Answered<Reply>, Refusal> {
-    let answer = queries.run(move |runner| {
-        let engine = &runner.engine;
-        let (series, wanted, labels) = match command {
-            Read::One(series, wanted) => {
-                if !engine.has_series(&series) {
-                    return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
-                }
-                (vec![series], wanted, None)
+    // A read of one series is short, so it is done here, without the cost of handing it to another thread.
+    if matches!(command, Read::One(..)) {
+        return queries
+            .run_here(move |runner| answer(runner, &command, version))
+            .await;
+    }
+    queries
+        .run(move |runner| answer(runner, &command, version))
+        .await
+}
+
+/// Reads what a command asks for.
+fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Reply, Refusal> {
+    let engine = &runner.engine;
+    let (series, wanted, labels) = match command {
+        Read::One(series, wanted) => {
+            if !engine.has_series(series) {
+                return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
             }
-            Read::Many(search, wanted) => (
-                // One more than allowed, to notice that there are too many.
-                engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
-                wanted,
-                Some(search.labels),
-            ),
-        };
-        let max_series = runner.limits.max_series;
-        if series.len() > max_series {
-            let error = QueryError::SeriesLimit(max_series);
-            return Err(Refusal::new(error.code(), error));
+            (vec![series.clone()], wanted, None)
         }
-        let mut found = HashMap::new();
-        let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
-        if !wanted.is_empty() {
-            let query = wanted.query(series.clone());
-            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-            let result = runner.query(&query)?;
-            runner.check_answer(&result, REPLY_POINT_BYTES)?;
-            for gap in result.incomplete {
-                missing.entry(gap.series).or_default().push(gap.range);
-            }
-            let series = result.series.into_iter();
-            found.extend(series.map(|found| (found.key, found.points)));
+        Read::Many(search, wanted) => (
+            // One more than allowed, to notice that there are too many.
+            engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
+            wanted,
+            Some(&search.labels),
+        ),
+    };
+    let max_series = runner.limits.max_series;
+    if series.len() > max_series {
+        let error = QueryError::SeriesLimit(max_series);
+        return Err(Refusal::new(error.code(), error));
+    }
+    let mut found = HashMap::new();
+    let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
+    if !wanted.is_empty() {
+        let query = wanted.query(series.clone());
+        let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+        let result = runner.query(&query)?;
+        runner.check_answer(&result, REPLY_POINT_BYTES)?;
+        for gap in result.incomplete {
+            missing.entry(gap.series).or_default().push(gap.range);
         }
-        // Also series without any points.
-        let mut points = |series: &SeriesKey| {
-            let points = found.remove(series).unwrap_or_default();
-            wanted.answer(points, &missing.remove(series).unwrap_or_default())
-        };
-        Ok(match labels {
-            None => points(&series[0]),
-            Some(shown) => {
-                let rows = series.into_iter().map(|series| {
-                    let labels = show_labels(engine, &series, &shown, version);
-                    let points = points(&series);
-                    (Reply::Bulk(series.to_string()), labels, points)
-                });
-                wanted.table(rows, version)
-            }
-        })
-    });
-    answer.await
+        let series = result.series.into_iter();
+        found.extend(series.map(|found| (found.key, found.points)));
+    }
+    // Also series without any points.
+    let mut points = |series: &SeriesKey| {
+        let points = found.remove(series).unwrap_or_default();
+        wanted.answer(points, &missing.remove(series).unwrap_or_default())
+    };
+    Ok(match labels {
+        None => points(&series[0]),
+        Some(shown) => {
+            let rows = series.into_iter().map(|series| {
+                let labels = show_labels(engine, &series, shown, version);
+                let points = points(&series);
+                (Reply::Bulk(series.to_string()), labels, points)
+            });
+            wanted.table(rows, version)
+        }
+    })
 }
 
 impl Wanted {
