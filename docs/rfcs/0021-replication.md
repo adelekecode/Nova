@@ -687,6 +687,8 @@ These came up while Part 1 was built, and the code follows them:
 | `ROLLUP SET` is sent as a command | Its command also carries the **time the rollup was created**, on the primary's clock, because a rollup only covers points from then on. `ROLLUP REMOVE` and `TS.CREATE` are commands too. With replication, `TS.CREATE` holds the log for a moment, so that nothing comes in between |
 | A replica calculates rollups like a primary | It **calculates none**. Its values arrive as writes once the primary has calculated them, so both have the same values. A replica shows them up to the period of its newest point, as a primary does. After a promotion, the new primary calculates again from where it has values |
 | Points expire on a replica by its own clock | They expire by the **primary's clock**, which comes with `STATE` every second, and only once the replica has every change of a limit that the primary had made by then (`last_limit_change`). Until a replica has heard from its primary, nothing expires. Otherwise a replica could remove points that the primary still has, under a limit that it hadn't received yet |
+| `max_replica_lag_ms` has no limit by default | It is **0 by default**, which sets no limit, as `replication_log_bytes = 0` and other settings do |
+| Both sides show the distance in seconds | The primary measures it by its own clock: it notes which change it had each second, and a replica that confirmed a change is behind since the primary had the next one. `nova_replication_copies_total` counts the copies since the process started |
 
 ## Alternatives
 

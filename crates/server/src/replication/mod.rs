@@ -9,8 +9,10 @@
 
 mod copy;
 mod frames;
+mod lag;
 mod primary;
 mod replica;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -20,9 +22,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -38,6 +40,7 @@ use crate::{SharedEngine, commands::Refusal};
 
 pub use primary::serve_replica;
 pub use replica::follow;
+pub use report::{Report, measure};
 
 /// The versions of the protocol that this server speaks.
 const VERSION: u32 = 1;
@@ -65,6 +68,8 @@ pub struct ReplicationSettings {
     pub replica_of: Option<String>,
     /// How the primary shows this replica.
     pub replica_name: Option<String>,
+    /// How many milliseconds a replica can be behind and still be ready. 0 sets no limit.
+    pub max_lag_ms: u64,
     pub primary_user: Option<String>,
     pub primary_password_file: Option<PathBuf>,
     pub primary_tls: bool,
@@ -80,6 +85,7 @@ pub struct Prepared {
     follow: Option<nova_client::Options>,
     name: String,
     copied: Option<copy::About>,
+    max_lag_ms: Option<u64>,
 }
 
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
@@ -153,6 +159,7 @@ pub fn prepare(
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
+        max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
     }))
 }
 
@@ -312,6 +319,10 @@ pub struct Following {
     pub failure: Option<String>,
     /// Whether a connection is open.
     pub connected: bool,
+    /// When the primary reached which position, by its clock.
+    lag: lag::Lag,
+    /// When the primary said something last.
+    heard_at: Option<Instant>,
 }
 
 /// A replica that is connected to this primary.
@@ -321,6 +332,8 @@ pub struct Connected {
     pub name: String,
     /// Everything up to this position is on its disk.
     pub confirmed: Position,
+    /// How many milliseconds it is behind.
+    pub behind_ms: u64,
 }
 
 /// What every connection and task of replication shares.
@@ -342,6 +355,10 @@ pub struct Hub {
     copied: Option<copy::About>,
     /// Becomes true once a copy from the primary is complete, and the server has to start again to put it in place.
     copy_ready: watch::Sender<bool>,
+    /// How far behind a replica may be and still be ready.
+    max_lag_ms: Option<u64>,
+    /// What the logs that are kept for replicas take, as last measured. Measuring reads a directory.
+    kept_bytes: AtomicU64,
 }
 
 impl Hub {
@@ -354,6 +371,7 @@ impl Hub {
             follow,
             name,
             copied,
+            max_lag_ms,
         } = prepared;
         let (durable, _) = watch::channel(());
         engine.set_following(state.role == Role::Replica);
@@ -371,6 +389,8 @@ impl Hub {
             name,
             copied,
             copy_ready: watch::Sender::new(false),
+            max_lag_ms,
+            kept_bytes: AtomicU64::new(0),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -408,6 +428,7 @@ impl Hub {
     }
 
     fn copy_is_ready(&self) {
+        report::count_copy();
         self.copy_ready.send_replace(true);
     }
 
@@ -545,6 +566,7 @@ impl Hub {
             server,
             name,
             confirmed: after,
+            behind_ms: 0,
         });
         Listed {
             hub: Arc::clone(self),
@@ -552,10 +574,11 @@ impl Hub {
         }
     }
 
-    fn confirm(&self, server: ServerId, position: Position) {
+    fn confirm(&self, server: ServerId, position: Position, behind_ms: u64) {
         let mut replicas = self.lock_replicas();
         if let Some(replica) = replicas.iter_mut().find(|replica| replica.server == server) {
             replica.confirmed = replica.confirmed.max(position);
+            replica.behind_ms = behind_ms;
         }
     }
 
@@ -640,7 +663,11 @@ impl Hub {
         if position >= state.last_limit_change.get() {
             self.engine.note_primary_time(state.clock_ms);
         }
-        self.note_following(|following| following.primary = Some(state));
+        self.note_following(|following| {
+            following.lag.note(state.clock_ms, state.position);
+            following.heard_at = Some(Instant::now());
+            following.primary = Some(state);
+        });
     }
 }
 

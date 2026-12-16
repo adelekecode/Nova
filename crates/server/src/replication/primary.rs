@@ -1,7 +1,10 @@
 //! What a primary does for one replica: it decides how the replica goes on, and then sends its durable changes as they
 //! come.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, bail};
 use nova_engine::ChangeCursor;
@@ -16,6 +19,7 @@ use tracing::{info, warn};
 use super::{
     Answer, BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, copy,
     frames::{Messages, send},
+    lag::Lag,
 };
 
 /// How many bytes of payloads one message of changes has at most. Each payload is at most 32 KiB, and has a length in
@@ -83,6 +87,8 @@ pub async fn serve_replica(
     let mut durable = hub.durable.subscribe();
     let mut beat = interval(BEAT);
     let mut silent_until = Instant::now() + REPLICA_SILENCE;
+    // When this primary had which change, to say how far the replica is behind.
+    let (mut lag, mut noted_at, mut confirmed) = (Lag::default(), Instant::now(), after);
     loop {
         durable.mark_unchanged();
         cursor = send_changes(&hub, cursor, &mut writer).await?;
@@ -93,8 +99,12 @@ pub async fn serve_replica(
                 }
             }
             _ = beat.tick() => {
+                let clock_ms = now_ms();
+                lag.note(clock_ms, Position::new(cursor.position));
+                noted_at = Instant::now();
+                hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
                 let state = Message::State(StreamState {
-                    clock_ms: now_ms(),
+                    clock_ms,
                     position: Position::new(cursor.position),
                     last_limit_change: Position::new(hub.engine.last_limit_change()),
                     default_limit_ms: 0,
@@ -103,7 +113,8 @@ pub async fn serve_replica(
             }
             message = messages.next() => match message? {
                 Some(Message::Confirm(position)) => {
-                    hub.confirm(server, position);
+                    confirmed = confirmed.max(position);
+                    hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
                     silent_until = Instant::now() + REPLICA_SILENCE;
                 }
                 None => return Ok(()),
@@ -113,6 +124,20 @@ pub async fn serve_replica(
             _ = shutdown.changed() => return Ok(()),
         }
     }
+}
+
+/// Returns how many milliseconds a replica that confirmed a position is behind. Up to date, it is behind by nothing.
+fn behind(lag: &mut Lag, confirmed: Position, noted_at: Instant) -> u64 {
+    let is_behind = lag.last_position().is_some_and(|last| confirmed < last);
+    let since = if is_behind {
+        noted_at.elapsed()
+    } else {
+        Duration::ZERO
+    };
+    lag.behind_ms(
+        confirmed,
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX),
+    )
 }
 
 /// Sends every durable change after the cursor, and returns where the next one begins.
