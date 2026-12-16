@@ -816,7 +816,13 @@ impl Segment {
         last: usize,
     ) -> usize {
         let (timestamps, values) = from.in_order(id, start, end);
-        let skipped = timestamps.len() - newest_needed(values.iter().rev(), last);
+        // With no more values than wanted, all of them are needed, whatever they are.
+        let needed = if last >= values.len() {
+            values.len()
+        } else {
+            newest_needed(values.iter().rev(), last)
+        };
+        let skipped = timestamps.len() - needed;
         let late = from.late(id, start, end);
         let late_needed = newest_needed(late.clone().rev().map(|(_, value)| value), last);
         let copy = Buffer {
