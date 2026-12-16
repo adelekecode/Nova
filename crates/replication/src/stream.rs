@@ -367,7 +367,16 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
             } else {
                 None
             };
-            let wants_copy = !input.is_empty() && input.flag()?;
+            // Only sent when set, so that each `JOIN` is written in one way.
+            let wants_copy = if input.is_empty() {
+                false
+            } else if input.u8()? == 1 {
+                true
+            } else {
+                return Err(
+                    Damaged("a JOIN ends with something other than asking for a copy").into(),
+                );
+            };
             Message::Join(JoinRequest {
                 server,
                 name,
@@ -456,4 +465,4 @@ fn read_files(input: &mut Reader<'_>) -> Result<Vec<CopiedFile>, DecodeError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

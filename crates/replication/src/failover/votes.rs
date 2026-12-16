@@ -164,6 +164,23 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_file_with_fitting_checksums_is_read_as_it_would_be_written_or_not_at_all() {
+        let bytes = votes().encode();
+        for index in HEADER_BYTES..bytes.len() - 4 {
+            for mask in [0x01, 0x10, 0x80, 0xFF] {
+                let mut changed = bytes.clone();
+                changed[index] ^= mask;
+                let end = changed.len() - 4;
+                let checksum = crc32fast::hash(&changed[HEADER_BYTES..end]);
+                changed[end..].copy_from_slice(&checksum.to_le_bytes());
+                if let Ok(read) = Votes::decode(&changed) {
+                    assert_eq!(read.encode(), changed, "byte {index}: {read:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_newer_version_is_told_from_damage() {
         let mut bytes = votes().encode();
         bytes[4..8].copy_from_slice(&2_u32.to_le_bytes());
