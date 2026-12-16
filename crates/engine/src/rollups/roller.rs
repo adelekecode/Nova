@@ -235,6 +235,11 @@ impl Roller {
         }
         shared.finish_removing_rollups()?;
         shared.add_rollups_to_store()?;
+        if shared.is_following() {
+            // The values come from the primary, as writes, and only once it has calculated them.
+            shared.show_followed_values();
+            return Ok(false);
+        }
         self.recalculate()?;
         let rules = shared.rules.get();
         self.work.retain(|&number, _| {

@@ -196,11 +196,32 @@ impl Setup {
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
+        self.open_with_options(directory, None, call)
+    }
+
+    /// Opens an engine that gives its changes positions in one stream.
+    pub fn open_replicated(&self, directory: &Path) -> Engine {
+        let replication = crate::ReplicationOptions {
+            stream: [7; 16],
+            term: (1, [1; 16]),
+            start: 0,
+            keep_log_bytes: 1 << 30,
+        };
+        self.open_with_options(directory, Some(replication), |_| Ok(()))
+    }
+
+    fn open_with_options(
+        &self,
+        directory: &Path,
+        replication: Option<crate::ReplicationOptions>,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
         let options = EngineOptions {
             limits: limits(self.segment_points),
             retention: Some(self.retention.parse().unwrap()),
             expiry_delay: self.delay,
             disk: LIMITS,
+            replication,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();

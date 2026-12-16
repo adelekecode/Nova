@@ -131,9 +131,7 @@ pub fn deletion_of(command: &Command) -> Result<(Target, i64, i64), EngineError>
             start,
             end,
         } => Ok((Target::matching(selector.clone())?, *start, *end)),
-        Command::SetRetention { .. } | Command::RemoveRetention { .. } => {
-            Err(WalError::Corrupt("the command deletes nothing").into())
-        }
+        _ => Err(WalError::Corrupt("the command deletes nothing").into()),
     }
 }
 
@@ -647,28 +645,11 @@ impl Shared {
         self.signals.wait_for_progress(|_| !is_crowded());
         let mut log = self.lock_log();
         self.finish_command(&mut log)?;
-        self.delete_locked(&mut log, target, (start, end), command, record)
+        self.carry_out(&mut log, command, record)?;
+        Ok(())
     }
 
-    /// Does the part of [`Shared::delete`] that needs the log. If the log has a record of it, and something fails
-    /// after that, it is carried out again before anything else is written.
-    pub fn delete_locked(
-        &self,
-        log: &mut ActiveLog,
-        target: Target,
-        (start, end): (i64, i64),
-        command: &Command,
-        record: Record<'_>,
-    ) -> Result<(), EngineError> {
-        let mut in_log = matches!(record, Record::Logged);
-        let result = self.delete_and_log(log, target, (start, end), command, record, &mut in_log);
-        if result.is_err() && in_log {
-            log.unfinished = Some(command.clone());
-        }
-        result
-    }
-
-    fn delete_and_log(
+    pub fn delete_and_log(
         &self,
         log: &mut ActiveLog,
         target: Target,
