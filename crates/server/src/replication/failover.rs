@@ -129,6 +129,8 @@ pub struct FailoverSettings {
     pub lease_ms: u64,
     /// How far behind a replica may have been at its last contact, and still take over by itself.
     pub max_lag_ms: u64,
+    /// How long writes may wait for a hung disk before the primary gives up its lease.
+    pub stall_ms: u64,
     /// Whether this server only votes.
     pub witness: bool,
     pub user: Option<String>,
@@ -148,6 +150,7 @@ impl Default for FailoverSettings {
             voters: None,
             lease_ms: timing.lease_ms,
             max_lag_ms: 10_000,
+            stall_ms: 30_000,
             witness: false,
             user: None,
             password_file: None,
@@ -169,6 +172,7 @@ pub struct Plan {
     links: Vec<Option<nova_client::Options>>,
     timing: Timing,
     max_lag_ms: u64,
+    stall_ms: u64,
     path: PathBuf,
     /// What `VOTES` held, if it exists.
     stored: Option<Votes>,
@@ -273,6 +277,7 @@ pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Opt
         links,
         timing,
         max_lag_ms: settings.max_lag_ms,
+        stall_ms: settings.stall_ms,
         path,
         stored,
         follows: Vec::new(),
@@ -402,6 +407,9 @@ pub struct Voting {
     clock: Instant,
     /// Until when, by that clock in milliseconds, this primary holds a lease. 0 if it holds none.
     lease_until: AtomicU64,
+    /// Since when tests pretend that the disk hangs.
+    #[cfg(test)]
+    pub(super) hung_since: Mutex<Option<Instant>>,
 }
 
 impl Voting {
@@ -420,7 +428,27 @@ impl Voting {
             report: Mutex::new(report),
             clock: Instant::now(),
             lease_until: AtomicU64::new(0),
+            #[cfg(test)]
+            hung_since: Mutex::new(None),
         }
+    }
+
+    /// Returns for how long the disk has kept writes waiting.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests pretend that the disk hangs")
+    )]
+    fn disk_waited(&self, hub: &Hub) -> Duration {
+        let waited = hub.engine.disk_waited();
+        #[cfg(test)]
+        let waited = {
+            let hung = self
+                .hung_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            hung.map_or(waited, |since| waited.max(since.elapsed()))
+        };
+        waited
     }
 
     /// Returns the time by the voter's clock.
@@ -644,15 +672,11 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         .flatten();
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // For how long the disk has kept writes waiting, once that is too long.
+    let mut stalled = None;
     loop {
         let outputs = tokio::select! {
-            _ = ticks.tick() => {
-                if !witness {
-                    let (history, may_stand) = history_of(&hub, plan, false);
-                    node.set_history(history, may_stand);
-                }
-                node.tick(now())
-            }
+            _ = ticks.tick() => on_tick(&hub, voting, &mut node, witness, &mut stalled, now()),
             Some(received) = inbox.recv() => {
                 heard[received.from] = Some(Instant::now());
                 node.receive(received.from, &received.envelope, received.message, now())
@@ -669,12 +693,50 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 Some(format!("can't store {VOTES_FILE_NAME}: {error:#}"));
             break;
         }
-        note(voting, &node, &heard, now());
+        note(voting, &node, &heard, stalled, now());
     }
     voting.lease_until.store(0, Ordering::Release);
     // Ends the connections to the others.
     drop(outboxes);
     links.shutdown().await;
+}
+
+/// Lets time pass for the voter. A server whose disk has kept writes waiting for `failover_stall_ms` doesn't stand, and
+/// a primary gives up its lease, since it still sends `BEAT` and nobody would take over otherwise.
+fn on_tick(
+    hub: &Hub,
+    voting: &Voting,
+    node: &mut Node,
+    witness: bool,
+    stalled: &mut Option<Duration>,
+    now: Millis,
+) -> Vec<Output> {
+    if witness {
+        return node.tick(now);
+    }
+    let plan = &voting.plan;
+    let waited = voting.disk_waited(hub);
+    let was_stalled = stalled.is_some();
+    *stalled = (waited >= Duration::from_millis(plan.stall_ms)).then_some(waited);
+    let (history, may_stand) = history_of(hub, plan, false);
+    node.set_history(history, may_stand && stalled.is_none());
+    let mut out = Vec::new();
+    if stalled.is_some() {
+        if !was_stalled {
+            warn!(
+                waited_ms = waited.as_millis(),
+                "the disk keeps writes waiting, so this server doesn't stand for primary, and gives up its lease if it \
+                 has one"
+            );
+        }
+        if node.is_primary() {
+            out = node.release(now);
+        }
+    } else if was_stalled {
+        info!("the disk answers again");
+    }
+    out.extend(node.tick(now));
+    out
 }
 
 /// Starts the voter with what this server has and what it stored.
@@ -880,7 +942,13 @@ async fn follow_elected(
 }
 
 /// Notes where failover stands.
-fn note(voting: &Voting, node: &Node, heard: &[Option<Instant>], now: Millis) {
+fn note(
+    voting: &Voting,
+    node: &Node,
+    heard: &[Option<Instant>],
+    stalled: Option<Duration>,
+    now: Millis,
+) {
     let plan = &voting.plan;
     let lease = Duration::from_millis(plan.timing.lease_ms);
     let reachable = heard
@@ -901,6 +969,13 @@ fn note(voting: &Voting, node: &Node, heard: &[Option<Instant>], now: Millis) {
         .as_deref()
         .is_some_and(|failing| failing.starts_with("can't store"))
     {
+        return;
+    }
+    if let Some(waited) = stalled {
+        report.failing = Some(format!(
+            "the disk has kept writes waiting for {} ms, so this server doesn't take writes or stand for primary",
+            waited.as_millis()
+        ));
         return;
     }
     report.failing = (reachable < majority).then(|| {

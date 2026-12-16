@@ -362,7 +362,7 @@ It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 c
 
 ## Changes while building it
 
-Steps 1 and 2 of the rollout are built, and step 3 without `REPLICA PROMOTE` through the voters:
+Steps 1 and 2 of the rollout are built, step 3 without `REPLICA PROMOTE` through the voters, and the hung disk of step 4:
 `crates/replication/src/failover` holds the votes and leases without a network, and a simulation checks them, and the
 server votes with them in `failover = "observe"` or `"on"`. These came up, and the code follows them:
 
@@ -381,6 +381,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | A write that waited while the lease ended is refused with `NOT_PRIMARY`, and one that arrives without a lease with `NO_MAJORITY` | Both get **`NO_MAJORITY`**, whose message says that the write may have been stored. The voter task publishes the end of the lease in an atomic number, so a write reads it without a lock, once when it arrives and once before its answer. Without `failover = "on"`, nothing is read |
 | The other replicas follow the new primary as in RFC 0021 | RFC 0021 doesn't have that yet, so failover does it: a replica that learns of a new primary from the voters stores its address in `REPLICATION` and follows it, with the settings for a primary (`primary_user`, `primary_password_file`, `primary_tls`). With `on`, these have to fit every voter, which the server checks at its start |
 | The old primary learns of the new term from the first voter that it reaches | It stops confirming writes at once, and once the voters name the new primary, it becomes `replaced` with its address, as after a planned promotion. The file `replaced-<term>-<time>.changes` isn't built yet: what it had confirmed after the new term began stays in its log |
+| `BEAT` comes from the thread that confirms writes, and stops after `failover_stall_ms` | The engine notes, in an atomic number, since when the oldest store or synchronization of its log that hasn't ended began, in every durability mode. The voter task reads it on every tick, without a lock. Once it reaches `failover_stall_ms`, the primary **gives up its lease** with `RELEASE`, as for a planned promotion, so the replicas needn't wait for it to end, and stops standing. `BEAT` keeps going, since the other voters still need to know whom it reaches. A full disk refuses writes at once, so it doesn't count |
 | `VOTE <lowest> <highest>` | `VOTE <lowest> <highest> <place>`: the sender's **place in the list**, counted from 1. Each voter sends its messages over the connection that it opened, and only reads on the ones that others opened, so the receiver needs to know who sends |
 | How a voter knows which entry of `voters` is its own | The entry whose port it listens on, at an address of this machine. With `0.0.0.0`, an address counts if the machine can bind it |
 | The witness sends `LEASE` and `VOTED` | It sends `BEAT` too, with no history, so that every voter knows which others it can reach, for `nova_failover_voters_reachable` |

@@ -644,6 +644,7 @@ fn voter_settings_in(
             voters.iter().map(ToString::to_string).collect(),
         )),
         lease_ms: 1_000,
+        stall_ms: 1_000,
         listen: vec![own.to_string()],
         ..super::FailoverSettings::default()
     };
@@ -976,4 +977,55 @@ async fn the_other_replica_follows_the_new_primary() {
     let _ = addresses;
     first.stop().await;
     second.stop().await;
+}
+
+/// A primary whose disk hangs still sends `BEAT`, so it gives up its lease once writes have waited for
+/// `failover_stall_ms`, and a replica takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+
+    let voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
+    *voting.hung_since.lock().unwrap() = Some(Instant::now());
+    let hung = Instant::now();
+    wait_until("the replica becomes the primary", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released.
+    assert!(
+        hung.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        hung.elapsed()
+    );
+    wait_for_write(replica.address, "cpu", 2).await;
+    let failing = failover_of(&primary).failing.unwrap_or_default();
+    assert!(
+        failing.contains("the disk has kept writes waiting"),
+        "{failing}"
+    );
+    // The old primary refuses writes, and steps aside once it learns of the new primary.
+    wait_until("the old primary steps aside", || {
+        primary.hub.as_ref().unwrap().role() == Role::Replaced
+    })
+    .await;
+    let answer = try_write(primary.address, "cpu", 3).await;
+    assert!(answer.starts_with("ERR REPLACED "), "{answer}");
+    assert!(answer.contains(&addresses[1].to_string()), "{answer}");
+    // A disk that answers again doesn't make it stand: it isn't a replica.
+    *voting.hung_since.lock().unwrap() = None;
+    write(replica.address, "cpu", 3..=4).await;
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
 }

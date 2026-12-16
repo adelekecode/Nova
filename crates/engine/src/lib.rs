@@ -66,7 +66,7 @@ use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
-use durability::Unsynced;
+use durability::{Busy, Unsynced};
 pub use durability::{Durability, UnknownDurability};
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
@@ -158,6 +158,7 @@ struct Shared {
     /// wait for that.
     files: Mutex<Files>,
     unsynced: Mutex<Unsynced>,
+    busy: Busy,
     directory: PathBuf,
     signals: Arc<Signals>,
     rollup_signals: RollupSignals,
@@ -861,6 +862,7 @@ impl Engine {
             log: Mutex::new(active),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
+            busy: Busy::default(),
             directory: directory.to_owned(),
             signals,
             rollup_signals: RollupSignals::default(),
@@ -1684,6 +1686,13 @@ impl Engine {
         self.shared.max_unsynced
     }
 
+    /// Returns for how long the log's disk has kept a write or a synchronization waiting, or zero if nothing waits.
+    /// A disk that is full refuses writes at once, so it doesn't count. This never waits for the disk.
+    #[must_use]
+    pub fn disk_waited(&self) -> Duration {
+        self.shared.busy.waited()
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
@@ -2010,7 +2019,9 @@ impl Shared {
                 log.wal.append_frames(frames)
             }
         };
+        let waiting = self.busy.wait();
         let result = append();
+        drop(waiting);
         let metrics = &self.metrics;
         if let Err(error) = &result {
             // Rolling the frames back may have failed in a way that affects earlier ones.
