@@ -13,6 +13,9 @@ use tracing::{info, warn};
 use super::{Hub, replica, save};
 use crate::commands::Refusal;
 
+/// The directory, in the data directory, with the changes that only an old primary had, one file for each time.
+pub const REPLACED_DIRECTORY: &str = "replaced";
+
 impl Hub {
     /// Follows the primary at `address`, for `REPLICA OF`. Returns what the answer says.
     ///

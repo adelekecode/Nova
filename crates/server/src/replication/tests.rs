@@ -294,6 +294,12 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
             .join(super::copy::INCOMING_NAME)
             .exists()
     );
+    // What a voter stored, and changes that only an old primary had, outlive the data.
+    let kept = ["VOTES", "FAILOVER_OFF", "replaced/1-x.changes"];
+    std::fs::create_dir(replica_directory.path().join("replaced")).unwrap();
+    for name in kept {
+        std::fs::write(replica_directory.path().join(name), name).unwrap();
+    }
 
     // At its next start, the copy takes the place of its data, and it follows from where the copy ends.
     let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
@@ -309,6 +315,12 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
             .join(super::copy::COPIED_NAME)
             .exists()
     );
+    for name in kept {
+        assert_eq!(
+            std::fs::read_to_string(replica_directory.path().join(name)).unwrap(),
+            name
+        );
+    }
     wait_until(
         "the replica has the points of the copy and after it",
         || replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7],
