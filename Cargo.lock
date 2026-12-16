@@ -812,9 +812,11 @@ dependencies = [
 name = "nova-protocol"
 version = "0.1.0"
 dependencies = [
+ "itoa",
  "nova-query",
  "nova-types",
  "proptest",
+ "ryu",
  "thiserror",
 ]
 
@@ -1181,6 +1183,12 @@ dependencies = [
  "utf8parse",
  "windows-sys 0.60.2",
 ]
+
+[[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "same-file"
