@@ -1035,8 +1035,10 @@ dependencies = [
 name = "nova-protocol"
 version = "0.1.0"
 dependencies = [
+ "itoa",
  "nova-query",
  "nova-types",
+ "ryu",
  "thiserror",
 ]
 

@@ -421,6 +421,11 @@ impl Queries {
 
     /// Waits for a turn to run a query. The turns are never closed, so a permit is always given.
     async fn wait_for_turn(&self) -> Result<Permit, Refusal> {
+        // A free turn is taken without a clock or a timer. When others wait, none is free.
+        if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
+            self.monitor.metrics.query_wait.record(Duration::ZERO);
+            return Ok(Some(permit));
+        }
         let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
         let permit = timeout(self.limits.timeout, waiting).await;
