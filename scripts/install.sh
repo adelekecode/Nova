@@ -89,7 +89,7 @@ fi
 install -d -m 0700 -o nova -g nova /var/lib/nova
 
 # As the service would, with its user and environment, so that a mistake doesn't stop a Nova that runs.
-if ! (cd / && runuser -u nova -- env -i PATH=/usr/bin:/bin MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=1048576 \
+if ! (cd / && runuser -u nova -- env -i PATH=/usr/bin:/bin \
     "$bin/nova-server" --no-banner --config "$config" check-config); then
     fail "the settings in $config are not valid, so Nova wasn't restarted"
 fi

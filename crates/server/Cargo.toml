@@ -41,6 +41,11 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# jemalloc, built from source, as Redis builds it on Linux. Other systems keep their own allocator.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-ctl.workspace = true
+tikv-jemallocator.workspace = true
+
 [dev-dependencies]
 crc32fast.workspace = true
 nova-storage.workspace = true

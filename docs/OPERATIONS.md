@@ -40,7 +40,7 @@ target/release/nova-cli`. It does this, and waits until Nova answers:
 changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
 
 The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
-without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
+without any privileges. If it stops because of a crash or
 a kill, systemd starts it again after 5 seconds, and Nova [recovers by itself](#durability). If a start fails, such as
 on a disk that doesn't answer for a while, systemd tries again every 5 seconds and never gives up, so Nova runs again
 once the cause is gone. A mistake in the settings is retried too, and `journalctl` shows it. A stop with `systemctl
@@ -849,15 +849,26 @@ metric `nova_memory_level` has the level.
 On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
 systems, it stays at level 0 and keeps the limits from the start.
 
-On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
-Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
-Nova running out of memory and not. For the same reason, blocks from 1 MiB on get pages of their own, which go back
-to the system as soon as Nova frees them. glibc would otherwise raise that limit to up to 32 MiB and keep those blocks.
+On Linux, the server keeps its memory with jemalloc, which is built into it. Each thread takes small blocks from a
+cache of its own, and threads spread over four arenas, so writes from many connections rarely wait for each other.
+A thread of jemalloc gives pages that Nova freed back to the system after about a second, also while no requests come.
+jemalloc would otherwise keep them for 10 seconds, in four arenas for each processor, and with 1 GiB that memory was
+enough for the kernel to stop Nova. On other systems, the server uses the system's allocator. The log says at start which one keeps the memory, and
+`/status` shows it as `memory_allocator`, with what jemalloc keeps as `memory_allocator_bytes`:
 
-glibc only reads its variables when a program starts, so Nova starts itself again once, as the same process with the
-same arguments, with `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=1048576`. It leaves out a variable that is set
-already, and keeps that. The container image sets both. The log says at start how glibc keeps memory, and `/status`
-shows it as `memory_heaps`.
+- allocated: in blocks that Nova uses now;
+- active: in pages that hold those blocks, which is more by the free room between them;
+- resident: in pages from the system, with freed pages that weren't given back yet.
+
+The metrics `nova_allocator_allocated_bytes`, `nova_allocator_active_bytes`, `nova_allocator_resident_bytes` and
+`nova_allocator_retained_bytes` say the same. Active well above allocated means memory is split into small free
+pieces. Resident well above active means freed pages are still to go back.
+
+On arm64, the server is built for pages of 64 KiB, the largest that arm64 systems use, because jemalloc doesn't start
+on a system whose pages are larger than those it was built for. So the same program runs on systems with 4 KiB pages,
+such as most Ubuntu and Debian installations and Amazon's Graviton machines, and on those with 64 KiB pages, such as
+the 64 KiB kernels of Red Hat Enterprise Linux. On a system with 4 KiB pages, jemalloc then takes and gives back memory in steps of 64 KiB, which can
+leave more memory resident than with 4 KiB pages.
 
 ### On a machine with 1 GiB
 
@@ -871,7 +882,7 @@ if a read of the last 10 minutes isn't answered.
 - It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
   once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
   most, half of the memory.
-- It keeps two heaps of memory for its threads.
+- It gives the pages that it freed back to the system, with a thread of jemalloc.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
 
@@ -895,7 +906,9 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 - `memory_level`: 0 while memory is plentiful, up to 3.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
-- `memory_heaps`: `2, set by Nova; blocks from 1048576 bytes on given back at once, set by Nova` on Linux with glibc.
+- `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
+  gives freed pages back` on Linux, and
+  `memory_allocator_bytes` with what it keeps.
 - `series` and `queries_running`, each with its limit.
 
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which

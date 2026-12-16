@@ -31,6 +31,8 @@ WRITERS = 4
 SERIES_PER_WRITER = 50
 # Times of points start here, one second apart for each batch.
 START = 1_700_000_000_000
+# How many batches are read back at once after the test, fewer than the points that one answer may have.
+PART = 200_000
 # Reads of the last 10 minutes always have to be answered. Reads of all points may be too large while memory is short.
 RECENT_SECONDS = 600
 ALLOWED_FOR_ALL_POINTS = ("POINTS", "SERIES", "MEMORY_LIMIT", "RESULT_LIMIT", "SCAN_LIMIT")
@@ -272,12 +274,15 @@ def check(program, data, load):
         client = connect(time.monotonic() + 60)
         for writer, batches in load.confirmed.items():
             for item in range(SERIES_PER_WRITER):
-                answer = client.send(f"RANGE {series(writer, item)} 0 {START + 10**10}")
-                if not answer.startswith("POINTS"):
-                    sys.exit(f"Nova didn't answer a RANGE after the test: {answer}")
+                # In parts, since a fast machine writes more points than one answer may have.
                 stored = set()
-                if answer.split(" ", 2)[1] != "0":
-                    stored = {int(point.split()[0]) for point in answer.split(" ", 2)[2].split(";")}
+                for first in range(0, max(batches, default=0) + 1, PART):
+                    start, end = START + first * 1000, START + (first + PART) * 1000 - 1
+                    answer = client.send(f"RANGE {series(writer, item)} {start} {end}")
+                    if not answer.startswith("POINTS"):
+                        sys.exit(f"Nova didn't answer a RANGE after the test: {answer}")
+                    if answer.split(" ", 2)[1] != "0":
+                        stored |= {int(point.split()[0]) for point in answer.split(" ", 2)[2].split(";")}
                 lost = [batch for batch in batches if START + batch * 1000 not in stored]
                 if lost:
                     print(f"  {series(writer, item)}: {len(lost)} confirmed points are missing, first {lost[:5]}")
