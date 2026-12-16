@@ -96,7 +96,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn jemalloc_keeps_the_memory_on_linux() {
-        use tikv_jemalloc_ctl::{arenas, config};
+        use tikv_jemalloc_ctl::{config, opt};
 
         // A build without .cargo/config.toml, or with other settings there, would keep much more memory.
         let settings = config::malloc_conf::read().unwrap();
@@ -107,7 +107,8 @@ mod tests {
         for setting in super::SETTINGS.split(',') {
             assert!(given.contains(&setting), "{setting} isn't in {settings:?}");
         }
-        assert_eq!(arenas::narenas::read().unwrap(), 4);
+        // jemalloc adds an arena of its own for very large blocks, which arenas.narenas would count too.
+        assert_eq!(opt::narenas::read().unwrap(), 4);
         assert!(describe().starts_with("jemalloc 5."), "{}", describe());
         assert!(describe().contains("a thread of its own"), "{}", describe());
         let kept: Vec<u8> = vec![1; 1 << 20];
