@@ -189,6 +189,8 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
+  without first making a reply for each point. The answers are the same, byte for byte.
 - **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with
   two heaps. It has four arenas and gives freed pages back after about a second. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
   again to set `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_`. `/status` shows `memory_allocator` instead of
