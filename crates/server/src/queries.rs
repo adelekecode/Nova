@@ -160,7 +160,7 @@ impl Measured for Reply {
         mem::size_of::<Self>()
             + match self {
                 Self::Simple(text_) | Self::Error(text_) | Self::Bulk(text_) => text(text_.len()),
-                Self::Bytes(bytes) => text(bytes.len()),
+                Self::Bytes(bytes) | Self::Written(bytes) => text(bytes.len()),
                 Self::Integer(_) | Self::Double(_) | Self::Null => 32,
                 Self::Array(items) => 24 + items.iter().map(Self::answer_bytes).sum::<usize>(),
                 Self::Map(entries) => {

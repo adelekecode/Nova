@@ -199,6 +199,8 @@ pub enum Reply {
     Array(Vec<Reply>),
     /// Names with values. Version 2 has no maps, so it gets an array of both in turns.
     Map(Vec<(Reply, Reply)>),
+    /// A reply that a [`Writer`] wrote, in the version that it is sent in.
+    Written(Vec<u8>),
 }
 
 impl Reply {
@@ -237,7 +239,71 @@ impl Reply {
                     value.write(version, output);
                 }
             }
+            (Self::Written(bytes), _) => output.extend_from_slice(bytes),
         }
+    }
+}
+
+/// Writes a reply part by part, as [`Reply::write`] would write it, without a [`Reply`] for each part. Long answers
+/// take much less work and memory so.
+pub struct Writer {
+    output: Vec<u8>,
+    version: Version,
+}
+
+impl Writer {
+    /// Starts a reply of about `capacity` bytes.
+    #[must_use]
+    pub fn new(version: Version, capacity: usize) -> Self {
+        Self {
+            output: Vec::with_capacity(capacity),
+            version,
+        }
+    }
+
+    /// The version that the reply is written in.
+    #[must_use]
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Starts an array of `items`, which are written next.
+    pub fn array(&mut self, items: usize) {
+        push_number(&mut self.output, b'*', items);
+    }
+
+    /// Starts a map of `entries`, whose names and values are written next, in turns.
+    pub fn map(&mut self, entries: usize) {
+        match self.version {
+            Version::Two => push_number(&mut self.output, b'*', entries * 2),
+            Version::Three => push_number(&mut self.output, b'%', entries),
+        }
+    }
+
+    /// Writes any text, as [`Reply::Bulk`].
+    pub fn bulk(&mut self, text: &str) {
+        push_bytes(&mut self.output, text.as_bytes());
+    }
+
+    /// Writes a whole number, as [`Reply::Integer`].
+    pub fn integer(&mut self, number: i64) {
+        push_number(&mut self.output, b':', number);
+    }
+
+    /// Writes a value, as [`Reply::Double`].
+    pub fn double(&mut self, value: f64) {
+        Reply::Double(value).write(self.version, &mut self.output);
+    }
+
+    /// Writes a reply that was made as a whole.
+    pub fn reply(&mut self, reply: &Reply) {
+        reply.write(self.version, &mut self.output);
+    }
+
+    /// Returns the written reply.
+    #[must_use]
+    pub fn finish(self) -> Reply {
+        Reply::Written(self.output)
     }
 }
 
