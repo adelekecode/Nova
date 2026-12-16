@@ -358,6 +358,11 @@ fn scan(
                 report.marks.push((offset, mark));
                 (len, None)
             }
+            // A repaired log can lack writes, so it can't say where it is in the stream. Replicas then get a copy.
+            Frame::Position { len, .. } => {
+                report.damage.extend(damage.take());
+                (len, None)
+            }
             Frame::Unknown { len } => {
                 report.damage.extend(damage.take());
                 report.unknown.push(offset..offset + len as u64);
