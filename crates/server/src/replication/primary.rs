@@ -81,7 +81,7 @@ pub async fn serve_replica(
                     clock_ms,
                     position: Position::new(cursor.position),
                     last_limit_change: Position::new(hub.engine.last_limit_change()),
-                    default_limit_ms: 0,
+                    default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
                 });
                 send(&mut writer, &state).await?;
             }
