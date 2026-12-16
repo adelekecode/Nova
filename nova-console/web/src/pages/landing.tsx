@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Benchmarks } from "../landing/benchmarks.tsx";
 import { Finale, Story, useStory } from "../landing/story.tsx";
-import { API_URL, type Limits } from "../lib/api.ts";
+import type { Limits } from "../lib/api.ts";
 import { bytes, count } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
@@ -16,6 +16,9 @@ const USES = [
   ["How many tokens did each model use?", `llm.tokens_total{model="small"}`, "AI usage"],
   ["How did gold move during the last hour?", `price{symbol="XAU"}`, "Prices and markets"],
 ] as const;
+
+/** The examples here are about Nova itself, so they name a Nova on your own computer, never the console. */
+const NOVA_URL = "http://localhost:7424";
 
 const START = `git clone ${REPOSITORY}.git\ncd Nova\ncargo run --release -p nova-server`;
 
@@ -53,8 +56,8 @@ export function Landing() {
               </p>
             </div>
             <div className="mt-12 grid items-start gap-x-6 gap-y-10 lg:grid-cols-2">
-              <Request title="The kitchen sends its temperature" answer={`{"written": 1}`} note="Once you have this answer, the reading is on disk."><Snippets snippets={writeSnippets(API_URL, "nova_your_key")} /></Request>
-              <Request title="You ask for the average of each room" answer={`{\n  "took_us": 212,\n  "series": [{\n    "labels": [["room", "kitchen"]],\n    "points": [[1797246300000, 21.5]],\n    …\n  }],\n  …\n}`} note="With the points of each room, and how long it took."><Snippets snippets={querySnippets(API_URL, "nova_your_key")} /></Request>
+              <Request title="The kitchen sends its temperature" answer={`{"written": 1}`} note="Once you have this answer, the reading is on disk."><Snippets snippets={writeSnippets(NOVA_URL, "nova_your_key")} /></Request>
+              <Request title="You ask for the average of each room" answer={`{\n  "took_us": 212,\n  "series": [{\n    "labels": [["room", "kitchen"]],\n    "points": [[1797246300000, 21.5]],\n    …\n  }],\n  …\n}`} note="With the points of each room, and how long it took."><Snippets snippets={querySnippets(NOVA_URL, "nova_your_key")} /></Request>
             </div>
             <LinkButton to="/docs" look="quiet" className="mt-10">Read the docs<Icon name="arrow" size={16} /></LinkButton>
           </div>
