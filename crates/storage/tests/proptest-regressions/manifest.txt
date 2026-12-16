@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc da0b6a44dc67495669055425a3afcc84a74f889a601a6b87388623625a7e6c1a # shrinks to steps = [Commit(2, 0), Rollup(0), Commit(1, 0), Round(Index(1226875), 2), Merge(Index(15879987505516042961), Index(8769154847523340927), false)]
