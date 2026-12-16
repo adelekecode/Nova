@@ -56,7 +56,9 @@ pub fn read_changes(
             return Ok(offset);
         }
         let (len, change) = match parse(format, window, offset, false) {
-            Frame::Complete { len, .. } => (len, Some(Change::Write(&window[HEADER_BYTES..len]))),
+            Frame::Complete { len, .. } | Frame::Command { len, .. } => {
+                (len, Some(Change::Write(&window[HEADER_BYTES..len])))
+            }
             Frame::Position { len, position } => (len, Some(Change::Position(position))),
             Frame::Mark { len, .. } => (len, None),
             Frame::Unfinished => return Ok(offset),
@@ -204,6 +206,107 @@ mod tests {
             crate::repair(&path, crate::LogEnd::Open, crate::RepairOptions::default()).unwrap();
         assert_eq!(repaired.report.writes, 2);
         assert_eq!(timestamps(&path), [1, 2]);
+    }
+
+    #[test]
+    fn commands_are_changes_that_replay_skips_and_the_last_one_is_found() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log.wal");
+        let mut wal = Wal::create_at(&path, Some(&position())).unwrap();
+        assert_eq!(Wal::last_command(&path).unwrap(), None);
+        let command = WalFrame::with_command(b"delete cpu").unwrap();
+        assert_eq!(command.command(), Some(&b"delete cpu"[..]));
+        assert_eq!(write(1).command(), None);
+        assert_eq!(WalFrame::from_payload(command.payload()).unwrap(), command);
+        wal.append_frames(&[write(1), command.clone()]).unwrap();
+        wal.flush().unwrap();
+        // A mark after it doesn't count, and neither does an unfinished frame.
+        wal.mark().unwrap();
+        assert_eq!(
+            Wal::last_command(&path).unwrap(),
+            Some(b"delete cpu".to_vec())
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&write(9).0[..10]);
+        let unfinished = directory.path().join("unfinished.wal");
+        std::fs::write(&unfinished, &bytes).unwrap();
+        assert_eq!(
+            Wal::last_command(&unfinished).unwrap(),
+            Some(b"delete cpu".to_vec())
+        );
+
+        let mut changes = Vec::new();
+        read_changes(&path, 0, wal.bytes(), |_, change| {
+            changes.push(format!("{change:?}"));
+            true
+        })
+        .unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[2],
+            format!("{:?}", Change::Write(command.payload()))
+        );
+        // Only the points come back at a start: the engine carried the command out already.
+        let replayed = Wal::replay(&path).unwrap();
+        assert_eq!(replayed.len(), 1);
+
+        // A write after it means that the command is not the last change.
+        wal.append_frames([&write(2)]).unwrap();
+        assert_eq!(Wal::last_command(&path).unwrap(), None);
+        drop(wal);
+        // A repaired log has no commands: their effects are elsewhere.
+        let repaired =
+            crate::repair(&path, crate::LogEnd::Open, crate::RepairOptions::default()).unwrap();
+        assert_eq!(repaired.report.writes, 2);
+        // A plain log has none.
+        let plain = directory.path().join("plain.wal");
+        std::fs::write(&plain, write(1).0).unwrap();
+        assert_eq!(Wal::last_command(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn a_command_has_to_be_valid() {
+        assert!(WalFrame::with_command(&[]).is_err());
+        assert!(WalFrame::with_command(&vec![1; crate::MAX_PAYLOAD_BYTES as usize]).is_err());
+        let payload = crate::payload::encode_command(b"x");
+        // Only a newer version knows another one, and 0 is never written.
+        for (version, is_newer) in [(2, true), (0, false)] {
+            let mut changed = payload.clone();
+            changed[2] = version;
+            let error = WalFrame::from_payload(&changed).unwrap_err();
+            assert_eq!(
+                matches!(error, crate::WalError::UnsupportedRecord),
+                is_newer
+            );
+        }
+        assert!(WalFrame::from_payload(&payload[..3]).is_err());
+        assert!(WalFrame::from_payload(&payload[..2]).is_err());
+        // It isn't a batch of points, and a plain log never has it.
+        assert!(crate::payload::decode(&payload).is_err());
+        assert!(crate::payload::decode_plain(&payload, false).is_err());
+        assert!(!crate::payload::is_newer(&payload));
+
+        // In a log, an unknown version stops readers without damage, and version 0 is damage.
+        let directory = tempdir().unwrap();
+        for (version, is_newer) in [(2, true), (0, false)] {
+            let path = directory.path().join(format!("{version}.wal"));
+            let salt = 0x1234_5678;
+            let mut changed = payload.clone();
+            changed[2] = version;
+            let mut bytes = crate::format::encode_start(salt);
+            let len = u32::try_from(changed.len()).unwrap();
+            bytes.extend_from_slice(
+                &crate::format::Format::Salted(salt).header(len, crc32fast::hash(&changed)),
+            );
+            bytes.extend_from_slice(&changed);
+            std::fs::write(&path, bytes).unwrap();
+            let error = Wal::last_command(&path).unwrap_err();
+            assert_eq!(
+                matches!(error, crate::WalError::UnsupportedRecord),
+                is_newer
+            );
+            assert_eq!(error.is_damage(), !is_newer);
+        }
     }
 
     /// A salted log whose first frame is a position with another version byte, and `extra` bytes after it.
