@@ -63,7 +63,10 @@ pub fn describe() -> String {
     let full = version::read().unwrap_or("of an unknown version");
     // Such as 5.4.0-0-g…, of which the first part is enough.
     let release = full.split('-').next().unwrap_or(full);
-    let arenas = arenas::narenas::read().map_or_else(|_| "?".to_owned(), ToString::to_string);
+    let arenas = match arenas::narenas::read() {
+        Ok(count) => count.to_string(),
+        Err(_) => "?".to_owned(),
+    };
     let returns = if background_thread::read().unwrap_or(false) {
         "a thread of its own gives freed pages back"
     } else {
