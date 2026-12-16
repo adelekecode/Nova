@@ -272,21 +272,22 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             if !engine.has_series(series) {
                 return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
             }
-            let point = engine
-                .latest(series, limits, cancellation)
-                .map_err(refuse)?;
-            return Ok(Wanted::Newest.answer(point.into_iter().collect(), &[]));
+            let read = engine.latest(series, limits, cancellation);
+            let read = read.map_err(refuse)?;
+            runner.count_scanned(read.points_scanned);
+            runner.check_incomplete(&read.incomplete)?;
+            return Ok(Wanted::Newest.answer(read.latest.into_iter().collect(), &[]));
         }
         Read::Many(search, Wanted::Newest) => {
-            let found = engine.latest_matching(&search.filters, limits, cancellation);
-            let rows = found
-                .map_err(refuse)?
-                .into_iter()
-                .map(|Latest { series, point }| {
-                    let labels = show_labels(engine, &series, &search.labels, version);
-                    let points = Wanted::Newest.answer(point.into_iter().collect(), &[]);
-                    (Reply::Bulk(series.to_string()), labels, points)
-                });
+            let read = engine.latest_matching(&search.filters, limits, cancellation);
+            let read = read.map_err(refuse)?;
+            runner.count_scanned(read.points_scanned);
+            runner.check_incomplete(&read.incomplete)?;
+            let rows = read.latest.into_iter().map(|Latest { series, point }| {
+                let labels = show_labels(engine, &series, &search.labels, version);
+                let points = Wanted::Newest.answer(point.into_iter().collect(), &[]);
+                (Reply::Bulk(series.to_string()), labels, points)
+            });
             return Ok(Wanted::Newest.table(rows, version));
         }
         Read::One(..) | Read::Many(..) => {}
@@ -488,18 +489,55 @@ fn show_labels(
 mod tests {
     use std::sync::Arc;
 
+    use nova_engine::PreparedWrite;
     use nova_protocol::{
         parse_result,
         resp::{Reply, Version},
         timeseries,
     };
     use nova_query::Limits;
+    use nova_types::{Point, SeriesKey};
 
     use super::{Prepared, read};
-    use crate::queries::{
-        Answer, Queries,
-        tests::{command, with_damaged_block},
+    use crate::{
+        Monitor,
+        queries::{
+            Answer, IncompleteAnswers, Queries,
+            tests::{command, with_damaged_block},
+        },
     };
+
+    /// The newest block of a series is damaged, and a later point was written within its time, so only a query can
+    /// tell which point is the newest, and it can't read them all. A server that doesn't give such answers refuses
+    /// it, and both count it, as they did when `TS.GET` always asked a query.
+    #[tokio::test]
+    async fn the_newest_point_says_when_it_is_missing() {
+        let (_directory, engine) = with_damaged_block(1).await;
+        let cpu: SeriesKey = "cpu".parse().unwrap();
+        let later = PreparedWrite::batch([(cpu, Point::new(150, 2.0))]).unwrap();
+        engine.commit(vec![later]).unwrap();
+        let monitor: Arc<Monitor> = Arc::default();
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::clone(&monitor));
+        let get = || {
+            let command = timeseries::parse("TS.GET", &["cpu"]).unwrap();
+            let Ok(Prepared::Read(command)) = Prepared::new(command) else {
+                unreachable!()
+            };
+            command
+        };
+        // The points from 100 to 199 can't be read, of which one may be newer.
+        let answer = read(get(), &queries, Version::Two).await.unwrap().answer;
+        let expected = Reply::Array(vec![Reply::Integer(150), Reply::Double(2.0)]);
+        assert_eq!(answer, expected);
+        let metrics = &monitor.metrics;
+        assert_eq!(metrics.incomplete_answers.get(), 1);
+        assert!(metrics.query_points_scanned.get() > 0);
+
+        let refusing = queries.with_incomplete_answers(IncompleteAnswers::Refuse);
+        let refusal = read(get(), &refusing, Version::Two).await.err().unwrap();
+        assert_eq!(refusal.code, "INCOMPLETE");
+        assert_eq!(metrics.incomplete_answers.get(), 2);
+    }
 
     #[tokio::test]
     async fn buckets_with_missing_points_are_left_out() {
