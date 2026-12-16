@@ -47,7 +47,7 @@ One program that sends one point at a time is slow, because it waits for the dis
 
 #### If you can lose the last second
 
-With `durability` set to `unsafe`, Nova answers before a write is on disk. If the power fails, about the last second of points can be lost. In return, nobody waits for the disk:
+With `durability` set to `fast`, the default, Nova answers before a write is on disk. If the power fails, about the last second of points can be lost. In return, nobody waits for the disk:
 
 | Programs | Points in a request | Points per second | Typical wait | 99 of 100 wait at most |
 | ---: | ---: | ---: | ---: | ---: |
@@ -105,4 +105,4 @@ You need the source and Rust, as in [Install and start](run). This starts a serv
 cargo run --release -p nova-bench -- --durability group --clients 1,16,64 --batch-sizes 1,37 --seconds 5
 ```
 
-Use `unsafe` in place of `group` for the fast mode. Every result with its details is in [the repository](https://github.com/adelekecode/Nova/blob/main/benchmarks/README.md), and we would like to see yours.
+Use `fast` in place of `group` for the fast mode. Every result with its details is in [the repository](https://github.com/adelekecode/Nova/blob/main/benchmarks/README.md), and we would like to see yours.
