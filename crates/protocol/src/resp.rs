@@ -338,7 +338,7 @@ fn push_double(output: &mut Vec<u8>, kind: u8, value: f64) {
         output.extend_from_slice(b"nan");
     } else if value.is_infinite() {
         output.extend_from_slice(if value > 0.0 { b"inf" } else { b"-inf" });
-    } else {
+    } else if !push_short_decimal(output, value) {
         let mut buffer = ryu::Buffer::new();
         let written = buffer.format_finite(value);
         if significant_digits(written) < 16 {
@@ -351,6 +351,56 @@ fn push_double(output: &mut Vec<u8>, kind: u8, value: f64) {
         }
     }
     output.extend_from_slice(b"\r\n");
+}
+
+/// Adds a value that is a whole number of millionths or of a larger power of ten below one, with at most 15
+/// significant digits, such as `12.25` or `-0.003`, and returns whether it was one. Most measurements are.
+///
+/// The value is written as the decimal with the fewest places that reads back as the value. A decimal of at most 15
+/// digits is the only one of its length or shorter that reads back as its value, so it is also what Rust's `{}` and
+/// Ryū write.
+fn push_short_decimal(output: &mut Vec<u8>, value: f64) -> bool {
+    const POWERS: [(f64, u64); 7] = [
+        (1.0, 1),
+        (10.0, 10),
+        (100.0, 100),
+        (1e3, 1_000),
+        (1e4, 10_000),
+        (1e5, 100_000),
+        (1e6, 1_000_000),
+    ];
+    // Zero has a sign that this way of writing would lose.
+    if value == 0.0 {
+        return false;
+    }
+    let magnitude = value.abs();
+    for (places, &(power, whole_power)) in POWERS.iter().enumerate() {
+        let scaled = (magnitude * power).round();
+        if scaled >= 1e15 {
+            return false;
+        }
+        // Dividing a whole number below 2^53 by a power of ten up to 10^22 is rounded once, so this is the value
+        // that the decimal reads back as. Both are positive, so they are equal when their bits are.
+        if (scaled / power).to_bits() != magnitude.to_bits() {
+            continue;
+        }
+        // Whole and below 10^15, so this is exact.
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let digits = scaled as u64;
+        if value < 0.0 {
+            output.push(b'-');
+        }
+        let mut buffer = itoa::Buffer::new();
+        output.extend_from_slice(buffer.format(digits / whole_power).as_bytes());
+        if places > 0 {
+            output.push(b'.');
+            let fraction = buffer.format(digits % whole_power).as_bytes();
+            output.extend(std::iter::repeat_n(b'0', places - fraction.len()));
+            output.extend_from_slice(fraction);
+        }
+        return true;
+    }
+    false
 }
 
 /// Counts the digits of a written number from the first that isn't zero to the last that isn't.
@@ -614,6 +664,14 @@ mod tests {
             f64::MIN,
             9_007_199_254_740_993.0,
             123_456.789,
+            -0.05,
+            0.000_001,
+            0.000_000_1,
+            100.0,
+            999_999_999_999_999.0,
+            99_999_999_999_999.9,
+            9_999_999_999.999_99,
+            1_234_567.891,
         ];
         for value in values {
             assert_eq!(
@@ -636,10 +694,14 @@ mod tests {
             hundredths in any::<i32>(),
             // Values of 16 or 17 digits with few bits after the point, which are often halfway between two numbers.
             (whole, shift) in (1_u64 << 50..1 << 53, 1..12_i32),
+            // Decimals with up to 17 digits and 8 places, on both sides of what is written without Ryū.
+            (digits, places) in (-100_000_000_000_000_000_i64..100_000_000_000_000_000, 0..9_i32),
         ) {
             #[allow(clippy::cast_precision_loss)]
             let halfway = whole as f64 / 2_f64.powi(shift);
-            for value in [f64::from_bits(bits), f64::from(hundredths) / 100.0, halfway] {
+            #[allow(clippy::cast_precision_loss)]
+            let decimal = digits as f64 / 10_f64.powi(places);
+            for value in [f64::from_bits(bits), f64::from(hundredths) / 100.0, halfway, decimal] {
                 if value.is_finite() {
                     prop_assert_eq!(written(&Reply::Double(value), Version::Three), format!(",{value}\r\n"));
                 }
