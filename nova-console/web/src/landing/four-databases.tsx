@@ -1,14 +1,29 @@
+import { useState } from "react";
 import { bytes } from "../lib/format.ts";
 import { LinkButton } from "../ui/basics.tsx";
 import { Icon } from "../ui/icons.tsx";
 import { DATABASES, MEASURED, WRITES, setup } from "../benchmarks/results.ts";
 
-/** A preview of the page /benchmarks: the writes with nothing lost, and three figures. Both read the same results. */
+/** A preview of the page /benchmarks: the writes in both promises, and three figures. Both read the same results. */
 const whole = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
 const nova = setup("nova.after");
 const questdb = setup("questdb.after");
 const timescale = setup("timescaledb.after");
 const times = (other: { points_per_second: { median: number } }) => `${(nova.points_per_second.median / other.points_per_second.median).toFixed(1)}×`;
+
+const PROMISES = {
+  after: {
+    label: "Nothing lost",
+    title: "Points written per second, nothing lost",
+    note: "Every write on disk before it is confirmed. The median of three rounds, 8 clients.",
+  },
+  before: {
+    label: "Up to a second lost",
+    title: "Points written per second, up to a second lost",
+    note: "Writes reach the disk about once a second. The median of three rounds, 8 clients.",
+  },
+} as const;
+type Shown = keyof typeof PROMISES;
 
 const FIGURES = [
   [`${(nova.points_per_second.median / 1e6).toFixed(2)}M`, "points written per second by Nova with nothing lost, the most of the three that can promise it"],
@@ -17,8 +32,10 @@ const FIGURES = [
 ] as const;
 
 export function FourDatabases() {
-  const bars = [...WRITES.after].sort((a, b) => b.points_per_second.median - a.points_per_second.median);
-  const most = Math.max(...bars.map((bar) => bar.points_per_second.median));
+  const [promise, setPromise] = useState<Shown>("after");
+  const bars = [...WRITES[promise]].sort((a, b) => b.points_per_second.median - a.points_per_second.median);
+  const most = Math.max(...WRITES.before.map((bar) => bar.points_per_second.median));
+  const shown = PROMISES[promise];
   return (
     <section id="four-databases" aria-labelledby="four-databases-title" className="relative border-t border-line">
       <div className="mx-auto max-w-[1200px] px-5 py-20 sm:px-8 lg:px-12 lg:py-32">
@@ -34,8 +51,23 @@ export function FourDatabases() {
 
         <div className="mt-14 grid gap-x-16 gap-y-10 lg:mt-20 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
           <figure aria-labelledby="four-databases-chart" className="min-w-0 rounded-xl border border-line bg-surface p-5 sm:p-6">
-            <h3 id="four-databases-chart" className="title text-lg">Points written per second, nothing lost</h3>
-            <p className="mt-1 max-w-[46ch] text-sm text-muted">Every write on disk before it is confirmed. The median of three rounds, 8 clients.</p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <h3 id="four-databases-chart" className="title text-lg">{shown.title}</h3>
+              <div role="group" aria-label="Promise about a power failure" className="flex gap-1 rounded-lg bg-sunken p-1">
+                {(Object.keys(PROMISES) as Shown[]).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={promise === key}
+                    onClick={() => setPromise(key)}
+                    className={`rounded-md px-2.5 py-1 text-[13px] font-semibold ${promise === key ? "bg-surface text-ink" : "text-muted hover:text-ink"}`}
+                  >
+                    {PROMISES[key].label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="mt-1 max-w-[46ch] text-sm text-muted">{shown.note}</p>
             <ol className="mt-6 space-y-4">
               {bars.map((bar) => {
                 const isNova = bar.key === "nova";
@@ -49,6 +81,15 @@ export function FourDatabases() {
                   </li>
                 );
               })}
+              {promise === "after" && (
+                <li key="victoriametrics">
+                  <div className="flex items-baseline justify-between gap-3 text-sm">
+                    <span className="text-muted">{DATABASES.victoriametrics.name}</span>
+                    <span className="text-muted">No such setting</span>
+                  </div>
+                  <span className="mt-1.5 block h-3 rounded-r-[4px] border border-dashed border-line" />
+                </li>
+              )}
             </ol>
           </figure>
           <div className="flex flex-col">
