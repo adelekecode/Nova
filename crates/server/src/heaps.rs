@@ -60,15 +60,16 @@ pub const fn allocated() -> Option<Usage> {
 pub fn describe() -> String {
     use tikv_jemalloc_ctl::{arenas, background_thread, version};
 
-    let version = version::read().unwrap_or("of an unknown version");
-    let version = version.split('-').next().unwrap_or(version);
-    let arenas = arenas::narenas::read().map_or_else(|_| "?".to_owned(), |it| it.to_string());
+    let full = version::read().unwrap_or("of an unknown version");
+    // Such as 5.4.0-0-g…, of which the first part is enough.
+    let release = full.split('-').next().unwrap_or(full);
+    let arenas = arenas::narenas::read().map_or_else(|_| "?".to_owned(), ToString::to_string);
     let returns = if background_thread::read().unwrap_or(false) {
         "a thread of its own gives freed pages back"
     } else {
         "freed pages go back while it allocates"
     };
-    format!("jemalloc {version}, {arenas} arenas; {returns}")
+    format!("jemalloc {release}, {arenas} arenas; {returns}")
 }
 
 /// Says which allocator keeps Nova's memory.
