@@ -9,7 +9,7 @@ use std::{
 
 use nova_engine::{Engine, EngineOptions};
 use nova_replication::Role;
-use nova_types::SeriesKey;
+use nova_types::{Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -19,7 +19,7 @@ use tokio::{
     time::sleep,
 };
 
-use super::{Hub, ReplicationSettings, prepare};
+use super::{Hub, ReplicationSettings, fit::Fit, prepare};
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 struct Server {
@@ -587,6 +587,52 @@ async fn without_its_primary_a_replica_is_only_promoted_with_force() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_default_limit_differs_says_so_and_doesnt_stand() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    // A hundred years keeps the points of 1970 that the test writes.
+    let century = Retention::from_millis(100 * 365 * 24 * 60 * 60 * 1000);
+    let options = EngineOptions {
+        retention: Some(century),
+        ..EngineOptions::default()
+    };
+    let primary = Server::start_with(primary_directory.path(), &primary_settings(), options).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears from its primary", || {
+        hub.report().primary.unwrap().behind_changes == Some(0)
+    })
+    .await;
+    let unfit = "its default limit is forever, and the primary's is 36500d";
+    assert_eq!(hub.fit(), Fit::Unfit(unfit.to_owned()));
+    let report = hub.report();
+    let off = report.primary.as_ref().unwrap().clock_off_ms.unwrap();
+    assert!(off.abs() < 5_000, "{off}");
+    assert!(
+        report
+            .describe()
+            .contains(&("unfit_to_promote".to_owned(), unfit.to_owned()))
+    );
+    let shown = &ask(replica.address, &["REPLICA"]).await[0];
+    assert!(shown.contains(" clock_off_ms="), "{shown}");
+    assert!(shown.contains(" fits_primary=false"), "{shown}");
+    // The primary's own answer has neither, since it follows nobody.
+    let shown = &ask(primary.address, &["REPLICA"]).await[0];
+    assert!(!shown.contains("clock_off_ms"), "{shown}");
+
+    // A person may still promote it, and hears why that may delete points.
+    let answer = &ask(replica.address, &["REPLICA PROMOTE"]).await[0];
+    assert_eq!(
+        answer,
+        &format!("OK {unfit}. It deletes expired points by both once expiry_delay_ms is over")
+    );
+    assert_eq!(hub.role(), Role::Primary);
+    drop(hub);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_that_hands_over_refuses_writes_until_the_replica_gives_up() {
     let directory = data_directory();
     let primary = Server::start(directory.path(), &primary_settings()).await;
@@ -1042,9 +1088,16 @@ async fn replica_promote_goes_through_the_voters() {
     } = start_voters_in(super::FailoverMode::On, true).await;
     wait_for_write(primary.address, "cpu", 1).await;
     write(primary.address, "cpu", 2..=3).await;
+    // Until the replica has heard from its primary, a promotion says that the clocks weren't compared.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears from its primary", || {
+        hub.fit() == Fit::Fits
+    })
+    .await;
+    drop(hub);
     let asked = Instant::now();
     let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
-    assert_eq!(answers, ["OK"], "{:?}", asked.elapsed());
+    assert_eq!(answers, ["OK"], "{:?} {answers:?}", asked.elapsed());
     assert!(
         asked.elapsed() < Duration::from_secs(2),
         "{:?}",
@@ -1245,9 +1298,11 @@ async fn replica_of_sets_aside_what_only_an_old_primary_had() {
     write(primary.address, "cpu", 3..=5).await;
     primary.stop().await;
     let replica = Server::start(replica_directory.path(), &settings).await;
-    assert_eq!(
-        ask(replica.address, &["REPLICA PROMOTE FORCE"]).await,
-        ["OK"]
+    // It hasn't heard from a primary since it started, and says so.
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.starts_with("OK this server hasn't heard from a primary"),
+        "{answer}"
     );
     write(replica.address, "cpu", 10..=10).await;
     let primary = Server::start(primary_directory.path(), &primary_settings()).await;
