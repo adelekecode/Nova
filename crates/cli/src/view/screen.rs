@@ -13,9 +13,10 @@ use rustix::{
 };
 use tokio::{signal::ctrl_c, time::sleep};
 
+use crate::ending::{LEAVE_VIEW, view_shown};
+
 /// A second screen, without a cursor, where long lines are cut off.
 const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
-const LEAVE: &str = "\x1b[?7h\x1b[?25h\x1b[?1049l";
 /// Lets the terminal wait with showing a frame until it is complete.
 const BEGIN_FRAME: &str = "\x1b[?2026h\x1b[H";
 const END_FRAME: &str = "\x1b[J\x1b[?2026l";
@@ -99,6 +100,7 @@ pub struct Screen;
 impl Screen {
     pub fn open() -> io::Result<Self> {
         let screen = Self;
+        view_shown(true);
         show(ENTER)?;
         Ok(screen)
     }
@@ -115,7 +117,8 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = show(LEAVE);
+        let _ = show(LEAVE_VIEW);
+        view_shown(false);
     }
 }
 

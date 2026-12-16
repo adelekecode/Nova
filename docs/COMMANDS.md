@@ -713,7 +713,9 @@ Operations are those of [queries](#queries). Without `EVERY`, the period fits th
 two points even if there is a long time between them. Up to eight series are drawn, and fewer if the terminal has no
 room for them. All times are in UTC.
 
-Press Q or Ctrl-C to end a view. The terminal is then as it was before. If the server stops in the meantime, the view
+Press Q or Ctrl-C to end a view. The terminal is then as it was before. That is also so if the CLI is ended with
+`kill` or its terminal is closed, during a view, at the prompt or while it asks for a password. It then ends with
+status 143 or 129, 128 and the number of the signal, as a shell expects. If the server stops in the meantime, the view
 says so and goes on when it is back. A view ends if the server then has another password. `CHART` and `LATENCY` also work without a terminal, while `LIVE` and `TOP` need one.
 
 ### Lost connections
