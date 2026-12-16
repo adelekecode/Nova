@@ -850,9 +850,10 @@ On Linux without control groups or without pressure information, Nova goes by wh
 systems, it stays at level 0 and keeps the limits from the start.
 
 On Linux, the server keeps its memory with jemalloc, which is built into it. Each thread takes small blocks from a
-cache of its own, and threads spread over several arenas, so writes from many connections rarely wait for each other.
-A thread of jemalloc gives pages that Nova freed back to the system over the following seconds, also while no requests
-come. On other systems, the server uses the system's allocator. The log says at start which one keeps the memory, and
+cache of its own, and threads spread over four arenas, so writes from many connections rarely wait for each other.
+A thread of jemalloc gives pages that Nova freed back to the system after about a second, also while no requests come.
+jemalloc would otherwise keep them for 10 seconds, in four arenas for each processor, and with 1 GiB that memory was
+enough for the kernel to stop Nova. On other systems, the server uses the system's allocator. The log says at start which one keeps the memory, and
 `/status` shows it as `memory_allocator`, with what jemalloc keeps as `memory_allocator_bytes`:
 
 - allocated: in blocks that Nova uses now;
@@ -905,7 +906,8 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 - `memory_level`: 0 while memory is plentiful, up to 3.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
-- `memory_allocator`: `jemalloc 5.4.0, 16 arenas; a thread of its own gives freed pages back` on Linux, and
+- `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
+  gives freed pages back` on Linux, and
   `memory_allocator_bytes` with what it keeps.
 - `series` and `queries_running`, each with its limit.
 

@@ -190,7 +190,7 @@ Nova has not had a release yet.
 ### Changed
 
 - **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with
-  two heaps. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
+  two heaps. It has four arenas and gives freed pages back after about a second. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
   again to set `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_`. `/status` shows `memory_allocator` instead of
   `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
   same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every

@@ -1,11 +1,19 @@
 //! Which allocator keeps Nova's memory.
 //!
 //! On Linux, Nova uses jemalloc, which it builds with itself. Each thread takes small blocks from a cache of its own,
-//! and threads spread over several arenas, so they rarely wait for each other, however many connections write at once.
-//! A thread of jemalloc gives pages that were freed back to the system over the following seconds, also while no
-//! requests come. Large blocks start where their pages begin, which saves a page for each.
+//! and threads spread over four arenas, so they rarely wait for each other, however many connections write at once.
+//! A thread of jemalloc gives pages that were freed back to the system after about a second, also while no requests
+//! come. Large blocks start where their pages begin, which saves a page for each.
+//!
+//! jemalloc would keep freed pages for 10 seconds, in four arenas for each processor. Nova watches how much memory the
+//! system says it uses, and in 1 GiB next to another program, the pages kept that way were enough for the kernel to stop
+//! Nova. With four arenas and a second, Nova used less memory under pressure than with glibc, and no more processor
+//! time. The settings are given when jemalloc is built, in `.cargo/config.toml`.
 //!
 //! Other systems keep their own allocator.
+
+/// jemalloc's settings, as `.cargo/config.toml` gives them to its build.
+pub const SETTINGS: &str = "dirty_decay_ms:1000,narenas:4";
 
 /// The server's own allocator, which `main.rs` makes its global one. Other programs that use this library, such as
 /// the client, keep the system's. Its tests use the server's.
@@ -58,21 +66,18 @@ pub const fn allocated() -> Option<Usage> {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn describe() -> String {
-    use tikv_jemalloc_ctl::{arenas, background_thread, version};
+    use tikv_jemalloc_ctl::{background_thread, config, version};
 
     let full = version::read().unwrap_or("of an unknown version");
     // Such as 5.4.0-0-g…, of which the first part is enough.
     let release = full.split('-').next().unwrap_or(full);
-    let arenas = match arenas::narenas::read() {
-        Ok(count) => count.to_string(),
-        Err(_) => "?".to_owned(),
-    };
+    let settings = config::malloc_conf::read().unwrap_or("");
     let returns = if background_thread::read().unwrap_or(false) {
         "a thread of its own gives freed pages back"
     } else {
         "freed pages go back while it allocates"
     };
-    format!("jemalloc {release}, {arenas} arenas; {returns}")
+    format!("jemalloc {release} ({settings}); {returns}")
 }
 
 /// Says which allocator keeps Nova's memory.
@@ -89,6 +94,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn jemalloc_keeps_the_memory_on_linux() {
+        use tikv_jemalloc_ctl::{arenas, config};
+
+        // A build without .cargo/config.toml, or with other settings there, would keep much more memory.
+        let settings = config::malloc_conf::read().unwrap();
+        assert!(settings.ends_with(super::SETTINGS), "{settings}");
+        assert_eq!(arenas::narenas::read().unwrap(), 4);
         assert!(describe().starts_with("jemalloc 5."), "{}", describe());
         assert!(describe().contains("a thread of its own"), "{}", describe());
         let kept: Vec<u8> = vec![1; 1 << 20];

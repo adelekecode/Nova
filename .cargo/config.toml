@@ -1,4 +1,6 @@
 [env]
+# How jemalloc keeps the server's memory on Linux. crates/server/src/heaps.rs says why, and its test fails without this.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:1000,narenas:4"
 # jemalloc keeps memory in pages of the size it is built for, and refuses to start on a system with larger pages. Arm64
 # systems use pages of 4 KiB, 16 KiB or 64 KiB, so the server is built for 64 KiB there and starts on all of them. This
 # covers every build for arm64: releases, the container image and local builds. Other systems use 4 KiB pages.
