@@ -16,7 +16,11 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
-    logins::Logins, pressure::Pressure, problems::Problem, rollups,
+    logins::Logins,
+    pressure::Pressure,
+    problems::Problem,
+    replication::{Hub, Report},
+    rollups,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -27,7 +31,8 @@ pub struct Monitor {
     started: Instant,
     started_at: SystemTime,
     phase: Mutex<Phase>,
-    serving: OnceLock<Serving>,
+    /// What the server serves now. A replica serves another engine once it put a copy in place.
+    serving: Mutex<Option<Arc<Serving>>>,
     /// Set when the task that stores writes has ended.
     writer_stopped: AtomicBool,
     /// Why changed files with passwords or certificates can't be used.
@@ -64,6 +69,8 @@ struct Serving {
     limits: ServerLimits,
     /// Who may connect, if not everyone may.
     logins: Option<Arc<Logins>>,
+    /// Weak, so that monitoring never keeps it either.
+    replication: Option<Weak<Hub>>,
 }
 
 /// Describes for people how clients reach the server.
@@ -106,7 +113,7 @@ impl Default for Monitor {
             started: Instant::now(),
             started_at: SystemTime::now(),
             phase: Mutex::new(Phase::Starting),
-            serving: OnceLock::new(),
+            serving: Mutex::default(),
             writer_stopped: AtomicBool::new(false),
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
@@ -122,15 +129,27 @@ impl Monitor {
         engine: &SharedEngine,
         limits: ServerLimits,
         logins: Option<Arc<Logins>>,
+        replication: Option<&Arc<Hub>>,
     ) {
-        let engine = SharedEngine::downgrade(engine);
-        // A monitor observes one server. Giving it to another is a mistake, but not worth a panic.
-        let _ = self.serving.set(Serving {
-            engine,
+        *self.lock_serving() = Some(Arc::new(Serving {
+            engine: SharedEngine::downgrade(engine),
             limits,
             logins,
-        });
+            replication: replication.map(Arc::downgrade),
+        }));
         *self.lock_phase() = Phase::Running;
+    }
+
+    fn lock_serving(&self) -> MutexGuard<'_, Option<Arc<Serving>>> {
+        self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn serving(&self) -> Option<Arc<Serving>> {
+        self.lock_serving().clone()
+    }
+
+    fn replication(&self) -> Option<Arc<Hub>> {
+        self.serving()?.replication.as_ref()?.upgrade()
     }
 
     pub(crate) fn show_addresses(&self, addresses: ShownAddresses) {
@@ -165,7 +184,7 @@ impl Monitor {
     }
 
     fn engine(&self) -> Option<SharedEngine> {
-        self.serving.get()?.engine.upgrade()
+        self.serving()?.engine.upgrade()
     }
 
     /// Fails if only a restart can make the server work again.
@@ -196,7 +215,8 @@ impl Monitor {
             Phase::Stopping => return Err("stopping"),
             Phase::Running => {}
         }
-        self.health()
+        self.health()?;
+        self.replication().map_or(Ok(()), |hub| hub.readiness())
     }
 
     /// Describes the server for people.
@@ -211,7 +231,7 @@ impl Monitor {
         line("rustc", &RUSTC_VERSION);
         line("uptime_seconds", &self.started.elapsed().as_secs());
 
-        if let (Some(serving), Some(engine)) = (self.serving.get(), self.engine()) {
+        if let (Some(serving), Some(engine)) = (self.serving(), self.engine()) {
             let limits = &serving.limits;
             let metrics = &self.metrics;
             let status = engine.status();
@@ -277,6 +297,11 @@ impl Monitor {
                 );
             }
             self.describe_data(&engine, &status, &mut line);
+            if let Some(hub) = self.replication() {
+                for (name, value) in hub.report().describe() {
+                    line(&name, &value);
+                }
+            }
         }
         text
     }
@@ -480,8 +505,16 @@ impl Monitor {
         }
         self.metrics.write(&mut text);
         if let Some(engine) = self.engine() {
+            let report = self.replication().map(|hub| hub.report());
             write_engine_metrics(engine.metrics(), &mut text);
-            write_engine_status(&engine, self.lock_reload().is_some(), &mut text);
+            let failing = Failing {
+                reload: self.lock_reload().is_some(),
+                replication: report.as_ref().map(Report::is_failing),
+            };
+            write_engine_status(&engine, failing, &mut text);
+            if let Some(report) = &report {
+                report.write_metrics(&mut text);
+            }
             rollups::write_metrics(&engine, &mut text);
             if engine.backup_directory().is_some() {
                 write_backup_metrics(&engine, &mut text);
@@ -939,7 +972,15 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Exposition) {
+/// Tasks of the server, not the engine, for `nova_failing`.
+#[derive(Clone, Copy)]
+struct Failing {
+    reload: bool,
+    /// Only with replication.
+    replication: Option<bool>,
+}
+
+fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
     let status = engine.status();
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
@@ -1021,15 +1062,25 @@ fn write_engine_status(engine: &Engine, has_reload_failed: bool, text: &mut Expo
     if let Some(disk) = &status.disk {
         write_disk_status(disk, text);
     }
-    let failing = [
+    write_failing(&status, failing, text);
+}
+
+fn write_failing(status: &EngineStatus, failing: Failing, text: &mut Exposition) {
+    let tasks = [
         ("log", status.log_failure.is_some()),
         ("sync", status.sync_failure.is_some()),
         ("checkpoint", status.checkpoint_failure.is_some()),
         ("merge", status.merge_failure.is_some()),
-        ("reload", has_reload_failed),
+        ("reload", failing.reload),
         ("rollup", status.rollup_failure.is_some()),
     ];
-    let failing = failing.map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)));
+    let replication = failing
+        .replication
+        .map(|is_failing| ("replication", is_failing));
+    let failing = tasks.into_iter().chain(replication);
+    let failing: Vec<_> = failing
+        .map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)))
+        .collect();
     text.gauges(
         "nova_failing",
         "Whether the last attempt at a task failed.",
@@ -1102,7 +1153,7 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("starting"))
         );
-        monitor.start(&engine, ServerLimits::default(), None);
+        monitor.start(&engine, ServerLimits::default(), None, None);
         assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
         assert!(!monitor.describe().contains("problem"));
 
@@ -1129,7 +1180,7 @@ mod tests {
         limits.series.series = 1;
         let engine = Arc::new(Engine::open_with_limits(directory.path(), limits).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), None);
+        monitor.start(&engine, ServerLimits::default(), None, None);
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
@@ -1151,7 +1202,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Arc::new(Monitor::default());
-        monitor.start(&engine, ServerLimits::default(), None);
+        monitor.start(&engine, ServerLimits::default(), None, None);
         let (queue, task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
         let write = nova_engine::PreparedWrite::point("cpu".parse().unwrap(), Point::new(1, 1.0));
         let parts = Parts::Ready(vec![write.unwrap()]);
@@ -1169,7 +1220,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let monitor = Monitor::default();
-        monitor.start(&engine, ServerLimits::default(), None);
+        monitor.start(&engine, ServerLimits::default(), None, None);
         assert!(monitor.exposition().contains("\nnova_series 0\n"));
         drop(engine);
         assert!(Engine::open(directory.path()).is_ok());

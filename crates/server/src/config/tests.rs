@@ -466,7 +466,8 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
             "client_idle_timeout_ms",
-            "replication_log_bytes"
+            "replication_log_bytes",
+            "max_replica_lag_ms"
         ]
     );
 }

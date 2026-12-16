@@ -20,12 +20,13 @@ use tokio::{
 };
 
 use super::{Hub, ReplicationSettings, prepare};
-use crate::{Access, ServerLimits, Users, serve_replicated};
+use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 struct Server {
     address: SocketAddr,
     engine: Arc<Engine>,
     hub: Option<Arc<Hub>>,
+    monitor: Arc<Monitor>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -51,16 +52,17 @@ impl Server {
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
+        let monitor = Arc::new(Monitor::default());
         let task = tokio::spawn({
             let engine = Arc::clone(&engine);
             let hub = hub.clone();
+            let monitor = Arc::clone(&monitor);
             async move {
                 let shutdown = async {
                     let _ = stopped.await;
                     Ok(())
                 };
                 let limits = ServerLimits::default();
-                let monitor = Arc::default();
                 let served = serve_replicated(
                     listener.into(),
                     engine,
@@ -77,6 +79,7 @@ impl Server {
             address,
             engine,
             hub,
+            monitor,
             stop,
             task,
         }
@@ -381,4 +384,72 @@ async fn deletions_and_retention_rules_reach_a_replica() {
 
     replica.stop().await;
     primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_sides_report_how_far_the_replica_is_behind() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let settings = ReplicationSettings {
+        max_lag_ms: 3_000,
+        ..replica_settings(&primary)
+    };
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears that it is up to date", || {
+        let report = hub.report();
+        report.primary.unwrap().behind_changes == Some(0) && report.position == Some(5)
+    })
+    .await;
+    let primary_hub = Arc::clone(primary.hub.as_ref().unwrap());
+    wait_until("the primary hears it too", || {
+        let replicas = primary_hub.report().replicas;
+        replicas.len() == 1 && replicas[0].behind_changes == 0
+    })
+    .await;
+
+    let report = hub.report().primary.unwrap();
+    assert!(report.connected);
+    assert!(report.behind_ms.unwrap() < 3_000);
+    assert_eq!(replica.monitor.readiness(), Ok(()));
+    let metrics = replica.monitor.exposition();
+    for line in [
+        "nova_replication_role{role=\"replica\"} 1",
+        "nova_replication_role{role=\"primary\"} 0",
+        "nova_replica_lag_changes 0",
+        "nova_replication_copies_total ",
+        "nova_failing{task=\"replication\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{line} in:\n{metrics}");
+    }
+    let metrics = primary.monitor.exposition();
+    for line in [
+        "nova_replication_role{role=\"primary\"} 1",
+        "nova_replicas 1",
+        "nova_replica_lag_changes{replica=\"test\"} 0",
+        "nova_replication_position 5",
+    ] {
+        assert!(metrics.contains(line), "{line} in:\n{metrics}");
+    }
+    assert!(
+        replica
+            .monitor
+            .describe()
+            .contains("primary_connected: true")
+    );
+
+    // Cut off, the replica falls behind by the clock, and a load balancer should stop sending it reads.
+    drop(primary_hub);
+    primary.stop().await;
+    wait_until("the replica is no longer ready", || {
+        replica.monitor.readiness().is_err()
+    })
+    .await;
+    let metrics = replica.monitor.exposition();
+    assert!(metrics.contains("nova_failing{task=\"replication\"} 1"));
+    // It still answers queries.
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5]);
+    drop(hub);
+    replica.stop().await;
 }

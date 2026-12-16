@@ -374,6 +374,12 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.replication.replica_name,
         ),
         setting(
+            "max_replica_lag_ms",
+            "How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, \
+             the default, sets no limit. Queries are answered either way",
+            |config| &mut config.replication.max_lag_ms,
+        ),
+        setting(
             "primary_user",
             "The user as which a replica logs in to its primary. It needs the right replicate",
             |config| &mut config.replication.primary_user,

@@ -338,14 +338,10 @@ pub async fn serve_replicated(
         &monitor,
         replication.clone(),
     );
-    monitor.start(&engine, limits, logins);
-    let follow = |hub| {
-        Stopped(task::spawn(replication::follow(
-            hub,
-            shutdown_receiver.clone(),
-        )))
-    };
-    let _follower = replication.map(follow);
+    monitor.start(&engine, limits, logins, replication.as_ref());
+    let _replication_tasks = replication
+        .clone()
+        .map(|hub| start_replication_tasks(hub, &shutdown_receiver));
     // Programs wait for this line, and then expect an answer, also from the status address.
     info!(address = %main, "Nova is ready");
 
@@ -552,6 +548,17 @@ struct Services {
 
 /// Stops a task once it is dropped.
 struct Stopped(task::JoinHandle<()>);
+
+/// Starts what replication does next to the connections: following a primary, and measuring the kept logs. Each is a
+/// task of its own, which ends with the server.
+fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 2] {
+    let measuring = replication::measure(Arc::clone(&hub), shutdown.clone());
+    let following = replication::follow(hub, shutdown.clone());
+    [
+        Stopped(task::spawn(measuring)),
+        Stopped(task::spawn(following)),
+    ]
+}
 
 impl Drop for Stopped {
     fn drop(&mut self) {
