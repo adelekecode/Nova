@@ -241,7 +241,7 @@ impl Shared {
 pub const MARK_PERIOD: Duration = Duration::from_secs(1);
 
 /// Starts the thread that synchronizes the log while writes don't wait for it, if `sync` is set. In any case, it notes
-/// in the log how far it was synchronized when no writes follow.
+/// in the log how far it was synchronized when no writes follow, and seals the active segment once it is old enough.
 pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()>> {
     // Half of the limit for waiting, and half for the disk. Writes only wait if that isn't enough.
     let period = if sync {
@@ -258,6 +258,7 @@ pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()
                 } else {
                     shared.mark_log(&mut shared.lock_log());
                 }
+                shared.seal_if_old();
             }
             let _ = shared.sync_log(&mut shared.lock_log());
         })

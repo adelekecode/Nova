@@ -1975,6 +1975,7 @@ pub mod tests {
             total_bytes: 256 * 1024,
             segment_points: 10_000,
             segment_bytes: 64 * 1024,
+            segment_age: std::time::Duration::ZERO,
         },
     };
 

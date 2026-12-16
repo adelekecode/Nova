@@ -2044,6 +2044,18 @@ impl Shared {
     ///
     /// The old log is made durable first, because recovery relies on every log but the last being
     /// complete. If this fails, the old log stays in use, and the next commit tries again.
+    /// Moves the points that arrived last to disk once the first of them has been in memory for longer than
+    /// [`MemoryLimits::segment_age`], if writing them fits in the memory now. Writes go on in the meantime.
+    pub fn seal_if_old(&self) {
+        let mut log = self.lock_log();
+        let memory = self.read_memory();
+        let is_due = memory.is_old() && memory.can_write_active();
+        drop(memory);
+        if is_due {
+            self.replace_log(&mut log);
+        }
+    }
+
     fn replace_log(&self, log: &mut ActiveLog) {
         if let Err(error) = self.try_replace_log(log) {
             if !log.is_stuck {
@@ -2599,7 +2611,7 @@ mod tests {
             mpsc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use nova_storage::{WalError, WalFrame, WalRecord};
@@ -2671,6 +2683,7 @@ mod tests {
                 total_bytes,
                 segment_points: usize::MAX,
                 segment_bytes: usize::MAX,
+                segment_age: std::time::Duration::ZERO,
             },
             ..EngineLimits::default()
         };
@@ -2689,6 +2702,35 @@ mod tests {
         assert!(written > 6 * limit, "{written}");
         assert!(replayed <= 2 * limit, "{replayed}");
         assert_eq!(engine.range(&cpu, 0, i64::MAX).unwrap().len(), 100_000);
+    }
+
+    /// Points that arrive slowly don't stay in the log for long. Nothing is sealed before then, or while nothing
+    /// arrived.
+    #[test]
+    fn points_move_to_disk_once_they_are_old_enough() {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_age: Duration::from_millis(300),
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(engine.disk_segment_count(), 0);
+        let started = Instant::now();
+        engine.write(series("cpu"), &Point::new(1, 1.0)).unwrap();
+        let active = || engine.shared.read_memory().active_bytes();
+        while engine.disk_segment_count() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(active(), 0);
+        assert_eq!(engine.range(&series("cpu"), 0, 9).unwrap().len(), 1);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(engine.disk_segment_count(), 1);
     }
 
     #[test]

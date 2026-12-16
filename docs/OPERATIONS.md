@@ -761,6 +761,7 @@ the directory, or write `./~/` to use it.
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
+| `max_segment_age_ms` | `10000` | a whole number | How long the first point of a memory segment can wait before the segment moves to disk, in milliseconds. With 0, it waits until the segment is full |
 | `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
@@ -937,7 +938,8 @@ other programs on it.
 - 0 doesn't mean that there is no limit, as it does in some programs. It is only accepted where it has a use: with 0 for
   `expiry_delay_ms`, expired points are deleted without a delay. `warn_free_disk_bytes` and
   `min_free_disk_bytes` turn off the warning and the limit with 0. With 0 for `client_idle_timeout_ms`, a client that waits
-  can lose its connection to another at once.
+  can lose its connection to another at once. With 0 for `max_segment_age_ms`, points stay in memory until a segment is
+  full.
 - The log has a warning for numbers that are so low that they probably aren't meant, such as `1MiB` for
   `max_memory_bytes`, and for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
 - Neither shows the value of an environment variable, because it could be a password.
