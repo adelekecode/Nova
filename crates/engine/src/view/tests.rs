@@ -19,7 +19,7 @@ use nova_query::{
     QueryError, Selection, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
 };
 use nova_storage::Segment;
-use nova_types::{LabelMatcher, MatchKind, Point, Selector, SeriesKey};
+use nova_types::{LabelMatcher, MatchKind, Point, Selector, SeriesKey, is_stale_marker};
 use proptest::{collection::vec, option, prelude::*, sample::select};
 use tempfile::tempdir;
 
@@ -147,6 +147,19 @@ fn check_answer(engine: &Engine, model: &Model, query: &Query) {
             is_close || found.to_bits() == expected.to_bits(),
             "{found:e} instead of {expected:e}: {query:?}"
         );
+    }
+}
+
+/// Checks that the newest point of each series is the latest in the model that doesn't say that the series ended.
+fn check_latest(engine: &Engine, model: &Model) {
+    for (series, points) in model {
+        let newest = points
+            .iter()
+            .rev()
+            .find(|(_, value)| !is_stale_marker(**value));
+        let expected = newest.map(|(&time, &value)| Point::new(time, value));
+        let latest = engine.latest(series, &Limits::default(), &Cancellation::new());
+        assert_eq!(format!("{:?}", latest.unwrap()), format!("{expected:?}"));
     }
 }
 
@@ -295,11 +308,13 @@ proptest! {
             }
             // Others run while points are moving to disk.
             check_answer(&engine, &model, &queries[number]);
+            check_latest(&engine, &model);
         }
         wait_until_idle(&engine);
         for query in &queries {
             check_answer(&engine, &model, query);
         }
+        check_latest(&engine, &model);
     }
 }
 

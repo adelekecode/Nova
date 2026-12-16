@@ -12,6 +12,7 @@ mod disk;
 mod durability;
 mod files;
 mod gaps;
+mod latest;
 mod logs;
 mod memory;
 mod merge_policy;
@@ -31,7 +32,7 @@ mod utc;
 mod view;
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -59,6 +60,7 @@ use disk::{DiskUse, DiskWatch};
 use durability::Unsynced;
 pub use durability::{Durability, UnknownDurability};
 use gaps::GapBook;
+pub use latest::Latest;
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 use metrics::Failures;
@@ -1273,6 +1275,16 @@ impl Engine {
         let view = View::open(query, &mut execution, &cutoffs, &deletions, || {
             self.shared.read_memory()
         })?;
+        self.run_view(&view, query, execution)
+    }
+
+    /// Runs a query over a view. Blocks that can't be read are left out and noted.
+    fn run_view(
+        &self,
+        view: &View,
+        query: &Query,
+        execution: Execution,
+    ) -> Result<QueryResult, QueryError> {
         let metrics = &self.shared.metrics;
         let reader = view.reader(&metrics.blocks_read);
         let reader = reader.with_gaps(
@@ -1441,6 +1453,12 @@ impl Engine {
     /// have to be looked at.
     #[must_use]
     pub fn find_series(&self, filters: &[LabelFilter], max: usize) -> Vec<SeriesKey> {
+        let found = self.find_shared(filters, max);
+        found.iter().map(|key| SeriesKey::clone(key)).collect()
+    }
+
+    /// Does what [`Engine::find_series`] does, and returns the series in the form that is cheap to keep.
+    fn find_shared(&self, filters: &[LabelFilter], max: usize) -> Vec<Arc<SeriesKey>> {
         let descriptions = &self.shared.descriptions;
         let count = |filter: &&LabelFilter| {
             let memory = self.shared.read_memory();
@@ -1455,24 +1473,27 @@ impl Engine {
             return Vec::new();
         };
 
-        let mut found = BTreeSet::new();
+        let mut found = Vec::new();
+        // Neither the descriptions nor the index lists a series twice, but a described series with points is in
+        // both. So there are at least as many different series as either of them gave.
+        let (mut described_count, mut with_points_count) = (0, 0);
         // Takes series in parts, so that writes don't have to wait for long. Returns whether there are enough.
-        let mut add_all = |next_part: &mut dyn FnMut() -> Vec<Arc<SeriesKey>>| {
-            loop {
+        let mut add_all =
+            |counted: &mut usize, next_part: &mut dyn FnMut() -> Vec<Arc<SeriesKey>>| loop {
                 let part = next_part();
                 let is_last = part.len() < SERIES_PER_LOCK;
                 let part = part.into_iter();
                 for series in part.filter(|series| descriptions.matches(series, filters)) {
-                    found.insert(series);
-                    if found.len() >= max {
+                    found.push(series);
+                    *counted += 1;
+                    if *counted >= max {
                         return true;
                     }
                 }
                 if is_last {
                     return false;
                 }
-            }
-        };
+            };
         for value in values {
             let mut skipped = 0;
             let mut described = || {
@@ -1490,11 +1511,16 @@ impl Engine {
                 });
                 part.collect()
             };
-            if add_all(&mut described) || add_all(&mut with_points) {
+            if add_all(&mut described_count, &mut described)
+                || add_all(&mut with_points_count, &mut with_points)
+            {
                 break;
             }
         }
-        found.iter().map(|key| SeriesKey::clone(key)).collect()
+        found.sort_unstable();
+        found.dedup();
+        found.truncate(max);
+        found
     }
 
     /// Returns what the engine counted and timed since it was opened.
