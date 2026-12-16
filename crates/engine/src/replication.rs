@@ -544,5 +544,72 @@ impl Engine {
     }
 }
 
+/// One line of what a change of the replication stream did: a command that a person can send again, or a note that
+/// starts with `#` for what can't be sent as one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeLine {
+    pub text: String,
+    /// The time of the point that a `WRITE` writes.
+    pub timestamp: Option<i64>,
+}
+
+/// Describes one change, as [`Engine::read_changes`] returns it: a `WRITE` for each of its points, or the command that
+/// it is. Nothing is applied.
+///
+/// # Errors
+///
+/// Returns an error if the change is damaged, or a newer version of Nova wrote a kind that this one doesn't know.
+pub fn describe_change(payload: &[u8]) -> Result<Vec<ChangeLine>, EngineError> {
+    let frame = WalFrame::from_payload(payload)?;
+    let Some(command) = frame.command() else {
+        return Ok(frame
+            .records()?
+            .into_iter()
+            .map(|record| ChangeLine {
+                text: format!(
+                    "WRITE {} {} {}",
+                    record.series, record.point.timestamp, record.point.value
+                ),
+                timestamp: Some(record.point.timestamp),
+            })
+            .collect());
+    };
+    let range = |start: i64, end: i64| {
+        if (start, end) == (i64::MIN, i64::MAX) {
+            "ALL".to_owned()
+        } else {
+            format!("{start} {end}")
+        }
+    };
+    let text = match Command::decode(command)? {
+        Command::DeleteSeries { series, start, end } => {
+            format!("DELETE {series} {}", range(start, end))
+        }
+        Command::DeleteMatching {
+            selector,
+            start,
+            end,
+        } => format!("DELETE MATCHING {selector} {}", range(start, end)),
+        Command::SetRetention {
+            selector,
+            retention,
+        } => format!("RETENTION SET {selector} {retention}"),
+        Command::RemoveRetention { selector } => format!("RETENTION REMOVE {selector}"),
+        Command::SetRollup { rollup, .. } => format!(
+            "# the rollup {} of {} was added or changed",
+            rollup.name, rollup.selector
+        ),
+        Command::RemoveRollup { name } => format!("# the rollup {name} was removed"),
+        Command::CreateSeries { series } => {
+            let names: Vec<_> = series.iter().map(|(key, _)| key.to_string()).collect();
+            format!("# described: {}", names.join(", "))
+        }
+    };
+    Ok(vec![ChangeLine {
+        text,
+        timestamp: None,
+    }])
+}
+
 #[cfg(test)]
 pub mod tests;

@@ -22,7 +22,8 @@ use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
     Password, Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory,
     check_exposure, check_http, describe_user, heaps, is_reachable, load_config,
-    prepare_replication, print_banner, serve_replicated, serve_status, start_runtime,
+    prepare_replication, print_banner, print_changes, serve_replicated, serve_status,
+    start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -95,6 +96,15 @@ enum Command {
         /// Also list every series with its points and times.
         #[arg(long)]
         series: bool,
+    },
+    /// Print the changes that an old primary set aside before it followed a new one, as commands.
+    ///
+    /// The file is in the directory `replaced` of its data directory. Nothing is sent, and no setting is needed:
+    /// somebody may have written a newer value since, so decide which commands to send again. Exits with 0, and with
+    /// 1 if the file can't be read or is damaged.
+    Changes {
+        /// The file, such as replaced/3-20261216T104500Z.changes.
+        file: PathBuf,
     },
     /// Read every byte of a backup, and say whether it can be restored.
     ///
@@ -181,6 +191,10 @@ fn main() -> anyhow::Result<ExitCode> {
     if let Some(Command::CheckBackup { path }) = &arguments.command {
         return backup_commands::check(path);
     }
+    if let Some(Command::Changes { file }) = &arguments.command {
+        print_changes(file, &mut io::stdout().lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let (config, warnings) = load_config(
         arguments.config.as_deref(),
         &std::env::vars_os().collect(),
@@ -238,7 +252,8 @@ async fn execute(
             println!("The settings are valid.");
             return Ok(ExitCode::SUCCESS);
         }
-        Some(Command::Password { .. } | Command::CheckBackup { .. }) | None => {}
+        Some(Command::Password { .. } | Command::CheckBackup { .. } | Command::Changes { .. })
+        | None => {}
     }
     for warning in warnings {
         warn!("{warning}");

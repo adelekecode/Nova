@@ -90,7 +90,7 @@ use nova_storage::{
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
-pub use replication::{ChangeCursor, ReplicationOptions};
+pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
 use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;

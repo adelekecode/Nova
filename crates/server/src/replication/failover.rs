@@ -947,12 +947,10 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     let state = hub.lock_state();
     let term = state.terms.last().number;
     let role = state.role;
-    let known = !state.stream.is_none();
     drop(state);
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
     let may_stand = role == Role::Replica
-        && known
-        && !hub.has_copy()
+        && !hub.lacks_data()
         && hub
             .lag_at_last_contact_ms()
             .is_some_and(|behind| behind <= plan.max_lag_ms);

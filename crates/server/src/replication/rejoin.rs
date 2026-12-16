@@ -1,28 +1,44 @@
 //! `REPLICA OF`: a replica follows another primary of its stream, and a server that was replaced becomes a replica
 //! again ([RFC 0021](../../../../docs/rfcs/0021-replication.md#an-old-primary-comes-back)).
 //!
-//! The command asks the other server first, with the same `JOIN` that a replica sends, and changes nothing unless the
-//! other server has every change of this one. Only then does it store the new role and address, and the task that
-//! follows connects again.
+//! The command asks the other server first, with the same `JOIN` that a replica sends. If this server has changes that
+//! the other one lacks, it writes them to a file of their own in the directory `replaced`, and asks for a new copy;
+//! if its logs don't have them anymore, it changes nothing. Only then does it store the new role and address, and the
+//! task that follows connects again.
 
-use std::sync::{Arc, PoisonError};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, PoisonError, atomic::Ordering},
+};
 
+use anyhow::Context;
 use nova_replication::{Position, Role, Terms};
 use tracing::{info, warn};
 
-use super::{Hub, replica, save};
+use super::{
+    Hub,
+    aside::{self, NotSetAside},
+    replica, save,
+};
 use crate::commands::Refusal;
 
-/// The directory, in the data directory, with the changes that only an old primary had, one file for each time.
-pub const REPLACED_DIRECTORY: &str = "replaced";
+/// The file, in the data directory, that has a replica ask for a new copy, since its own changes were set aside. The
+/// copy deletes it with the old data.
+pub const COPY_WANTED_NAME: &str = "COPY_WANTED";
 
 impl Hub {
-    /// Follows the primary at `address`, for `REPLICA OF`. Returns what the answer says.
+    /// Follows the primary at `address`, for `REPLICA OF`. Returns what the log says, and what the answer adds to `OK`
+    /// if changes were set aside.
     ///
     /// # Errors
     ///
-    /// Says why it doesn't: the role of this server, the other server, or changes that only this server has.
-    pub(super) async fn follow_other(self: &Arc<Self>, address: &str) -> Result<String, Refusal> {
+    /// Says why it doesn't: the role of this server, the other server, or changes that only this server has and its
+    /// logs lack.
+    pub(super) async fn follow_other(
+        self: &Arc<Self>,
+        address: &str,
+    ) -> Result<(String, Option<String>), Refusal> {
         let role = self.role();
         refuse_role(role, false)?;
         if role == Role::Primary && self.failover_promotes() {
@@ -35,28 +51,31 @@ impl Hub {
             .map_err(|error| Refusal::new("INVALID_ARGUMENT", format!("{error:#}")))?;
         // A replica that follows there already is told so, rather than asked to connect again.
         if role == Role::Replica && self.lock_state().address == address {
-            return Ok(format!("this replica follows {address} already"));
+            return Ok((format!("this replica follows {address} already"), None));
         }
         // A primary stops accepting writes first, so that it writes nothing that the other one lacks while it asks.
         let stopped = role == Role::Primary && self.stop_writes().await?;
-        let refusal = match replica::probe(self, &options).await {
-            Ok(replica::Probe::Fits) => None,
-            Ok(replica::Probe::Refused(text)) => Some(Refusal::new(
+        let probed = match replica::probe(self, &options).await {
+            Ok(replica::Probe::Fits) => Ok(None),
+            Ok(replica::Probe::Refused(text)) => Err(Refusal::new(
                 "PRIMARY_UNREACHABLE",
                 format!("{address} refuses this server: {text}"),
             )),
-            Ok(replica::Probe::Diverged(terms)) => Some(self.diverged(address, &terms)),
-            Err(error) => Some(Refusal::new(
+            Ok(replica::Probe::Diverged(terms)) => self.set_aside(address, terms).await.map(Some),
+            Err(error) => Err(Refusal::new(
                 "PRIMARY_UNREACHABLE",
                 format!("{address} can't be followed: {error:#}"),
             )),
         };
-        if let Some(refusal) = refusal {
-            if stopped {
-                self.resume_writes().await;
+        let set_aside = match probed {
+            Ok(set_aside) => set_aside,
+            Err(refusal) => {
+                if stopped {
+                    self.resume_writes().await;
+                }
+                return Err(refusal);
             }
-            return Err(refusal);
-        }
+        };
         let hub = Arc::clone(self);
         let to = address.to_owned();
         let became = tokio::task::spawn_blocking(move || hub.become_replica(&to, options)).await;
@@ -64,9 +83,15 @@ impl Hub {
             .map_err(|error| anyhow::anyhow!(error))
             .and_then(|result| result)
         {
-            Ok(()) => Ok(format!("this server follows {address} now")),
+            Ok(()) => Ok((format!("this server follows {address} now"), set_aside)),
             Err(error) => {
                 warn!(error = format!("{error:#}"), "can't follow another primary");
+                // It stays what it was. A file that asks for a copy is deleted at the next start of a server that
+                // isn't a replica.
+                self.wants_copy.store(false, Ordering::Relaxed);
+                if stopped {
+                    self.resume_writes().await;
+                }
                 Err(Refusal::new("REPLICA_OF_FAILED", format!("{error:#}")))
             }
         }
@@ -103,19 +128,79 @@ impl Hub {
         Ok(())
     }
 
-    /// Says how many changes only this server has, after the last that it shares with the other server's `terms`.
-    fn diverged(&self, address: &str, terms: &Terms) -> Refusal {
-        let shared = self.lock_state().terms.shared_with(terms);
-        let last = self.engine.durable_position().ok().flatten().unwrap_or(0);
-        let extra = last.saturating_sub(shared.get());
-        Refusal::new(
-            "DIVERGED",
+    /// Writes the changes that only this server has, after the last that it shares with the other server's `terms`, to
+    /// a file of their own, and has the task that follows ask for a new copy. Returns what the answer says of them.
+    ///
+    /// # Errors
+    ///
+    /// `CHANGES_LOST` if the logs don't have them anymore, and `REPLICA_OF_FAILED` if they can't be written.
+    async fn set_aside(self: &Arc<Self>, address: &str, terms: Terms) -> Result<String, Refusal> {
+        let hub = Arc::clone(self);
+        let to = address.to_owned();
+        let set_aside = tokio::task::spawn_blocking(move || hub.set_aside_now(&to, &terms)).await;
+        match set_aside {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(NotSetAside::Lost)) => Err(Refusal::new(
+                "CHANGES_LOST",
+                format!(
+                    "this server has changes that {address} doesn't have, and its logs don't have all of them \
+                     anymore, so they can't be kept and nothing changed. Keep this server's directory if they matter, \
+                     and start a new replica of {address} with an empty one"
+                ),
+            )),
+            Ok(Err(NotSetAside::Failed(error))) => {
+                warn!(error = format!("{error:#}"), "can't set changes aside");
+                Err(Refusal::new("REPLICA_OF_FAILED", format!("{error:#}")))
+            }
+            Err(error) => Err(Refusal::new("REPLICA_OF_FAILED", error.to_string())),
+        }
+    }
+
+    /// [`Hub::set_aside`], on a thread for blocking work.
+    fn set_aside_now(&self, address: &str, terms: &Terms) -> Result<String, NotSetAside> {
+        let (shared, term) = {
+            let state = self.lock_state();
+            (state.terms.shared_with(terms), state.terms.last().number)
+        };
+        let last = self
+            .engine
+            .durable_position()
+            .context("failed to read the logs")?
+            .unwrap_or(0);
+        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let text = if last > shared.get() {
+            let (path, summary) =
+                aside::set_aside(&self.engine, directory, term, shared.get(), last)?;
+            let name = path
+                .strip_prefix(directory)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            warn!(
+                primary = address,
+                file = name,
+                changes = summary.changes,
+                points = summary.points,
+                "this server had changes that the primary it follows now lacks, and set them aside"
+            );
             format!(
-                "this server has {extra} changes after position {shared} that {address} doesn't have, so nothing \
-                 changed. Keep this server's directory if they matter, and start a new replica of {address} with an \
-                 empty one"
-            ),
-        )
+                "this server had {} after position {shared} that {address} lacks, and gets a new copy. They are in \
+                 {name} of the data directory, and nova-server changes lists them",
+                summary.describe()
+            )
+        } else {
+            format!(
+                "the history of this server split from that of {address} after its last change, so it gets a new copy"
+            )
+        };
+        let wanted = directory.join(COPY_WANTED_NAME);
+        let mark = || -> std::io::Result<()> {
+            File::create(&wanted)?.sync_all()?;
+            File::open(directory)?.sync_all()
+        };
+        mark().with_context(|| format!("failed to write {}", wanted.display()))?;
+        self.wants_copy.store(true, Ordering::Relaxed);
+        Ok(text)
     }
 
     /// Stops accepting writes, as for a handover. Returns whether this server was the primary.
@@ -141,6 +226,25 @@ impl Hub {
         {
             warn!(error = format!("{error:#}"), "can't accept writes again");
         }
+    }
+}
+
+/// Returns whether a replica asks for a new copy, since its own changes were set aside. It does until it has one, which
+/// deletes the file that says so. A server that didn't become a replica deletes that file.
+///
+/// # Errors
+///
+/// Returns an error if the file can't be deleted.
+pub(super) fn wants_copy(directory: &Path, role: Role) -> anyhow::Result<bool> {
+    let wanted = directory.join(COPY_WANTED_NAME);
+    if role == Role::Replica {
+        return Ok(wanted.exists());
+    }
+    match std::fs::remove_file(&wanted) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("failed to delete {}", wanted.display()))
+        }
+        _ => Ok(false),
     }
 }
 

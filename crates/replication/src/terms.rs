@@ -184,6 +184,13 @@ pub fn decide_join(
     join: &JoinRequest,
 ) -> Decision {
     let can_send_from = |after: Position| kept.is_some_and(|kept| kept <= after && after <= end);
+    // Its own changes split from these, and are set aside: whatever it has goes.
+    if join.wants_copy {
+        if join.stream != stream && !join.stream.is_none() {
+            return Decision::Refuse(Refusal::OtherStream);
+        }
+        return Decision::Copy;
+    }
     let Some(last) = join.last else {
         // A new replica: it can only follow a stream that the logs have from its beginning.
         if !join.stream.is_none() && join.stream != stream {
@@ -242,6 +249,7 @@ mod tests {
                 checksum: 7,
             }),
             newest_record: 1,
+            wants_copy: false,
         }
     }
 
@@ -338,6 +346,18 @@ mod tests {
         let split = join(stream, Some((1, id(1), 48_215)));
         assert_eq!(decide(Some(0), &split), Decision::Refuse(Refusal::Diverged));
         let foreign = join(StreamId::from_bytes([6; 16]), Some((2, id(2), 49_000)));
+        assert_eq!(
+            decide(Some(0), &foreign),
+            Decision::Refuse(Refusal::OtherStream)
+        );
+        // A replica that set its own changes aside gets a copy, however much the logs still have.
+        for (stream, last) in [(stream, Some((1, id(1), 48_215))), (StreamId::NONE, None)] {
+            let mut wants = join(stream, last);
+            wants.wants_copy = true;
+            assert_eq!(decide(Some(0), &wants), Decision::Copy);
+        }
+        let mut foreign = foreign;
+        foreign.wants_copy = true;
         assert_eq!(
             decide(Some(0), &foreign),
             Decision::Refuse(Refusal::OtherStream)
