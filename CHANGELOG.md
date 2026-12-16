@@ -189,6 +189,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
+  query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
+  same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
+  answer that lacks points is still counted and refused where `incomplete_answers` says so.
 - **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
   is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
   queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
