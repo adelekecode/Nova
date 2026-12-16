@@ -140,13 +140,17 @@ impl Unsent {
             turn,
         };
         let bytes = bytes.saturating_sub(MAX_OUTPUT_BYTES);
+        // Most answers are small enough, or there is room for them, and need no clock.
+        if bytes == 0 || self.take(bytes) {
+            return Some(held(bytes, None));
+        }
         let turn = Arc::clone(&self.turn).acquire_owned();
         let until = time::Instant::now() + wait;
         tokio::pin!(turn);
         loop {
             // It notices everything that is freed from here on.
             let freed = self.freed.notified();
-            if bytes == 0 || self.take(bytes) {
+            if self.take(bytes) {
                 return Some(held(bytes, None));
             }
             tokio::select! {
