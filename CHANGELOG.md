@@ -195,6 +195,12 @@ Nova has not had a release yet.
   `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
   same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every
   arm64 system, whatever its page size.
+- **`TS.MGET` writes its answer straight from the newest points**, without first making a reply for each series,
+  label and point. The answer is the same, byte for byte.
+- **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
+  query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
+  same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
+  answer that lacks points is still counted and refused where `incomplete_answers` says so.
 - **Answers in the protocol of Redis are written faster.** Whole numbers and values are written without Rust's general
   formatting, which took a tenth of the processor time of `TS.RANGE`. They are written exactly as before.
 - **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series

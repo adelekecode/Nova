@@ -466,18 +466,22 @@ async fn expired_points_leave_the_disk() {
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    for command in [
-        "RETENTION SET keep forever".to_owned(),
+    assert_eq!(client.send("RETENTION SET keep forever").await, "OK");
+    // A batch that fills a segment is answered before the segment is sealed. A batch that comes before that joins the
+    // same segment, so each one waits for the segment of the one before to reach the disk.
+    let batches = [
         "BATCH keep 1 1 keep 2 2".to_owned(),
         "BATCH drop 1 1 drop 2 2".to_owned(),
         format!("BATCH drop {now} 3 drop {} 4", now - 1),
-    ] {
-        assert_eq!(client.send(&command).await, "OK");
+    ];
+    for (segments, batch) in [1.0, 2.0, 3.0].into_iter().zip(batches) {
+        assert_eq!(client.send(&batch).await, "OK");
+        wait_for_metric(status, "nova_segments", |found| found > segments - 0.5).await;
     }
-    // The logs before this one are removed once every segment is part of the database.
+    // Once the third segment is part of the database, the log that had its points is removed.
     let last_log = directory.path().join("nova-00000000000000000002.wal");
     let moved = async {
-        while metric(status, "nova_segments").await < 2.5 || last_log.exists() {
+        while last_log.exists() {
             sleep(Duration::from_millis(5)).await;
         }
     };
