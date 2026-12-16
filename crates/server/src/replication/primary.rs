@@ -14,7 +14,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    Answer, BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    Answer, BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, copy,
     frames::{Messages, send},
 };
 
@@ -51,9 +51,11 @@ pub async fn serve_replica(
             after,
         } => (stream, terms, after),
         Answer::Copy => {
-            let text =
-                "the replica needs a copy of the whole database, which this version can't send yet";
-            return refuse(&mut writer, Refusal::Failed, text).await;
+            info!(
+                replica = name,
+                "a replica needs a copy of the whole database"
+            );
+            return copy::send_copy(&hub, &mut messages, &mut writer).await;
         }
         Answer::Refuse(refusal) => {
             let text = match refusal {
@@ -137,7 +139,7 @@ async fn send_changes(
     }
 }
 
-async fn refuse(
+pub(super) async fn refuse(
     writer: &mut (impl AsyncWrite + Unpin),
     refusal: Refusal,
     text: &str,
@@ -147,7 +149,7 @@ async fn refuse(
     send(writer, &Message::Refused { refusal, text }).await
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)

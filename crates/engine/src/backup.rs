@@ -54,6 +54,8 @@ pub struct BackupReport {
     pub unusable: Vec<PathBuf>,
     /// For how long it ran.
     pub took: Duration,
+    /// The first log whose changes it doesn't have. All earlier ones were in segments.
+    pub first_log: u64,
 }
 
 /// The backups that an engine made since it was opened.
@@ -149,7 +151,7 @@ impl Backups {
     }
 
     /// Makes the backup the one that is running, or fails if there is another.
-    fn start(
+    pub(crate) fn start(
         &self,
         directory: &Path,
         name: &str,
@@ -178,7 +180,7 @@ impl Backups {
 }
 
 /// Ends the backup that is running, also if a panic does.
-struct Running<'a>(&'a Backups);
+pub(crate) struct Running<'a>(&'a Backups);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -371,6 +373,16 @@ impl Shared {
             )
             .into());
         }
+        self.back_up_twice(directory, name, started)
+    }
+
+    /// Makes a backup, and once more if a segment was damaged that isn't needed anymore.
+    pub(crate) fn back_up_twice(
+        &self,
+        directory: &Path,
+        name: &str,
+        started: Instant,
+    ) -> Result<BackupReport, EngineError> {
         if let Attempt::Complete(report) = self.try_to_back_up(directory, name, started)? {
             return Ok(report);
         }
@@ -484,8 +496,10 @@ impl Shared {
             }
             self.reach(Stage::BackupSegmentCopied)?;
         }
+        let first_log = captured.state.first_log;
         let contents = writer.finish(captured.state).map_err(on_backup_disk)?;
         Ok(Attempt::Complete(BackupReport {
+            first_log,
             path: directory.join(name),
             contents,
             unusable,
@@ -688,7 +702,7 @@ fn on_backup_disk(error: StorageError) -> EngineError {
 
 /// Returns the name of a backup that started at some time in Unix milliseconds, such as `2026-12-14T021500Z`. The names
 /// of two sort like their times.
-fn name_at(millis: i64) -> String {
+pub(crate) fn name_at(millis: i64) -> String {
     let UtcTime {
         year,
         month,

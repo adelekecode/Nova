@@ -678,7 +678,8 @@ These came up while Part 1 was built, and the code follows them:
 | --- | --- |
 | The start of a log gets version 3 with the stream and the term | A **position record** follows the start instead: a frame of its own with the marker `F9 FF`, the stream, the term, and the position before the next change. The start stays at version 2, so a server of an earlier version can still read the log as long as replication was never on, and a log can get a new term without a new start |
 | `CONTINUE` has the terms and the position | It has the **ID of the stream** first, because a new replica that joined with zeros has to learn it |
-| `COPY` has the position and the files | It has the ID of the stream first, for the same reason |
+| `COPY` has the position and the files | It has the ID of the stream first, for the same reason, then the terms and the CRC-32 of the last change in the copy, so that the replica can join with them later. The CRC-32 is 0 when the primary no longer has that change, and then only the terms are compared, which already shows that the histories agree |
+| A replica stores a copy and starts from it | It stores the copy in `incoming.partial`, renames it to `incoming` once every file is durable and its CRC-32 is right, and stops serving. The server then starts again within the same process: before the engine opens, the copy takes the place of the data, as a restore would. An interrupted copy begins again from nothing, and an interrupted installation is finished at the next start |
 | Kept logs are in the directory `replication` | They are in `kept-logs`, because on macOS, whose disks don't tell capitals from small letters by default, `replication` would be the same name as the file `REPLICATION` |
 
 ## Alternatives

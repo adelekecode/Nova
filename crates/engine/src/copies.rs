@@ -1,0 +1,267 @@
+//! Copies of a whole database for replicas, and putting one in place of a replica's data (RFC 0021).
+//!
+//! A primary makes a copy with the steps of a backup, into a directory of its own data directory, and sends its files.
+//! A replica restores the files that it received into a new directory, and moves them in place of its old data while no
+//! engine has it open.
+
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Read},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use nova_storage::{StorageError, sync};
+use nova_storage::{Wal, WalError};
+
+use crate::{
+    Engine, EngineError, RestoreOptions,
+    backup::name_at,
+    files::at,
+    logs,
+    restore::{MARKER_FILE_NAME, restore},
+};
+
+/// Where a primary makes copies for replicas, in its data directory.
+pub const COPIES_DIRECTORY_NAME: &str = "replica-copies";
+/// Where a replica restores a copy before it takes the place of its data.
+pub const INSTALLING_DIRECTORY_NAME: &str = "installing";
+/// Exists while the old data is gone and the new data is being moved in.
+pub const MOVING_FILE_NAME: &str = "MOVING-COPY";
+
+/// A copy of a database for a replica.
+#[derive(Clone, Debug)]
+pub struct ReplicaCopy {
+    /// Its directory. Paths of its files are relative to it.
+    pub path: PathBuf,
+    /// How many changes of the stream it has. The stream goes on after this one.
+    pub position: u64,
+    /// The CRC-32 of the payload of its last change, or 0 if it has none or its log is gone already.
+    pub checksum: u32,
+    /// All of its files.
+    pub files: Vec<CopyFile>,
+}
+
+/// A file of a copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CopyFile {
+    /// Relative to the directory of the copy, with `/` between parts.
+    pub path: String,
+    pub len: u64,
+    /// The CRC-32 of all of it.
+    pub checksum: u32,
+}
+
+impl Engine {
+    /// Makes a copy of the database for a replica, as a backup would, in [`COPIES_DIRECTORY_NAME`]. Its files stay until
+    /// [`Engine::remove_copy`]. Only one copy or backup is made at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without replication, if a backup or copy is running, there is too little space, or the logs
+    /// can't be read.
+    pub fn make_copy(&self) -> Result<ReplicaCopy, EngineError> {
+        let shared = &self.shared;
+        if shared.replication.get().is_none() {
+            return Err(StorageError::InvalidInput("a copy needs replication").into());
+        }
+        let directory = shared.directory.join(COPIES_DIRECTORY_NAME);
+        fs::create_dir_all(&directory).map_err(|error| at(&directory, error))?;
+        let now = shared.now().wall;
+        let name = format!("copy-{}", name_at(now));
+        let running = shared.backups.start(&directory, &name, now)?;
+        let report = shared.back_up_twice(&directory, &name, Instant::now());
+        drop(running);
+        let report = report?;
+        let removing = |error| {
+            let _ = fs::remove_dir_all(&report.path);
+            error
+        };
+        let position = log_position(&shared.directory, report.first_log).map_err(removing)?;
+        let checksum = if position == 0 {
+            0
+        } else {
+            // Without logs for replicas, the log of the last change is soon gone.
+            self.change_checksum(position)
+                .map_err(removing)?
+                .unwrap_or(0)
+        };
+        let files = list_files(&report.path).map_err(|error| removing(at(&report.path, error)))?;
+        Ok(ReplicaCopy {
+            path: report.path,
+            position,
+            checksum,
+            files,
+        })
+    }
+
+    /// Deletes a copy that [`Engine::make_copy`] made.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the files can't be deleted.
+    pub fn remove_copy(&self, copy: &ReplicaCopy) -> Result<(), EngineError> {
+        match fs::remove_dir_all(&copy.path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&copy.path, error)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Deletes all copies that a primary made for replicas, as those that a crash left behind. Only while no engine has the
+/// directory open.
+///
+/// # Errors
+///
+/// Returns an error if they can't be deleted.
+pub fn remove_copies(directory: &Path) -> Result<(), EngineError> {
+    let copies = directory.join(COPIES_DIRECTORY_NAME);
+    match fs::remove_dir_all(&copies) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&copies, error)),
+        _ => Ok(()),
+    }
+}
+
+/// Where the log `number` begins in the stream, also if it was kept for replicas already.
+fn log_position(directory: &Path, number: u64) -> Result<u64, EngineError> {
+    for path in [
+        logs::path(directory, number),
+        logs::kept_path(directory, number),
+    ] {
+        match Wal::read_position(&path) {
+            Ok(Some(position)) => return Ok(position.position),
+            Ok(None) => break,
+            Err(WalError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(WalError::Corrupt("the log after a copy has no position").into())
+}
+
+/// Returns every file under `root`, in order, with its length and checksum.
+fn list_files(root: &Path) -> io::Result<Vec<CopyFile>> {
+    let mut files = Vec::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(relative) = directories.pop() {
+        for entry in fs::read_dir(root.join(&relative))? {
+            let entry = entry?;
+            let path = relative.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let (len, checksum) = checksum(&root.join(&path))?;
+            let parts: Vec<_> = path
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            files.push(CopyFile {
+                path: parts.join("/"),
+                len,
+                checksum,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Returns the length and CRC-32 of a file.
+///
+/// # Errors
+///
+/// Returns an error if it can't be read.
+pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
+    let mut file = File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = vec![0; 1 << 16];
+    let mut len = 0;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((len, hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+        len += read as u64;
+    }
+}
+
+/// Puts the copy in `copy` in place of the database in `directory`. Everything in `directory` is deleted except the
+/// names in `keep` and `copy` itself, which has to be in it. If this is interrupted, calling it again finishes it. No
+/// engine may have the directory open.
+///
+/// # Errors
+///
+/// Returns an error if the copy is damaged, there is too little space, or a file can't be moved or deleted.
+pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), EngineError> {
+    let installing = directory.join(INSTALLING_DIRECTORY_NAME);
+    let moving = directory.join(MOVING_FILE_NAME);
+    let copy_name = copy
+        .strip_prefix(directory)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .map(|first| first.as_os_str().to_owned())
+        .ok_or(StorageError::InvalidInput(
+            "a copy has to be in the data directory",
+        ))?;
+    if !moving.exists() {
+        let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
+        let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());
+        if !restored || is_empty {
+            match fs::remove_dir_all(&installing) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(at(&installing, error));
+                }
+                _ => {}
+            }
+            let options = RestoreOptions {
+                keep_expired: true,
+                ..RestoreOptions::default()
+            };
+            restore(copy, &installing, options)?;
+        }
+        // The old data goes first, so that nothing of it is mixed with the new.
+        for entry in fs::read_dir(directory).map_err(|error| at(directory, error))? {
+            let entry = entry.map_err(|error| at(directory, error))?;
+            let name = entry.file_name();
+            let stays = name == copy_name
+                || name == INSTALLING_DIRECTORY_NAME
+                || keep.iter().any(|kept| name == *kept);
+            if stays {
+                continue;
+            }
+            let path = entry.path();
+            let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            removed.map_err(|error| at(&path, error))?;
+        }
+        sync::directory(directory).map_err(|error| at(directory, error))?;
+        File::create(&moving)
+            .and_then(|_| sync::parent(&moving))
+            .map_err(|error| at(&moving, error))?;
+    }
+    if installing.exists() {
+        for entry in fs::read_dir(&installing).map_err(|error| at(&installing, error))? {
+            let entry = entry.map_err(|error| at(&installing, error))?;
+            let target = directory.join(entry.file_name());
+            fs::rename(entry.path(), &target).map_err(|error| at(&target, error))?;
+        }
+        sync::directory(directory).map_err(|error| at(directory, error))?;
+        fs::remove_dir(&installing).map_err(|error| at(&installing, error))?;
+    }
+    let copy_root = directory.join(&copy_name);
+    match fs::remove_dir_all(&copy_root) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(at(&copy_root, error)),
+        _ => {}
+    }
+    fs::remove_file(&moving)
+        .and_then(|()| sync::directory(directory))
+        .map_err(|error| at(&moving, error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

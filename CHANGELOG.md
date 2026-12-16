@@ -10,10 +10,11 @@ Nova has not had a release yet.
 
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
-  in, and catches up after it was away, as long as the primary still has the logs (`replication_log_bytes`, 4 GiB by
-  default). A replica answers reads and refuses writes with `READ_ONLY`. It logs in as a user with the new right
-  `replicate`. Replication is off by default and changes nothing for a single server. Copying a whole database to a new
-  replica, promotion, and status come next. [RFC 0021](docs/rfcs/0021-replication.md)
+  in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of
+  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself. A
+  replica answers reads and refuses writes with `READ_ONLY`. It logs in as a user with the new right `replicate`.
+  Replication is off by default and changes nothing for a single server. Promotion and status come next.
+  [RFC 0021](docs/rfcs/0021-replication.md)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.

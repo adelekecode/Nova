@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use nova_replication::{Message, Position};
 use tokio::{
-    io::AsyncWrite,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinHandle,
     time::{interval, sleep, timeout},
@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    BEAT, Hub, PRIMARY_SILENCE,
+    BEAT, Hub, PRIMARY_SILENCE, copy,
     frames::{Messages, send},
 };
 
@@ -41,6 +41,9 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             _ = shutdown.changed() => return,
         };
         hub.note_following(|following| following.connected = false);
+        if hub.has_copy() {
+            return;
+        }
         match result {
             Ok(()) => pause = FIRST_PAUSE,
             Err(error) => {
@@ -73,8 +76,7 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
     };
     send(&mut writer, &Message::Join(join)).await?;
     let mut messages = Messages::new(switched.reader, switched.input);
-    let first = timeout(PRIMARY_SILENCE, messages.next()).await;
-    let mut expected = match first.context("the primary didn't answer JOIN")?? {
+    let mut expected = match answer(hub, &mut messages).await? {
         Some(Message::Continue {
             stream,
             terms,
@@ -88,8 +90,10 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
         Some(Message::Refused { refusal, text }) => {
             bail!("the primary refused with {}: {text}", refusal.code())
         }
-        Some(Message::Copy { .. }) => {
-            bail!("the primary sends a copy, which this version can't take yet")
+        Some(copy @ Message::Copy { .. }) => {
+            // The replica sends nothing more, which tells the primary when it may delete the copy.
+            writer.shutdown().await?;
+            return copy::receive_copy(hub, &mut messages, copy).await;
         }
         Some(_) => bail!("the primary answered JOIN with an unexpected message"),
         None => bail!("the primary closed the connection"),
@@ -141,6 +145,22 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
                 drop(sender);
                 return Ok(());
             }
+        }
+    }
+}
+
+/// Reads how the primary answers JOIN. While it makes a copy, it says every second that it is still there.
+async fn answer<R: AsyncRead + Unpin>(
+    hub: &Hub,
+    messages: &mut Messages<R>,
+) -> anyhow::Result<Option<Message>> {
+    loop {
+        let next = timeout(PRIMARY_SILENCE, messages.next()).await;
+        match next.context("the primary didn't answer JOIN")?? {
+            Some(Message::State(state)) => {
+                hub.note_following(|following| following.primary = Some(state));
+            }
+            answer => return Ok(answer),
         }
     }
 }

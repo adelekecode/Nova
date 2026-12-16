@@ -32,10 +32,18 @@ struct Server {
 
 impl Server {
     async fn start(directory: &Path, settings: &ReplicationSettings) -> Self {
+        Self::start_with(directory, settings, EngineOptions::default()).await
+    }
+
+    async fn start_with(
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+    ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
             replication: prepared.as_ref().and_then(super::Prepared::engine_options),
-            ..EngineOptions::default()
+            ..options
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
@@ -233,4 +241,91 @@ async fn replication_is_refused_where_it_cannot_work() {
     replica.stop().await;
     primary.stop().await;
     plain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
+    // A primary that keeps no logs for replicas that were away.
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    // Small segments, so that logs are soon replaced, and the old ones go once their points are in segments.
+    let mut options = EngineOptions::default();
+    options.limits.memory.segment_points = 2;
+    let primary = Server::start_with(primary_directory.path(), &settings, options).await;
+    write(primary.address, "cpu", 1..=7).await;
+    wait_until("the first changes are gone from the logs", || {
+        primary.engine.find_change(0).unwrap().is_none()
+    })
+    .await;
+
+    // A new replica needs the first changes, which only a copy has. Once it is there, the server stops.
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    assert!(
+        replica_directory
+            .path()
+            .join(super::copy::INCOMING_NAME)
+            .exists()
+    );
+
+    // At its next start, the copy takes the place of its data, and it follows from where the copy ends.
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::copy::INCOMING_NAME)
+            .exists()
+    );
+    assert!(
+        replica_directory
+            .path()
+            .join(super::copy::COPIED_NAME)
+            .exists()
+    );
+    wait_until(
+        "the replica has the points of the copy and after it",
+        || replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7],
+    )
+    .await;
+    write(primary.address, "cpu", 8..=9).await;
+    wait_until("the replica follows after the copy", || {
+        replica.timestamps("cpu").len() == 9
+    })
+    .await;
+    assert_eq!(
+        replica.engine.replication_position(),
+        primary.engine.replication_position()
+    );
+    // The primary deleted the copy once it was sent.
+    let copies = primary_directory
+        .path()
+        .join(nova_engine::COPIES_DIRECTORY_NAME);
+    wait_until("the primary deleted the copy", || {
+        let names = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name());
+        !names
+            .into_iter()
+            .any(|name| name.to_string_lossy().starts_with("copy-"))
+    })
+    .await;
+
+    // A restart goes on where the replica was, also before anything follows the copy.
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 10..=10).await;
+    wait_until("the replica caught up after a restart", || {
+        replica.timestamps("cpu").len() == 10
+    })
+    .await;
+
+    replica.stop().await;
+    primary.stop().await;
 }
