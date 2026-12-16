@@ -31,15 +31,50 @@ const MAX_PAUSE: Duration = Duration::from_secs(10);
 /// How many messages of changes wait to be stored at most. The primary waits beyond that.
 const WAITING_CHANGES: usize = 4;
 
-/// Follows the primary until the server shuts down or this replica is promoted. Connects again after a failure.
+/// Follows the primary while this server is a replica, until the server shuts down. Waits while it is the primary,
+/// since `REPLICA OF` can make it a replica again.
 pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    if hub.follow_options().is_none() {
+    if hub.is_witness() {
         return;
     }
     let Some(mut promotions) = hub.take_promotions() else {
         return;
     };
     let mut retarget = hub.retarget.subscribe();
+    loop {
+        while hub.follow_options().is_none() || hub.role() != Role::Replica {
+            tokio::select! {
+                changed = retarget.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                Some(promotion) = promotions.recv() => {
+                    // The role changed while it was asked.
+                    if promotion.force {
+                        promote_now(&hub, promotion).await;
+                    } else {
+                        promotion.into_answer().send(Err(Refusal::new("NOT_REPLICA", "this server isn't a replica")));
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
+        }
+        follow_while_replica(&hub, &mut promotions, &mut retarget, &mut shutdown).await;
+        if hub.has_copy() || *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// Follows the primary until the server shuts down, this replica is promoted, or it received a copy. Connects again
+/// after a failure.
+async fn follow_while_replica(
+    hub: &Arc<Hub>,
+    promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
     let mut pause = FIRST_PAUSE;
     loop {
         let Some(options) = hub.follow_options() else {
@@ -47,7 +82,7 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         };
         retarget.mark_unchanged();
         let result = tokio::select! {
-            result = follow_once(&hub, &options, &mut promotions, &mut retarget) => result,
+            result = follow_once(hub, &options, promotions, retarget) => result,
             _ = shutdown.changed() => return,
         };
         hub.note_following(|following| following.connected = false);
@@ -57,7 +92,7 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         match result {
             Ok(None) => pause = FIRST_PAUSE,
             Ok(Some(promotion)) => {
-                promote_now(&hub, promotion).await;
+                promote_now(hub, promotion).await;
             }
             Err(error) => {
                 let error = format!("{error:#}");
@@ -81,7 +116,7 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 Some(promotion) = promotions.recv() => {
                     // Not connected: only a forced promotion can happen.
                     if promotion.force {
-                        promote_now(&hub, promotion).await;
+                        promote_now(hub, promotion).await;
                         if hub.role() != Role::Replica {
                             return;
                         }
@@ -132,8 +167,11 @@ enum Joined {
     },
 }
 
-/// Connects to the primary, and says where this replica is.
-async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Joined> {
+/// Connects to the primary, says where this replica is, and returns the first answer that isn't `STATE`.
+async fn ask_to_join(
+    hub: &Arc<Hub>,
+    options: &nova_client::Options,
+) -> anyhow::Result<(Writer, Messages<Reader>, Option<Message>)> {
     let switched = options
         .switch_protocol("REPLICATE 1 1\n")
         .await
@@ -148,7 +186,42 @@ async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<
     };
     send(&mut writer, &Message::Join(join)).await?;
     let mut messages = Messages::new(switched.reader, switched.input);
-    match answer(hub, &mut messages).await? {
+    let answer = answer(hub, &mut messages).await?;
+    Ok((writer, messages, answer))
+}
+
+/// What another server answers a server that would follow it, for `REPLICA OF`.
+pub(super) enum Probe {
+    /// It would send its changes, or a copy.
+    Fits,
+    /// The two histories split. These are its terms.
+    Diverged(nova_replication::Terms),
+    /// It refuses for another reason.
+    Refused(String),
+}
+
+/// Asks another server whether this one can follow it, and ends the connection. Nothing is stored.
+///
+/// # Errors
+///
+/// Fails when the other server can't be reached or answers nonsense.
+pub(super) async fn probe(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Probe> {
+    let (_writer, _messages, answer) = ask_to_join(hub, options).await?;
+    Ok(match answer {
+        Some(Message::Continue { .. } | Message::Copy { .. }) => Probe::Fits,
+        Some(Message::Diverged { terms, .. }) => Probe::Diverged(terms),
+        Some(Message::Refused { refusal, text }) => {
+            Probe::Refused(format!("{}: {text}", refusal.code()))
+        }
+        Some(_) => bail!("it answered JOIN with an unexpected message"),
+        None => bail!("it closed the connection"),
+    })
+}
+
+/// Connects to the primary, and says where this replica is.
+async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Joined> {
+    let (mut writer, messages, answer) = ask_to_join(hub, options).await?;
+    match answer {
         Some(Message::Continue {
             stream,
             terms,
@@ -165,6 +238,9 @@ async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<
         }
         Some(Message::Refused { refusal, text }) => {
             bail!("the primary refused with {}: {text}", refusal.code())
+        }
+        Some(Message::Diverged { text, .. }) => {
+            bail!("the primary refused with DIVERGED: {text}")
         }
         Some(copy @ Message::Copy { .. }) => {
             // The replica sends nothing more, which tells the primary when it may delete the copy.

@@ -122,6 +122,29 @@ impl Terms {
         (term.id == id).then(|| (term, self.0.get(index + 1).map(|next| next.start)))
     }
 
+    /// Returns the last position that this history and `other` share: the changes after it in a log of this history
+    /// may be missing in `other`. That is where the first term that differs begins, in either history. Two histories
+    /// without a common first term share nothing.
+    #[must_use]
+    pub fn shared_with(&self, other: &Self) -> Position {
+        let common = self
+            .0
+            .iter()
+            .zip(&other.0)
+            .take_while(|(own, theirs)| own.number == theirs.number && own.id == theirs.id)
+            .count();
+        if common == 0 {
+            return Position::ZERO;
+        }
+        let next = |terms: &Self| terms.0.get(common).map(|term| term.start);
+        match (next(self), next(other)) {
+            (Some(own), Some(theirs)) => own.min(theirs),
+            (Some(start), None) | (None, Some(start)) => start,
+            // The same terms: only the payloads differ, so nothing after the last term's beginning is shared.
+            (None, None) => self.0[common - 1].start,
+        }
+    }
+
     /// Returns whether a server whose last change has this term and position has nothing that this history lacks, up
     /// to `end`, the last position of this history.
     #[must_use]
@@ -319,5 +342,25 @@ mod tests {
             decide(Some(0), &foreign),
             Decision::Refuse(Refusal::OtherStream)
         );
+    }
+
+    #[test]
+    fn two_histories_share_the_changes_up_to_the_first_term_that_differs() {
+        let mut own = Terms::first(id(1));
+        own.begin(id(2), Position::new(100));
+        let mut theirs = own.clone();
+        assert_eq!(own.shared_with(&theirs), Position::new(100));
+        // The voters chose another server at 80, and this one went on writing in term 2 from 100.
+        theirs = Terms::first(id(1));
+        theirs.begin_numbered(3, id(3), Position::new(80)).unwrap();
+        assert_eq!(own.shared_with(&theirs), Position::new(80));
+        assert_eq!(theirs.shared_with(&own), Position::new(80));
+        // The other one went on in term 1 for longer.
+        let mut later = Terms::first(id(1));
+        later.begin(id(4), Position::new(150));
+        assert_eq!(own.shared_with(&later), Position::new(100));
+        // The other one is behind, in the same first term.
+        assert_eq!(own.shared_with(&Terms::first(id(1))), Position::new(100));
+        assert_eq!(own.shared_with(&Terms::first(id(9))), Position::ZERO);
     }
 }

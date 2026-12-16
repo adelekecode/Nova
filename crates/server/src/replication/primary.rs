@@ -174,6 +174,16 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             );
             copy::send_copy(hub, messages, writer).await.map(|()| None)
         }
+        Answer::Refuse(Refusal::Diverged) => {
+            let text = "the replica has changes that this primary doesn't";
+            warn!(replica = name, text, "refused a replica");
+            // The replica learns where the histories split from the terms.
+            let terms = hub.lock_state().terms.clone();
+            let text = text.to_owned();
+            send(writer, &Message::Diverged { terms, text })
+                .await
+                .map(|()| None)
+        }
         Answer::Refuse(refusal) => {
             let text = match refusal {
                 Refusal::Diverged => "the replica has changes that this primary doesn't",

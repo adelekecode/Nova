@@ -77,6 +77,10 @@ fn every_kind() -> Vec<Message> {
             refusal: Refusal::Other(200),
             text: String::new(),
         },
+        Message::Diverged {
+            terms: terms(),
+            text: "the histories split after 48,210".to_owned(),
+        },
     ]
 }
 

@@ -30,6 +30,7 @@ to write and query over HTTP.
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
 | `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
+| `REPLICA OF <address>` | Follow [another primary](#following-another-primary) of the same data |
 | `REPLICATE <lowest> <highest>` | Only for replicas: turn this connection into a [replication](#replication) stream |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -366,8 +367,24 @@ primary with what it has. Writes that only the old primary had are lost, and two
 would part ways for good. A replica that is still receiving a copy of the data can't be promoted at all.
 
 `REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
-again, in a new term. Other replicas don't follow the new primary by themselves yet: start them with a new data
-directory and `replica_of` set to it. Both commands need the right `admin`.
+again, in a new term. Other replicas don't follow the new primary by themselves yet: send them `REPLICA OF`. Both
+commands need the right `admin`.
+
+### Following another primary
+
+`REPLICA OF <address>` makes a replica follow another primary, and makes an old primary a replica of the new one, also
+one that still accepts writes because it never heard of the promotion. First it asks the other server whether it has
+every change of this one, and changes nothing unless it does:
+
+- **If it does,** the answer is `OK`, and this server follows it from where it is, also after a restart. An old
+  primary stops accepting writes before it asks, and accepts them again if the answer is no.
+- **If this server has changes that the other one lacks,** such as the last writes of an old primary that weren't
+  copied before a forced promotion, the answer is `DIVERGED`, with how many there are. Keep the data directory if they
+  matter, and start a new replica with an empty one.
+- **If the other server doesn't answer or refuses,** the answer is `PRIMARY_UNREACHABLE`.
+
+With failover on, a primary can't follow another server, since the voters choose the primary; a server that the voters
+replaced can. It needs the right `admin`.
 
 ### Automatic failover
 
@@ -491,14 +508,16 @@ identifier that a client can match on without parsing the human-readable message
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
 | `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary. A primary that hands over to a replica answers the same |
 | `REPLACED` | A replica [took over](#promoting-a-replica) from this server, which accepts no writes. The message names it |
-| `NOT_REPLICA` | `REPLICA PROMOTE` was sent to a server that isn't a replica |
-| `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is |
+| `NOT_REPLICA` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to one that can't follow another now |
+| `DIVERGED` | `REPLICA OF`: this server has changes that the other one lacks. The message says how many. Nothing changed |
+| `REPLICA_OF_FAILED` | `REPLICA OF` couldn't store the new role. The message says why |
+| `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
 | `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
-| `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica while [automatic failover](#automatic-failover) chooses the primary |
+| `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
 | `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |

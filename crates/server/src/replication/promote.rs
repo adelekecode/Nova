@@ -22,7 +22,7 @@ use crate::commands::Refusal;
 pub const TAKE_OVER_TIME: Duration = Duration::from_secs(30);
 
 /// The commands of replication that clients can send.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplicaCommand {
     /// `REPLICA`: the role, the positions, and each replica with its distance.
     Show,
@@ -32,11 +32,13 @@ pub enum ReplicaCommand {
     /// `REPLICA PROMOTE ALONE`: become the primary without the voters of automatic failover, and turn failover off on
     /// this server for good. For when a majority of the voters is lost.
     PromoteAlone,
+    /// `REPLICA OF <address>`: follow another primary of the same stream.
+    Of(String),
 }
 
-const FORMS: &str = "REPLICA, or REPLICA PROMOTE [FORCE | ALONE]";
+const FORMS: &str = "REPLICA, REPLICA PROMOTE [FORCE | ALONE], or REPLICA OF <address>";
 
-/// Parses `REPLICA [PROMOTE [FORCE | ALONE]]`, if the words are that command. The name has to be the whole first word, so
+/// Parses `REPLICA [PROMOTE [FORCE | ALONE] | OF <address>]`, if the words are that command. The name has to be the whole first word, so
 /// that `REPLICATE` is another command.
 pub fn parse_replica(words: &[&str]) -> Option<Result<ReplicaCommand, Refusal>> {
     let (name, arguments) = words.split_first()?;
@@ -53,6 +55,7 @@ pub fn parse_replica(words: &[&str]) -> Option<Result<ReplicaCommand, Refusal>> 
         [promote, alone] if is(promote, "PROMOTE") && is(alone, "ALONE") => {
             Ok(ReplicaCommand::PromoteAlone)
         }
+        [of, address] if is(of, "OF") => Ok(ReplicaCommand::Of((*address).to_owned())),
         _ => Err(Refusal::new(
             "INVALID_ARGUMENT",
             format!("unknown form of REPLICA, expected {FORMS}"),
@@ -116,6 +119,11 @@ impl Hub {
             ReplicaCommand::PromoteAlone => {
                 let message = self.promote_alone().await?;
                 warn!(message, "promoted without the voters");
+                Ok(Reply::ok())
+            }
+            ReplicaCommand::Of(address) => {
+                let message = self.follow_other(&address).await?;
+                info!(message, "REPLICA OF");
                 Ok(Reply::ok())
             }
         }
@@ -582,9 +590,14 @@ mod tests {
             parse("REPLICA PROMOTE alone"),
             Some(Ok(ReplicaCommand::PromoteAlone))
         );
+        assert_eq!(
+            parse("replica of 10.0.0.5:7422"),
+            Some(Ok(ReplicaCommand::Of("10.0.0.5:7422".to_owned())))
+        );
         for wrong in [
             "REPLICA PROMOTE ALONE FORCE",
-            "REPLICA OF a:1",
+            "REPLICA OF",
+            "REPLICA OF a:1 b:2",
             "REPLICA PROMOTE NOW",
             "REPLICA PROMOTE FORCE NOW",
         ] {
