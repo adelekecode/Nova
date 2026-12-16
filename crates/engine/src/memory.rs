@@ -2,7 +2,7 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
@@ -10,7 +10,7 @@ use std::{
 
 use nova_index::{IndexLimits, SeriesIndex};
 use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
-use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
+use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
 use crate::EngineError;
@@ -282,8 +282,15 @@ impl Memory {
         is_careful: bool,
         created: &mut Vec<SeriesId>,
     ) -> Result<Vec<(SeriesId, Point)>, EngineError> {
+        // Points of one series are mostly next to each other, and share its key. Comparing keys that are shared is
+        // quick.
+        let mut last: Option<(&SeriesKey, SeriesId)> = None;
         let known = records.iter().map(|WalRecord { series, point }| {
-            let id = self.index.id(series)?;
+            let id = match last {
+                Some((key, id)) if key == series => id,
+                _ => self.index.id(series)?,
+            };
+            last = Some((series, id));
             Some((id, point.clone()))
         });
         if let Some(known) = known.collect() {
@@ -710,7 +717,7 @@ impl Memory {
 /// The points of many series that were written during one period.
 #[derive(Default)]
 pub struct Segment {
-    series: HashMap<SeriesId, Buffer>,
+    series: IdMap<Buffer>,
     points: usize,
     buffer_bytes: usize,
     /// The latest timestamp of any point.

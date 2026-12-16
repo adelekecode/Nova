@@ -172,6 +172,18 @@ impl WalFrame {
         Self::encode(size, |payload| payload::add_point(payload, series, point))
     }
 
+    /// Checks that [`Self::record`] can encode a point of a series, without encoding one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that [`Self::record`] would.
+    pub fn check_record(series: &SeriesKey) -> Result<(), WalError> {
+        if payload::check_point(series)? > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::BatchTooLarge);
+        }
+        Ok(())
+    }
+
     /// Encodes multiple points as one atomic frame.
     ///
     /// # Errors
