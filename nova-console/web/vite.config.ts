@@ -40,8 +40,8 @@ export default defineConfig(({ mode }) => {
     // What functions/ does at Cloudflare. The port is the one in the GitHub app for local work.
     server: {
       port: 4400, strictPort: true,
-      // The docs show the repository's own documents.
-      fs: { allow: [".", "../../docs", "../../clients", "../../crates/client", "../../README.md"] },
+      // The docs show the repository's own documents, and the page of benchmarks its results.
+      fs: { allow: [".", "../../docs", "../../clients", "../../crates/client", "../../README.md", "../../benchmarks/results"] },
       proxy: { "/api": { target: origin, changeOrigin: true, ws: true }, "/auth": origin },
     },
   };

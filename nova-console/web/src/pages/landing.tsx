@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Benchmarks } from "../landing/benchmarks.tsx";
 import { Comparison } from "../landing/comparison.tsx";
+import { FourDatabases } from "../landing/four-databases.tsx";
 import { Finale, Story, useStory } from "../landing/story.tsx";
 import type { Limits } from "../lib/api.ts";
 import { bytes, count } from "../lib/format.ts";
@@ -48,6 +49,7 @@ export function Landing() {
         <Story story={story} />
         <Benchmarks />
         <Comparison />
+        <FourDatabases />
 
         <section className="relative border-y border-line bg-surface">
           <div className={`${wide} py-20 lg:py-28`}>
