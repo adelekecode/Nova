@@ -88,11 +88,61 @@ impl Terms {
         term
     }
 
+    /// Adds the term that the voters of automatic failover chose, with their number, at `start`, and returns it. Fails
+    /// unless the number is higher than the last one, by at most [`MAX_TERM_JUMP`].
+    ///
+    /// # Errors
+    ///
+    /// Says why the number can't follow the last term.
+    pub fn begin_numbered(
+        &mut self,
+        number: u64,
+        id: TermId,
+        start: Position,
+    ) -> Result<Term, &'static str> {
+        let last = self.last();
+        if number <= last.number || number - last.number > MAX_TERM_JUMP {
+            return Err(
+                "the voters chose a term whose number doesn't follow the last term of this server",
+            );
+        }
+        let term = Term {
+            number,
+            id,
+            start: start.max(last.start),
+        };
+        self.0.push(term);
+        Ok(term)
+    }
+
     /// Returns the term with this number and ID, and where the next one begins, if there is one.
     fn find(&self, number: u64, id: TermId) -> Option<(Term, Option<Position>)> {
         let index = self.0.iter().position(|term| term.number == number)?;
         let term = self.0[index];
         (term.id == id).then(|| (term, self.0.get(index + 1).map(|next| next.start)))
+    }
+
+    /// Returns the last position that this history and `other` share: the changes after it in a log of this history
+    /// may be missing in `other`. That is where the first term that differs begins, in either history. Two histories
+    /// without a common first term share nothing.
+    #[must_use]
+    pub fn shared_with(&self, other: &Self) -> Position {
+        let common = self
+            .0
+            .iter()
+            .zip(&other.0)
+            .take_while(|(own, theirs)| own.number == theirs.number && own.id == theirs.id)
+            .count();
+        if common == 0 {
+            return Position::ZERO;
+        }
+        let next = |terms: &Self| terms.0.get(common).map(|term| term.start);
+        match (next(self), next(other)) {
+            (Some(own), Some(theirs)) => own.min(theirs),
+            (Some(start), None) | (None, Some(start)) => start,
+            // The same terms: only the payloads differ, so nothing after the last term's beginning is shared.
+            (None, None) => self.0[common - 1].start,
+        }
     }
 
     /// Returns whether a server whose last change has this term and position has nothing that this history lacks, up
@@ -134,6 +184,13 @@ pub fn decide_join(
     join: &JoinRequest,
 ) -> Decision {
     let can_send_from = |after: Position| kept.is_some_and(|kept| kept <= after && after <= end);
+    // Its own changes split from these, and are set aside: whatever it has goes.
+    if join.wants_copy {
+        if join.stream != stream && !join.stream.is_none() {
+            return Decision::Refuse(Refusal::OtherStream);
+        }
+        return Decision::Copy;
+    }
     let Some(last) = join.last else {
         // A new replica: it can only follow a stream that the logs have from its beginning.
         if !join.stream.is_none() && join.stream != stream {
@@ -192,7 +249,29 @@ mod tests {
                 checksum: 7,
             }),
             newest_record: 1,
+            wants_copy: false,
         }
+    }
+
+    #[test]
+    fn the_voters_number_may_skip_terms_but_never_go_back() {
+        let mut terms = history();
+        assert!(
+            terms
+                .begin_numbered(2, id(3), Position::new(50_000))
+                .is_err()
+        );
+        assert!(
+            terms
+                .begin_numbered(3 + MAX_TERM_JUMP, id(3), Position::new(50_000))
+                .is_err()
+        );
+        let term = terms
+            .begin_numbered(5, id(3), Position::new(50_000))
+            .unwrap();
+        assert_eq!((term.number, term.start), (5, Position::new(50_000)));
+        assert_eq!(Terms::new(terms.as_slice().to_vec()).unwrap(), terms);
+        assert_eq!(terms.term_of(Position::new(50_001)).number, 5);
     }
 
     #[test]
@@ -271,5 +350,37 @@ mod tests {
             decide(Some(0), &foreign),
             Decision::Refuse(Refusal::OtherStream)
         );
+        // A replica that set its own changes aside gets a copy, however much the logs still have.
+        for (stream, last) in [(stream, Some((1, id(1), 48_215))), (StreamId::NONE, None)] {
+            let mut wants = join(stream, last);
+            wants.wants_copy = true;
+            assert_eq!(decide(Some(0), &wants), Decision::Copy);
+        }
+        let mut foreign = foreign;
+        foreign.wants_copy = true;
+        assert_eq!(
+            decide(Some(0), &foreign),
+            Decision::Refuse(Refusal::OtherStream)
+        );
+    }
+
+    #[test]
+    fn two_histories_share_the_changes_up_to_the_first_term_that_differs() {
+        let mut own = Terms::first(id(1));
+        own.begin(id(2), Position::new(100));
+        let mut theirs = own.clone();
+        assert_eq!(own.shared_with(&theirs), Position::new(100));
+        // The voters chose another server at 80, and this one went on writing in term 2 from 100.
+        theirs = Terms::first(id(1));
+        theirs.begin_numbered(3, id(3), Position::new(80)).unwrap();
+        assert_eq!(own.shared_with(&theirs), Position::new(80));
+        assert_eq!(theirs.shared_with(&own), Position::new(80));
+        // The other one went on in term 1 for longer.
+        let mut later = Terms::first(id(1));
+        later.begin(id(4), Position::new(150));
+        assert_eq!(own.shared_with(&later), Position::new(100));
+        // The other one is behind, in the same first term.
+        assert_eq!(own.shared_with(&Terms::first(id(1))), Position::new(100));
+        assert_eq!(own.shared_with(&Terms::first(id(9))), Position::ZERO);
     }
 }

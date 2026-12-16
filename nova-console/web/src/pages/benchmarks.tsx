@@ -55,7 +55,7 @@ function Opening() {
             Nova, VictoriaMetrics, QuestDB and TimescaleDB took the same day of data on the same machine, and then answered the same three questions about it. Each was set up twice where it can be: once allowed to lose the last second on a power failure, and once promising to lose nothing it confirmed.
           </p>
           <p className="max-w-[56ch] text-[17px] text-muted">
-            VictoriaMetrics writes the fastest and stores the least, but it can't promise to lose nothing. With that promise, Nova writes the most. On reads, TimescaleDB with columns answers an hour of one series the fastest and VictoriaMetrics answers the other two questions the fastest. Nova is second on two of the three questions and third on the other.
+            VictoriaMetrics writes the fastest, but it can't promise to lose nothing. With that promise, Nova writes the most, and it stores the least. On reads, Nova answers the hourly averages the fastest, of one series and of 100, and every point of an hour the fastest from 8 clients. TimescaleDB with columns answers an hour of one series the fastest from 1 client.
           </p>
         </div>
         <dl className="mt-12 grid divide-y divide-line border-y border-line lg:grid-cols-3 lg:divide-x lg:divide-y-0">

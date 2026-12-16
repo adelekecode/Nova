@@ -19,8 +19,9 @@ use nova_types::Retention;
 use toml::de::{DeTable, DeValue};
 
 use crate::{
-    IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory,
-    replication::ReplicationSettings,
+    IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits,
+    concurrency::usable_memory,
+    replication::{FailoverMode, ReplicationSettings, Voters},
 };
 
 /// Stands for no address in `listen`.
@@ -305,6 +306,12 @@ fn settings() -> Vec<Setting> {
         .at_least(1)
         .unwise_below(1 << 20, "this makes many small files"),
         setting(
+            "max_segment_age_ms",
+            "How long the first point of a memory segment can wait before the segment moves to disk, in milliseconds. \
+             With 0, it waits until the segment is full",
+            |config| &mut config.engine.limits.memory.segment_age,
+        ),
+        setting(
             "max_concurrent_queries",
             "Maximum number of queries that run at once. Others wait. The default is one less than the number of \
              cores, but at least 4, and not more than can share an eighth of the memory",
@@ -374,6 +381,12 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.replication.replica_name,
         ),
         setting(
+            "max_replica_lag_ms",
+            "How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, \
+             the default, sets no limit. Queries are answered either way",
+            |config| &mut config.replication.max_lag_ms,
+        ),
+        setting(
             "primary_user",
             "The user as which a replica logs in to its primary. It needs the right replicate",
             |config| &mut config.replication.primary_user,
@@ -397,6 +410,70 @@ fn settings() -> Vec<Setting> {
             "primary_allow_unencrypted",
             "Whether a replica may connect without encryption to a primary on another machine. Off by default",
             |config| &mut config.replication.primary_allow_unencrypted,
+        ),
+        setting(
+            "failover",
+            "Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which \
+             promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md",
+            |config| &mut config.replication.failover.mode,
+        ),
+        setting(
+            "voters",
+            "The address of every voter for automatic failover, this server included, in the same order on all of \
+             them. At least three, such as two servers with data and a witness",
+            |config| &mut config.replication.failover.voters,
+        )
+        .in_lists(),
+        setting(
+            "failover_lease_ms",
+            "How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover \
+             is on, and the other voters wait a second longer before they choose another primary",
+            |config| &mut config.replication.failover.lease_ms,
+        )
+        .at_least(500),
+        setting(
+            "max_failover_lag_ms",
+            "How far behind its primary a replica may have been at its last contact, in milliseconds, and still take \
+             over by itself",
+            |config| &mut config.replication.failover.max_lag_ms,
+        )
+        .at_least(1),
+        setting(
+            "failover_stall_ms",
+            "How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of \
+             a primary and stops standing for one. A disk that is full doesn't count",
+            |config| &mut config.replication.failover.stall_ms,
+        )
+        .at_least(1000),
+        setting(
+            "witness",
+            "This server only votes for automatic failover, and has no data. It needs a data directory of its own",
+            |config| &mut config.replication.failover.witness,
+        ),
+        setting(
+            "voters_user",
+            "The user as which a voter logs in to the others. It needs the right replicate",
+            |config| &mut config.replication.failover.user,
+        ),
+        setting(
+            "voters_password_file",
+            "A file with the password with which a voter logs in to the others",
+            |config| &mut config.replication.failover.password_file,
+        ),
+        setting(
+            "voters_tls",
+            "Whether a voter encrypts its connections to the others",
+            |config| &mut config.replication.failover.tls,
+        ),
+        setting(
+            "voters_tls_ca",
+            "Certificates that a voter trusts for the others, in PEM. Those of the system by default",
+            |config| &mut config.replication.failover.tls_ca,
+        ),
+        setting(
+            "voters_allow_unencrypted",
+            "Whether a voter may connect without encryption to others on another machine. Off by default",
+            |config| &mut config.replication.failover.allow_unencrypted,
         ),
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]
@@ -438,6 +515,8 @@ struct Setting {
     is_size: bool,
     /// Whether the option can also follow every subcommand, and not only [`CHECK_CONFIG`].
     is_global: bool,
+    /// Whether a file can have a list of texts, which stands for them separated by commas.
+    is_list: bool,
 }
 
 /// Declares a setting that sets this field.
@@ -454,6 +533,7 @@ fn setting<T: Value>(
         unwise: None,
         is_size: false,
         is_global: false,
+        is_list: false,
     }
 }
 
@@ -471,6 +551,11 @@ impl Setting {
     /// Lets the number have a unit of [`UNITS`].
     const fn in_bytes(mut self) -> Self {
         self.is_size = true;
+        self
+    }
+
+    const fn in_lists(mut self) -> Self {
+        self.is_list = true;
         self
     }
 
@@ -670,6 +755,33 @@ impl Value for Duration {
 
 impl Value for IncompleteAnswers {
     const KIND: Kind = Kind::Text("answer or refuse");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for FailoverMode {
+    const KIND: Kind = Kind::Text("off, observe, or on");
+
+    fn read(text: &OsStr) -> Option<Self> {
+        text.to_str()?.parse().ok()
+    }
+
+    fn show(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for Voters {
+    const KIND: Kind = Kind::Text(
+        "a list of hosts and ports, such as [\"10.0.0.5:7422\", \"10.0.0.6:7422\", \"10.0.0.7:7422\"], or with commas \
+         between them in an option",
+    );
 
     fn read(text: &OsStr) -> Option<Self> {
         text.to_str()?.parse().ok()
@@ -894,6 +1006,16 @@ impl Loader {
                 (Kind::Text(_), DeValue::String(text)) => Some(text.to_string()),
                 (Kind::Number, DeValue::String(text)) if setting.is_size => Some(text.to_string()),
                 (Kind::Switch, DeValue::Boolean(value)) => Some(value.to_string()),
+                (Kind::Text(_), DeValue::Array(items)) if setting.is_list => {
+                    let texts: Option<Vec<String>> = items
+                        .iter()
+                        .map(|item| match item.get_ref() {
+                            DeValue::String(text) => Some(text.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    texts.map(|texts| texts.join(","))
+                }
                 (Kind::Number, DeValue::Integer(number)) => {
                     let number = u64::from_str_radix(number.as_str(), number.radix());
                     number.ok().map(|number| number.to_string())

@@ -85,7 +85,9 @@ impl FromIterator<Right> for Rights {
 pub const fn right_for(request: &Request) -> Option<Right> {
     match request {
         Request::Login(_) | Request::Connection(_) => None,
-        Request::Replicate(..) => Some(Right::Replicate),
+        Request::Replicate(..) | Request::Vote(..) => Some(Right::Replicate),
+        // It shows the ID of the stream, and a promotion changes which server takes writes.
+        Request::Replica(_) => Some(Right::Admin),
         Request::Info => Some(Right::Read),
         Request::Nova(command) => match command {
             Command::Ping => None,
@@ -129,7 +131,10 @@ pub const fn changes_data(request: &Request) -> bool {
         | Request::Login(_)
         | Request::Connection(_)
         | Request::Info
-        | Request::Replicate(..) => false,
+        | Request::Replicate(..)
+        | Request::Vote(..)
+        // A replica has to accept it, to become the primary.
+        | Request::Replica(_) => false,
         Request::Nova(_) | Request::TimeSeries(_) => {
             matches!(right_for(request), Some(Right::Write | Right::Admin))
         }

@@ -458,6 +458,7 @@ dependencies = [
  "nova-prometheus",
  "nova-promql",
  "nova-protocol",
+ "nova-replication",
  "nova-server",
  "nova-storage",
  "nova-types",
@@ -529,6 +530,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "getrandom",
+ "sha2",
  "thiserror",
 ]
 

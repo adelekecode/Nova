@@ -1,13 +1,13 @@
 /**
- * Nova next to VictoriaMetrics, QuestDB, and TimescaleDB, measured on 16 December 2026. The numbers come from
- * benchmarks/results/2026-12-16-four-databases/summary.json, which benchmarks/comparison/http_compare.py writes, and
+ * Nova next to VictoriaMetrics, QuestDB, and TimescaleDB, measured again on 16 December 2026 after Nova's writes got
+ * faster. The numbers come from benchmarks/results/2026-12-16-faster-writes/summary.json, which benchmarks/comparison/http_compare.py writes, and
  * the README.md next to it says how they were taken. Only this file reads it, so the pages stay as they are if it
  * changes shape.
  */
-import summary from "../../../../benchmarks/results/2026-12-16-four-databases/summary.json";
+import summary from "../../../../benchmarks/results/2026-12-16-faster-writes/summary.json";
 
 export const MEASURED = "16 December 2026";
-export const REPORT = "https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-16-four-databases/README.md";
+export const REPORT = "https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-16-faster-writes/README.md";
 export const HARNESS = "https://github.com/adelekecode/Nova/tree/dev/benchmarks/comparison";
 
 /** The median of three rounds, with the lowest and the highest. */
@@ -29,7 +29,7 @@ const all = summary as unknown as Record<string, Setup> & {
 };
 
 export const DATABASES = {
-  nova: { name: "Nova", version: "dev at 00cf9e1" },
+  nova: { name: "Nova", version: "dev at f0032ea" },
   victoriametrics: { name: "VictoriaMetrics", version: "1.158.0" },
   questdb: { name: "QuestDB", version: "10.3.0" },
   timescaledb: { name: "TimescaleDB", version: "2.32.3, on PostgreSQL 16" },

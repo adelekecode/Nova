@@ -7,7 +7,13 @@ use nova_protocol::{
     timeseries::{self, TimeSeriesCommand},
 };
 
-use crate::{VERSION, commands::Refusal, monitor::RequestKind, timeseries::Prepared};
+use crate::{
+    VERSION,
+    commands::Refusal,
+    monitor::RequestKind,
+    replication::{ReplicaCommand, parse_replica},
+    timeseries::Prepared,
+};
 
 /// A request from a client that speaks RESP.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +30,10 @@ pub enum Request {
     Connection(Connection),
     /// A replica asks to follow, in one of these versions of the protocol. Only in Nova's own protocol.
     Replicate(u32, u32),
+    /// Another voter of automatic failover connects, in one of these versions, from its place in the list of voters.
+    Vote(u32, u32, usize),
+    /// `REPLICA`: shows where replication stands, or promotes a replica.
+    Replica(ReplicaCommand),
 }
 
 impl Request {
@@ -34,7 +44,8 @@ impl Request {
             Self::TimeSeries(command) => Prepared::kind(command),
             Self::Info => RequestKind::Info,
             Self::Login(_) => RequestKind::Auth,
-            Self::Connection(_) | Self::Replicate(..) => RequestKind::Connection,
+            Self::Connection(_) | Self::Replicate(..) | Self::Vote(..) => RequestKind::Connection,
+            Self::Replica(_) => RequestKind::Replica,
         }
     }
 }
@@ -104,6 +115,9 @@ pub fn parse_request(arguments: &[&[u8]]) -> Result<Request, Refusal> {
         .is_some_and(|start| start.eq_ignore_ascii_case("TS."))
     {
         return Ok(Request::TimeSeries(timeseries::parse(name, arguments)?));
+    }
+    if let Some(command) = parse_replica(&words) {
+        return command.map(Request::Replica);
     }
     let upper = name.to_ascii_uppercase();
     let arguments: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();

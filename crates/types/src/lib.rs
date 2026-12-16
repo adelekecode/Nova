@@ -6,17 +6,17 @@ mod retention;
 mod series;
 mod sum;
 
-use std::{borrow::Borrow, fmt};
+use std::{borrow::Borrow, fmt, sync::Arc};
 
 pub use bounds::Bounds;
 pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
-    ADDED_SERIES_BYTES, Counted, InvalidLabels, InvalidSelector, InvalidSeries, LabelFilter,
-    LabelMatcher, LabelSet, Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
-    MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, NameKind,
-    RESERVED_LABEL, STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, is_valid_label_name, quote,
-    unquote,
+    ADDED_SERIES_BYTES, Counted, IdHasher, IdMap, InvalidLabels, InvalidSelector, InvalidSeries,
+    LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES,
+    MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind,
+    NameKind, RESERVED_LABEL, STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey,
+    is_valid_label_name, quote, unquote,
 };
 pub use sum::Sum;
 
@@ -40,9 +40,9 @@ impl Point {
     }
 }
 
-/// A validated metric name.
+/// A validated metric name. A copy shares the text, so that it takes no allocation.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MetricName(String);
+pub struct MetricName(Arc<str>);
 
 impl MetricName {
     /// Creates a metric name containing ASCII letters, digits, `_`, `-`, `.`, or `:`.
@@ -56,7 +56,7 @@ impl MetricName {
         if value.len() > MAX_METRIC_NAME_BYTES || !Self::has_valid_characters(&value) {
             return Err(InvalidMetricName);
         }
-        Ok(Self(value))
+        Ok(Self(value.into()))
     }
 
     fn has_valid_characters(name: &str) -> bool {

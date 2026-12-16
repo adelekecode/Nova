@@ -22,6 +22,9 @@ pub enum Frame {
     /// An intact record of `len` bytes that says where the log begins in the stream of replication. Only salted logs
     /// have one, as their first frame.
     Position { len: usize, position: LogPosition },
+    /// An intact command of `len` bytes, such as a deletion, which the engine carried out when it wrote it. Only salted
+    /// logs have them.
+    Command { len: usize, command: Vec<u8> },
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
     /// A frame of `len` bytes that only a newer version can read. Only salted logs have them.
@@ -158,6 +161,16 @@ fn parse_salted(window: &[u8], salt: u32) -> Frame {
     if payload::is_position(contents) {
         return match payload::decode_position(contents) {
             Ok(position) => Frame::Position { len, position },
+            Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
+            Err(error) => Frame::Damaged { len, error },
+        };
+    }
+    if payload::is_command(contents) {
+        return match payload::decode_command(contents) {
+            Ok(command) => Frame::Command {
+                len,
+                command: command.to_vec(),
+            },
             Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
             Err(error) => Frame::Damaged { len, error },
         };

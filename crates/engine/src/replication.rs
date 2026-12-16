@@ -6,13 +6,20 @@
 
 use std::{
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use nova_storage::{Change, LogPosition, LogSync, Wal, WalError, WalFrame, read_changes};
 use tracing::info;
 
-use crate::{ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared, logs};
+use crate::{
+    ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
+    commands::{Command, Record},
+    logs,
+};
 
 /// How to give changes positions. See [`EngineOptions::replication`](crate::EngineOptions::replication).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,10 +138,73 @@ fn end_of_earlier_logs(
     Ok(None)
 }
 
+/// What an engine knows about the primary that it follows, and about the last change of a limit.
+#[derive(Debug)]
+pub struct Following {
+    /// Whether a primary sends the changes. Rollups aren't calculated then, because their values come as writes.
+    is_on: AtomicBool,
+    /// The primary's clock as it last said, in Unix milliseconds. Points only expire up to there while following.
+    primary_time: AtomicI64,
+    /// The position after the last change of a rule, a rollup or a deletion. Before an engine knows, the end of the
+    /// stream at its start counts.
+    last_limit_change: AtomicU64,
+    /// How many terms this engine began since it opened. Each begins the wait before points expire again, because the
+    /// clock and the limits of a new primary only count from then on.
+    terms_begun: AtomicU64,
+}
+
+impl Default for Following {
+    fn default() -> Self {
+        Self {
+            is_on: AtomicBool::new(false),
+            primary_time: AtomicI64::new(i64::MIN),
+            last_limit_change: AtomicU64::new(0),
+            terms_begun: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Shared {
+    /// Returns how many terms this engine began since it opened.
+    pub fn terms_begun(&self) -> u64 {
+        self.following.terms_begun.load(Relaxed)
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.following.is_on.load(Relaxed)
+    }
+
+    /// Shows the values of rollups that a follower has, as its primary does: up to the period of the newest point,
+    /// since nobody knows whether that one has ended.
+    pub fn show_followed_values(&self) {
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        for rule in self.rules.get().rollups().active() {
+            rule.times.show_until(rule.period(newest).saturating_sub(1));
+        }
+    }
+
+    /// Notes that the log has a command that changes which points are kept.
+    pub fn note_limit_change(&self, log: &ActiveLog) {
+        let after = log.position.map_or(0, |position| position + log.changes);
+        self.following.last_limit_change.store(after, Relaxed);
+    }
+
+    /// Returns the latest time up to which points may expire: the primary's clock while following.
+    pub fn removal_time(&self) -> Option<i64> {
+        if !self.is_following() {
+            return Some(i64::MAX);
+        }
+        let time = self.following.primary_time.load(Relaxed);
+        Some(time).filter(|time| *time > i64::MIN)
+    }
+
     /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
-    /// another term, a new log begins.
+    /// another term, a new log begins. A command at the end of the last log that the files lack is carried out first.
     pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
+        // Before a new term can start a new log, which would hide the last command.
+        self.finish_last_command()?;
         let Some(options) = options else {
             return Ok(());
         };
@@ -149,6 +219,7 @@ impl Shared {
             log.position = Some(at.position);
             log.changes = count_writes(&path)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
+                self.note_limit_change(&log);
                 return Ok(());
             }
         } else {
@@ -157,6 +228,7 @@ impl Shared {
             log.changes = 0;
         }
         self.try_replace_log(&mut log)?;
+        self.note_limit_change(&log);
         info!(
             position = log.position,
             log = log.number,
@@ -210,6 +282,19 @@ impl Engine {
     ///
     /// Returns an error if a log can't be read.
     pub fn find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
+        // A log may go while it is read, once its points are in segments. The search then starts again, and finds
+        // that it is gone.
+        for _ in 0..3 {
+            match self.try_find_change(after) {
+                Err(EngineError::Wal(WalError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                found => return found,
+            }
+        }
+        self.try_find_change(after)
+    }
+
+    fn try_find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
         let Some(replication) = self.shared.replication.get() else {
             return Ok(None);
         };
@@ -353,6 +438,14 @@ impl Engine {
         let mut log = shared.lock_log();
         for payload in payloads {
             let frame = WalFrame::from_payload(payload)?;
+            if let Some(command) = frame.command() {
+                let command = Command::decode(command)?;
+                // A deletion waits for points to reach the disk, without the log.
+                drop(log);
+                shared.run(&command, Record::Given(payload))?;
+                log = shared.lock_log();
+                continue;
+            }
             let write = PreparedWrite {
                 records: frame.records()?,
                 frame,
@@ -363,7 +456,12 @@ impl Engine {
             }
         }
         shared.sync_contents(&mut log)?;
-        Ok(log.position.map_or(0, |position| position + log.changes))
+        let position = log.position.map_or(0, |position| position + log.changes);
+        drop(log);
+        if shared.is_following() {
+            shared.show_followed_values();
+        }
+        Ok(position)
     }
 
     /// Makes everything that was written durable, and returns the position after it.
@@ -389,7 +487,54 @@ impl Engine {
         let mut log = self.shared.lock_log();
         log.term = (number, id);
         self.shared.try_replace_log(&mut log)?;
+        self.shared.following.terms_begun.fetch_add(1, Relaxed);
         Ok(log.position.unwrap_or(0))
+    }
+
+    /// Refuses every later write and command, except those of a primary, until [`Engine::open_writes`]. Those that
+    /// hold the log already finish first. Returns the position after the last change, which is durable then.
+    ///
+    /// A primary does this before it hands over to a replica, so that nothing is written after the last change that it
+    /// sends. Writes refused this way fail with [`EngineError::Closed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without replication, or if the log can't be synchronized. Writes are closed even then.
+    pub fn close_writes(&self) -> Result<u64, EngineError> {
+        if self.shared.replication.get().is_none() {
+            return Err(WalError::Corrupt("replication is off").into());
+        }
+        let mut log = self.shared.lock_log();
+        log.is_closed = true;
+        self.shared.sync_contents(&mut log)?;
+        Ok(log.position.map_or(0, |position| position + log.changes))
+    }
+
+    /// Accepts writes again after [`Engine::close_writes`].
+    pub fn open_writes(&self) {
+        self.shared.lock_log().is_closed = false;
+    }
+
+    /// Sets whether a primary sends this engine its changes. While it does, rollups aren't calculated, because their
+    /// values come from the primary as writes, and points expire only as far as the primary's clock has come. A
+    /// replica that becomes the primary calculates the values that are missing.
+    pub fn set_following(&self, is_following: bool) {
+        self.shared.following.is_on.store(is_following, Relaxed);
+        self.shared.rollup_signals.request();
+        self.shared.signals.request();
+    }
+
+    /// Notes the time on the primary's clock, in Unix milliseconds, which it sends while it is connected. Until a
+    /// follower knows it, none of its points expire.
+    pub fn note_primary_time(&self, millis: i64) {
+        self.shared.following.primary_time.store(millis, Relaxed);
+    }
+
+    /// Returns the position after the last change of a rule, a rollup or a deletion. A replica that hasn't reached it
+    /// doesn't remove points by the primary's clock yet, because it may still lack a longer limit.
+    #[must_use]
+    pub fn last_limit_change(&self) -> u64 {
+        self.shared.following.last_limit_change.load(Relaxed)
     }
 
     /// Returns how many bytes the logs that are kept for replicas take.
@@ -399,5 +544,72 @@ impl Engine {
     }
 }
 
+/// One line of what a change of the replication stream did: a command that a person can send again, or a note that
+/// starts with `#` for what can't be sent as one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeLine {
+    pub text: String,
+    /// The time of the point that a `WRITE` writes.
+    pub timestamp: Option<i64>,
+}
+
+/// Describes one change, as [`Engine::read_changes`] returns it: a `WRITE` for each of its points, or the command that
+/// it is. Nothing is applied.
+///
+/// # Errors
+///
+/// Returns an error if the change is damaged, or a newer version of Nova wrote a kind that this one doesn't know.
+pub fn describe_change(payload: &[u8]) -> Result<Vec<ChangeLine>, EngineError> {
+    let frame = WalFrame::from_payload(payload)?;
+    let Some(command) = frame.command() else {
+        return Ok(frame
+            .records()?
+            .into_iter()
+            .map(|record| ChangeLine {
+                text: format!(
+                    "WRITE {} {} {}",
+                    record.series, record.point.timestamp, record.point.value
+                ),
+                timestamp: Some(record.point.timestamp),
+            })
+            .collect());
+    };
+    let range = |start: i64, end: i64| {
+        if (start, end) == (i64::MIN, i64::MAX) {
+            "ALL".to_owned()
+        } else {
+            format!("{start} {end}")
+        }
+    };
+    let text = match Command::decode(command)? {
+        Command::DeleteSeries { series, start, end } => {
+            format!("DELETE {series} {}", range(start, end))
+        }
+        Command::DeleteMatching {
+            selector,
+            start,
+            end,
+        } => format!("DELETE MATCHING {selector} {}", range(start, end)),
+        Command::SetRetention {
+            selector,
+            retention,
+        } => format!("RETENTION SET {selector} {retention}"),
+        Command::RemoveRetention { selector } => format!("RETENTION REMOVE {selector}"),
+        Command::SetRollup { rollup, .. } => format!(
+            "# the rollup {} of {} was added or changed",
+            rollup.name, rollup.selector
+        ),
+        Command::RemoveRollup { name } => format!("# the rollup {name} was removed"),
+        Command::CreateSeries { series } => {
+            let names: Vec<_> = series.iter().map(|(key, _)| key.to_string()).collect();
+            format!("# described: {}", names.join(", "))
+        }
+    };
+    Ok(vec![ChangeLine {
+        text,
+        timestamp: None,
+    }])
+}
+
 #[cfg(test)]
-mod tests;
+pub mod tests;

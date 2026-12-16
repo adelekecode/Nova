@@ -17,23 +17,27 @@ fn file(path: &str) -> CopiedFile {
 }
 
 fn every_kind() -> Vec<Message> {
-    let join = |last| {
+    let join = |last, wants_copy| {
         Message::Join(JoinRequest {
             server: ServerId::from_bytes([3; 16]),
             name: "replica-1".to_owned(),
             stream: StreamId::from_bytes([4; 16]),
             last,
             newest_record: 2,
+            wants_copy,
         })
     };
     vec![
-        join(None),
-        join(Some(LastChange {
-            term: 2,
-            term_id: TermId::from_bytes([2; 16]),
-            position: Position::new(49_000),
-            checksum: 17,
-        })),
+        join(None, false),
+        join(
+            Some(LastChange {
+                term: 2,
+                term_id: TermId::from_bytes([2; 16]),
+                position: Position::new(49_000),
+                checksum: 17,
+            }),
+            true,
+        ),
         Message::Confirm(Position::new(12)),
         Message::Have(vec![file("segments/1.seg"), file("RULES")]),
         Message::TakeOver,
@@ -45,7 +49,9 @@ fn every_kind() -> Vec<Message> {
         },
         Message::Copy {
             stream: StreamId::from_bytes([4; 16]),
+            terms: terms(),
             position: Position::new(77),
+            checksum: 0xDEAD_BEEF,
             files: vec![file("MANIFEST")],
         },
         Message::Data {
@@ -74,6 +80,10 @@ fn every_kind() -> Vec<Message> {
         Message::Refused {
             refusal: Refusal::Other(200),
             text: String::new(),
+        },
+        Message::Diverged {
+            terms: terms(),
+            text: "the histories split after 48,210".to_owned(),
         },
     ]
 }
@@ -117,6 +127,44 @@ fn any_damaged_byte_is_noticed() {
             }
         }
     }
+}
+
+/// Changes a byte of a message and gives it the checksum that fits.
+pub fn changed(bytes: &[u8], index: usize, mask: u8) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    changed[index] ^= mask;
+    let end = changed.len() - 4;
+    let checksum = crc32fast::hash(&changed[..end]);
+    changed[end..].copy_from_slice(&checksum.to_le_bytes());
+    changed
+}
+
+#[test]
+fn a_changed_message_is_read_as_it_would_be_written_or_not_at_all() {
+    for message in every_kind() {
+        let mut bytes = Vec::new();
+        encode(&message, &mut bytes);
+        for index in 4..bytes.len() - 4 {
+            for mask in [0x01, 0x10, 0x80, 0xFF] {
+                let changed = changed(&bytes, index, mask);
+                if let Ok(Some((read, len))) = decode(&changed) {
+                    let mut written = Vec::new();
+                    encode(&read, &mut written);
+                    assert_eq!(written, changed[..len], "{message:?} at {index}: {read:?}");
+                }
+            }
+        }
+    }
+    // Asking for a copy is a flag at the end of a JOIN that is only sent when set.
+    let mut bytes = Vec::new();
+    encode(&every_kind()[0], &mut bytes);
+    let mut longer = bytes[..bytes.len() - 4].to_vec();
+    longer.push(0);
+    let len = u32::try_from(longer.len() - 4).unwrap();
+    longer[..4].copy_from_slice(&len.to_le_bytes());
+    longer.extend_from_slice(&[0; 4]);
+    let longer = changed(&longer, 4, 0);
+    assert!(matches!(decode(&longer), Err(DecodeError::Damaged(_))));
 }
 
 #[test]

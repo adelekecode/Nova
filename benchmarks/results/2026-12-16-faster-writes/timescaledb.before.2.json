@@ -1,0 +1,145 @@
+{
+  "database": "timescaledb",
+  "setup": "before",
+  "round": 2,
+  "version": "2.32.3 on 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+  "settings": [
+    "timescaledb-tune --memory 6GB --cpus 2",
+    "hypertable with chunks of a day",
+    "indexes on (host, ts) and (region, ts)",
+    "synchronous_commit=off"
+  ],
+  "load": {
+    "batch": 1000,
+    "bytes": 324912297,
+    "client_cpu_seconds": 1.7394910000000001,
+    "clients": 8,
+    "command": "load",
+    "points": 8640000,
+    "points_per_second": 267977.6597448906,
+    "request_ms": {
+      "max": 104.199,
+      "p50": 28.788,
+      "p90": 42.146,
+      "p99": 57.176
+    },
+    "requests": 8640,
+    "seconds": 32.241493594,
+    "target": "timescaledb",
+    "server_cpu_seconds": 61.730000000000004,
+    "server_cpu_us_per_point": 7.1446759259259265,
+    "peak_memory_bytes": 1282972672
+  },
+  "settle_seconds": 0.7423646450042725,
+  "disk_bytes": 2289168384,
+  "memory_after_load_bytes": 1272839168,
+  "check": {
+    "checked": {
+      "avg": 20,
+      "raw": 20,
+      "region": 10
+    },
+    "command": "check",
+    "ok": true,
+    "target": "timescaledb"
+  },
+  "queries": [
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "raw",
+      "ms": {
+        "max": 1.269,
+        "p50": 0.505,
+        "p90": 0.59,
+        "p99": 0.783
+      },
+      "queries": 1000,
+      "queries_per_second": 1933.0525971356126,
+      "seconds": 0.517316498,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 0.48571428571427705
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "raw",
+      "ms": {
+        "max": 40.723,
+        "p50": 1.66,
+        "p90": 3.727,
+        "p99": 11.327
+      },
+      "queries": 2000,
+      "queries_per_second": 3618.7625739446858,
+      "seconds": 0.552675109,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 0.5268292682926821
+    },
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "avg",
+      "ms": {
+        "max": 10.953,
+        "p50": 7.783,
+        "p90": 8.428,
+        "p99": 9.295
+      },
+      "queries": 300,
+      "queries_per_second": 127.91253151443397,
+      "seconds": 2.345352691,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 8.281250000000018
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "avg",
+      "ms": {
+        "max": 199.748,
+        "p50": 30.827,
+        "p90": 42.532,
+        "p99": 124.842
+      },
+      "queries": 600,
+      "queries_per_second": 243.13510177695534,
+      "seconds": 2.467763789,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 8.19354838709677
+    },
+    {
+      "clients": 1,
+      "command": "query",
+      "kind": "region",
+      "ms": {
+        "max": 1013.394,
+        "p50": 930.84,
+        "p90": 951.075,
+        "p99": 998.767
+      },
+      "queries": 100,
+      "queries_per_second": 1.0710162168356376,
+      "seconds": 93.36926783,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 905.6363636363635
+    },
+    {
+      "clients": 8,
+      "command": "query",
+      "kind": "region",
+      "ms": {
+        "max": 5527.618,
+        "p50": 2838.807,
+        "p90": 5455.105,
+        "p99": 5516.982
+      },
+      "queries": 200,
+      "queries_per_second": 2.440491609424461,
+      "seconds": 81.950701747,
+      "target": "timescaledb",
+      "server_cpu_ms_per_query": 806.8095238095236
+    }
+  ],
+  "memory_after_queries_bytes": 936600576
+}

@@ -55,9 +55,10 @@ with the same version of `nova-bench`, as `--address` allows.
 [Everything for a comparison](comparison/README.md) with Redis, InfluxDB, TimescaleDB, QuestDB, VictoriaMetrics,
 ClickHouse, and Prometheus is prepared. It needs a dedicated Linux server and hasn't run there yet. Two parts have run on
 shared machines: [Nova and Redis](results/2026-12-16-redis-comparison/README.md) on GitHub, and
-[Nova, VictoriaMetrics, QuestDB and TimescaleDB](results/2026-12-16-four-databases/README.md) on a cloud machine, with
+[Nova, VictoriaMetrics, QuestDB and TimescaleDB](results/2026-12-16-four-databases/README.md) on a cloud machine, and
+[the same again after faster writes](results/2026-12-16-faster-writes/README.md), with
 [`comparison/http_compare.py`](comparison/http_compare.py) and [`comparison/tsload`](comparison/tsload). The website shows
-the second at `/benchmarks`, from its `summary.json`.
+the last at `/benchmarks`, from its `summary.json`.
 
 ## Measurements that decide
 
