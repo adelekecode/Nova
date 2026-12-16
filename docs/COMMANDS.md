@@ -28,6 +28,7 @@ to write and query over HTTP.
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
+| `REPLICATE <lowest> <highest>` | Only for replicas: turn this connection into a [replication](#replication) stream |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
 `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
@@ -328,6 +329,16 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 
 Times are in milliseconds since 1970. `nova-cli` shows them as dates.
 
+## Replication
+
+A replica connects to its primary like any client, logs in as a user with the right `replicate`, and sends
+`REPLICATE 1 1`. If the primary has the setting `replication`, it answers `OK 1 <version of Nova>`, and from then on
+both send binary messages on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol) describes. No other
+client needs this command.
+
+A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
+its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
+
 ## Logging in
 
 If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
@@ -424,6 +435,11 @@ identifier that a client can match on without parsing the human-readable message
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
+| `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary |
+| `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
+| `REPLICATION_VERSION` | The replica and the primary have no version of replication in common. The message says which to upgrade |
+| `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
+| `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |

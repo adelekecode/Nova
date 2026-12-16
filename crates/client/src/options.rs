@@ -196,6 +196,29 @@ impl Options {
         self
     }
 
+    /// Opens one connection, logs in, sends `request`, which has to be one line, and hands over the connection with the
+    /// answer, so that the caller speaks another protocol on it. Replication does this with `REPLICATE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Connect`] if the server can't be reached, [`Error::Refused`] if it needs another password, and
+    /// [`Error::Lost`] or [`Error::Timeout`] if the answer doesn't arrive.
+    pub async fn switch_protocol(&self, request: &str) -> Result<crate::Switched, Error> {
+        let connection = crate::pool::open(self).await?;
+        connection
+            .switch(request, self.answer_timeout)
+            .await
+            .map_err(|interrupted| match interrupted {
+                crate::connection::Interrupted::Timeout => Error::Timeout,
+                crate::connection::Interrupted::Unread => Error::Lost(std::sync::Arc::new(
+                    std::io::ErrorKind::ConnectionAborted.into(),
+                )),
+                crate::connection::Interrupted::Lost(error) => {
+                    Error::Lost(std::sync::Arc::new(error))
+                }
+            })
+    }
+
     /// Connects to the server.
     ///
     /// # Errors

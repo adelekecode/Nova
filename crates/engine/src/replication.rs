@@ -57,6 +57,15 @@ impl Replication {
         }
     }
 
+    /// Returns what a [`Shared`] keeps: set with options, empty without.
+    pub fn lock_for(options: Option<ReplicationOptions>, log: &ActiveLog) -> OnceLock<Self> {
+        let replication = OnceLock::new();
+        if let Some(options) = options {
+            let _ = replication.set(Self::new(options, log));
+        }
+        replication
+    }
+
     pub fn notify(&self) {
         if let Some(notify) = self.notify.get() {
             notify();
@@ -158,17 +167,38 @@ impl Shared {
 }
 
 impl Engine {
+    /// Gives changes positions from now on, in the stream of `options`, for an engine that was opened without. A new
+    /// log begins, which says so. A replica does this once it knows the stream of its primary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if positions were given already, or the new log can't be created.
+    pub fn start_replication(&self, options: ReplicationOptions) -> Result<(), EngineError> {
+        {
+            let log = self.shared.lock_log();
+            if self
+                .shared
+                .replication
+                .set(Replication::new(options, &log))
+                .is_err()
+            {
+                return Err(WalError::Corrupt("replication has begun already").into());
+            }
+        }
+        self.shared.start_positions(Some(options))
+    }
+
     /// Returns how many changes the stream has, as far as this engine wrote them, or `None` without replication.
     #[must_use]
     pub fn replication_position(&self) -> Option<u64> {
-        self.shared.replication.as_ref()?;
+        self.shared.replication.get()?;
         let log = self.shared.lock_log();
         log.position.map(|position| position + log.changes)
     }
 
     /// Calls `notify` whenever more changes may be durable. Only the first call counts.
     pub fn on_durable_changes(&self, notify: Box<dyn Fn() + Send + Sync>) {
-        if let Some(replication) = &self.shared.replication {
+        if let Some(replication) = self.shared.replication.get() {
             let _ = replication.notify.set(notify);
         }
     }
@@ -180,7 +210,7 @@ impl Engine {
     ///
     /// Returns an error if a log can't be read.
     pub fn find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
-        let Some(replication) = &self.shared.replication else {
+        let Some(replication) = self.shared.replication.get() else {
             return Ok(None);
         };
         let directory = &self.shared.directory;
@@ -238,7 +268,7 @@ impl Engine {
         max_bytes: usize,
         out: &mut Vec<Vec<u8>>,
     ) -> Result<(), EngineError> {
-        let Some(replication) = &self.shared.replication else {
+        let Some(replication) = self.shared.replication.get() else {
             return Ok(());
         };
         let directory = &self.shared.directory;
@@ -353,7 +383,7 @@ impl Engine {
     ///
     /// Returns an error without replication, or if the new log can't be created.
     pub fn start_term(&self, number: u64, id: [u8; 16]) -> Result<u64, EngineError> {
-        if self.shared.replication.is_none() {
+        if self.shared.replication.get().is_none() {
             return Err(WalError::Corrupt("replication is off").into());
         }
         let mut log = self.shared.lock_log();

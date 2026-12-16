@@ -171,3 +171,33 @@ fn without_replication_nothing_changes() {
     });
     assert!(!directory.path().join(logs::KEPT_DIRECTORY_NAME).exists());
 }
+
+#[test]
+fn a_replica_can_begin_its_stream_after_it_opened() {
+    let primary_directory = tempdir().unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=3 {
+        primary
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    let directory = tempdir().unwrap();
+    let replica = Engine::open(directory.path()).unwrap();
+    assert_eq!(replica.replication_position(), None);
+    let mut started = options(1 << 30).replication.unwrap();
+    started.term = (2, [2; 16]);
+    replica.start_replication(started).unwrap();
+    assert!(replica.start_replication(started).is_err());
+    assert_eq!(replica.replication_position(), Some(0));
+    assert_eq!(
+        replica.apply_changes(&changes_after(&primary, 0)).unwrap(),
+        3
+    );
+    assert_eq!(timestamps(&replica, "cpu"), vec![1, 2, 3]);
+    drop(replica);
+
+    // The settings at the next start say the same.
+    let replica = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(replica.replication_position(), Some(3));
+    assert_eq!(changes_after(&replica, 0), changes_after(&primary, 0));
+}

@@ -249,6 +249,7 @@ nobody can find the password with it.
 | `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
 | `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, and `BACKUP` |
+| `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
@@ -767,6 +768,15 @@ the directory, or write `./~/` to use it.
 | `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
+| `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
+| `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
+| `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
+| `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
+| `primary_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a replica logs in to its primary. It needs the right replicate |
+| `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
+| `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
+| `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
+| `primary_allow_unencrypted` | `false` | true or false | Whether a replica may connect without encryption to a primary on another machine. Off by default |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.

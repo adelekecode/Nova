@@ -377,6 +377,8 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RULE",
             "INVALID_TEXT",
             "NO_PASSWORD_SET",
+            "REPLICATION_OFF",
+            "REPLICATION_VERSION",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
             "SERIES_REFUSED",
@@ -423,6 +425,9 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "BACKUP_DISK_FULL",
             "BACKUP_FAILED",
             "BACKUP_STOPPED",
+            "READ_ONLY",
+            "NOT_PRIMARY",
+            "TOO_MANY_REPLICAS",
         ],
     ),
 ];
@@ -583,6 +588,12 @@ impl<'a> Session<'a> {
             Action::Promql(endpoint) if endpoint.is_query() => RequestKind::PromqlQuery,
             Action::Promql(_) => RequestKind::PromqlList,
         };
+        let changes = matches!(action, Action::Write | Action::Prometheus);
+        let replication = self.services.replication.as_ref();
+        if changes && let Some(refusal) = replication.and_then(|hub| hub.refuse_changes()) {
+            metrics.count_error(kind, refusal.code);
+            return Err(refusal.into());
+        }
         let request = metrics.request(kind);
         let _running = request.running.enter();
         let started = std::time::Instant::now();

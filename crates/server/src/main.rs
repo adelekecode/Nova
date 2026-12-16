@@ -16,10 +16,10 @@ use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
 use nova_server::{
-    Access, Addresses, Certificate, Files, HttpAddress, Monitor, OFF, PASSWORD_VARIABLE, Password,
-    Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory, check_exposure,
-    check_http, describe_user, heaps, is_reachable, load_config, print_banner, serve, serve_status,
-    start_runtime,
+    Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
+    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory,
+    check_exposure, check_http, describe_user, heaps, is_reachable, load_config,
+    prepare_replication, print_banner, serve_replicated, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -473,7 +473,12 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     for place in [&plain, &encrypted, &http].into_iter().flatten() {
         place.try_it()?;
     }
-    let engine = Engine::open_with_options(&config.data_dir, config.engine).map_err(|error| {
+    let replication = prepare_replication(&config.data_dir, &config.replication)?;
+    let mut engine_options = config.engine;
+    engine_options.replication = replication
+        .as_ref()
+        .and_then(nova_server::Prepared::engine_options);
+    let engine = Engine::open_with_options(&config.data_dir, engine_options).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
             "failed to open the database in {}",
@@ -490,6 +495,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
     })?;
     let engine = Arc::new(engine);
+    let replication = replication.map(|prepared| Hub::start(prepared, &engine));
     if let Some(directory) = config.backup_dir {
         engine.set_backup_directory(directory);
         let engine = Arc::clone(&engine);
@@ -529,7 +535,16 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     let limits = config.limits;
     info!("{}", limits.concurrent_queries());
-    serve(addresses, engine, limits, access, monitor, shutdown).await
+    serve_replicated(
+        addresses,
+        engine,
+        limits,
+        access,
+        monitor,
+        replication,
+        shutdown,
+    )
+    .await
 }
 
 /// Returns all addresses that a name with a port stands for.

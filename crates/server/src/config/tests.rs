@@ -168,6 +168,7 @@ fn defaults_stay_the_same() {
             replication: None,
         },
         memory_note: None,
+        replication: crate::ReplicationSettings::default(),
     };
     assert_eq!(load(None, &[], &[]).unwrap(), defaults);
     assert_eq!(load(Some(""), &[], &[]).unwrap(), defaults);
@@ -464,7 +465,8 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "expiry_delay_ms",
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
-            "client_idle_timeout_ms"
+            "client_idle_timeout_ms",
+            "replication_log_bytes"
         ]
     );
 }

@@ -41,6 +41,18 @@ impl From<io::Error> for NotOpened {
     }
 }
 
+/// A connection that the server switched to another protocol after one request, as replication does.
+pub struct Switched {
+    /// The server's answer to that request, without the end of the line.
+    pub answer: String,
+    /// Reads what the server sends from now on.
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+    /// Writes to the server.
+    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
+    /// What arrived after the answer, which comes before anything that `reader` reads.
+    pub input: Vec<u8>,
+}
+
 /// The bytes to and from a server.
 enum Stream {
     Plain(TcpStream),
@@ -142,6 +154,34 @@ impl Connection {
     /// that has arrived means that it can't.
     pub fn is_open(&mut self) -> bool {
         self.input.is_empty() && self.stream.is_silent()
+    }
+
+    /// Sends one request, waits for its answer, and hands over the connection, so that the caller speaks another
+    /// protocol on it from now on.
+    pub async fn switch(mut self, request: &str, limit: Duration) -> Result<Switched, Interrupted> {
+        let mut answers = Vec::new();
+        self.exchange(request, 1, limit, &mut answers).await?;
+        let answer = answers.pop().unwrap_or_default();
+        let (reader, writer): (
+            Box<dyn AsyncRead + Send + Unpin>,
+            Box<dyn AsyncWrite + Send + Unpin>,
+        ) = match self.stream {
+            Stream::Plain(stream) => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+            #[cfg(feature = "tls")]
+            Stream::Encrypted(stream) => {
+                let (reader, writer) = tokio::io::split(*stream);
+                (Box::new(reader), Box::new(writer))
+            }
+        };
+        Ok(Switched {
+            answer,
+            reader,
+            writer,
+            input: self.input,
+        })
     }
 
     /// Sends some requests and adds the answer to each to `answers`, until it has `count`.

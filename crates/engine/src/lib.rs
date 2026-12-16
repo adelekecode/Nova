@@ -168,7 +168,7 @@ struct Shared {
     failures: Mutex<Failures>,
     hook: Hook,
     /// Set if changes have positions for replication.
-    replication: Option<Replication>,
+    replication: OnceLock<Replication>,
     /// Held for its lock, and declared last so the log closes before the lock is released.
     _directory_lock: File,
 }
@@ -808,7 +808,7 @@ impl Engine {
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
-        let replicating = replication.map(|options| Replication::new(options, &active));
+        let replicating = Replication::lock_for(replication, &active);
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -1920,7 +1920,7 @@ impl Shared {
         } else {
             if is_fast {
                 self.add_unsynced(started);
-            } else if let Some(replication) = &self.replication {
+            } else if let Some(replication) = self.replication.get() {
                 replication.notify();
             }
             log.changes += frames.len() as u64;
@@ -1976,7 +1976,7 @@ impl Shared {
         self.sync_contents(log)?;
         let position = self
             .replication
-            .as_ref()
+            .get()
             .and_then(|replication| replication.new_position(log));
         let path = logs::path(&self.directory, number);
         let wal = self.with_reserve(|| Ok(Wal::create_at(&path, position.as_ref())?))?;
@@ -1986,7 +1986,7 @@ impl Shared {
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
-        if let Some(replication) = &self.replication {
+        if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }
         self.write_memory().seal(Some(number), Some(closed));
