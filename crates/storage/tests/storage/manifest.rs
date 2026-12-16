@@ -148,6 +148,8 @@ proptest! {
                             let error = store.replace(&replaced, merged).unwrap_err();
                             prop_assert_eq!(error.code(), "INVALID_INPUT");
                             prop_assert_eq!(numbers(&store), &live[..]);
+                            // As the engine does, so that the merged file isn't left over as an orphan.
+                            store.abandon(Some(merged)).unwrap();
                             continue;
                         }
                         Some(merged) => store.replace(&replaced, merged).unwrap(),
