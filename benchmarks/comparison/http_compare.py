@@ -4,7 +4,7 @@
 Each database runs from its own release on the same two cores, and tsload (go build in tsload/, then put it on
 the PATH or into $TSLOAD) sends the same 8,640,000 points to each
 through the way its documentation recommends for many points, from two other cores. Then the same range reads are timed
-and checked. See ../results/2026-12-16-four-databases/README.md for what came out, and README.md here for the full plan
+and checked. See ../results/2026-12-16-faster-writes/README.md for what came out, and README.md here for the full plan
 that needs a dedicated server.
 
     python3 benchmarks/comparison/http_compare.py promise   --dbs DIR --results OUT   # count syncs of each setup
