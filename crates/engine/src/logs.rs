@@ -11,7 +11,7 @@ use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError};
 use crate::{EngineError, recovery};
 
 /// Where logs whose points are in segments stay for replicas that were away (RFC 0021).
-pub const KEPT_DIRECTORY_NAME: &str = "replication";
+pub const KEPT_DIRECTORY_NAME: &str = "kept-logs";
 /// Log 0 keeps the name it had when there was only one log.
 const FIRST_LOG_NAME: &str = "nova.wal";
 /// Log numbers are padded to the length of the largest one, so names sort by age.

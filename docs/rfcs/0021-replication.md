@@ -191,7 +191,7 @@ into its own log with its own salt. The CRC-32 of a change in `JOIN` is that of 
 ### Keeping logs
 
 Today, a log is deleted as soon as its points are in segments. A replica that was away needs it for longer. So a log
-that isn't needed anymore moves to the directory `replication` and stays there until the logs in it are larger than
+that isn't needed anymore moves to the directory `kept-logs` and stays there until the logs in it are larger than
 `replication_log_bytes`.
 
 - **The default is 4 GiB, but at most 10% of the disk.** With 10,000 points per second in batches and about 50 bytes for
@@ -679,6 +679,7 @@ These came up while Part 1 was built, and the code follows them:
 | The start of a log gets version 3 with the stream and the term | A **position record** follows the start instead: a frame of its own with the marker `F9 FF`, the stream, the term, and the position before the next change. The start stays at version 2, so a server of an earlier version can still read the log as long as replication was never on, and a log can get a new term without a new start |
 | `CONTINUE` has the terms and the position | It has the **ID of the stream** first, because a new replica that joined with zeros has to learn it |
 | `COPY` has the position and the files | It has the ID of the stream first, for the same reason |
+| Kept logs are in the directory `replication` | They are in `kept-logs`, because on macOS, whose disks don't tell capitals from small letters by default, `replication` would be the same name as the file `REPLICATION` |
 
 ## Alternatives
 
