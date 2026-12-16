@@ -229,6 +229,9 @@ impl Shared {
         } else {
             self.lock_unsynced().in_progress = None;
             self.metrics.log_sync_seconds.record(started.elapsed());
+            if let Some(replication) = self.replication.get() {
+                replication.notify();
+            }
         }
         self.lock_failures().sync = result.as_ref().err().map(ToString::to_string);
     }

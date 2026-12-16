@@ -1,0 +1,638 @@
+//! Replication on the server ([RFC 0021](../../../../docs/rfcs/0021-replication.md)): a primary sends its changes to
+//! replicas, which store them in the same order.
+//!
+//! Each replica that is connected to a primary has one task, which reads the primary's durable changes from its logs
+//! (on a thread for blocking work), sends them, and reads what the replica confirms. A replica has one task that
+//! follows its primary: it reads messages, and hands the changes to a second task that stores them, so that the next
+//! ones arrive while the disk is busy. A third task sends what it confirms. They talk through channels, and nothing
+//! that a client writes waits for any of them.
+
+mod frames;
+mod primary;
+mod replica;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use nova_engine::ReplicationOptions;
+use nova_replication::{
+    Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
+    StreamState, Terms, decide_join,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tracing::{info, warn};
+
+use crate::{SharedEngine, commands::Refusal};
+
+pub use primary::serve_replica;
+pub use replica::follow;
+
+/// The versions of the protocol that this server speaks.
+const VERSION: u32 = 1;
+/// A primary sends to at most this many replicas at once.
+const MAX_REPLICAS: usize = 8;
+/// The default of `replication_log_bytes`, unless a tenth of the disk is less.
+const DEFAULT_LOG_BYTES: u64 = 4 << 30;
+/// The newest kind of record in a log that this version can store.
+const NEWEST_RECORD: u8 = 1;
+/// A connection ends if the primary sends nothing for this long.
+const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
+/// A connection ends if a replica confirms nothing for this long.
+const REPLICA_SILENCE: Duration = Duration::from_secs(30);
+/// How often the primary says where it is, and a replica what it has.
+const BEAT: Duration = Duration::from_secs(1);
+
+/// The settings for replication.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReplicationSettings {
+    /// Whether a server without a role becomes a primary.
+    pub enabled: bool,
+    /// How many bytes of logs to keep for replicas that were away. See [`DEFAULT_LOG_BYTES`].
+    pub log_bytes: Option<u64>,
+    /// The primary that a server with an empty data directory follows.
+    pub replica_of: Option<String>,
+    /// How the primary shows this replica.
+    pub replica_name: Option<String>,
+    pub primary_user: Option<String>,
+    pub primary_password_file: Option<PathBuf>,
+    pub primary_tls: bool,
+    pub primary_tls_ca: Option<PathBuf>,
+    pub primary_allow_unencrypted: bool,
+}
+
+/// What [`prepare`] found before the engine opens.
+pub struct Prepared {
+    path: PathBuf,
+    state: ReplicationState,
+    keep_log_bytes: u64,
+    follow: Option<nova_client::Options>,
+    name: String,
+}
+
+/// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
+/// replication is off for this server.
+///
+/// # Errors
+///
+/// Returns an error if the file is damaged or can't be written, if `replica_of` is set for a data directory with
+/// data, or if the settings for connecting to the primary are wrong.
+pub fn prepare(
+    directory: &Path,
+    settings: &ReplicationSettings,
+) -> anyhow::Result<Option<Prepared>> {
+    let path = directory.join(STATE_FILE_NAME);
+    let stored = match fs::read(&path) {
+        Ok(bytes) => Some(
+            ReplicationState::decode(&bytes)
+                .with_context(|| format!("{} is damaged", path.display()))?,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
+    };
+    let state = match stored {
+        Some(state) => {
+            warn_if_settings_differ(&state, settings);
+            state
+        }
+        None => match &settings.replica_of {
+            Some(address) => {
+                if has_data(directory)? {
+                    bail!(
+                        "replica_of only counts for an empty data directory, and {} has data. A replica gets all its \
+                         data from its primary, so give it a directory of its own",
+                        directory.display()
+                    );
+                }
+                let mut state = ReplicationState::new_primary()?;
+                state.role = Role::Replica;
+                state.stream = StreamId::NONE;
+                address.clone_into(&mut state.address);
+                state
+            }
+            None if settings.enabled => ReplicationState::new_primary()?,
+            None => return Ok(None),
+        },
+    };
+    if state.role == Role::Off {
+        return Ok(None);
+    }
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    save(&path, &state)?;
+    let follow = if state.role == Role::Replica {
+        Some(client_options(&state.address, settings)?)
+    } else {
+        None
+    };
+    Ok(Some(Prepared {
+        keep_log_bytes: settings
+            .log_bytes
+            .unwrap_or_else(|| default_log_bytes(directory)),
+        path,
+        state,
+        follow,
+        name: settings.replica_name.clone().unwrap_or_else(machine_name),
+    }))
+}
+
+impl Prepared {
+    /// Returns how the engine gives changes positions, or `None` for a replica that doesn't know its stream yet.
+    #[must_use]
+    pub fn engine_options(&self) -> Option<ReplicationOptions> {
+        if self.state.stream.is_none() {
+            return None;
+        }
+        Some(options_for(
+            self.state.stream,
+            &self.state.terms,
+            self.keep_log_bytes,
+        ))
+    }
+
+    /// Returns the role that the file has.
+    #[must_use]
+    pub const fn role(&self) -> Role {
+        self.state.role
+    }
+}
+
+fn options_for(stream: StreamId, terms: &Terms, keep_log_bytes: u64) -> ReplicationOptions {
+    let term = terms.last();
+    ReplicationOptions {
+        stream: stream.to_bytes(),
+        term: (term.number, term.id.to_bytes()),
+        start: 0,
+        keep_log_bytes,
+    }
+}
+
+fn warn_if_settings_differ(state: &ReplicationState, settings: &ReplicationSettings) {
+    let differs = match state.role {
+        Role::Replica => settings
+            .replica_of
+            .as_ref()
+            .is_some_and(|address| *address != state.address),
+        Role::Primary => settings.replica_of.is_some() || !settings.enabled,
+        _ => false,
+    };
+    if differs {
+        warn!(
+            role = state.role.name(),
+            "the settings for replication differ from the role in REPLICATION, which counts after the first start"
+        );
+    }
+}
+
+/// Whether a data directory has anything in it.
+fn has_data(directory: &Path) -> anyhow::Result<bool> {
+    match fs::read_dir(directory) {
+        Ok(mut entries) => Ok(entries.next().is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context(format!("failed to read {}", directory.display())),
+    }
+}
+
+/// A tenth of the disk of the data directory, or [`DEFAULT_LOG_BYTES`] if that is less or the size is unknown.
+fn default_log_bytes(directory: &Path) -> u64 {
+    let size = rustix::fs::statvfs(directory)
+        .ok()
+        .map(|disk| disk.f_blocks.saturating_mul(disk.f_frsize));
+    size.map_or(DEFAULT_LOG_BYTES, |size| (size / 10).min(DEFAULT_LOG_BYTES))
+}
+
+fn machine_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Replaces the file, so that it is either the old one or the new one after a crash.
+fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    let temporary = path.with_extension("new");
+    let write = || -> io::Result<()> {
+        let mut file = File::create(&temporary)?;
+        file.write_all(&state.encode())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        if let Some(directory) = path.parent() {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    };
+    write().with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// How a replica connects to its primary.
+fn client_options(
+    address: &str,
+    settings: &ReplicationSettings,
+) -> anyhow::Result<nova_client::Options> {
+    let mut options = nova_client::Options::new(address);
+    if let Some(file) = &settings.primary_password_file {
+        let password = crate::read_password(Some(file), Err(std::env::VarError::NotPresent))?;
+        if let Some(password) = password {
+            options = options.password(password.reveal());
+        }
+    }
+    if let Some(user) = &settings.primary_user {
+        options = options.user(user);
+    }
+    if settings.primary_tls {
+        options = encrypt(options, settings.primary_tls_ca.as_deref())?;
+    } else if !settings.primary_allow_unencrypted && !is_local(address) {
+        bail!(
+            "a replica sends its password and receives all data from {address}, which is another machine. Set \
+             primary_tls, or primary_allow_unencrypted for a network that you trust"
+        );
+    }
+    Ok(options)
+}
+
+#[cfg(feature = "tls")]
+fn encrypt(
+    options: nova_client::Options,
+    ca: Option<&Path>,
+) -> anyhow::Result<nova_client::Options> {
+    let encryption = match ca {
+        Some(file) => nova_client::Encryption::trusting(file)
+            .with_context(|| format!("failed to read {}", file.display()))?,
+        None => nova_client::Encryption::trusting_system()
+            .context("failed to read the certificates of the system")?,
+    };
+    Ok(options.encryption(encryption))
+}
+
+#[cfg(not(feature = "tls"))]
+fn encrypt(
+    _options: nova_client::Options,
+    _ca: Option<&Path>,
+) -> anyhow::Result<nova_client::Options> {
+    bail!("primary_tls needs a build with the feature `tls`")
+}
+
+/// Whether an address is on this machine.
+fn is_local(address: &str) -> bool {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// What a replica knows about its primary and its connection.
+#[derive(Clone, Debug, Default)]
+pub struct Following {
+    /// What the primary said last.
+    pub primary: Option<StreamState>,
+    /// Why the replica isn't following, if it isn't.
+    pub failure: Option<String>,
+    /// Whether a connection is open.
+    pub connected: bool,
+}
+
+/// A replica that is connected to this primary.
+#[derive(Clone, Debug)]
+pub struct Connected {
+    pub server: ServerId,
+    pub name: String,
+    /// Everything up to this position is on its disk.
+    pub confirmed: Position,
+}
+
+/// What every connection and task of replication shares.
+pub struct Hub {
+    engine: SharedEngine,
+    path: PathBuf,
+    state: Mutex<ReplicationState>,
+    keep_log_bytes: u64,
+    /// Set while clients may not change anything. Checked for each request, so it isn't behind a lock.
+    read_only: AtomicBool,
+    /// Changes whenever more changes may be durable.
+    durable: watch::Sender<()>,
+    slots: Arc<Semaphore>,
+    replicas: Mutex<Vec<Connected>>,
+    following: Mutex<Following>,
+    follow: Option<nova_client::Options>,
+    name: String,
+}
+
+impl Hub {
+    /// Starts replication for an engine that was opened with [`Prepared::engine_options`].
+    pub fn start(prepared: Prepared, engine: &SharedEngine) -> Arc<Self> {
+        let Prepared {
+            path,
+            state,
+            keep_log_bytes,
+            follow,
+            name,
+        } = prepared;
+        let (durable, _) = watch::channel(());
+        let hub = Arc::new(Self {
+            engine: Arc::clone(engine),
+            path,
+            read_only: AtomicBool::new(!state.role.accepts_writes()),
+            state: Mutex::new(state),
+            keep_log_bytes,
+            durable,
+            slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
+            replicas: Mutex::default(),
+            following: Mutex::default(),
+            follow,
+            name,
+        });
+        let notified = Arc::downgrade(&hub);
+        engine.on_durable_changes(Box::new(move || {
+            if let Some(hub) = notified.upgrade() {
+                hub.durable.send_replace(());
+            }
+        }));
+        let state = hub.lock_state();
+        info!(
+            role = state.role.name(),
+            position = engine.replication_position(),
+            "replication is on"
+        );
+        drop(state);
+        hub
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ReplicationState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_replicas(&self) -> MutexGuard<'_, Vec<Connected>> {
+        self.replicas.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_following(&self) -> MutexGuard<'_, Following> {
+        self.following
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the role of this server.
+    pub fn role(&self) -> Role {
+        self.lock_state().role
+    }
+
+    /// Returns the replicas that are connected.
+    pub fn replicas(&self) -> Vec<Connected> {
+        self.lock_replicas().clone()
+    }
+
+    /// Returns what a replica knows about its primary.
+    pub fn following(&self) -> Following {
+        self.lock_following().clone()
+    }
+
+    /// Returns the address of the primary that this replica follows.
+    pub fn primary_address(&self) -> String {
+        self.lock_state().address.clone()
+    }
+
+    /// Refuses a request that would change data, unless this server may.
+    pub fn refuse_changes(&self) -> Option<Refusal> {
+        if !self.read_only.load(Ordering::Relaxed) {
+            return None;
+        }
+        let state = self.lock_state();
+        let message = match state.role {
+            Role::Replica => format!("this server is a replica; write to {}", state.address),
+            role => format!("this server is {}, and accepts no writes", role.name()),
+        };
+        Some(Refusal::new("READ_ONLY", message))
+    }
+
+    /// Takes the place of a replica that wants to connect.
+    ///
+    /// # Errors
+    ///
+    /// Says why it can't: the versions differ, this server isn't the primary, or all places are taken.
+    pub fn admit(&self, lowest: u32, highest: u32) -> Result<OwnedSemaphorePermit, Refusal> {
+        if !(lowest..=highest).contains(&VERSION) {
+            return Err(Refusal::new(
+                "REPLICATION_VERSION",
+                format!(
+                    "the replica speaks versions {lowest} to {highest} of replication, and this primary only {VERSION}. \
+                     Upgrade the {}",
+                    if highest < VERSION {
+                        "replica"
+                    } else {
+                        "primary"
+                    }
+                ),
+            ));
+        }
+        let state = self.lock_state();
+        if state.role != Role::Primary {
+            let message = if state.address.is_empty() {
+                format!("this server is {}", state.role.name())
+            } else {
+                format!(
+                    "this server is {}; connect to {}",
+                    state.role.name(),
+                    state.address
+                )
+            };
+            return Err(Refusal::new("NOT_PRIMARY", message));
+        }
+        drop(state);
+        Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+            Refusal::new(
+                "TOO_MANY_REPLICAS",
+                format!("{MAX_REPLICAS} replicas are connected already"),
+            )
+        })
+    }
+
+    /// Decides how a replica that joins goes on. Reads logs, so it runs on a thread for blocking work.
+    async fn decide(self: &Arc<Self>, join: JoinRequest) -> anyhow::Result<Answer> {
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.decide_now(&join)).await?
+    }
+
+    fn decide_now(&self, join: &JoinRequest) -> anyhow::Result<Answer> {
+        let (stream, terms) = {
+            let state = self.lock_state();
+            (state.stream, state.terms.clone())
+        };
+        let engine = &self.engine;
+        let end = Position::new(engine.durable_position()?.unwrap_or(0));
+        let after = join.last.map_or(Position::ZERO, |last| last.position);
+        let can_send = after <= end && engine.find_change(after.get())?.is_some();
+        let decision = decide_join(stream, &terms, end, can_send.then_some(after), join);
+        Ok(match decision {
+            Decision::Continue { after, check } => {
+                let checksum = match check {
+                    Some(_) => engine.change_checksum(after.get())?,
+                    None => None,
+                };
+                match (check, checksum) {
+                    (Some(sent), Some(own)) if sent != own => {
+                        Answer::Refuse(nova_replication::Refusal::Diverged)
+                    }
+                    (Some(_), None) => Answer::Copy,
+                    _ => Answer::Continue {
+                        stream,
+                        terms,
+                        after,
+                    },
+                }
+            }
+            Decision::Copy => Answer::Copy,
+            Decision::Refuse(refusal) => Answer::Refuse(refusal),
+        })
+    }
+
+    /// Notes a replica that follows from now on, until the returned guard is dropped.
+    fn connect(self: &Arc<Self>, server: ServerId, name: String, after: Position) -> Listed {
+        self.lock_replicas().push(Connected {
+            server,
+            name,
+            confirmed: after,
+        });
+        Listed {
+            hub: Arc::clone(self),
+            server,
+        }
+    }
+
+    fn confirm(&self, server: ServerId, position: Position) {
+        let mut replicas = self.lock_replicas();
+        if let Some(replica) = replicas.iter_mut().find(|replica| replica.server == server) {
+            replica.confirmed = replica.confirmed.max(position);
+        }
+    }
+
+    /// Returns what a replica sends when it joins. Reads its logs.
+    fn join_request(&self) -> anyhow::Result<JoinRequest> {
+        let (server, stream, terms) = {
+            let state = self.lock_state();
+            (state.server, state.stream, state.terms.clone())
+        };
+        let last = match self.engine.durable_position()? {
+            Some(position) if !stream.is_none() => {
+                let checksum = if position == 0 {
+                    Some(0)
+                } else {
+                    self.engine.change_checksum(position)?
+                };
+                checksum.map(|checksum| {
+                    let position = Position::new(position);
+                    let term = terms.term_of(position);
+                    nova_replication::LastChange {
+                        term: term.number,
+                        term_id: term.id,
+                        position,
+                        checksum,
+                    }
+                })
+            }
+            _ => None,
+        };
+        Ok(JoinRequest {
+            server,
+            name: self.name.clone(),
+            stream,
+            last,
+            newest_record: NEWEST_RECORD,
+        })
+    }
+
+    /// Takes the stream and terms that the primary sent, and checks that the changes go on where this replica is.
+    fn begin_following(
+        &self,
+        stream: StreamId,
+        terms: Terms,
+        after: Position,
+    ) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        let is_new = state.stream.is_none();
+        if !is_new && state.stream != stream {
+            bail!("the primary sends another stream than this replica follows");
+        }
+        let position = self.engine.durable_position()?;
+        let own = Position::new(position.unwrap_or(0));
+        if own != after {
+            bail!("the primary goes on after position {after}, but this replica is at {own}");
+        }
+        if is_new || state.terms != terms {
+            state.stream = stream;
+            state.terms = terms;
+            save(&self.path, &state)?;
+        }
+        if position.is_none() {
+            let options = options_for(stream, &state.terms, self.keep_log_bytes);
+            self.engine.start_replication(options)?;
+        }
+        Ok(())
+    }
+
+    fn note_following(&self, change: impl FnOnce(&mut Following)) {
+        change(&mut self.lock_following());
+    }
+}
+
+/// What a primary answers a replica that joined.
+enum Answer {
+    Continue {
+        stream: StreamId,
+        terms: Terms,
+        after: Position,
+    },
+    Copy,
+    Refuse(nova_replication::Refusal),
+}
+
+/// Removes a replica from the list once its connection ends.
+struct Listed {
+    hub: Arc<Hub>,
+    server: ServerId,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut replicas = self.hub.lock_replicas();
+        if let Some(index) = replicas
+            .iter()
+            .position(|replica| replica.server == self.server)
+        {
+            replicas.swap_remove(index);
+        }
+    }
+}
+
+/// Parses `REPLICATE <lowest> <highest>`, if the line is that command.
+pub fn parse_replicate(line: &str) -> Option<Result<(u32, u32), Refusal>> {
+    let mut words = line.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("REPLICATE") {
+        return None;
+    }
+    let mut number = || words.next().and_then(|word| word.parse::<u32>().ok());
+    let versions = (number(), number(), words.next());
+    Some(match versions {
+        (Some(lowest), Some(highest), None) if lowest <= highest => Ok((lowest, highest)),
+        _ => Err(Refusal::new(
+            "WRONG_ARITY",
+            "wrong number of arguments, expected REPLICATE <lowest version> <highest version>",
+        )),
+    })
+}
+
+/// The answer that switches a connection to replication.
+pub fn accepted() -> String {
+    format!("OK {VERSION} {}", env!("CARGO_PKG_VERSION"))
+}

@@ -832,6 +832,12 @@ dependencies = [
 [[package]]
 name = "nova-replication"
 version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "getrandom 0.4.3",
+ "proptest",
+ "thiserror",
+]
 
 [[package]]
 name = "nova-server"
@@ -842,12 +848,14 @@ dependencies = [
  "crc32fast",
  "getrandom 0.4.3",
  "hyper",
+ "nova-client",
  "nova-engine",
  "nova-metrics",
  "nova-prometheus",
  "nova-prometheus-api",
  "nova-protocol",
  "nova-query",
+ "nova-replication",
  "nova-storage",
  "nova-types",
  "nova-wal",

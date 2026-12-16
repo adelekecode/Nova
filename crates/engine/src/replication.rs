@@ -1,0 +1,403 @@
+//! What the engine does for replication (RFC 0021): it gives each change a position, keeps logs for replicas that were
+//! away, reads what is durable for them, and stores what a primary sent.
+//!
+//! A position is the number of changes since the stream began. Each log that is written with replication turned on
+//! says at its beginning how many came before it, so the position of every write follows from its place.
+
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+
+use nova_storage::{Change, LogPosition, LogSync, Wal, WalError, WalFrame, read_changes};
+use tracing::info;
+
+use crate::{ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared, logs};
+
+/// How to give changes positions. See [`EngineOptions::replication`](crate::EngineOptions::replication).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicationOptions {
+    /// The ID of the stream. Logs of another stream don't count.
+    pub stream: [u8; 16],
+    /// The current term: its number and ID. New logs belong to it.
+    pub term: (u64, [u8; 16]),
+    /// The position at which to begin if no log says where the stream is, as after a copy.
+    pub start: u64,
+    /// How many bytes of logs to keep for replicas that were away, once their points are in segments.
+    pub keep_log_bytes: u64,
+}
+
+/// Where the next change to read is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChangeCursor {
+    /// How many changes came before it.
+    pub position: u64,
+    log: u64,
+    offset: u64,
+}
+
+/// What a [`Shared`] keeps for replication.
+pub struct Replication {
+    pub options: ReplicationOptions,
+    /// The log that takes writes, and how far it is durable. Readers look here without locking the log.
+    active: Mutex<(u64, LogSync)>,
+    /// Called whenever more may be durable.
+    notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Why changes can't be read from the logs. A replica then needs a copy.
+const GAP: EngineError = EngineError::Wal(WalError::Corrupt("the logs for replication have a gap"));
+
+impl Replication {
+    pub fn new(options: ReplicationOptions, log: &ActiveLog) -> Self {
+        Self {
+            options,
+            active: Mutex::new((log.number, log.wal.syncer())),
+            notify: OnceLock::new(),
+        }
+    }
+
+    /// Returns what a [`Shared`] keeps: set with options, empty without.
+    pub fn lock_for(options: Option<ReplicationOptions>, log: &ActiveLog) -> OnceLock<Self> {
+        let replication = OnceLock::new();
+        if let Some(options) = options {
+            let _ = replication.set(Self::new(options, log));
+        }
+        replication
+    }
+
+    pub fn notify(&self) {
+        if let Some(notify) = self.notify.get() {
+            notify();
+        }
+    }
+
+    pub fn note_new_log(&self, log: &ActiveLog) {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (log.number, log.wal.syncer());
+        self.notify();
+    }
+
+    /// Returns the number of the log that takes writes, and how much of it is durable.
+    fn frontier(&self) -> (u64, u64) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (active.0, active.1.synced_bytes())
+    }
+
+    /// Returns what the first frame of a new log says.
+    pub fn new_position(&self, log: &ActiveLog) -> Option<LogPosition> {
+        let (term_number, term_id) = log.term;
+        log.position.map(|position| LogPosition {
+            stream: self.options.stream,
+            term_number,
+            term_id,
+            position: position + log.changes,
+        })
+    }
+}
+
+/// Counts the writes in a log.
+fn count_writes(path: &Path) -> Result<u64, WalError> {
+    let mut writes = 0;
+    read_changes(path, 0, u64::MAX, |_, change| {
+        writes += u64::from(matches!(change, Change::Write(_)));
+        true
+    })?;
+    Ok(writes)
+}
+
+/// Returns where the stream ends according to the newest log of it before `before`, if any.
+fn end_of_earlier_logs(
+    directory: &Path,
+    stream: [u8; 16],
+    before: u64,
+) -> Result<Option<u64>, EngineError> {
+    let numbers = logs::all_numbers(directory).map_err(WalError::from)?;
+    for number in numbers.into_iter().rev().filter(|&number| number < before) {
+        let Some(path) = logs::find(directory, number) else {
+            continue;
+        };
+        if let Ok(Some(position)) = Wal::read_position(&path)
+            && position.stream == stream
+        {
+            return Ok(Some(position.position + count_writes(&path)?));
+        }
+    }
+    Ok(None)
+}
+
+impl Shared {
+    /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
+    /// another term, a new log begins.
+    pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
+        let Some(options) = options else {
+            return Ok(());
+        };
+        let mut log = self.lock_log();
+        let path = logs::path(&self.directory, log.number);
+        let at = Wal::read_position(&path)
+            .ok()
+            .flatten()
+            .filter(|position| position.stream == options.stream);
+        log.term = options.term;
+        if let Some(at) = at {
+            log.position = Some(at.position);
+            log.changes = count_writes(&path)?;
+            if at.term_number == options.term.0 && at.term_id == options.term.1 {
+                return Ok(());
+            }
+        } else {
+            let end = end_of_earlier_logs(&self.directory, options.stream, log.number)?;
+            log.position = Some(end.unwrap_or(options.start));
+            log.changes = 0;
+        }
+        self.try_replace_log(&mut log)?;
+        info!(
+            position = log.position,
+            log = log.number,
+            "changes have positions for replication"
+        );
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// Gives changes positions from now on, in the stream of `options`, for an engine that was opened without. A new
+    /// log begins, which says so. A replica does this once it knows the stream of its primary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if positions were given already, or the new log can't be created.
+    pub fn start_replication(&self, options: ReplicationOptions) -> Result<(), EngineError> {
+        {
+            let log = self.shared.lock_log();
+            if self
+                .shared
+                .replication
+                .set(Replication::new(options, &log))
+                .is_err()
+            {
+                return Err(WalError::Corrupt("replication has begun already").into());
+            }
+        }
+        self.shared.start_positions(Some(options))
+    }
+
+    /// Returns how many changes the stream has, as far as this engine wrote them, or `None` without replication.
+    #[must_use]
+    pub fn replication_position(&self) -> Option<u64> {
+        self.shared.replication.get()?;
+        let log = self.shared.lock_log();
+        log.position.map(|position| position + log.changes)
+    }
+
+    /// Calls `notify` whenever more changes may be durable. Only the first call counts.
+    pub fn on_durable_changes(&self, notify: Box<dyn Fn() + Send + Sync>) {
+        if let Some(replication) = self.shared.replication.get() {
+            let _ = replication.notify.set(notify);
+        }
+    }
+
+    /// Returns where the change after `after` begins, so that [`Engine::read_changes`] goes on from there. Returns `None`
+    /// if the logs for it are gone, or never had positions, so that a replica needs a copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a log can't be read.
+    pub fn find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
+        let Some(replication) = self.shared.replication.get() else {
+            return Ok(None);
+        };
+        let directory = &self.shared.directory;
+        let (active, synced) = replication.frontier();
+        let numbers = logs::all_numbers(directory).map_err(WalError::from)?;
+        for number in numbers.into_iter().rev().filter(|&number| number <= active) {
+            let Some(path) = logs::find(directory, number) else {
+                return Ok(None);
+            };
+            let Some(position) = Wal::read_position(&path)?
+                .filter(|position| position.stream == replication.options.stream)
+            else {
+                return Ok(None);
+            };
+            if position.position > after {
+                continue;
+            }
+            let until = if number == active { synced } else { u64::MAX };
+            let mut left = after - position.position;
+            let mut offset = 0;
+            if left > 0 {
+                read_changes(&path, 0, until, |end, change| {
+                    if matches!(change, Change::Write(_)) {
+                        left -= 1;
+                        if left == 0 {
+                            offset = end;
+                            return false;
+                        }
+                    }
+                    true
+                })?;
+            }
+            // The replica says that it has changes that this server doesn't.
+            if left > 0 {
+                return Ok(None);
+            }
+            return Ok(Some(ChangeCursor {
+                position: after,
+                log: number,
+                offset,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Adds the payloads of durable changes after `cursor` to `out`, until they have about `max_bytes` or none are left,
+    /// and moves the cursor past them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a log can't be read, or the logs have a gap: then a replica needs a copy.
+    pub fn read_changes(
+        &self,
+        cursor: &mut ChangeCursor,
+        max_bytes: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), EngineError> {
+        let Some(replication) = self.shared.replication.get() else {
+            return Ok(());
+        };
+        let directory = &self.shared.directory;
+        let mut bytes = 0;
+        loop {
+            let (active, synced) = replication.frontier();
+            if cursor.log > active {
+                return Err(GAP);
+            }
+            let path = logs::find(directory, cursor.log).ok_or(GAP)?;
+            let until = if cursor.log == active {
+                synced
+            } else {
+                u64::MAX
+            };
+            let mut gap = false;
+            let mut full = false;
+            let end = read_changes(&path, cursor.offset, until, |after, change| {
+                match change {
+                    Change::Position(position) => {
+                        if position.stream != replication.options.stream
+                            || position.position != cursor.position
+                        {
+                            gap = true;
+                            return false;
+                        }
+                    }
+                    Change::Write(payload) => {
+                        bytes += payload.len();
+                        out.push(payload.to_vec());
+                        cursor.position += 1;
+                    }
+                }
+                cursor.offset = after;
+                full = bytes >= max_bytes;
+                !full
+            })?;
+            if gap {
+                return Err(GAP);
+            }
+            cursor.offset = end;
+            if full || cursor.log == active {
+                return Ok(());
+            }
+            // A closed log was read to its end, and the next one goes on from there.
+            cursor.log += 1;
+            cursor.offset = 0;
+        }
+    }
+
+    /// Returns the CRC-32 of the payload of the change at `position`, the last one of the first `position` changes, if
+    /// the logs still have it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a log can't be read.
+    pub fn change_checksum(&self, position: u64) -> Result<Option<u32>, EngineError> {
+        let Some(after) = position.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(mut cursor) = self.find_change(after)? else {
+            return Ok(None);
+        };
+        let mut payloads = Vec::new();
+        match self.read_changes(&mut cursor, 1, &mut payloads) {
+            Ok(()) => Ok(payloads.first().map(|payload| crc32fast::hash(payload))),
+            Err(error) if error.code() == "CORRUPT" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Stores changes that a primary sent, in order, each as its own write, and makes them durable. They count as
+    /// changes of this engine's stream too. Returns the position after them.
+    ///
+    /// A change that can't be stored stops the rest: nothing after it is stored either, so that none is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a payload isn't a valid write, or a change can't be stored now, as when the disk is full.
+    pub fn apply_changes(&self, payloads: &[Vec<u8>]) -> Result<u64, EngineError> {
+        let shared = &self.shared;
+        let mut log = shared.lock_log();
+        for payload in payloads {
+            let frame = WalFrame::from_payload(payload)?;
+            let write = PreparedWrite {
+                records: frame.records()?,
+                frame,
+            };
+            let (mut results, _) = shared.store_writes(&mut log, vec![write], Origin::Replica)?;
+            if let Some(Err(error)) = results.pop() {
+                return Err(error);
+            }
+        }
+        shared.sync_contents(&mut log)?;
+        Ok(log.position.map_or(0, |position| position + log.changes))
+    }
+
+    /// Makes everything that was written durable, and returns the position after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log can't be synchronized.
+    pub fn durable_position(&self) -> Result<Option<u64>, EngineError> {
+        let mut log = self.shared.lock_log();
+        self.shared.sync_contents(&mut log)?;
+        Ok(log.position.map(|position| position + log.changes))
+    }
+
+    /// Begins a new term: a new log starts, which says so. Returns the position at which it begins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without replication, or if the new log can't be created.
+    pub fn start_term(&self, number: u64, id: [u8; 16]) -> Result<u64, EngineError> {
+        if self.shared.replication.get().is_none() {
+            return Err(WalError::Corrupt("replication is off").into());
+        }
+        let mut log = self.shared.lock_log();
+        log.term = (number, id);
+        self.shared.try_replace_log(&mut log)?;
+        Ok(log.position.unwrap_or(0))
+    }
+
+    /// Returns how many bytes the logs that are kept for replicas take.
+    #[must_use]
+    pub fn kept_log_bytes(&self) -> u64 {
+        logs::kept_bytes(&self.shared.directory)
+    }
+}
+
+#[cfg(test)]
+mod tests;

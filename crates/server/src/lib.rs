@@ -21,6 +21,7 @@ mod problems;
 mod queries;
 mod redis;
 mod reload;
+mod replication;
 mod rollups;
 mod slots;
 mod status;
@@ -50,6 +51,7 @@ pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, re
 pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
+pub use replication::{Hub, Prepared, ReplicationSettings, prepare as prepare_replication};
 use slots::{Slot, Slots};
 pub use status::{StatusAddress, serve_status};
 pub use tls::Certificate;
@@ -288,8 +290,25 @@ pub async fn serve(
     addresses: Addresses,
     engine: SharedEngine,
     limits: ServerLimits,
+    access: Access,
+    monitor: Arc<Monitor>,
+    shutdown: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    serve_replicated(addresses, engine, limits, access, monitor, None, shutdown).await
+}
+
+/// Does the same as [`serve`], and sends changes to replicas or follows a primary, as `replication` says.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`serve`].
+pub async fn serve_replicated(
+    addresses: Addresses,
+    engine: SharedEngine,
+    limits: ServerLimits,
     Access(logins): Access,
     monitor: Arc<Monitor>,
+    replication: Option<Arc<Hub>>,
     shutdown: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let Addresses {
@@ -299,20 +318,10 @@ pub async fn serve(
     } = addresses;
     check_http(http.is_some())?;
     // From here on, the numbers stay the same.
-    let limits = ServerLimits {
-        max_concurrent_queries: Some(limits.concurrent_queries().number),
-        max_connections: open_files::make_room(limits.max_connections),
-        ..limits
-    };
+    let limits = fixed(limits);
     let main = show_addresses(plain.as_ref(), encrypted.as_ref(), http.as_ref(), &monitor)?;
     tokio::pin!(shutdown);
-    let shared = http.as_ref().map(|http| {
-        http::Http::new(
-            http.max_body_bytes,
-            http.allow_any_host,
-            limits.max_waiting_bytes,
-        )
-    });
+    let shared = shared_http(http.as_ref(), &limits);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
     let slots = Slots::new(
@@ -320,8 +329,21 @@ pub async fn serve(
         limits.client_idle_timeout,
         logins.is_some(),
     );
-    let (services, write_task) = Services::start(&engine, limits, logins.clone(), &monitor);
+    let (services, write_task) = Services::start(
+        &engine,
+        limits,
+        logins.clone(),
+        &monitor,
+        replication.clone(),
+    );
     monitor.start(&engine, limits, logins);
+    let follow = |hub| {
+        Stopped(task::spawn(replication::follow(
+            hub,
+            shutdown_receiver.clone(),
+        )))
+    };
+    let _follower = replication.map(follow);
     // Programs wait for this line, and then expect an answer, also from the status address.
     info!(address = %main, "Nova is ready");
 
@@ -394,6 +416,26 @@ pub async fn serve(
         &engine,
     )
     .await
+}
+
+/// Decides the numbers of the limits that depend on the machine.
+fn fixed(limits: ServerLimits) -> ServerLimits {
+    ServerLimits {
+        max_concurrent_queries: Some(limits.concurrent_queries().number),
+        max_connections: open_files::make_room(limits.max_connections),
+        ..limits
+    }
+}
+
+/// Returns what all connections over HTTP share, if there is an address for them.
+fn shared_http(http: Option<&HttpAddress>, limits: &ServerLimits) -> Option<http::Http> {
+    http.map(|http| {
+        http::Http::new(
+            http.max_body_bytes,
+            http.allow_any_host,
+            limits.max_waiting_bytes,
+        )
+    })
 }
 
 /// Tells the monitor and the log where connections are accepted. Returns the address that stands for the server.
@@ -482,6 +524,8 @@ struct Services {
     unsent: Arc<Unsent>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
+    /// Set if replication is on.
+    replication: Option<Arc<replication::Hub>>,
     /// Watches memory as long as there are services.
     _pressure: Arc<Stopped>,
 }
@@ -502,6 +546,7 @@ impl Services {
         limits: ServerLimits,
         logins: Option<Arc<Logins>>,
         monitor: &Arc<Monitor>,
+        replication: Option<Arc<Hub>>,
     ) -> (Self, task::JoinHandle<()>) {
         let (queue, write_task) = WriteQueue::start(Arc::clone(engine), Arc::clone(monitor));
         let unsent = Arc::new(Unsent::new(limits.max_waiting_bytes));
@@ -527,6 +572,7 @@ impl Services {
             _pressure: Arc::new(Stopped(watch)),
             unsent,
             logins,
+            replication,
         };
         (services, write_task)
     }

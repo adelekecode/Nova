@@ -42,9 +42,10 @@ use crate::{
     logins::{Fingerprint, LoginError},
     monitor::RequestKind,
     redis::{self, Connection},
+    replication,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{Rights, right_for, right_needed},
+    users::{Rights, changes_data, right_for, right_needed},
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -262,6 +263,25 @@ pub async fn serve(
         session.finish_writes().await;
         if end || *session.shutdown.borrow() {
             session.send().await?;
+            if let (Some(place), Some(hub)) = (session.replicating.take(), &services.replication) {
+                let Session {
+                    input,
+                    writer,
+                    shutdown,
+                    ..
+                } = session;
+                let rest = input.bytes[input.start..].to_vec();
+                let hub = Arc::clone(hub);
+                return replication::serve_replica(
+                    input.reader,
+                    writer,
+                    rest,
+                    hub,
+                    place,
+                    shutdown,
+                )
+                .await;
+            }
             break;
         }
         session.send_some()?;
@@ -368,6 +388,8 @@ struct Session<'a, R, W> {
     known: Option<(Fingerprint, watch::Receiver<()>)>,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
+    /// Set once the client asked for replication, which takes over the connection.
+    replicating: Option<OwnedSemaphorePermit>,
 }
 
 /// A client that has to log in.
@@ -456,6 +478,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             known: None,
             wrong_passwords: 0,
             shutdown,
+            replicating: None,
         }
     }
 
@@ -547,7 +570,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             self.refuse(request.kind(), right_needed(right)).await;
             return Ok(false);
         }
+        if let Some(refusal) = self.refuse_changes(&request) {
+            self.refuse(request.kind(), refusal).await;
+            return Ok(false);
+        }
         match request {
+            redis::Request::Replicate(lowest, highest) => {
+                return Ok(self.start_replicating(lowest, highest).await);
+            }
             redis::Request::Connection(command) => return self.manage(command).await,
             redis::Request::Login(login) => return self.authenticate(&login).await,
             redis::Request::Nova(command) => self.execute(command).await,
@@ -555,6 +585,42 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             redis::Request::TimeSeries(command) => self.execute_redis(command).await,
         }
         Ok(false)
+    }
+
+    /// Refuses a request that would change data on a server that may not change it, such as a replica.
+    fn refuse_changes(&self, request: &redis::Request) -> Option<Refusal> {
+        let hub = self.services.replication.as_ref()?;
+        changes_data(request)
+            .then(|| hub.refuse_changes())
+            .flatten()
+    }
+
+    /// Answers `REPLICATE`. Returns whether the connection ends here, as it does when it is switched over.
+    async fn start_replicating(&mut self, lowest: u32, highest: u32) -> bool {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let admitted = match &self.services.replication {
+            None => Err(Refusal::new(
+                "REPLICATION_OFF",
+                "the setting replication isn't on for this server",
+            )),
+            Some(hub) => hub.admit(lowest, highest),
+        };
+        match admitted {
+            Ok(place) => {
+                self.finish(
+                    RequestKind::Connection,
+                    started,
+                    Ok(Reply::Simple(replication::accepted())),
+                );
+                self.replicating = Some(place);
+                true
+            }
+            Err(refusal) => {
+                self.finish(RequestKind::Connection, started, Err(refusal));
+                false
+            }
+        }
     }
 
     /// Counts the answers that wait for the client. Returns false if there is no room for them.
@@ -654,7 +720,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     let command = match parse_auth(line) {
                         Some(login) => login.map(redis::Request::Login).map_err(Refusal::from),
                         None if is_guest => Err(login_needed()),
-                        None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
+                        None => match replication::parse_replicate(line) {
+                            Some(versions) => versions.map(|(lowest, highest)| {
+                                redis::Request::Replicate(lowest, highest)
+                            }),
+                            None => parse(line).map(redis::Request::Nova).map_err(Refusal::from),
+                        },
                     };
                     return Ok(Some(Request { command, length }));
                 }
@@ -1387,7 +1458,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let limits = ServerLimits::default();
-        let (services, _) = Services::start(&engine, limits, None, &Arc::default());
+        let (services, _) = Services::start(&engine, limits, None, &Arc::default(), None);
         let slots = Slots::new(2, Duration::from_secs(60), false);
         let exists = |number: usize| engine.has_series(&format!("s{number}").parse().unwrap());
         // Enough to go beyond the limit twice, and too few for it.
@@ -1473,7 +1544,7 @@ mod tests {
             client_idle_timeout: idle_timeout,
             ..ServerLimits::default()
         };
-        let (services, _) = Services::start(&engine, limits, None, &Arc::default());
+        let (services, _) = Services::start(&engine, limits, None, &Arc::default(), None);
         let slots = Slots::new(1, idle_timeout, false);
         let slot = slots.enter(Origin::new([127, 0, 0, 1].into())).unwrap();
         let (_shutdown, receiver) = watch::channel(false);
