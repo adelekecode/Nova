@@ -282,6 +282,19 @@ impl Engine {
     ///
     /// Returns an error if a log can't be read.
     pub fn find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
+        // A log may go while it is read, once its points are in segments. The search then starts again, and finds
+        // that it is gone.
+        for _ in 0..3 {
+            match self.try_find_change(after) {
+                Err(EngineError::Wal(WalError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                found => return found,
+            }
+        }
+        self.try_find_change(after)
+    }
+
+    fn try_find_change(&self, after: u64) -> Result<Option<ChangeCursor>, EngineError> {
         let Some(replication) = self.shared.replication.get() else {
             return Ok(None);
         };
