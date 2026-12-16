@@ -189,6 +189,8 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`TS.MGET` writes its answer straight from the newest points**, without first making a reply for each series,
+  label and point. The answer is the same, byte for byte.
 - **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
   query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
   same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
