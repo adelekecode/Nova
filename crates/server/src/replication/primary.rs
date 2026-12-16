@@ -96,7 +96,7 @@ pub async fn serve_replica(
                 let state = Message::State(StreamState {
                     clock_ms: now_ms(),
                     position: Position::new(cursor.position),
-                    last_limit_change: Position::ZERO,
+                    last_limit_change: Position::new(hub.engine.last_limit_change()),
                     default_limit_ms: 0,
                 });
                 send(&mut writer, &state).await?;

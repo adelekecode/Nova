@@ -44,7 +44,7 @@ fn timestamps(engine: &Engine, series: &str) -> Vec<i64> {
 }
 
 /// Reads every durable change after `after`.
-fn changes_after(engine: &Engine, after: u64) -> Vec<Vec<u8>> {
+pub fn changes_after(engine: &Engine, after: u64) -> Vec<Vec<u8>> {
     let mut cursor = engine
         .find_change(after)
         .unwrap()
@@ -253,6 +253,9 @@ fn deletions_and_rules_reach_a_replica_in_their_place_among_the_points() {
     assert_eq!(commands_in(&changes), 5);
     let position = primary.replication_position().unwrap();
     assert_eq!(replica.apply_changes(&changes).unwrap(), position);
+    // The last change was a deletion, so a replica has every limit once it gets there.
+    assert_eq!(primary.last_limit_change(), position);
+    assert_eq!(replica.last_limit_change(), position);
     for engine in [&primary, &replica] {
         assert_eq!(timestamps(engine, "cpu"), [1, 3, 4]);
         assert_eq!(engine.retention_rules().len(), 1);

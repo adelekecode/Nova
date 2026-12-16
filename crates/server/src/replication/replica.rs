@@ -134,7 +134,7 @@ async fn follow_once(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::
                 }
             }
             Some(Message::State(state)) => {
-                hub.note_following(|following| following.primary = Some(state));
+                hub.note_primary(state);
             }
             Some(Message::Last(_)) => {}
             Some(Message::Refused { refusal, text }) => {
@@ -158,7 +158,7 @@ async fn answer<R: AsyncRead + Unpin>(
         let next = timeout(PRIMARY_SILENCE, messages.next()).await;
         match next.context("the primary didn't answer JOIN")?? {
             Some(Message::State(state)) => {
-                hub.note_following(|following| following.primary = Some(state));
+                hub.note_primary(state);
             }
             answer => return Ok(answer),
         }

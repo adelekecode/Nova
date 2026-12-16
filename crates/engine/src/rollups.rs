@@ -26,7 +26,11 @@ use nova_types::{
 pub use roller::{Roller, RollupSignals};
 use tracing::info;
 
-use crate::{Engine, EngineError, RetentionRule, Shared, deletions::Target};
+use crate::{
+    ActiveLog, Engine, EngineError, RetentionRule, Shared,
+    commands::{Command, Record},
+    deletions::Target,
+};
 
 /// Most rollups in one database.
 pub const MAX_ROLLUPS: usize = 100;
@@ -451,34 +455,12 @@ impl Engine {
         rollup.selector = rollup.selector.normalized();
         let shared = &self.shared;
         // No write can create a series with one of its names in the meantime, and no other rollup can be added.
-        let _no_writes = shared.lock_log();
+        let mut log = shared.lock_log();
+        shared.finish_command(&mut log)?;
         let newest = shared.newest();
         let created = newest.map_or(i64::MIN, |newest| newest.min(shared.now().wall));
-        let rule = RollupRule::new(rollup, created)?;
-        let name = rule.rollup.name.clone();
-        let rules = shared.rules.get();
-        let mut existing = rules.rollups().active();
-        if let Some(existing) = existing.find(|existing| existing.rollup.name == name) {
-            let is_same = Rollup {
-                retention: rule.rollup.retention,
-                ..existing.rollup.clone()
-            } == rule.rollup;
-            if !is_same {
-                return Err(EngineError::RollupExists(name));
-            }
-        } else {
-            if let Some(free) = shared.disk_shortage() {
-                return Err(EngineError::DiskFull(free));
-            }
-            shared.check_new_rollup(rules.rollups(), &rule)?;
-        }
-        shared.change_rules(|_, rollups| {
-            rollups.set(rule);
-            Ok(true)
-        })?;
-        shared.add_rollups_to_store()?;
-        shared.rollup_signals.request();
-        info!(name, "set a rollup");
+        let command = Command::SetRollup { rollup, created };
+        shared.carry_out(&mut log, &command, Record::New)?;
         Ok(())
     }
 
@@ -489,14 +471,70 @@ impl Engine {
     /// Returns [`EngineError::UnknownRollup`] if there is none with this name, [`EngineError::RuleLimit`] if there are too
     /// many rules, or another error if the change can't be stored.
     pub fn remove_rollup(&self, name: &str) -> Result<(), EngineError> {
-        // Values that are being calculated must not be written once clients can write to the same series.
-        let _no_writes = self.shared.lock_log();
-        let rules = self.shared.rules.get();
+        let command = Command::RemoveRollup {
+            name: name.to_owned(),
+        };
+        self.shared.run(&command, Record::New)?;
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Adds or changes a rollup while the log is locked. With a new record, it is checked as a client's request is.
+    pub fn set_rollup_locked(
+        &self,
+        log: &mut ActiveLog,
+        rollup: &Rollup,
+        created: i64,
+        (command, record): (&Command, Record<'_>),
+        in_log: &mut bool,
+    ) -> Result<(), EngineError> {
+        let rule = RollupRule::new(rollup.clone(), created)?;
+        let name = rule.rollup.name.clone();
+        let rules = self.rules.get();
+        let mut existing = rules.rollups().active();
+        if let Some(existing) = existing.find(|existing| existing.rollup.name == name) {
+            let is_same = Rollup {
+                retention: rule.rollup.retention,
+                ..existing.rollup.clone()
+            } == rule.rollup;
+            if !is_same {
+                return Err(EngineError::RollupExists(name));
+            }
+        } else {
+            if matches!(record, Record::New)
+                && let Some(free) = self.disk_shortage()
+            {
+                return Err(EngineError::DiskFull(free));
+            }
+            self.check_new_rollup(rules.rollups(), &rule)?;
+        }
+        self.change_rules(|_, rollups| {
+            rollups.set(rule);
+            *in_log = self.log_command(log, command, record)?;
+            Ok(true)
+        })?;
+        self.add_rollups_to_store()?;
+        self.rollup_signals.request();
+        info!(name, "set a rollup");
+        Ok(())
+    }
+
+    /// Removes a rollup while the log is locked, which keeps its values from being written once clients can write to
+    /// the same series.
+    pub fn remove_rollup_locked(
+        &self,
+        log: &mut ActiveLog,
+        name: &str,
+        (command, record): (&Command, Record<'_>),
+        in_log: &mut bool,
+    ) -> Result<(), EngineError> {
+        let rules = self.rules.get();
         let mut active = rules.rollups().active();
         let rule = active
             .find(|rule| rule.rollup.name == name)
             .ok_or_else(|| EngineError::UnknownRollup(name.to_owned()))?;
-        self.shared.change_rules(|limits, rollups| {
+        self.change_rules(|limits, rollups| {
             for metric in rule.metrics() {
                 let selector = Selector {
                     metric: metric.clone(),
@@ -509,11 +547,12 @@ impl Engine {
                 });
             }
             rollups.start_removing(rule.number)?;
+            *in_log = self.log_command(log, command, record)?;
             Ok(true)
         })?;
         info!(name, "removed a rollup");
         // If this fails, the thread tries it again.
-        let _ = self.shared.finish_removing_rollups();
+        let _ = self.finish_removing_rollups();
         Ok(())
     }
 }

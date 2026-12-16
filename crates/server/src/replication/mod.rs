@@ -356,6 +356,7 @@ impl Hub {
             copied,
         } = prepared;
         let (durable, _) = watch::channel(());
+        engine.set_following(state.role == Role::Replica);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),
             path,
@@ -630,6 +631,16 @@ impl Hub {
 
     fn note_following(&self, change: impl FnOnce(&mut Following)) {
         change(&mut self.lock_following());
+    }
+
+    /// Notes what the primary said about its stream. Points expire by the primary's clock, but only once this replica
+    /// has every change of a limit that the primary had made, since it could otherwise remove points too soon.
+    fn note_primary(&self, state: StreamState) {
+        let position = self.engine.replication_position().unwrap_or(0);
+        if position >= state.last_limit_change.get() {
+            self.engine.note_primary_time(state.clock_ms);
+        }
+        self.note_following(|following| following.primary = Some(state));
     }
 }
 

@@ -269,7 +269,7 @@ async fn make_copy(
                 let state = Message::State(StreamState {
                     clock_ms: now_ms(),
                     position: Position::new(hub.engine.replication_position().unwrap_or(0)),
-                    last_limit_change: Position::ZERO,
+                    last_limit_change: Position::new(hub.engine.last_limit_change()),
                     default_limit_ms: 0,
                 });
                 send(writer, &state).await?;

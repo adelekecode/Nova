@@ -90,8 +90,8 @@ use nova_storage::{
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
-use replication::Replication;
 pub use replication::{ChangeCursor, ReplicationOptions};
+use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
@@ -177,6 +177,8 @@ struct Shared {
     hook: Hook,
     /// Set if changes have positions for replication.
     replication: OnceLock<Replication>,
+    /// What replication needs to know about the primary, and about changes of limits.
+    following: Following,
     /// Held for its lock, and declared last so the log closes before the lock is released.
     _directory_lock: File,
 }
@@ -705,6 +707,11 @@ impl EngineError {
         }
     }
 
+    /// Returns whether storing something failed, so that it can work if it is tried again.
+    fn is_storage_failure(&self) -> bool {
+        matches!(self.code(), "IO" | "DISK_FULL")
+    }
+
     /// Returns whether a step failed because there is no space left.
     fn is_disk_full(&self) -> bool {
         self.code() == "DISK_FULL"
@@ -847,6 +854,7 @@ impl Engine {
             failures: Mutex::default(),
             hook,
             replication: replicating,
+            following: Following::default(),
             _directory_lock: directory_lock,
         });
         shared.metrics.copies_healed.add(healed);
@@ -860,7 +868,6 @@ impl Engine {
         engine.shared.note_missing(&missing)?;
         engine.shared.replay(&logs)?;
         engine.shared.start_positions(replication)?;
-        engine.shared.finish_last_command()?;
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
         engine.roller = Some(Roller::start(Arc::clone(&engine.shared))?);
@@ -1422,36 +1429,98 @@ impl Engine {
         &self,
         series: Vec<(SeriesKey, Description)>,
     ) -> Vec<Result<(), EngineError>> {
-        if let Some(free) = self.shared.disk_shortage() {
+        let shared = &self.shared;
+        if shared.replication.get().is_none() {
+            return shared.describe_now(series);
+        }
+        // With replication, the log gets the request first, and nothing else may come in between.
+        let mut log = shared.lock_log();
+        let ready = match shared.disk_shortage() {
+            Some(free) => Err(EngineError::DiskFull(free)),
+            None => shared.finish_command(&mut log),
+        };
+        if let Err(error) = ready {
+            let failure = || {
+                Err(EngineError::Wal(WalError::Io(io::Error::other(
+                    error.to_string(),
+                ))))
+            };
+            let mut results: Vec<_> = series.iter().skip(1).map(|_| failure()).collect();
+            results.insert(0, Err(error));
+            results.truncate(series.len());
+            return results;
+        }
+        let command = Command::CreateSeries {
+            series: series.clone(),
+        };
+        let mut in_log = false;
+        let results = shared.describe(&mut log, series, (&command, Record::New), &mut in_log);
+        if in_log
+            && results
+                .iter()
+                .any(|result| result.as_ref().is_err_and(EngineError::is_storage_failure))
+        {
+            log.unfinished = Some(command);
+        }
+        results
+    }
+}
+
+impl Shared {
+    /// Describes series after their record is in the log. If the log can't take it, nothing is described.
+    fn describe(
+        &self,
+        log: &mut ActiveLog,
+        series: Vec<(SeriesKey, Description)>,
+        (command, record): (&Command, Record<'_>),
+        in_log: &mut bool,
+    ) -> Vec<Result<(), EngineError>> {
+        match self.log_command(log, command, record) {
+            Ok(logged) => *in_log = logged,
+            Err(error) => {
+                let failure = || {
+                    Err(EngineError::Wal(WalError::Io(io::Error::other(
+                        error.to_string(),
+                    ))))
+                };
+                return series.iter().map(|_| failure()).collect();
+            }
+        }
+        self.describe_now(series)
+    }
+
+    /// Describes series without the log, as [`Engine::create_many_series`] says.
+    fn describe_now(&self, series: Vec<(SeriesKey, Description)>) -> Vec<Result<(), EngineError>> {
+        if let Some(free) = self.disk_shortage() {
             let refuse = |_| Err(EngineError::DiskFull(free));
             return series.into_iter().map(refuse).collect();
         }
-        let is_output = |series: &SeriesKey| self.shared.check_no_output(&series.metric).is_err();
+        let is_output = |series: &SeriesKey| self.check_no_output(&series.metric).is_err();
         if series.iter().any(|(series, _)| is_output(series)) {
             // This is rare, so the others can take the long way.
             let create = |(series, description): (SeriesKey, Description)| {
-                self.shared.check_no_output(&series.metric)?;
-                let results = self.create_many_series(vec![(series, description)]);
+                self.check_no_output(&series.metric)?;
+                let results = self.describe_now(vec![(series, description)]);
                 results.into_iter().collect()
             };
             return series.into_iter().map(create).collect();
         }
-        let could_expire = self.shared.rules.get().can_expire();
+        let could_expire = self.rules.get().can_expire();
         let has_points = |series: &SeriesKey| {
-            let is_known = self.shared.read_memory().index.id(series).is_some();
+            let is_known = self.read_memory().index.id(series).is_some();
             #[cfg(test)]
-            let _ = self.shared.reach(Stage::Describe);
+            let _ = self.reach(Stage::Describe);
             is_known
         };
-        let has_room = |bytes| self.shared.read_memory().check_room_with(bytes);
+        let has_room = |bytes| self.read_memory().check_room_with(bytes);
         let limited = series.iter().map(|(series, description)| {
             let limit = description.retention;
             limit.map(|_| series.clone())
         });
         let limited: Vec<_> = limited.collect();
-        let results = self.shared.descriptions.add(series, &has_points, &has_room);
-        let mut memory = self.shared.write_memory();
-        memory.description_bytes = self.shared.descriptions.bytes();
+        let results = self.descriptions.add(series, &has_points, &has_room);
+        let mut memory = self.write_memory();
+        memory.description_bytes = self.descriptions.bytes();
         memory.warn_of_series();
         drop(memory);
         let mut created = limited.iter().zip(&results).filter_map(|(series, result)| {
@@ -1460,19 +1529,21 @@ impl Engine {
         });
         // Somebody else can have written to one of them after the check for points. A removal that has
         // started doesn't know the limit, so it must not go on if it can affect these points.
-        if created.any(|series| self.shared.is_on_disk(series)) {
-            self.shared.rules.renew();
+        if created.any(|series| self.is_on_disk(series)) {
+            self.rules.renew();
         }
-        if could_expire != self.shared.rules.get().can_expire() {
-            self.shared.signals.request();
+        if could_expire != self.rules.get().can_expire() {
+            self.signals.request();
         }
         if results.iter().any(Result::is_ok) {
-            let require = || self.shared.require(RequiredFiles::DESCRIPTIONS);
-            self.shared.has_described.get_or_init(require);
+            let require = || self.require(RequiredFiles::DESCRIPTIONS);
+            self.has_described.get_or_init(require);
         }
         results
     }
+}
 
+impl Engine {
     /// Returns whether a series was created or has points.
     #[must_use]
     pub fn has_series(&self, series: &SeriesKey) -> bool {

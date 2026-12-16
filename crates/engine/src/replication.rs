@@ -6,7 +6,10 @@
 
 use std::{
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use nova_storage::{Change, LogPosition, LogSync, Wal, WalError, WalFrame, read_changes};
@@ -135,10 +138,64 @@ fn end_of_earlier_logs(
     Ok(None)
 }
 
+/// What an engine knows about the primary that it follows, and about the last change of a limit.
+#[derive(Debug)]
+pub struct Following {
+    /// Whether a primary sends the changes. Rollups aren't calculated then, because their values come as writes.
+    is_on: AtomicBool,
+    /// The primary's clock as it last said, in Unix milliseconds. Points only expire up to there while following.
+    primary_time: AtomicI64,
+    /// The position after the last change of a rule, a rollup or a deletion. Before an engine knows, the end of the
+    /// stream at its start counts.
+    last_limit_change: AtomicU64,
+}
+
+impl Default for Following {
+    fn default() -> Self {
+        Self {
+            is_on: AtomicBool::new(false),
+            primary_time: AtomicI64::new(i64::MIN),
+            last_limit_change: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Shared {
+    pub fn is_following(&self) -> bool {
+        self.following.is_on.load(Relaxed)
+    }
+
+    /// Shows the values of rollups that a follower has, as its primary does: up to the period of the newest point,
+    /// since nobody knows whether that one has ended.
+    pub fn show_followed_values(&self) {
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        for rule in self.rules.get().rollups().active() {
+            rule.times.show_until(rule.period(newest).saturating_sub(1));
+        }
+    }
+
+    /// Notes that the log has a command that changes which points are kept.
+    pub fn note_limit_change(&self, log: &ActiveLog) {
+        let after = log.position.map_or(0, |position| position + log.changes);
+        self.following.last_limit_change.store(after, Relaxed);
+    }
+
+    /// Returns the latest time up to which points may expire: the primary's clock while following.
+    pub fn removal_time(&self) -> Option<i64> {
+        if !self.is_following() {
+            return Some(i64::MAX);
+        }
+        let time = self.following.primary_time.load(Relaxed);
+        Some(time).filter(|time| *time > i64::MIN)
+    }
+
     /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
-    /// another term, a new log begins.
+    /// another term, a new log begins. A command at the end of the last log that the files lack is carried out first.
     pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
+        // Before a new term can start a new log, which would hide the last command.
+        self.finish_last_command()?;
         let Some(options) = options else {
             return Ok(());
         };
@@ -153,6 +210,7 @@ impl Shared {
             log.position = Some(at.position);
             log.changes = count_writes(&path)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
+                self.note_limit_change(&log);
                 return Ok(());
             }
         } else {
@@ -161,6 +219,7 @@ impl Shared {
             log.changes = 0;
         }
         self.try_replace_log(&mut log)?;
+        self.note_limit_change(&log);
         info!(
             position = log.position,
             log = log.number,
@@ -375,7 +434,12 @@ impl Engine {
             }
         }
         shared.sync_contents(&mut log)?;
-        Ok(log.position.map_or(0, |position| position + log.changes))
+        let position = log.position.map_or(0, |position| position + log.changes);
+        drop(log);
+        if shared.is_following() {
+            shared.show_followed_values();
+        }
+        Ok(position)
     }
 
     /// Makes everything that was written durable, and returns the position after it.
@@ -404,6 +468,28 @@ impl Engine {
         Ok(log.position.unwrap_or(0))
     }
 
+    /// Sets whether a primary sends this engine its changes. While it does, rollups aren't calculated, because their
+    /// values come from the primary as writes, and points expire only as far as the primary's clock has come. A
+    /// replica that becomes the primary calculates the values that are missing.
+    pub fn set_following(&self, is_following: bool) {
+        self.shared.following.is_on.store(is_following, Relaxed);
+        self.shared.rollup_signals.request();
+        self.shared.signals.request();
+    }
+
+    /// Notes the time on the primary's clock, in Unix milliseconds, which it sends while it is connected. Until a
+    /// follower knows it, none of its points expire.
+    pub fn note_primary_time(&self, millis: i64) {
+        self.shared.following.primary_time.store(millis, Relaxed);
+    }
+
+    /// Returns the position after the last change of a rule, a rollup or a deletion. A replica that hasn't reached it
+    /// doesn't remove points by the primary's clock yet, because it may still lack a longer limit.
+    #[must_use]
+    pub fn last_limit_change(&self) -> u64 {
+        self.shared.following.last_limit_change.load(Relaxed)
+    }
+
     /// Returns how many bytes the logs that are kept for replicas take.
     #[must_use]
     pub fn kept_log_bytes(&self) -> u64 {
@@ -412,4 +498,4 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
