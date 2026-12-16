@@ -609,6 +609,21 @@ impl Memory {
         &self.active
     }
 
+    /// Returns the segments in memory, newest first: the one that takes new points, then the sealed ones.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Segment> {
+        let sealed = self
+            .sealed
+            .iter()
+            .rev()
+            .map(|sealed| sealed.segment.as_ref());
+        std::iter::once(&self.active).chain(sealed)
+    }
+
+    /// Returns the segments on disk, oldest first, without sharing them.
+    pub fn disk_segments(&self) -> &[Arc<DiskSegment>] {
+        &self.disk
+    }
+
     /// Returns the latest timestamp of any point.
     pub fn newest(&self) -> Option<i64> {
         let on_disk = self.disk.iter().filter_map(|segment| segment.span());
@@ -712,6 +727,27 @@ impl Segment {
 
     pub const fn set_log(&mut self, log: u64) {
         self.log = log;
+    }
+
+    /// Returns the latest timestamp of any point.
+    pub const fn newest(&self) -> Option<i64> {
+        self.newest
+    }
+
+    /// Returns the point of one series with the latest timestamp up to `end`.
+    pub fn newest_until(&self, id: SeriesId, end: i64) -> Option<Point> {
+        let buffer = self.series.get(&id)?;
+        let count = buffer.timestamps.partition_point(|&time| time <= end);
+        let in_order = count
+            .checked_sub(1)
+            .map(|last| Point::new(buffer.timestamps[last], buffer.values[last]));
+        let late = buffer.late.range(..=end).next_back();
+        let late = late.map(|(&timestamp, &value)| Point::new(timestamp, value));
+        // Late points never have the timestamp of one in order.
+        in_order
+            .into_iter()
+            .chain(late)
+            .max_by_key(|point| point.timestamp)
     }
 
     fn insert(&mut self, id: SeriesId, point: &Point) {

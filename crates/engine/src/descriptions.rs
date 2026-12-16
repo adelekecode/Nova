@@ -5,6 +5,7 @@
 
 use std::{
     borrow::Borrow,
+    cell::OnceCell,
     collections::{
         BTreeMap,
         Bound::{Excluded, Unbounded},
@@ -378,9 +379,13 @@ impl Descriptions {
 
     /// Returns whether a series satisfies all filters, with the labels of its key or its description.
     pub fn matches(&self, series: &SeriesKey, filters: &[LabelFilter]) -> bool {
-        let description = self.get(series);
+        // Only looked up if a label isn't in the key.
+        let description = OnceCell::new();
         filters.iter().all(|filter| {
-            let described = || description.as_deref()?.label(&filter.name);
+            let described = || {
+                let description = description.get_or_init(|| self.get(series));
+                description.as_deref()?.label(&filter.name)
+            };
             filter.matches(series.labels.get(&filter.name).or_else(described))
         })
     }
