@@ -1,0 +1,259 @@
+//! Terms, the times during which one server was the primary, and what they say about two histories.
+
+use crate::{Position, StreamId, TermId, stream::JoinRequest, stream::Refusal};
+
+/// The time during which one server was the primary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Term {
+    /// Rises by one with each promotion.
+    pub number: u64,
+    /// Tells apart two terms that two promotions at the same time gave the same number.
+    pub id: TermId,
+    /// The position before its first change.
+    pub start: Position,
+}
+
+/// Numbers that rise by more than this at once are taken for damage, so that there is always a higher one left.
+pub const MAX_TERM_JUMP: u64 = 1_000;
+
+/// Every term of a stream, in order. Every server keeps the whole list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Terms(Vec<Term>);
+
+impl Terms {
+    /// The list of a stream that begins now, with its first term.
+    #[must_use]
+    pub fn first(id: TermId) -> Self {
+        Self(vec![Term {
+            number: 1,
+            id,
+            start: Position::ZERO,
+        }])
+    }
+
+    /// Checks a list that was read or received.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless it begins at position 0, its numbers rise, and its positions don't fall.
+    pub fn new(terms: Vec<Term>) -> Result<Self, &'static str> {
+        let first = terms.first().ok_or("a stream has at least one term")?;
+        if first.start != Position::ZERO || first.number == 0 {
+            return Err("the first term doesn't begin the stream");
+        }
+        for pair in terms.windows(2) {
+            let [earlier, later] = [pair[0], pair[1]];
+            if later.number <= earlier.number || later.number - earlier.number > MAX_TERM_JUMP {
+                return Err("the numbers of terms don't rise as they can");
+            }
+            if later.start < earlier.start {
+                return Err("a term begins before the one before it");
+            }
+        }
+        Ok(Self(terms))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Term] {
+        &self.0
+    }
+
+    /// Returns the current term.
+    ///
+    /// # Panics
+    ///
+    /// Never, because [`Terms::new`] refuses an empty list.
+    #[must_use]
+    pub fn last(&self) -> Term {
+        *self.0.last().expect("a list of terms is never empty")
+    }
+
+    /// Adds the term of a promotion at `start`, and returns it.
+    pub fn begin(&mut self, id: TermId, start: Position) -> Term {
+        let last = self.last();
+        let term = Term {
+            number: last.number + 1,
+            id,
+            start: start.max(last.start),
+        };
+        self.0.push(term);
+        term
+    }
+
+    /// Returns the term with this number and ID, and where the next one begins, if there is one.
+    fn find(&self, number: u64, id: TermId) -> Option<(Term, Option<Position>)> {
+        let index = self.0.iter().position(|term| term.number == number)?;
+        let term = self.0[index];
+        (term.id == id).then(|| (term, self.0.get(index + 1).map(|next| next.start)))
+    }
+
+    /// Returns whether a server whose last change has this term and position has nothing that this history lacks, up
+    /// to `end`, the last position of this history.
+    #[must_use]
+    pub fn contains(&self, number: u64, id: TermId, position: Position, end: Position) -> bool {
+        match self.find(number, id) {
+            Some((term, next)) => {
+                position >= term.start
+                    && next.is_none_or(|next| position <= next)
+                    && position <= end
+            }
+            None => false,
+        }
+    }
+}
+
+/// What a primary answers a replica that joins.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Send the changes after `after`. If `check` is set, the payload of the change at `after` must have that CRC-32,
+    /// or the two histories split and the answer is [`Refusal::Diverged`] instead.
+    Continue { after: Position, check: Option<u32> },
+    /// The replica needs a copy of the whole database.
+    Copy,
+    /// It may not follow.
+    Refuse(Refusal),
+}
+
+/// Decides how a replica that sent `JOIN` goes on, as
+/// [RFC 0021](../../../docs/rfcs/0021-replication.md#the-protocol) says. `end` is the last position that may be sent,
+/// and `kept` the earliest position after which the primary still has every change in its logs.
+#[must_use]
+pub fn decide_join(
+    stream: StreamId,
+    terms: &Terms,
+    end: Position,
+    kept: Option<Position>,
+    join: &JoinRequest,
+) -> Decision {
+    let can_send_from = |after: Position| kept.is_some_and(|kept| kept <= after && after <= end);
+    let Some(last) = join.last else {
+        // A new replica: it can only follow a stream that the logs have from its beginning.
+        if !join.stream.is_none() && join.stream != stream {
+            return Decision::Refuse(Refusal::OtherStream);
+        }
+        return if can_send_from(Position::ZERO) {
+            Decision::Continue {
+                after: Position::ZERO,
+                check: None,
+            }
+        } else {
+            Decision::Copy
+        };
+    };
+    if join.stream != stream {
+        return Decision::Refuse(Refusal::OtherStream);
+    }
+    if !terms.contains(last.term, last.term_id, last.position, end) {
+        return Decision::Refuse(Refusal::Diverged);
+    }
+    if can_send_from(last.position) {
+        let check = (last.position > Position::ZERO).then_some(last.checksum);
+        Decision::Continue {
+            after: last.position,
+            check,
+        }
+    } else {
+        Decision::Copy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServerId, stream::LastChange};
+
+    fn id(byte: u8) -> TermId {
+        TermId::from_bytes([byte; 16])
+    }
+
+    fn history() -> Terms {
+        let mut terms = Terms::first(id(1));
+        terms.begin(id(2), Position::new(48_210));
+        terms
+    }
+
+    fn join(stream: StreamId, last: Option<(u64, TermId, u64)>) -> JoinRequest {
+        JoinRequest {
+            server: ServerId::from_bytes([9; 16]),
+            name: "replica".to_owned(),
+            stream,
+            last: last.map(|(term, term_id, position)| LastChange {
+                term,
+                term_id,
+                position: Position::new(position),
+                checksum: 7,
+            }),
+            newest_record: 1,
+        }
+    }
+
+    #[test]
+    fn a_list_of_terms_is_checked() {
+        let term = |number, start| Term {
+            number,
+            id: id(1),
+            start: Position::new(start),
+        };
+        assert!(Terms::new(vec![term(1, 0), term(2, 5), term(4, 5)]).is_ok());
+        assert!(Terms::new(vec![]).is_err());
+        assert!(Terms::new(vec![term(1, 3)]).is_err());
+        assert!(Terms::new(vec![term(1, 0), term(1, 5)]).is_err());
+        assert!(Terms::new(vec![term(1, 0), term(2, 5), term(3, 4)]).is_err());
+        assert!(Terms::new(vec![term(1, 0), term(1_002, 5)]).is_err());
+    }
+
+    #[test]
+    fn a_history_contains_what_lies_within_its_terms() {
+        let terms = history();
+        let end = Position::new(50_000);
+        // The example of RFC 0021: A comes back at 48,200 or 48,215 of term 1.
+        assert!(terms.contains(1, id(1), Position::new(48_200), end));
+        assert!(terms.contains(1, id(1), Position::new(48_210), end));
+        assert!(!terms.contains(1, id(1), Position::new(48_215), end));
+        assert!(terms.contains(2, id(2), Position::new(49_000), end));
+        assert!(!terms.contains(2, id(2), Position::new(50_001), end));
+        // Another promotion with the same number.
+        assert!(!terms.contains(2, id(3), Position::new(49_000), end));
+        assert!(!terms.contains(3, id(2), Position::new(49_000), end));
+    }
+
+    #[test]
+    fn a_join_is_answered_as_the_rfc_says() {
+        let stream = StreamId::from_bytes([5; 16]);
+        let terms = history();
+        let end = Position::new(50_000);
+        let decide = |kept: Option<u64>, join: &JoinRequest| {
+            decide_join(stream, &terms, end, kept.map(Position::new), join)
+        };
+        let continue_after = |after, check| Decision::Continue {
+            after: Position::new(after),
+            check,
+        };
+
+        let new = join(StreamId::NONE, None);
+        assert_eq!(decide(Some(0), &new), continue_after(0, None));
+        assert_eq!(decide(Some(10), &new), Decision::Copy);
+        assert_eq!(decide(None, &new), Decision::Copy);
+        let other = join(StreamId::from_bytes([6; 16]), None);
+        assert_eq!(
+            decide(Some(0), &other),
+            Decision::Refuse(Refusal::OtherStream)
+        );
+
+        let behind = join(stream, Some((2, id(2), 49_000)));
+        assert_eq!(
+            decide(Some(48_000), &behind),
+            continue_after(49_000, Some(7))
+        );
+        assert_eq!(decide(Some(49_500), &behind), Decision::Copy);
+        let ahead = join(stream, Some((2, id(2), 50_001)));
+        assert_eq!(decide(Some(0), &ahead), Decision::Refuse(Refusal::Diverged));
+        let split = join(stream, Some((1, id(1), 48_215)));
+        assert_eq!(decide(Some(0), &split), Decision::Refuse(Refusal::Diverged));
+        let foreign = join(StreamId::from_bytes([6; 16]), Some((2, id(2), 49_000)));
+        assert_eq!(
+            decide(Some(0), &foreign),
+            Decision::Refuse(Refusal::OtherStream)
+        );
+    }
+}
