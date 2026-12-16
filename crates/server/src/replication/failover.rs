@@ -21,7 +21,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -215,7 +215,12 @@ impl Plan {
     }
 }
 
-/// Checks the settings for failover, and reads `VOTES`. Returns `None` if failover is off.
+/// The file that says that `REPLICA PROMOTE ALONE` turned failover off on this server, next to `VOTES`. Failover stays
+/// off until a person deletes it.
+pub const OFF_FILE_NAME: &str = "FAILOVER_OFF";
+
+/// Checks the settings for failover, and reads `VOTES`. Returns `None` if failover is off, by its setting or because
+/// `REPLICA PROMOTE ALONE` turned it off.
 ///
 /// # Errors
 ///
@@ -227,6 +232,19 @@ pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Opt
             bail!("witness needs the setting failover");
         }
         return Ok(None);
+    }
+    let off = directory.join(OFF_FILE_NAME);
+    match fs::metadata(&off) {
+        Ok(_) => {
+            warn!(
+                file = %off.display(),
+                "failover stays off: REPLICA PROMOTE ALONE turned it off on this server. Once the other servers follow \
+                 this one again, delete the file and restart this server to vote again"
+            );
+            return Ok(None);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context(format!("failed to read {}", off.display())),
     }
     let Some(Voters(voters)) = &settings.voters else {
         bail!("failover needs the setting voters: the address of every voter, this one included");
@@ -420,6 +438,9 @@ pub struct Voting {
     stands_taken: Mutex<Option<mpsc::Receiver<Stand>>>,
     /// Asks the voter task to give up the lease, when this primary hands over to a replica.
     release: Notify,
+    /// Whether `REPLICA PROMOTE ALONE` turned failover off, and the signal for the voter task to stop.
+    off: AtomicBool,
+    stop: Notify,
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
     pub(super) hung_since: Mutex<Option<Instant>>,
@@ -445,6 +466,8 @@ impl Voting {
             stands,
             stands_taken: Mutex::new(Some(stands_taken)),
             release: Notify::new(),
+            off: AtomicBool::new(false),
+            stop: Notify::new(),
             #[cfg(test)]
             hung_since: Mutex::new(None),
         }
@@ -475,7 +498,44 @@ impl Voting {
 
     /// Returns whether the voters choose the primary.
     pub(super) fn promotes(&self) -> bool {
-        self.plan.mode == FailoverMode::On
+        self.plan.mode == FailoverMode::On && !self.is_off()
+    }
+
+    /// Returns whether `REPLICA PROMOTE ALONE` turned failover off.
+    fn is_off(&self) -> bool {
+        self.off.load(Ordering::Acquire)
+    }
+
+    /// Turns failover off for good, for `REPLICA PROMOTE ALONE`: writes the file that keeps it off after a restart, then
+    /// stops the voter task. Returns `false` if it was off already. Writes a file, so it runs on a thread for blocking
+    /// work.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be written. Failover is still on then.
+    pub(super) fn turn_off(&self) -> anyhow::Result<bool> {
+        if self.is_off() {
+            return Ok(false);
+        }
+        let path = self.plan.path.with_file_name(OFF_FILE_NAME);
+        let write = || -> io::Result<()> {
+            let mut file = File::create(&path)?;
+            writeln!(
+                file,
+                "REPLICA PROMOTE ALONE turned failover off on this server. Delete this file and restart it to vote again"
+            )?;
+            file.sync_all()?;
+            if let Some(directory) = path.parent() {
+                File::open(directory)?.sync_all()?;
+            }
+            Ok(())
+        };
+        write().with_context(|| format!("failed to write {}", path.display()))?;
+        self.off.store(true, Ordering::Release);
+        self.lease_until.store(0, Ordering::Release);
+        self.lock_report().mode = FailoverMode::Off;
+        self.stop.notify_one();
+        Ok(true)
     }
 
     /// Asks the voters to elect this replica, for `REPLICA PROMOTE`, and returns the term that they chose. With
@@ -510,7 +570,8 @@ impl Voting {
                 "PROMOTE_FAILED",
                 format!(
                     "a majority of the voters didn't elect this replica within {} seconds. They may still choose a \
-                     primary by themselves",
+                     primary by themselves. If a majority is lost for good, REPLICA PROMOTE ALONE makes this server \
+                     the primary without them",
                     wait.as_secs()
                 ),
             )),
@@ -568,6 +629,12 @@ impl Voting {
                     "the other voter speaks versions {lowest} to {highest} of VOTE, and this one only {VERSION}. \
                      Upgrade the older one"
                 ),
+            ));
+        }
+        if self.is_off() {
+            return Err(Refusal::new(
+                "FAILOVER_OFF",
+                "REPLICA PROMOTE ALONE turned failover off on this server",
             ));
         }
         let index = place.wrapping_sub(1);
@@ -699,6 +766,9 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             _ = shutdown.changed() => return,
         }
     };
+    if voting.is_off() {
+        return;
+    }
     let mut outboxes = Vec::with_capacity(plan.voters.len());
     let mut links = JoinSet::new();
     for (index, options) in plan.links.iter().enumerate() {
@@ -741,6 +811,10 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 stand.since = node.votes().term;
                 standing = Some(stand);
                 node.stand_now(now(), force)
+            }
+            () = voting.stop.notified() => {
+                warn!("failover is off on this server, so it stops voting");
+                break;
             }
             () = voting.release.notified() => {
                 info!("this primary hands over, so it gives up its lease");

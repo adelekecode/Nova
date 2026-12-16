@@ -29,11 +29,14 @@ pub enum ReplicaCommand {
     /// `REPLICA PROMOTE [FORCE]`: become the primary. Without `FORCE`, only while the primary answers, so that nothing
     /// is lost.
     Promote { force: bool },
+    /// `REPLICA PROMOTE ALONE`: become the primary without the voters of automatic failover, and turn failover off on
+    /// this server for good. For when a majority of the voters is lost.
+    PromoteAlone,
 }
 
-const FORMS: &str = "REPLICA, or REPLICA PROMOTE [FORCE]";
+const FORMS: &str = "REPLICA, or REPLICA PROMOTE [FORCE | ALONE]";
 
-/// Parses `REPLICA [PROMOTE [FORCE]]`, if the words are that command. The name has to be the whole first word, so
+/// Parses `REPLICA [PROMOTE [FORCE | ALONE]]`, if the words are that command. The name has to be the whole first word, so
 /// that `REPLICATE` is another command.
 pub fn parse_replica(words: &[&str]) -> Option<Result<ReplicaCommand, Refusal>> {
     let (name, arguments) = words.split_first()?;
@@ -46,6 +49,9 @@ pub fn parse_replica(words: &[&str]) -> Option<Result<ReplicaCommand, Refusal>> 
         [promote] if is(promote, "PROMOTE") => Ok(ReplicaCommand::Promote { force: false }),
         [promote, force] if is(promote, "PROMOTE") && is(force, "FORCE") => {
             Ok(ReplicaCommand::Promote { force: true })
+        }
+        [promote, alone] if is(promote, "PROMOTE") && is(alone, "ALONE") => {
+            Ok(ReplicaCommand::PromoteAlone)
         }
         _ => Err(Refusal::new(
             "INVALID_ARGUMENT",
@@ -107,7 +113,56 @@ impl Hub {
                 info!(message, "promoted");
                 Ok(Reply::ok())
             }
+            ReplicaCommand::PromoteAlone => {
+                let message = self.promote_alone().await?;
+                warn!(message, "promoted without the voters");
+                Ok(Reply::ok())
+            }
         }
+    }
+
+    /// Becomes the primary without the voters, and turns failover off on this server for good. A primary that can't
+    /// reach a majority only turns failover off, so that it accepts writes again.
+    async fn promote_alone(self: &Arc<Self>) -> Result<String, Refusal> {
+        match self.role() {
+            Role::Primary => {
+                return if self.turn_failover_off().await? {
+                    Ok(
+                        "failover is off on this server, so it accepts writes without the voters"
+                            .to_owned(),
+                    )
+                } else {
+                    Err(Refusal::new(
+                        "NOT_REPLICA",
+                        "this server is the primary already, and failover is off",
+                    ))
+                };
+            }
+            Role::Replica if self.lock_state().stream.is_none() || self.has_copy() => {
+                return Err(copy_incomplete());
+            }
+            Role::Replica | Role::HandingOver | Role::Replaced => {}
+            Role::Off => {
+                return Err(Refusal::new(
+                    "NOT_REPLICA",
+                    "this server is the primary already",
+                ));
+            }
+            Role::Installing => return Err(copy_incomplete()),
+            Role::Witness => {
+                return Err(Refusal::new(
+                    "NOT_REPLICA",
+                    "this server is a witness, which has no data",
+                ));
+            }
+        }
+        if self.turn_failover_off().await? {
+            warn!(
+                "REPLICA PROMOTE ALONE turned failover off on this server, which becomes the primary without votes"
+            );
+        }
+        // Failover is off now, so this is a forced promotion of RFC 0021.
+        self.promote(true).await
     }
 
     async fn promote(self: &Arc<Self>, force: bool) -> Result<String, Refusal> {
@@ -523,7 +578,12 @@ mod tests {
             parse("REPLICA PROMOTE force"),
             Some(Ok(ReplicaCommand::Promote { force: true }))
         );
+        assert_eq!(
+            parse("REPLICA PROMOTE alone"),
+            Some(Ok(ReplicaCommand::PromoteAlone))
+        );
         for wrong in [
+            "REPLICA PROMOTE ALONE FORCE",
             "REPLICA OF a:1",
             "REPLICA PROMOTE NOW",
             "REPLICA PROMOTE FORCE NOW",

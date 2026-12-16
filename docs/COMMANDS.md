@@ -29,7 +29,7 @@ to write and query over HTTP.
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
-| `REPLICA PROMOTE [FORCE]` | Make a replica the [primary](#promoting-a-replica) |
+| `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
 | `REPLICATE <lowest> <highest>` | Only for replicas: turn this connection into a [replication](#replication) stream |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
@@ -387,6 +387,11 @@ witness, the voters take a replica for the primary when the old one is gone for 
   voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
   without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server
   that isn't a replica, both are refused with `FAILOVER_ON`.
+- If two of three voters are lost for good, no majority is left and nothing is promoted, since the survivor can't know
+  whether the others are off. **Make sure that they are**, then send `REPLICA PROMOTE ALONE`: it turns failover off on
+  this server, and makes a replica the primary without votes. Sent to a primary that refuses writes with `NO_MAJORITY`,
+  it only turns failover off, so that the primary accepts writes again. Failover stays off after a restart, until you
+  delete the file `FAILOVER_OFF` in the data directory; the other servers have to follow this one again first.
 
 ## Logging in
 
@@ -492,7 +497,7 @@ identifier that a client can match on without parsing the human-readable message
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
-| `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover` |
+| `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
 | `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica while [automatic failover](#automatic-failover) chooses the primary |
 | `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
