@@ -2,13 +2,14 @@
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use nova_engine::{Description, Engine, EngineError, Latest, PreparedWrite};
 use nova_protocol::{
-    resp::{Reply, Version},
+    resp::{Reply, Version, Writer},
     timeseries::{CreateOptions, NewPoint, RangeOptions, Search, ShownLabels, TimeSeriesCommand},
 };
 use nova_query::{Aggregation, Function, Operation, Query, QueryError, Selection, TimeRange};
@@ -283,12 +284,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             let read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
             runner.check_incomplete(&read.incomplete)?;
-            let rows = read.latest.into_iter().map(|Latest { series, point }| {
-                let labels = show_labels(engine, &series, &search.labels, version);
-                let points = Wanted::Newest.answer(point.into_iter().collect(), &[]);
-                (Reply::Bulk(series.to_string()), labels, points)
-            });
-            return Ok(Wanted::Newest.table(rows, version));
+            return Ok(newest_table(engine, &read.latest, &search.labels, version));
         }
         Read::One(..) | Read::Many(..) => {}
     }
@@ -340,6 +336,45 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             wanted.table(rows, version)
         }
     })
+}
+
+/// Writes the answer to `TS.MGET` as [`Wanted::table`] would, without a reply for each part of it.
+fn newest_table(
+    engine: &Engine,
+    latest: &[Latest],
+    shown: &ShownLabels,
+    version: Version,
+) -> Reply {
+    // A row without labels takes about 60 bytes.
+    let mut writer = Writer::new(version, latest.len().saturating_mul(64));
+    // In version 2 each row is an array of the key, the labels and the point. In version 3 a map takes each key
+    // to an array of the labels and the point.
+    match version {
+        Version::Two => writer.array(latest.len()),
+        Version::Three => writer.map(latest.len()),
+    }
+    let mut key = String::new();
+    for Latest { series, point } in latest {
+        if version == Version::Two {
+            writer.array(3);
+        }
+        key.clear();
+        let _ = write!(key, "{series}");
+        writer.bulk(&key);
+        if version == Version::Three {
+            writer.array(2);
+        }
+        writer.reply(&show_labels(engine, series, shown, version));
+        match point {
+            Some(point) => {
+                writer.array(2);
+                writer.integer(point.timestamp);
+                writer.double(point.value);
+            }
+            None => writer.array(0),
+        }
+    }
+    writer.finish()
 }
 
 impl Wanted {
@@ -505,7 +540,11 @@ mod tests {
     use nova_query::Limits;
     use nova_types::{Point, SeriesKey};
 
-    use super::{Prepared, read};
+    use nova_engine::{Description, Engine, Latest};
+    use nova_query::Cancellation;
+    use tempfile::tempdir;
+
+    use super::{Prepared, Read, Wanted, read, show_labels};
     use crate::{
         Monitor,
         queries::{
@@ -544,6 +583,78 @@ mod tests {
         let refusal = read(get(), &refusing, Version::Two).await.err().unwrap();
         assert_eq!(refusal.code, "INCOMPLETE");
         assert_eq!(metrics.incomplete_answers.get(), 2);
+    }
+
+    /// `TS.MGET` writes its answer as the replies for its parts would be written, with or without labels, in both
+    /// versions, also for a series without points.
+    #[tokio::test]
+    async fn newest_points_are_written_as_their_replies_would_be() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let labels = [("region", "eu"), ("host", "b")];
+        let labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let described = Description {
+            retention: None,
+            labels: labels.to_vec(),
+        };
+        engine
+            .create_series("mem".parse().unwrap(), described)
+            .unwrap();
+        let points = [
+            (r#"cpu{host="a",region="eu"}"#, 5, 1.5),
+            (r#"cpu{host="c",region="eu"}"#, 7, -0.25),
+            (r#"cpu{region="us"}"#, 9, 2.0),
+        ];
+        let points = points.map(|(key, time, value)| {
+            let key: SeriesKey = key.parse().unwrap();
+            (key, Point::new(time, value))
+        });
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        let queries = Queries::new(Arc::clone(&engine), 1, Limits::default(), Arc::default());
+        let shown: [&[&str]; 3] = [
+            &[],
+            &["WITHLABELS"],
+            &["SELECTED_LABELS", "host", "missing"],
+        ];
+        for shown in shown {
+            let words = [shown, &["FILTER", "region=eu"]].concat();
+            let command = || {
+                let command = timeseries::parse("TS.MGET", &words).unwrap();
+                let Ok(Prepared::Read(command)) = Prepared::new(command) else {
+                    unreachable!()
+                };
+                command
+            };
+            let Read::Many(search, _) = command() else {
+                unreachable!()
+            };
+            let latest =
+                engine.latest_matching(&search.filters, &Limits::default(), &Cancellation::new());
+            let latest = latest.unwrap().latest;
+            assert_eq!(latest.len(), 3, "{latest:?}");
+            for version in [Version::Two, Version::Three] {
+                let rows = latest.iter().map(|Latest { series, point }| {
+                    let labels = show_labels(&engine, series, &search.labels, version);
+                    let points = Wanted::Newest.answer(point.iter().cloned().collect(), &[]);
+                    (Reply::Bulk(series.to_string()), labels, points)
+                });
+                let expected = Wanted::Newest.table(rows, version);
+                let answer = read(command(), &queries, version).await.unwrap().answer;
+                assert!(matches!(answer, Reply::Written(_)));
+                let written = |reply: &Reply| {
+                    let mut bytes = Vec::new();
+                    reply.write(version, &mut bytes);
+                    String::from_utf8(bytes).unwrap()
+                };
+                assert_eq!(
+                    written(&answer),
+                    written(&expected),
+                    "{words:?} {version:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
