@@ -3,9 +3,9 @@
 use std::{fs, path::Path, sync::Arc};
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, RequiredFiles, SegmentStore, StorageError, StoredDeletion,
-    StoredDescription, StoredRule, StoredTarget, check_backup, load_deletions, load_rules,
-    read_descriptions,
+    Backup, BackupFile, BackupState, BackupWriter, RequiredFiles, RestoreWriter, RollupFunctions,
+    SegmentStore, StorageError, StoredDeletion, StoredDescription, StoredRollup, StoredRule,
+    StoredRules, StoredTarget, check_backup, load_deletions, load_rules, read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};
@@ -40,6 +40,7 @@ fn state(store: &SegmentStore) -> BackupState {
         first_log: store.first_log(),
         segments: store.numbers(),
         required: store.required_files(),
+        rollups: store.rollups().to_vec(),
     }
 }
 
@@ -76,6 +77,7 @@ fn deletion() -> StoredDeletion {
         start: 0,
         end: 1000,
         target: StoredTarget::Series("cpu".to_owned()),
+        rollups: Vec::new(),
     }
 }
 
@@ -97,7 +99,7 @@ fn a_backup_has_everything_that_was_added() {
     let mut writer = BackupWriter::start(directory.path(), "2026-12-14T021500Z").unwrap();
     assert!(writer.leftovers().is_empty());
     add_segments(&mut writer, &store);
-    writer.add_rules(&[rule()]).unwrap();
+    writer.add_rules(&vec![rule()].into()).unwrap();
     writer.add_deletions(&[deletion()]).unwrap();
     let descriptions = descriptions();
     for part in descriptions.chunks(20_000) {
@@ -125,7 +127,7 @@ fn a_backup_has_everything_that_was_added() {
         (1_765_678_500_000, 5000)
     );
     assert_eq!(backup.points, 13);
-    assert_eq!(load_rules(&path).unwrap(), [rule()]);
+    assert_eq!(load_rules(&path).unwrap(), vec![rule()].into());
     assert_eq!(load_deletions(&path).unwrap().unwrap(), [deletion()]);
     assert!(read_descriptions(&path).unwrap() == descriptions);
 
@@ -159,7 +161,7 @@ fn required_files_can_not_be_forgotten() {
             writer.add_deletions(&[]).unwrap();
         }
         if forgotten != Some(1) {
-            writer.add_rules(&[]).unwrap();
+            writer.add_rules(&StoredRules::default()).unwrap();
         }
         if forgotten != Some(2) {
             writer.add_descriptions(&[]).unwrap();
@@ -268,7 +270,7 @@ fn a_backup_that_is_given_up_leaves_nothing() {
     let directory = tempdir().unwrap();
     let mut writer = BackupWriter::start(directory.path(), "a").unwrap();
     add_segments(&mut writer, &store);
-    writer.add_rules(&[rule()]).unwrap();
+    writer.add_rules(&vec![rule()].into()).unwrap();
     writer.add_descriptions(&descriptions()[..1]).unwrap();
     drop(writer);
     assert_eq!(names(directory.path()), [".lock"]);
@@ -344,4 +346,85 @@ fn the_directory_of_all_backups_is_not_created() {
     let error = BackupWriter::start(&missing, "a").unwrap_err();
     assert_eq!(error.code(), "IO");
     assert!(!missing.exists());
+}
+
+fn rules_with_rollup(number: u64) -> StoredRules {
+    let rollup = StoredRollup {
+        number,
+        is_removed: false,
+        width_ms: 60_000,
+        retention_ms: 0,
+        created: 0,
+        functions: RollupFunctions::ALL,
+        selector: "cpu".to_owned(),
+        name: "cpu:1m".to_owned(),
+    };
+    StoredRules {
+        rollups: vec![rollup],
+        next_rollup: number + 1,
+        ..StoredRules::default()
+    }
+}
+
+/// Otherwise, a rollup could skip segments that it has never read, or points could expire that it still needs.
+#[test]
+fn a_restored_rollup_is_done_with_the_segments_that_are_left() {
+    let (_source, mut store) = store();
+    let segments = store.segments().to_vec();
+    store.add_rollup(4).unwrap();
+    store.finish_rollup_round(4, &segments[..1]).unwrap();
+    store.note_rollup_times(4, 70, 60).unwrap();
+    let directory = tempdir().unwrap();
+    let write = |name, number| {
+        let mut writer = BackupWriter::start(directory.path(), name).unwrap();
+        add_segments(&mut writer, &store);
+        writer.add_rules(&rules_with_rollup(number)).unwrap();
+        writer.finish(state(&store)).unwrap()
+    };
+    write("other-rule", 5);
+    let checked = check_backup(&directory.path().join("other-rule")).unwrap();
+    let [fault] = &checked.faults[..] else {
+        panic!("the rule is missing: {checked:?}");
+    };
+    assert!(
+        fault.to_string().contains("the rule of a rollup"),
+        "{fault}"
+    );
+
+    let backup = write("good", 4);
+    let path = directory.path().join("good");
+    let checked = check_backup(&path).unwrap();
+    assert!(checked.is_intact(), "{checked:?}");
+    assert_eq!((checked.rules, checked.rollups), (0, 1));
+    let entry = |number| {
+        let mut files = backup.files.iter();
+        files
+            .find(|entry| entry.file == BackupFile::Segment(number))
+            .unwrap()
+    };
+    for (keeps_first, rewrites, done) in [(true, false, 1), (true, true, 1), (false, false, 0)] {
+        let restored = tempdir().unwrap();
+        let mut writer = RestoreWriter::start(&path, restored.path(), 0).unwrap();
+        let rules = backup
+            .files
+            .iter()
+            .find(|entry| entry.file == BackupFile::Rules);
+        writer.copy(rules.unwrap()).unwrap();
+        let numbers = writer.numbers().to_vec();
+        if rewrites {
+            let mut merge = writer.rewrite(&segments[0]).unwrap();
+            while merge.step(|_| i64::MIN).unwrap() {}
+            writer.add(&merge.finish().unwrap().unwrap()).unwrap();
+        } else if keeps_first {
+            writer.copy(entry(numbers[0])).unwrap();
+        }
+        writer.copy(entry(numbers[1])).unwrap();
+        writer.finish(store.first_log()).unwrap();
+        let restored = SegmentStore::open(restored.path().join("segments")).unwrap();
+        let [rollup] = restored.rollups() else {
+            panic!("there is one rollup: {restored:?}");
+        };
+        assert_eq!((rollup.number, rollup.done_segments), (4, done));
+        assert_eq!((rollup.complete, rollup.frozen), (70, 60));
+    }
 }

@@ -6,7 +6,8 @@
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, check_message, words};
 use nova_protocol::timeseries::{
-    BucketTimestamp, CreateOptions, RangeOptions, Search, ShownLabels, TimeSeriesCommand, parse,
+    BucketTimestamp, CreateOptions, RangeOptions, Search, ShownLabels, TimeSeriesCommand,
+    TimeSeriesError,
 };
 use nova_types::{LabelFilter, Retention};
 
@@ -95,6 +96,12 @@ const OPTIONS: [&str; 12] = [
     "FILTER host=a",
     "FILTER host=a rack!=b",
 ];
+
+/// Reads a command as the server does, from words that it borrows from the request.
+fn parse(name: &str, arguments: &[String]) -> Result<TimeSeriesCommand, TimeSeriesError> {
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    nova_protocol::timeseries::parse(name, &words)
+}
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);

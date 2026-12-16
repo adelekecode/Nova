@@ -8,7 +8,7 @@ import time
 
 import redis
 
-from nova_timeseries import NewPoint, NotStored, Nova, Point, Retention, series_name
+from nova_timeseries import Backup, NewPoint, NotStored, Nova, Point, Retention, series_name
 from nova_timeseries._answers import parse_series
 
 port, protocol = int(sys.argv[1]), int(sys.argv[2])
@@ -165,6 +165,27 @@ def shows_the_retention():
     equal((type(found), found.default, found.rules[selector]), (Retention, "forever", "30d"))
 
 
+def keeps_rollups():
+    selector, name = f'{run}.rolled{{room="a b"}}', f"{run}.rolled:1m"
+    # The second time changes nothing, as when redis-py sends it again.
+    for _ in range(2):
+        nova.set_rollup(selector, "1m", functions=["MAX", "COUNT"], keep="1y", name=name)
+    found = [rollup for rollup in nova.rollups() if rollup.name == name]
+    equal([(rollup.selector, rollup.width, rollup.functions, rollup.limit) for rollup in found],
+          [(selector, "1m", ["MAX", "COUNT"], "365d")])  # fmt: skip
+    nova.remove_rollup(name)
+    equal([rollup for rollup in nova.rollups() if rollup.name == name], [])
+
+
+def makes_backups():
+    # The server of these checks has a directory for backups. See check.py.
+    backup = nova.backup(f"{run}-backup")
+    equal((type(backup), backup.name, backup.damaged_blocks, backup.unusable_segments), (Backup, f"{run}-backup", 0, 0))
+    assert backup.points > 0, backup
+    status = nova.backup_status()
+    equal((status["running"], status["last"], status["last_result"]), ("none", f"{run}-backup", "complete"))
+
+
 def reports_refused_points():
     # The server of these checks allows 2,000 series for a metric. See check.py.
     points = {(series_name(f"{run}.limit", id=str(number)), start, number) for number in range(2100)}
@@ -223,6 +244,8 @@ check("reads a range", lambda: equal(nova.range(kitchen, start, start + 60_000),
 check("runs queries of Nova", runs_queries)
 check("lists metrics, labels, values, and series", lists_names)
 check("shows the retention", shows_the_retention)
+check("keeps rollups", keeps_rollups)
+check("makes backups", makes_backups)
 check("reports points that the server refuses", reports_refused_points)
 check("hands back points when the server is away", hands_back_points)
 check("stores points that were written while the server restarted", works_during_a_restart)

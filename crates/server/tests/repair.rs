@@ -13,6 +13,7 @@ use std::{
 
 use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
 use nova_types::{Point, SeriesKey};
+use nova_wal::to_earlier_format;
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
 
@@ -58,16 +59,34 @@ fn damaged_database() -> TempDir {
 }
 
 #[test]
+fn a_damaged_database_starts_by_itself() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let wal_path = directory.path().join("nova.wal");
+    let damaged = fs::read(&wal_path).unwrap();
+    let mut server = ServerProcess::spawn(directory.path());
+    server.wait_until_ready();
+    server.kill();
+    // Every intact write is there, and the log is kept as it is.
+    assert_eq!(fs::read(&wal_path).unwrap(), damaged);
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_eq!(
+        engine
+            .range(&"cpu".parse::<SeriesKey>().unwrap(), 0, 400)
+            .unwrap(),
+        vec![Point::new(100, 1.5), Point::new(300, 1.5)]
+    );
+    let damaged_logs = engine.status().damaged_logs;
+    assert_eq!(damaged_logs.len(), 1);
+    assert_eq!((damaged_logs[0].writes, damaged_logs[0].points), (2, 2));
+}
+
+#[test]
 fn damaged_database_can_be_checked_repaired_and_started() {
     let _alone = run_alone();
     let directory = damaged_database();
     let wal_path = directory.path().join("nova.wal");
     let damaged = fs::read(&wal_path).unwrap();
-
-    let refused = run(directory.path(), &["--listen", "127.0.0.1:0"]);
-    assert_eq!(refused.status.code(), Some(1));
-    let message = String::from_utf8(refused.stderr).unwrap();
-    assert!(message.contains("nova-server repair"), "{message}");
 
     let check = run(directory.path(), &["repair"]);
     let output = String::from_utf8(check.stdout).unwrap();
@@ -93,6 +112,120 @@ fn damaged_database_can_be_checked_repaired_and_started() {
             .unwrap(),
         vec![Point::new(100, 1.5), Point::new(300, 1.5)]
     );
+}
+
+/// Checks each of these, which must not change the log.
+fn check_refused(directory: &Path, log: &[u8], cases: &[(&[&str], i32, &str)], list: &[String]) {
+    for (arguments, status, message) in cases {
+        let output = run(directory, arguments);
+        let text = text(&output);
+        assert_eq!(output.status.code(), Some(*status), "{text}");
+        for expected in list.iter().map(String::as_str).chain([*message]) {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert_eq!(fs::read(directory.join("nova.wal")).unwrap(), log);
+    }
+}
+
+#[test]
+fn records_from_a_newer_version_are_listed_and_only_dropped_on_request() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let wal_path = directory.path().join("nova.wal");
+    // Only a log in the current format can have them, and a repair writes one.
+    let repaired = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repaired.status.code(), Some(0));
+    let mut log = fs::read(&wal_path).unwrap();
+    let salt = u32::from_le_bytes(log[16..20].try_into().unwrap());
+    let payload = b"\x00\xFF";
+    let fields = [2, crc32fast::hash(payload)].map(u32::to_le_bytes).concat();
+    let mut checksum = crc32fast::Hasher::new_with_initial(salt);
+    checksum.update(&fields);
+    let unknown = [&fields[..], &checksum.finalize().to_le_bytes()[..], payload].concat();
+    let start = log.len();
+    log.extend(&unknown);
+    log.extend(&unknown);
+    fs::write(&wal_path, &log).unwrap();
+
+    let list = [
+        "Newer version   2 records".to_owned(),
+        format!("bytes {start} to {}\n", start + unknown.len() - 1),
+        format!("bytes {} to {}\n", log.len() - unknown.len(), log.len() - 1),
+        "2 points in 2 writes".to_owned(),
+    ];
+    let cases: [(&[&str], _, _); 3] = [
+        (&["repair"], 2, "Nothing was changed."),
+        (&["repair", "--apply"], 1, "were not changed"),
+        (
+            &["repair", "--drop-unknown-records"],
+            2,
+            "the same command with --apply",
+        ),
+    ];
+    check_refused(directory.path(), &log, &cases, &list);
+
+    let output = run(
+        directory.path(),
+        &["repair", "--apply", "--drop-unknown-records"],
+    );
+    let text = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains(&list[1]), "{text}");
+    let backup = directory.path().join("nova.wal.damaged-2");
+    assert_eq!(fs::read(backup).unwrap(), log);
+    let engine = Engine::open(directory.path()).unwrap();
+    let series = "cpu".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&series, 0, 400).unwrap().len(), 2);
+}
+
+#[test]
+fn a_log_with_a_damaged_start_is_only_repaired_if_its_format_is_known() {
+    let _alone = run_alone();
+    let directory = damaged_database();
+    let wal_path = directory.path().join("nova.wal");
+    let earlier = to_earlier_format(&fs::read(&wal_path).unwrap());
+    let repaired = run(directory.path(), &["repair", "--apply"]);
+    assert_eq!(repaired.status.code(), Some(0));
+    let current = fs::read(&wal_path).unwrap();
+
+    // Both copies of the salt are gone.
+    let mut log = current;
+    log[12..4108].fill(0xAA);
+    fs::write(&wal_path, &log).unwrap();
+    let message = "can't be repaired. Restore a backup.";
+    let cases: [(&[&str], _, _); 3] = [
+        (&["repair", "--apply"], 1, "can't tell which format"),
+        (&["repair", "--assume-log-format", "current"], 2, message),
+        (
+            &["repair", "--apply", "--assume-log-format", "current"],
+            1,
+            message,
+        ),
+    ];
+    check_refused(directory.path(), &log, &cases, &[]);
+
+    log = [&[0xAA; 5000], &earlier[..]].concat();
+    fs::write(&wal_path, &log).unwrap();
+    let list = ["so the format is unclear".to_owned()];
+    let cases: [(&[&str], _, _); 3] = [
+        (&["repair"], 2, "Nothing was changed."),
+        (&["repair", "--apply"], 1, "--assume-log-format earlier"),
+        (
+            &["repair", "--assume-log-format", "earlier"],
+            2,
+            "2 points in 2 writes",
+        ),
+    ];
+    check_refused(directory.path(), &log, &cases, &list);
+
+    let output = run(
+        directory.path(),
+        &["repair", "--apply", "--assume-log-format", "earlier"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let engine = Engine::open(directory.path()).unwrap();
+    let series = "cpu".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&series, 0, 400).unwrap().len(), 2);
 }
 
 /// Creates a database whose second segment has a damaged block, and returns the path of that segment.
@@ -400,6 +533,7 @@ fn a_lost_file_of_limits_can_be_given_up() {
     assert_eq!(fs::read(&path).unwrap(), intact);
 
     fs::remove_file(&path).unwrap();
+    fs::remove_file(directory.path().join("RULES.2")).unwrap();
     for arguments in [&[][..], &["repair"]] {
         let (status, output) = run(arguments);
         assert_eq!(status, Some(1), "{output}");

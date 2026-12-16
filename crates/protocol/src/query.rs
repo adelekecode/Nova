@@ -2,7 +2,7 @@
 
 use std::{fmt::Write, str::FromStr};
 
-use nova_query::{Aggregation, Function, Operation, SeriesResult};
+use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 use nova_types::{InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
 use thiserror::Error;
 
@@ -123,15 +123,47 @@ fn parse_operation(words: &[&str], has_units: bool) -> Result<Operation, ParseEr
     }))
 }
 
+/// How many times with missing points an answer lists at most.
+pub const MAX_INCOMPLETE: usize = 100;
+
+/// The response to a query.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryAnswer {
+    /// Series or groups with at least one point.
+    pub series: Vec<SeriesResult>,
+    /// Points that could be in the answer, but can't be read, so that the answer may lack them. At most
+    /// [`MAX_INCOMPLETE`] are listed.
+    pub incomplete: Vec<Incomplete>,
+}
+
+impl QueryAnswer {
+    /// Returns whether points that could be in the answer can't be read, so that it may lack them.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        !self.incomplete.is_empty()
+    }
+}
+
+/// The series of the answer.
+impl IntoIterator for QueryAnswer {
+    type Item = SeriesResult;
+    type IntoIter = std::vec::IntoIter<SeriesResult>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.series.into_iter()
+    }
+}
+
 /// Writes the response to a query:
 ///
 /// ```text
-/// SERIES <series> (<key> <points> (<timestamp> <value>)*)*
+/// SERIES <series> (<key> <points> (<timestamp> <value>)*)* [INCOMPLETE <times> (<key> <start> <end> <points>)*]
 /// ```
 ///
-/// Words are separated by single spaces. A key can contain spaces, but only between braces.
+/// Words are separated by single spaces. A key can contain spaces, but only between braces. The part about missing
+/// points is only there if some are, with at most [`MAX_INCOMPLETE`] times, and `-` if their number isn't known.
 #[must_use]
-pub fn write_result(series: &[SeriesResult]) -> String {
+pub fn write_result(series: &[SeriesResult], incomplete: &[Incomplete]) -> String {
     let mut response = String::with_capacity(estimated_bytes(series));
     let _ = write!(response, "SERIES {}", series.len());
     for SeriesResult { key, points } in series {
@@ -140,6 +172,22 @@ pub fn write_result(series: &[SeriesResult]) -> String {
         for Point { timestamp, value } in points {
             let _ = write!(response, " {timestamp} ");
             write_value(&mut response, *value);
+        }
+    }
+    if !incomplete.is_empty() {
+        let listed = &incomplete[..incomplete.len().min(MAX_INCOMPLETE)];
+        let _ = write!(response, " INCOMPLETE {}", listed.len());
+        for Incomplete {
+            series,
+            range,
+            points,
+        } in listed
+        {
+            let _ = write!(response, " {series} {} {} ", range.start(), range.end());
+            let _ = match points {
+                Some(points) => write!(response, "{points}"),
+                None => write!(response, "-"),
+            };
         }
     }
     response
@@ -181,7 +229,7 @@ pub struct MalformedResult;
 /// # Errors
 ///
 /// Returns an error if the text is anything but a complete result.
-pub fn parse_result(response: &str) -> Result<Vec<SeriesResult>, MalformedResult> {
+pub fn parse_result(response: &str) -> Result<QueryAnswer, MalformedResult> {
     let words = split_words(response).map_err(|_| MalformedResult)?;
     let mut words = words.into_iter();
     if words.next() != Some("SERIES") {
@@ -200,10 +248,34 @@ pub fn parse_result(response: &str) -> Result<Vec<SeriesResult>, MalformedResult
         }
         series.push(SeriesResult { key, points });
     }
-    if words.next().is_some() {
-        return Err(MalformedResult);
+    let mut incomplete = Vec::new();
+    if let Some(word) = words.next() {
+        if word != "INCOMPLETE" {
+            return Err(MalformedResult);
+        }
+        let count: usize = next(&mut words)?;
+        if count == 0 || count > MAX_INCOMPLETE {
+            return Err(MalformedResult);
+        }
+        for _ in 0..count {
+            let series: SeriesKey = next(&mut words)?;
+            let range = TimeRange::new(next(&mut words)?, next(&mut words)?)
+                .map_err(|_| MalformedResult)?;
+            let points = match words.next().ok_or(MalformedResult)? {
+                "-" => None,
+                word => Some(word.parse().map_err(|_| MalformedResult)?),
+            };
+            incomplete.push(Incomplete {
+                series,
+                range,
+                points,
+            });
+        }
+        if words.next().is_some() {
+            return Err(MalformedResult);
+        }
     }
-    Ok(series)
+    Ok(QueryAnswer { series, incomplete })
 }
 
 fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, MalformedResult> {
@@ -213,10 +285,13 @@ fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, 
 
 #[cfg(test)]
 mod tests {
-    use nova_query::{Aggregation, Function, Operation, SeriesResult};
+    use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
     use nova_types::Point;
 
-    use super::{MalformedResult, parse_query, parse_result, write_result, write_value};
+    use super::{
+        MAX_INCOMPLETE, MalformedResult, QueryAnswer, parse_query, parse_result, write_result,
+        write_value,
+    };
     use crate::{Command, ParseError, parse};
 
     fn operation(text: &str) -> Result<Operation, ParseError> {
@@ -338,7 +413,7 @@ mod tests {
 
     #[test]
     fn results_have_a_fixed_form() {
-        assert_eq!(write_result(&[]), "SERIES 0");
+        assert_eq!(write_result(&[], &[]), "SERIES 0");
         let series = [
             SeriesResult {
                 key: r#"cpu{host="a b"}"#.parse().unwrap(),
@@ -354,12 +429,30 @@ mod tests {
             },
         ];
         assert_eq!(
-            write_result(&series),
+            write_result(&series, &[]),
             r#"SERIES 2 cpu{host="a b"} 3 -5 1.5 0 NaN 1 1e300 mem 0"#
         );
-        assert_eq!(parse_result("SERIES 0"), Ok(Vec::new()));
-        let text = r#"SERIES 2 cpu 2 -1 0.5 7 NaN cpu{host="a 1 } \" x"} 1 3 -inf"#;
-        assert_eq!(write_result(&parse_result(text).unwrap()), text);
+        assert_eq!(parse_result("SERIES 0"), Ok(QueryAnswer::default()));
+        let write = |answer: QueryAnswer| write_result(&answer.series, &answer.incomplete);
+        for text in [
+            r#"SERIES 2 cpu 2 -1 0.5 7 NaN cpu{host="a 1 } \" x"} 1 3 -inf"#,
+            r#"SERIES 1 cpu 1 1 2 INCOMPLETE 2 cpu 0 9 3 cpu{host="a b"} -5 -5 -"#,
+            "SERIES 0 INCOMPLETE 1 cpu -9223372036854775808 9223372036854775807 -",
+        ] {
+            assert_eq!(write(parse_result(text).unwrap()), text);
+        }
+    }
+
+    #[test]
+    fn at_most_a_hundred_times_are_listed() {
+        let missing = Incomplete {
+            series: "cpu".parse().unwrap(),
+            range: TimeRange::new(1, 2).unwrap(),
+            points: Some(7),
+        };
+        let all = vec![missing; MAX_INCOMPLETE + 1];
+        let answer = parse_result(&write_result(&[], &all)).unwrap();
+        assert_eq!(answer.incomplete, all[..MAX_INCOMPLETE]);
     }
 
     #[test]
@@ -397,6 +490,14 @@ mod tests {
             "SERIES 18446744073709551615 cpu 0",
             "SERIES 1 cpu 18446744073709551615 1 2",
             r#"SERIES 1 cpu{host="a" 0"#,
+            "SERIES 0 INCOMPLETE",
+            "SERIES 0 INCOMPLETE 0",
+            "SERIES 0 INCOMPLETE 101",
+            "SERIES 0 INCOMPLETE 1 cpu 1 2",
+            "SERIES 0 INCOMPLETE 1 cpu 2 1 -",
+            "SERIES 0 INCOMPLETE 1 cpu 1 2 x",
+            "SERIES 0 INCOMPLETE 1 cpu 1 2 - x",
+            "SERIES 0 WARNING 1 cpu 1 2 -",
         ] {
             assert_eq!(parse_result(text), Err(MalformedResult), "{text}");
         }

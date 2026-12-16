@@ -318,10 +318,10 @@ async fn reports_structured_errors_over_tcp() {
         send(address, "NOPE").await,
         "ERR UNKNOWN_COMMAND unknown command. Nova only stores time series, and docs/COMMANDS.md lists its commands"
     );
-    let oversized_batch = format!("BATCH{}", " a 1 1".repeat(900));
+    let oversized_batch = format!("BATCH{}", " a 1 1".repeat(1_800));
     assert_eq!(
         send(address, &oversized_batch).await,
-        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 16384 encoded bytes; split it into \
+        "ERR BATCH_TOO_LARGE batch exceeds the maximum of 32768 encoded bytes; split it into \
          smaller batches"
     );
 
@@ -786,7 +786,7 @@ async fn queries_select_and_aggregate_series() {
     assert!(
         explained.starts_with(
             "EXPLAIN series_considered=3 chunks_read=3 chunks_pruned=0 chunks_from_statistics=0 \
-             points_scanned=3 points_returned=1 peak_memory_bytes="
+             chunks_lost=0 points_scanned=3 points_returned=1 peak_memory_bytes="
         ),
         "{explained}"
     );

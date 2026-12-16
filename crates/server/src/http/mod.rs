@@ -219,7 +219,6 @@ pub async fn serve(
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
-        shutdown: shutdown.clone(),
     };
     let stream = Stream::new(reader, writer, slot, progress, limits.client_idle_timeout);
     let connection = http1::Builder::new()
@@ -284,7 +283,6 @@ struct Session<'a> {
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
     progress: Arc<Progress>,
-    shutdown: watch::Receiver<bool>,
 }
 
 /// The connection has to end without an answer.
@@ -379,12 +377,17 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RULE",
             "INVALID_TEXT",
             "NO_PASSWORD_SET",
+            "INVALID_ROLLUP",
+            "ROLLUP_NAME",
             "SERIES_REFUSED",
         ],
     ),
     (StatusCode::UNAUTHORIZED, &["NOAUTH", "WRONGPASS"]),
     (StatusCode::FORBIDDEN, &["FORBIDDEN_ORIGIN", "NOPERM"]),
-    (StatusCode::NOT_FOUND, &["UNKNOWN_COMMAND", "UNKNOWN_RULE"]),
+    (
+        StatusCode::NOT_FOUND,
+        &["UNKNOWN_COMMAND", "UNKNOWN_RULE", "UNKNOWN_ROLLUP"],
+    ),
     (StatusCode::REQUEST_TIMEOUT, &["TIMEOUT", "IDLE_TIMEOUT"]),
     (StatusCode::PAYLOAD_TOO_LARGE, &["REQUEST_TOO_LARGE"]),
     (
@@ -401,6 +404,11 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "RESULT_LIMIT",
             "COUNT_OVERFLOW",
             "MEMORY_LIMIT",
+            "NO_BACKUP_DIRECTORY",
+            "BACKUP_EXISTS",
+            "ROLLUP_EXISTS",
+            "ROLLUP_OUTPUT",
+            "ROLLUP_FROZEN",
         ],
     ),
     (StatusCode::TOO_MANY_REQUESTS, &["TOO_MANY_ATTEMPTS"]),
@@ -411,6 +419,10 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "TOO_MANY_CONNECTIONS",
             "DISK_FULL",
             "DELETION_LIMIT",
+            "BACKUP_RUNNING",
+            "BACKUP_DISK_FULL",
+            "BACKUP_FAILED",
+            "BACKUP_STOPPED",
         ],
     ),
 ];
@@ -780,7 +792,7 @@ impl<'a> Session<'a> {
             failure.line = Some(line);
             failure
         })?;
-        let mut writer = Writer::new(self.services, self.slot.origin(), self.shutdown.clone());
+        let writer = Writer::new(self.services);
         let Outcome {
             stored,
             limit,
@@ -818,7 +830,7 @@ impl<'a> Session<'a> {
         let queries = &self.services.queries;
         let answered = queries
             .answer_with(command, JSON_POINT_BYTES, |result, _| {
-                json::write_result(&result.series)
+                json::write_result(&result.series, &result.incomplete)
             })
             .await;
         let Answered { answer, room } = answered.map_err(Failure::from_answer)?;
@@ -874,7 +886,13 @@ mod tests {
     };
 
     /// Documented codes that mean that something is wrong in the server.
-    const PROBLEMS: [&str; 4] = ["CORRUPT", "IO", "HTTP_NOT_SUPPORTED", "TLS_NOT_SUPPORTED"];
+    const PROBLEMS: [&str; 5] = [
+        "CORRUPT",
+        "INCOMPLETE",
+        "IO",
+        "HTTP_NOT_SUPPORTED",
+        "TLS_NOT_SUPPORTED",
+    ];
 
     #[test]
     fn every_documented_code_has_a_status() {
@@ -905,8 +923,7 @@ mod tests {
     }
 
     impl Server {
-        /// In tests, an address can create 1,000 series at once.
-        async fn start(max_new_series_per_second: usize) -> Self {
+        async fn start() -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -918,7 +935,6 @@ mod tests {
                 allow_any_host: false,
             };
             let limits = ServerLimits {
-                max_new_series_per_second,
                 max_waiting_bytes: 3 * MAX_BODIES_BYTES,
                 ..ServerLimits::default()
             };
@@ -979,7 +995,7 @@ mod tests {
     /// In tests, a head and a body have one second instead of ten.
     #[tokio::test]
     async fn slow_clients_are_closed() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let expected = 900..4_000;
 
         // The whole head has to arrive in time, however regularly a part of it does.
@@ -1035,7 +1051,7 @@ mod tests {
     /// In tests, all bodies together can take 8 MiB.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
-        let server = Server::start(0).await;
+        let server = Server::start().await;
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
         let started = Instant::now();
         let mut slow = Vec::new();
@@ -1056,69 +1072,5 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
         assert_eq!(reserved.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn creating_many_series_takes_time() {
-        let server = Server::start(500).await;
-        let (answer, _) = server.write("a", 1_000).await;
-        assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-        // The budget is empty now. Series that exist don't need it.
-        let waiting = async {
-            let (answer, time) = server.write("b", 1_500).await;
-            assert!(answer.ends_with("{\"points\":1500}\n"), "{answer}");
-            assert!(time > Duration::from_millis(300), "{time:?}");
-        };
-        let others = async {
-            for _ in 0..5 {
-                let (answer, time) = server.write("a", 1_000).await;
-                assert!(answer.ends_with("{\"points\":1000}\n"), "{answer}");
-                assert!(time < Duration::from_millis(300), "{time:?}");
-            }
-        };
-        tokio::join!(waiting, others);
-    }
-
-    #[tokio::test]
-    async fn nobody_waits_for_too_many_series() {
-        let server = Server::start(1).await;
-        let (answer, time) = server.write("a", 3_000).await;
-        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
-        assert!(answer.to_lowercase().contains("\r\nretry-after: 1\r\n"));
-        assert!(
-            answer.contains("\"code\":\"DEADLINE_EXCEEDED\""),
-            "{answer}"
-        );
-        let stored = server.engine.series_count();
-        assert!(
-            answer.ends_with(&format!(",\"points\":{stored}}}\n")),
-            "{answer}"
-        );
-        assert!((1..3_000).contains(&stored), "{stored}");
-        assert!(time < Duration::from_secs(15), "{time:?}");
-    }
-
-    #[tokio::test]
-    async fn a_client_that_leaves_while_it_waits_frees_everything() {
-        let server = Server::start(100).await;
-        server.write("a", 1_000).await;
-        // The first part is stored at once. The second one waits for about four seconds because of it.
-        let waiting = server.send("b", 800).await;
-        let connections = &server.monitor.metrics.http_connections;
-        sleep(Duration::from_millis(300)).await;
-        assert_eq!(connections.get(), 1);
-        drop(waiting);
-        let closed = async {
-            while connections.get() > 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        timeout(Duration::from_secs(1), closed).await.unwrap();
-        // Whoever comes next waits for the first part, but not for series that were never created.
-        let before = server.engine.series_count();
-        let (answer, time) = server.write("c", 100).await;
-        assert!(answer.ends_with("{\"points\":100}\n"), "{answer}");
-        assert!(time < Duration::from_secs(7), "{time:?}");
-        assert!(before < 1_800, "{before}");
     }
 }

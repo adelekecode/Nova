@@ -4,13 +4,12 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
-    path::PathBuf,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, SegmentStore, StorageError, WalRecord};
+use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -157,13 +156,40 @@ pub struct Sealed {
     pub next_log: Option<u64>,
     /// When it was sealed.
     pub since: Instant,
+    /// Every point that arrived before this time is in this segment or an earlier one. Not set if the points are from a
+    /// log that was replayed.
+    pub closed: Option<i64>,
 }
 
 /// A live segment that can't be read.
-struct Unusable {
-    path: PathBuf,
+pub struct Unusable {
+    number: u64,
     /// The copy of its index, if that can be read.
     index: Option<Arc<DiskSegment>>,
+}
+
+impl Unusable {
+    /// Returns the time in which it may have points of a series within a range, and how many at most, if that is
+    /// known. Without the copy of its index, that is the whole range.
+    pub fn missing(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Option<((i64, i64), Option<u64>)> {
+        let Some(index) = &self.index else {
+            return Some(((start, end), None));
+        };
+        let blocks = index.get(key)?.blocks(start, end);
+        let (mut first, mut last, mut points) = (i64::MAX, i64::MIN, 0_u64);
+        for block in blocks {
+            let stats = block.stats();
+            first = first.min(stats.start);
+            last = last.max(stats.end);
+            points += u64::from(stats.count);
+        }
+        (points > 0).then(|| ((first.max(start), last.min(end)), Some(points)))
+    }
 }
 
 impl Memory {
@@ -195,38 +221,25 @@ impl Memory {
     /// Learns which live segments can't be read from the store.
     pub fn set_unusable(&mut self, store: &SegmentStore) {
         let unusable = store.unusable().iter().map(|segment| Unusable {
-            path: segment.path.clone(),
+            number: segment.number,
             index: segment.index.clone(),
         });
         self.unusable = Arc::new(unusable.collect());
     }
 
+    /// Returns the live segments that can't be read.
+    pub fn unusable(&self) -> Arc<Vec<Unusable>> {
+        Arc::clone(&self.unusable)
+    }
+
+    /// Returns whether a live segment can't be read.
+    pub fn is_unusable(&self, number: u64) -> bool {
+        self.unusable.iter().any(|segment| segment.number == number)
+    }
+
     /// Returns how many live segments can't be read.
     pub fn unusable_count(&self) -> usize {
         self.unusable.len()
-    }
-
-    /// Returns an error if a segment that can't be read may hold points of a series between two times. If the copy
-    /// of its index can't be read either, that is any series at any time.
-    pub fn check_unusable(
-        &self,
-        key: &SeriesKey,
-        start: i64,
-        end: i64,
-    ) -> Result<(), StorageError> {
-        let may_hold = |segment: &&Unusable| {
-            segment.index.as_ref().is_none_or(|index| {
-                let series = index.get(key);
-                series.is_some_and(|series| series.blocks(start, end).len() > 0)
-            })
-        };
-        match self.unusable.iter().find(may_hold) {
-            Some(segment) => Err(StorageError::Damaged {
-                path: segment.path.clone(),
-                reason: "the segment can't be read, and may hold points that were asked for",
-            }),
-            None => Ok(()),
-        }
     }
 
     /// Adds a segment on disk that could be read again, in the same place as in the store.
@@ -502,8 +515,8 @@ impl Memory {
         self.active.points > 0 && self.active.bytes() >= self.limits.total_bytes / 8
     }
 
-    /// Seals the active segment, even if it is empty. See [`Sealed::next_log`].
-    pub fn seal(&mut self, next_log: Option<u64>) {
+    /// Seals the active segment, even if it is empty. See [`Sealed::next_log`] and [`Sealed::closed`].
+    pub fn seal(&mut self, next_log: Option<u64>, closed: Option<i64>) {
         let next = Segment {
             log: next_log.unwrap_or(self.active.log),
             ..Segment::default()
@@ -514,7 +527,14 @@ impl Memory {
             segment: Arc::new(segment),
             next_log,
             since: Instant::now(),
+            closed,
         });
+    }
+
+    /// Returns whether one of some series has points that aren't on disk yet.
+    pub fn has_points(&self, series: &[SeriesId]) -> bool {
+        let mut segments = self.segments().filter(|segment| !segment.is_empty());
+        segments.any(|segment| series.iter().any(|id| segment.series.contains_key(id)))
     }
 
     /// Returns the sealed segments, oldest first.
@@ -587,6 +607,21 @@ impl Memory {
     /// Returns the segment that takes new points.
     pub const fn active(&self) -> &Segment {
         &self.active
+    }
+
+    /// Returns the segments in memory, newest first: the one that takes new points, then the sealed ones.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Segment> {
+        let sealed = self
+            .sealed
+            .iter()
+            .rev()
+            .map(|sealed| sealed.segment.as_ref());
+        std::iter::once(&self.active).chain(sealed)
+    }
+
+    /// Returns the segments on disk, oldest first, without sharing them.
+    pub fn disk_segments(&self) -> &[Arc<DiskSegment>] {
+        &self.disk
     }
 
     /// Returns the latest timestamp of any point.
@@ -692,6 +727,33 @@ impl Segment {
 
     pub const fn set_log(&mut self, log: u64) {
         self.log = log;
+    }
+
+    /// Returns the latest timestamp of any point.
+    pub const fn newest(&self) -> Option<i64> {
+        self.newest
+    }
+
+    /// Returns the point of one series with the latest timestamp up to `end`.
+    pub fn newest_until(&self, id: SeriesId, end: i64) -> Option<Point> {
+        let buffer = self.series.get(&id)?;
+        let timestamps = &buffer.timestamps;
+        // Usually all of them are early enough, which the last one shows without a search.
+        let count = if timestamps.last().is_some_and(|&last| last <= end) {
+            timestamps.len()
+        } else {
+            timestamps.partition_point(|&time| time <= end)
+        };
+        let in_order = count
+            .checked_sub(1)
+            .map(|last| Point::new(buffer.timestamps[last], buffer.values[last]));
+        let late = buffer.late.range(..=end).next_back();
+        let late = late.map(|(&timestamp, &value)| Point::new(timestamp, value));
+        // Late points never have the timestamp of one in order.
+        in_order
+            .into_iter()
+            .chain(late)
+            .max_by_key(|point| point.timestamp)
     }
 
     fn insert(&mut self, id: SeriesId, point: &Point) {
@@ -902,7 +964,7 @@ mod tests {
     fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
         memory.insert([(id, Point::new(timestamp, value))]);
         if memory.is_full() {
-            memory.seal(None);
+            memory.seal(None, None);
         }
     }
 
@@ -1080,7 +1142,7 @@ mod tests {
         for id in 0..100 {
             insert(&mut memory, SeriesId(id), 0, 1.0);
         }
-        memory.seal(None);
+        memory.seal(None, None);
         let with_points = memory.counted_bytes();
         // A query holds the sealed segment while it is moved to disk.
         let read = memory.sealed();
@@ -1092,7 +1154,7 @@ mod tests {
 
         // Without a query, it leaves at once.
         insert(&mut memory, SeriesId(0), 1, 1.0);
-        memory.seal(None);
+        memory.seal(None, None);
         memory.release_oldest(None);
         assert_eq!(memory.counted_bytes(), memory.bytes());
     }

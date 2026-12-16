@@ -32,7 +32,11 @@ pub fn compare(baseline: &Path, candidate: &Path, threshold: f64) -> anyhow::Res
         eprintln!("warning: the results come from different kinds of machines");
     }
 
-    if (&baseline.durability, baseline.shards) != (&candidate.durability, candidate.shards) {
+    let (before, after) = (
+        same_durability(&baseline.durability),
+        same_durability(&candidate.durability),
+    );
+    if (before, baseline.shards) != (after, candidate.shards) {
         eprintln!(
             "warning: the servers worked differently: {}, {} shard(s); {}, {} shard(s)",
             baseline.durability, baseline.shards, candidate.durability, candidate.shards
@@ -146,11 +150,18 @@ fn add_changes(
     }
 }
 
+/// Results from before fast was the default call it by its old name.
+fn same_durability(durability: &str) -> String {
+    durability
+        .strip_prefix("unsafe:")
+        .map_or_else(|| durability.to_owned(), |rest| format!("fast:{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Report, changes};
+    use super::{Report, changes, same_durability};
 
     /// A result in the format from before workloads and reads were recorded.
     fn result() -> Value {
@@ -256,6 +267,18 @@ mod tests {
         let mut empty = result();
         empty["results"] = json!([]);
         assert_eq!(error(empty, result()), "the baseline has no results");
+    }
+
+    #[test]
+    fn results_from_before_the_rename_have_the_same_mode() {
+        let old = "unsafe: acknowledged up to 1000 ms before synchronization";
+        let new = "fast: acknowledged up to 1000 ms before synchronization";
+        assert_eq!(same_durability(old), new);
+        assert_eq!(same_durability(new), new);
+        assert_eq!(
+            same_durability("synchronized before every acknowledgment"),
+            "synchronized before every acknowledgment"
+        );
     }
 
     #[test]

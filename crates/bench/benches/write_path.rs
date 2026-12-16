@@ -146,7 +146,7 @@ fn engine_writes(criterion: &mut Criterion) {
 /// that one of them can store, whatever the number of clients.
 fn single_writer(criterion: &mut Criterion) {
     const SERIES: usize = 64;
-    let mut group = criterion.benchmark_group("engine/unsafe_commit");
+    let mut group = criterion.benchmark_group("engine/fast_commit");
     for (writes, points) in [(1, 1), (64, 1), (1_024, 1), (64, 37)] {
         group.throughput(Throughput::Elements(writes * points));
         group.bench_function(
@@ -154,7 +154,7 @@ fn single_writer(criterion: &mut Criterion) {
             |bencher| {
                 let directory = scratch_directory();
                 let options = EngineOptions {
-                    durability: Durability::Unsafe,
+                    durability: Durability::Fast,
                     ..EngineOptions::default()
                 };
                 let engine = Engine::open_with_options(directory.path(), options).unwrap();

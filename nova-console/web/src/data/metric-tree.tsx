@@ -1,3 +1,4 @@
+import { PanelEdge, usePanelWidth } from "../ui/panel.tsx";
 import { useState, type ReactNode } from "react";
 import type { Metric } from "../lib/api.ts";
 import { count, plural } from "../lib/format.ts";
@@ -8,11 +9,13 @@ type Props = { metrics: Metric[]; hasMore?: boolean; current?: string; onChoose:
 /** What a database holds, as a list beside the data. */
 export function MetricTree({ metrics, hasMore, current, onChoose, first, last, className = "" }: Props) {
   const [text, setText] = useState("");
+  const panel = usePanelWidth("nova-metrics-width", 224, 180, 480);
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   const found = metrics.filter((metric) => words.every((word) => metric.name.toLowerCase().includes(word)));
   const row = (isCurrent: boolean) => `flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] transition-colors focus-visible:-outline-offset-2 ${isCurrent ? "bg-accent-soft text-accent" : "hover:bg-sunken"}`;
   return (
-    <nav aria-label="Metrics" className={`w-56 shrink-0 flex-col border-r border-line bg-surface ${className}`}>
+    <nav aria-label="Metrics" data-tour="metrics" style={{ width: panel.width }} className={`relative shrink-0 flex-col border-r border-line bg-surface ${className}`}>
+      <PanelEdge panel={panel} label="Width of the metrics" isLeft shownFrom="lg:block" />
       <label className="relative block border-b border-line p-2">
         <Icon name="search" size={15} className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2 text-faint" />
         <input type="search" value={text} onChange={(event) => setText(event.target.value)} aria-label="Find a metric" placeholder={`Find in ${plural(metrics.length, "metric")}`}

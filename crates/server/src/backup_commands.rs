@@ -1,0 +1,199 @@
+//! The commands `nova-server check-backup` and `nova-server restore`.
+
+use std::{path::Path, process::ExitCode, time::Duration};
+
+use anyhow::{Context, bail};
+use nova_engine::{
+    AppliedLimit, Backup, RestoreOptions, RestoreReport, StillExpired, UtcTime, check_backup,
+    restore as create_database,
+};
+use nova_server::ServerConfig;
+use nova_types::Retention;
+
+use crate::repair_command::counted;
+
+/// Returned for a backup that can be restored and has damaged blocks. `nova-cli` does the same after it made one.
+///
+/// It isn't 2, which also stands for a mistake in the command line.
+const DAMAGED_BLOCKS: u8 = 3;
+
+/// Reads a whole backup, and says whether it can be restored.
+pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
+    println!("Checking {}. This reads every byte of it.", path.display());
+    let checked = check_backup(path)?;
+    println!();
+    print_backup(&checked.backup);
+    if !checked.is_intact() {
+        println!();
+        for fault in &checked.faults {
+            println!("{fault}");
+        }
+        bail!("this backup can't be restored, because of the files above. Try another one");
+    }
+    let default = Retention::from_millis(checked.backup.retention_ms);
+    println!("Default limit   {default}");
+    println!("Other limits    {}", checked.rules);
+    println!("Deletions       {}", checked.deletions);
+    println!("Descriptions    {}", checked.descriptions);
+    println!();
+    println!("Every file is as it was when the backup was made, so it can be restored.");
+    Ok(warn_of_damage(&checked.backup))
+}
+
+/// Creates a database from a backup in the data directory of the settings.
+pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow::Result<ExitCode> {
+    let directory = &config.data_dir;
+    println!(
+        "Restoring {} to {}. This reads every byte of it twice.",
+        path.display(),
+        directory.display()
+    );
+    let options = RestoreOptions {
+        keep_expired,
+        disk: config.engine.disk,
+    };
+    let report = create_database(path, directory, options)
+        .with_context(|| format!("failed to restore {}", path.display()))?;
+    println!();
+    print_backup(&report.backup);
+    print_points(&report);
+    println!();
+    println!("The database is complete. Before you start the server:");
+    println!(
+        "- Settings, passwords, and certificates aren't part of a backup. Check that you have them."
+    );
+    println!(
+        "- Everything that was changed after the backup is as before. Points that were deleted since then are\n  \
+         back, and limits that were shortened have their old length. Repeat what has to last, such as\n  deletions \
+         that a law demands, before clients can connect."
+    );
+    print_expired(&report, keep_expired, config.engine.expiry_delay);
+    Ok(warn_of_damage(&report.backup))
+}
+
+fn print_backup(backup: &Backup) {
+    println!(
+        "Made            {} by Nova {}",
+        UtcTime::from_millis(backup.timestamp),
+        backup.version
+    );
+    println!("Points          {}", backup.points);
+    println!(
+        "Size            {} bytes in {}",
+        backup.bytes(),
+        counted(backup.files.len() as u64, "file")
+    );
+}
+
+fn print_points(report: &RestoreReport) {
+    println!("Restored        {}", counted(report.points, "point"));
+    if report.expired > 0 {
+        println!(
+            "Left out        {} that had expired",
+            counted(report.expired, "point")
+        );
+    }
+    if report.deleted > 0 {
+        println!(
+            "Left out        {} that had been deleted",
+            counted(report.deleted, "point")
+        );
+    }
+    println!("Default limit   {}", report.default_retention);
+    println!("Other limits    {}", report.rules);
+    println!("Descriptions    {}", report.descriptions);
+}
+
+/// Says which points are in the database and hidden, and how to keep them if somebody wants that.
+fn print_expired(report: &RestoreReport, keep_expired: bool, delay: Duration) {
+    if report.still_expired.is_empty() {
+        return;
+    }
+    println!();
+    if keep_expired {
+        println!(
+            "WARNING: these points have expired. They are hidden, and the server deletes them for good {} after its\n\
+             start (expiry_delay_ms), unless you change their limits before:",
+            seconds(delay)
+        );
+    } else {
+        println!(
+            "These points have expired and were copied nevertheless, because a damaged block is near them. They stay\n\
+             hidden, and the server deletes them once it can:"
+        );
+    }
+    for expired in &report.still_expired {
+        let StillExpired {
+            limit,
+            points,
+            first,
+        } = expired;
+        let points = counted(*points, "point");
+        let first = UtcTime::from_millis(*first);
+        println!(
+            "- {points}, the first from {first}, because of {}",
+            reason(limit)
+        );
+        if keep_expired {
+            println!("  {}", advice(limit));
+        }
+    }
+}
+
+fn reason(limit: &AppliedLimit) -> String {
+    match limit {
+        AppliedLimit::Default => "the default limit".to_owned(),
+        AppliedLimit::Rule(selector) => format!("the limit for {selector}"),
+        AppliedLimit::Series => "the limits that clients gave to single series".to_owned(),
+        AppliedLimit::Rollup(name) => format!("the limit for the values of the rollup {name}"),
+    }
+}
+
+/// Says how to keep points that a limit hides.
+fn advice(limit: &AppliedLimit) -> String {
+    match limit {
+        AppliedLimit::Default => {
+            "Start the server with a longer `retention`, such as --retention forever".to_owned()
+        }
+        AppliedLimit::Rule(selector) => {
+            format!("Right after the start, run RETENTION SET {selector} <limit> with a longer one")
+        }
+        AppliedLimit::Series => {
+            "These limits can't be changed yet, so no query returns the points. With a higher `expiry_delay_ms`, the \
+             server keeps them for longer"
+                .to_owned()
+        }
+        AppliedLimit::Rollup(name) => format!(
+            "Right after the start, run ROLLUP SET for {name} again with a longer limit after KEEP"
+        ),
+    }
+}
+
+fn seconds(delay: Duration) -> String {
+    let seconds = delay.as_secs();
+    if seconds >= 120 && seconds.is_multiple_of(60) {
+        counted(seconds / 60, "minute")
+    } else {
+        counted(seconds, "second")
+    }
+}
+
+/// Warns if blocks were already damaged in the database, and returns how the program ends.
+fn warn_of_damage(backup: &Backup) -> ExitCode {
+    let blocks = backup.damaged_blocks();
+    if blocks == 0 {
+        return ExitCode::SUCCESS;
+    }
+    println!();
+    println!(
+        "WARNING: {} in this backup, because they were already damaged in the database. An older\nbackup may have \
+         them intact, so keep those that you have. In a restored database, `nova-server repair`\nshows what is \
+         affected.",
+        if blocks == 1 {
+            "1 block is damaged".to_owned()
+        } else {
+            format!("{blocks} blocks are damaged")
+        }
+    );
+    ExitCode::from(DAMAGED_BLOCKS)
+}

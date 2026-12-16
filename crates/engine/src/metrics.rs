@@ -24,6 +24,12 @@ pub struct EngineMetrics {
     pub log_sync_seconds: Durations,
     /// Failed attempts to synchronize writes that were acknowledged before.
     pub log_sync_failures: Counter,
+    /// Copies of small files, such as the manifest, that were missing, damaged, or older at a start.
+    pub copies_healed: Counter,
+    /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
+    pub log_bytes_cut: Counter,
+    /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.
+    pub damaged_logs_removed: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time that each segment in memory waited until writing it to disk started. If that failed, the time
@@ -51,8 +57,20 @@ pub struct EngineMetrics {
     pub deleted_points: Counter,
     /// Series that were removed because all of their points were deleted, or some were and the others had expired.
     pub deleted_series: Counter,
+    /// Bytes of all files in complete backups.
+    pub backup_bytes: Counter,
+    /// Backups that failed.
+    pub backup_failures: Counter,
+    /// Values of rollups that were stored, also if they were the same as before.
+    pub rollup_points: Counter,
+    /// Points that arrived after the values of their period could still change.
+    pub rollup_late_points: Counter,
+    /// Periods that a rollup left as they are because a block of their points is damaged.
+    pub rollup_skipped_periods: Counter,
     /// Blocks that reads needed from segments on disk.
     pub blocks_read: Counter,
+    /// Blocks that were read again because they looked damaged.
+    pub reads_repeated: Counter,
 }
 
 /// The state of an engine at one moment.
@@ -80,13 +98,17 @@ pub struct EngineStatus {
     /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
     /// hour.
     pub unusable_segments: usize,
+    /// Notes about points that can't be read, and blocks that may be lost but have no note yet.
+    pub gaps: usize,
+    /// How many points those can have at most.
+    pub missing_points: u64,
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.
     pub waiting_deletions: usize,
     /// When the oldest of these was accepted, in Unix milliseconds.
     pub oldest_deletion: Option<i64>,
-    /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Unsafe`]
+    /// For how long the oldest acknowledged write has not been durable. Only [`crate::Durability::Fast`]
     /// has such writes.
     pub unsynced_for: Duration,
     /// Whether the background threads are running. If the one that moves points to disk has ended,
@@ -101,6 +123,8 @@ pub struct EngineStatus {
     /// Why segments could not be merged, or cleaned of expired or deleted points, until that succeeds. Damage to a
     /// segment stays here until the engine is opened again.
     pub merge_failure: Option<String>,
+    /// Why the values of rollups could not be calculated or stored, until that succeeds. Points can't expire until then.
+    pub rollup_failure: Option<String>,
     /// The space on the disk, unless the system doesn't tell.
     pub disk: Option<DiskStatus>,
     /// Why the disk could not be looked at again since then.
@@ -108,6 +132,26 @@ pub struct EngineStatus {
     /// Whether merging segments, or removing expired or deleted points from them,
     /// waits until the disk has more space.
     pub is_waiting_for_room: bool,
+    /// Logs in which writes can be missing, as a start found them. They stay here until someone deletes their files.
+    pub damaged_logs: Vec<DamagedLog>,
+}
+
+/// A log in which writes can be missing. A start keeps it as it is, with all of its intact writes, and goes on.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DamagedLog {
+    /// The name of the log.
+    pub log: String,
+    /// What is wrong.
+    pub reason: String,
+    /// When a start found it, in Unix milliseconds.
+    pub found_ms: i64,
+    /// How much of the log is damaged.
+    pub damaged_bytes: u64,
+    /// The intact writes and their points, which are all in the database.
+    pub writes: u64,
+    pub points: u64,
+    /// The size of the files that are kept for it.
+    pub kept_bytes: u64,
 }
 
 /// The errors in [`EngineStatus`].
@@ -117,6 +161,7 @@ pub struct Failures {
     pub sync: Option<String>,
     pub checkpoint: Option<String>,
     pub merge: Option<String>,
+    pub rollup: Option<String>,
     /// Not a failure, but also a reason why the number of segments grows.
     pub is_waiting_for_room: bool,
 }

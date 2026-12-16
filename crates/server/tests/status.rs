@@ -57,6 +57,17 @@ async fn metric(address: SocketAddr, name: &str) -> f64 {
     value.unwrap_or_else(|| panic!("{name} is not in {text}"))
 }
 
+/// Waits until `is_reached` accepts the value of a metric, and fails if that takes too long.
+async fn wait_for_metric(address: SocketAddr, name: &str, is_reached: impl Fn(f64) -> bool) {
+    let reached = async {
+        while !is_reached(metric(address, name).await) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = timeout(PATIENCE, reached).await;
+    waited.unwrap_or_else(|_| panic!("{name} kept its value"));
+}
+
 #[track_caller]
 fn assert_number(found: f64, expected: f64) {
     assert!((found - expected).abs() < 1e-9, "{found} is not {expected}");
@@ -188,9 +199,7 @@ async fn metrics_count_what_clients_do() {
     assert!(answer.starts_with("ERR TOO_MANY_CONNECTIONS"));
     let too_long = other.send(&"x".repeat(300)).await;
     assert!(too_long.starts_with("ERR REQUEST_TOO_LARGE"));
-    while metric(server.status, "nova_connections").await > 1.5 {
-        sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_metric(server.status, "nova_connections", |found| found < 1.5).await;
 
     for (name, expected) in [
         ("nova_connections", 1.0),
@@ -265,7 +274,7 @@ async fn metrics_count_what_clients_do() {
     ] {
         assert!(summary.lines().any(|found| found == line), "{summary}");
     }
-    assert!(summary.contains("\nmemory_heaps: "), "{summary}");
+    assert!(summary.contains("\nmemory_allocator: "), "{summary}");
 }
 
 #[tokio::test]
@@ -362,13 +371,13 @@ async fn unfinished_requests_do_not_block_others() {
 }
 
 #[tokio::test]
-async fn unsafe_durability_is_visible_everywhere() {
+async fn fast_durability_is_visible_everywhere() {
     let directory = tempdir().unwrap();
     let mut process = support::ServerProcess::spawn_with(
         directory.path(),
         &[
             "--status-listen=127.0.0.1:0",
-            "--durability=unsafe",
+            "--durability=fast",
             "--max-unsynced-ms=600000",
             // The disk that runs this test may be almost full.
             "--warn-free-disk-bytes=0",
@@ -377,7 +386,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     );
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    assert!(client.send("INFO").await.contains(" durability=unsafe "));
+    assert!(client.send("INFO").await.contains(" durability=fast "));
     assert_number(metric(status, "nova_unsynced_seconds").await, 0.0);
 
     assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
@@ -387,7 +396,7 @@ async fn unsafe_durability_is_visible_everywhere() {
     assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);
     assert_number(metric(status, r#"nova_failing{task="sync"}"#).await, 0.0);
     let (_, summary) = get(status, "/status").await;
-    assert!(summary.contains("\ndurability: unsafe\n"), "{summary}");
+    assert!(summary.contains("\ndurability: fast\n"), "{summary}");
     assert!(summary.contains(" of 600000\n"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
 }
@@ -441,52 +450,57 @@ async fn a_disk_with_little_space_is_reported() {
     assert_eq!(get(status, "/ready").await.0, 200);
 }
 
-/// Runs a real server with its own clock, and restarts it.
+/// Runs a real server with its own clock, and restarts it with a limit that makes some of its points expire.
 #[tokio::test]
 async fn expired_points_leave_the_disk() {
     let directory = tempdir().unwrap();
-    let arguments = [
+    let mut arguments = vec![
         "--status-listen=127.0.0.1:0",
-        "--retention=1d",
         "--expiry-delay-ms=0",
         "--max-segment-points=2",
     ];
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.unwrap().as_millis();
+    // Without a limit, nothing expires before the restart. With one, the server could remove the old points as soon
+    // as it first looks for expired ones, which can be before or after they reach the disk.
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    for command in [
-        "RETENTION SET keep forever".to_owned(),
+    assert_eq!(client.send("RETENTION SET keep forever").await, "OK");
+    // A batch that fills a segment is answered before the segment is sealed. A batch that comes before that joins the
+    // same segment, so each one waits for the segment of the one before to reach the disk.
+    let batches = [
         "BATCH keep 1 1 keep 2 2".to_owned(),
         "BATCH drop 1 1 drop 2 2".to_owned(),
         format!("BATCH drop {now} 3 drop {} 4", now - 1),
-    ] {
-        assert_eq!(client.send(&command).await, "OK");
+    ];
+    for (segments, batch) in [1.0, 2.0, 3.0].into_iter().zip(batches) {
+        assert_eq!(client.send(&batch).await, "OK");
+        wait_for_metric(status, "nova_segments", |found| found > segments - 0.5).await;
     }
-    assert!(client.send("RANGE drop 0 9").await.starts_with("POINTS 0"));
-    let (_, summary) = get(status, "/status").await;
-    for line in ["retention: 1d", "retention_rules: 1"] {
-        assert!(summary.lines().any(|found| found == line), "{summary}");
-    }
-    // The logs before this one are removed once every segment is part of the database.
+    // Once the third segment is part of the database, the log that had its points is removed.
     let last_log = directory.path().join("nova-00000000000000000002.wal");
-    while metric(status, "nova_segments").await < 2.5 || last_log.exists() {
-        sleep(Duration::from_millis(5)).await;
-    }
+    let moved = async {
+        while last_log.exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, moved).await.unwrap();
 
     // It looks for expired points when it starts.
     drop(client);
     process.kill();
+    arguments.push("--retention=1d");
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    let removed = async {
-        while metric(status, "nova_points_expired_total").await < 1.5 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
-    timeout(PATIENCE, removed).await.unwrap();
+    let (_, summary) = get(status, "/status").await;
+    for line in ["retention: 1d", "retention_rules: 1"] {
+        assert!(summary.lines().any(|found| found == line), "{summary}");
+    }
+    assert!(client.send("RANGE drop 0 9").await.starts_with("POINTS 0"));
+    wait_for_metric(status, "nova_points_expired_total", |found| found > 1.5).await;
+    assert_number(metric(status, "nova_segments").await, 2.0);
     assert_number(metric(status, "nova_points").await, 4.0);
     assert_number(metric(status, "nova_series_expired_total").await, 0.0);
     assert_eq!(client.send("RANGE keep 0 9").await, "POINTS 2 1 1;2 2");
@@ -498,7 +512,7 @@ async fn expired_points_leave_the_disk() {
 #[tokio::test]
 async fn deleted_points_stay_away_when_the_server_is_killed() {
     let directory = tempdir().unwrap();
-    let arguments = ["--status-listen=127.0.0.1:0", "--durability=unsafe"];
+    let arguments = ["--status-listen=127.0.0.1:0", "--durability=fast"];
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
@@ -538,12 +552,7 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
     let mut process = support::ServerProcess::spawn_with(directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let mut client = Client::open(process.wait_until_ready()).await;
-    let removed = async {
-        while metric(status, "nova_deletions_waiting").await > 0.5 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
-    timeout(PATIENCE, removed).await.unwrap();
+    wait_for_metric(status, "nova_deletions_waiting", |found| found < 0.5).await;
     assert_number(metric(status, "nova_points").await, 1.0);
     assert_number(metric(status, "nova_series").await, 1.0);
     let (_, summary) = get(status, "/status").await;
@@ -555,9 +564,9 @@ async fn deleted_points_stay_away_when_the_server_is_killed() {
 #[tokio::test]
 async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
     let directory = tempdir().unwrap();
-    // Writing past 4 KiB fails, as it would on a full disk.
+    // Writing past 8 KiB fails, as it would on a full disk. The start of a log takes about 4 KiB of that.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
         &["--status-listen", "127.0.0.1:0"],
     );
@@ -594,10 +603,11 @@ async fn a_log_that_cannot_grow_is_reported_and_reads_go_on() {
 #[tokio::test]
 async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     let directory = tempdir().unwrap();
+    // As above: about 4 KiB for the writes in each log.
     let mut process = support::ServerProcess::spawn_limited(
-        "trap '' XFSZ; ulimit -f 8",
+        "trap '' XFSZ; ulimit -f 16",
         directory.path(),
-        &["--durability=unsafe", "--max-unsynced-ms=600000"],
+        &["--durability=fast", "--max-unsynced-ms=600000"],
     );
     let mut client = Client::open(process.wait_until_ready()).await;
     let mut stored = 0;
@@ -629,22 +639,37 @@ async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     assert_eq!(count, format!("SERIES 1 cpu 1 0 {stored}"));
 }
 
+/// Each connection needs a file handle. With 300, Nova keeps 256 for its own files and allows 44 connections, so the
+/// others are refused instead of running out of handles.
 #[cfg(unix)]
 #[tokio::test]
-async fn running_out_of_file_handles_does_not_stop_the_server() {
+async fn a_low_limit_for_open_files_lowers_the_number_of_connections() {
     let directory = tempdir().unwrap();
-    let mut process = support::ServerProcess::spawn_limited("ulimit -n 40", directory.path(), &[]);
+    let arguments = ["--status-listen=127.0.0.1:0"];
+    let mut process =
+        support::ServerProcess::spawn_limited("ulimit -n 300", directory.path(), &arguments);
+    let status = process.wait_for_status_address();
     let address = process.wait_until_ready();
+    let connections = async |expected: &str| {
+        let expected = format!("\nconnections: {expected}\n");
+        let shown = async {
+            while !get(status, "/status").await.1.contains(&expected) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(PATIENCE, shown).await.expect(&expected);
+    };
     let mut first = Client::open(address).await;
     assert_eq!(first.send("WRITE cpu 1 1").await, "OK");
-    // The operating system accepts them, but the server has no handles for all of them.
+    connections("1 of 44").await;
     let mut others = Vec::new();
     for _ in 0..60 {
         others.push(TcpStream::connect(address).await.unwrap());
     }
-    sleep(Duration::from_millis(700)).await;
+    connections("44 of 44").await;
     assert_eq!(first.send("WRITE cpu 2 2").await, "OK");
     drop(others);
+    connections("1 of 44").await;
     let mut later = Client::open(address).await;
     assert_eq!(later.send("RANGE cpu 0 9").await, "POINTS 2 1 1;2 2");
 }
@@ -703,5 +728,18 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
             let shows = response.contains("version") || response.contains("nova_build");
             assert_eq!(shows, expected.contains("200"), "{response}");
         }
+    }
+}
+
+#[tokio::test]
+async fn an_intact_database_lacks_no_points() {
+    let server = Server::start(ServerLimits::default()).await;
+    for name in [
+        "nova_gaps",
+        "nova_points_missing",
+        "nova_reads_repeated_total",
+    ] {
+        let found = metric(server.status, name).await;
+        assert!(found.abs() < 1e-9, "{name} is {found}");
     }
 }

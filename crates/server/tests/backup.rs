@@ -1,0 +1,454 @@
+//! Backs up a running server, and creates another from the backup.
+
+mod support;
+
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+use support::ServerProcess;
+use tempfile::{TempDir, tempdir};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+struct Client(BufReader<TcpStream>);
+
+impl Client {
+    fn open(address: SocketAddr) -> Self {
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        Self(BufReader::new(stream))
+    }
+
+    fn send(&mut self, command: &str) -> String {
+        self.0
+            .get_mut()
+            .write_all(format!("{command}\n").as_bytes())
+            .unwrap();
+        let mut answer = String::new();
+        self.0.read_line(&mut answer).unwrap();
+        answer.trim_end().to_owned()
+    }
+}
+
+struct Places(TempDir);
+
+impl Places {
+    fn new() -> Self {
+        let places = Self(tempdir().unwrap());
+        fs::create_dir(places.backups()).unwrap();
+        places
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.path().join("data")
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.0.path().join("backups")
+    }
+
+    /// Starts a server for a data directory, which can make backups.
+    fn serve(&self, data: &Path) -> (ServerProcess, Client) {
+        let backups = self.backups();
+        let mut server = ServerProcess::spawn_with(
+            data,
+            &[
+                "--backup-dir",
+                backups.to_str().unwrap(),
+                "--min-free-disk-bytes",
+                "0",
+            ],
+        );
+        let client = Client::open(server.wait_until_ready());
+        (server, client)
+    }
+}
+
+/// Runs a command that needs no server.
+fn run(arguments: &[&str]) -> (Option<i32>, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = Command::new(env!("CARGO_BIN_EXE_nova-server"))
+        .env_clear()
+        .env("NO_COLOR", "1")
+        .args(arguments)
+        .output()
+        .unwrap();
+    let text = [stdout, stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+    (status.code(), text.concat())
+}
+
+fn check(backup: &Path) -> (Option<i32>, String) {
+    run(&["check-backup", backup.to_str().unwrap()])
+}
+
+fn restore(backup: &Path, data: &Path, options: &[&str]) -> (Option<i32>, String) {
+    let (backup, data) = (backup.to_str().unwrap(), data.to_str().unwrap());
+    // Only a few settings can follow the subcommand.
+    let arguments = [
+        "--min-free-disk-bytes",
+        "0",
+        "restore",
+        backup,
+        "--data-dir",
+        data,
+    ];
+    run(&[&arguments, options].concat())
+}
+
+/// Returns the value of a field in the answer to `BACKUP STATUS`.
+fn field(status: &str, name: &str) -> String {
+    let start = format!(" {name}=");
+    let (_, rest) = status
+        .split_once(&start)
+        .unwrap_or_else(|| panic!("no {name} in {status}"));
+    rest.split(' ').next().unwrap().to_owned()
+}
+
+const QUESTIONS: [&str; 8] = [
+    "QUERY cpu 0 9000000000000",
+    "QUERY cpu 0 9000000000000 AVG EVERY 60000 BY host",
+    "QUERY mem 0 9000000000000 COUNT",
+    "RANGE room 0 9000000000000",
+    "LIST METRICS",
+    "LIST SERIES cpu",
+    "TOP LABELS",
+    "RETENTION",
+];
+
+#[test]
+fn a_restored_server_gives_the_same_answers() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    let now = "1700000000000".parse::<i64>().unwrap();
+    for host in ["a", "b c"] {
+        for number in 0..300 {
+            let time = now + number * 1000;
+            let command = format!("WRITE cpu{{host=\"{host}\"}} {time} {}.5", number % 7);
+            assert_eq!(client.send(&command), "OK");
+        }
+    }
+    for command in [
+        "BATCH mem 1 2 mem 3 4 room 5 NaN room 6 -inf",
+        "RETENTION SET mem 9000d",
+        "RETENTION SET mem forever",
+        "RETENTION SET other 1d",
+        "DELETE cpu{host=\"a\"} 1700000005000 1700000100000",
+        "DELETE room 5 5",
+    ] {
+        assert_eq!(client.send(command), "OK", "{command}");
+    }
+    let before = QUESTIONS.map(|question| client.send(question));
+    assert!(
+        before.iter().all(|answer| !answer.starts_with("ERR")),
+        "{before:?}"
+    );
+
+    let answer = client.send("BACKUP START nightly");
+    let words: Vec<_> = answer.split(' ').collect();
+    assert!(
+        matches!(words[..], ["BACKUP", "nightly", _, _, "0", "0"]),
+        "{answer}"
+    );
+    let refused = client.send("BACKUP START nightly");
+    assert!(refused.starts_with("ERR BACKUP_EXISTS "), "{refused}");
+    for name in ["../a", "a/b", ".a", "a.partial"] {
+        let refused = client.send(&format!("BACKUP START {name}"));
+        assert!(refused.starts_with("ERR INVALID_INPUT "), "{refused}");
+    }
+    let status = client.send("BACKUP STATUS");
+    assert_eq!(field(&status, "running"), "none");
+    assert_eq!(field(&status, "last_result"), "complete");
+    assert_eq!(field(&status, "newest"), "nightly");
+    assert_eq!(field(&status, "newest_points"), words[2]);
+
+    // What comes later isn't a part of it.
+    for command in ["WRITE cpu 7 7", "DELETE mem ALL", "RETENTION REMOVE other"] {
+        assert_eq!(client.send(command), "OK");
+    }
+    server.kill();
+
+    let backup = places.backups().join("nightly");
+    let (code, output) = check(&backup);
+    assert_eq!(code, Some(0), "{output}");
+    for expected in [
+        "can be restored",
+        "Other limits    2",
+        "Default limit   forever",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let restored = places.0.path().join("new/data");
+    let (code, output) = restore(&backup, &restored, &[]);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("passwords"), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    assert_eq!(QUESTIONS.map(|question| client.send(question)), before);
+
+    // Neither a database nor the backup is ever written over.
+    let (code, output) = restore(&backup, &restored, &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("isn't empty"), "{output}");
+    let (code, output) = run(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--data-dir",
+        backup.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("nova-server restore"), "{output}");
+}
+
+#[test]
+fn a_backup_that_was_damaged_later_is_refused() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a 1 "));
+    server.kill();
+    let backup = places.backups().join("a");
+    let segment = damage_first_block(&backup.join("segments"));
+
+    let restored = places.0.path().join("new");
+    for (code, output) in [check(&backup), restore(&backup, &restored, &[])] {
+        assert_eq!(code, Some(1), "{output}");
+        let name = segment.file_name().unwrap().to_str().unwrap();
+        assert!(output.contains(name), "{output}");
+    }
+    assert!(!restored.exists());
+    let (code, output) = check(&places.backups());
+    assert_eq!(code, Some(1), "{output}");
+}
+
+#[test]
+fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    client.send("BACKUP START intact");
+    server.kill();
+    let segments = places.data().join("segments");
+    damage_first_block(&segments);
+
+    let (_server, mut client) = places.serve(&places.data());
+    let answer = client.send("BACKUP START damaged");
+    assert!(
+        answer.starts_with("BACKUP damaged 1 ") && answer.ends_with(" 1 0"),
+        "{answer}"
+    );
+    let backup = places.backups().join("damaged");
+    let restored = places.0.path().join("new");
+    for (code, output) in [check(&backup), restore(&backup, &restored, &[])] {
+        assert_eq!(code, Some(3), "{output}");
+        assert!(output.contains("WARNING: 1 block is damaged"), "{output}");
+    }
+    let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
+    assert_eq!(code, Some(2), "{output}");
+}
+
+/// The limit that a server was given isn't stored in its database, so a backup has it.
+#[test]
+fn points_expire_in_a_restored_server_as_before() {
+    let places = Places::new();
+    let backups = places.backups();
+    let mut server = ServerProcess::spawn_with(
+        &places.data(),
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--min-free-disk-bytes",
+            "0",
+            "--retention",
+            "30d",
+        ],
+    );
+    let mut client = Client::open(server.wait_until_ready());
+    // The second is new enough by its own clock.
+    let newest = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    client.send(&format!("BATCH cpu 1 1 cpu {newest} 2"));
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a "));
+    server.kill();
+
+    let backup = backups.join("a");
+    let restored = places.0.path().join("without");
+    let (code, output) = restore(&backup, &restored, &[]);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("Default limit   30d"), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    let only = format!("SERIES 1 cpu 1 {newest} 2");
+    assert_eq!(client.send(&format!("QUERY cpu 0 {newest}")), only);
+    assert_eq!(client.send("RETENTION"), "RETENTION 30d 0");
+
+    let restored = places.0.path().join("with");
+    let (code, output) = restore(&backup, &restored, &["--keep-expired"]);
+    assert_eq!(code, Some(0), "{output}");
+    let is_there = output.contains("--retention forever");
+    let mut server = ServerProcess::spawn_with(&restored, &["--retention", "forever"]);
+    let mut client = Client::open(server.wait_until_ready());
+    let answer = client.send(&format!("QUERY cpu 0 {newest}"));
+    // The first server may have removed the old point before the backup.
+    if is_there {
+        assert_eq!(answer, format!("SERIES 1 cpu 2 1 1 {newest} 2"));
+    } else {
+        assert_eq!(answer, only);
+    }
+}
+
+#[test]
+fn a_backup_goes_on_if_nobody_waits_for_it() {
+    let places = Places::new();
+    let (_server, mut client) = places.serve(&places.data());
+    // In batches below their limit of 16 KiB.
+    for start in (0..5000).step_by(200) {
+        let mut batch = "BATCH".to_owned();
+        for time in start..start + 200 {
+            write!(batch, " cpu {time} {time}").unwrap();
+        }
+        assert_eq!(client.send(&batch), "OK");
+    }
+    let address = client.0.get_ref().peer_addr().unwrap();
+    let mut gone = Client::open(address);
+    gone.0.get_mut().write_all(b"BACKUP START a\n").unwrap();
+    drop(gone);
+    let started = Instant::now();
+    loop {
+        let status = client.send("BACKUP STATUS");
+        if field(&status, "last") == "a" {
+            assert_eq!(field(&status, "last_result"), "complete");
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "{status}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(check(&places.backups().join("a")).0, Some(0));
+}
+
+#[test]
+fn backups_need_a_directory_but_the_server_does_not() {
+    let places = Places::new();
+    let mut server = ServerProcess::spawn(&places.data());
+    let mut client = Client::open(server.wait_until_ready());
+    for command in ["BACKUP START", "BACKUP STATUS"] {
+        let refused = client.send(command);
+        assert!(refused.starts_with("ERR NO_BACKUP_DIRECTORY "), "{refused}");
+    }
+    server.kill();
+
+    // Its disk may be away.
+    fs::remove_dir(places.backups()).unwrap();
+    let (mut server, mut client) = places.serve(&places.data());
+    let refused = client.send("BACKUP START");
+    assert!(refused.starts_with("ERR IO "), "{refused}");
+    assert_eq!(field(&client.send("BACKUP STATUS"), "last_result"), "IO");
+    assert!(!places.backups().exists());
+    server.kill();
+
+    let inside = places.data().join("backups");
+    let (data, inside) = (places.data(), inside.to_str().unwrap().to_owned());
+    let arguments = [
+        "--listen",
+        "127.0.0.1:0",
+        "--data-dir",
+        data.to_str().unwrap(),
+    ];
+    for command in [&[][..], &["check-config"]] {
+        let (code, output) = run(&[command, &arguments, &["--backup-dir", &inside]].concat());
+        assert_eq!(code, Some(1), "{output}");
+        assert!(output.contains("backup_dir can't be used"), "{output}");
+    }
+}
+
+/// Alerts depend on it, and servers are restarted more often than backups are made.
+#[test]
+fn the_newest_backup_is_still_known_after_a_restart() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    client.send("BACKUP START a");
+    let time = field(&client.send("BACKUP STATUS"), "newest_time");
+    server.kill();
+
+    let backups = places.backups();
+    let mut server = ServerProcess::spawn_with(
+        &places.data(),
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--status-listen",
+            "127.0.0.1:0",
+        ],
+    );
+    let status = server.wait_for_status_address();
+    let mut client = Client::open(server.wait_until_ready());
+    let started = Instant::now();
+    // It is looked for without holding up the start.
+    while field(&client.send("BACKUP STATUS"), "newest") == "none" {
+        assert!(started.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let answer = client.send("BACKUP STATUS");
+    assert_eq!(field(&answer, "newest_time"), time);
+    assert_eq!(field(&answer, "last"), "none");
+
+    let metrics = get(status, "/metrics");
+    let seconds = time.parse::<f64>().unwrap() / 1000.0;
+    for line in [
+        format!("nova_backup_last_success_timestamp_seconds {seconds}"),
+        "nova_backup_damaged_blocks 0".to_owned(),
+        "nova_backup_failures_total 0".to_owned(),
+    ] {
+        assert!(
+            metrics.lines().any(|found| found == line),
+            "{line}: {metrics}"
+        );
+    }
+    assert!(
+        !metrics.contains("nova_backup_duration_seconds"),
+        "{metrics}"
+    );
+    let text = get(status, "/status");
+    assert!(text.contains("\nnewest_backup: a from 20"), "{text}");
+    client.send("BACKUP START b");
+    let metrics = get(status, "/metrics");
+    assert!(
+        metrics.contains("\nnova_backup_duration_seconds "),
+        "{metrics}"
+    );
+}
+
+fn get(address: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: nova\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+/// Changes a byte in the first block of the first segment in a directory, so that the block fails its checksum. In
+/// version 2 of the format, the first block starts right after the header of 88 bytes.
+fn damage_first_block(segments: &Path) -> PathBuf {
+    const FIRST_BLOCK: usize = 88;
+    let path = fs::read_dir(segments)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .unwrap();
+    let mut contents = fs::read(&path).unwrap();
+    contents[FIRST_BLOCK] ^= 1;
+    fs::write(&path, contents).unwrap();
+    path
+}

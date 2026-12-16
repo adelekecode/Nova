@@ -8,9 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+itoa.workspace = true
 nova-query.workspace = true
 nova-types.workspace = true
 thiserror.workspace = true
+ryu.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

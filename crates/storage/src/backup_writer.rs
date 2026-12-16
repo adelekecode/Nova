@@ -11,10 +11,10 @@ use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
-    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Segment, StorageError,
-    StoredDeletion, StoredDescription, StoredRule,
+    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, RollupProgress, Segment,
+    StorageError, StoredDeletion, StoredDescription, StoredRules,
     backup::{self, SEGMENTS_DIRECTORY},
-    copy_segment, deletions, descriptions,
+    copies, copy_segment, deletions, descriptions,
     files::{TEMPORARY_SUFFIX, sync_parent},
     manifest::{self, Manifest, RequiredFiles},
     rules, store, store_deletions, store_no_descriptions, store_rules,
@@ -45,6 +45,8 @@ pub struct BackupState {
     /// The files without which the database must not be opened, see
     /// [`SegmentStore::required_files`](crate::SegmentStore::required_files).
     pub required: RequiredFiles,
+    /// How far each rollup is, see [`SegmentStore::rollups`](crate::SegmentStore::rollups).
+    pub rollups: Vec<RollupProgress>,
 }
 
 /// A backup that is being written. Dropping it removes everything that was written.
@@ -141,8 +143,9 @@ impl BackupWriter {
     /// # Errors
     ///
     /// Returns an error if they can't be written.
-    pub fn add_rules(&mut self, rules: &[StoredRule]) -> Result<(), StorageError> {
+    pub fn add_rules(&mut self, rules: &StoredRules) -> Result<(), StorageError> {
         store_rules(&self.partial, rules)?;
+        without_second(&rules::rules_path(&self.partial))?;
         self.list(BackupFile::Rules)
     }
 
@@ -154,6 +157,7 @@ impl BackupWriter {
     /// Returns an error if they can't be written.
     pub fn add_deletions(&mut self, deletions: &[StoredDeletion]) -> Result<(), StorageError> {
         store_deletions(&self.partial, deletions)?;
+        without_second(&deletions::deletions_path(&self.partial))?;
         self.list(BackupFile::Deletions)
     }
 
@@ -200,6 +204,7 @@ impl BackupWriter {
             ));
         }
         if self.descriptions.take().is_some() {
+            without_second(&descriptions::descriptions_path(&self.partial))?;
             self.list(BackupFile::Descriptions)?;
         }
         if !backup::has_all(&self.files, state.required) {
@@ -212,8 +217,11 @@ impl BackupWriter {
             first_log: state.first_log,
             segments: state.segments,
             required: state.required,
+            rollups: state.rollups,
         };
-        manifest.store(&self.partial.join(SEGMENTS_DIRECTORY))?;
+        let segments = self.partial.join(SEGMENTS_DIRECTORY);
+        manifest.store(&segments)?;
+        without_second(&segments.join(manifest::FILE_NAME))?;
         self.list(BackupFile::Manifest)?;
         let backup = Backup {
             timestamp: state.timestamp,
@@ -258,7 +266,9 @@ impl Drop for BackupWriter {
 
 /// Returns an error unless this can be the name of a backup. It must not lead to another directory, or look like the
 /// name of something else here.
-fn check_name(name: &str) -> Result<(), StorageError> {
+/// Returns whether a backup can have a name. One that is incomplete has another kind of name.
+#[must_use]
+pub fn is_backup_name(name: &str) -> bool {
     let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
     let partial = PARTIAL_SUFFIX.as_bytes();
     // Some file systems don't distinguish upper and lower case.
@@ -266,7 +276,11 @@ fn check_name(name: &str) -> Result<(), StorageError> {
         .as_bytes()
         .last_chunk::<{ PARTIAL_SUFFIX.len() }>()
         .is_some_and(|end| end.eq_ignore_ascii_case(partial));
-    if name.is_empty() || !name.bytes().all(is_allowed) || name.starts_with('.') || is_partial {
+    !name.is_empty() && name.bytes().all(is_allowed) && !name.starts_with('.') && !is_partial
+}
+
+fn check_name(name: &str) -> Result<(), StorageError> {
+    if !is_backup_name(name) {
         return Err(StorageError::InvalidInput(
             "the name of a backup can have letters, digits, `-`, `_`, and `.`, but can't start with a dot or end \
              with `.partial`",
@@ -357,11 +371,24 @@ fn remove_partial(partial: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Returns whether a file has a name that Nova uses, or had before it was complete.
+/// Removes the second copy of a file. A backup has one, and a restored database writes the other one at its first
+/// start.
+fn without_second(path: &Path) -> Result<(), StorageError> {
+    let second = copies::second(path);
+    match fs::remove_file(&second) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(StorageError::io(&second, error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns whether a file has a name that Nova uses, or had before it was complete. A second copy counts.
 fn is_file_of(entry: &fs::DirEntry, is_ours: impl Fn(&str) -> bool) -> io::Result<bool> {
     let name = entry.file_name();
-    let is_ours = name
-        .to_str()
-        .is_some_and(|name| is_ours(name.strip_suffix(TEMPORARY_SUFFIX).unwrap_or(name)));
+    let is_ours = name.to_str().is_some_and(|name| {
+        let name = name.strip_suffix(TEMPORARY_SUFFIX).unwrap_or(name);
+        is_ours(name.strip_suffix(copies::SECOND_SUFFIX).unwrap_or(name))
+    });
     Ok(is_ours && entry.file_type()?.is_file())
 }

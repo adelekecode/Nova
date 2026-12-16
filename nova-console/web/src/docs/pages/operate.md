@@ -2,7 +2,7 @@ How to see whether a server is well, what happens when its disk is full, and wha
 
 @include docs/OPERATIONS.md#monitoring
 
-@include docs/OPERATIONS.md#repairing-a-damaged-log
+@include docs/OPERATIONS.md#a-damaged-log
 
 @include docs/OPERATIONS.md#repairing-damaged-segments
 

@@ -20,7 +20,7 @@ use crate::{
     Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
-        tests::{damage_block, hook, is_long, limits},
+        tests::{damage_block, hook, is_long, limits, write_both},
     },
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
@@ -30,7 +30,7 @@ use crate::{
 fn rules_of(default: Retention, rules: Vec<RetentionRule>) -> Result<Rules, EngineError> {
     let directory = tempdir().unwrap();
     let descriptions = Descriptions::load(directory.path(), 10, 10_000).unwrap();
-    Rules::new(default, rules, Arc::new(descriptions))
+    Rules::new(default, rules, Arc::default(), Arc::new(descriptions))
 }
 
 fn no_rules() -> Rules {
@@ -198,7 +198,7 @@ impl Setup {
     ) -> Engine {
         let options = EngineOptions {
             limits: limits(self.segment_points),
-            retention: self.retention.parse().unwrap(),
+            retention: Some(self.retention.parse().unwrap()),
             expiry_delay: self.delay,
             disk: LIMITS,
             ..EngineOptions::default()
@@ -249,7 +249,9 @@ pub fn let_it_run(engine: &Engine) {
     let signals = &engine.shared.signals;
     let before = signals.sweeps();
     wait_until("the background thread", || {
-        if engine.shared.rules.get().can_expire() || !engine.shared.deletions().is_empty() {
+        let rules = engine.shared.rules.get();
+        let has_rollups = !rules.rollups().is_empty();
+        if rules.can_expire() || has_rollups || !engine.shared.deletions().is_empty() {
             // The first one after this started in time, and has ended once there is another.
             signals.sweeps() >= before + 2
         } else {
@@ -398,7 +400,7 @@ fn removed_series_make_room_for_new_ones() {
     limits.series.series = 5;
     let options = EngineOptions {
         limits,
-        retention: "1d".parse().unwrap(),
+        retention: Some("1d".parse().unwrap()),
         expiry_delay: Duration::ZERO,
         ..EngineOptions::default()
     };
@@ -649,7 +651,7 @@ fn rules_survive_a_restart() {
     let path = directory.path().join("RULES");
     let mut bytes = fs::read(&path).unwrap();
     bytes[20] ^= 1;
-    fs::write(&path, bytes).unwrap();
+    write_both(&path, &bytes);
     let error = Engine::open(directory.path()).err().unwrap();
     assert_eq!(error.code(), "CORRUPT");
 }
@@ -914,8 +916,9 @@ fn a_failure_does_not_keep_other_segments_from_being_cleaned() {
     let old = START - 3 * DAY;
     write(&engine, "a", [old, old + 1, START, START + 1]);
     write(&engine, "b", [old, old + 1, old + 2, START]);
-    wait_until("a segment to be cleaned", || {
-        engine.metrics().expired_points.get() > 0
+    // The second segment waits for a sweep after the failure, which takes longer on a busy machine.
+    wait_until("both segments to be cleaned", || {
+        engine.metrics().expired_points.get() >= 3
     });
     let_it_run(&engine);
     assert_eq!(engine.metrics().expired_points.get(), 3);

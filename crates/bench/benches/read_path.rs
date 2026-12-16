@@ -142,7 +142,7 @@ fn stages(criterion: &mut Criterion) {
 fn database(directory: &Path, series: i64, points: i64, shape: Shape) -> Engine {
     let total = usize::try_from(series * points).unwrap();
     let options = EngineOptions {
-        durability: Durability::Unsafe,
+        durability: Durability::Fast,
         limits: EngineLimits {
             memory: MemoryLimits {
                 segment_points: total,

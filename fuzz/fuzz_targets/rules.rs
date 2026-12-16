@@ -6,12 +6,14 @@ use std::str;
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
-use nova_storage::{StoredRule, load_rules, store_rules};
+use nova_storage::{
+    RollupFunctions, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
+};
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
     let kind = input.byte();
-    let version = u32::from(input.byte() % 8 == 7) + 1;
+    let version = [1, 1, 1, 2, 2, 2, 2, 3][usize::from(input.byte() % 8)];
 
     // Three in four files have correct checksums.
     let file = if kind % 4 == 3 {
@@ -38,23 +40,103 @@ fuzz_target!(|input: &[u8]| {
     assert_eq!(contents(&path), file);
 });
 
-/// Reads the file as RFC 0008 describes it, or returns `None` if any part of it is wrong.
-fn read(file: &[u8]) -> Option<Vec<StoredRule>> {
-    let body = file.strip_prefix(&layout::header(*b"NVRL", 1)[..])?;
+/// Reads the file as RFCs 0008 and 0019 describe it, or returns `None` if any part of it is wrong.
+fn read(file: &[u8]) -> Option<StoredRules> {
+    let header = |version| layout::header(*b"NVRL", version);
+    let has_kinds = file.starts_with(&header(2));
+    let body = file.strip_prefix(&header(if has_kinds { 2 } else { 1 })[..])?;
     let (mut body, checksum) = body.split_last_chunk()?;
     if u32::from_le_bytes(*checksum) != crc32fast::hash(body) {
         return None;
     }
-    let mut rules = Vec::new();
+    let mut rules = StoredRules::default();
+    if has_kinds {
+        let (next, rest) = body.split_first_chunk()?;
+        rules.next_rollup = u64::from_le_bytes(*next);
+        body = rest;
+    }
     while !body.is_empty() {
+        if has_kinds {
+            let (&kind, rest) = body.split_first()?;
+            body = rest;
+            // First the limits, then the rollups, then the default limit.
+            match kind {
+                1 if rules.rollups.is_empty() => (),
+                2 => {
+                    let (rollup, rest) = read_rollup(body)?;
+                    rules.rollups.push(rollup);
+                    body = rest;
+                    continue;
+                }
+                3 => {
+                    rules.default_ms = Some(u64::from_le_bytes(body.try_into().ok()?));
+                    break;
+                }
+                _ => return None,
+            }
+        }
         let (retention, rest) = body.split_first_chunk()?;
         let (len, rest) = rest.split_first_chunk()?;
         let (selector, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
-        rules.push(StoredRule {
+        rules.limits.push(StoredRule {
             selector: str::from_utf8(selector).ok()?.to_owned(),
             retention_ms: u64::from_le_bytes(*retention),
         });
         body = rest;
     }
-    Some(rules)
+    // Each number is higher than the one before, and the next one is higher than all. Without rollups, it is zero.
+    let mut least = 0;
+    for rollup in &rules.rollups {
+        if rollup.number < least {
+            return None;
+        }
+        least = rollup.number.checked_add(1)?;
+    }
+    let is_next_right = if rules.rollups.is_empty() {
+        rules.next_rollup == 0
+    } else {
+        rules.next_rollup >= least
+    };
+    // Only what needs this version is stored in it.
+    let is_needed = !rules.rollups.is_empty() || rules.default_ms.is_some();
+    (is_next_right && is_needed == has_kinds).then_some(rules)
+}
+
+/// Reads a rollup after its kind, and returns the rest too.
+fn read_rollup(entry: &[u8]) -> Option<(StoredRollup, &[u8])> {
+    let (number, entry) = entry.split_first_chunk()?;
+    let (&removed, entry) = entry.split_first()?;
+    let (width, entry) = entry.split_first_chunk()?;
+    let (retention, entry) = entry.split_first_chunk()?;
+    let (created, entry) = entry.split_first_chunk()?;
+    let (bits, entry) = entry.split_first_chunk()?;
+    let entry = entry.strip_prefix(&[0])?;
+    let (selector, entry) = read_text(entry)?;
+    let (name, entry) = read_text(entry)?;
+    let bits = u32::from_le_bytes(*bits);
+    let known = [
+        (1, RollupFunctions::MIN),
+        (2, RollupFunctions::MAX),
+        (4, RollupFunctions::SUM),
+        (8, RollupFunctions::COUNT),
+    ];
+    let functions = known.into_iter().filter(|(bit, _)| bits & bit != 0);
+    let rollup = StoredRollup {
+        number: u64::from_le_bytes(*number),
+        is_removed: removed == 1,
+        width_ms: u64::from_le_bytes(*width),
+        retention_ms: u64::from_le_bytes(*retention),
+        created: i64::from_le_bytes(*created),
+        functions: functions.fold(RollupFunctions::default(), |all, (_, one)| all.with(one)),
+        selector,
+        name,
+    };
+    let is_right = removed <= 1 && rollup.width_ms > 0 && (1..16).contains(&bits);
+    is_right.then_some((rollup, entry))
+}
+
+fn read_text(bytes: &[u8]) -> Option<(String, &[u8])> {
+    let (len, bytes) = bytes.split_first_chunk()?;
+    let (text, rest) = bytes.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    Some((str::from_utf8(text).ok()?.to_owned(), rest))
 }

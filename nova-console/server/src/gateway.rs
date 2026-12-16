@@ -82,7 +82,7 @@ pub async fn write(
     Body(body): Body<Value>,
 ) -> ApiResult<Json<Value>> {
     let instance = key.instance(&app, key.can_write, |instance| &instance.writes)?;
-    let points = command::read_points(body)?;
+    let points = command::read_points(body, instance.limits)?;
     let written = command::write(&instance, points).await?;
     Ok(Json(json!({ "written": written })))
 }

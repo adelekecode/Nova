@@ -6,10 +6,17 @@ use std::{
     iter,
 };
 
-use nova_protocol::{parse_list, parse_result, parse_retention_list, parse_top_answer, write_name};
+use nova_protocol::{
+    parse_backup_status, parse_list, parse_result, parse_retention_list, parse_top_answer,
+    write_name,
+};
+use nova_query::Incomplete;
 use nova_types::Point;
 
-use crate::data::{Answer, TOP_NUMBERS};
+use crate::{
+    data::{Answer, TOP_NUMBERS, backup_fields},
+    times::format_time,
+};
 
 /// How answers are shown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,17 +46,55 @@ pub fn print_response(response: &str, output: OutputMode) {
     match output.format {
         Format::Table | Format::Raw => println!("{}", format_response(response, output)),
         Format::Json => {
-            let json = Answer::parse(response).to_json();
-            println!("{}", printable(&json, output));
+            let answer = Answer::parse(response);
+            println!("{}", printable(&answer.to_json(), output));
+            warn_if_incomplete(&answer);
         }
         Format::Csv => {
-            if let Some(csv) = Answer::parse(&printable(response, output)).to_csv() {
+            let shown = printable(response, output);
+            let answer = Answer::parse(&shown);
+            if let Some(csv) = answer.to_csv() {
                 println!("{csv}");
+                warn_if_incomplete(&answer);
             } else {
                 eprintln!("{}", without_controls(response));
             }
         }
     }
+}
+
+/// Says on the error output that data lacks points, so that the data itself keeps its form.
+fn warn_if_incomplete(answer: &Answer<'_>) {
+    if let Answer::Series(answer) = answer
+        && answer.is_incomplete()
+    {
+        eprintln!(
+            "{}",
+            without_controls(&describe_incomplete(&answer.incomplete))
+        );
+    }
+}
+
+/// Says which points the answer lacks because they can't be read.
+pub fn describe_incomplete(incomplete: &[Incomplete]) -> String {
+    let mut text = "Incomplete: points can't be read".to_owned();
+    for (index, missing) in incomplete.iter().take(3).enumerate() {
+        let separator = if index == 0 { " in" } else { "," };
+        let _ = write!(
+            text,
+            "{separator} {} from {} to {}",
+            missing.series,
+            missing.range.start(),
+            missing.range.end()
+        );
+        if let Some(points) = missing.points {
+            let _ = write!(text, " ({points} points)");
+        }
+    }
+    if incomplete.len() > 3 {
+        let _ = write!(text, ", and {} more", incomplete.len() - 3);
+    }
+    text
 }
 
 /// Prints a note for a person, after an answer.
@@ -144,7 +189,20 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
     {
         return format_info(rest, output.color);
     }
+    if let Some(fields) = backup_fields(response).or_else(|| parse_backup_status(response)) {
+        return format_rows(&fields.into_iter().map(readable).collect::<Vec<_>>());
+    }
     response.to_owned()
+}
+
+/// Shows the times in the answer to `BACKUP STATUS` as people write them.
+fn readable<'a>((name, value): (&'a str, &'a str)) -> (&'a str, Cow<'a, str>) {
+    let time =
+        matches!(name, "running_since" | "last_ended" | "newest_time").then(|| value.parse());
+    match time {
+        Some(Ok(millis)) => (name, Cow::Owned(format_time(millis))),
+        _ => (name, Cow::Borrowed(value)),
+    }
 }
 
 fn format_points(rest: &str, color: bool) -> String {
@@ -172,9 +230,10 @@ fn format_points(rest: &str, color: bool) -> String {
 
 /// Formats the result of a query, or returns `None` if it is malformed.
 fn format_series(response: &str, color: bool) -> Option<String> {
-    let series = parse_result(response).ok()?;
+    let answer = parse_result(response).ok()?;
+    let series = &answer.series;
     let mut output = String::new();
-    for result in &series {
+    for result in series {
         let _ = writeln!(output, "{}", colorize(color, "36", &result.key.to_string()));
         // Without a string for each point.
         let width = result
@@ -193,6 +252,14 @@ fn format_series(response: &str, color: bool) -> Option<String> {
     let points: usize = series.iter().map(|result| result.points.len()).sum();
     let total = format!("({} series, {points} points)", series.len());
     output.push_str(&colorize(color, "90", &total));
+    if answer.is_incomplete() {
+        output.push('\n');
+        output.push_str(&colorize(
+            color,
+            "33",
+            &describe_incomplete(&answer.incomplete),
+        ));
+    }
     Some(output)
 }
 
@@ -282,7 +349,9 @@ fn format_rows(rows: &[(impl AsRef<str>, impl Display)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, OutputMode, format_response, printable};
+    use nova_query::{Incomplete, TimeRange};
+
+    use super::{Format, OutputMode, describe_incomplete, format_response, printable};
 
     fn plain_output() -> OutputMode {
         OutputMode::default()
@@ -307,6 +376,7 @@ mod tests {
                 format!("LIST 1 MORE {hostile}"),
                 format!("TOP 1 {hostile} 1"),
                 format!("MEMORY series={hostile}"),
+                format!("BACKUPS last=a message={hostile}"),
                 format!("INFO version={hostile} {hostile}=1"),
                 format!("EXPLAIN metric={hostile}"),
             ] {
@@ -321,6 +391,24 @@ mod tests {
             );
         }
         assert_eq!(printable(hostile, plain_output()), hostile);
+    }
+
+    #[test]
+    fn shows_backups_with_readable_times() {
+        for (response, expected) in [
+            (
+                "BACKUP nightly 5 60 0 0",
+                "name               nightly\npoints             5\nbytes              60\n\
+                 damaged_blocks     0\nunusable_segments  0",
+            ),
+            (
+                "BACKUPS running=none last=a last_ended=1765678500000 message=no disk  here",
+                "running     none\nlast        a\nlast_ended  2025-12-14 02:15:00 UTC\nmessage     no disk  here",
+            ),
+            ("BACKUP nightly", "BACKUP nightly"),
+        ] {
+            assert_eq!(format_response(response, plain_output()), expected);
+        }
     }
 
     #[test]
@@ -406,6 +494,26 @@ mod tests {
             "(0 series, 0 points)"
         );
         assert_eq!(format_response("SERIES 1", plain_output()), "SERIES 1");
+    }
+
+    #[test]
+    fn says_which_points_an_answer_lacks() {
+        let response = "SERIES 1 cpu 1 100 2.5 INCOMPLETE 2 cpu 1 9 3 mem 5 5 -";
+        assert_eq!(
+            format_response(response, plain_output()),
+            "cpu\ntimestamp  value\n100        2.5\n\n(1 series, 1 points)\n\
+             Incomplete: points can't be read in cpu from 1 to 9 (3 points), mem from 5 to 5"
+        );
+        let missing = |end| Incomplete {
+            series: "cpu".parse().unwrap(),
+            range: TimeRange::new(0, end).unwrap(),
+            points: None,
+        };
+        let many: Vec<_> = (0..5).map(missing).collect();
+        assert_eq!(
+            describe_incomplete(&many),
+            "Incomplete: points can't be read in cpu from 0 to 0, cpu from 0 to 1, cpu from 0 to 2, and 2 more"
+        );
     }
 
     #[test]

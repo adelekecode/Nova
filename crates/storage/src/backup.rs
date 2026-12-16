@@ -106,6 +106,9 @@ pub struct Backup {
 }
 
 impl Backup {
+    /// The name of the file. Only backups have it.
+    pub const FILE_NAME: &str = FILE_NAME;
+
     /// Reads `BACKUP` in a directory.
     ///
     /// # Errors

@@ -15,6 +15,7 @@ mod plan;
 mod points;
 mod query;
 mod source;
+mod summarize;
 
 pub use budget::{Cancellation, Clock, Incomplete, Limits, SystemClock};
 pub use error::{QueryError, SourceError};
@@ -23,3 +24,4 @@ pub use explain::Explain;
 pub use points::SeriesPoints;
 pub use query::{Aggregation, Function, Operation, Query, Selection, TimeRange};
 pub use source::{ChunkInfo, Columns, Source, Statistics};
+pub use summarize::{PeriodSummary, SeriesSummaries, Summaries};

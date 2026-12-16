@@ -1,6 +1,6 @@
 import { deepStrictEqual, ok, rejects, strictEqual, throws } from "node:assert";
 import { test } from "node:test";
-import { readList, readQuery, readRetention, splitWords } from "../src/answers.ts";
+import { readBackup, readBackupStatus, readList, readQuery, readRetention, readRollups, splitWords } from "../src/answers.ts";
 import { type Duration, exists, Nova, NotConnected, not, ServerError, UnexpectedAnswer } from "../src/index.ts";
 import { FakeServer } from "./fake.ts";
 import { NASTY } from "./nasty.ts";
@@ -109,6 +109,28 @@ test("lines go to the server as they are", async () => {
   strictEqual(server.commands.length, sent);
 });
 
+test("rollups and backups are commands of their own", async () => {
+  const { server, nova } = start(() => "OK");
+  await nova.setRollup('cpu{a="b c"}', "1m", { functions: ["MAX", "COUNT"], keep: "1y", name: "cpu:1m" });
+  deepStrictEqual(server.commands.at(-1), ["ROLLUP", "SET", 'cpu{a="b c"}', "EVERY", "1m", "OF", "MAX,COUNT", "KEEP", "1y", "AS", "cpu:1m"]);
+  await nova.setRollup("cpu", "1h");
+  deepStrictEqual(server.commands.at(-1), ["ROLLUP", "SET", "cpu", "EVERY", "1h"]);
+  await nova.removeRollup("cpu:1h");
+  deepStrictEqual(server.commands.at(-1), ["ROLLUP", "REMOVE", "cpu:1h"]);
+  server.answer = () => "ROLLUPS 1 cpu:1m cpu 1m MAX 1y 60000 - 2";
+  deepStrictEqual(await nova.rollups(), [
+    { name: "cpu:1m", selector: "cpu", width: "1m", functions: ["MAX"], limit: "1y", complete: 60000, waitingSegments: 2 },
+  ]);
+  server.answer = () => "BACKUP nightly 10 2048 0 0";
+  deepStrictEqual(await nova.backup("nightly"), { name: "nightly", points: 10, bytes: 2048, damagedBlocks: 0, unusableSegments: 0 });
+  deepStrictEqual(server.commands.at(-1), ["BACKUP", "START", "nightly"]);
+  server.answer = () => "BACKUPS running=none";
+  deepStrictEqual(await nova.backupStatus(), { running: "none" });
+  server.answer = () => "PONG";
+  await rejects(nova.setRollup("cpu", "1m"), UnexpectedAnswer);
+  await rejects(nova.setRollup("cpu\n", "1m"), RangeError);
+});
+
 test("lists are read to their end", async () => {
   const answers = ['LIST 2 MORE a "b c"', "LIST 1 MORE d", "LIST 0 END"];
   const { server, nova } = start(() => answers.shift()!);
@@ -197,6 +219,34 @@ test("other answers", () => {
   deepStrictEqual(readRetention('RETENTION 30d 2 cpu 1d cpu{env="a b",!host} 12h'), {
     default: "30d", rules: [{ selector: "cpu", limit: "1d" }, { selector: 'cpu{env="a b",!host}', limit: "12h" }],
   });
+  deepStrictEqual(readRollups("ROLLUPS 0"), []);
+  deepStrictEqual(readRollups('ROLLUPS 2 cpu:1m cpu{env="a b"} 1m MIN,MAX 1y 1765800000000 - 0 mem:1h mem 1h COUNT forever - 5 3'), [
+    { name: "cpu:1m", selector: 'cpu{env="a b"}', width: "1m", functions: ["MIN", "MAX"], limit: "1y", complete: 1765800000000, waitingSegments: 0 },
+    { name: "mem:1h", selector: "mem", width: "1h", functions: ["COUNT"], limit: "forever", frozen: 5, waitingSegments: 3 },
+  ]);
+  // Later versions can say more.
+  strictEqual(readRollups("ROLLUPS 1 a:1s a 1s SUM 1d - - 0 more")[0]!.name, "a:1s");
+  strictEqual(readBackup("BACKUP first 10 2048 1 0 more").damagedBlocks, 1);
+  deepStrictEqual(readBackupStatus("BACKUPS running=none last_result=IO message=no room: 0 bytes free"), {
+    running: "none", last_result: "IO", message: "no room: 0 bytes free",
+  });
+});
+
+test("answers say which points they lack", () => {
+  deepStrictEqual(readQuery("SERIES 0").incomplete, []);
+  const answer = readQuery('SERIES 1 cpu 1 5 1.5 INCOMPLETE 2 cpu 1 9 3 mem{a="b c"} -9223372036854775808 9223372036854775807 -');
+  deepStrictEqual(answer, [{ metric: "cpu", labels: {}, points: [{ timestamp: 5, value: 1.5 }] }]);
+  deepStrictEqual(answer.incomplete, [
+    { metric: "cpu", labels: {}, start: 1, end: 9, points: 3 },
+    { metric: "mem", labels: { a: "b c" }, start: -8.64e15, end: 8.64e15, points: null },
+  ]);
+  const missing = Array.from({ length: 101 }, () => "cpu 1 2 -").join(" ");
+  for (const text of [
+    "SERIES 0 INCOMPLETE", "SERIES 0 INCOMPLETE 0", `SERIES 0 INCOMPLETE 101 ${missing}`, "SERIES 0 INCOMPLETE 1 cpu 1 2",
+    "SERIES 0 INCOMPLETE 1 cpu 2 1 -", "SERIES 0 INCOMPLETE 1 cpu 1 2 x", "SERIES 0 INCOMPLETE 1 cpu 1 2 - x", "SERIES 0 WARNING 1 cpu 1 2 -",
+  ]) {
+    throws(() => readQuery(text), UnexpectedAnswer, text);
+  }
 });
 
 test("nothing else is accepted", () => {
@@ -207,6 +257,12 @@ test("nothing else is accepted", () => {
   for (const text of series) throws(() => readQuery(text), UnexpectedAnswer, text);
   for (const text of ["", "LIST", "LIST 0", "LIST 1 END", "LIST 0 END a", 'LIST 1 END "a', "LIST 0 end"]) throws(() => readList(text), UnexpectedAnswer, text);
   for (const text of ["", "RETENTION", "RETENTION 1d", "RETENTION 1d 1 cpu", "RETENTION 1d 0 cpu 1d"]) throws(() => readRetention(text), UnexpectedAnswer, text);
+  const rollups = [
+    "", "ROLLUPS", "ROLLUPS 1", "ROLLUPS 0 a", "ROLLUPS 1 a:1s a 1s SUM 1d - - x", "ROLLUPS 2 a:1s a 1s SUM 1d - - 0", "ROLLUPS 1 a:1s a 1s SUM 1d x - 0",
+  ];
+  for (const text of rollups) throws(() => readRollups(text), UnexpectedAnswer, text);
+  for (const text of ["", "BACKUP", "BACKUP a 1 2 3", "BACKUP a 1 2 x 0", "OK"]) throws(() => readBackup(text), UnexpectedAnswer, text);
+  for (const text of ["", "BACKUP running=none", "BACKUPS running"]) throws(() => readBackupStatus(text), UnexpectedAnswer, text);
 });
 
 test("addresses", () => {

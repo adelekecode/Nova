@@ -3,6 +3,7 @@
 
     python3 benchmarks/comparison/servers.py start redis after --data /mnt/nvme/bench --cpus 0-7 --memory-gb 32
     python3 benchmarks/comparison/servers.py usage redis
+    python3 benchmarks/comparison/servers.py settle redis
     python3 benchmarks/comparison/servers.py restart redis [--kill]
     python3 benchmarks/comparison/servers.py stop redis [--delete-data]
 
@@ -138,13 +139,22 @@ def data_directory(found, name):
     return next(mount["Source"] for mount in found["Mounts"] if mount["Destination"] == DATABASES[name]["data"])
 
 
+def control_group(found):
+    """The directory of the container's control group, in which the kernel counts what it uses."""
+    group = pathlib.Path(f"/proc/{found['State']['Pid']}/cgroup").read_text().strip().partition("::")[2]
+    return pathlib.Path("/sys/fs/cgroup") / group.lstrip("/")
+
+
+def processor_seconds(group):
+    processor = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+    return int(processor["usage_usec"]) / 1e6
+
+
 def usage(options):
     """Memory and processor time from the kernel, and the size on disk."""
     found = json.loads(docker("inspect", container(options.database)))[0]
-    group = pathlib.Path(f"/proc/{found['State']['Pid']}/cgroup").read_text().strip().partition("::")[2]
-    group = pathlib.Path("/sys/fs/cgroup") / group.lstrip("/")
+    group = control_group(found)
     memory = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
-    processor = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
     data = data_directory(found, options.database)
     # Files can belong to other users, so this needs root if they aren't readable.
     command = ["du", "--summarize", "--block-size=1", data]
@@ -153,10 +163,50 @@ def usage(options):
         # `anon` is what the program asked for. `file` is the cache of the system, which can take it back at any time.
         "memory_bytes": int(memory["anon"]),
         "cached_bytes": int(memory["file"]),
-        "processor_seconds": int(processor["usage_usec"]) / 1e6,
+        "processor_seconds": processor_seconds(group),
         "disk_bytes": int(size.stdout.split()[0]) if size.returncode == 0 else None,
     }
     print(json.dumps(result))
+
+
+def metrics(url):
+    """The values of a page for Prometheus, by name, without labels."""
+    with urllib.request.urlopen(url, timeout=5) as answer:
+        lines = answer.read().decode().splitlines()
+    values = (line.split() for line in lines if line and not line.startswith("#"))
+    return {parts[0]: float(parts[1]) for parts in values if len(parts) >= 2 and "{" not in parts[0]}
+
+
+def settle(options):
+    """Waits until the database has done what it does by itself after writes, so that reads measure only themselves.
+
+    Some databases move points from memory to disk, merge files, or write their log again in the background. This waits
+    until a metric that `settled` in databases.toml names is 0, if there is one, and until the container has used less
+    than 5% of a core for 3 seconds in a row. It says how long that took, and the metrics that `settled` lists.
+    """
+    name = options.database
+    group = control_group(json.loads(docker("inspect", container(name)))[0])
+    wanted = DATABASES[name].get("settled", {})
+    started = time.monotonic()
+    found, quiet = {}, 0
+    previous = processor_seconds(group)
+    while quiet < 3:
+        if time.monotonic() - started > PATIENCE:
+            sys.exit(f"{name} is still busy after {PATIENCE} seconds: {found}")
+        time.sleep(1)
+        used = processor_seconds(group) - previous
+        previous += used
+        if "url" in wanted:
+            try:
+                found = metrics(wanted["url"])
+            except (OSError, urllib.error.URLError) as error:
+                sys.exit(f"{wanted['url']} doesn't answer: {error}")
+            if wanted["zero"] not in found:
+                sys.exit(f"{wanted['url']} has no {wanted['zero']}")
+        is_done = found.get(wanted.get("zero"), 0) == 0
+        quiet = quiet + 1 if is_done and used < 0.05 else 0
+    shown = {metric: found.get(metric) for metric in (wanted.get("zero"), *wanted.get("shown", [])) if metric}
+    print(json.dumps({"settled_seconds": round(time.monotonic() - started, 3), "metrics": shown}))
 
 
 def stop(options):
@@ -175,7 +225,7 @@ def stop(options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(required=True)
-    for action in (start, restart, usage, stop):
+    for action in (start, restart, usage, settle, stop):
         command = actions.add_parser(action.__name__, help=action.__doc__)
         command.set_defaults(run=action)
         command.add_argument("database", choices=DATABASES)

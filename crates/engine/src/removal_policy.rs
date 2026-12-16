@@ -40,6 +40,8 @@ pub struct Plan {
     cutoffs: Option<Cutoffs>,
     deletions: Arc<Deletions>,
     now: i64,
+    /// Segments that nothing can be done to now, because a rollup is being calculated from them.
+    busy: HashSet<PathBuf>,
     /// Kept from one step to the next, since looking at every series of a segment takes time.
     shares: HashMap<PathBuf, Share>,
 }
@@ -50,18 +52,28 @@ impl Plan {
             cutoffs,
             deletions,
             now,
+            busy: HashSet::new(),
             shares: HashMap::new(),
         }
+    }
+
+    /// Must be called before each decision.
+    pub fn set_busy(&mut self, busy: HashSet<PathBuf>) {
+        self.busy = busy;
+    }
+
+    fn is_busy(&self, segment: &Segment) -> bool {
+        self.busy.contains(segment.path())
     }
 
     pub const fn cutoffs(&self) -> Option<&Cutoffs> {
         self.cutoffs.as_ref()
     }
 
-    /// Returns the first timestamp of a series to keep.
-    fn cutoff_of(&self, key: &SeriesKey) -> i64 {
+    /// Returns the first timestamp of a series to keep in a segment.
+    fn cutoff_of(&self, key: &SeriesKey, segment: &Segment) -> i64 {
         let cutoffs = self.cutoffs.as_ref();
-        cutoffs.map_or(i64::MIN, |cutoffs| cutoffs.of(key))
+        cutoffs.map_or(i64::MIN, |cutoffs| cutoffs.of_in(key, segment))
     }
 
     /// Returns a timestamp from which no point of any series has expired.
@@ -88,7 +100,8 @@ impl Plan {
         let mut kept = Vec::new();
         for (position, segment) in segments.iter().enumerate() {
             let holds_back = |older: &&Arc<Segment>| self.holds_back(older, segment);
-            if self.share(segment).is_whole() && !kept.iter().any(holds_back) {
+            let can_go = self.share(segment).is_whole() && !self.is_busy(segment);
+            if can_go && !kept.iter().any(holds_back) {
                 whole.push(position);
             } else {
                 kept.push(segment);
@@ -118,7 +131,7 @@ impl Plan {
                 || (share.deleted_bytes > 0
                     && share.deleted_bytes >= share.expired_bytes + share.kept_bytes)
                 || (are_many && !share.deletions.is_empty());
-            is_worthwhile && !blocked.contains(segment.path())
+            is_worthwhile && !blocked.contains(segment.path()) && !self.is_busy(segment)
         })
     }
 
@@ -132,6 +145,7 @@ impl Plan {
         };
         let deletions = self.deletions.iter().filter(|deletion| {
             !deletion.concerns_logs_from(first_log)
+                && deletion.waiting_values().next().is_none()
                 && segments.iter().all(|segment| is_gone(segment, deletion))
         });
         deletions.map(|deletion| deletion.id()).collect()
@@ -158,9 +172,10 @@ impl Plan {
                 }
             }
             let mut members = group.iter().map(|&member| &segments[member]);
-            let is_possible = members
-                .clone()
-                .all(|member| self.share(member).is_whole() || !blocked.contains(member.path()));
+            let is_possible = members.clone().all(|member| {
+                let can_write = || !blocked.contains(member.path());
+                !self.is_busy(member) && (self.share(member).is_whole() || can_write())
+            });
             let total = members.try_fold(Share::default(), |total, member| {
                 Some(total.plus(&self.share(member)))
             })?;
@@ -187,7 +202,7 @@ impl Plan {
             return share;
         }
         for series in segment.series() {
-            let cutoff = self.cutoff_of(series.key());
+            let cutoff = self.cutoff_of(series.key(), segment);
             let overdue = cutoff.saturating_sub(MAX_OVERDUE_MS);
             let hidden = if is_deleted_from {
                 self.measure_deletions(segment, &series, &mut share)
@@ -246,7 +261,7 @@ impl Plan {
             return false;
         }
         newer.series().any(|series: SegmentSeries| {
-            let last_expired = self.cutoff_of(series.key()).saturating_sub(1);
+            let last_expired = self.cutoff_of(series.key(), newer).saturating_sub(1);
             let expired = series.blocks(i64::MIN, last_expired);
             let (Some(first), Some(last)) = (expired.clone().next(), expired.last()) else {
                 return false;

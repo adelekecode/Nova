@@ -2,17 +2,77 @@
 
 use std::fs;
 
-use nova_storage::{StoredRule, load_rules, store_rules};
+use nova_storage::{
+    RollupFunctions, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
+};
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::tempdir;
 
-fn rules() -> impl Strategy<Value = Vec<StoredRule>> {
-    let selector = vec(any::<char>(), 0..40).prop_map(String::from_iter);
-    let rule = (selector, any::<u64>()).prop_map(|(selector, retention_ms)| StoredRule {
+fn text() -> impl Strategy<Value = String> {
+    vec(any::<char>(), 0..40).prop_map(String::from_iter)
+}
+
+fn rollup() -> impl Strategy<Value = StoredRollup> {
+    let functions = [
+        RollupFunctions::MIN,
+        RollupFunctions::MAX,
+        RollupFunctions::SUM,
+        RollupFunctions::COUNT,
+    ];
+    let functions = prop::sample::subsequence(functions.to_vec(), 1..=4).prop_map(|functions| {
+        let none = RollupFunctions::default();
+        functions.into_iter().fold(none, RollupFunctions::with)
+    });
+    (
+        text(),
+        text(),
+        functions,
+        1..=u64::MAX,
+        any::<(u64, i64, bool)>(),
+    )
+        .prop_map(
+            |(selector, name, functions, width_ms, (retention_ms, created, is_removed))| {
+                StoredRollup {
+                    number: 0,
+                    is_removed,
+                    width_ms,
+                    retention_ms,
+                    created,
+                    functions,
+                    selector,
+                    name,
+                }
+            },
+        )
+}
+
+/// Rollups with numbers in order, and the next number.
+fn rollups() -> impl Strategy<Value = (Vec<StoredRollup>, u64)> {
+    vec((1_u64..1 << 60, rollup()), 0..4).prop_map(|rollups| {
+        let mut next = 0;
+        let rollups = rollups.into_iter().map(|(distance, rollup)| {
+            let number = next + distance - 1;
+            next += distance;
+            StoredRollup { number, ..rollup }
+        });
+        (rollups.collect(), next)
+    })
+}
+
+fn rules() -> impl Strategy<Value = StoredRules> {
+    let rule = (text(), any::<u64>()).prop_map(|(selector, retention_ms)| StoredRule {
         selector,
         retention_ms,
     });
-    vec(rule, 0..8)
+    let default = proptest::option::of(any::<u64>());
+    (vec(rule, 0..8), rollups(), default).prop_map(
+        |(limits, (rollups, next_rollup), default_ms)| StoredRules {
+            limits,
+            rollups,
+            next_rollup,
+            default_ms,
+        },
+    )
 }
 
 proptest! {
@@ -39,8 +99,10 @@ proptest! {
             *byte ^= mask;
         }
         prop_assume!(damaged != intact);
+        // The same damage in both copies.
         for contents in [damaged, intact[..cut.index(intact.len())].to_vec()] {
             fs::write(&path, &contents).unwrap();
+            fs::write(directory.path().join("RULES.2"), &contents).unwrap();
             prop_assert!(load_rules(directory.path()).is_err());
             prop_assert_eq!(fs::read(&path).unwrap(), contents);
         }

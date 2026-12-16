@@ -6,27 +6,29 @@ use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    EngineOptions, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options, did_you_mean,
-    load_config, load_config_with, settings,
+    EngineOptions, IncompleteAnswers, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options,
+    did_you_mean, load_config, load_config_with, settings,
 };
 
 type Change = fn(&mut ServerConfig);
 
 /// Every setting, with two values and what the second one does. **Existing files, environments, and options
-/// depend on all of this**, so only add to it.
+/// depend on all of this**, so only add to it. A setting that no longer has an effect moves to `RETIRED`, so that
+/// files and environments with it still work.
 #[rustfmt::skip]
 const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
+    ("backup_dir", "/a", "/b", |config| config.backup_dir = Some("/b".into())),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
     ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
     ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
     ("password_file", "/a", "/b", |config| config.password_file = Some("/b".into())),
     ("allow_without_password", "false", "true", |config| config.allow_without_password = true),
     ("no_banner", "false", "true", |config| config.no_banner = true),
-    ("durability", "always", "unsafe", |config| config.engine.durability = Durability::Unsafe),
+    ("durability", "always", "fast", |config| config.engine.durability = Durability::Fast),
     ("max_unsynced_ms", "1", "2", |config| config.engine.max_unsynced = millis(2)),
-    ("retention", "1d", "2s", |config| config.engine.retention = Retention::from_millis(2_000)),
+    ("retention", "1d", "2s", |config| config.engine.retention = Some(Retention::from_millis(2_000))),
     ("expiry_delay_ms", "1", "2", |config| config.engine.expiry_delay = millis(2)),
     ("warn_free_disk_bytes", "1", "2", |config| config.engine.disk.warn_free_bytes = Some(2)),
     ("min_free_disk_bytes", "1", "2", |config| config.engine.disk.min_free_bytes = Some(2)),
@@ -36,7 +38,6 @@ const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("max_series", "1", "2", |config| config.engine.limits.series.series = 2),
     ("max_series_per_metric", "1", "2", |config| config.engine.limits.series.series_per_metric = 2),
     ("max_values_per_label", "1", "2", |config| config.engine.limits.series.values_per_label = 2),
-    ("max_new_series_per_second", "1", "2", |config| config.limits.max_new_series_per_second = 2),
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
@@ -113,6 +114,7 @@ fn defaults_stay_the_same() {
     let defaults = ServerConfig {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
+        backup_dir: None,
         status_listen: None,
         http_listen: None,
         http_max_body_bytes: 4_194_304,
@@ -127,12 +129,11 @@ fn defaults_stay_the_same() {
         status_allow_without_password: false,
         no_banner: false,
         limits: ServerLimits {
-            max_connections: 1_024,
+            max_connections: 10_000,
             max_request_bytes: 262_144,
             client_idle_timeout: millis(60_000),
             shutdown_grace: millis(5_000),
             max_concurrent_queries: None,
-            max_new_series_per_second: 1_000,
             query: Limits {
                 max_series: 10_000,
                 max_points_scanned: 50_000_000,
@@ -140,6 +141,7 @@ fn defaults_stay_the_same() {
                 max_memory_bytes: 268_435_456,
                 timeout: millis(30_000),
             },
+            incomplete_answers: IncompleteAnswers::Answer,
             max_waiting_bytes: 134_217_728,
         },
         engine: EngineOptions {
@@ -155,9 +157,9 @@ fn defaults_stay_the_same() {
                     segment_bytes: 67_108_864,
                 },
             },
-            durability: Durability::Group,
+            durability: Durability::Fast,
             max_unsynced: millis(1_000),
-            retention: Retention::FOREVER,
+            retention: None,
             expiry_delay: millis(600_000),
             disk: DiskLimits {
                 warn_free_bytes: None,
@@ -302,7 +304,7 @@ fn values_can_be_written_in_the_usual_ways() {
         assert_eq!(found.engine.expiry_delay, millis(value), "{text}");
     }
     let found = load(None, &[("NOVA_RETENTION", "Forever")], &[]).unwrap();
-    assert_eq!(found.engine.retention, Retention::FOREVER);
+    assert_eq!(found.engine.retention, Some(Retention::FOREVER));
 }
 
 #[test]
@@ -427,7 +429,7 @@ no_banner in line 2 of nova.toml must be true or false
 listen in line 3 of nova.toml must be a host and a port, such as 127.0.0.1:7422
 \"max_conections\" in line 5 of nova.toml is not a setting. Did you mean max_connections?
 NOVA_DATA_DIR must be a path
-NOVA_DURABILITY must be always, group, or unsafe
+NOVA_DURABILITY must be always, group, or fast
 NOVA_MAX_SERIES must be a whole number of at least 1
 --retention must be forever, or a positive whole number with a unit: ms, s, m, h, d, w, or y
 --max-memory-bytes must be a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB
@@ -443,8 +445,8 @@ NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: K
 }
 
 /// Many programs take 0 for "no limit", but Nova would refuse everything. Those that are left out have a use
-/// for it: expired points are deleted without a delay, the disk isn't watched, idle clients make room for
-/// others at once, and nobody waits for creating many series.
+/// for it: expired points are deleted without a delay, the disk isn't watched, and idle clients make room for
+/// others at once.
 #[test]
 fn zero_is_only_accepted_where_it_has_a_meaning() {
     let settings = settings();
@@ -461,8 +463,7 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "expiry_delay_ms",
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
-            "client_idle_timeout_ms",
-            "max_new_series_per_second"
+            "client_idle_timeout_ms"
         ]
     );
 }
@@ -540,6 +541,43 @@ fn probable_mistakes_are_reported() {
             "--client-idle-timeout-ms is very low: clients with a slow connection can lose it",
             "NOVA_MAX_MEMORY_BYTES is very low: writes can be refused because there is no room for them",
             "the environment variable NOVA_PASWORD has no effect, because there is no such setting",
+        ]
+    );
+}
+
+/// Scripts that also start older versions of Nova still set them.
+#[test]
+fn settings_that_no_longer_have_an_effect_are_only_a_warning() {
+    let file = "listen = \"a:1\"\nmax_new_series_per_second = 0";
+    let (config, warnings) = load_all(Some(file), &[], &[]).unwrap();
+    assert_eq!(config.listen, "a:1");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // Without the directory, which is another one each time.
+    let (place, reason) = warnings[0]
+        .split_once(" no longer has an effect: ")
+        .unwrap();
+    assert!(
+        place.starts_with("max_new_series_per_second in line 2 of "),
+        "{place}"
+    );
+    assert!(place.ends_with("/nova.toml"), "{place}");
+    assert_eq!(
+        reason,
+        "Nova doesn't limit how fast series are created, only the memory that they take (max_memory_bytes, \
+         max_series)"
+    );
+}
+
+#[test]
+fn variables_that_no_longer_have_an_effect_are_only_a_warning() {
+    let variables = [("NOVA_MAX_NEW_SERIES_PER_SECOND", "0")];
+    let (config, warnings) = load_all(None, &variables, &[]).unwrap();
+    assert_eq!(config, ServerConfig::default());
+    assert_eq!(
+        warnings,
+        [
+            "the environment variable NOVA_MAX_NEW_SERIES_PER_SECOND no longer has an effect: Nova doesn't limit \
+             how fast series are created, only the memory that they take (max_memory_bytes, max_series)"
         ]
     );
 }
@@ -642,4 +680,37 @@ fn a_config_file_names_the_password_file_but_holds_no_password() {
         assert!(error.contains("password_file"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
     }
+}
+
+#[test]
+fn the_old_name_of_fast_still_works_with_a_warning() {
+    let (config, warnings) = load_all(None, &[], &[]).unwrap();
+    assert_eq!(
+        (config.engine.durability, warnings.len()),
+        (Durability::Fast, 0)
+    );
+    for (variables, options, origin) in [
+        (
+            &[("NOVA_DURABILITY", "unsafe")][..],
+            &[][..],
+            "NOVA_DURABILITY",
+        ),
+        (&[], &["--durability", "unsafe"][..], "--durability"),
+    ] {
+        let (config, warnings) = load_all(None, variables, options).unwrap();
+        assert_eq!(config.engine.durability, Durability::Fast);
+        let expected = format!(
+            "{origin} is \"unsafe\", the old name of \"fast\", which means the same. Write \"fast\" instead"
+        );
+        assert_eq!(warnings, [expected]);
+    }
+    let (config, warnings) = load_all(Some("durability = \"unsafe\""), &[], &[]).unwrap();
+    assert_eq!(config.engine.durability, Durability::Fast);
+    assert!(
+        warnings[0].contains("the old name of \"fast\""),
+        "{warnings:?}"
+    );
+    // Group and always stay as they were.
+    let config = load(None, &[("NOVA_DURABILITY", "group")], &[]).unwrap();
+    assert_eq!(config.engine.durability, Durability::Group);
 }
