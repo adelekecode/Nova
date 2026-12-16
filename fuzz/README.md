@@ -22,6 +22,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
+| `replication` | Messages between a primary and its replicas and between voters, and the files `REPLICATION` and `VOTES`, are read exactly as they would be written, or refused with a short message, and a newer file is told apart from damage |
 
 ## Running
 
@@ -33,8 +34,8 @@ cargo +nightly install cargo-fuzz --locked
 cargo +nightly fuzz run wal_replay -- -max_total_time=60
 ```
 
-All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, `remote_write`, `remote_write_body`, and `values`
-write small files for every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them
+All targets except `protocol`, `resp`, `arguments`, `timeseries`, `promql`, `http`, `remote_write`, `remote_write_body`, `values`, and
+`replication` write small files for every input. Set `TMPDIR` to a memory-backed directory, such as `/dev/shm` on Linux, to make them
 much faster. On macOS, this creates one of 64 MB, and `hdiutil detach /Volumes/nova-fuzz` removes it again:
 
 ```bash

@@ -16,6 +16,7 @@ nova-compression = { path = "../crates/compression" }
 nova-prometheus = { path = "../crates/prometheus" }
 nova-promql = { path = "../crates/promql" }
 nova-protocol = { path = "../crates/protocol" }
+nova-replication = { path = "../crates/replication" }
 nova-server = { path = "../crates/server", default-features = false, features = ["http"] }
 nova-storage = { path = "../crates/storage" }
 nova-types = { path = "../crates/types" }
@@ -137,6 +138,13 @@ bench = false
 [[bin]]
 name = "values"
 path = "fuzz_targets/values.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replication"
+path = "fuzz_targets/replication.rs"
 test = false
 doc = false
 bench = false

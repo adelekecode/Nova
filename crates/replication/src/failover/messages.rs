@@ -353,6 +353,24 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_message_is_read_as_it_would_be_written_or_not_at_all() {
+        for message in messages() {
+            let mut bytes = Vec::new();
+            encode_voter(&envelope(), &message, &mut bytes);
+            for index in 4..bytes.len() - 4 {
+                for mask in [0x01, 0x10, 0x80, 0xFF] {
+                    let changed = crate::stream::tests::changed(&bytes, index, mask);
+                    if let Ok(Some((envelope, read, len))) = decode_voter(&changed) {
+                        let mut written = Vec::new();
+                        encode_voter(&envelope, &read, &mut written);
+                        assert_eq!(written, changed[..len], "{message:?} at {index}: {read:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn damaged_and_unfinished_messages_are_noticed() {
         for message in messages() {
             let mut bytes = Vec::new();
