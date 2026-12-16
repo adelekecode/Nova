@@ -137,10 +137,13 @@ pub enum Message {
         terms: Terms,
         after: Position,
     },
-    /// 11: a copy follows. The stream goes on after `position`.
+    /// 11: a copy follows. The stream goes on after `position`, the last change in the copy, whose CRC-32 is
+    /// `checksum`, or 0 if there is none.
     Copy {
         stream: StreamId,
+        terms: Terms,
         position: Position,
+        checksum: u32,
         files: Vec<CopiedFile>,
     },
     /// 12: part of a file of a copy.
@@ -241,10 +244,14 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         }
         Message::Copy {
             stream,
+            terms,
             position,
+            checksum,
             files,
         } => {
-            out.bytes16(stream.to_bytes()).position(*position);
+            out.bytes16(stream.to_bytes());
+            add_terms(&mut out, terms);
+            out.position(*position).u32(*checksum);
             add_files(&mut out, files);
         }
         Message::Data {
@@ -366,7 +373,9 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         },
         11 => Message::Copy {
             stream: input.stream()?,
+            terms: read_terms(input)?,
             position: input.position()?,
+            checksum: input.u32()?,
             files: read_files(input)?,
         },
         12 => Message::Data {

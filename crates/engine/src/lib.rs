@@ -2,6 +2,7 @@
 
 mod backup;
 mod checkpoint;
+mod copies;
 mod counting;
 mod deletions;
 mod descriptions;
@@ -50,6 +51,11 @@ pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use copies::{
+    COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
+    MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
+    install_copy, remove_copies,
+};
 pub use counting::most_counted;
 pub use deletions::MAX_DELETIONS;
 use deletions::{Deletions, Files, Hidden};

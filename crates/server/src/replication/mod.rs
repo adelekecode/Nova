@@ -7,6 +7,7 @@
 //! ones arrive while the disk is busy. A third task sends what it confirms. They talk through channels, and nothing
 //! that a client writes waits for any of them.
 
+mod copy;
 mod frames;
 mod primary;
 mod replica;
@@ -78,10 +79,12 @@ pub struct Prepared {
     keep_log_bytes: u64,
     follow: Option<nova_client::Options>,
     name: String,
+    copied: Option<copy::About>,
 }
 
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
-/// replication is off for this server.
+/// replication is off for this server. A replica puts a copy that it received from its primary in place of its data
+/// here, and a primary deletes copies that it didn't finish sending.
 ///
 /// # Errors
 ///
@@ -100,7 +103,7 @@ pub fn prepare(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
     };
-    let state = match stored {
+    let mut state = match stored {
         Some(state) => {
             warn_if_settings_differ(&state, settings);
             state
@@ -130,6 +133,12 @@ pub fn prepare(
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     save(&path, &state)?;
+    if state.role == Role::Replica {
+        copy::install(directory, &path, &mut state)?;
+    } else {
+        nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
+    }
+    let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = if state.role == Role::Replica {
         Some(client_options(&state.address, settings)?)
     } else {
@@ -143,6 +152,7 @@ pub fn prepare(
         state,
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
+        copied,
     }))
 }
 
@@ -153,11 +163,12 @@ impl Prepared {
         if self.state.stream.is_none() {
             return None;
         }
-        Some(options_for(
-            self.state.stream,
-            &self.state.terms,
-            self.keep_log_bytes,
-        ))
+        let mut options = options_for(self.state.stream, &self.state.terms, self.keep_log_bytes);
+        // The data of a replica can begin with a copy, whose logs don't say where the stream is.
+        if let Some(copied) = &self.copied {
+            options.start = copied.position.get();
+        }
+        Some(options)
     }
 
     /// Returns the role that the file has.
@@ -327,6 +338,10 @@ pub struct Hub {
     following: Mutex<Following>,
     follow: Option<nova_client::Options>,
     name: String,
+    /// Where the last copy from the primary ended, if this replica's data began with one.
+    copied: Option<copy::About>,
+    /// Becomes true once a copy from the primary is complete, and the server has to start again to put it in place.
+    copy_ready: watch::Sender<bool>,
 }
 
 impl Hub {
@@ -338,6 +353,7 @@ impl Hub {
             keep_log_bytes,
             follow,
             name,
+            copied,
         } = prepared;
         let (durable, _) = watch::channel(());
         let hub = Arc::new(Self {
@@ -352,6 +368,8 @@ impl Hub {
             following: Mutex::default(),
             follow,
             name,
+            copied,
+            copy_ready: watch::Sender::new(false),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -381,6 +399,27 @@ impl Hub {
         self.following
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the data directory.
+    fn directory(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn copy_is_ready(&self) {
+        self.copy_ready.send_replace(true);
+    }
+
+    /// Returns whether a copy from the primary waits to be put in place, which the server does when it starts again.
+    #[must_use]
+    pub fn has_copy(&self) -> bool {
+        *self.copy_ready.borrow()
+    }
+
+    /// Waits until a copy from the primary waits to be put in place.
+    pub async fn wait_for_copy(&self) {
+        let mut ready = self.copy_ready.subscribe();
+        let _ = ready.wait_for(|ready| *ready).await;
     }
 
     /// Returns the role of this server.
@@ -476,15 +515,17 @@ impl Hub {
         let decision = decide_join(stream, &terms, end, can_send.then_some(after), join);
         Ok(match decision {
             Decision::Continue { after, check } => {
+                // The terms agree already. The checksum is a second check, which needs the change on both sides: a
+                // replica sends 0 when its data began with a copy whose last change it doesn't know, and a primary
+                // that kept no logs for replicas doesn't have it either.
                 let checksum = match check {
-                    Some(_) => engine.change_checksum(after.get())?,
-                    None => None,
+                    Some(sent) if sent != 0 => engine.change_checksum(after.get())?,
+                    _ => None,
                 };
                 match (check, checksum) {
                     (Some(sent), Some(own)) if sent != own => {
                         Answer::Refuse(nova_replication::Refusal::Diverged)
                     }
-                    (Some(_), None) => Answer::Copy,
                     _ => Answer::Continue {
                         stream,
                         terms,
@@ -528,7 +569,13 @@ impl Hub {
                 let checksum = if position == 0 {
                     Some(0)
                 } else {
-                    self.engine.change_checksum(position)?
+                    // The last change of a copy is in no log of this replica.
+                    self.engine.change_checksum(position)?.or_else(|| {
+                        self.copied
+                            .as_ref()
+                            .filter(|copied| copied.position.get() == position)
+                            .map(|copied| copied.checksum)
+                    })
                 };
                 checksum.map(|checksum| {
                     let position = Position::new(position);

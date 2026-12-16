@@ -45,7 +45,9 @@ fn every_kind() -> Vec<Message> {
         },
         Message::Copy {
             stream: StreamId::from_bytes([4; 16]),
+            terms: terms(),
             position: Position::new(77),
+            checksum: 0xDEAD_BEEF,
             files: vec![file("MANIFEST")],
         },
         Message::Data {

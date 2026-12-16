@@ -6,15 +6,18 @@ use std::{
     future::Future,
     io::{self, ErrorKind, IsTerminal},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use nova_engine::{Durability, Engine, LimitFile, RepairOptions, UnclearStart, UnknownRecords};
+use nova_engine::{
+    Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart, UnknownRecords,
+};
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
     Password, Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory,
@@ -473,78 +476,110 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     for place in [&plain, &encrypted, &http].into_iter().flatten() {
         place.try_it()?;
     }
-    let replication = prepare_replication(&config.data_dir, &config.replication)?;
-    let mut engine_options = config.engine;
-    engine_options.replication = replication
-        .as_ref()
-        .and_then(nova_server::Prepared::engine_options);
-    let engine = Engine::open_with_options(&config.data_dir, engine_options).map_err(|error| {
+    tokio::pin!(shutdown);
+    // A replica starts again here once it received a copy of the whole database from its primary.
+    loop {
+        let replication = prepare_replication(&config.data_dir, &config.replication)?;
+        let mut engine_options = config.engine;
+        engine_options.replication = replication
+            .as_ref()
+            .and_then(nova_server::Prepared::engine_options);
+        let engine = open_engine(&config.data_dir, engine_options)?;
+        let engine = Arc::new(engine);
+        let replication = replication.map(|prepared| Hub::start(prepared, &engine));
+        if let Some(directory) = &config.backup_dir {
+            engine.set_backup_directory(directory.clone());
+            let engine = Arc::clone(&engine);
+            // Its disk can be slow or away, which is no reason to wait.
+            thread::spawn(move || {
+                if let Err(error) = engine.find_newest_backup() {
+                    warn!(%error, "can't look for the newest backup");
+                }
+            });
+        }
+        info!(data_dir = %config.data_dir.display(), "opened the database");
+        let mut addresses = Addresses::default();
+        if let Some(place) = &plain {
+            addresses.plain = Some(place.bind().await?);
+        }
+        // Without the feature, there is never a certificate.
+        #[cfg(feature = "tls")]
+        if let (Some(place), Some(certificate)) = (&encrypted, &certificate) {
+            addresses.encrypted = Some((place.bind().await?, certificate.clone()));
+        }
+        if let Some(place) = &http {
+            addresses.http = Some(HttpAddress {
+                listener: place.bind().await?,
+                certificate: certificate.clone().filter(|_| config.http_tls),
+                max_body_bytes: config.http_max_body_bytes,
+                allow_any_host: config.allow_without_password,
+            });
+        }
+
+        if !config.no_banner {
+            let main = plain.as_ref().or(encrypted.as_ref());
+            print_banner(
+                main.map_or(&config.listen, |place| &place.text),
+                &config.data_dir,
+            );
+        }
+
+        let limits = config.limits;
+        info!("{}", limits.concurrent_queries());
+        serve_replicated(
+            addresses,
+            Arc::clone(&engine),
+            limits,
+            access.clone(),
+            Arc::clone(&monitor),
+            replication.clone(),
+            shutdown.as_mut(),
+        )
+        .await?;
+        if !replication.is_some_and(|hub| hub.has_copy()) {
+            return Ok(());
+        }
+        close_engine(engine).await?;
+    }
+}
+
+/// Opens the database, and says what to do if its logs are damaged.
+fn open_engine(directory: &Path, options: EngineOptions) -> anyhow::Result<Engine> {
+    Engine::open_with_options(directory, options).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(
             "failed to open the database in {}",
-            config.data_dir.display()
+            directory.display()
         ));
         if damaged {
             error.context(format!(
                 "the log is damaged; run `nova-server repair --data-dir {}` to see what can be \
                  recovered",
-                config.data_dir.display()
+                directory.display()
             ))
         } else {
             error
         }
-    })?;
-    let engine = Arc::new(engine);
-    let replication = replication.map(|prepared| Hub::start(prepared, &engine));
-    if let Some(directory) = config.backup_dir {
-        engine.set_backup_directory(directory);
-        let engine = Arc::clone(&engine);
-        // Its disk can be slow or away, which is no reason to wait.
-        thread::spawn(move || {
-            if let Err(error) = engine.find_newest_backup() {
-                warn!(%error, "can't look for the newest backup");
+    })
+}
+
+/// Closes the database once nothing else uses it, so that its files can be replaced.
+async fn close_engine(engine: Arc<Engine>) -> anyhow::Result<()> {
+    let mut engine = engine;
+    for _ in 0..600 {
+        match Arc::try_unwrap(engine) {
+            Ok(engine) => {
+                tokio::task::spawn_blocking(move || drop(engine)).await?;
+                return Ok(());
             }
-        });
+            Err(shared) => engine = shared,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    info!(data_dir = %config.data_dir.display(), "opened the database");
-    let mut addresses = Addresses::default();
-    if let Some(place) = &plain {
-        addresses.plain = Some(place.bind().await?);
-    }
-    // Without the feature, there is never a certificate.
-    #[cfg(feature = "tls")]
-    if let (Some(place), Some(certificate)) = (&encrypted, &certificate) {
-        addresses.encrypted = Some((place.bind().await?, certificate.clone()));
-    }
-    if let Some(place) = &http {
-        addresses.http = Some(HttpAddress {
-            listener: place.bind().await?,
-            certificate: certificate.filter(|_| config.http_tls),
-            max_body_bytes: config.http_max_body_bytes,
-            allow_any_host: config.allow_without_password,
-        });
-    }
-
-    if !config.no_banner {
-        let main = plain.or(encrypted);
-        print_banner(
-            &main.map_or(config.listen, |place| place.text),
-            &config.data_dir,
-        );
-    }
-
-    let limits = config.limits;
-    info!("{}", limits.concurrent_queries());
-    serve_replicated(
-        addresses,
-        engine,
-        limits,
-        access,
-        monitor,
-        replication,
-        shutdown,
+    bail!(
+        "the database is still in use after a minute, so the copy from the primary can't go in place now. It goes in \
+         place when the server starts again"
     )
-    .await
 }
 
 /// Returns all addresses that a name with a port stands for.

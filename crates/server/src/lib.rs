@@ -297,7 +297,9 @@ pub async fn serve(
     serve_replicated(addresses, engine, limits, access, monitor, None, shutdown).await
 }
 
-/// Does the same as [`serve`], and sends changes to replicas or follows a primary, as `replication` says.
+/// Does the same as [`serve`], and sends changes to replicas or follows a primary, as `replication` says. Also stops
+/// once a replica received a copy of the whole database from its primary, which goes in place of its data when it
+/// starts again: see [`Hub::has_copy`].
 ///
 /// # Errors
 ///
@@ -320,7 +322,7 @@ pub async fn serve_replicated(
     // From here on, the numbers stay the same.
     let limits = fixed(limits);
     let main = show_addresses(plain.as_ref(), encrypted.as_ref(), http.as_ref(), &monitor)?;
-    tokio::pin!(shutdown);
+    let mut shutdown = std::pin::pin!(until_copied(shutdown, replication.clone()));
     let shared = shared_http(http.as_ref(), &limits);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
@@ -416,6 +418,24 @@ pub async fn serve_replicated(
         &engine,
     )
     .await
+}
+
+/// Waits for the signal to shut down, or until a replica received a copy from its primary, which goes in place of
+/// its data when it starts again.
+async fn until_copied(
+    shutdown: impl Future<Output = anyhow::Result<()>>,
+    replication: Option<Arc<Hub>>,
+) -> anyhow::Result<()> {
+    let Some(hub) = replication else {
+        return shutdown.await;
+    };
+    tokio::select! {
+        signal = shutdown => signal,
+        () = hub.wait_for_copy() => {
+            info!("the copy from the primary goes in place of the data when Nova starts again");
+            Ok(())
+        }
+    }
 }
 
 /// Decides the numbers of the limits that depend on the machine.
