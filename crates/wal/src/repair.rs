@@ -358,8 +358,9 @@ fn scan(
                 report.marks.push((offset, mark));
                 (len, None)
             }
-            // A repaired log can lack writes, so it can't say where it is in the stream. Replicas then get a copy.
-            Frame::Position { len, .. } => {
+            // A repaired log can lack writes, so it can't say where it is in the stream. Replicas then get a copy. The
+            // effects of commands are in other files already.
+            Frame::Position { len, .. } | Frame::Command { len, .. } => {
                 report.damage.extend(damage.take());
                 (len, None)
             }

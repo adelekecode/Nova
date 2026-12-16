@@ -21,6 +21,11 @@ pub const MARK_MARKER: [u8; 2] = [0xFA, MARKER];
 pub const MARK_BYTES: usize = 19;
 /// Only in salted logs, as their first frame: where the log begins in the stream of replication. It holds no points.
 pub const POSITION_MARKER: [u8; 2] = [0xF9, MARKER];
+/// Only in salted logs: a command, such as a deletion, that replication sends in order with the writes. What follows
+/// the version is up to the engine.
+pub const COMMAND_MARKER: [u8; 2] = [0xF8, MARKER];
+/// Later versions are from a newer Nova.
+const COMMAND_VERSION: u8 = 1;
 /// The marker, the version, the stream, the number and ID of the term, and the position.
 pub const POSITION_BYTES: usize = 2 + 1 + 16 + 8 + 16 + 8;
 /// Later versions are from a newer Nova.
@@ -234,6 +239,34 @@ pub fn decode_position(payload: &[u8]) -> Result<LogPosition, WalError> {
     Ok(position)
 }
 
+/// Encodes a command, as [`COMMAND_MARKER`] says.
+pub fn encode_command(command: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(COMMAND_MARKER.len() + 1 + command.len());
+    payload.extend_from_slice(&COMMAND_MARKER);
+    payload.push(COMMAND_VERSION);
+    payload.extend_from_slice(command);
+    payload
+}
+
+/// Returns whether a payload of a salted log is a command. It is decoded with [`decode_command`] then.
+pub fn is_command(payload: &[u8]) -> bool {
+    payload.starts_with(&COMMAND_MARKER)
+}
+
+/// Returns what the engine put into a command. A version that this one doesn't know is from a newer Nova.
+pub fn decode_command(payload: &[u8]) -> Result<&[u8], WalError> {
+    let mut rest = payload.get(COMMAND_MARKER.len()..).ok_or(ENDS_EARLY)?;
+    match take_array(&mut rest)? {
+        [COMMAND_VERSION] => {}
+        [0] => return Err(WalError::Corrupt("invalid version of a command")),
+        _ => return Err(WalError::UnsupportedRecord),
+    }
+    if rest.is_empty() {
+        return Err(WalError::Corrupt("an empty command"));
+    }
+    Ok(rest)
+}
+
 /// Returns how many bytes of a batch one point of a series takes at most.
 ///
 /// Every length counts as two bytes, because another series in the batch can have a long label.
@@ -267,7 +300,7 @@ fn decode_with(payload: &[u8], new_key: NewKey) -> Result<Vec<WalRecord>, WalErr
                 BATCH_MARKER => Labels::None,
                 LABELED_BATCH_MARKER => Labels::Short,
                 LONG_BATCH_MARKER => Labels::Long,
-                MOVED_MARKER | START_MARKER | MARK_MARKER | POSITION_MARKER => {
+                MOVED_MARKER | START_MARKER | MARK_MARKER | POSITION_MARKER | COMMAND_MARKER => {
                     return Err(MISPLACED_MARKER);
                 }
                 _ => return Err(WalError::UnsupportedRecord),
@@ -294,6 +327,7 @@ pub fn is_newer(payload: &[u8]) -> bool {
         START_MARKER,
         MARK_MARKER,
         POSITION_MARKER,
+        COMMAND_MARKER,
     ];
     payload
         .first_chunk::<2>()
