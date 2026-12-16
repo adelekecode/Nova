@@ -131,10 +131,15 @@ pub enum Message {
     TakeOver,
     /// 5, from the replica: it was promoted.
     Replaced(Terms),
-    /// 10: changes after `after` follow.
-    Continue { terms: Terms, after: Position },
+    /// 10: changes after `after` follow, in this stream.
+    Continue {
+        stream: StreamId,
+        terms: Terms,
+        after: Position,
+    },
     /// 11: a copy follows. The stream goes on after `position`.
     Copy {
+        stream: StreamId,
         position: Position,
         files: Vec<CopiedFile>,
     },
@@ -225,12 +230,21 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         Message::Have(files) => add_files(&mut out, files),
         Message::TakeOver => {}
         Message::Replaced(terms) => add_terms(&mut out, terms),
-        Message::Continue { terms, after } => {
+        Message::Continue {
+            stream,
+            terms,
+            after,
+        } => {
+            out.bytes16(stream.to_bytes());
             add_terms(&mut out, terms);
             out.position(*after);
         }
-        Message::Copy { position, files } => {
-            out.position(*position);
+        Message::Copy {
+            stream,
+            position,
+            files,
+        } => {
+            out.bytes16(stream.to_bytes()).position(*position);
             add_files(&mut out, files);
         }
         Message::Data {
@@ -346,10 +360,12 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         4 => Message::TakeOver,
         5 => Message::Replaced(read_terms(input)?),
         10 => Message::Continue {
+            stream: input.stream()?,
             terms: read_terms(input)?,
             after: input.position()?,
         },
         11 => Message::Copy {
+            stream: input.stream()?,
             position: input.position()?,
             files: read_files(input)?,
         },

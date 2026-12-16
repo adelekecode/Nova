@@ -34,16 +34,19 @@ pub enum Right {
     Write,
     /// Delete points, and change how long they are kept.
     Admin,
+    /// Follow this server as a replica, which reads everything.
+    Replicate,
 }
 
 impl Right {
-    const ALL: [Self; 3] = [Self::Read, Self::Write, Self::Admin];
+    const ALL: [Self; 4] = [Self::Read, Self::Write, Self::Admin, Self::Replicate];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
             Self::Admin => "admin",
+            Self::Replicate => "replicate",
         }
     }
 }
@@ -82,6 +85,7 @@ impl FromIterator<Right> for Rights {
 pub const fn right_for(request: &Request) -> Option<Right> {
     match request {
         Request::Login(_) | Request::Connection(_) => None,
+        Request::Replicate(..) => Some(Right::Replicate),
         Request::Info => Some(Right::Read),
         Request::Nova(command) => match command {
             Command::Ping => None,
@@ -115,6 +119,20 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             | TimeSeriesCommand::Add { .. }
             | TimeSeriesCommand::AddMany(_) => Some(Right::Write),
         },
+    }
+}
+
+/// Returns whether a request changes data, which a replica refuses.
+pub const fn changes_data(request: &Request) -> bool {
+    match request {
+        Request::Nova(Command::Backup(_))
+        | Request::Login(_)
+        | Request::Connection(_)
+        | Request::Info
+        | Request::Replicate(..) => false,
+        Request::Nova(_) | Request::TimeSeries(_) => {
+            matches!(right_for(request), Some(Right::Write | Right::Admin))
+        }
     }
 }
 

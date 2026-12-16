@@ -229,7 +229,7 @@ impl Shared {
         } else {
             self.lock_unsynced().in_progress = None;
             self.metrics.log_sync_seconds.record(started.elapsed());
-            if let Some(replication) = &self.replication {
+            if let Some(replication) = self.replication.get() {
                 replication.notify();
             }
         }

@@ -22,6 +22,8 @@ pub enum Request {
     Login(Login),
     /// Something about the connection, which needs no data.
     Connection(Connection),
+    /// A replica asks to follow, in one of these versions of the protocol. Only in Nova's own protocol.
+    Replicate(u32, u32),
 }
 
 impl Request {
@@ -32,7 +34,7 @@ impl Request {
             Self::TimeSeries(command) => Prepared::kind(command),
             Self::Info => RequestKind::Info,
             Self::Login(_) => RequestKind::Auth,
-            Self::Connection(_) => RequestKind::Connection,
+            Self::Connection(_) | Self::Replicate(..) => RequestKind::Connection,
         }
     }
 }

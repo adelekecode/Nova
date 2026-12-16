@@ -1,6 +1,6 @@
 # RFC 0021: Replication
 
-- Status: proposed. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
+- Status: being built on `dev`. Part 1 and following a primary work; copying, promotion, and the rest follow. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
   which the owner hasn't confirmed yet. The [questions](#questions-for-the-owner) are at the end
 - Checked against the code on 2026-12-16. [What changed since the first version](#changes-on-2026-12-16) is listed
   before the alternatives. Switching over without a person is [RFC 0026](0026-automatic-failover.md)
@@ -669,6 +669,16 @@ The first version is from 2026-12-14. These parts of Nova changed since, and the
 | [RFC 0022](0022-protocol-versions.md) makes `HELLO` a command for clients | The first message of a replica is called `JOIN` |
 | Backups and encryption are built | The rollout has no step that waits for them |
 | Automatic failover has a design | [RFC 0026](0026-automatic-failover.md) |
+
+## Changes while building it
+
+These came up while Part 1 was built, and the code follows them:
+
+| What the RFC said | What Nova does, and why |
+| --- | --- |
+| The start of a log gets version 3 with the stream and the term | A **position record** follows the start instead: a frame of its own with the marker `F9 FF`, the stream, the term, and the position before the next change. The start stays at version 2, so a server of an earlier version can still read the log as long as replication was never on, and a log can get a new term without a new start |
+| `CONTINUE` has the terms and the position | It has the **ID of the stream** first, because a new replica that joined with zeros has to learn it |
+| `COPY` has the position and the files | It has the ID of the stream first, for the same reason |
 
 ## Alternatives
 

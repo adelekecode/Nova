@@ -1026,7 +1026,7 @@ impl Checkpointer {
             self.shared.reach(Stage::ManifestCommitted)?;
         }
         while self.oldest_log < first_log {
-            let keep = self.shared.replication.as_ref();
+            let keep = self.shared.replication.get();
             let keep = keep.map(|replication| replication.options.keep_log_bytes);
             let remove = || logs::retire(&self.shared.directory, self.oldest_log, keep);
             self.shared.with_reserve(|| Ok(remove()?))?;

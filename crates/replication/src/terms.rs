@@ -68,6 +68,14 @@ impl Terms {
         *self.0.last().expect("a list of terms is never empty")
     }
 
+    /// Returns the term in which the change at `position` was made, the last of the first `position` changes. That is the
+    /// first term for position 0, before any change.
+    #[must_use]
+    pub fn term_of(&self, position: Position) -> Term {
+        let made = |term: &&Term| term.start < position;
+        self.0.iter().rev().find(made).copied().unwrap_or(self.0[0])
+    }
+
     /// Adds the term of a promotion at `start`, and returns it.
     pub fn begin(&mut self, id: TermId, start: Position) -> Term {
         let last = self.last();
@@ -185,6 +193,14 @@ mod tests {
             }),
             newest_record: 1,
         }
+    }
+
+    #[test]
+    fn each_change_has_the_term_that_made_it() {
+        let terms = history();
+        assert_eq!(terms.term_of(Position::ZERO).number, 1);
+        assert_eq!(terms.term_of(Position::new(48_210)).number, 1);
+        assert_eq!(terms.term_of(Position::new(48_211)).number, 2);
     }
 
     #[test]

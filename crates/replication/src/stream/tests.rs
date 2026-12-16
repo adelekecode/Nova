@@ -39,10 +39,12 @@ fn every_kind() -> Vec<Message> {
         Message::TakeOver,
         Message::Replaced(terms()),
         Message::Continue {
+            stream: StreamId::from_bytes([4; 16]),
             terms: terms(),
             after: Position::new(48_300),
         },
         Message::Copy {
+            stream: StreamId::from_bytes([4; 16]),
             position: Position::new(77),
             files: vec![file("MANIFEST")],
         },
