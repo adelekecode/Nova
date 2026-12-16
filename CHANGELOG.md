@@ -239,6 +239,9 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
+  view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
+  the number of the signal. A Linux CI job checks this in a pseudo-terminal.
 - **Losing power could lose confirmed writes in rare cases.** A new database could disappear as a whole, because
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
