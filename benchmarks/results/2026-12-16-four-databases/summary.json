@@ -1,0 +1,1359 @@
+{
+  "nova.after": {
+    "database": "nova",
+    "setup": "after",
+    "version": "dev at 00cf9e1",
+    "settings": [
+      "--durability",
+      "group",
+      "--max-memory-bytes",
+      "3GiB"
+    ],
+    "points_per_second": {
+      "median": 1056370.2781234789,
+      "min": 990663.9686561817,
+      "max": 1089761.4085440866,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 7.23,
+      "min": 6.95,
+      "max": 7.622,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 15.444,
+      "min": 14.743,
+      "max": 17.793,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 1.6643518518518519,
+      "min": 1.6111111111111112,
+      "max": 1.7291666666666667,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 73158656,
+      "min": 70682624,
+      "max": 74888192,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 36252100,
+      "min": 36039388,
+      "max": 36289780,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 4.195844907407407,
+      "min": 4.171225462962963,
+      "max": 4.200206018518519,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.0022017955780029297,
+      "min": 0.0015225410461425781,
+      "max": 0.0024442672729492188,
+      "runs": 3
+    }
+  },
+  "nova.before": {
+    "database": "nova",
+    "setup": "before",
+    "version": "dev at 00cf9e1",
+    "settings": [
+      "--durability",
+      "fast",
+      "--max-memory-bytes",
+      "3GiB"
+    ],
+    "points_per_second": {
+      "median": 1060819.8722891628,
+      "min": 1028650.2070127826,
+      "max": 1142859.9266885647,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 7.124,
+      "min": 6.637,
+      "max": 7.325,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 17.636,
+      "min": 16.138,
+      "max": 18.834,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 1.7303240740740742,
+      "min": 1.6041666666666667,
+      "max": 1.7592592592592595,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 76336128,
+      "min": 76013568,
+      "max": 78462976,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 36410926,
+      "min": 36200688,
+      "max": 36415642,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 4.214227546296296,
+      "min": 4.189894444444445,
+      "max": 4.21477337962963,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.001802206039428711,
+      "min": 0.0011630058288574219,
+      "max": 0.0019156932830810547,
+      "runs": 3
+    },
+    "queries": {
+      "raw.c1": {
+        "p50_ms": {
+          "median": 0.52,
+          "min": 0.518,
+          "max": 0.588,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.884,
+          "min": 0.855,
+          "max": 1.205,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1869.4615216119378,
+          "min": 1616.419710386598,
+          "max": 1880.5202507414995,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.2476190476190474,
+          "min": 0.23809523809523808,
+          "max": 0.29523809523809574,
+          "runs": 3
+        }
+      },
+      "raw.c8": {
+        "p50_ms": {
+          "median": 0.661,
+          "min": 0.646,
+          "max": 0.763,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 3.532,
+          "min": 3.066,
+          "max": 4.637,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 9284.379997622178,
+          "min": 8328.849046303265,
+          "max": 9386.307626132779,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.1512195121951222,
+          "min": 0.14634146341463447,
+          "max": 0.16585365853658618,
+          "runs": 3
+        }
+      },
+      "avg.c1": {
+        "p50_ms": {
+          "median": 0.414,
+          "min": 0.411,
+          "max": 0.459,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.659,
+          "min": 0.597,
+          "max": 1.005,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 2369.7053643423183,
+          "min": 2021.9971451826707,
+          "max": 2432.3574369361068,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.3124999999999989,
+          "min": 0.28124999999999956,
+          "max": 0.3124999999999989,
+          "runs": 3
+        }
+      },
+      "avg.c8": {
+        "p50_ms": {
+          "median": 0.726,
+          "min": 0.628,
+          "max": 0.759,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 2.043,
+          "min": 1.99,
+          "max": 5.013,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 9654.968438712755,
+          "min": 8870.045626775534,
+          "max": 11090.931981920523,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.19354838709677294,
+          "min": 0.1451612903225804,
+          "max": 0.1935483870967758,
+          "runs": 3
+        }
+      },
+      "region.c1": {
+        "p50_ms": {
+          "median": 12.687,
+          "min": 12.189,
+          "max": 14.014,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 16.833,
+          "min": 16.46,
+          "max": 20.263,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 77.83777387117601,
+          "min": 68.9061955174862,
+          "max": 79.863922545802,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 11.72727272727272,
+          "min": 11.181818181818185,
+          "max": 12.909090909090892,
+          "runs": 3
+        }
+      },
+      "region.c8": {
+        "p50_ms": {
+          "median": 43.314,
+          "min": 41.469,
+          "max": 51.075,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 67.883,
+          "min": 61.813,
+          "max": 78.056,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 182.10009295863753,
+          "min": 152.0942443589568,
+          "max": 188.4263241832813,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 10.857142857142861,
+          "min": 10.38095238095238,
+          "max": 13.000000000000002,
+          "runs": 3
+        }
+      }
+    }
+  },
+  "questdb.after": {
+    "database": "questdb",
+    "setup": "after",
+    "version": "10.3.0",
+    "settings": [
+      "cairo.commit.mode=adaptive",
+      "cairo.adaptive.commit.group.window=0",
+      "table with SYMBOL host INDEX, as its documentation recommends for columns that queries filter on"
+    ],
+    "points_per_second": {
+      "median": 504983.3920752245,
+      "min": 480899.1667473663,
+      "max": 656824.2486048297,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 14.128,
+      "min": 10.5,
+      "max": 14.581,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 46.53,
+      "min": 36.14,
+      "max": 47.915,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 4.045138888888888,
+      "min": 3.1712962962962963,
+      "max": 4.304398148148148,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 1056850944,
+      "min": 844366848,
+      "max": 1066205184,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 1244707784,
+      "min": 975978713,
+      "max": 1297633507,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 144.06340092592592,
+      "min": 112.96049918981481,
+      "max": 150.1890633101852,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.007431745529174805,
+      "min": 0.005925655364990234,
+      "max": 0.0076982975006103516,
+      "runs": 3
+    }
+  },
+  "questdb.before": {
+    "database": "questdb",
+    "setup": "before",
+    "version": "10.3.0",
+    "settings": [
+      "cairo.commit.mode=adaptive",
+      "table with SYMBOL host INDEX, as its documentation recommends for columns that queries filter on"
+    ],
+    "points_per_second": {
+      "median": 515146.08975908253,
+      "min": 511795.9243549531,
+      "max": 579860.3289083489,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 13.234,
+      "min": 11.753,
+      "max": 13.985,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 42.254,
+      "min": 41.204,
+      "max": 44.269,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 3.9918981481481475,
+      "min": 3.5266203703703707,
+      "max": 4.015046296296297,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 995937280,
+      "min": 808205312,
+      "max": 1065191424,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 1217588610,
+      "min": 1048904372,
+      "max": 1240969644,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 140.9246076388889,
+      "min": 121.40096898148148,
+      "max": 143.63074583333332,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.010115861892700195,
+      "min": 0.006884574890136719,
+      "max": 0.011423587799072266,
+      "runs": 3
+    },
+    "queries": {
+      "raw.c1": {
+        "p50_ms": {
+          "median": 1.485,
+          "min": 1.456,
+          "max": 1.772,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 2.961,
+          "min": 2.669,
+          "max": 3.023,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 634.7390382983267,
+          "min": 560.5950085009496,
+          "max": 660.0320073281505,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 3.1999999999999997,
+          "min": 3.04761904761905,
+          "max": 3.6857142857142833,
+          "runs": 3
+        }
+      },
+      "raw.c8": {
+        "p50_ms": {
+          "median": 7.198,
+          "min": 6.302,
+          "max": 8.944,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 15.544,
+          "min": 11.449,
+          "max": 15.933,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1106.9899731693195,
+          "min": 903.9816516385337,
+          "max": 1188.614319535763,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 1.8341463414634138,
+          "min": 1.7121951219512186,
+          "max": 2.214634146341463,
+          "runs": 3
+        }
+      },
+      "avg.c1": {
+        "p50_ms": {
+          "median": 4.076,
+          "min": 3.733,
+          "max": 4.561,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 6.693,
+          "min": 6.652,
+          "max": 7.942,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 239.65300028576945,
+          "min": 218.9493904132954,
+          "max": 258.8797765355292,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 8.65625000000001,
+          "min": 7.87500000000001,
+          "max": 9.187500000000016,
+          "runs": 3
+        }
+      },
+      "avg.c8": {
+        "p50_ms": {
+          "median": 33.707,
+          "min": 23.604,
+          "max": 38.207,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 51.421,
+          "min": 46.762,
+          "max": 59.698,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 235.13620837622807,
+          "min": 210.91322381378984,
+          "max": 314.6419958534695,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 8.500000000000004,
+          "min": 6.370967741935488,
+          "max": 9.41935483870967,
+          "runs": 3
+        }
+      },
+      "region.c1": {
+        "p50_ms": {
+          "median": 32.229,
+          "min": 25.398,
+          "max": 32.646,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 50.337,
+          "min": 35.574,
+          "max": 55.131,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 30.835870044640764,
+          "min": 29.790770058639147,
+          "max": 41.51684367388882,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 66.9090909090909,
+          "min": 50.99999999999999,
+          "max": 68.90909090909089,
+          "runs": 3
+        }
+      },
+      "region.c8": {
+        "p50_ms": {
+          "median": 137.939,
+          "min": 134.145,
+          "max": 181.238,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 361.179,
+          "min": 229.207,
+          "max": 484.871,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 54.562370919088046,
+          "min": 38.7874077122263,
+          "max": 57.50935392013772,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 36.42857142857139,
+          "min": 34.80952380952379,
+          "max": 50.95238095238097,
+          "runs": 3
+        }
+      }
+    }
+  },
+  "timescaledb.after": {
+    "database": "timescaledb",
+    "setup": "after",
+    "version": "2.32.3 on 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+    "settings": [
+      "timescaledb-tune --memory 6GB --cpus 2",
+      "hypertable with chunks of a day",
+      "indexes on (host, ts) and (region, ts)"
+    ],
+    "points_per_second": {
+      "median": 267558.8339764375,
+      "min": 246128.31156865638,
+      "max": 270023.1321644836,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 29.089,
+      "min": 28.917,
+      "max": 31.445,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 54.748,
+      "min": 53.485,
+      "max": 60.773,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 6.952546296296297,
+      "min": 6.939814814814815,
+      "max": 7.55324074074074,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 1276760064,
+      "min": 1276184576,
+      "max": 1278111744,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 2288526422,
+      "min": 2288125015,
+      "max": 2290099287,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 264.87574328703704,
+      "min": 264.8292841435185,
+      "max": 265.05778784722224,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.5969090461730957,
+      "min": 0.5757160186767578,
+      "max": 1.608591079711914,
+      "runs": 3
+    }
+  },
+  "timescaledb.before": {
+    "database": "timescaledb",
+    "setup": "before",
+    "version": "2.32.3 on 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+    "settings": [
+      "timescaledb-tune --memory 6GB --cpus 2",
+      "hypertable with chunks of a day",
+      "indexes on (host, ts) and (region, ts)",
+      "synchronous_commit=off"
+    ],
+    "points_per_second": {
+      "median": 259280.58561425644,
+      "min": 252041.28994810843,
+      "max": 274260.95352796145,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 29.637,
+      "min": 28.22,
+      "max": 30.724,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 59.754,
+      "min": 53.201,
+      "max": 59.917,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 7.407407407407407,
+      "min": 6.988425925925926,
+      "max": 7.630787037037036,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 1275623424,
+      "min": 1273939968,
+      "max": 1278654464,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 2289189998,
+      "min": 2287354991,
+      "max": 2289828976,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 264.95254606481484,
+      "min": 264.7401609953704,
+      "max": 265.02650185185183,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 0.5854072570800781,
+      "min": 0.5667004585266113,
+      "max": 0.6082472801208496,
+      "runs": 3
+    },
+    "queries": {
+      "raw.c1": {
+        "p50_ms": {
+          "median": 0.626,
+          "min": 0.576,
+          "max": 0.698,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 1.011,
+          "min": 0.92,
+          "max": 1.23,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1566.9279817837228,
+          "min": 1415.9402784482807,
+          "max": 1596.1460147862051,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.5904761904761948,
+          "min": 0.5904761904761948,
+          "max": 0.6190476190476245,
+          "runs": 3
+        }
+      },
+      "raw.c8": {
+        "p50_ms": {
+          "median": 2.21,
+          "min": 2.087,
+          "max": 2.261,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 9.437,
+          "min": 7.824,
+          "max": 11.892,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 2953.082726897616,
+          "min": 2939.6705162901435,
+          "max": 3088.4523026290467,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.6487804878048772,
+          "min": 0.6243902439024396,
+          "max": 0.6536585365853606,
+          "runs": 3
+        }
+      },
+      "avg.c1": {
+        "p50_ms": {
+          "median": 9.919,
+          "min": 9.182,
+          "max": 10.407,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 12.495,
+          "min": 12.254,
+          "max": 12.846,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 102.79108217697173,
+          "min": 95.21474290047837,
+          "max": 108.6889913108488,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 10.250000000000004,
+          "min": 9.593750000000023,
+          "max": 10.875000000000012,
+          "runs": 3
+        }
+      },
+      "avg.c8": {
+        "p50_ms": {
+          "median": 29.804,
+          "min": 26.215,
+          "max": 45.893,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 132.55,
+          "min": 101.693,
+          "max": 158.026,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 203.5689504829724,
+          "min": 163.05896686879453,
+          "max": 247.56001353871056,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 9.709677419354833,
+          "min": 8.048387096774208,
+          "max": 12.12903225806451,
+          "runs": 3
+        }
+      },
+      "region.c1": {
+        "p50_ms": {
+          "median": 777.683,
+          "min": 774.974,
+          "max": 779.341,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 922.167,
+          "min": 897.935,
+          "max": 1082.727,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1.2650877619825354,
+          "min": 1.2574857638359191,
+          "max": 1.2764546526348974,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 765.6363636363637,
+          "min": 756.7272727272729,
+          "max": 770.5454545454544,
+          "runs": 3
+        }
+      },
+      "region.c8": {
+        "p50_ms": {
+          "median": 3124.394,
+          "min": 2416.092,
+          "max": 3175.041,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 3874.724,
+          "min": 3374.585,
+          "max": 4129.856,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 2.8361860277434654,
+          "min": 2.8027373501436053,
+          "max": 2.8805262381488914,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 693.7142857142856,
+          "min": 683.5714285714286,
+          "max": 702.4761904761905,
+          "runs": 3
+        }
+      }
+    }
+  },
+  "timescaledb.columnstore": {
+    "database": "timescaledb",
+    "setup": "columnstore",
+    "version": "2.32.3 on 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+    "settings": [
+      "timescaledb-tune --memory 6GB --cpus 2",
+      "hypertable with chunks of a day",
+      "indexes on (host, ts) and (region, ts)",
+      "synchronous_commit=off",
+      "after loading, every chunk converted to its columnstore, segmented by host and ordered by time"
+    ],
+    "points_per_second": {
+      "median": 251811.11710534102,
+      "min": 239491.2167430598,
+      "max": 268868.19398526155,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 30.458,
+      "min": 28.853,
+      "max": 32.457,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 61.346,
+      "min": 54.438,
+      "max": 62.834,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 7.579861111111112,
+      "min": 7.164351851851852,
+      "max": 7.981481481481482,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 1280492544,
+      "min": 1276556288,
+      "max": 1281410048,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 1184808960,
+      "min": 1184808960,
+      "max": 1184808960,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 137.13066666666666,
+      "min": 137.13066666666666,
+      "max": 137.13066666666666,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 9.643992185592651,
+      "min": 8.474199771881104,
+      "max": 10.011102199554443,
+      "runs": 3
+    },
+    "queries": {
+      "raw.c1": {
+        "p50_ms": {
+          "median": 0.174,
+          "min": 0.173,
+          "max": 0.196,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.362,
+          "min": 0.356,
+          "max": 0.418,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 5431.902460500808,
+          "min": 4704.504785384632,
+          "max": 5509.360030810545,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.12380952380951948,
+          "min": 0.12380952380951948,
+          "max": 0.14285714285713474,
+          "runs": 3
+        }
+      },
+      "raw.c8": {
+        "p50_ms": {
+          "median": 0.484,
+          "min": 0.484,
+          "max": 0.514,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 3.245,
+          "min": 3.041,
+          "max": 4.029,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 10676.96096535102,
+          "min": 10629.796635939361,
+          "max": 10918.549569175051,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.12195121951219512,
+          "min": 0.11219512195122146,
+          "max": 0.12682926829268543,
+          "runs": 3
+        }
+      },
+      "avg.c1": {
+        "p50_ms": {
+          "median": 0.708,
+          "min": 0.706,
+          "max": 0.741,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.983,
+          "min": 0.801,
+          "max": 1.07,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1385.2257363860015,
+          "min": 1314.7747328520177,
+          "max": 1402.6929525839892,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.9374999999999911,
+          "min": 0.9062499999999751,
+          "max": 0.9374999999999911,
+          "runs": 3
+        }
+      },
+      "avg.c8": {
+        "p50_ms": {
+          "median": 2.345,
+          "min": 2.043,
+          "max": 2.723,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 12.833,
+          "min": 11.394,
+          "max": 14.007,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 2498.1634751212646,
+          "min": 2473.7620428920654,
+          "max": 2561.4090673291857,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.7096774193548351,
+          "min": 0.6774193548387124,
+          "max": 0.7258064516129078,
+          "runs": 3
+        }
+      },
+      "region.c1": {
+        "p50_ms": {
+          "median": 70.586,
+          "min": 69.75,
+          "max": 70.869,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 80.266,
+          "min": 77.793,
+          "max": 83.539,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 14.038897907716347,
+          "min": 13.938307720315327,
+          "max": 14.187120848840637,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 73.909090909091,
+          "min": 72.90909090909088,
+          "max": 74.90909090909086,
+          "runs": 3
+        }
+      },
+      "region.c8": {
+        "p50_ms": {
+          "median": 344.003,
+          "min": 342.159,
+          "max": 348.709,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 670.569,
+          "min": 604.411,
+          "max": 698.002,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 23.6108649293126,
+          "min": 23.537431729201167,
+          "max": 24.757037650908877,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 84.2857142857143,
+          "min": 81.23809523809526,
+          "max": 84.71428571428575,
+          "runs": 3
+        }
+      }
+    }
+  },
+  "victoriametrics.before": {
+    "database": "victoriametrics",
+    "setup": "before",
+    "version": "victoria-metrics-20261204-140338-tags-v1.158.0-0-g6d5ff24883",
+    "settings": [
+      "-retentionPeriod=100y",
+      "-inmemoryDataFlushInterval=1s"
+    ],
+    "points_per_second": {
+      "median": 2795299.2688081088,
+      "min": 2759167.421498815,
+      "max": 3007531.3158101765,
+      "runs": 3
+    },
+    "request_p50_ms": {
+      "median": 1.619,
+      "min": 1.512,
+      "max": 1.668,
+      "runs": 3
+    },
+    "request_p99_ms": {
+      "median": 22.38,
+      "min": 22.091,
+      "max": 24.13,
+      "runs": 3
+    },
+    "server_cpu_us_per_point": {
+      "median": 0.6736111111111112,
+      "min": 0.6342592592592593,
+      "max": 0.7083333333333334,
+      "runs": 3
+    },
+    "peak_memory_bytes": {
+      "median": 220798976,
+      "min": 218841088,
+      "max": 227323904,
+      "runs": 3
+    },
+    "disk_bytes": {
+      "median": 11026644,
+      "min": 11023527,
+      "max": 11334356,
+      "runs": 3
+    },
+    "bytes_per_point": {
+      "median": 1.2762319444444445,
+      "min": 1.2758711805555556,
+      "max": 1.3118467592592593,
+      "runs": 3
+    },
+    "settle_seconds": {
+      "median": 5.136511325836182,
+      "min": 5.131206512451172,
+      "max": 5.147235631942749,
+      "runs": 3
+    },
+    "queries": {
+      "raw.c1": {
+        "p50_ms": {
+          "median": 0.49,
+          "min": 0.459,
+          "max": 0.491,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 1.256,
+          "min": 1.18,
+          "max": 1.341,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1895.5895046031508,
+          "min": 1855.881289755912,
+          "max": 1978.736247011376,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.4285714285714287,
+          "min": 0.41904761904761856,
+          "max": 0.4571428571428576,
+          "runs": 3
+        }
+      },
+      "raw.c8": {
+        "p50_ms": {
+          "median": 0.698,
+          "min": 0.677,
+          "max": 0.757,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 4.637,
+          "min": 4.531,
+          "max": 4.783,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 8409.42577720344,
+          "min": 7649.755866456254,
+          "max": 8491.02345557772,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.19024390243902467,
+          "min": 0.18048780487804839,
+          "max": 0.20487804878048776,
+          "runs": 3
+        }
+      },
+      "avg.c1": {
+        "p50_ms": {
+          "median": 0.387,
+          "min": 0.379,
+          "max": 0.395,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.747,
+          "min": 0.541,
+          "max": 1.433,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 2394.4277643285427,
+          "min": 2324.924505051472,
+          "max": 2570.050825924812,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.37500000000000033,
+          "min": 0.3437499999999982,
+          "max": 0.4062500000000025,
+          "runs": 3
+        }
+      },
+      "avg.c8": {
+        "p50_ms": {
+          "median": 0.622,
+          "min": 0.613,
+          "max": 0.752,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 3.973,
+          "min": 2.846,
+          "max": 4.804,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 10481.449119036823,
+          "min": 8517.0111968036,
+          "max": 11238.573812246175,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 0.17741935483871019,
+          "min": 0.17741935483871019,
+          "max": 0.20967741935483852,
+          "runs": 3
+        }
+      },
+      "region.c1": {
+        "p50_ms": {
+          "median": 7.433,
+          "min": 7.07,
+          "max": 9.788,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 13.049,
+          "min": 10.663,
+          "max": 13.14,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 125.70753527710764,
+          "min": 103.26172863545503,
+          "max": 137.60720619656038,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 9.727272727272721,
+          "min": 9.454545454545446,
+          "max": 12.99999999999999,
+          "runs": 3
+        }
+      },
+      "region.c8": {
+        "p50_ms": {
+          "median": 34.475,
+          "min": 33.21,
+          "max": 45.938,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 60.98,
+          "min": 49.786,
+          "max": 84.99,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 225.95838205650386,
+          "min": 171.55505872829315,
+          "max": 238.76321514104515,
+          "runs": 3
+        },
+        "server_cpu_ms_per_query": {
+          "median": 8.761904761904761,
+          "min": 8.38095238095238,
+          "max": 11.809523809523812,
+          "runs": 3
+        }
+      }
+    }
+  },
+  "disk": {
+    "median_ms": 0.09195399991313025,
+    "p99_ms": 0.18855099995107594
+  },
+  "promise": {
+    "nova.before": {
+      "writes": 1000,
+      "syncs": {
+        "fdatasync": 1
+      },
+      "points_per_second": 2509.379710042981
+    },
+    "victoriametrics.before": {
+      "writes": 1000,
+      "syncs": {},
+      "points_per_second": 3090.260985642944
+    },
+    "questdb.before": {
+      "writes": 1000,
+      "syncs": {
+        "sync_file_range": 12016,
+        "fdatasync": 6078,
+        "msync": 6,
+        "fsync": 9
+      },
+      "points_per_second": 241.828852285892
+    },
+    "timescaledb.before": {
+      "writes": 1000,
+      "syncs": {
+        "fdatasync": 4,
+        "fsync": 4
+      },
+      "points_per_second": 3517.2497358105793
+    },
+    "nova.after": {
+      "writes": 1000,
+      "syncs": {
+        "fdatasync": 1000
+      },
+      "points_per_second": 1350.618666277141
+    },
+    "questdb.after": {
+      "writes": 1000,
+      "syncs": {
+        "sync_file_range": 12016,
+        "fdatasync": 7003,
+        "msync": 1008,
+        "fsync": 9
+      },
+      "points_per_second": 218.8505451655058
+    },
+    "timescaledb.after": {
+      "writes": 1000,
+      "syncs": {
+        "fdatasync": 1000,
+        "fsync": 4
+      },
+      "points_per_second": 2094.71999557327
+    }
+  },
+  "machine": {
+    "processor": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 4,
+    "memory_bytes": 16868507648,
+    "kernel": "6.18.44-fc-v2641",
+    "system": "Ubuntu 24.04.5 LTS",
+    "filesystem": "ext4 on a virtual disk (/dev/vda)",
+    "server_cores": "0,1",
+    "client_cores": "2,3",
+    "go": "go version go1.27.5 linux/amd64",
+    "python": "3.13.18"
+  },
+  "size": {
+    "nova.before": {
+      "disk_bytes": 36278272,
+      "apparent_bytes": 36250807,
+      "points": 8640000
+    },
+    "victoriametrics.before": {
+      "disk_bytes": 11157504,
+      "apparent_bytes": 11032002,
+      "points": 8640000
+    },
+    "questdb.before": {
+      "disk_bytes": 1010253824,
+      "apparent_bytes": 1008566942,
+      "points": 8640000
+    },
+    "timescaledb.before": {
+      "disk_bytes": 2286567424,
+      "apparent_bytes": 2286380143,
+      "points": 8640000
+    },
+    "timescaledb.columnstore": {
+      "disk_bytes": 1184808960,
+      "apparent_bytes": 1184629871,
+      "points": 8640000
+    }
+  }
+}

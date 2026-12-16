@@ -1,0 +1,57 @@
+{
+  "nova.before": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 1
+    },
+    "points_per_second": 2509.379710042981
+  },
+  "victoriametrics.before": {
+    "writes": 1000,
+    "syncs": {},
+    "points_per_second": 3090.260985642944
+  },
+  "questdb.before": {
+    "writes": 1000,
+    "syncs": {
+      "sync_file_range": 12016,
+      "fdatasync": 6078,
+      "msync": 6,
+      "fsync": 9
+    },
+    "points_per_second": 241.828852285892
+  },
+  "timescaledb.before": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 4,
+      "fsync": 4
+    },
+    "points_per_second": 3517.2497358105793
+  },
+  "nova.after": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 1000
+    },
+    "points_per_second": 1350.618666277141
+  },
+  "questdb.after": {
+    "writes": 1000,
+    "syncs": {
+      "sync_file_range": 12016,
+      "fdatasync": 7003,
+      "msync": 1008,
+      "fsync": 9
+    },
+    "points_per_second": 218.8505451655058
+  },
+  "timescaledb.after": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 1000,
+      "fsync": 4
+    },
+    "points_per_second": 2094.71999557327
+  }
+}
