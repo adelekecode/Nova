@@ -30,12 +30,49 @@ export function PublicHeader() {
   );
 }
 
+const LETTERS = ["N", "O", "V", "A"];
+/** Layers behind each letter's face, which give it its depth. */
+const DEPTH = 14;
+
+/** NOVA in large letters with depth, faintly behind the footer. Only to look at. */
+function FooterMark() {
+  return (
+    <div
+      aria-hidden
+      className="footer-mark pointer-events-none absolute inset-0 overflow-hidden opacity-[0.26] select-none dark:opacity-[0.09] [mask-image:linear-gradient(to_right,transparent,black_18%,black_82%,transparent)]"
+    >
+      <div className="footer-mark-tilt absolute inset-x-0 top-1/2 flex -translate-y-1/2 justify-center">
+        <div className="footer-mark-sway display flex text-[clamp(8rem,24vw,22rem)] leading-[0.82] tracking-normal">
+          {LETTERS.map((letter, index) => (
+            <span key={letter} className="footer-mark-letter not-first:-ml-[0.03em]" style={{ animationDelay: `${index * -0.9}s` }}>
+              {Array.from({ length: DEPTH }, (_, layer) => (
+                <span
+                  key={layer}
+                  className="absolute inset-0"
+                  style={{
+                    transform: `translateZ(${-(layer + 1) * 3}px)`,
+                    color: `color-mix(in oklab, var(--mark-side) ${Math.round(70 - (layer * 55) / DEPTH)}%, var(--mark-deep))`,
+                  }}
+                >
+                  {letter}
+                </span>
+              ))}
+              <span className="footer-mark-face" style={{ ["--x" as string]: `${index * 33.3}%` }}>{letter}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function PublicFooter() {
   const [theme, toggle] = useTheme();
   const link = "hover:text-ink";
   return (
-    <footer className="border-t border-line text-sm text-muted">
-      <div className="mx-auto flex max-w-[1200px] flex-wrap items-center gap-x-8 gap-y-5 px-5 py-9 sm:px-8 lg:px-12">
+    <footer className="relative overflow-hidden border-t border-line text-sm text-muted">
+      <FooterMark />
+      <div className="relative mx-auto flex max-w-[1200px] flex-wrap items-center gap-x-8 gap-y-5 px-5 py-9 sm:px-8 lg:px-12">
         <span className="flex items-center gap-3"><Logo size={16} />Open source under the MIT License</span>
         <nav aria-label="More pages" className="flex flex-wrap gap-x-6 gap-y-2 font-semibold sm:ml-auto">
           <Link to="/docs" className={link}>Docs</Link>
