@@ -1,0 +1,46 @@
+{
+  "database": "nova",
+  "setup": "after",
+  "round": 3,
+  "version": "dev at f0032ea",
+  "settings": [
+    "--durability",
+    "group",
+    "--max-memory-bytes",
+    "3GiB"
+  ],
+  "load": {
+    "batch": 1000,
+    "bytes": 428592297,
+    "client_cpu_seconds": 0.9642460000000002,
+    "clients": 8,
+    "command": "load",
+    "points": 8640000,
+    "points_per_second": 1863414.9378371064,
+    "request_ms": {
+      "max": 19.59,
+      "p50": 4.028,
+      "p90": 5.653,
+      "p99": 11.612
+    },
+    "requests": 8640,
+    "seconds": 4.636648459,
+    "target": "nova",
+    "server_cpu_seconds": 8.06,
+    "server_cpu_us_per_point": 0.9328703703703705,
+    "peak_memory_bytes": 80486400
+  },
+  "settle_seconds": 12.00301718711853,
+  "disk_bytes": 10104832,
+  "memory_after_load_bytes": 17640448,
+  "check": {
+    "checked": {
+      "avg": 20,
+      "raw": 20,
+      "region": 10
+    },
+    "command": "check",
+    "ok": true,
+    "target": "nova"
+  }
+}
