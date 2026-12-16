@@ -193,6 +193,8 @@ Nova has not had a release yet.
   query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
   same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an
   answer that lacks points is still counted and refused where `incomplete_answers` says so.
+- **Answers in the protocol of Redis are written faster.** Whole numbers and values are written without Rust's general
+  formatting, which took a tenth of the processor time of `TS.RANGE`. They are written exactly as before.
 - **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
   is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
   queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
