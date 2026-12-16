@@ -21,6 +21,7 @@ mod metrics;
 mod power_loss;
 mod recovery;
 mod removal_policy;
+mod replication;
 mod required;
 mod reserve;
 mod restore;
@@ -81,6 +82,8 @@ use nova_storage::{
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
+use replication::Replication;
+pub use replication::{ChangeCursor, ReplicationOptions};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
@@ -164,6 +167,8 @@ struct Shared {
     gaps: GapBook,
     failures: Mutex<Failures>,
     hook: Hook,
+    /// Set if changes have positions for replication.
+    replication: OnceLock<Replication>,
     /// Held for its lock, and declared last so the log closes before the lock is released.
     _directory_lock: File,
 }
@@ -181,6 +186,33 @@ struct ActiveLog {
     /// Whether acknowledged writes may be missing from it, because the disk failed. Writes are refused
     /// until it is synchronized, and it is then replaced.
     is_suspect: bool,
+    /// With replication: how many changes the stream had before the first one of this log.
+    position: Option<u64>,
+    /// How many changes were added to the log, as far as this engine knows. Only counts with replication.
+    changes: u64,
+    /// The number and ID of the term that new logs belong to. Only counts with replication.
+    term: (u64, [u8; 16]),
+}
+
+impl ActiveLog {
+    const fn new(
+        number: u64,
+        wal: Wal,
+        bytes: u64,
+        position: Option<u64>,
+        term: (u64, [u8; 16]),
+    ) -> Self {
+        Self {
+            number,
+            wal,
+            bytes,
+            is_stuck: false,
+            is_suspect: false,
+            position,
+            changes: 0,
+            term,
+        }
+    }
 }
 
 /// Lets tests observe or fail the steps of a checkpoint.
@@ -232,6 +264,8 @@ pub struct EngineOptions {
     pub expiry_delay: Duration,
     /// When the disk counts as almost full.
     pub disk: DiskLimits,
+    /// Whether changes get positions for replication, and in which stream. Off by default, which changes nothing.
+    pub replication: Option<ReplicationOptions>,
 }
 
 impl Default for EngineOptions {
@@ -243,6 +277,7 @@ impl Default for EngineOptions {
             retention: None,
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
+            replication: None,
         }
     }
 }
@@ -722,7 +757,9 @@ impl Engine {
             retention,
             expiry_delay,
             disk: disk_limits,
+            replication,
         } = options.into();
+        let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
         let healed = heal_small_files(directory)?;
@@ -745,7 +782,7 @@ impl Engine {
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
-        logs::remove_before(directory, store.first_log())?;
+        logs::remove_before(directory, store.first_log(), keep_logs)?;
         logs::remove_unfinished(directory)?;
 
         let last_deletion = deletions.last_log();
@@ -770,6 +807,8 @@ impl Engine {
         let disk =
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
+        let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
+        let replicating = Replication::lock_for(replication, &active);
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -780,13 +819,7 @@ impl Engine {
             has_described: OnceLock::new(),
             expiry_delay,
             opened: Instant::now(),
-            log: Mutex::new(ActiveLog {
-                number,
-                wal,
-                bytes,
-                is_stuck: false,
-                is_suspect: false,
-            }),
+            log: Mutex::new(active),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             directory: directory.to_owned(),
@@ -801,6 +834,7 @@ impl Engine {
             gaps,
             failures: Mutex::default(),
             hook,
+            replication: replicating,
             _directory_lock: directory_lock,
         });
         shared.metrics.copies_healed.add(healed);
@@ -813,6 +847,7 @@ impl Engine {
         };
         engine.shared.note_missing(&missing)?;
         engine.shared.replay(&logs)?;
+        engine.shared.start_positions(replication)?;
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
         engine.roller = Some(Roller::start(Arc::clone(&engine.shared))?);
@@ -1035,6 +1070,8 @@ enum Origin {
     /// Nova itself, to the values of a rollup. Points wait for them before they can expire, so they can use some of the
     /// space that clients can't.
     Rollup,
+    /// A primary, through replication. Its writes were checked there.
+    Replica,
 }
 
 impl Shared {
@@ -1883,7 +1920,10 @@ impl Shared {
         } else {
             if is_fast {
                 self.add_unsynced(started);
+            } else if let Some(replication) = self.replication.get() {
+                replication.notify();
             }
+            log.changes += frames.len() as u64;
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
             // A mark in front of the frames counts too.
@@ -1934,18 +1974,21 @@ impl Shared {
             self.add_unsynced(Instant::now());
         }
         self.sync_contents(log)?;
-        let wal = self.with_reserve(|| Ok(Wal::create(logs::path(&self.directory, number))?))?;
+        let position = self
+            .replication
+            .get()
+            .and_then(|replication| replication.new_position(log));
+        let path = logs::path(&self.directory, number);
+        let wal = self.with_reserve(|| Ok(Wal::create_at(&path, position.as_ref())?))?;
         self.reach(Stage::LogCreated)?;
         let bytes = wal.file_bytes()?;
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
-        *log = ActiveLog {
-            number,
-            wal,
-            bytes,
-            is_stuck: false,
-            is_suspect: false,
-        };
+        let position = position.map(|position| position.position);
+        *log = ActiveLog::new(number, wal, bytes, position, log.term);
+        if let Some(replication) = self.replication.get() {
+            replication.note_new_log(log);
+        }
         self.write_memory().seal(Some(number), Some(closed));
         self.signals.request();
         Ok(())

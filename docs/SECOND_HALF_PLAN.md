@@ -1036,6 +1036,9 @@ documentation has to say so, and how an operator makes sure.
 
 ### N-45: Decide how failover should work
 
+**A design is proposed** as [RFC 0026](rfcs/0026-automatic-failover.md), with four questions for the owner. It
+recommends votes and leases among the servers, with a witness as the third voter.
+
 **Goal:** There is a reviewed design for automatic failover before anyone builds it.
 
 **Closes:**

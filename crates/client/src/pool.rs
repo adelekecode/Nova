@@ -100,7 +100,7 @@ impl Pool {
     }
 }
 
-async fn open(options: &Options) -> Result<Connection, Error> {
+pub(crate) async fn open(options: &Options) -> Result<Connection, Error> {
     let opening = Connection::open(options);
     match timeout(options.connect_timeout, opening).await {
         Ok(Ok(connection)) => Ok(connection),

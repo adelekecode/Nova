@@ -18,7 +18,10 @@ use nova_engine::{Durability, EngineOptions};
 use nova_types::Retention;
 use toml::de::{DeTable, DeValue};
 
-use crate::{IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory};
+use crate::{
+    IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits, concurrency::usable_memory,
+    replication::ReplicationSettings,
+};
 
 /// Stands for no address in `listen`.
 pub const OFF: &str = "off";
@@ -70,6 +73,8 @@ pub struct ServerConfig {
     pub engine: EngineOptions,
     /// Says which limits for memory Nova lowered because there is little, if it did.
     pub memory_note: Option<String>,
+    /// Whether this server sends its changes to replicas, or follows a primary.
+    pub replication: ReplicationSettings,
 }
 
 impl Default for ServerConfig {
@@ -98,6 +103,7 @@ impl Default for ServerConfig {
                 ..EngineOptions::default()
             },
             memory_note: None,
+            replication: ReplicationSettings::default(),
         }
     }
 }
@@ -342,6 +348,55 @@ fn settings() -> Vec<Setting> {
             "What a query answers if points that it needs can't be read: what there is, and what is missing (answer, \
              the default), or the error INCOMPLETE (refuse)",
             |config| &mut config.limits.incomplete_answers,
+        ),
+        setting(
+            "replication",
+            "Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. \
+             See docs/rfcs/0021-replication.md",
+            |config| &mut config.replication.enabled,
+        ),
+        setting(
+            "replication_log_bytes",
+            "How many bytes of logs to keep for replicas that were away, once their points are in segments. The \
+             default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy",
+            |config| &mut config.replication.log_bytes,
+        )
+        .in_bytes(),
+        setting(
+            "replica_of",
+            "Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty \
+             data directory: after the first start, the stored role counts",
+            |config| &mut config.replication.replica_of,
+        ),
+        setting(
+            "replica_name",
+            "How the primary shows this replica. The name of the machine by default",
+            |config| &mut config.replication.replica_name,
+        ),
+        setting(
+            "primary_user",
+            "The user as which a replica logs in to its primary. It needs the right replicate",
+            |config| &mut config.replication.primary_user,
+        ),
+        setting(
+            "primary_password_file",
+            "A file with the password with which a replica logs in to its primary",
+            |config| &mut config.replication.primary_password_file,
+        ),
+        setting(
+            "primary_tls",
+            "Whether a replica encrypts its connection to the primary",
+            |config| &mut config.replication.primary_tls,
+        ),
+        setting(
+            "primary_tls_ca",
+            "Certificates that a replica trusts for its primary, in PEM. Those of the system by default",
+            |config| &mut config.replication.primary_tls_ca,
+        ),
+        setting(
+            "primary_allow_unencrypted",
+            "Whether a replica may connect without encryption to a primary on another machine. Off by default",
+            |config| &mut config.replication.primary_allow_unencrypted,
         ),
         setting("no_banner", "Suppress the startup banner", |config| &mut config.no_banner),
     ]

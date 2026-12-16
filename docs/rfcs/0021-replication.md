@@ -1,7 +1,9 @@
 # RFC 0021: Replication
 
-- Status: proposed. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
+- Status: being built on `dev`. Part 1 and following a primary work; copying, promotion, and the rest follow. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
   which the owner hasn't confirmed yet. The [questions](#questions-for-the-owner) are at the end
+- Checked against the code on 2026-12-16. [What changed since the first version](#changes-on-2026-12-16) is listed
+  before the alternatives. Switching over without a person is [RFC 0026](0026-automatic-failover.md)
 - Roadmap: Milestone 11 (issues N-41 to N-44)
 
 ## Problem
@@ -21,7 +23,8 @@ or read until a new one is set up. Queries can't be spread over several machines
 
 ## Non-goals
 
-- Switching over without a person. N-45 designs that, and can build on the numbers here.
+- Switching over without a person. [RFC 0026](0026-automatic-failover.md) (N-45) designs that, and builds on the
+  terms here.
 - Several servers that accept writes for the same data, and dividing data among servers.
 - Replicas of replicas. A replica refuses to be followed, and names its primary.
 - Waiting for replicas before a write is confirmed. The protocol reports what each replica has, so a command for it can
@@ -89,22 +92,36 @@ the same one.
 
 ### In the log
 
-The log already has every write in the right order. With replication turned on, it gets two new kinds of records. They
-use the markers of [RFC 0003](0003-labels.md), which are assigned when this is built, because other work adds kinds as
-well.
+The log already has every write in the right order. Replication only uses salted logs, which every log has been since
+2026-12-15 ([RFC 0003](0003-labels.md)). When `replication` is turned on and the current log is still plain, Nova starts
+a new one first.
 
-**Start of a log.** This is the first record of each log, and doesn't count as a change:
+**The start of a log** already exists: 4 KiB at the beginning of each salted log, with the marker `FB FF`, the version
+of the start, and the salt, in two copies. With replication turned on, the start gets **version 3**, and each copy
+gets these fields after the salt:
 
 | Size | Field |
 | ---: | --- |
-| 2 | Marker |
 | 16 | ID of the stream |
 | 8 | Number of the term, `u64` |
 | 16 | ID of the term |
 | 8 | Position before the first change of this log, `u64` |
 
+Each copy then has 60 bytes instead of 12, and its checksum covers all of them. The start of version 3 has a payload of
+8 KiB, and its copies begin at bytes 12 and 4,096, so that one damaged block of 4 KiB still never hits both. A log gets
+its name only once its start is durable, so a log never has writes without a position. Logs without replication keep
+version 2, so nothing changes for them.
+
 So the position of every change follows from its place in the log, and ordinary writes don't get any longer. A log
 belongs to exactly one term. When a term begins, so does a log.
+
+**Marks don't count as changes.** Since 2026-12-15, a salted log notes after each synchronization how far it was
+synchronized, with the time (`FA FF`). Each server writes its own marks, and they are never sent. They give the primary
+the [mark for what may be sent](#what-may-be-sent) after a restart, and the time in the log for the [open
+question](#open-questions) about restoring to a chosen moment.
+
+The log gets one new kind of record. It uses a marker of [RFC 0003](0003-labels.md) that is assigned when this is
+built. `FF`, `FE`, `FD`, `FC`, `FB`, and `FA`, each followed by `FF`, are taken.
 
 **A change that isn't a write:**
 
@@ -167,10 +184,14 @@ the log is durable. Whoever reads the log for a replica never looks past that ma
 Reading happens in a task of its own for each replica, from the file. It never locks the log, and the writer never waits
 for it.
 
+**Only payloads are sent, never the headers of frames.** The checksum of each header in a salted log begins from the
+salt, which must never leave the server. So the primary checks each frame, sends its payload, and the replica writes it
+into its own log with its own salt. The CRC-32 of a change in `JOIN` is that of its payload.
+
 ### Keeping logs
 
 Today, a log is deleted as soon as its points are in segments. A replica that was away needs it for longer. So a log
-that isn't needed anymore moves to the directory `replication` and stays there until the logs in it are larger than
+that isn't needed anymore moves to the directory `kept-logs` and stays there until the logs in it are larger than
 `replication_log_bytes`.
 
 - **The default is 4 GiB, but at most 10% of the disk.** With 10,000 points per second in batches and about 50 bytes for
@@ -222,7 +243,7 @@ Each message has a length (`u32`, at most 1 MiB), a kind (1 byte), its contents,
 
 | Kind | From | Contents |
 | --- | --- | --- |
-| 1 `HELLO` | Replica | Its ID and name, the ID of the stream or zeros, the term and position of its last change, the CRC-32 of that change, and the highest kind of record that it understands |
+| 1 `JOIN` | Replica | Its ID and name, the ID of the stream or zeros, the term and position of its last change, the CRC-32 of that change, and the highest kind of record that it understands |
 | 2 `CONFIRM` | Replica | The position up to which everything is on its disk. After each synchronization, at least every second |
 | 3 `HAVE` | Replica | Which segments of an interrupted copy it has already |
 | 4 `TAKE_OVER` | Replica | [It is about to be promoted](#part-4-promoting-a-replica-n-44) |
@@ -231,12 +252,12 @@ Each message has a length (`u32`, at most 1 MiB), a kind (1 byte), its contents,
 | 11 `COPY` | Primary | A copy follows instead: its position, and path, length, and checksum of every file |
 | 12 `DATA` | Primary | Number of the file, position in it, and at most 64 KiB |
 | 13 `COPIED` | Primary | All files were sent, and the position from which on [queries are allowed](#the-copy) |
-| 14 `CHANGES` | Primary | The position before the first one, their number, and the records as in the log |
+| 14 `CHANGES` | Primary | The position before the first one, their number, and the payload of each record |
 | 15 `STATE` | Primary | Every second: its clock, its position, the position of the last change of a limit, and its default limit |
 | 16 `LAST` | Primary | It accepts no more writes, and its last position |
 | 17 `REFUSED` | Primary | A code and a text for people |
 
-After `HELLO`, the primary decides:
+After `JOIN`, the primary decides:
 
 | The replica's last change | Answer |
 | --- | --- |
@@ -303,7 +324,9 @@ The server logs a warning if the two differ.
 same command empties the server, which has cost people their data.
 
 All of them need the right `admin`. `REPLICATE` needs a right of its own, `replicate`, because a replica reads
-everything. With only one password, everyone who is logged in has both.
+everything. It becomes the fourth right, next to `read`, `write`, and `admin`, which exist already. Like them, it
+stands alone: a user with `read` can't follow a primary. With only one password, everyone who is logged in has all of
+them.
 
 ### The copy
 
@@ -487,7 +510,7 @@ before the last contact. Make sure that the old server is off, then use REPLICA 
 | Durability of the primary | A planned promotion | An unplanned one |
 | --- | --- | --- |
 | `always`, `group` | Nothing | What was confirmed and hadn't arrived: usually below one second, or as much as `nova_replica_lag_seconds` showed |
-| `fast` | Nothing | The same, and up to `max_unsynced_ms` more |
+| `fast`, the default of the server since 2026-12-15 | Nothing | The same, and up to `max_unsynced_ms` more, 1 second by default |
 
 If the disk of the old server still works, nothing of it is lost for good, see below.
 
@@ -510,7 +533,7 @@ made-up term. A server takes terms only from these connections:
 
 | Connection | What has to be true first |
 | --- | --- |
-| Another server called, and sent `REPLICATE` | It logged in with the right `replicate`, and its `HELLO` or `REPLACED` has the ID of this stream |
+| Another server called, and sent `REPLICATE` | It logged in with the right `replicate`, and its `JOIN` or `REPLACED` has the ID of this stream |
 | This server called another one | The address is the one in `replica_of`, in `REPLICA OF`, or of the primary that it followed. The answer has the ID of this stream |
 
 - Everything else is refused and changes nothing: with `NOPERM` without the right, and with `OTHER_STREAM` for another
@@ -622,14 +645,41 @@ time of a planned promotion, and how fast a replica catches up compared with the
 
 | Step | Issue | What it contains |
 | ---: | --- | --- |
-| 1 | N-41 | Both records, `REPLICATION`, the mark for durable changes, and keeping logs. Nothing is sent yet |
+| 1 | N-41 | The start of version 3, the record for other changes, `REPLICATION`, the mark for durable changes, and keeping logs. Nothing is sent yet |
 | 2 | N-41 | The messages and both sides as code without a network, with the fuzz target |
 | 3 | N-42 | Following, without a copy: only for a replica that begins together with an empty primary |
 | 4 | N-42 | The copy. It needs part 1 of the backups (N-26) |
 | 5 | N-43 | Refusing writes, metrics, `/ready`, and the documentation |
 | 6 | N-44 | Planned promotion, then `FORCE` and the old primary |
 
-Steps 1 to 3 can be built before the backups are done. Encryption (N-18) is needed before step 3 is released.
+The backups (N-26), users with rights, and encryption (N-18) are built, so nothing that this needs is missing. Only
+the [questions for the owner](#questions-for-the-owner) are open.
+
+## Changes on 2026-12-16
+
+The first version is from 2026-12-14. These parts of Nova changed since, and the RFC follows them now:
+
+| What changed in Nova | What changed here |
+| --- | --- |
+| Every new log is salted, and begins with a start of 4 KiB | The ID of the stream and the term go into the start, as its version 3. There is no record of its own for them |
+| The salt must never be in an answer or a message | `CHANGES` has payloads, and the replica frames them itself |
+| Logs have marks with the synchronized length and the time | Marks aren't changes and aren't sent. They answer half of an open question |
+| `fast` is the default of the server | The table of what can be lost says so |
+| The rights `read`, `write`, and `admin` exist | `replicate` is a fourth one |
+| [RFC 0022](0022-protocol-versions.md) makes `HELLO` a command for clients | The first message of a replica is called `JOIN` |
+| Backups and encryption are built | The rollout has no step that waits for them |
+| Automatic failover has a design | [RFC 0026](0026-automatic-failover.md) |
+
+## Changes while building it
+
+These came up while Part 1 was built, and the code follows them:
+
+| What the RFC said | What Nova does, and why |
+| --- | --- |
+| The start of a log gets version 3 with the stream and the term | A **position record** follows the start instead: a frame of its own with the marker `F9 FF`, the stream, the term, and the position before the next change. The start stays at version 2, so a server of an earlier version can still read the log as long as replication was never on, and a log can get a new term without a new start |
+| `CONTINUE` has the terms and the position | It has the **ID of the stream** first, because a new replica that joined with zeros has to learn it |
+| `COPY` has the position and the files | It has the ID of the stream first, for the same reason |
+| Kept logs are in the directory `replication` | They are in `kept-logs`, because on macOS, whose disks don't tell capitals from small letters by default, `replication` would be the same name as the file `REPLICATION` |
 
 ## Alternatives
 
@@ -655,8 +705,8 @@ These don't block acceptance:
 - Should an old primary that is replaced in a planned promotion follow the new one by itself? It would need to know at
   which address others reach it.
 - Can kept logs also serve for [restoring to a chosen
-  moment](0020-backup-and-restore.md#part-3-restoring-to-a-chosen-moment)? That needs the time in the log, which this
-  doesn't.
+  moment](0020-backup-and-restore.md#part-3-restoring-to-a-chosen-moment)? The marks give the time in the log, at least
+  once a second. What is missing is a way to stop at one of them, which RFC 0020 has to decide.
 
 ## Questions for the owner
 
