@@ -1,7 +1,8 @@
 # Comparing Nova with other databases
 
-**This is prepared and hasn't run yet.** It needs a dedicated Linux server. Until then, every number that Nova has
-published comes from a [laptop](#what-has-to-be-measured-again), and says nothing about other databases.
+**The full comparison needs a dedicated Linux server, and hasn't run on one yet.** The part with Redis has run on a
+shared GitHub machine: [Nova and Redis, 2026-12-16](../results/2026-12-16-redis-comparison/README.md). Other numbers
+that Nova has published come from a [laptop](#what-has-to-be-measured-again).
 
 The rules are simple: the same data, the same limits, and the same promise about a loss of power. If another database
 wins, the report says so.
