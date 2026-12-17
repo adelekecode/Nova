@@ -376,13 +376,10 @@ pub async fn serve_replicated(
                 connections.spawn(async move {
                     let http = shared.as_ref();
                     let Some(certificate) = certificate else {
-                        #[cfg(unix)]
-                        let halves = match socket::split(stream) {
+                        let halves = match split(stream) {
                             Ok(halves) => halves,
                             Err(error) => return (peer, Err(error.into())),
                         };
-                        #[cfg(not(unix))]
-                        let halves = stream.into_split();
                         return (peer, serve_one(halves, http, &services, stop, limits, &slot).await);
                     };
                     let accept = tls::accept(
@@ -708,6 +705,24 @@ async fn accept_any<'a>(doors: &'a [Option<Door<'a>>; 3]) -> (TcpStream, SocketA
         accepted = knock(second) => accepted,
         accepted = knock(third) => accepted,
     }
+}
+
+/// Splits a connection that isn't encrypted into the halves that read and write it.
+#[cfg(unix)]
+fn split(stream: tokio::net::TcpStream) -> std::io::Result<(socket::Reader, socket::Writer)> {
+    socket::split(stream)
+}
+
+/// Splits a connection that isn't encrypted into the halves that read and write it.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn split(
+    stream: tokio::net::TcpStream,
+) -> std::io::Result<(
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+)> {
+    Ok(stream.into_split())
 }
 
 /// Serves a connection, whatever it is made of.
