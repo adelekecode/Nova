@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
@@ -336,7 +336,8 @@ impl Resolved {
             let created_before = resolved.created.len();
             let expected = bytes + write.points() * memory::POINT_BYTES;
             let result = memory.check_room(expected).and_then(|()| {
-                memory.resolve(&write.records, expected, is_careful, &mut resolved.created)
+                let records = (&write.records[..], &write.hints[..]);
+                memory.resolve(records, expected, is_careful, &mut resolved.created)
             });
             resolved.results.push(match result {
                 Ok(points) => {
@@ -364,9 +365,12 @@ impl Resolved {
         for write in writes {
             bytes += write.points() * memory::POINT_BYTES;
             memory.check_room(bytes).ok()?;
-            let records = write.records.iter();
-            let found = records
-                .map(|record| Some((memory.index.id(&record.series)?, record.point.clone())));
+            let mut hints = Hints::new(&write.hints);
+            let records = write.records.iter().enumerate();
+            let found = records.map(|(at, record)| {
+                let id = memory.find(&record.series, hints.at(at))?;
+                Some((id, record.point.clone()))
+            });
             accepted.push(found.collect::<Option<Vec<_>>>()?);
         }
         Some(Self {
@@ -393,6 +397,49 @@ pub struct DirectCommit {
 pub struct PreparedWrite {
     records: Vec<WalRecord>,
     frame: WalFrame,
+    /// Where the series of some records were found before, by the position of the record, in order.
+    hints: Vec<(usize, Arc<SeriesHint>)>,
+}
+
+/// Where a series was found in memory the last time it was written, so that it can usually be found again without
+/// working out a hash of its name. It is only a guess, which is checked each time.
+#[derive(Debug)]
+pub struct SeriesHint(AtomicU64);
+
+impl Default for SeriesHint {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+/// Goes through the hints of a write, record by record.
+pub(crate) struct Hints<'a>(std::iter::Peekable<std::slice::Iter<'a, (usize, Arc<SeriesHint>)>>);
+
+impl<'a> Hints<'a> {
+    pub(crate) fn new(hints: &'a [(usize, Arc<SeriesHint>)]) -> Self {
+        Self(hints.iter().peekable())
+    }
+
+    /// Returns the hint of a record. Each call is for a later one than the call before.
+    pub(crate) fn at(&mut self, at: usize) -> Option<&'a SeriesHint> {
+        while self.0.next_if(|(other, _)| *other < at).is_some() {}
+        self.0
+            .next_if(|(other, _)| *other == at)
+            .map(|(_, hint)| &**hint)
+    }
+}
+
+impl SeriesHint {
+    pub(crate) fn get(&self) -> Option<SeriesId> {
+        let id = self.0.load(Relaxed);
+        (id != u64::MAX).then_some(SeriesId(id))
+    }
+
+    pub(crate) fn set(&self, id: SeriesId) {
+        if self.get() != Some(id) {
+            self.0.store(id.0, Relaxed);
+        }
+    }
 }
 
 impl PreparedWrite {
@@ -428,6 +475,7 @@ impl PreparedWrite {
         Ok(Self {
             records: vec![WalRecord { series, point }],
             frame,
+            hints: Vec::new(),
         })
     }
 
@@ -444,7 +492,21 @@ impl PreparedWrite {
             .map(|(series, point)| check_writable(&series).map(|()| WalRecord { series, point }))
             .collect::<Result<_, _>>()?;
         let frame = WalFrame::batch(&records)?;
-        Ok(Self { records, frame })
+        Ok(Self {
+            records,
+            frame,
+            hints: Vec::new(),
+        })
+    }
+
+    /// Adds where the series of some records may be, by the position of the record. Each position comes after the one
+    /// before.
+    #[must_use]
+    pub fn hinted(mut self, hints: Vec<(usize, Arc<SeriesHint>)>) -> Self {
+        debug_assert!(hints.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        debug_assert!(hints.last().is_none_or(|(at, _)| *at < self.records.len()));
+        self.hints = hints;
+        self
     }
 
     /// Returns the number of points.
@@ -458,7 +520,11 @@ impl PreparedWrite {
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
         let keys = self.series().map(key_bytes);
-        self.frame.size() + self.records.capacity() * size_of::<Point>() + keys.sum::<usize>()
+        let hints = self.hints.capacity() * size_of::<(usize, Arc<SeriesHint>)>();
+        self.frame.size()
+            + self.records.capacity() * size_of::<Point>()
+            + keys.sum::<usize>()
+            + hints
     }
 
     /// Keeps only what the log needs, for a write that has to wait.
@@ -505,6 +571,7 @@ impl PackedWrite {
         Ok(PreparedWrite {
             records: self.frame.records()?,
             frame: self.frame,
+            hints: Vec::new(),
         })
     }
 }
@@ -2844,7 +2911,11 @@ mod tests {
             point: one.clone(),
         }];
         let frame = WalFrame::batch(&records).unwrap();
-        let written = engine.commit(vec![PreparedWrite { records, frame }]);
+        let written = engine.commit(vec![PreparedWrite {
+            records,
+            frame,
+            hints: Vec::new(),
+        }]);
         assert!(written.unwrap().iter().all(Result::is_ok));
         drop(engine);
         // Once from the log, and once from a segment.

@@ -71,6 +71,10 @@ pub struct PrimaryReport {
     pub position: Option<Position>,
     pub behind_changes: Option<u64>,
     pub behind_ms: Option<u64>,
+    /// How far this server's clock is ahead of the primary's, in milliseconds. Not known until the primary said.
+    pub clock_off_ms: Option<i64>,
+    /// How this server's clock or default limit differs from the primary's, if it does by too much.
+    pub unfit: Option<String>,
 }
 
 /// Measures the logs that are kept for replicas now and then, until the server stops. Measuring reads a directory, so
@@ -103,6 +107,11 @@ impl Hub {
             behind_ms: replica.behind_ms,
         });
         let primary = (role == Role::Replica).then(|| {
+            let comparison = self.comparison();
+            let unfit = match comparison.map(|comparison| comparison.fit()) {
+                Some(super::fit::Fit::Unfit(reasons)) => Some(reasons),
+                _ => None,
+            };
             let address = self.primary_address();
             let mut following = self.lock_following();
             let heard = following.primary.as_ref().map(|state| state.position);
@@ -115,6 +124,8 @@ impl Hub {
                 position: heard,
                 behind_changes: heard.map(|heard| heard.get().saturating_sub(own.get())),
                 behind_ms,
+                clock_off_ms: comparison.map(|comparison| comparison.clock_off_ms),
+                unfit,
             }
         });
         Report {
@@ -212,6 +223,12 @@ impl Report {
             if let (Some(changes), Some(ms)) = (primary.behind_changes, primary.behind_ms) {
                 line("behind_changes", changes.to_string());
                 line("behind_ms", ms.to_string());
+            }
+            if let Some(off) = primary.clock_off_ms {
+                line("clock_off_ms", off.to_string());
+            }
+            if let Some(unfit) = &primary.unfit {
+                line("unfit_to_promote", unfit.clone());
             }
             if let Some(failure) = &primary.failure {
                 line("primary_failure", failure.clone());

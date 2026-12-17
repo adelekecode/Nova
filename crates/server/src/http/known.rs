@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use nova_engine::PreparedWrite;
+use nova_engine::{PreparedWrite, SeriesHint};
 use nova_protocol::ParseError;
 use nova_types::{IdHasher, SeriesKey};
 
@@ -29,6 +29,8 @@ pub struct Known {
     pub key: SeriesKey,
     /// How many bytes of a record one of its points takes.
     pub size: u32,
+    /// Where it was found the last time that it was written.
+    pub hint: Arc<SeriesHint>,
 }
 
 impl Known {
@@ -47,6 +49,7 @@ impl Known {
             name: name.into_boxed_str(),
             key,
             size: u32::try_from(size).unwrap_or(u32::MAX),
+            hint: Arc::default(),
         })
     }
 
@@ -55,7 +58,11 @@ impl Known {
         let labels = self.key.labels.iter();
         let labels = labels
             .map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len() + 32);
-        size_of::<Self>() + 2 * self.name.len() + labels.sum::<usize>() + 2 * ENTRY_BYTES
+        size_of::<Self>()
+            + size_of::<SeriesHint>()
+            + 2 * self.name.len()
+            + labels.sum::<usize>()
+            + 2 * ENTRY_BYTES
     }
 }
 
@@ -98,12 +105,21 @@ impl KnownSeries {
         }
     }
 
+    /// Works out the hash of a text, which a request can use for its own table too.
+    pub fn hash(&self, text: &str) -> u64 {
+        self.hasher.hash_one(text)
+    }
+
     /// The hash of a text, and the shard that holds it.
     fn shard(&self, text: &str) -> (u64, MutexGuard<'_, Shard>) {
-        let hash = self.hasher.hash_one(text);
+        let hash = self.hash(text);
+        (hash, self.shard_of(hash))
+    }
+
+    fn shard_of(&self, hash: u64) -> MutexGuard<'_, Shard> {
         // The table of the shard mixes the hash again, so the same bits can choose the shard.
         let shard = &self.shards[(hash >> 32) as usize % SHARDS];
-        (hash, shard.lock().unwrap_or_else(PoisonError::into_inner))
+        shard.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns a series that a text named before, if it is still known.
@@ -125,16 +141,24 @@ impl KnownSeries {
     }
 
     /// Calls `use_it` with the series that a text names, and remembers it. Fails if no point of it can be stored.
+    #[cfg(test)]
     pub fn read_with<T>(
         &self,
         text: &str,
         use_it: impl FnOnce(&Arc<Known>) -> T,
     ) -> Result<T, Refusal> {
-        {
-            let (hash, shard) = self.shard(text);
-            if let Some(known) = shard.get(hash, text) {
-                return Ok(use_it(known));
-            }
+        self.read_hashed(self.hash(text), text, use_it)
+    }
+
+    /// Does the same with the [`Self::hash`] of the text.
+    pub fn read_hashed<T>(
+        &self,
+        hash: u64,
+        text: &str,
+        use_it: impl FnOnce(&Arc<Known>) -> T,
+    ) -> Result<T, Refusal> {
+        if let Some(known) = self.shard_of(hash).get(hash, text) {
+            return Ok(use_it(known));
         }
         let known = Arc::new(Known::read(text)?);
         // So that it is also found by the name that a part of a request has.

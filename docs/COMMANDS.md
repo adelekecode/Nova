@@ -344,7 +344,9 @@ its primary in the message. Over Redis, the code is `READONLY`, as Redis clients
 
 `REPLICA` shows on one line the role of the server (`off`, `primary`, `replica`, `handing_over`, `replaced`, or
 `installing`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
-it is connected, how many changes and milliseconds it is behind, and how many copies it got. A primary adds one
+it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
+its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
+primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
 the end. It needs the right `admin`.
 
@@ -365,6 +367,11 @@ When the primary doesn't answer, `REPLICA PROMOTE` is refused with `PRIMARY_UNRE
 of the replica is. **Make sure that the old primary is off**, then send `REPLICA PROMOTE FORCE`: the replica becomes the
 primary with what it has. Writes that only the old primary had are lost, and two primaries that both accept writes
 would part ways for good. A replica that is still receiving a copy of the data can't be promoted at all.
+
+After a promotion, the new primary deletes expired points by its own clock and its own default `retention`, once
+`expiry_delay_ms` is over. If its clock differs from the old primary's by more than a minute, or its default `retention`
+does, the answer is `OK` followed by what differs, for example `OK its default limit is forever, and the primary's is
+30d`. A replica that hasn't heard from its primary since it started says that it couldn't compare.
 
 `REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
 again, in a new term. Other replicas don't follow the new primary by themselves yet: send them `REPLICA OF`. Both
@@ -418,6 +425,8 @@ witness, the voters take a replica for the primary when the old one is gone for 
 - The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
   and the new primary lacks stays in its log.
 - A primary whose disk has kept writes waiting for `failover_stall_ms` gives up its lease, so a replica takes over.
+- A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
+  does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
 - `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
   voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
   without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server

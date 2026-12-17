@@ -112,19 +112,21 @@ impl Hub {
         match command {
             ReplicaCommand::Show => Ok(Reply::Bulk(show(&self.report()))),
             ReplicaCommand::Promote { force } => {
+                let warning = self.promotion_warning();
                 let message = self.promote(force).await?;
                 info!(message, "promoted");
-                Ok(Reply::ok())
+                Ok(promoted(warning))
             }
             ReplicaCommand::PromoteAlone => {
+                let warning = self.promotion_warning();
                 let message = self.promote_alone().await?;
                 warn!(message, "promoted without the voters");
-                Ok(Reply::ok())
+                Ok(promoted(warning))
             }
             ReplicaCommand::Of(address) => {
                 let (message, set_aside) = self.follow_other(&address).await?;
                 info!(message, "REPLICA OF");
-                Ok(set_aside.map_or_else(Reply::ok, |text| Reply::Simple(format!("OK {text}"))))
+                Ok(with_warning(set_aside))
             }
         }
     }
@@ -510,6 +512,12 @@ pub fn show(report: &Report) -> String {
             field("behind_ms", &ms);
         }
         field("copies", &report.copies);
+        if let Some(off) = primary.clock_off_ms {
+            field("clock_off_ms", &off);
+        }
+        if primary.unfit.is_some() {
+            field("fits_primary", &false);
+        }
         failure = primary.failure.as_deref();
     }
     for replica in &report.replicas {
@@ -560,6 +568,32 @@ fn copy_incomplete() -> Refusal {
 }
 
 /// What a promotion answers.
+/// `OK`, followed by a warning if there is one.
+fn with_warning(warning: Option<String>) -> Reply {
+    warning.map_or_else(Reply::ok, |text| Reply::Simple(format!("OK {text}")))
+}
+
+impl Hub {
+    /// What a replica says when it is promoted although its clock or default limit differs from the primary's, or
+    /// although it can't tell. A server that isn't a replica has no primary to compare with.
+    fn promotion_warning(&self) -> Option<String> {
+        (self.role() == Role::Replica)
+            .then(|| self.fit().warning())
+            .flatten()
+    }
+}
+
+/// Answers a promotion that succeeded, with its warning.
+fn promoted(warning: Option<String>) -> Reply {
+    if let Some(text) = &warning {
+        warn!(
+            warning = text.as_str(),
+            "promoted with a clock or default limit that may be wrong"
+        );
+    }
+    with_warning(warning)
+}
+
 pub fn promoted_message(term: &Term) -> String {
     format!(
         "this server is the primary of term {} from position {} on",

@@ -278,7 +278,7 @@ async fn make_copy(
                     clock_ms: now_ms(),
                     position: Position::new(hub.engine.replication_position().unwrap_or(0)),
                     last_limit_change: Position::new(hub.engine.last_limit_change()),
-                    default_limit_ms: 0,
+                    default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
                 });
                 send(writer, &state).await?;
             }
