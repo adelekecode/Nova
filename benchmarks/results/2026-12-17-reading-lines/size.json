@@ -1,0 +1,27 @@
+{
+  "nova.before": {
+    "disk_bytes": 10117120,
+    "apparent_bytes": 10085453,
+    "points": 8640000
+  },
+  "victoriametrics.before": {
+    "disk_bytes": 11448320,
+    "apparent_bytes": 11308525,
+    "points": 8640000
+  },
+  "questdb.before": {
+    "disk_bytes": 1088593920,
+    "apparent_bytes": 1086874203,
+    "points": 8640000
+  },
+  "timescaledb.before": {
+    "disk_bytes": 2290053120,
+    "apparent_bytes": 2289861743,
+    "points": 8640000
+  },
+  "timescaledb.columnstore": {
+    "disk_bytes": 1184817152,
+    "apparent_bytes": 1184638063,
+    "points": 8640000
+  }
+}

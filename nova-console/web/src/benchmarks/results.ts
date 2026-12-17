@@ -1,13 +1,13 @@
 /**
- * Nova next to VictoriaMetrics, QuestDB, and TimescaleDB, measured again on 16 December 2026 after Nova's writes got
- * faster. The numbers come from benchmarks/results/2026-12-16-faster-writes/summary.json, which benchmarks/comparison/http_compare.py writes, and
+ * Nova next to VictoriaMetrics, QuestDB, and TimescaleDB, measured again on 17 December 2026 after Nova's writes got
+ * faster once more. The numbers come from benchmarks/results/2026-12-17-reading-lines/summary.json, which benchmarks/comparison/http_compare.py writes, and
  * the README.md next to it says how they were taken. Only this file reads it, so the pages stay as they are if it
  * changes shape.
  */
-import summary from "../../../../benchmarks/results/2026-12-16-faster-writes/summary.json";
+import summary from "../../../../benchmarks/results/2026-12-17-reading-lines/summary.json";
 
-export const MEASURED = "16 December 2026";
-export const REPORT = "https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-16-faster-writes/README.md";
+export const MEASURED = "17 December 2026";
+export const REPORT = "https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-17-reading-lines/README.md";
 export const HARNESS = "https://github.com/adelekecode/Nova/tree/dev/benchmarks/comparison";
 
 /** The median of three rounds, with the lowest and the highest. */
