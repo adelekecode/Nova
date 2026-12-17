@@ -134,6 +134,16 @@ impl KnownSeries {
         shard.get(hash, text).map(use_it)
     }
 
+    /// Does the same with the [`Self::hash`] of the text.
+    pub fn with_hashed<T>(
+        &self,
+        hash: u64,
+        text: &str,
+        use_it: impl FnOnce(&Arc<Known>) -> T,
+    ) -> Option<T> {
+        self.shard_of(hash).get(hash, text).map(use_it)
+    }
+
     /// Returns the series that a text names, and remembers it. Fails if no point of it can be stored.
     #[cfg(test)]
     pub fn read(&self, text: &str) -> Result<Arc<Known>, Refusal> {
