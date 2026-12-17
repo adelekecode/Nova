@@ -1,0 +1,65 @@
+{
+  "nova.before": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 2
+    },
+    "points_per_second": 1740.9460174266014
+  },
+  "victoriametrics.before": {
+    "writes": 1000,
+    "syncs": {},
+    "points_per_second": 2756.030226518979
+  },
+  "questdb.before": {
+    "writes": 1000,
+    "syncs": {
+      "sync_file_range": 12016,
+      "fdatasync": 6096,
+      "fsync": 9,
+      "msync": 6
+    },
+    "points_per_second": 197.2582152756197
+  },
+  "timescaledb.before": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 4,
+      "fsync": 4
+    },
+    "points_per_second": 2221.39093330716
+  },
+  "timescaledb.columnstore": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 5,
+      "fsync": 4
+    },
+    "points_per_second": 1916.997952987412
+  },
+  "nova.after": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 1000
+    },
+    "points_per_second": 773.4267252291461
+  },
+  "questdb.after": {
+    "writes": 1000,
+    "syncs": {
+      "sync_file_range": 12016,
+      "fdatasync": 7003,
+      "msync": 1008,
+      "fsync": 9
+    },
+    "points_per_second": 164.61169918052613
+  },
+  "timescaledb.after": {
+    "writes": 1000,
+    "syncs": {
+      "fdatasync": 1000,
+      "fsync": 4
+    },
+    "points_per_second": 1098.3260660648796
+  }
+}
