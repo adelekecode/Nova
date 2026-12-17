@@ -273,7 +273,7 @@ pub async fn serve(
                 let Session {
                     input, shutdown, ..
                 } = session;
-                let rest = input.bytes[input.start..].to_vec();
+                let rest = input.rest().to_vec();
                 let hub = Arc::clone(hub);
                 return replication::serve_voter(input.reader, rest, hub, from, shutdown).await;
             }
@@ -284,7 +284,7 @@ pub async fn serve(
                     shutdown,
                     ..
                 } = session;
-                let rest = input.bytes[input.start..].to_vec();
+                let rest = input.rest().to_vec();
                 let hub = Arc::clone(hub);
                 return replication::serve_replica(
                     input.reader,
