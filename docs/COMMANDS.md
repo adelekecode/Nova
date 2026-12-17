@@ -28,6 +28,10 @@ to write and query over HTTP.
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
+| `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
+| `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
+| `REPLICA OF <address>` | Follow [another primary](#following-another-primary) of the same data |
+| `REPLICATE <lowest> <highest>` | Only for replicas: turn this connection into a [replication](#replication) stream |
 
 A series is a metric name with optional labels, such as `cpu.usage` or
 `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter. Values can contain
@@ -328,6 +332,111 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 
 Times are in milliseconds since 1970. `nova-cli` shows them as dates.
 
+## Replication
+
+A replica connects to its primary like any client, logs in as a user with the right `replicate`, and sends
+`REPLICATE 1 1`. If the primary has the setting `replication`, it answers `OK 1 <version of Nova>`, and from then on
+both send binary messages on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol) describes. No other
+client needs this command.
+
+A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
+its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
+
+`REPLICA` shows on one line the role of the server (`off`, `primary`, `replica`, `handing_over`, `replaced`, or
+`installing`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
+it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
+its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
+primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
+`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
+the end. It needs the right `admin`.
+
+### Promoting a replica
+
+`REPLICA PROMOTE`, sent to a replica, makes it the primary without losing a write:
+
+1. The replica asks its primary to hand over. The primary refuses writes from then on, with `READ_ONLY`.
+2. The primary sends its last changes, and the replica stores them.
+3. The replica begins a new term, accepts writes, and answers `OK`.
+4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.
+
+If the primary doesn't send its last changes within 30 seconds, the replica gives up with `PROMOTE_FAILED`, and the
+primary accepts writes again. If the connection breaks after the primary stopped accepting writes, it keeps refusing
+them, since it can't know whether the replica took over.
+
+When the primary doesn't answer, `REPLICA PROMOTE` is refused with `PRIMARY_UNREACHABLE`, which says how recent the data
+of the replica is. **Make sure that the old primary is off**, then send `REPLICA PROMOTE FORCE`: the replica becomes the
+primary with what it has. Writes that only the old primary had are lost, and two primaries that both accept writes
+would part ways for good. A replica that is still receiving a copy of the data can't be promoted at all.
+
+After a promotion, the new primary deletes expired points by its own clock and its own default `retention`, once
+`expiry_delay_ms` is over. If its clock differs from the old primary's by more than a minute, or its default `retention`
+does, the answer is `OK` followed by what differs, for example `OK its default limit is forever, and the primary's is
+30d`. A replica that hasn't heard from its primary since it started says that it couldn't compare.
+
+`REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
+again, in a new term. Other replicas don't follow the new primary by themselves yet: send them `REPLICA OF`. Both
+commands need the right `admin`.
+
+### Following another primary
+
+`REPLICA OF <address>` makes a replica follow another primary, and makes an old primary a replica of the new one, also
+one that still accepts writes because it never heard of the promotion. First it asks the other server whether it has
+every change of this one. An old primary stops accepting writes before it asks, and accepts them again if the answer is
+an error.
+
+- **If it does,** the answer is `OK`, and this server follows it from where it is, also after a restart.
+- **If this server has changes that the other one lacks,** such as the last writes of an old primary that weren't
+  copied before a forced promotion, it writes them to a file of their own in the directory `replaced` of its data
+  directory, such as `replaced/3-20261216T104500Z.changes`, and gets a new copy of the other server's data. The answer
+  is `OK`, then how many changes and points there are, over which time, and the name of the file. The log says the
+  same. Until the copy is in place, which needs a restart as for any replica, this server can't be promoted.
+- **If its logs don't have all of those changes anymore,** they can't be set aside, and the answer is `CHANGES_LOST`.
+  Nothing changed. Keep the data directory if they matter, and start a new replica with an empty one.
+- **If the other server doesn't answer or refuses,** the answer is `PRIMARY_UNREACHABLE`.
+
+`nova-server changes <file>` prints what such a file has as commands, such as `WRITE` and `DELETE`, one change after
+another. Nothing is sent: somebody may have written a newer value since, so you decide which to send again to the
+primary. It needs no setting, and the file stays as it is:
+
+```
+$ nova-server changes /var/lib/nova/replaced/3-20261216T104500Z.changes
+# The changes after position 48210 that only this server had, as commands. ...
+# change 48211
+WRITE cpu{host="a"} 1797417900000 0.42
+# change 48212
+DELETE cpu{host="b"} 1797417000000 1797417900000
+# 2 changes with 1 point from 2026-12-16 10:45:00 UTC to 2026-12-16 10:45:00 UTC
+```
+
+With failover on, a primary can't follow another server, since the voters choose the primary; a server that the voters
+replaced can. It needs the right `admin`.
+
+### Automatic failover
+
+With the setting [`failover`](OPERATIONS.md#settings) `"on"` and three voters, such as a primary, a replica, and a
+witness, the voters take a replica for the primary when the old one is gone for about 5 seconds, as [RFC
+0026](rfcs/0026-automatic-failover.md) describes:
+
+- The primary accepts writes only while a majority of the voters confirm it, and refuses them with `NO_MAJORITY`
+  otherwise. A primary that is cut off stops within `failover_lease_ms`.
+- The replica that wins becomes the primary in a new term, and the other replicas follow it by themselves. The settings
+  `primary_user`, `primary_password_file`, and `primary_tls` count for every voter on every server with data, since any
+  of them may follow another one.
+- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
+  and the new primary lacks stays in its log.
+- A primary whose disk has kept writes waiting for `failover_stall_ms` gives up its lease, so a replica takes over.
+- A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
+  does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
+- `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
+  voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
+  without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server
+  that isn't a replica, both are refused with `FAILOVER_ON`.
+- If two of three voters are lost for good, no majority is left and nothing is promoted, since the survivor can't know
+  whether the others are off. **Make sure that they are**, then send `REPLICA PROMOTE ALONE`: it turns failover off on
+  this server, and makes a replica the primary without votes. Sent to a primary that refuses writes with `NO_MAJORITY`,
+  it only turns failover off, so that the primary accepts writes again. Failover stays off after a restart, until you
+  delete the file `FAILOVER_OFF` in the data directory; the other servers have to follow this one again first.
+
 ## Logging in
 
 If the server [has a password](OPERATIONS.md#passwords), `AUTH` has to be the first command of each connection:
@@ -424,6 +533,22 @@ identifier that a client can match on without parsing the human-readable message
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
+| `READ_ONLY` | The server is a [replica](#replication) and accepts no writes. The message names the primary. A primary that hands over to a replica answers the same |
+| `REPLACED` | A replica [took over](#promoting-a-replica) from this server, which accepts no writes. The message names it |
+| `NOT_REPLICA` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to one that can't follow another now |
+| `CHANGES_LOST` | `REPLICA OF`: this server has changes that the other one lacks, and its logs don't have all of them anymore, so they can't be set aside. Nothing changed |
+| `REPLICA_OF_FAILED` | `REPLICA OF` couldn't set changes aside or store the new role. The message says why |
+| `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
+| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
+| `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
+| `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
+| `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
+| `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
+| `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
+| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
+| `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
+| `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
+| `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
 | `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |

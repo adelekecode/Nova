@@ -51,8 +51,11 @@ competitor versions, and methodology. Nova stores millions of points per second 
 
 - [x] Formatting, strict linting, unit tests, and documentation tests in CI
 - [x] Property-based tests for parsers and persistent formats
-- [ ] Fuzz targets for protocol, WAL, segment, and snapshot decoders
-- [ ] Sanitizer and Miri jobs for critical unsafe-free code paths
+- [x] Fuzz targets for protocol, WAL, segment, and snapshot decoders. [They](fuzz/README.md) also cover the manifest,
+  backups, rules, deletions, HTTP, PromQL, and data from Prometheus, and all of them run each week. The index has no
+  snapshot to read, because it isn't stored ([RFC 0025](docs/rfcs/0025-store-the-index.md))
+- [ ] Sanitizer and Miri jobs for critical unsafe-free code paths. Both run each week, but the sanitizer hasn't
+  finished a run on GitHub yet
 - [x] Cross-platform CI for Linux and macOS
 - [x] Supported Rust version policy
 
@@ -109,7 +112,8 @@ Build the measurement system before optimizing the engine.
   high-cardinality labels
 - [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
 - [ ] Soak tests lasting hours and days
-- [ ] Flamegraph and allocation profiling scripts
+- [x] Flamegraph and allocation profiling scripts ([how to use them](scripts/README.md)). A flame graph hasn't been
+  recorded yet
 - [x] Machine-readable benchmark results and regression thresholds
 - [x] Internal metrics for commands, errors, queue depth, WAL latency, memory, and disk activity
 - [x] Health, readiness, and diagnostics endpoints
@@ -134,7 +138,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Configurable durability modes: always-sync, group commit, and a fast mode, which is the default
 - [x] Group commit that shares each sync without adding a delay
 - [x] Single logical command executor benchmarked against sharded alternatives
-- [ ] Background worker scheduling isolated from foreground latency
+- [ ] Background worker scheduling isolated from foreground latency. Background work has a thread of its own and waits
+  for room on a full disk. A limit on how much it writes waits for measurements on slow disks
 
 **Exit criteria**
 
@@ -172,7 +177,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Run-length encoding for repeated values and regular intervals
 - [x] Decimal codec for values with few decimal places, and for counters
 - [x] Dictionary encoding for repeated labels and metadata
-- [~] Optional LZ4/Zstandard compression for appropriate blocks
+- [x] Optional LZ4/Zstandard compression for appropriate blocks. Names, labels, and the index of a segment are
+  compressed with LZ4. Zstandard would save too little ([RFC 0014](docs/rfcs/0014-segment-format-2.md))
 - [x] Codec selection by measured data characteristics
 - [~] Zero-copy or low-copy decoding interfaces
 - [x] Corruption, truncation, and decompression-bomb protections
@@ -196,7 +202,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
-- [ ] Protections against adversarial label explosions
+- [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and a benchmark of
+  their effect doesn't
 
 **Exit criteria**
 
@@ -216,7 +223,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
 - [x] Time buckets and downsampling
 - [x] Grouping by labels
-- [ ] Aggregate pushdown into segment scans
+- [x] Aggregate pushdown into segment scans. `MIN`, `MAX`, `COUNT`, `SUM`, `AVG`, and `LAST 1` use what each block
+  stores, without reading its points
 - [ ] Vectorized/SIMD execution where benchmarks justify it
 - [x] Query memory budgets, deadlines, cancellation, and result limits
 - [x] Consistent-read semantics during concurrent ingestion and compaction
@@ -235,8 +243,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Leveled or size-tiered compaction chosen by workload measurements
 - [x] Crash-safe segment replacement
 - [x] Read correctness while compaction is active
-- [ ] Automatic rollups such as 1 second → 1 minute → 1 hour
-- [ ] User-defined rollup functions and retention windows
+- [x] Automatic rollups such as 1 second → 1 minute → 1 hour. Each width is a rule of its own, set with
+  [`ROLLUP SET`](docs/COMMANDS.md#rollups)
+- [x] User-defined rollup functions and retention windows. Each rollup keeps any of `MIN`, `MAX`, `SUM`, and `COUNT`,
+  for as long as its own limit says
 - [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
 - [ ] Administrative dry-run and explain commands
@@ -259,7 +269,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
 - [x] Go, Python, Java, and TypeScript clients based on demonstrated demand
-- [ ] Grafana data-source integration
+- [ ] Grafana data-source integration. Grafana's own Prometheus data source works with Nova
+  ([how to set it up](docs/PROMQL.md#using-it)), and a ready dashboard doesn't exist yet
 - [x] Docker image, Compose example, and package artifacts
 
 **Exit criteria**
@@ -271,16 +282,19 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 ## Milestone 10 — production operations
 
 - [x] Stable configuration schema and validation
-- [ ] Online backup and verified restore
+- [x] Online backup and verified restore ([how to use them](docs/OPERATIONS.md#backups))
 - [ ] Point-in-time recovery boundaries
-- [ ] Authentication, authorization, and TLS
+- [x] Authentication, authorization, and TLS: a [password](docs/OPERATIONS.md#passwords),
+  [users with rights](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption)
 - [ ] Audit logging for administrative actions
 - [ ] Per-tenant quotas and resource isolation where multi-tenancy is enabled
 - [ ] Upgrade, downgrade, and rollback procedures
 - [ ] Storage migration tooling
 - [ ] Kubernetes manifests, Helm chart, and operator only after process semantics stabilize
-- [ ] Capacity-planning guide and production runbooks
-- [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults
+- [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
+  [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
+- [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
+  power, full and slow disks, and memory pressure are tested, and clock changes and network faults aren't
 - [ ] Release candidates and long-running upgrade tests
 
 **Exit criteria**

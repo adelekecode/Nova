@@ -82,6 +82,7 @@ use nova_protocol::{Command, QueryCommand, RetentionCommand, parse_result, parse
 use tokio::time::sleep;
 
 pub use batch::Batch;
+pub use connection::Switched;
 #[cfg(feature = "tls")]
 pub use encryption::Encryption;
 pub use error::Error;

@@ -11,6 +11,7 @@ import { SignIn } from "./pages/sign-in.tsx";
 // Most visitors of the first page never open the console, so it is loaded when it is needed.
 const Docs = lazy(() => import("./pages/docs.tsx"));
 const Console = lazy(() => import("./pages/console.tsx"));
+const Benchmarks = lazy(() => import("./pages/benchmarks.tsx").then((module) => ({ default: module.Benchmarks })));
 
 // After a new version is out, the parts of the old one are gone, and an open page can't load them. Loading the page
 // again gets the new version. Not more than once in a short time, so a real problem shows instead of a loop.
@@ -38,6 +39,7 @@ createRoot(document.getElementById("root")!).render(
           <Routes>
             <Route index element={<Landing />} />
             <Route path="signin" element={<SignIn />} />
+            <Route path="benchmarks" element={<Benchmarks />} />
             <Route path="docs/*" element={<Docs />} />
             <Route path="app/*" element={<Console />} />
             <Route path="*" element={<NotFound />} />

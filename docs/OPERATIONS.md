@@ -40,7 +40,7 @@ target/release/nova-cli`. It does this, and waits until Nova answers:
 changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
 
 The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
-without any privileges, and with [two heaps of memory](#when-memory-gets-short). If it stops because of a crash or
+without any privileges. If it stops because of a crash or
 a kill, systemd starts it again after 5 seconds, and Nova [recovers by itself](#durability). If a start fails, such as
 on a disk that doesn't answer for a while, systemd tries again every 5 seconds and never gives up, so Nova runs again
 once the cause is gone. A mistake in the settings is retried too, and `journalctl` shows it. A stop with `systemctl
@@ -248,7 +248,8 @@ nobody can find the password with it.
 | --- | --- |
 | `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, and `BACKUP` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP`, and `REPLICA` |
+| `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
@@ -335,7 +336,8 @@ cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
 | Path | Answer |
 | --- | --- |
 | `/health` | 200, or 503 if the server has to be restarted |
-| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops |
+| `/ready` | 200 while the server accepts commands, or 503 while it starts or stops. A replica also answers 503 until it has the data of its primary, and while it is further behind than `max_replica_lag_ms` |
+| `/ready?role=primary` | Like `/ready`, and 503 unless the server accepts writes: the primary in [replication](rfcs/0021-replication.md), with a lease from the voters once `failover` is on. For a load balancer that sends writes only there |
 | `/metrics` | Metrics for Prometheus and other systems that read OpenMetrics |
 | `/status` | A summary, and what is wrong at the moment, with the [page](guides/problems/README.md) that says what to do |
 
@@ -760,6 +762,7 @@ the directory, or write `./~/` to use it.
 | `max_memory_bytes` | `2GiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory for points and series. Writes wait for points to move to disk when it is reached. If it isn't set, Nova uses less on Linux if a quarter of the memory is less |
 | `max_segment_points` | `1000000` | a whole number of at least 1 | Points after which a memory segment moves to disk |
 | `max_segment_bytes` | `64MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Bytes after which a memory segment moves to disk |
+| `max_segment_age_ms` | `10000` | a whole number | How long the first point of a memory segment can wait before the segment moves to disk, in milliseconds. With 0, it waits until the segment is full |
 | `max_concurrent_queries` | `automatic` | a whole number of at least 1 | Maximum number of queries that run at once. Others wait. The default is one less than the number of cores, but at least 4, and not more than can share an eighth of the memory |
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
@@ -767,6 +770,27 @@ the directory, or write `./~/` to use it.
 | `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
+| `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
+| `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
+| `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
+| `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
+| `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
+| `primary_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a replica logs in to its primary. It needs the right replicate |
+| `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
+| `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
+| `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
+| `primary_allow_unencrypted` | `false` | true or false | Whether a replica may connect without encryption to a primary on another machine. Off by default |
+| `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md |
+| `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
+| `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
+| `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
+| `failover_stall_ms` | `30000` | a whole number of at least 1000 | How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of a primary and stops standing for one. A disk that is full doesn't count |
+| `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
+| `voters_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a voter logs in to the others. It needs the right replicate |
+| `voters_password_file` | not set | a path | A file with the password with which a voter logs in to the others |
+| `voters_tls` | `false` | true or false | Whether a voter encrypts its connections to the others |
+| `voters_tls_ca` | not set | a path | Certificates that a voter trusts for the others, in PEM. Those of the system by default |
+| `voters_allow_unencrypted` | `false` | true or false | Whether a voter may connect without encryption to others on another machine. Off by default |
 | `no_banner` | `false` | true or false | Suppress the startup banner |
 
 `NOVA_PASSWORD` can hold the [password](#passwords) itself. It has no setting in the file and no option.
@@ -800,7 +824,7 @@ set. This is the memory of the machine, or of its container or service if that h
 - `max_query_memory_bytes` is at most a thirty-second of it, so 256 MiB from 8 GiB on. The 4 queries that always run at
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
-  points. That is 128 MiB from 2 GiB on.
+  points and the series that recent requests named. That is 128 MiB from 2 GiB on.
 - So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
   and other programs.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
@@ -849,15 +873,26 @@ metric `nova_memory_level` has the level.
 On Linux without control groups or without pressure information, Nova goes by what the machine has left. On other
 systems, it stays at level 0 and keeps the limits from the start.
 
-On Linux with glibc, Nova keeps two heaps of memory for its threads, not up to eight for each core as glibc would.
-Each heap keeps memory that was freed in it, and with 1 GiB that kept memory was what made the difference between
-Nova running out of memory and not. For the same reason, blocks from 1 MiB on get pages of their own, which go back
-to the system as soon as Nova frees them. glibc would otherwise raise that limit to up to 32 MiB and keep those blocks.
+On Linux, the server keeps its memory with jemalloc, which is built into it. Each thread takes small blocks from a
+cache of its own, and threads spread over four arenas, so writes from many connections rarely wait for each other.
+A thread of jemalloc gives pages that Nova freed back to the system after about a second, also while no requests come.
+jemalloc would otherwise keep them for 10 seconds, in four arenas for each processor, and with 1 GiB that memory was
+enough for the kernel to stop Nova. On other systems, the server uses the system's allocator. The log says at start which one keeps the memory, and
+`/status` shows it as `memory_allocator`, with what jemalloc keeps as `memory_allocator_bytes`:
 
-glibc only reads its variables when a program starts, so Nova starts itself again once, as the same process with the
-same arguments, with `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=1048576`. It leaves out a variable that is set
-already, and keeps that. The container image sets both. The log says at start how glibc keeps memory, and `/status`
-shows it as `memory_heaps`.
+- allocated: in blocks that Nova uses now;
+- active: in pages that hold those blocks, which is more by the free room between them;
+- resident: in pages from the system, with freed pages that weren't given back yet.
+
+The metrics `nova_allocator_allocated_bytes`, `nova_allocator_active_bytes`, `nova_allocator_resident_bytes` and
+`nova_allocator_retained_bytes` say the same. Active well above allocated means memory is split into small free
+pieces. Resident well above active means freed pages are still to go back.
+
+On arm64, the server is built for pages of 64 KiB, the largest that arm64 systems use, because jemalloc doesn't start
+on a system whose pages are larger than those it was built for. So the same program runs on systems with 4 KiB pages,
+such as most Ubuntu and Debian installations and Amazon's Graviton machines, and on those with 64 KiB pages, such as
+the 64 KiB kernels of Red Hat Enterprise Linux. On a system with 4 KiB pages, jemalloc then takes and gives back memory in steps of 64 KiB, which can
+leave more memory resident than with 4 KiB pages.
 
 ### On a machine with 1 GiB
 
@@ -871,7 +906,7 @@ if a read of the last 10 minutes isn't answered.
 - It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
   once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
   most, half of the memory.
-- It keeps two heaps of memory for its threads.
+- It gives the pages that it freed back to the system, with a thread of jemalloc.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
 
@@ -895,7 +930,9 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 - `memory_level`: 0 while memory is plentiful, up to 3.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
-- `memory_heaps`: `2, set by Nova; blocks from 1048576 bytes on given back at once, set by Nova` on Linux with glibc.
+- `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
+  gives freed pages back` on Linux, and
+  `memory_allocator_bytes` with what it keeps.
 - `series` and `queries_running`, each with its limit.
 
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
@@ -913,7 +950,8 @@ other programs on it.
 - 0 doesn't mean that there is no limit, as it does in some programs. It is only accepted where it has a use: with 0 for
   `expiry_delay_ms`, expired points are deleted without a delay. `warn_free_disk_bytes` and
   `min_free_disk_bytes` turn off the warning and the limit with 0. With 0 for `client_idle_timeout_ms`, a client that waits
-  can lose its connection to another at once.
+  can lose its connection to another at once. With 0 for `max_segment_age_ms`, points stay in memory until a segment is
+  full.
 - The log has a warning for numbers that are so low that they probably aren't meant, such as `1MiB` for
   `max_memory_bytes`, and for environment variables that start with `NOVA_` but have no effect, such as `NOVA_MAX_SERIE`.
 - Neither shows the value of an environment variable, because it could be a password.

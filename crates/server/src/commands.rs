@@ -42,7 +42,13 @@ impl Refusal {
 
     /// Returns this as clients of Redis expect it, with the code as the first word.
     pub fn to_resp(&self) -> String {
-        format!("{} {}", self.code, self.message)
+        // Some clients of Redis know this word.
+        let code = if self.code == "READ_ONLY" {
+            "READONLY"
+        } else {
+            self.code
+        };
+        format!("{code} {}", self.message)
     }
 }
 

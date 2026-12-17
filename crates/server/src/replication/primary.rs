@@ -1,0 +1,257 @@
+//! What a primary does for one replica: it decides how the replica goes on, and then sends its durable changes as they
+//! come.
+
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, bail, ensure};
+use nova_engine::ChangeCursor;
+use nova_replication::{MAX_CHANGES_BYTES, Message, Position, Refusal, ServerId, StreamState};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{OwnedSemaphorePermit, watch},
+    time::{Instant, interval, sleep_until, timeout},
+};
+use tracing::{info, warn};
+
+use super::{
+    Answer, BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, copy,
+    frames::{Messages, send},
+    lag::Lag,
+};
+
+/// How many bytes of payloads one message of changes has at most. Each payload is at most 32 KiB, and has a length in
+/// front, so half of the limit leaves room for both.
+const PAYLOAD_BYTES: usize = MAX_CHANGES_BYTES / 2;
+
+/// Serves one replica on a connection that `REPLICATE` switched over, until it ends.
+///
+/// # Errors
+///
+/// Returns an error if the connection fails, the replica breaks the protocol, or the logs can't be read.
+pub async fn serve_replica(
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    input: Vec<u8>,
+    hub: Arc<Hub>,
+    _place: OwnedSemaphorePermit,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let mut messages = Messages::new(reader, input);
+    let Some(Welcomed {
+        server,
+        name,
+        after,
+        answer,
+    }) = welcome(&hub, &mut messages, &mut writer).await?
+    else {
+        return Ok(());
+    };
+    info!(replica = name, %after, "a replica follows");
+    let _listed = hub.connect(server, name.clone(), after);
+    send(&mut writer, &answer).await?;
+    let engine = Arc::clone(&hub.engine);
+    let found = tokio::task::spawn_blocking(move || engine.find_change(after.get())).await??;
+    let mut cursor = found.context("the logs that the replica needs are gone")?;
+    let mut durable = hub.durable.subscribe();
+    let mut beat = interval(BEAT);
+    let mut silent_until = Instant::now() + REPLICA_SILENCE;
+    // When this primary had which change, to say how far the replica is behind.
+    let (mut lag, mut noted_at, mut confirmed) = (Lag::default(), Instant::now(), after);
+    // The last change, once this server hands over to the replica. If the connection ends then, it keeps refusing
+    // writes, since it can't know whether the replica took over.
+    let mut handed_over: Option<Position> = None;
+    loop {
+        durable.mark_unchanged();
+        cursor = send_changes(&hub, cursor, &mut writer).await?;
+        tokio::select! {
+            changed = durable.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+            }
+            _ = beat.tick() => {
+                let clock_ms = now_ms();
+                lag.note(clock_ms, Position::new(cursor.position));
+                noted_at = Instant::now();
+                hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
+                let state = Message::State(StreamState {
+                    clock_ms,
+                    position: Position::new(cursor.position),
+                    last_limit_change: Position::new(hub.engine.last_limit_change()),
+                    default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
+                });
+                send(&mut writer, &state).await?;
+            }
+            message = messages.next() => match message? {
+                Some(Message::Confirm(position)) => {
+                    confirmed = confirmed.max(position);
+                    hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
+                    silent_until = Instant::now() + REPLICA_SILENCE;
+                }
+                Some(Message::TakeOver) if handed_over.is_none() => {
+                    let Some(last) = begin_handover(&hub).await? else {
+                        let text = "this server isn't the primary anymore, or hands over to another replica";
+                        return refuse(&mut writer, Refusal::NotPrimary, text).await;
+                    };
+                    info!(replica = name, %last, "a replica takes over");
+                    // It confirms no more writes, so the voters needn't wait for its lease to end.
+                    hub.release_lease();
+                    cursor = send_changes(&hub, cursor, &mut writer).await?;
+                    ensure!(
+                        cursor.position == last.get(),
+                        "the changes up to the handover end at {}, not at {last}",
+                        cursor.position
+                    );
+                    send(&mut writer, &Message::Last(last)).await?;
+                    handed_over = Some(last);
+                }
+                Some(Message::Replaced(terms)) => {
+                    let last = handed_over.context("a replica took over without asking")?;
+                    let hub = Arc::clone(&hub);
+                    let name = name.clone();
+                    tokio::task::spawn_blocking(move || hub.become_replaced(terms, last, &name)).await??;
+                    return Ok(());
+                }
+                Some(Message::Refused { .. }) if handed_over.is_some() => {
+                    handed_over = None;
+                    let hub = Arc::clone(&hub);
+                    tokio::task::spawn_blocking(move || hub.end_handover()).await??;
+                }
+                None => return Ok(()),
+                Some(_) => bail!("a replica sent a message that it can't send while it follows"),
+            },
+            () = sleep_until(silent_until) => bail!("the replica confirmed nothing for {REPLICA_SILENCE:?}"),
+            _ = shutdown.changed() => return Ok(()),
+        }
+    }
+}
+
+/// A replica that may follow, once it gets the answer to its JOIN.
+struct Welcomed {
+    server: ServerId,
+    name: String,
+    after: Position,
+    answer: Message,
+}
+
+/// Reads the JOIN of a replica and decides how it continues. Returns `None` when the replica got a copy or a refusal
+/// instead, or left.
+async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    hub: &Arc<Hub>,
+    messages: &mut Messages<R>,
+    writer: &mut W,
+) -> anyhow::Result<Option<Welcomed>> {
+    let join = match timeout(PRIMARY_SILENCE, messages.next()).await {
+        Ok(Ok(Some(Message::Join(join)))) => join,
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(error)) => return Err(error),
+        Ok(Ok(Some(_))) => bail!("a replica began with another message than JOIN"),
+        Err(_) => bail!("a replica sent no JOIN"),
+    };
+    let (server, name) = (join.server, join.name.clone());
+    match hub.decide(join).await? {
+        Answer::Continue {
+            stream,
+            terms,
+            after,
+        } => Ok(Some(Welcomed {
+            server,
+            name,
+            after,
+            answer: Message::Continue {
+                stream,
+                terms,
+                after,
+            },
+        })),
+        Answer::Copy => {
+            info!(
+                replica = name,
+                "a replica needs a copy of the whole database"
+            );
+            copy::send_copy(hub, messages, writer).await.map(|()| None)
+        }
+        Answer::Refuse(Refusal::Diverged) => {
+            let text = "the replica has changes that this primary doesn't";
+            warn!(replica = name, text, "refused a replica");
+            // The replica learns where the histories split from the terms.
+            let terms = hub.lock_state().terms.clone();
+            let text = text.to_owned();
+            send(writer, &Message::Diverged { terms, text })
+                .await
+                .map(|()| None)
+        }
+        Answer::Refuse(refusal) => {
+            let text = match refusal {
+                Refusal::Diverged => "the replica has changes that this primary doesn't",
+                Refusal::OtherStream => "the replica belongs to another stream",
+                _ => "the replica can't follow this primary",
+            };
+            refuse(writer, refusal, text).await.map(|()| None)
+        }
+    }
+}
+
+/// Stops accepting writes, and returns the last change. Returns `None` if this server isn't the primary.
+async fn begin_handover(hub: &Arc<Hub>) -> anyhow::Result<Option<Position>> {
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || hub.begin_handover()).await?
+}
+
+/// Returns how many milliseconds a replica that confirmed a position is behind. Up to date, it is behind by nothing.
+fn behind(lag: &mut Lag, confirmed: Position, noted_at: Instant) -> u64 {
+    let is_behind = lag.last_position().is_some_and(|last| confirmed < last);
+    let since = if is_behind {
+        noted_at.elapsed()
+    } else {
+        Duration::ZERO
+    };
+    lag.behind_ms(
+        confirmed,
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX),
+    )
+}
+
+/// Sends every durable change after the cursor, and returns where the next one begins.
+async fn send_changes(
+    hub: &Arc<Hub>,
+    mut cursor: ChangeCursor,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<ChangeCursor> {
+    loop {
+        let engine = Arc::clone(&hub.engine);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut payloads = Vec::new();
+            engine
+                .read_changes(&mut cursor, PAYLOAD_BYTES, &mut payloads)
+                .map(|()| (cursor, payloads))
+        });
+        let before = Position::new(cursor.position);
+        let (next, payloads) = read.await??;
+        if payloads.is_empty() {
+            return Ok(next);
+        }
+        send(writer, &Message::Changes { before, payloads }).await?;
+        cursor = next;
+    }
+}
+
+pub(super) async fn refuse(
+    writer: &mut (impl AsyncWrite + Unpin),
+    refusal: Refusal,
+    text: &str,
+) -> anyhow::Result<()> {
+    warn!(code = refusal.code(), text, "refused a replica");
+    let text = text.to_owned();
+    send(writer, &Message::Refused { refusal, text }).await
+}
+
+pub(super) fn now_ms() -> i64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
+}

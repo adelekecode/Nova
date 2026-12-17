@@ -1,26 +1,59 @@
-//! Replication protocol primitives.
+//! Replication of a primary's log to replicas, as [RFC 0021](../../../docs/rfcs/0021-replication.md) describes.
 //!
-//! Nova will not implement distributed operation until the single-node log, recovery, and storage
-//! semantics are stable. This crate reserves a dependency boundary for ordered log streaming,
-//! replica state, snapshots, and failover without coupling those concerns to the engine.
+//! This crate has no network and no disk. It encodes and checks what servers send each other and store, and decides
+//! what follows from it. The server moves the bytes, so the same code runs in tests that lose, cut, and delay them.
 
-/// Monotonic position in Nova's future replication stream.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ReplicationOffset(u64);
+pub mod failover;
+mod ids;
+mod state;
+mod stream;
+mod terms;
+mod wire;
 
-impl ReplicationOffset {
-    /// The beginning of a replication stream.
+pub use ids::{ServerId, StreamId, TermId};
+pub use state::{ReplicationState, Role, STATE_FILE_NAME, StateError};
+pub use stream::{
+    CopiedFile, DecodeError, JoinRequest, LastChange, MAX_CHANGES_BYTES, MAX_MESSAGE_BYTES,
+    Message, Refusal, StreamState, decode, encode,
+};
+pub use terms::{Decision, MAX_TERM_JUMP, Term, Terms, decide_join};
+pub use wire::Damaged;
+
+/// Number of changes since a stream began. The first change has position 1, and position 0 is before all of them.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Position(u64);
+
+impl Position {
+    /// Before the first change of a stream.
     pub const ZERO: Self = Self(0);
 
-    /// Creates an offset from its wire representation.
+    /// Creates a position from its stored or sent form.
     #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
-    /// Returns the offset's wire representation.
+    /// Returns its stored or sent form.
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Returns the position after `changes` more changes.
+    #[must_use]
+    pub const fn after(self, changes: u64) -> Self {
+        Self(self.0.saturating_add(changes))
+    }
+
+    /// Returns how many changes lie between an earlier position and this one.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
     }
 }

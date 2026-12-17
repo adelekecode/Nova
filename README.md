@@ -93,7 +93,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 
 | Area | What you get |
 | --- | --- |
-| **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and by default a loss of power |
+| **Writes** | Single points and atomic batches, in any time order. Confirmed writes survive a crash of the server, and with [`durability = "group"`](docs/OPERATIONS.md#durability) a loss of power too |
 | **Queries** | Select series by label, then read, aggregate, group, and split them by time, with limits that protect the server |
 | **Data expiry** | Limits such as `30d` for the whole database or for some series, with time to undo a mistake |
 | **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
@@ -105,15 +105,19 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
-| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
+| **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** users with different rights and more than one server.
+**Not yet:** more than one server, and a release that can be installed without building it.
 
 ## What comes next
 
-1. **Installing Nova in one step,** without building it.
-2. **Dashboards in Grafana,** and receiving data from Prometheus.
-3. **Users with different rights.**
+1. **A first release,** so that Nova can be installed in one step, without building it. Everything for it is ready
+   except the decision on its version and date.
+2. **Longer names and labels,** which have to come before that release. Later, builds that people use would take
+   the new data for damaged.
+3. **Dashboards in Grafana that are ready to use.** Grafana's Prometheus data source can already
+   [show Nova's data](docs/PROMQL.md#using-it).
+4. **Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next.
 
 The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
@@ -245,8 +249,8 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 ```
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
-encoding for values. The server, its log, local segments, and the clients and integrations at the top exist.
-Downsampling, tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+encoding for values. The server, its log, local segments, rollups, and the clients and integrations at the top exist.
+Tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
 design in detail.
 
 ## Workspace

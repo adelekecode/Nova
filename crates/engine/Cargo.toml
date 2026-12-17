@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 nova-index.workspace = true
 nova-metrics.workspace = true
 nova-query.workspace = true
@@ -17,7 +18,6 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-crc32fast.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format", "watch-sync"] }
 proptest.workspace = true
 tempfile.workspace = true

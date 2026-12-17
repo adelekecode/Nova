@@ -144,13 +144,16 @@ impl SeriesIndex {
     }
 }
 
+/// What sharing text or labels takes next to them: two reference counts.
+const SHARED_BYTES: usize = 2 * size_of::<usize>();
+
 /// Estimates the memory of a key, in bytes, as it is shared by both lookup tables with its two reference counts.
 #[must_use]
 pub fn key_bytes(key: &SeriesKey) -> usize {
     let labels = key.labels.iter();
     allocated(2 * size_of::<usize>() + size_of::<SeriesKey>())
-        + allocated(key.metric.as_str().len())
-        + allocated(labels.len() * size_of::<(String, String)>())
+        + allocated(SHARED_BYTES + key.metric.as_str().len())
+        + allocated(SHARED_BYTES + labels.len() * size_of::<(String, String)>())
         + labels
             .map(|(name, value)| allocated(name.len()) + allocated(value.len()))
             .sum::<usize>()
@@ -171,6 +174,8 @@ pub fn most_series_bytes(key: &SeriesKey, more_labels: &[(String, String)]) -> u
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
     allocated(2 * size_of::<usize>() + size_of::<SeriesKey>())
+        // The text of the metric name and the labels are each shared.
+        + 2 * allocated(SHARED_BYTES)
         + MOST_TABLE_BYTES
         + entry(
             tree_entry_bytes::<MetricName, Postings>(),
@@ -190,7 +195,7 @@ fn entry_bytes(name: &str, postings: &Postings) -> usize {
 }
 
 /// Hash tables leave an eighth of their slots empty and keep a byte of metadata for each.
-fn table_bytes<K, V>(table: &HashMap<K, V>) -> usize {
+fn table_bytes<K, V, S>(table: &HashMap<K, V, S>) -> usize {
     slot_bytes::<K, V>(table.capacity() * 8 / 7)
 }
 
@@ -199,7 +204,7 @@ const fn slot_bytes<K, V>(slots: usize) -> usize {
 }
 
 /// Returns the most that a table can grow by when a number of entries are added.
-fn table_growth<K, V>(table: &HashMap<K, V>, added: usize) -> usize {
+fn table_growth<K, V, S>(table: &HashMap<K, V, S>, added: usize) -> usize {
     let len = table.len() + added;
     if len <= table.capacity() {
         return 0;

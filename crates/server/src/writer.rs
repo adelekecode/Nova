@@ -1214,7 +1214,7 @@ mod tests {
         let engine = Arc::new(nova_engine::Engine::open(directory.path()).unwrap());
         let try_commit: TryCommit = Box::new(|_| panic!("a planted failure"));
         let (queue, receiver, monitor) = direct_queue(try_commit);
-        monitor.start(&engine, ServerLimits::default(), None);
+        monitor.start(&engine, ServerLimits::default(), None, None);
         assert!(monitor.health().is_ok());
         let halfway = queue.clone();
         let stopped = task::spawn(async move {

@@ -1,0 +1,614 @@
+//! Copies of the whole database for replicas: the primary sends one when a replica can't go on with the logs that it
+//! has, and the replica puts it in place of its data at its next start.
+//!
+//! On the primary, one thread reads the files of the copy and hands their parts to the task of the replica through a
+//! channel, so that the next part is read while the last one is sent. On the replica, a thread writes the parts that
+//! the task of the connection hands to it.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, bail, ensure};
+use nova_engine::{ReplicaCopy, file_checksum};
+use nova_replication::{
+    CopiedFile, Message, Position, Refusal, ReplicationState, StreamId, StreamState, Terms,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    task,
+    time::{interval, timeout},
+};
+use tracing::{info, warn};
+
+use super::{
+    BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    frames::{Messages, send},
+    primary::{now_ms, refuse},
+    save,
+};
+
+/// Where a replica receives a copy, in its data directory.
+const PARTIAL_NAME: &str = "incoming.partial";
+/// The same directory once all of the copy is there and durable.
+pub const INCOMING_NAME: &str = "incoming";
+/// The files of the copy, in [`INCOMING_NAME`].
+const FILES_NAME: &str = "copy";
+/// What the primary said about the copy, in [`INCOMING_NAME`].
+const ABOUT_NAME: &str = "ABOUT";
+/// The same, in the data directory, once the copy is in place. A replica tells its primary from it where it is.
+pub const COPIED_NAME: &str = "COPIED";
+/// How many bytes one message of a copy has at most.
+const PART_BYTES: usize = 64 * 1024;
+/// How many parts wait to be sent or written.
+const WAITING_PARTS: usize = 8;
+
+/// What a replica knows about a copy that it received.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct About {
+    pub stream: StreamId,
+    pub terms: Terms,
+    pub position: Position,
+    pub checksum: u32,
+}
+
+impl About {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        nova_replication::encode(
+            &Message::Copy {
+                stream: self.stream,
+                terms: self.terms.clone(),
+                position: self.position,
+                checksum: self.checksum,
+                files: Vec::new(),
+            },
+            &mut bytes,
+        );
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+        match nova_replication::decode(bytes)? {
+            Some((
+                Message::Copy {
+                    stream,
+                    terms,
+                    position,
+                    checksum,
+                    ..
+                },
+                used,
+            )) if used == bytes.len() => Ok(Self {
+                stream,
+                terms,
+                position,
+                checksum,
+            }),
+            _ => bail!("not a description of a copy"),
+        }
+    }
+
+    /// Reads the file that says where the last copy ended, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it is damaged or can't be read.
+    pub fn read(path: &Path) -> anyhow::Result<Option<Self>> {
+        match fs::read(path) {
+            Ok(bytes) => Self::decode(&bytes)
+                .map(Some)
+                .with_context(|| format!("{} is damaged", path.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context(format!("failed to read {}", path.display())),
+        }
+    }
+}
+
+/// Puts a copy that was received completely in place of the data, before the engine opens. Returns where the stream
+/// goes on, or `None` if there was no copy. Also finishes an installation that was interrupted, and deletes what an
+/// interrupted copy left behind.
+///
+/// # Errors
+///
+/// Returns an error if the copy is damaged, or files can't be moved or deleted.
+pub fn install(
+    directory: &Path,
+    state_path: &Path,
+    state: &mut ReplicationState,
+) -> anyhow::Result<Option<Position>> {
+    remove_all(&directory.join(PARTIAL_NAME))?;
+    let incoming = directory.join(INCOMING_NAME);
+    let state_name = state_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(nova_replication::STATE_FILE_NAME);
+    // What a voter stored has to outlive the data: a voter that forgot its vote could vote twice in a term. Changes that
+    // only an old primary had stay too. The file that asks for this copy goes with the old data.
+    let keep = [
+        state_name,
+        COPIED_NAME,
+        nova_replication::failover::VOTES_FILE_NAME,
+        super::failover::OFF_FILE_NAME,
+        super::aside::REPLACED_DIRECTORY,
+    ];
+    let Some(about) = About::read(&incoming.join(ABOUT_NAME))? else {
+        if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {
+            // An installation that was interrupted while it deleted the copy, after its data was in place.
+            nova_engine::install_copy(directory, &incoming.join(FILES_NAME), &keep)
+                .context("failed to finish putting the copy from the primary in place")?;
+            return Ok(About::read(&directory.join(COPIED_NAME))?.map(|about| about.position));
+        }
+        remove_all(&incoming)?;
+        return Ok(None);
+    };
+    if !state.stream.is_none() && state.stream != about.stream {
+        bail!(
+            "{} has a copy of another stream than this replica follows. Delete it to keep the data",
+            incoming.display()
+        );
+    }
+    // First, so that a crash after the old data is gone leaves a replica that knows where it is.
+    write_durably(&directory.join(COPIED_NAME), &about.encode())?;
+    state.stream = about.stream;
+    state.terms = about.terms.clone();
+    save(state_path, state)?;
+    info!(position = %about.position, "putting the copy from the primary in place of the data");
+    nova_engine::install_copy(directory, &incoming.join(FILES_NAME), &keep)
+        .context("failed to put the copy from the primary in place")?;
+    Ok(Some(about.position))
+}
+
+fn remove_all(path: &Path) -> anyhow::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).context(format!("failed to delete {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn write_durably(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let temporary = path.with_extension("new");
+    let write = || -> io::Result<()> {
+        let mut file = File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        sync_parent(path)
+    };
+    write().with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) => File::open(parent)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Makes a copy, sends it, and waits until the replica closes its side of the connection.
+///
+/// # Errors
+///
+/// Returns an error if the copy can't be made or read, or the connection fails.
+pub async fn send_copy<R: AsyncRead + Unpin>(
+    hub: &Arc<Hub>,
+    messages: &mut Messages<R>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<()> {
+    let (stream, terms) = {
+        let state = hub.lock_state();
+        (state.stream, state.terms.clone())
+    };
+    let copy = match make_copy(hub, writer).await? {
+        Ok(copy) => copy,
+        Err(error) => {
+            let text = format!("can't make a copy of the database for the replica: {error}");
+            return refuse(writer, Refusal::Failed, &text).await;
+        }
+    };
+    let _removed = Removed {
+        hub: Arc::clone(hub),
+        copy: copy.clone(),
+    };
+    info!(
+        position = copy.position,
+        files = copy.files.len(),
+        "sending a copy of the database to a replica"
+    );
+    let files = copy
+        .files
+        .iter()
+        .map(|file| CopiedFile {
+            path: file.path.clone(),
+            len: file.len,
+            checksum: file.checksum,
+        })
+        .collect();
+    let position = Position::new(copy.position);
+    let about = Message::Copy {
+        stream,
+        terms,
+        position,
+        checksum: copy.checksum,
+        files,
+    };
+    send(writer, &about).await?;
+    let (parts, mut received) = mpsc::channel(WAITING_PARTS);
+    let reading = task::spawn_blocking(move || read_parts(&copy, &parts));
+    while let Some(part) = received.recv().await {
+        send(writer, &part).await?;
+    }
+    reading.await??;
+    send(
+        writer,
+        &Message::Copied {
+            queries_from: position,
+        },
+    )
+    .await?;
+    // The replica sends nothing during a copy, and closes its side of the connection. It connects again once the copy
+    // is in place.
+    match timeout(REPLICA_SILENCE, messages.next()).await {
+        Ok(Ok(None)) | Err(_) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(Some(_))) => bail!("a replica sent a message after a copy"),
+    }
+}
+
+/// Makes a copy, and says every second that the primary is still there, since that can take a while. A copy that a
+/// connection that fails leaves behind is deleted when the primary starts again.
+async fn make_copy(
+    hub: &Arc<Hub>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<Result<ReplicaCopy, nova_engine::EngineError>> {
+    let engine = Arc::clone(&hub.engine);
+    let mut making = task::spawn_blocking(move || engine.make_copy());
+    let mut beat = interval(BEAT);
+    loop {
+        tokio::select! {
+            made = &mut making => return Ok(made?),
+            _ = beat.tick() => {
+                let state = Message::State(StreamState {
+                    clock_ms: now_ms(),
+                    position: Position::new(hub.engine.replication_position().unwrap_or(0)),
+                    last_limit_change: Position::new(hub.engine.last_limit_change()),
+                    default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
+                });
+                send(writer, &state).await?;
+            }
+        }
+    }
+}
+
+/// Deletes a copy once it was sent, or couldn't be.
+struct Removed {
+    hub: Arc<Hub>,
+    copy: ReplicaCopy,
+}
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let engine = Arc::clone(&self.hub.engine);
+        let copy = self.copy.clone();
+        task::spawn_blocking(move || {
+            if let Err(error) = engine.remove_copy(&copy) {
+                warn!(%error, "can't delete a copy that was sent to a replica");
+            }
+        });
+    }
+}
+
+/// Reads the files of a copy in parts, until they are all read or nobody waits for them.
+fn read_parts(copy: &ReplicaCopy, parts: &mpsc::Sender<Message>) -> anyhow::Result<()> {
+    for (number, file) in copy.files.iter().enumerate() {
+        let path = copy.path.join(&file.path);
+        let mut opened =
+            File::open(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        let mut offset = 0;
+        loop {
+            let mut bytes = vec![0; PART_BYTES];
+            let read = opened.read(&mut bytes)?;
+            if read == 0 {
+                break;
+            }
+            bytes.truncate(read);
+            let part = Message::Data {
+                file: u32::try_from(number)?,
+                offset,
+                bytes,
+            };
+            if parts.blocking_send(part).is_err() {
+                return Ok(());
+            }
+            offset += read as u64;
+        }
+        ensure!(
+            offset == file.len,
+            "{} changed while it was sent",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// What a replica does with the parts of a copy.
+enum Received {
+    Part {
+        file: u32,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    Done,
+}
+
+/// Receives a copy that begins with [`Message::Copy`], and makes it durable in [`INCOMING_NAME`]. The replica
+/// puts it in place at its next start.
+///
+/// # Errors
+///
+/// Returns an error if the primary sends something else or damaged files, the connection fails, or the files can't be
+/// written.
+pub async fn receive_copy<R: AsyncRead + Unpin>(
+    hub: &Arc<Hub>,
+    messages: &mut Messages<R>,
+    copy: Message,
+) -> anyhow::Result<()> {
+    let Message::Copy {
+        stream,
+        terms,
+        position,
+        checksum,
+        files,
+    } = copy
+    else {
+        bail!("the primary sent no copy");
+    };
+    let about = About {
+        stream,
+        terms,
+        position,
+        checksum,
+    };
+    hub.note_following(|following| {
+        following.connected = true;
+        following.failure = None;
+    });
+    {
+        let state = hub.lock_state();
+        ensure!(
+            state.stream.is_none() || state.stream == about.stream,
+            "the primary sends a copy of another stream than this replica follows"
+        );
+    }
+    let directory = hub.directory().to_owned();
+    for file in &files {
+        relative_path(&file.path)?;
+    }
+    info!(
+        position = %about.position,
+        files = files.len(),
+        bytes = files.iter().map(|file| file.len).sum::<u64>(),
+        "receiving a copy of the database from the primary"
+    );
+    let (parts, received) = mpsc::channel(WAITING_PARTS);
+    let writing = task::spawn_blocking(move || write_copy(&directory, &about, &files, received));
+    let result = async {
+        loop {
+            let message = timeout(PRIMARY_SILENCE, messages.next())
+                .await
+                .context("the primary sent nothing for too long")??;
+            let part = match message {
+                Some(Message::Data {
+                    file,
+                    offset,
+                    bytes,
+                }) => Received::Part {
+                    file,
+                    offset,
+                    bytes,
+                },
+                Some(Message::Copied { .. }) => Received::Done,
+                Some(_) => bail!("the primary sent a message that doesn't belong to a copy"),
+                None => bail!("the primary closed the connection during a copy"),
+            };
+            let is_done = matches!(part, Received::Done);
+            if parts.send(part).await.is_err() || is_done {
+                return Ok(());
+            }
+        }
+    }
+    .await;
+    drop(parts);
+    let written = writing.await?;
+    result?;
+    written?;
+    info!("the copy is complete, and goes in place of the data at the next start");
+    hub.copy_is_ready();
+    Ok(())
+}
+
+/// Returns a path of a copy as one in the data directory, if it stays in there.
+fn relative_path(path: &str) -> anyhow::Result<PathBuf> {
+    let relative = PathBuf::from(path);
+    let is_plain = !path.is_empty()
+        && relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    ensure!(is_plain, "the primary sent a file with the path {path:?}");
+    Ok(relative)
+}
+
+fn write_copy(
+    directory: &Path,
+    about: &About,
+    files: &[CopiedFile],
+    mut parts: mpsc::Receiver<Received>,
+) -> anyhow::Result<()> {
+    let partial = directory.join(PARTIAL_NAME);
+    remove_all(&partial)?;
+    remove_all(&directory.join(INCOMING_NAME))?;
+    let root = partial.join(FILES_NAME);
+    fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
+    let mut open: Option<(u32, File, u64)> = None;
+    loop {
+        let Some(part) = parts.blocking_recv() else {
+            bail!("the copy ended early");
+        };
+        let (number, offset, bytes) = match part {
+            Received::Done => break,
+            Received::Part {
+                file,
+                offset,
+                bytes,
+            } => (file, offset, bytes),
+        };
+        let Some(file) = files.get(number as usize) else {
+            bail!("the primary sent part of file {number}, which the copy doesn't have");
+        };
+        if open.as_ref().is_none_or(|(open, ..)| *open != number) {
+            let path = root.join(relative_path(&file.path)?);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let created = OpenOptions::new().write(true).create_new(true).open(&path);
+            let created =
+                created.with_context(|| format!("failed to create {}", path.display()))?;
+            if let Some((_, done, _)) = open.replace((number, created, 0)) {
+                done.sync_all()?;
+            }
+        }
+        let (_, opened, written) = open.as_mut().expect("opened above");
+        ensure!(
+            offset == *written && *written + bytes.len() as u64 <= file.len,
+            "the primary sent a part of {} at the wrong place",
+            file.path
+        );
+        opened.write_all(&bytes)?;
+        *written += bytes.len() as u64;
+    }
+    if let Some((_, done, _)) = open {
+        done.sync_all()?;
+    }
+    for file in files {
+        let path = root.join(relative_path(&file.path)?);
+        let (len, checksum) = match file_checksum(&path) {
+            Ok(found) => found,
+            // An empty file has no parts.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && file.len == 0 => {
+                File::create(&path)?.sync_all()?;
+                (0, crc32fast::hash(&[]))
+            }
+            Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
+        };
+        ensure!(
+            (len, checksum) == (file.len, file.checksum),
+            "{} of the copy is damaged",
+            file.path
+        );
+    }
+    sync_directories(&root)?;
+    write_durably(&partial.join(ABOUT_NAME), &about.encode())?;
+    let incoming = directory.join(INCOMING_NAME);
+    fs::rename(&partial, &incoming)
+        .and_then(|()| sync_parent(&incoming))
+        .with_context(|| format!("failed to rename {}", partial.display()))?;
+    Ok(())
+}
+
+/// Makes the names of all files under a directory durable.
+fn sync_directories(root: &Path) -> io::Result<()> {
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+        File::open(&directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_replication::{ReplicationState, Role};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn only_paths_inside_the_data_directory_are_taken() {
+        for path in ["segments/1.seg", "MANIFEST"] {
+            assert!(relative_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "",
+            "/etc/passwd",
+            "../outside",
+            "segments/../../outside",
+            "./here",
+        ] {
+            assert!(relative_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_a_replica_knows_about_a_copy_is_kept_as_it_was() {
+        let state = ReplicationState::new_primary().unwrap();
+        let about = About {
+            stream: state.stream,
+            terms: state.terms,
+            position: Position::new(42),
+            checksum: 7,
+        };
+        assert_eq!(About::decode(&about.encode()).unwrap(), about);
+        assert!(About::decode(b"no copy").is_err());
+        assert!(About::decode(&[about.encode(), vec![0]].concat()).is_err());
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(COPIED_NAME);
+        assert_eq!(About::read(&path).unwrap(), None);
+        write_durably(&path, &about.encode()).unwrap();
+        assert_eq!(About::read(&path).unwrap(), Some(about));
+        fs::write(&path, b"damaged").unwrap();
+        assert!(About::read(&path).is_err());
+    }
+
+    #[test]
+    fn what_an_interrupted_copy_leaves_is_deleted_and_a_copy_of_another_stream_is_refused() {
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        let state_path = directory.join(nova_replication::STATE_FILE_NAME);
+        let mut state = ReplicationState::new_primary().unwrap();
+        state.role = Role::Replica;
+
+        // A copy that wasn't complete, and the empty directory of one that was put in place.
+        fs::create_dir_all(directory.join(PARTIAL_NAME).join(FILES_NAME)).unwrap();
+        fs::create_dir_all(directory.join(INCOMING_NAME)).unwrap();
+        assert_eq!(install(directory, &state_path, &mut state).unwrap(), None);
+        assert!(!directory.join(PARTIAL_NAME).exists());
+        assert!(!directory.join(INCOMING_NAME).exists());
+
+        // A complete copy of another stream stays, so that nothing is lost.
+        let other = ReplicationState::new_primary().unwrap();
+        let about = About {
+            stream: other.stream,
+            terms: other.terms,
+            position: Position::new(3),
+            checksum: 0,
+        };
+        let incoming = directory.join(INCOMING_NAME);
+        fs::create_dir_all(incoming.join(FILES_NAME)).unwrap();
+        write_durably(&incoming.join(ABOUT_NAME), &about.encode()).unwrap();
+        let error = install(directory, &state_path, &mut state).unwrap_err();
+        assert!(error.to_string().contains("another stream"), "{error}");
+        assert!(incoming.join(ABOUT_NAME).exists());
+    }
+}

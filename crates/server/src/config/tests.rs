@@ -16,7 +16,7 @@ type Change = fn(&mut ServerConfig);
 /// depend on all of this**, so only add to it. A setting that no longer has an effect moves to `RETIRED`, so that
 /// files and environments with it still work.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 30] = [
+const SETTINGS: [(&str, &str, &str, Change); 31] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("backup_dir", "/a", "/b", |config| config.backup_dir = Some("/b".into())),
@@ -41,6 +41,7 @@ const SETTINGS: [(&str, &str, &str, Change); 30] = [
     ("max_memory_bytes", "1", "2", |config| config.engine.limits.memory.total_bytes = 2),
     ("max_segment_points", "1", "2", |config| config.engine.limits.memory.segment_points = 2),
     ("max_segment_bytes", "1", "2", |config| config.engine.limits.memory.segment_bytes = 2),
+    ("max_segment_age_ms", "1", "2", |config| config.engine.limits.memory.segment_age = millis(2)),
     ("max_concurrent_queries", "1", "2", |config| config.limits.max_concurrent_queries = Some(2)),
     ("max_query_series", "1", "2", |config| config.limits.query.max_series = 2),
     ("max_query_scanned_points", "1", "2", |config| config.limits.query.max_points_scanned = 2),
@@ -155,6 +156,7 @@ fn defaults_stay_the_same() {
                     total_bytes: 2_147_483_648,
                     segment_points: 1_000_000,
                     segment_bytes: 67_108_864,
+                    segment_age: millis(10_000),
                 },
             },
             durability: Durability::Fast,
@@ -165,8 +167,10 @@ fn defaults_stay_the_same() {
                 warn_free_bytes: None,
                 min_free_bytes: None,
             },
+            replication: None,
         },
         memory_note: None,
+        replication: crate::ReplicationSettings::default(),
     };
     assert_eq!(load(None, &[], &[]).unwrap(), defaults);
     assert_eq!(load(Some(""), &[], &[]).unwrap(), defaults);
@@ -463,7 +467,10 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "expiry_delay_ms",
             "warn_free_disk_bytes",
             "min_free_disk_bytes",
-            "client_idle_timeout_ms"
+            "client_idle_timeout_ms",
+            "max_segment_age_ms",
+            "replication_log_bytes",
+            "max_replica_lag_ms"
         ]
     );
 }

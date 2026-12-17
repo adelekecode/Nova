@@ -1,5 +1,6 @@
 //! Nova's checksummed, append-only write-ahead log.
 
+mod changes;
 mod format;
 mod frames;
 mod payload;
@@ -20,6 +21,7 @@ use std::{
 use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
+pub use changes::{Change, read_changes};
 use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
 pub use repair::{
@@ -104,6 +106,35 @@ impl LogSync {
     }
 }
 
+/// Where a log begins in the stream of replication (RFC 0021). A log with replication turned on has it as its first
+/// frame, written before the log gets its name, so that every write in the log has a position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogPosition {
+    /// The ID of the stream.
+    pub stream: [u8; 16],
+    /// The number of the term in which the log began.
+    pub term_number: u64,
+    /// The ID of that term.
+    pub term_id: [u8; 16],
+    /// How many changes the stream had before the first one of this log.
+    pub position: u64,
+}
+
+impl LogSync {
+    /// Returns how much of the log is durable, in bytes. Only whole appends are before it, unless a write is still
+    /// going on when the log is synchronized.
+    #[must_use]
+    pub fn synced_bytes(&self) -> u64 {
+        self.synced.len.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether a write or a synchronization of the log failed, so that writes may be missing from it.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.synced.has_failed.load(Ordering::Relaxed)
+    }
+}
+
 /// A recovered WAL entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WalRecord {
@@ -141,6 +172,18 @@ impl WalFrame {
         Self::encode(size, |payload| payload::add_point(payload, series, point))
     }
 
+    /// Checks that [`Self::record`] can encode a point of a series, without encoding one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that [`Self::record`] would.
+    pub fn check_record(series: &SeriesKey) -> Result<(), WalError> {
+        if payload::check_point(series)? > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::BatchTooLarge);
+        }
+        Ok(())
+    }
+
     /// Encodes multiple points as one atomic frame.
     ///
     /// # Errors
@@ -176,6 +219,57 @@ impl WalFrame {
     /// Never returns an error for a frame with points, because its records were valid when it was made.
     pub fn records(&self) -> Result<Vec<WalRecord>, WalError> {
         payload::decode(&self.0[HEADER_BYTES..])
+    }
+
+    /// Encodes a command, such as a deletion. Only salted logs take one. What it holds is up to the engine, which
+    /// reads it back with [`WalFrame::command`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is empty or too long.
+    pub fn with_command(command: &[u8]) -> Result<Self, WalError> {
+        if command.is_empty() {
+            return Err(WalError::Corrupt("an empty command"));
+        }
+        let payload = payload::encode_command(command);
+        if payload.len() > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::Corrupt("payload exceeds limit"));
+        }
+        Self::new(&payload)
+    }
+
+    /// Returns what a command holds, or `None` if the frame has points.
+    #[must_use]
+    pub fn command(&self) -> Option<&[u8]> {
+        let payload = self.payload();
+        payload::is_command(payload)
+            .then(|| payload::decode_command(payload).ok())
+            .flatten()
+    }
+
+    /// Returns a frame with the payload of a write or a command from another log, as replication sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload isn't a valid write with points or a command, or one of a newer version.
+    pub fn from_payload(payload: &[u8]) -> Result<Self, WalError> {
+        if payload.len() > MAX_PAYLOAD_BYTES as usize {
+            return Err(WalError::Corrupt("payload exceeds limit"));
+        }
+        if payload::is_command(payload) {
+            payload::decode_command(payload)?;
+            return Self::new(payload);
+        }
+        if payload::decode(payload)?.is_empty() {
+            return Err(WalError::Corrupt("a write without points"));
+        }
+        Self::new(payload)
+    }
+
+    /// Returns the payload, which is what replication sends.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.0[HEADER_BYTES..]
     }
 
     /// Returns a frame with any payload, as a newer version could write it. Only tests need this.
@@ -335,6 +429,18 @@ impl Wal {
     ///
     /// Returns [`WalError::Io`] when the file cannot be created, can have writes, or isn't a regular file.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
+        Self::create_at(path, None)
+    }
+
+    /// Creates a WAL file as [`Wal::create`] does. With a position, that is its first frame, and durable with its start.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Wal::create`].
+    pub fn create_at(
+        path: impl AsRef<Path>,
+        position: Option<&LogPosition>,
+    ) -> Result<Self, WalError> {
         let path = path.as_ref();
         if file_len(path)?.is_some() && Self::has_frames(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
@@ -347,13 +453,90 @@ impl Wal {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
+        let mut start = format::encode_start(salt);
+        if let Some(position) = position {
+            let payload = payload::encode_position(position);
+            #[expect(clippy::cast_possible_truncation, reason = "a position has 51 bytes")]
+            let header =
+                Format::Salted(salt).header(payload.len() as u32, crc32fast::hash(&payload));
+            start.extend_from_slice(&header);
+            start.extend_from_slice(&payload);
+        }
         let mut file = File::create(&unfinished)?;
-        file.write_all(&format::encode_start(salt))?;
+        file.write_all(&start)?;
         sync::file(&file)?;
         drop(file);
         repair::replace_file(path, &unfinished)?;
         let file = OpenOptions::new().append(true).read(true).open(path)?;
-        Ok(Self::with(file, Format::Salted(salt), START_BYTES as u64))
+        let mut wal = Self::with(file, Format::Salted(salt), START_BYTES as u64);
+        // The position was durable before the log had its name.
+        wal.len = start.len() as u64;
+        wal.synced.len.store(wal.len, Ordering::Relaxed);
+        wal.marked = wal.len;
+        Ok(wal)
+    }
+
+    /// Returns where a log begins in the stream of replication, or `None` if it doesn't say.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or its start or first frame is damaged.
+    pub fn read_position(path: impl AsRef<Path>) -> Result<Option<LogPosition>, WalError> {
+        let mut reader = FrameReader::new(File::open(path)?);
+        let format = reader.begin()?;
+        if format == Format::Plain {
+            return Ok(None);
+        }
+        let offset = reader.offset();
+        let window = reader.window()?;
+        if window.is_empty() {
+            return Ok(None);
+        }
+        match parse(format, window, offset, false) {
+            Frame::Position { position, .. } => Ok(Some(position)),
+            Frame::Damaged { error, .. } => Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the command that a log ends with, if its last change is one. Marks after it don't count, and neither
+    /// does an unfinished frame at the end.
+    ///
+    /// The engine carries out a command and stores its effect elsewhere while the log is locked, so only the last
+    /// change of the last log can be a command whose effect is missing after a crash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or it is damaged or from a newer version.
+    pub fn last_command(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, WalError> {
+        let mut reader = FrameReader::new(File::open(path)?);
+        let format = reader.begin()?;
+        if format == Format::Plain {
+            return Ok(None);
+        }
+        let mut last = None;
+        loop {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(last);
+            }
+            let len = match parse(format, window, offset, false) {
+                Frame::Command { len, command } => {
+                    last = Some(command);
+                    len
+                }
+                Frame::Complete { len, .. } => {
+                    last = None;
+                    len
+                }
+                Frame::Mark { len, .. } | Frame::Position { len, .. } => len,
+                Frame::Unfinished => return Ok(last),
+                Frame::Unknown { .. } => return Err(WalError::UnsupportedRecord),
+                Frame::Damaged { error, .. } => return Err(error),
+            };
+            reader.advance(len);
+        }
     }
 
     /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
@@ -679,7 +862,12 @@ impl Wal {
                     records.into_iter().for_each(&mut apply);
                     reader.advance(len);
                 }
-                Frame::Mark { len, .. } => reader.advance(len),
+                // A command was carried out when it was written.
+                Frame::Mark { len, .. }
+                | Frame::Position { len, .. }
+                | Frame::Command { len, .. } => {
+                    reader.advance(len);
+                }
                 Frame::Unfinished if end == LogEnd::Closed => return Err(UNFINISHED_IN_CLOSED_LOG),
                 Frame::Unfinished => {
                     repair_tail(path, offset)?;

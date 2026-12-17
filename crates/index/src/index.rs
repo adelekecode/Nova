@@ -2,11 +2,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     sync::Arc,
 };
 
-use nova_types::{MetricName, SeriesId, SeriesKey};
+use nova_types::{IdMap, MetricName, SeriesId, SeriesKey};
 
 use crate::{IndexError, memory, postings::Postings};
 
@@ -63,7 +63,7 @@ pub struct SeriesIndex {
     /// Higher than every identifier ever assigned.
     pub(crate) next_id: u64,
     pub(crate) ids: HashMap<Arc<SeriesKey>, SeriesId>,
-    pub(crate) keys: HashMap<SeriesId, Arc<SeriesKey>>,
+    pub(crate) keys: IdMap<Arc<SeriesKey>>,
     /// In order, like all names below, so that they can be listed in parts.
     pub(crate) metrics: BTreeMap<MetricName, Postings>,
     /// Number of metrics that some live series has.
@@ -264,7 +264,7 @@ impl SeriesIndex {
 ///
 /// Every entry has to be hashed again for this, which would take up to half of the time of a compaction. If
 /// new series replace those that were removed, the table would only have to grow again.
-fn shrink<K: Eq + Hash, V>(table: &mut HashMap<K, V>) {
+fn shrink<K: Eq + Hash, V, S: BuildHasher>(table: &mut HashMap<K, V, S>) {
     table.shrink_to(4 * table.len());
 }
 

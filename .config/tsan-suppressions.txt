@@ -1,0 +1,10 @@
+# Reports that ThreadSanitizer makes in error, so that the sanitizer job only stops for real races.
+# Each line names the one place it covers and says why that report is wrong. Add nothing here without that.
+
+# tokio registers sockets through a copy of its epoll handle (`Registry::try_clone`, made with
+# `fcntl(F_DUPFD_CLOEXEC)`) and waits on the original. LLVM's newest ThreadSanitizer treats such a copy as the
+# same handle, but the one in Rust's nightly compiler (LLVM 23) doesn't, so a new socket's state looks
+# unsynchronized when the event loop first reads it. The other side of every such report is this function,
+# which makes that state. A test program with only tokio in it gets the same reports.
+# https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/tsan/rtl/tsan_interceptors_posix.cpp
+race:tokio::runtime::io::registration_set::RegistrationSet*::allocate
