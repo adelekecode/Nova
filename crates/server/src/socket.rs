@@ -49,7 +49,7 @@ impl AsyncRead for Reader {
             let mut ready = ready!(self.stream.poll_read_ready(context))?;
             let unfilled = buffer.initialize_unfilled();
             let wanted = unfilled.len();
-            match ready.try_io(|stream| (&*stream.get_ref()).read(unfilled)) {
+            match ready.try_io(|stream| stream.get_ref().read(unfilled)) {
                 Ok(Ok(read)) => {
                     // What arrives later is announced again, so a read that took less than it could
                     // needn't be followed by one that finds nothing.
@@ -93,7 +93,7 @@ impl AsyncWrite for Writer {
         loop {
             if let Some(waiting) = &this.waiting {
                 let mut ready = ready!(waiting.poll_write_ready(context))?;
-                match ready.try_io(|stream| (&*stream.get_ref()).write(bytes)) {
+                match ready.try_io(|stream| stream.get_ref().write(bytes)) {
                     Ok(Ok(written)) if written == bytes.len() => {
                         // Everything went out, so the next answer is written straight away again.
                         let waiting = this.waiting.take().expect("checked above");
@@ -104,7 +104,10 @@ impl AsyncWrite for Writer {
                     Err(_would_block) => continue,
                 }
             }
-            let stream = this.stream.as_ref().expect("a writer always has its socket");
+            let stream = this
+                .stream
+                .as_ref()
+                .expect("a writer always has its socket");
             match (&*stream).write(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let stream = this.stream.take().expect("checked above");
