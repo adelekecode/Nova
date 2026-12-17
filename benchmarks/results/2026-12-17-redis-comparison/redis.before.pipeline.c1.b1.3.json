@@ -1,0 +1,41 @@
+{
+  "database": "redis",
+  "setup": "before",
+  "test": "pipeline",
+  "repetition": 3,
+  "image": "redis:8.12.2",
+  "promise": "before",
+  "loses": "1 second",
+  "load": {
+    "results": [
+      {
+        "clients": 1,
+        "batch_size": 1,
+        "points_per_second": 19532.213517123557,
+        "p50_ms": 0.047,
+        "p99_ms": 0.087,
+        "points_total": 68098
+      }
+    ]
+  },
+  "usage_before": {
+    "memory_bytes": 5341184,
+    "cached_bytes": 4096,
+    "processor_seconds": 0.07154312,
+    "disk_bytes": 16384
+  },
+  "usage": {
+    "memory_bytes": 282697728,
+    "cached_bytes": 139264,
+    "processor_seconds": 1.962011728,
+    "disk_bytes": 6828032
+  },
+  "restart": {
+    "killed": false,
+    "ready_seconds": 0.439
+  },
+  "restart_after_kill": {
+    "killed": true,
+    "ready_seconds": 0.426
+  }
+}

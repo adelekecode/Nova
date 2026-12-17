@@ -140,29 +140,52 @@ def data_directory(found, name):
 
 
 def control_group(found):
-    """The directory of the container's control group, in which the kernel counts what it uses."""
-    group = pathlib.Path(f"/proc/{found['State']['Pid']}/cgroup").read_text().strip().partition("::")[2]
-    return pathlib.Path("/sys/fs/cgroup") / group.lstrip("/")
+    """The directory of the container's control group, in which the kernel counts what it uses.
+
+    With control groups version 1, each controller has a directory of its own, so this is a dictionary of them.
+    """
+    lines = pathlib.Path(f"/proc/{found['State']['Pid']}/cgroup").read_text().splitlines()
+    root = pathlib.Path("/sys/fs/cgroup")
+    if (root / "cgroup.controllers").exists():
+        group = next(line for line in lines if line.startswith("0::")).partition("::")[2]
+        return root / group.lstrip("/")
+    groups = {}
+    for line in lines:
+        _, controllers, group = line.split(":", 2)
+        for controller in controllers.split(","):
+            groups[controller] = root / controller / group.lstrip("/")
+    return groups
 
 
 def processor_seconds(group):
+    if isinstance(group, dict):
+        return int((group["cpuacct"] / "cpuacct.usage").read_text()) / 1e9
     processor = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
     return int(processor["usage_usec"]) / 1e6
+
+
+def memory_stat(group):
+    """What the program asked for, and the cache of the system, in bytes."""
+    where = group["memory"] if isinstance(group, dict) else group
+    memory = dict(line.split() for line in (where / "memory.stat").read_text().splitlines())
+    if isinstance(group, dict):
+        return int(memory["total_rss"]), int(memory["total_cache"])
+    return int(memory["anon"]), int(memory["file"])
 
 
 def usage(options):
     """Memory and processor time from the kernel, and the size on disk."""
     found = json.loads(docker("inspect", container(options.database)))[0]
     group = control_group(found)
-    memory = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    asked, cached = memory_stat(group)
     data = data_directory(found, options.database)
     # Files can belong to other users, so this needs root if they aren't readable.
     command = ["du", "--summarize", "--block-size=1", data]
     size = subprocess.run(command, capture_output=True, text=True, check=False)
     result = {
         # `anon` is what the program asked for. `file` is the cache of the system, which can take it back at any time.
-        "memory_bytes": int(memory["anon"]),
-        "cached_bytes": int(memory["file"]),
+        "memory_bytes": asked,
+        "cached_bytes": cached,
         "processor_seconds": processor_seconds(group),
         "disk_bytes": int(size.stdout.split()[0]) if size.returncode == 0 else None,
     }

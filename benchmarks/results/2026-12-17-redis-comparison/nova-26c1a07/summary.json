@@ -1,0 +1,1014 @@
+{
+  "writes": {
+    "after": [
+      {
+        "clients": 1,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 5178.206276859626,
+            "min": 4622.978137270364,
+            "max": 6093.791744755351,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 112.24581873663753,
+            "min": 97.43964293672332,
+            "max": 125.8119466526094,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.183,
+            "min": 0.159,
+            "max": 0.199,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 0.351,
+            "min": 0.271,
+            "max": 0.439,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 13516800,
+            "min": 12857344,
+            "max": 13635584,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 2273280,
+            "min": 2060288,
+            "max": 2793472,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 67688.61417452605,
+            "min": 53808.77450629874,
+            "max": 80812.26148091377,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 18.753346145712634,
+            "min": 15.483163637932275,
+            "max": 21.04272449186992,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.679,
+            "min": 0.559,
+            "max": 0.767,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 1.415,
+            "min": 1.215,
+            "max": 1.759,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 65470464,
+            "min": 45297664,
+            "max": 65740800,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 34435072,
+            "min": 7385088,
+            "max": 34725888,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 101714.22826776784,
+            "min": 98496.85639419364,
+            "max": 112860.67371994504,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 13.902089338842975,
+            "min": 13.535945140495869,
+            "max": 15.399057765678172,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 4.135,
+            "min": 3.567,
+            "max": 4.359,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 9.711,
+            "min": 9.671,
+            "max": 10.263,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 86134784,
+            "min": 86020096,
+            "max": 86622208,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 8691712,
+            "min": 8687616,
+            "max": 8704000,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 1,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 62626.95315103006,
+            "min": 56000.833281337655,
+            "max": 65940.82003217924,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 10.338868276173287,
+            "min": 9.73748654558634,
+            "max": 11.580120382107934,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.239,
+            "min": 0.223,
+            "max": 0.263,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 0.439,
+            "min": 0.431,
+            "max": 0.479,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 56221696,
+            "min": 55975936,
+            "max": 57614336,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 22085632,
+            "min": 21053440,
+            "max": 24825856,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 298242.2043000043,
+            "min": 270653.8179297466,
+            "max": 367124.3567991365,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.988676265756302,
+            "min": 3.9789489807457215,
+            "max": 5.165474153266843,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 2.543,
+            "min": 1.815,
+            "max": 2.639,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 5.607,
+            "min": 4.607,
+            "max": 7.079,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 88567808,
+            "min": 73007104,
+            "max": 116248576,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 45805568,
+            "min": 21864448,
+            "max": 65986560,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 243445.13087156852,
+            "min": 222117.39283894873,
+            "max": 280189.90104765096,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 5.32343298875,
+            "min": 5.174405192261905,
+            "max": 5.733042847500001,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 24.863,
+            "min": 23.967,
+            "max": 28.271,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 45.631,
+            "min": 39.423,
+            "max": 73.087,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 79679488,
+            "min": 79634432,
+            "max": 127983616,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 38440960,
+            "min": 37670912,
+            "max": 38440960,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 1,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 160937.97212561063,
+            "min": 146229.35231180038,
+            "max": 169125.68025523104,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.96455375,
+            "min": 4.415505574184964,
+            "max": 5.196751834679926,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.567,
+            "min": 0.551,
+            "max": 0.639,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 1.151,
+            "min": 1.071,
+            "max": 1.263,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 88276992,
+            "min": 87629824,
+            "max": 88305664,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 31592448,
+            "min": 18313216,
+            "max": 36728832,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 397319.8207735245,
+            "min": 287703.9813097903,
+            "max": 409206.40696088865,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 3.8816456806557382,
+            "min": 3.813338859159664,
+            "max": 5.025728691382113,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 11.231,
+            "min": 9.703,
+            "max": 13.839,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 45.439,
+            "min": 31.615,
+            "max": 52.575,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 120614912,
+            "min": 116535296,
+            "max": 143847424,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 70635520,
+            "min": 65908736,
+            "max": 79659008,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 274629.3523510653,
+            "min": 256910.98600080152,
+            "max": 380317.7549289481,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.663727274999999,
+            "min": 3.381241599,
+            "max": 5.209512908,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 145.023,
+            "min": 102.719,
+            "max": 171.519,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 247.167,
+            "min": 163.199,
+            "max": 297.727,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 106729472,
+            "min": 105160704,
+            "max": 106901504,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 48025600,
+            "min": 48025600,
+            "max": 48029696,
+            "runs": 3
+          }
+        }
+      }
+    ],
+    "before": [
+      {
+        "clients": 1,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 23077.264272861783,
+            "min": 20175.0689938676,
+            "max": 23730.196400883895,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 23.941345266313885,
+            "min": 23.57997222511906,
+            "max": 27.224653450287214,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.039,
+            "min": 0.039,
+            "max": 0.047,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 0.071,
+            "min": 0.071,
+            "max": 0.095,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 27967488,
+            "min": 26144768,
+            "max": 36806656,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 3768320,
+            "min": 3272704,
+            "max": 4165632,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 103505.36334151434,
+            "min": 87876.53775283693,
+            "max": 109239.5938694775,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 15.63858665087908,
+            "min": 15.333825558842632,
+            "max": 16.548489516601215,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.431,
+            "min": 0.383,
+            "max": 0.519,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 1.039,
+            "min": 0.943,
+            "max": 1.151,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 65204224,
+            "min": 65130496,
+            "max": 65409024,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 33468416,
+            "min": 33284096,
+            "max": 33636352,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 1,
+        "nova": {
+          "points_per_second": {
+            "median": 132142.2209499412,
+            "min": 73786.27169331677,
+            "max": 144308.0750615716,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 12.072128557122022,
+            "min": 11.811056191541079,
+            "max": 19.64424325148515,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 3.063,
+            "min": 2.807,
+            "max": 5.351,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 12.599,
+            "min": 12.103,
+            "max": 17.359,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 87535616,
+            "min": 57368576,
+            "max": 87568384,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 8654848,
+            "min": 8642560,
+            "max": 12144640,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 1,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 216642.92116620686,
+            "min": 201937.5436974105,
+            "max": 217804.29191758143,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 3.646598947096001,
+            "min": 3.4575226782363977,
+            "max": 3.8037411425061425,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.071,
+            "min": 0.071,
+            "max": 0.079,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 0.111,
+            "min": 0.111,
+            "max": 0.119,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 64598016,
+            "min": 62218240,
+            "max": 64602112,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 34816000,
+            "min": 31281152,
+            "max": 35262464,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 270145.09598542436,
+            "min": 269909.60586841,
+            "max": 297059.91238739283,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.577110251054853,
+            "min": 4.386482304852321,
+            "max": 4.708217771097046,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 2.703,
+            "min": 2.631,
+            "max": 2.791,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 5.575,
+            "min": 5.439,
+            "max": 5.719,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 73658368,
+            "min": 73068544,
+            "max": 73789440,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 45527040,
+            "min": 45527040,
+            "max": 45531136,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 16,
+        "nova": {
+          "points_per_second": {
+            "median": 243703.5641921593,
+            "min": 243563.4860895581,
+            "max": 324769.93224737747,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 5.031612052499999,
+            "min": 4.54759816577381,
+            "max": 5.10268785,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 25.103,
+            "min": 20.879,
+            "max": 25.199,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 42.783,
+            "min": 41.919,
+            "max": 63.167,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 79724544,
+            "min": 78700544,
+            "max": 130527232,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 38424576,
+            "min": 37707776,
+            "max": 38424576,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 1,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 279709.43755383295,
+            "min": 269121.2318191139,
+            "max": 301876.43870299857,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 3.3909929262352123,
+            "min": 2.824742897045971,
+            "max": 3.4778282578275994,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 0.303,
+            "min": 0.255,
+            "max": 0.311,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 1.415,
+            "min": 1.247,
+            "max": 1.999,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 119099392,
+            "min": 107077632,
+            "max": 123998208,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 55373824,
+            "min": 42414080,
+            "max": 56115200,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 50,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 351603.5068727492,
+            "min": 279257.82105565444,
+            "max": 361881.7725575839,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.340877265040651,
+            "min": 4.253488598032787,
+            "max": 5.189931166504065,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 12.359,
+            "min": 11.183,
+            "max": 14.535,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 43.295,
+            "min": 33.983,
+            "max": 51.999,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 124620800,
+            "min": 120877056,
+            "max": 129363968,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 67350528,
+            "min": 24199168,
+            "max": 72654848,
+            "runs": 3
+          }
+        }
+      },
+      {
+        "clients": 500,
+        "batch": 100,
+        "nova": {
+          "points_per_second": {
+            "median": 274811.00496266753,
+            "min": 257163.1007282332,
+            "max": 346557.0474842307,
+            "runs": 3
+          },
+          "cpu_us_per_point": {
+            "median": 4.897379226,
+            "min": 3.719286807,
+            "max": 5.066642476,
+            "runs": 3
+          },
+          "p50_ms": {
+            "median": 156.543,
+            "min": 112.063,
+            "max": 166.527,
+            "runs": 3
+          },
+          "p99_ms": {
+            "median": 231.807,
+            "min": 175.103,
+            "max": 271.359,
+            "runs": 3
+          },
+          "memory_bytes": {
+            "median": 106274816,
+            "min": 105951232,
+            "max": 106459136,
+            "runs": 3
+          },
+          "disk_bytes": {
+            "median": 48021504,
+            "min": 48021504,
+            "max": 48021504,
+            "runs": 3
+          }
+        }
+      }
+    ]
+  },
+  "loaded": {
+    "nova": {
+      "points": 8640000,
+      "points_per_second": {
+        "median": 1370948.3321447794,
+        "min": 1299230.0295482248,
+        "max": 1417653.0571116284,
+        "runs": 3
+      },
+      "memory_bytes": {
+        "median": 101433344,
+        "min": 73170944,
+        "max": 103526400,
+        "runs": 3
+      },
+      "disk_bytes": {
+        "median": 33775616,
+        "min": 33775616,
+        "max": 33775616,
+        "runs": 3
+      },
+      "answers_checked": true
+    }
+  },
+  "queries": [
+    {
+      "name": "get",
+      "about": "Latest value of one series",
+      "command": [
+        "TS.GET",
+        "bench:__rand_int__"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 0.079,
+          "min": 0.071,
+          "max": 0.079,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.127,
+          "min": 0.119,
+          "max": 0.127,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 44102.58750207579,
+          "min": 40437.26882106209,
+          "max": 47731.139473906675,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 40.24224627315123,
+          "min": 36.809551185978584,
+          "max": 45.57263658265382,
+          "runs": 3
+        }
+      }
+    },
+    {
+      "name": "mget",
+      "about": "Latest value of every series of one region",
+      "command": [
+        "TS.MGET",
+        "FILTER",
+        "region=r__rand_int__"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 0.863,
+          "min": 0.799,
+          "max": 1.063,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 1.383,
+          "min": 1.295,
+          "max": 1.823,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 1407.7216856973828,
+          "min": 1122.9025874750314,
+          "max": 1548.2301791609937,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 1236.3654047938144,
+          "min": 1127.9298313917523,
+          "max": 1525.5141712741308,
+          "runs": 3
+        }
+      }
+    },
+    {
+      "name": "range",
+      "about": "One series over the last 10 minutes, every point",
+      "command": [
+        "TS.RANGE",
+        "bench:__rand_int__",
+        "1765929000000",
+        "1765929599999"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 0.111,
+          "min": 0.095,
+          "max": 0.119,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.175,
+          "min": 0.143,
+          "max": 0.183,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 31109.82611771541,
+          "min": 26114.271746305396,
+          "max": 33399.41023148209,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 59.93400121541504,
+          "min": 55.817179996676636,
+          "max": 70.83301304058548,
+          "runs": 3
+        }
+      }
+    },
+    {
+      "name": "range-hourly",
+      "about": "One series over all its data, average of each hour",
+      "command": [
+        "TS.RANGE",
+        "bench:__rand_int__",
+        "-",
+        "+",
+        "AGGREGATION",
+        "avg",
+        "3600000"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 0.151,
+          "min": 0.135,
+          "max": 0.159,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 0.231,
+          "min": 0.215,
+          "max": 0.239,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 18961.88246125189,
+          "min": 16166.700842869132,
+          "max": 20214.816880382194,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 97.2659313603426,
+          "min": 92.06635325769847,
+          "max": 112.1260281376876,
+          "runs": 3
+        }
+      }
+    },
+    {
+      "name": "mrange-hourly",
+      "about": "Every series of one region, average of each hour",
+      "command": [
+        "TS.MRANGE",
+        "-",
+        "+",
+        "AGGREGATION",
+        "avg",
+        "3600000",
+        "FILTER",
+        "region=r__rand_int__"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 10.903,
+          "min": 10.767,
+          "max": 11.927,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 14.223,
+          "min": 13.487,
+          "max": 14.975,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 141.67919666374777,
+          "min": 141.65246742245233,
+          "max": 149.59176966197148,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 12984.539781481464,
+          "min": 12345.227819259258,
+          "max": 13030.405211851845,
+          "runs": 3
+        }
+      }
+    },
+    {
+      "name": "mrange-all",
+      "about": "Every series, average of all its data",
+      "command": [
+        "TS.MRANGE",
+        "-",
+        "+",
+        "AGGREGATION",
+        "avg",
+        "86400000",
+        "FILTER",
+        "metric=cpu"
+      ],
+      "nova": {
+        "p50_ms": {
+          "median": 17.471,
+          "min": 14.047,
+          "max": 18.959,
+          "runs": 3
+        },
+        "p99_ms": {
+          "median": 21.871,
+          "min": 20.399,
+          "max": 23.535,
+          "runs": 3
+        },
+        "queries_per_second": {
+          "median": 82.11888716089538,
+          "min": 82.0865724122158,
+          "max": 99.71576045417152,
+          "runs": 3
+        },
+        "cpu_us_per_query": {
+          "median": 21773.11025571429,
+          "min": 17945.32168500001,
+          "max": 22134.741182857128,
+          "runs": 3
+        }
+      }
+    }
+  ]
+}

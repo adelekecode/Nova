@@ -1,7 +1,8 @@
 # Comparing Nova with other databases
 
-**The full comparison needs a dedicated Linux server, and hasn't run on one yet.** The part with Redis has run on a
-shared GitHub machine: [Nova and Redis, 2026-12-16](../results/2026-12-16-redis-comparison/README.md). Writes and
+**The full comparison needs a dedicated Linux server, and hasn't run on one yet.** The part with Redis has run on shared
+machines, writes and reads: [Nova and Redis, 2026-12-17](../results/2026-12-17-redis-comparison/README.md), on a cloud
+machine, and [writes only, 2026-12-16](../results/2026-12-16-redis-comparison/README.md), on GitHub. Writes and
 reads next to VictoriaMetrics, QuestDB and TimescaleDB have run on a shared cloud machine, with
 [`http_compare.py`](http_compare.py) and [`tsload`](tsload):
 [four databases, 2026-12-16](../results/2026-12-16-four-databases/README.md), and
@@ -194,7 +195,9 @@ python3 benchmarks/comparison/run.py run --only nova --server root@10.0.0.2 --ad
 python3 benchmarks/comparison/run.py report benchmarks/comparison/results/nvme
 ```
 
-A run that was interrupted goes on where it stopped. If one fails, the others go on, and the report lists it.
+A run that was interrupted goes on where it stopped. If one fails, the others go on, and the report lists it. `run.py summary`
+gives the medians of the pipelines and the queries as JSON, which the website reads. The script measures memory and
+processor time in the container's group, with cgroup v2 and v1.
 
 **The most important question for Nova itself takes a few minutes:** whether one log is still faster than several. This
 runs on the server alone, after `prepare.sh clients` has built `nova-bench` there too:

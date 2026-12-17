@@ -1,0 +1,80 @@
+{
+  "database": "nova",
+  "setup": "before",
+  "test": "queries",
+  "query": "mrange-hourly",
+  "about": "Every series of one region, average of each hour",
+  "command": [
+    "TS.MRANGE",
+    "-",
+    "+",
+    "AGGREGATION",
+    "avg",
+    "3600000",
+    "FILTER",
+    "region=r__rand_int__"
+  ],
+  "random_values": 8,
+  "repetition": 3,
+  "image": "nova-nova",
+  "promise": "before",
+  "loses": "1 second",
+  "dataset": {
+    "series": 2000,
+    "regions": 8,
+    "interval_ms": 20000,
+    "start_ms": 1765843200000,
+    "hours": 24
+  },
+  "loaded": {
+    "series": 2000,
+    "points": 8640000,
+    "seconds": 5.767,
+    "points_per_second": 1498115.798433066
+  },
+  "settled": {
+    "settled_seconds": 3.04,
+    "metrics": {
+      "nova_segments_waiting": 0.0,
+      "nova_segments": 1.0,
+      "nova_points": 8640000.0,
+      "nova_memory_bytes": 20513984.0,
+      "nova_segment_file_bytes": 10262948.0
+    }
+  },
+  "usage_loaded": {
+    "memory_bytes": 26210304,
+    "cached_bytes": 33816576,
+    "processor_seconds": 3.710874607,
+    "disk_bytes": 33832960
+  },
+  "answers": {
+    "checked": 8,
+    "same": true,
+    "difference": null
+  },
+  "load": {
+    "results": [
+      {
+        "clients": 1,
+        "batch_size": 1,
+        "queries_per_second": 103.30302389004035,
+        "queries_total": 1584,
+        "p50_ms": 8.695,
+        "p99_ms": 9.831
+      }
+    ]
+  },
+  "usage_before": {
+    "memory_bytes": 11931648,
+    "cached_bytes": 11689984,
+    "processor_seconds": 198.320294047,
+    "disk_bytes": 11706368
+  },
+  "usage": {
+    "memory_bytes": 11796480,
+    "cached_bytes": 11689984,
+    "processor_seconds": 212.092430745,
+    "disk_bytes": 11706368
+  }
+}
