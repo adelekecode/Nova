@@ -45,7 +45,7 @@ export function FourDatabases() {
             <h2 id="four-databases-title" className="display text-[clamp(2.6rem,4.6vw,4rem)]">Next to three time-series databases</h2>
           </div>
           <p className="max-w-[50ch] text-[17px] text-muted">
-            Nova, VictoriaMetrics, QuestDB and TimescaleDB took the same day of data on the same machine and answered the same questions. VictoriaMetrics writes the fastest but can't promise to lose nothing. With that promise, Nova writes the most.
+            Nova, VictoriaMetrics, QuestDB and TimescaleDB took the same day of data on the same machine and answered the same questions. Nova writes the most, a little more than VictoriaMetrics when the last second may be lost, and with the promise to lose nothing, which VictoriaMetrics can't make.
           </p>
         </div>
 

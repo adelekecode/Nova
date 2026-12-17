@@ -1,7 +1,7 @@
 //! Points that were sent in one request, which can be more than one record of the log holds.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     hash::{BuildHasher, BuildHasherDefault, RandomState},
     ops::Range,
     sync::{Arc, Weak},
@@ -92,32 +92,61 @@ pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
 
 /// Reads one point from each line, and finds series in `known` that recent requests named. Empty lines are ignored.
 pub fn read_lines(text: &str, known: Option<Arc<KnownSeries>>) -> Result<Points, Malformed> {
-    let mut builder = Builder::default();
+    // Lines are rarely shorter than this, and a little more room costs less than growing.
+    let lines = text.len() / 24;
+    let mut builder = Builder::with_capacity(lines, text.len());
     // Often, a request has points of a series more than once. The hash of a name is worked out once for both tables.
-    let mut written: HashMap<u64, (&str, u32), BuildHasherDefault<IdHasher>> = HashMap::default();
+    let mut written: HashMap<u64, (&str, u32), BuildHasherDefault<IdHasher>> =
+        HashMap::with_capacity_and_hasher(lines.min(MAX_KNOWN), BuildHasherDefault::default());
     let hasher = RandomState::new();
+    let hash_of = |text: &str| {
+        known
+            .as_ref()
+            .map_or_else(|| hasher.hash_one(text), |known| known.hash(text))
+    };
+    let hash_of = &hash_of;
     for (index, line) in text.lines().enumerate() {
-        if line.trim_ascii().is_empty() {
+        let line = line.trim_ascii();
+        if line.is_empty() {
             continue;
         }
         let mut read = || -> Result<(), Refusal> {
+            // The time and the value are the last two words, and neither can hold a space. So a series that was read
+            // before is found without reading its name word by word. Any other line is read in full, which also says
+            // what is wrong with it.
+            if let Some((text, point)) = read_from_end(line) {
+                let hash = hash_of(text);
+                let series = match written.get(&hash) {
+                    Some(&(other, series)) if other == text => Some(series),
+                    _ => known
+                        .as_ref()
+                        .and_then(|known| {
+                            known.with_hashed(hash, text, |found| {
+                                builder.known(found, text, hash, hash_of)
+                            })
+                        })
+                        .inspect(|&series| remember(&mut written, hash, text, series)),
+                };
+                if let Some(series) = series {
+                    builder.add(series, point);
+                    return Ok(());
+                }
+            }
             let (text, point) = parse_point(line)?;
-            let hash = known
-                .as_ref()
-                .map_or_else(|| hasher.hash_one(text), |known| known.hash(text));
+            let hash = hash_of(text);
             let series = match written.get(&hash) {
                 Some(&(other, series)) if other == text => series,
                 _ => {
-                    let series = match &known {
-                        Some(known) => {
-                            known.read_hashed(hash, text, |known| builder.known(known))?
-                        }
-                        None => builder.add_series(&Known::read(text)?, Weak::new()),
+                    let series = if let Some(known) = &known {
+                        known.read_hashed(hash, text, |known| {
+                            builder.known(known, text, hash, hash_of)
+                        })?
+                    } else {
+                        let read = Known::read(text)?;
+                        let name_hash = hash_of(&read.name);
+                        builder.add_series(&read, Weak::new(), name_hash)
                     };
-                    if written.len() == MAX_KNOWN {
-                        written.clear();
-                    }
-                    written.insert(hash, (text, series));
+                    remember(&mut written, hash, text, series);
                     series
                 }
             };
@@ -134,24 +163,78 @@ pub fn read_lines(text: &str, known: Option<Arc<KnownSeries>>) -> Result<Points,
     Ok(points)
 }
 
+/// Notes the number of a series that a text named in this request.
+fn remember<'a>(
+    written: &mut HashMap<u64, (&'a str, u32), BuildHasherDefault<IdHasher>>,
+    hash: u64,
+    text: &'a str,
+    series: u32,
+) {
+    if written.len() == MAX_KNOWN {
+        written.clear();
+    }
+    written.insert(hash, (text, series));
+}
+
+/// Reads the time and the value from the end of a line, and returns what is before them as the name of a series.
+/// Returns `None` if they aren't numbers, which reading the line in full then explains.
+fn read_from_end(line: &str) -> Option<(&str, Point)> {
+    let (rest, value) = line.rsplit_once(|c: char| c.is_ascii_whitespace())?;
+    let (text, timestamp) = rest
+        .trim_ascii_end()
+        .rsplit_once(|c: char| c.is_ascii_whitespace())?;
+    let text = text.trim_ascii_end();
+    let point = Point::new(timestamp.parse().ok()?, value.parse().ok()?);
+    (!text.is_empty()).then_some((text, point))
+}
+
 /// Collects points in any order.
 #[derive(Default)]
-pub struct Builder(Points);
+pub struct Builder {
+    points: Points,
+    /// The hash of the name of each series.
+    hashes: Vec<u64>,
+    hasher: RandomState,
+}
 
 impl Builder {
-    /// Returns a number for a series, which can have several. Fails if no point of it can be stored.
-    pub fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
-        Ok(self.add_series(&Known::of(key.clone())?, Weak::new()))
+    /// Has room for about as many points and bytes of names.
+    fn with_capacity(points: usize, name_bytes: usize) -> Self {
+        let mut builder = Self::default();
+        builder.points.names.reserve(name_bytes);
+        builder.points.series.reserve(points);
+        builder.points.all.reserve(points);
+        builder.hashes.reserve(points);
+        builder
     }
 
-    /// Returns a number for a series that recent requests named, which can have several.
-    fn known(&mut self, known: &Arc<Known>) -> u32 {
-        self.add_series(known, Arc::downgrade(known))
+    /// Returns a number for a series, which can have several. Fails if no point of it can be stored.
+    pub fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
+        let known = Known::of(key.clone())?;
+        let hash = self.hasher.hash_one(&*known.name);
+        Ok(self.add_series(&known, Weak::new(), hash))
+    }
+
+    /// Returns a number for a series that recent requests named, which can have several. It was found by a text with
+    /// a hash, and `hash_of` gives the hash of any other text.
+    fn known(
+        &mut self,
+        known: &Arc<Known>,
+        text: &str,
+        hash: u64,
+        hash_of: impl Fn(&str) -> u64,
+    ) -> u32 {
+        let hash = if *known.name == *text {
+            hash
+        } else {
+            hash_of(&known.name)
+        };
+        self.add_series(known, Arc::downgrade(known), hash)
     }
 
     /// Returns a number for a series that can be stored, which can have several.
-    fn add_series(&mut self, known: &Known, kept: Weak<Known>) -> u32 {
-        let Points { names, series, .. } = &mut self.0;
+    fn add_series(&mut self, known: &Known, kept: Weak<Known>, hash: u64) -> u32 {
+        let Points { names, series, .. } = &mut self.points;
         let number = u32::try_from(series.len()).unwrap_or(u32::MAX);
         names.push_str(&known.name);
         series.push(Series {
@@ -159,26 +242,22 @@ impl Builder {
             size: known.size,
             known: kept,
         });
+        self.hashes.push(hash);
         number
     }
 
     /// Adds a point to the series with a number from [`Self::series`].
     pub fn add(&mut self, series: u32, point: Point) {
-        self.0.all.push((series, point));
+        self.points.all.push((series, point));
     }
 
     /// Of several points with the same time, the last one stays.
     pub fn finish(self) -> Points {
-        let mut points = self.0;
+        let Self {
+            mut points, hashes, ..
+        } = self;
         // Each series gets the first of its numbers.
-        let mut numbers: Vec<u32> = (0..).take(points.series.len()).collect();
-        let mut order = numbers.clone();
-        order.sort_unstable_by_key(|&number| (points.name(number), number));
-        for same in order.chunk_by(|&one, &next| points.name(one) == points.name(next)) {
-            for &number in same {
-                numbers[number as usize] = same[0];
-            }
-        }
+        let numbers = first_numbers(&points, &hashes);
         for (series, _) in &mut points.all {
             *series = numbers[*series as usize];
         }
@@ -193,6 +272,42 @@ impl Builder {
         });
         points
     }
+}
+
+/// Gives each series the first of the numbers that its name has.
+fn first_numbers(points: &Points, hashes: &[u64]) -> Vec<u32> {
+    let mut numbers: Vec<u32> = (0..).take(points.series.len()).collect();
+    let mut first: HashMap<u64, u32, BuildHasherDefault<IdHasher>> =
+        HashMap::with_capacity_and_hasher(numbers.len(), BuildHasherDefault::default());
+    for (number, &hash) in (0..).zip(hashes) {
+        match first.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(number);
+            }
+            Entry::Occupied(entry) => {
+                let earlier = *entry.get();
+                // Two names with one hash are so rare that sorting the names then costs nothing that matters.
+                if points.name(earlier) != points.name(number) {
+                    return sorted_first_numbers(points);
+                }
+                numbers[number as usize] = earlier;
+            }
+        }
+    }
+    numbers
+}
+
+/// Does the same as [`first_numbers`] by sorting the names.
+fn sorted_first_numbers(points: &Points) -> Vec<u32> {
+    let mut numbers: Vec<u32> = (0..).take(points.series.len()).collect();
+    let mut order = numbers.clone();
+    order.sort_unstable_by_key(|&number| (points.name(number), number));
+    for same in order.chunk_by(|&one, &next| points.name(one) == points.name(next)) {
+        for &number in same {
+            numbers[number as usize] = same[0];
+        }
+    }
+    numbers
 }
 
 impl Points {
@@ -372,6 +487,26 @@ mod tests {
             assert!(memory <= expected, "{memory} {expected}");
             assert!(expected <= 2 * text.len() + 200 * (text.lines().count() + 1));
         }
+    }
+
+    /// Two names can have one hash, and then they are still told apart.
+    #[test]
+    fn names_with_one_hash_are_told_apart() {
+        let mut builder = super::Builder::default();
+        let names = ["b", "a", "b", "c", "a"];
+        let numbers: Vec<u32> = names
+            .iter()
+            .map(|name| {
+                let known = super::Known::read(name).unwrap();
+                builder.add_series(&known, std::sync::Weak::new(), 7)
+            })
+            .collect();
+        for (&number, time) in numbers.iter().zip(1..) {
+            builder.add(number, super::Point::new(time, 1.0));
+        }
+        let points = builder.finish();
+        let firsts: Vec<_> = points.all.iter().map(|(series, _)| *series).collect();
+        assert_eq!(firsts, [0, 0, 1, 1, 3]);
     }
 
     #[test]
