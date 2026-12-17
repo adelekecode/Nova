@@ -1,0 +1,12 @@
+Nova: dev at 2fc1b5b, release build in gcr.io/distroless/cc-debian13, image sha256:761970c83702bbbca31f0249c7b28acf1b22440d445639762513a2b52cdb1018
+redis:8.12.2 sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
+redis-benchmark 7.0.15
+Server pinned to cores 0-1 (docker --cpuset-cpus), 6 GB of memory, no swap. redis-benchmark ran on the same machine, not pinned.
+Control groups version 1, Docker 29.10.1, ext4 on a virtual disk.
+Linux 6.18.44-fc-v2771 x86_64
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Processor @ 2.30GHz
+Thread(s) per core:                      1
+               total        used        free      shared  buff/cache   available
+Mem:     16868507648   999993344 15161311232    17117184   968572928 15868514304
+/dev/vda        252G  9.0G   59G  14% /
