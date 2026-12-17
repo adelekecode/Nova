@@ -7,6 +7,7 @@ import { Icon } from "../ui/icons.tsx";
 import {
   DATABASES, HARNESS, MEASURED, PROMISE, QUERIES, READERS, REPORT, SYNC, WRITES, diskPerPoint, query, setup, type Spread,
 } from "../benchmarks/results.ts";
+import { REDIS_LOADED, REDIS_MEASURED, REDIS_QUERIES, REDIS_REPORT, REDIS_VERSION, REDIS_WRITES, ratio, wins } from "../benchmarks/redis.ts";
 import { PublicFooter, PublicHeader } from "./frame.tsx";
 
 const whole = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
@@ -33,6 +34,7 @@ export function Benchmarks() {
         <Costs />
         <Promises />
         <Method />
+        <AgainstRedis />
       </main>
       <PublicFooter />
     </div>
@@ -67,7 +69,7 @@ function Opening() {
           ))}
         </dl>
         <nav aria-label="On this page" className="mt-10 flex flex-wrap gap-x-6 gap-y-2 text-sm font-semibold text-muted">
-          {[["writes", "Writes"], ["reads", "Reads"], ["costs", "Memory, processor and disk"], ["promises", "What each promise costs"], ["method", "How it was measured"]].map(([id, name]) => (
+          {[["writes", "Writes"], ["reads", "Reads"], ["costs", "Memory, processor and disk"], ["promises", "What each promise costs"], ["method", "How it was measured"], ["redis", "Nova and Redis"]].map(([id, name]) => (
             <a key={id} href={`#${id}`} className="hover:text-ink">{name}</a>
           ))}
         </nav>
@@ -274,6 +276,99 @@ function Method() {
             <OutsideButton href={HARNESS} look="bare">The load tool and script</OutsideButton>
             <LinkButton to="/docs/benchmarks" look="bare">Nova on its own</LinkButton>
           </div>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+/** Writes with TS.ADD and the six queries, Nova and Redis only, from their own run on the same machine. */
+function AgainstRedis() {
+  const modes = [
+    { key: "before", title: "A second may be lost", settings: "Nova --durability fast · Redis appendfsync everysec", cases: REDIS_WRITES.before },
+    { key: "after", title: "Nothing lost", settings: "Nova --durability group · Redis appendfsync always", cases: REDIS_WRITES.after },
+  ] as const;
+  const loaded = [["Nova", REDIS_LOADED.nova], [`Redis ${REDIS_VERSION}`, REDIS_LOADED.redis]] as const;
+  const fasterReads = REDIS_QUERIES.filter((one) => one.nova.queries_per_second.median > one.redis.queries_per_second.median).length;
+  const best = Math.max(...REDIS_WRITES.before.map((one) => one.nova.points_per_second.median));
+  return (
+    <Section id="redis" title="Nova and Redis" text={`Nova and Redis ${REDIS_VERSION} with its time series, measured on their own on ${REDIS_MEASURED}: the same machine, the same load and the same promise about a power failure. Both speak the protocol of Redis, so the same tool, redis-benchmark, sent the same commands to both. Nova wrote more in ${wins(REDIS_WRITES.before)} of 9 cases when a second may be lost, at up to ${whole.format(best)} points a second, and in ${wins(REDIS_WRITES.after)} of 9 when nothing may be lost. It answered more queries a second in ${fasterReads} of 6.`}>
+      <div className="mt-10 grid gap-6 lg:grid-cols-2">
+        {modes.map((mode) => (
+          <figure key={mode.key} aria-labelledby={`redis-${mode.key}`} className="min-w-0 rounded-xl border border-line bg-ground p-5 sm:p-6">
+            <h3 id={`redis-${mode.key}`} className="title text-lg">Writes, {mode.title.toLowerCase()}</h3>
+            <p className="mt-1 font-mono text-[12px] text-muted">{mode.settings}</p>
+            <div className="scroll-x mt-5">
+              <table className="w-full min-w-[26rem] text-sm">
+                <caption className="sr-only">Points written per second with TS.ADD, {mode.title.toLowerCase()}</caption>
+                <thead>
+                  <tr className="border-b border-line text-left text-[12px] text-muted">
+                    <th className="py-2 font-semibold">Clients</th>
+                    <th className="py-2 text-right font-semibold">Sent together</th>
+                    <th className="py-2 text-right font-semibold">Nova/s</th>
+                    <th className="py-2 text-right font-semibold">Redis/s</th>
+                    <th className="py-2 text-right font-semibold">Nova ÷ Redis</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mode.cases.map((one) => (
+                    <tr key={`${one.clients}.${one.batch}`} className="border-b border-line last:border-0">
+                      <td className="figures py-1.5">{one.clients}</td>
+                      <td className="figures py-1.5 text-right">{one.batch}</td>
+                      <td className="figures py-1.5 text-right">{whole.format(one.nova.points_per_second.median)}</td>
+                      <td className="figures py-1.5 text-right">{whole.format(one.redis.points_per_second.median)}</td>
+                      <td className={`figures py-1.5 text-right ${ratio(one) > 1 ? "font-semibold" : "text-muted"}`}>{ratio(one).toFixed(2)}×</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </figure>
+        ))}
+      </div>
+      <div className="scroll-x mt-6 rounded-xl border border-line bg-ground p-5 sm:p-6">
+        <h3 className="title text-lg">Reads of a day of 2,000 series</h3>
+        <p className="mt-1 max-w-[64ch] text-sm text-muted">Both took the same 8,640,000 points with TS.MADD, and every answer was checked against the data before it was timed. One client shows how long an answer takes, and 50 clients how many answers a second each gives.</p>
+        <table className="mt-5 w-full min-w-[44rem] text-sm">
+          <caption className="sr-only">Six queries in Nova and in Redis</caption>
+          <thead>
+            <tr className="border-b border-line text-left text-[12px] text-muted">
+              <th className="py-2 font-semibold">Query</th>
+              <th className="py-2 text-right font-semibold">Typical, 1 client: Nova</th>
+              <th className="py-2 text-right font-semibold">Redis</th>
+              <th className="py-2 text-right font-semibold">Answers/s, 50 clients: Nova</th>
+              <th className="py-2 text-right font-semibold">Redis</th>
+            </tr>
+          </thead>
+          <tbody>
+            {REDIS_QUERIES.map((one) => (
+              <tr key={one.name} className="border-b border-line last:border-0">
+                <td className="py-2">{one.about}</td>
+                <td className={`figures py-2 text-right ${one.nova.p50_ms.median <= one.redis.p50_ms.median ? "font-semibold" : ""}`}>{ms(one.nova.p50_ms.median)}</td>
+                <td className="figures py-2 text-right text-muted">{ms(one.redis.p50_ms.median)}</td>
+                <td className={`figures py-2 text-right ${one.nova.queries_per_second.median >= one.redis.queries_per_second.median ? "font-semibold" : ""}`}>{whole.format(one.nova.queries_per_second.median)}</td>
+                <td className="figures py-2 text-right text-muted">{whole.format(one.redis.queries_per_second.median)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <dl className="mt-6 grid gap-6 sm:grid-cols-2">
+        {loaded.map(([name, one]) => (
+          <div key={name} className="rounded-xl border border-line bg-ground p-5 sm:p-6">
+            <dt className="title text-lg">{name}, with the day of data</dt>
+            <dd className="mt-2 text-sm text-muted">
+              <span className="figures">{bytes(one.memory_bytes.median)}</span> of memory and <span className="figures">{bytes(one.disk_bytes.median)}</span> on disk, after loading at <span className="figures">{whole.format(one.points_per_second.median)}</span> points a second.
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-8 grid gap-x-16 gap-y-5 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
+        <p className="text-sm text-muted">
+          Both ran in Docker on a shared cloud machine of the same kind as above, on 2 of its 4 cores, with redis-benchmark on the same machine, in three rounds. The tables show medians. Writes go to 100,000 random series for 3 seconds per case, and queries run for 10 seconds each. Only settings with the same promise are compared. Redis's default keeps no log, so it isn't.
+        </p>
+        <div className="flex flex-wrap content-start gap-3 lg:justify-end">
+          <OutsideButton href={REDIS_REPORT} look="quiet">The full report<Icon name="arrow" size={16} /></OutsideButton>
         </div>
       </div>
     </Section>

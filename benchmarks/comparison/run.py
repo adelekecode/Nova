@@ -5,10 +5,12 @@
     python3 benchmarks/comparison/run.py run --server root@10.0.0.2 --address 10.0.0.2 --repository /root/Nova \\
         --data /mnt/nvme/bench --results results/nvme
     python3 benchmarks/comparison/run.py report results/nvme
+    python3 benchmarks/comparison/run.py summary results/nvme > summary.json
 
 `plan` says what would run, and how long it takes. `run` starts each database on the server through SSH, always with
 an empty directory, and deletes that directory afterwards. Results that exist already are skipped, so a run that was
-interrupted goes on where it stopped. Use `--only nova,redis` and `--tests late,series` for parts of it.
+interrupted goes on where it stopped. Use `--only nova,redis` and `--tests late,series` for parts of it. `summary`
+gives the medians of "pipeline" and "queries" as JSON, which the console's pages read.
 
 nova-bench can't write to other databases yet (see README.md), so `run` refuses everything but Nova until it can.
 Only the tests "pipeline" and "queries" also work with Redis, because they use Redis's own redis-benchmark for both.
@@ -702,6 +704,8 @@ def report(options):
     query_results = []
     for path in sorted(options.results.glob("*.json")):
         result = json.loads(path.read_text())
+        if "test" not in result:
+            continue
         if result["test"] == "queries":
             query_results.append(result)
             continue
@@ -749,13 +753,89 @@ def report(options):
         print("\n".join(f"- {name}" for name in failed))
 
 
+def spread(values):
+    """The median of the rounds, with the lowest and the highest."""
+    values = list(values)
+    return {"median": statistics.median(values), "min": min(values), "max": max(values), "runs": len(values)}
+
+
+def summary(options):
+    """Prints the medians of the tests "pipeline" and "queries" as JSON, for pages that show them."""
+    writes = collections.defaultdict(list)
+    reads = collections.defaultdict(list)
+    for path in sorted(options.results.glob("*.json")):
+        result = json.loads(path.read_text())
+        # Results have a test. A summary that was saved next to them has none.
+        if result.get("test") == "pipeline":
+            load = result["load"]["results"][0]
+            writes[result["setup"], load["clients"], load["batch_size"], result["database"]].append((load, result))
+        elif result.get("test") == "queries" and result["load"]:
+            reads[result["query"], result["load"]["results"][0]["clients"], result["database"]].append(result)
+    if not writes and not reads:
+        sys.exit(f"there are no results of pipeline or queries in {options.results}")
+
+    def used(result, total):
+        return (result["usage"]["processor_seconds"] - result["usage_before"]["processor_seconds"]) * 1e6 / max(total, 1)
+
+    found = {"writes": collections.defaultdict(list), "loaded": {}, "queries": []}
+    cases = sorted({key[:3] for key in writes}, key=lambda key: (key[0], key[2], key[1]))
+    for setup, clients, batch in cases:
+        case = {"clients": clients, "batch": batch}
+        for database in sorted({key[3] for key in writes}):
+            runs = writes.get((setup, clients, batch, database), [])
+            if not runs:
+                continue
+            case[database] = {
+                "points_per_second": spread(load["points_per_second"] for load, _ in runs),
+                "cpu_us_per_point": spread(used(result, load["points_total"]) for load, result in runs),
+                "p50_ms": spread(load["p50_ms"] for load, _ in runs),
+                "p99_ms": spread(load["p99_ms"] for load, _ in runs),
+                "memory_bytes": spread(result["usage"]["memory_bytes"] for _, result in runs),
+                "disk_bytes": spread(result["usage"]["disk_bytes"] or 0 for _, result in runs),
+            }
+        found["writes"][setup].append(case)
+    loaded = collections.defaultdict(dict)
+    for (_, _, database), runs in reads.items():
+        for result in runs:
+            loaded[database][result["repetition"]] = result
+    for database, rounds in sorted(loaded.items()):
+        rounds = list(rounds.values())
+        found["loaded"][database] = {
+            "points": rounds[0]["loaded"]["points"],
+            "points_per_second": spread(result["loaded"]["points_per_second"] for result in rounds),
+            "memory_bytes": spread(result["usage_loaded"]["memory_bytes"] for result in rounds),
+            "disk_bytes": spread(result["usage_loaded"]["disk_bytes"] or 0 for result in rounds),
+            "answers_checked": all(result["answers"]["same"] for result in rounds),
+        }
+    hours = next(iter(reads.values()))[0]["dataset"]["hours"] if reads else 24
+    for query in queries(hours):
+        entry = {"name": query.name, "about": query.about, "command": [str(part) for part in query.command]}
+        for database in sorted(loaded):
+            one = reads.get((query.name, QUERY_CLIENTS[0], database), [])
+            many = reads.get((query.name, QUERY_CLIENTS[-1], database), [])
+            if not one or not many:
+                continue
+
+            def load(result):
+                return result["load"]["results"][0]
+
+            entry[database] = {
+                "p50_ms": spread(load(result)["p50_ms"] for result in one),
+                "p99_ms": spread(load(result)["p99_ms"] for result in one),
+                "queries_per_second": spread(load(result)["queries_per_second"] for result in many),
+                "cpu_us_per_query": spread(used(result, load(result)["queries_total"]) for result in many),
+            }
+        found["queries"].append(entry)
+    print(json.dumps(found, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(required=True)
-    for action in (plan, run, report):
+    for action in (plan, run, report, summary):
         command = actions.add_parser(action.__name__, help=action.__doc__)
         command.set_defaults(action=action)
-        if action is report:
+        if action in (report, summary):
             command.add_argument("results", type=pathlib.Path)
             continue
         command.add_argument("--only", help="databases, separated by commas")

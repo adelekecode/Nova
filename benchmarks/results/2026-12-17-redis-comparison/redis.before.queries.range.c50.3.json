@@ -1,0 +1,70 @@
+{
+  "database": "redis",
+  "setup": "before",
+  "test": "queries",
+  "query": "range",
+  "about": "One series over the last 10 minutes, every point",
+  "command": [
+    "TS.RANGE",
+    "bench:__rand_int__",
+    "1765929000000",
+    "1765929599999"
+  ],
+  "random_values": 2000,
+  "repetition": 3,
+  "image": "redis:8.12.2",
+  "promise": "before",
+  "loses": "1 second",
+  "dataset": {
+    "series": 2000,
+    "regions": 8,
+    "interval_ms": 20000,
+    "start_ms": 1765843200000,
+    "hours": 24
+  },
+  "loaded": {
+    "series": 2000,
+    "points": 8640000,
+    "seconds": 6.164,
+    "points_per_second": 1401741.1374183209
+  },
+  "settled": {
+    "settled_seconds": 3.001,
+    "metrics": {}
+  },
+  "usage_loaded": {
+    "memory_bytes": 96350208,
+    "cached_bytes": 4096,
+    "processor_seconds": 6.155428183,
+    "disk_bytes": 68739072
+  },
+  "answers": {
+    "checked": 2000,
+    "same": true,
+    "difference": null
+  },
+  "load": {
+    "results": [
+      {
+        "clients": 50,
+        "batch_size": 1,
+        "queries_per_second": 80885.52941555151,
+        "queries_total": 668150,
+        "p50_ms": 0.559,
+        "p99_ms": 0.863
+      }
+    ]
+  },
+  "usage_before": {
+    "memory_bytes": 93458432,
+    "cached_bytes": 4096,
+    "processor_seconds": 47.165323788,
+    "disk_bytes": 68739072
+  },
+  "usage": {
+    "memory_bytes": 93687808,
+    "cached_bytes": 4096,
+    "processor_seconds": 55.234620715,
+    "disk_bytes": 68739072
+  }
+}

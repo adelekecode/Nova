@@ -1,0 +1,41 @@
+{
+  "database": "nova",
+  "setup": "after",
+  "test": "pipeline",
+  "repetition": 2,
+  "image": "nova-nova",
+  "promise": "after",
+  "loses": "nothing",
+  "load": {
+    "results": [
+      {
+        "clients": 50,
+        "batch_size": 1,
+        "points_per_second": 80812.26148091377,
+        "p50_ms": 0.559,
+        "p99_ms": 1.215,
+        "points_total": 695450
+      }
+    ]
+  },
+  "usage_before": {
+    "memory_bytes": 917504,
+    "cached_bytes": 16384,
+    "processor_seconds": 0.039398344,
+    "disk_bytes": 24576
+  },
+  "usage": {
+    "memory_bytes": 65740800,
+    "cached_bytes": 34717696,
+    "processor_seconds": 10.807164496,
+    "disk_bytes": 34725888
+  },
+  "restart": {
+    "killed": false,
+    "ready_seconds": 0.748
+  },
+  "restart_after_kill": {
+    "killed": true,
+    "ready_seconds": 0.83
+  }
+}
