@@ -393,6 +393,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | A witness answers logging in, `VOTE`, `REPLICA`, and `/status` | Also `PING`, which load balancers use. Everything else gets the error `WITNESS`. It refuses to start with `http_listen` |
 | `voters_user`, `voters_password_file`, `voters_tls_ca` | Also `voters_tls` and `voters_allow_unencrypted`, as for a replica and its primary. A voter on another machine needs one of them |
 | `REPLICA` shows failover | It shows the mode, the term, the primary that the voters know, the lease left on the primary, how many voters it reaches, and whether failover fails. Why it fails is in `/status`, since `REPLICA` answers one line |
+| A replica doesn't stand while its clock or default expiry differs | Built. It compares its clock with the one that the primary sent last in `STATE`, plus the time since by a clock that can't be set, and the default limit that the primary sends there, which was always 0 before. `REPLICA` shows `clock_off_ms` and `fits_primary=false`, and `/status` shows `unfit_to_promote` with what differs. A person can still promote it, and the answer says what differs |
 
 ## Alternatives
 

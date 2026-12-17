@@ -393,10 +393,23 @@ fn reads_go_on_while_writes_wait_for_a_merge() {
         wait_until("a write that has to wait", || {
             !engine.shared.read_memory().has_room_for(SERIES)
         });
-        let before = engine.range(&key(0), i64::MIN, i64::MAX).unwrap().len();
+        // The write that took up the last room may still be storing its points, so the rounds count once every
+        // series has all of them and no other round follows.
+        let has_rounds = |rounds: usize| {
+            (0..SERIES).step_by(17).all(|number| {
+                engine
+                    .range(&key(number), i64::MIN, i64::MAX)
+                    .unwrap()
+                    .len()
+                    == rounds
+            })
+        };
         wait_until("the end of the last write with room", || {
-            written.load(Ordering::SeqCst) == before
+            let done = written.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(50));
+            written.load(Ordering::SeqCst) == done && has_rounds(done)
         });
+        let before = written.load(Ordering::SeqCst);
         assert!(before < rounds);
         assert_complete(&engine, SERIES, before);
         assert_eq!(written.load(Ordering::SeqCst), before);

@@ -10,6 +10,7 @@
 pub mod aside;
 mod copy;
 mod failover;
+mod fit;
 mod frames;
 mod lag;
 mod primary;

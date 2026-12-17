@@ -13,7 +13,7 @@ use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
-use crate::EngineError;
+use crate::{EngineError, Hints, SeriesHint};
 
 use crate::deletions::Deletions;
 
@@ -24,6 +24,8 @@ pub const POINT_BYTES: usize = 2 * size_of::<(i64, f64)>();
 pub const WORK_BYTES_PER_SERIES: usize = 384;
 /// What a late point takes on average, as a tree's nodes are partly empty.
 const LATE_POINT_BYTES: usize = 32;
+/// A point that is late by at most this many others of its series goes between them, instead of with the late ones.
+const NEARLY_IN_ORDER: usize = 64;
 /// How often the log says that writes are refused, as long as they are.
 const WARNING_PERIOD: Duration = Duration::from_secs(60);
 /// How often it says that there are nearly too many series.
@@ -286,7 +288,7 @@ impl Memory {
     /// leave a trace in the index for a while, which could take the room of other writes.
     pub fn resolve(
         &mut self,
-        records: &[WalRecord],
+        (records, hints): (&[WalRecord], &[(usize, Arc<SeriesHint>)]),
         bytes: usize,
         is_careful: bool,
         created: &mut Vec<SeriesId>,
@@ -294,36 +296,65 @@ impl Memory {
         // Points of one series are mostly next to each other, and share its key. Comparing keys that are shared is
         // quick.
         let mut last: Option<(&SeriesKey, SeriesId)> = None;
-        let known = records.iter().map(|WalRecord { series, point }| {
-            let id = match last {
-                Some((key, id)) if key == series => id,
-                _ => self.index.id(series)?,
-            };
-            last = Some((series, id));
-            Some((id, point.clone()))
-        });
+        let mut found = Hints::new(hints);
+        let known = records
+            .iter()
+            .enumerate()
+            .map(|(at, WalRecord { series, point })| {
+                let hint = found.at(at);
+                let id = match last {
+                    Some((key, id)) if key == series => id,
+                    _ => self.find(series, hint)?,
+                };
+                last = Some((series, id));
+                Some((id, point.clone()))
+            });
         if let Some(known) = known.collect() {
             return Ok(known);
         }
+        let mut found = Hints::new(hints);
         self.check_room_for_series()?;
         if is_careful {
             let series = records.iter().map(|record| &record.series);
             self.check_room(bytes + self.index.growth_bytes_of_all(series))?;
         }
-        let resolved = records.iter().map(|WalRecord { series, point }| {
-            let id = if let Some(id) = self.index.id(series) {
-                id
-            } else {
-                self.check_room_for_series()?;
-                let id = self.index.get_or_create(series)?;
-                created.push(id);
-                id
-            };
-            Ok((id, point.clone()))
-        });
+        let resolved = records
+            .iter()
+            .enumerate()
+            .map(|(at, WalRecord { series, point })| {
+                let hint = found.at(at);
+                let id = if let Some(id) = self.find(series, hint) {
+                    id
+                } else {
+                    self.check_room_for_series()?;
+                    let id = self.index.get_or_create(series)?;
+                    created.push(id);
+                    if let Some(hint) = hint {
+                        hint.set(id);
+                    }
+                    id
+                };
+                Ok((id, point.clone()))
+            });
         let resolved = resolved.collect::<Result<_, EngineError>>()?;
         self.check_room(bytes)?;
         Ok(resolved)
+    }
+
+    /// Returns the identifier of a series, if it exists. A hint saves working out the hash of its key, and is updated.
+    pub fn find(&self, series: &SeriesKey, hint: Option<&SeriesHint>) -> Option<SeriesId> {
+        let Some(hint) = hint else {
+            return self.index.id(series);
+        };
+        // An identifier is never used for another series, and keys are mostly shared, so this is quick.
+        if let Some(id) = hint.get()
+            && self.index.key(id) == Some(series)
+        {
+            return Some(id);
+        }
+        let id = self.index.id(series)?;
+        hint.set(id);
+        Some(id)
     }
 
     /// Refuses new series from now on if they don't leave enough room for points.
@@ -920,8 +951,8 @@ struct Buffer {
     timestamps: Vec<i64>,
     /// The value at each timestamp.
     values: Vec<f64>,
-    /// Points that arrived after a newer one. Keeping them apart means that a late point never has
-    /// to move all the points after it. Their timestamps are not in `timestamps`.
+    /// Points that arrived after more than [`NEARLY_IN_ORDER`] newer ones. Keeping them apart means that a late point
+    /// never has to move all the points after it. Their timestamps are not in `timestamps`.
     late: BTreeMap<i64, f64>,
 }
 
@@ -934,11 +965,31 @@ impl Buffer {
             self.values.push(value);
             return true;
         }
-        if let Ok(position) = self.timestamps.binary_search(&timestamp) {
-            self.values[position] = value;
+        // Points that are only a little late are usual when several clients write at once. Among the newest ones, they
+        // move few others.
+        let newest = self.timestamps.len().saturating_sub(NEARLY_IN_ORDER);
+        let position = match self.timestamps[newest..].binary_search(&timestamp) {
+            Ok(position) => {
+                self.values[newest + position] = value;
+                return false;
+            }
+            Err(0) if newest > 0 => match self.timestamps[..newest].binary_search(&timestamp) {
+                Ok(position) => {
+                    self.values[position] = value;
+                    return false;
+                }
+                Err(_) => return self.late.insert(timestamp, value).is_none(),
+            },
+            Err(position) => newest + position,
+        };
+        if let Some(earlier) = self.late.get_mut(&timestamp) {
+            // The point replaces one that came late before. Each timestamp is only in one place.
+            *earlier = value;
             return false;
         }
-        self.late.insert(timestamp, value).is_none()
+        self.timestamps.insert(position, timestamp);
+        self.values.insert(position, value);
+        true
     }
 
     fn in_order(&self, start: i64, end: i64) -> (&[i64], &[f64]) {
@@ -999,6 +1050,46 @@ mod tests {
         }
     }
 
+    /// Adds a point as if many newer ones of its series had come before it.
+    fn insert_late(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
+        let segment = &mut memory.active;
+        let buffer = segment.series.entry(id).or_default();
+        assert!(buffer.late.insert(timestamp, value).is_none());
+        segment.points += 1;
+    }
+
+    /// Several clients that write at once send many points a little late, which go between the others.
+    #[test]
+    fn points_that_are_a_little_late_are_in_order() {
+        let mut memory = Memory::new(MemoryLimits::default());
+        let id = SeriesId(1);
+        let late = i64::try_from(super::NEARLY_IN_ORDER).unwrap();
+        for time in (0..200).step_by(2) {
+            insert(&mut memory, id, time, 1.0);
+        }
+        // Each of these is late by fewer points than the limit, except the first.
+        for time in [199 - 2 * late - 2, 199 - 2 * late + 2, 197, 199, 201] {
+            insert(&mut memory, id, time, 2.0);
+        }
+        insert(&mut memory, id, 197, 3.0);
+        let buffer = &memory.active().series[&id];
+        assert_eq!(
+            buffer.late.keys().collect::<Vec<_>>(),
+            [&(199 - 2 * late - 2)]
+        );
+        assert!(buffer.timestamps.is_sorted());
+        assert_eq!(memory.points(), 105);
+        let points = read(&memory, id, 0, 999);
+        assert_eq!(points.len(), 105);
+        assert_eq!(
+            points
+                .iter()
+                .find(|point| point.timestamp == 197)
+                .map(|point| point.value),
+            Some(3.0)
+        );
+    }
+
     fn read(memory: &Memory, id: SeriesId, start: i64, end: i64) -> Vec<Point> {
         let mut points = Vec::new();
         for segment in memory.sealed() {
@@ -1020,7 +1111,7 @@ mod tests {
         }
         // These came late.
         for (time, value) in [(5, 4.0), (6, 5.0), (8, END), (9, END)] {
-            insert(&mut memory, id, time, value);
+            insert_late(&mut memory, id, time, value);
         }
         let copied = |last| {
             let mut copy = Segment::default();

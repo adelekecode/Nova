@@ -2,7 +2,7 @@
   "database": "nova",
   "setup": "before",
   "round": 2,
-  "version": "dev at f0032ea",
+  "version": "dev at 559923b",
   "settings": [
     "--durability",
     "fast",
@@ -12,27 +12,27 @@
   "load": {
     "batch": 1000,
     "bytes": 428592297,
-    "client_cpu_seconds": 0.8987489999999996,
+    "client_cpu_seconds": 1.2838310000000002,
     "clients": 8,
     "command": "load",
     "points": 8640000,
-    "points_per_second": 1936858.7378204747,
+    "points_per_second": 2124861.2047854573,
     "request_ms": {
-      "max": 21.371,
-      "p50": 3.814,
-      "p90": 6.034,
-      "p99": 13.663
+      "max": 34.107,
+      "p50": 3.471,
+      "p90": 5.337,
+      "p99": 10.282
     },
     "requests": 8640,
-    "seconds": 4.460831258,
+    "seconds": 4.066147935,
     "target": "nova",
-    "server_cpu_seconds": 7.98,
-    "server_cpu_us_per_point": 0.9236111111111112,
-    "peak_memory_bytes": 85354496
+    "server_cpu_seconds": 7.43,
+    "server_cpu_us_per_point": 0.8599537037037037,
+    "peak_memory_bytes": 54904832
   },
-  "settle_seconds": 12.002297639846802,
-  "disk_bytes": 10104832,
-  "memory_after_load_bytes": 17605632,
+  "settle_seconds": 12.002615213394165,
+  "disk_bytes": 10100736,
+  "memory_after_load_bytes": 15469568,
   "check": {
     "checked": {
       "avg": 20,
@@ -49,46 +49,46 @@
       "command": "query",
       "kind": "raw",
       "ms": {
-        "max": 1.73,
-        "p50": 0.327,
-        "p90": 0.421,
-        "p99": 0.691
+        "max": 5.227,
+        "p50": 0.616,
+        "p90": 0.853,
+        "p99": 1.148
       },
       "queries": 1000,
-      "queries_per_second": 2858.3833301736763,
-      "seconds": 0.349848108,
+      "queries_per_second": 1577.4634087407433,
+      "seconds": 0.633929126,
       "target": "nova",
-      "server_cpu_ms_per_query": 0.1523809523809525
+      "server_cpu_ms_per_query": 0.28571428571428553
     },
     {
       "clients": 8,
       "command": "query",
       "kind": "raw",
       "ms": {
-        "max": 6.167,
-        "p50": 0.556,
-        "p90": 1.252,
-        "p99": 2.195
+        "max": 6.637,
+        "p50": 0.629,
+        "p90": 1.524,
+        "p99": 3.061
       },
       "queries": 2000,
-      "queries_per_second": 11385.313871869836,
-      "seconds": 0.175664898,
+      "queries_per_second": 9513.128997981648,
+      "seconds": 0.21023577,
       "target": "nova",
-      "server_cpu_ms_per_query": 0.11707317073170742
+      "server_cpu_ms_per_query": 0.1414634146341459
     },
     {
       "clients": 1,
       "command": "query",
       "kind": "avg",
       "ms": {
-        "max": 0.752,
-        "p50": 0.197,
-        "p90": 0.226,
-        "p99": 0.366
+        "max": 1.008,
+        "p50": 0.253,
+        "p90": 0.293,
+        "p99": 0.42
       },
       "queries": 300,
-      "queries_per_second": 4859.657544792476,
-      "seconds": 0.061732745,
+      "queries_per_second": 3826.0609925391427,
+      "seconds": 0.078409623,
       "target": "nova",
       "server_cpu_ms_per_query": 0.15625000000000222
     },
@@ -97,49 +97,49 @@
       "command": "query",
       "kind": "avg",
       "ms": {
-        "max": 1.524,
-        "p50": 0.471,
-        "p90": 0.683,
-        "p99": 1.185
+        "max": 2.3,
+        "p50": 0.525,
+        "p90": 0.811,
+        "p99": 1.718
       },
       "queries": 600,
-      "queries_per_second": 15751.182972908204,
-      "seconds": 0.038092377,
+      "queries_per_second": 13612.767142047183,
+      "seconds": 0.04407627,
       "target": "nova",
-      "server_cpu_ms_per_query": 0.11290322580644921
+      "server_cpu_ms_per_query": 0.1451612903225804
     },
     {
       "clients": 1,
       "command": "query",
       "kind": "region",
       "ms": {
-        "max": 12.593,
-        "p50": 8.967,
-        "p90": 10.215,
-        "p99": 11.023
+        "max": 12.167,
+        "p50": 9.773,
+        "p90": 11.039,
+        "p99": 11.876
       },
       "queries": 100,
-      "queries_per_second": 108.50633633330386,
-      "seconds": 0.921605165,
+      "queries_per_second": 101.14395778447016,
+      "seconds": 0.988689806,
       "target": "nova",
-      "server_cpu_ms_per_query": 7.81818181818183
+      "server_cpu_ms_per_query": 8.090909090909095
     },
     {
       "clients": 8,
       "command": "query",
       "kind": "region",
       "ms": {
-        "max": 50.501,
-        "p50": 31.272,
-        "p90": 39.005,
-        "p99": 46.011
+        "max": 49.414,
+        "p50": 30.559,
+        "p90": 38.521,
+        "p99": 47.376
       },
       "queries": 200,
-      "queries_per_second": 256.23635700745916,
-      "seconds": 0.780529361,
+      "queries_per_second": 253.99519842396995,
+      "seconds": 0.78741646,
       "target": "nova",
-      "server_cpu_ms_per_query": 7.476190476190477
+      "server_cpu_ms_per_query": 7.714285714285711
     }
   ],
-  "memory_after_queries_bytes": 23966720
+  "memory_after_queries_bytes": 22662144
 }

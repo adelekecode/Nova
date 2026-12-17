@@ -1,10 +1,15 @@
 //! Points that were sent in one request, which can be more than one record of the log holds.
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, BuildHasherDefault, RandomState},
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use nova_engine::PreparedWrite;
 use nova_protocol::{ParseError, parse_point};
-use nova_types::{Point, SeriesKey};
+use nova_types::{IdHasher, Point, SeriesKey};
 
 use super::{
     known::{Known, KnownSeries},
@@ -36,21 +41,40 @@ struct Series {
     end: usize,
     /// How many bytes of a record one of its points takes.
     size: u32,
+    /// The series that was read, while the series that recent requests named keep it. So its name isn't read again.
+    known: Weak<Known>,
 }
 
 /// Estimates how much memory it takes to read points from a text, and to keep them.
 pub fn memory_for(text: &str, is_json: bool) -> usize {
     /// What [`Builder::finish`] needs for one, if each is the only one of its series and half of the space of a vector
-    /// isn't used.
-    const POINT: usize = 2 * size_of::<(u32, Point)>() + size_of::<Series>() + 16;
-    let count = |byte| text.bytes().filter(|&other| other == byte).count();
+    /// isn't used. A series that is no longer known still has a little memory until the points are stored.
+    const POINT: usize =
+        2 * size_of::<(u32, Point)>() + size_of::<Series>() + size_of::<Known>() + 32;
     // There is a comma in each point, and one between two of them.
     let points = if is_json {
-        count(b',') / 2
+        count(text, b',') / 2
     } else {
-        count(b'\n')
+        count(text, b'\n')
     };
     2 * text.len() + (points + 1) * POINT
+}
+
+/// Counts a byte in a text, eight bytes at a time.
+fn count(text: &str, byte: u8) -> usize {
+    const LOW: u64 = u64::from_ne_bytes([0x7f; 8]);
+    let pattern = u64::from_ne_bytes([byte; 8]);
+    let mut chunks = text.as_bytes().chunks_exact(8);
+    let mut count = 0;
+    for chunk in &mut chunks {
+        let eight: [u8; 8] = chunk.try_into().expect("a chunk has eight bytes");
+        let differences = u64::from_ne_bytes(eight) ^ pattern;
+        // The highest bit of each byte is set unless the byte is zero, without carrying into the next one.
+        let nonzero = ((differences & LOW) + LOW) | differences;
+        count += (!nonzero & !LOW).count_ones() as usize;
+    }
+    let rest = chunks.remainder().iter();
+    count + rest.map(|&other| usize::from(other == byte)).sum::<usize>()
 }
 
 /// Why nothing of a request can be stored.
@@ -69,26 +93,33 @@ pub fn parse_lines(text: &str) -> Result<Points, Malformed> {
 /// Reads one point from each line, and finds series in `known` that recent requests named. Empty lines are ignored.
 pub fn read_lines(text: &str, known: Option<Arc<KnownSeries>>) -> Result<Points, Malformed> {
     let mut builder = Builder::default();
-    // Often, many points in a row have the same series.
-    let mut written: HashMap<&str, u32> = HashMap::new();
+    // Often, a request has points of a series more than once. The hash of a name is worked out once for both tables.
+    let mut written: HashMap<u64, (&str, u32), BuildHasherDefault<IdHasher>> = HashMap::default();
+    let hasher = RandomState::new();
     for (index, line) in text.lines().enumerate() {
         if line.trim_ascii().is_empty() {
             continue;
         }
         let mut read = || -> Result<(), Refusal> {
             let (text, point) = parse_point(line)?;
-            let series = if let Some(&series) = written.get(text) {
-                series
-            } else {
-                let series = match &known {
-                    Some(known) => known.read_with(text, |known| builder.known(known))?,
-                    None => builder.known(&Known::read(text)?),
-                };
-                if written.len() == MAX_KNOWN {
-                    written.clear();
+            let hash = known
+                .as_ref()
+                .map_or_else(|| hasher.hash_one(text), |known| known.hash(text));
+            let series = match written.get(&hash) {
+                Some(&(other, series)) if other == text => series,
+                _ => {
+                    let series = match &known {
+                        Some(known) => {
+                            known.read_hashed(hash, text, |known| builder.known(known))?
+                        }
+                        None => builder.add_series(&Known::read(text)?, Weak::new()),
+                    };
+                    if written.len() == MAX_KNOWN {
+                        written.clear();
+                    }
+                    written.insert(hash, (text, series));
+                    series
                 }
-                written.insert(text, series);
-                series
             };
             builder.add(series, point);
             Ok(())
@@ -110,17 +141,23 @@ pub struct Builder(Points);
 impl Builder {
     /// Returns a number for a series, which can have several. Fails if no point of it can be stored.
     pub fn series(&mut self, key: &SeriesKey) -> Result<u32, Refusal> {
-        Ok(self.known(&Known::of(key.clone())?))
+        Ok(self.add_series(&Known::of(key.clone())?, Weak::new()))
+    }
+
+    /// Returns a number for a series that recent requests named, which can have several.
+    fn known(&mut self, known: &Arc<Known>) -> u32 {
+        self.add_series(known, Arc::downgrade(known))
     }
 
     /// Returns a number for a series that can be stored, which can have several.
-    fn known(&mut self, known: &Known) -> u32 {
+    fn add_series(&mut self, known: &Known, kept: Weak<Known>) -> u32 {
         let Points { names, series, .. } = &mut self.0;
         let number = u32::try_from(series.len()).unwrap_or(u32::MAX);
         names.push_str(&known.name);
         series.push(Series {
             end: names.len(),
             size: known.size,
+            known: kept,
         });
         number
     }
@@ -219,18 +256,31 @@ impl Points {
 
     fn prepare(&self, part: Range<usize>) -> Result<PreparedWrite, Refusal> {
         let mut records = Vec::with_capacity(part.len());
+        let mut hints = Vec::new();
         for points in self.all[part].chunk_by(|one, next| one.0 == next.0) {
-            let name = self.name(points[0].0);
-            let known = self.known.as_ref();
-            let key = known.and_then(|known| known.with(name, |known| known.key.clone()));
-            let key: SeriesKey = match key {
-                Some(key) => key,
-                None => name.parse().map_err(ParseError::from)?,
+            let number = points[0].0;
+            let shared = |known: &Arc<Known>| (known.key.clone(), Arc::clone(&known.hint));
+            let found = self.series[number as usize].known.upgrade();
+            let found = found.as_ref().map(shared).or_else(|| {
+                let known = self.known.as_ref()?;
+                known.with(self.name(number), shared)
+            });
+            let key: SeriesKey = match found {
+                Some((key, hint)) => {
+                    hints.push((records.len(), hint));
+                    key
+                }
+                None => self.name(number).parse().map_err(ParseError::from)?,
             };
-            let points = points.iter().map(|(_, point)| (key.clone(), point.clone()));
-            records.extend(points);
+            let (last, earlier) = points.split_last().expect("a group is never empty");
+            records.extend(
+                earlier
+                    .iter()
+                    .map(|(_, point)| (key.clone(), point.clone())),
+            );
+            records.push((key, last.1.clone()));
         }
-        Ok(PreparedWrite::batch(records)?)
+        Ok(PreparedWrite::batch(records)?.hinted(hints))
     }
 }
 
@@ -320,7 +370,21 @@ mod tests {
                 + points.all.capacity() * size_of::<(u32, super::Point)>();
             let expected = super::memory_for(&text, false);
             assert!(memory <= expected, "{memory} {expected}");
-            assert!(expected <= 2 * text.len() + 100 * (text.lines().count() + 1));
+            assert!(expected <= 2 * text.len() + 200 * (text.lines().count() + 1));
+        }
+    }
+
+    #[test]
+    fn bytes_are_counted() {
+        let text = "a\nbb\n\n\u{e9}\u{2028}\n,0\n\n\n\n\n\nx";
+        for start in 0..text.len() {
+            let Some(text) = text.get(start..) else {
+                continue;
+            };
+            for byte in [b'\n', b',', 0x80, 0xa8, 0] {
+                let expected = text.bytes().filter(|&other| other == byte).count();
+                assert_eq!(super::count(text, byte), expected, "{text:?} {byte}");
+            }
         }
     }
 
