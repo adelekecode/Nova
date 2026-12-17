@@ -1004,7 +1004,11 @@ fn series_with_a_reserved_label_can_be_deleted() {
             point: Point::new(1, 1.0),
         }];
         let frame = WalFrame::batch(&records).unwrap();
-        let written = engine.commit(vec![PreparedWrite { records, frame }]);
+        let written = engine.commit(vec![PreparedWrite {
+            records,
+            frame,
+            hints: Vec::new(),
+        }]);
         assert!(written.unwrap().iter().all(Result::is_ok));
         assert_eq!(read(&engine, name), [1]);
 

@@ -369,10 +369,12 @@ pub struct Moment {
 /// How far the clocks can drift apart between two checks before the wall clock counts as having been set.
 const MAX_DRIFT_MS: u64 = 60_000;
 
-/// Tells for how long the wall clock and the rules have been the same.
+/// Tells for how long the wall clock, the rules and the term have been the same.
 #[derive(Debug)]
 pub struct Settling {
     rules: Arc<Rules>,
+    /// How many terms this engine began: a promotion makes its clock and limits count for deleting.
+    terms: u64,
     last: Moment,
     since: Duration,
 }
@@ -381,18 +383,24 @@ impl Settling {
     pub const fn start(rules: Arc<Rules>, now: Moment) -> Self {
         Self {
             rules,
+            terms: 0,
             last: now,
             since: now.steady,
         }
     }
 
-    /// Returns for how long neither the rules nor the wall clock were changed.
-    pub fn check(&mut self, rules: &Arc<Rules>, now: Moment) -> Duration {
+    /// Returns for how long neither the rules nor the wall clock were changed, and no term began. `terms` counts the
+    /// terms that began.
+    pub fn check(&mut self, rules: &Arc<Rules>, terms: u64, now: Moment) -> Duration {
         let steady = now.steady.saturating_sub(self.last.steady);
         let steady = i64::try_from(steady.as_millis()).unwrap_or(i64::MAX);
         let expected = self.last.wall.saturating_add(steady);
-        if now.wall.abs_diff(expected) > MAX_DRIFT_MS || !Arc::ptr_eq(rules, &self.rules) {
+        if now.wall.abs_diff(expected) > MAX_DRIFT_MS
+            || !Arc::ptr_eq(rules, &self.rules)
+            || terms != self.terms
+        {
             self.rules = Arc::clone(rules);
+            self.terms = terms;
             self.since = now.steady;
         }
         self.last = now;

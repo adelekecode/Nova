@@ -1,0 +1,564 @@
+//! Changes other than points that the log holds as well, so that replicas get them in the same order: deletions and
+//! retention rules. Only an engine with replication writes them.
+//!
+//! The record is durable in the log before the file that the change is kept in is replaced, and the log decides: if
+//! the file can't be stored afterwards, the change is carried out again before anything else is written, and a start
+//! after a crash carries out the last command of the last log if the files lack it.
+
+use nova_storage::{Wal, WalFrame};
+use nova_types::{Retention, Selector, SeriesKey};
+use tracing::info;
+
+use crate::{
+    ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, Shared, WalError,
+    deletions::deletion_of, logs, rollups::Rollups,
+};
+
+const DELETE_SERIES: u8 = 1;
+const DELETE_MATCHING: u8 = 2;
+const SET_RETENTION: u8 = 3;
+const REMOVE_RETENTION: u8 = 4;
+const SET_ROLLUP: u8 = 5;
+const REMOVE_ROLLUP: u8 = 6;
+const CREATE_SERIES: u8 = 7;
+/// The functions of a rollup, by the bit that stands for each in a record.
+const FUNCTIONS: [RollupFunctions; 4] = [
+    RollupFunctions::MIN,
+    RollupFunctions::MAX,
+    RollupFunctions::SUM,
+    RollupFunctions::COUNT,
+];
+
+/// A change that isn't a write of points.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    DeleteSeries {
+        series: SeriesKey,
+        start: i64,
+        end: i64,
+    },
+    DeleteMatching {
+        selector: Selector,
+        start: i64,
+        end: i64,
+    },
+    SetRetention {
+        selector: Selector,
+        retention: Retention,
+    },
+    RemoveRetention {
+        selector: Selector,
+    },
+    /// Adds or changes a rollup. When it was created decides where its values begin, so it is part of the command.
+    SetRollup {
+        rollup: Rollup,
+        created: i64,
+    },
+    RemoveRollup {
+        name: String,
+    },
+    /// Describes series, as one request did.
+    CreateSeries {
+        series: Vec<(SeriesKey, Description)>,
+    },
+}
+
+impl Command {
+    /// Returns the bytes of the record: what kind of command it is, then its parts. Text comes with its length.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer(Vec::new());
+        match self {
+            Self::DeleteSeries { series, start, end } => {
+                writer.byte(DELETE_SERIES);
+                writer.text(&series.to_string());
+                writer.number(*start);
+                writer.number(*end);
+            }
+            Self::DeleteMatching {
+                selector,
+                start,
+                end,
+            } => {
+                writer.byte(DELETE_MATCHING);
+                writer.text(&selector.to_string());
+                writer.number(*start);
+                writer.number(*end);
+            }
+            Self::SetRetention {
+                selector,
+                retention,
+            } => {
+                writer.byte(SET_RETENTION);
+                writer.text(&selector.to_string());
+                writer.retention(*retention);
+            }
+            Self::RemoveRetention { selector } => {
+                writer.byte(REMOVE_RETENTION);
+                writer.text(&selector.to_string());
+            }
+            Self::SetRollup { rollup, created } => {
+                writer.byte(SET_ROLLUP);
+                writer.text(&rollup.name);
+                writer.text(&rollup.selector.to_string());
+                writer.number(rollup.width_ms);
+                let functions = FUNCTIONS.iter().enumerate();
+                let bits = functions.fold(0_u8, |bits, (bit, function)| {
+                    bits | (u8::from(rollup.functions.contains(*function)) << bit)
+                });
+                writer.byte(bits);
+                writer.retention(rollup.retention);
+                writer.number(*created);
+            }
+            Self::RemoveRollup { name } => {
+                writer.byte(REMOVE_ROLLUP);
+                writer.text(name);
+            }
+            Self::CreateSeries { series } => {
+                writer.byte(CREATE_SERIES);
+                writer.count(series.len());
+                for (key, description) in series {
+                    writer.text(&key.to_string());
+                    match description.retention {
+                        None => writer.byte(0),
+                        Some(retention) => {
+                            writer.byte(1);
+                            writer.retention(retention);
+                        }
+                    }
+                    writer.count(description.labels.len());
+                    for (name, value) in &description.labels {
+                        writer.text(name);
+                        writer.text(value);
+                    }
+                }
+            }
+        }
+        writer.0
+    }
+
+    /// Reads a record that [`Command::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record is damaged, or a newer version of Nova wrote a kind that this one doesn't know.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
+        let mut reader = Reader(bytes);
+        let command = match reader.byte()? {
+            DELETE_SERIES => Self::DeleteSeries {
+                series: reader.parsed()?,
+                start: reader.number()?,
+                end: reader.number()?,
+            },
+            DELETE_MATCHING => Self::DeleteMatching {
+                selector: reader.parsed()?,
+                start: reader.number()?,
+                end: reader.number()?,
+            },
+            SET_RETENTION => Self::SetRetention {
+                selector: reader.parsed()?,
+                retention: reader.retention()?,
+            },
+            REMOVE_RETENTION => Self::RemoveRetention {
+                selector: reader.parsed()?,
+            },
+            SET_ROLLUP => {
+                let (name, selector, width_ms) =
+                    (reader.text()?, reader.parsed()?, reader.number()?);
+                let bits = reader.byte()?;
+                let functions = FUNCTIONS.iter().enumerate();
+                let functions = functions
+                    .filter(|(bit, _)| bits & (1 << bit) != 0)
+                    .fold(RollupFunctions::default(), |all, (_, function)| {
+                        all.with(*function)
+                    });
+                if bits >> FUNCTIONS.len() != 0 {
+                    return Err(damaged());
+                }
+                let rollup = Rollup {
+                    name,
+                    selector,
+                    width_ms,
+                    functions,
+                    retention: reader.retention()?,
+                };
+                Self::SetRollup {
+                    rollup,
+                    created: reader.number()?,
+                }
+            }
+            REMOVE_ROLLUP => Self::RemoveRollup {
+                name: reader.text()?,
+            },
+            CREATE_SERIES => {
+                let count = reader.count()?;
+                let mut series = Vec::new();
+                for _ in 0..count {
+                    let key = reader.parsed()?;
+                    let retention = match reader.byte()? {
+                        0 => None,
+                        1 => Some(reader.retention()?),
+                        _ => return Err(damaged()),
+                    };
+                    let mut labels = Vec::new();
+                    for _ in 0..reader.count()? {
+                        labels.push((reader.text()?, reader.text()?));
+                    }
+                    series.push((key, Description { retention, labels }));
+                }
+                Self::CreateSeries { series }
+            }
+            _ => return Err(WalError::UnsupportedRecord.into()),
+        };
+        if !reader.0.is_empty() {
+            return Err(damaged());
+        }
+        Ok(command)
+    }
+
+    /// Returns whether it deletes points, which starts a new log.
+    pub const fn deletes(&self) -> bool {
+        matches!(
+            self,
+            Self::DeleteSeries { .. } | Self::DeleteMatching { .. }
+        )
+    }
+}
+
+/// Where the record of a command comes from.
+#[derive(Clone, Copy, Debug)]
+pub enum Record<'a> {
+    /// It is the engine's own change. The log gets a record of it with replication.
+    New,
+    /// A primary sent it, and the log gets the change exactly as it came, so that both logs have the same changes.
+    Given(&'a [u8]),
+    /// The log has it already, and it is carried out again.
+    Logged,
+}
+
+impl Command {
+    /// Changes the rules as it says. Returns whether they changed.
+    fn change_rules(
+        &self,
+        rules: &mut Vec<RetentionRule>,
+        rollups: &Rollups,
+    ) -> Result<bool, EngineError> {
+        match self {
+            Self::SetRetention {
+                selector,
+                retention,
+            } => {
+                if let Some(rule) = rollups.with_output(&selector.metric) {
+                    return Err(EngineError::RollupOutput(rule.rollup.name.clone()));
+                }
+                rules.retain(|rule| rule.selector != *selector);
+                rules.push(RetentionRule {
+                    selector: selector.clone(),
+                    retention: *retention,
+                });
+                Ok(true)
+            }
+            Self::RemoveRetention { selector } => {
+                let before = rules.len();
+                rules.retain(|rule| rule.selector != *selector);
+                Ok(rules.len() < before)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+impl Shared {
+    /// Carries out a command. Returns whether it changed something, which only rules tell.
+    pub fn run(&self, command: &Command, record: Record<'_>) -> Result<bool, EngineError> {
+        if command.deletes() {
+            self.delete(command, record)?;
+            return Ok(true);
+        }
+        let mut log = self.lock_log();
+        self.finish_command(&mut log)?;
+        self.carry_out(&mut log, command, record)
+    }
+
+    /// Carries out a command while the log is locked. If the log has a record of it, and something fails after that,
+    /// it is carried out again before anything else is written.
+    pub fn carry_out(
+        &self,
+        log: &mut ActiveLog,
+        command: &Command,
+        record: Record<'_>,
+    ) -> Result<bool, EngineError> {
+        let mut in_log = matches!(record, Record::Logged);
+        let result = self.carry_out_once(log, command, record, &mut in_log);
+        if result.is_err() && in_log {
+            log.unfinished = Some(command.clone());
+        }
+        result
+    }
+
+    fn carry_out_once(
+        &self,
+        log: &mut ActiveLog,
+        command: &Command,
+        record: Record<'_>,
+        in_log: &mut bool,
+    ) -> Result<bool, EngineError> {
+        match command {
+            Command::DeleteSeries { .. } | Command::DeleteMatching { .. } => {
+                let (target, start, end) = deletion_of(command)?;
+                self.delete_and_log(log, target, (start, end), command, record, in_log)?;
+                Ok(true)
+            }
+            Command::SetRetention { .. } | Command::RemoveRetention { .. } => {
+                self.change_rules(|rules, rollups| {
+                    let is_changed = command.change_rules(rules, rollups)?;
+                    if is_changed {
+                        *in_log = self.log_command(log, command, record)?;
+                    }
+                    Ok(is_changed)
+                })
+            }
+            Command::SetRollup { rollup, created } => {
+                let request = (command, record);
+                self.set_rollup_locked(log, rollup, *created, request, in_log)?;
+                Ok(true)
+            }
+            Command::RemoveRollup { name } => {
+                self.remove_rollup_locked(log, name, (command, record), in_log)?;
+                Ok(true)
+            }
+            Command::CreateSeries { series } => {
+                let results = self.describe(log, series.clone(), (command, record), in_log);
+                // Those that existed already stay as they are. Only a failure to store counts.
+                let mut failed = results.into_iter().filter_map(Result::err);
+                match failed.find(EngineError::is_storage_failure) {
+                    Some(error) => Err(error),
+                    None => Ok(true),
+                }
+            }
+        }
+    }
+
+    /// Writes the record of a command to the log, and makes it durable. Returns whether the log has it now.
+    pub fn log_command(
+        &self,
+        log: &mut ActiveLog,
+        command: &Command,
+        record: Record<'_>,
+    ) -> Result<bool, EngineError> {
+        if log.is_closed && matches!(record, Record::New) {
+            return Err(EngineError::Closed);
+        }
+        let frame = match record {
+            Record::Logged => return Ok(true),
+            Record::New if self.replication.get().is_none() => return Ok(false),
+            Record::New => WalFrame::with_command(&command.encode())?,
+            Record::Given(payload) => WalFrame::from_payload(payload)?,
+        };
+        self.append(log, std::slice::from_ref(&frame))?;
+        // Even in the fast mode: the file of the change is replaced next, and the log has to have it first.
+        self.sync_contents(log)?;
+        if !matches!(command, Command::CreateSeries { .. }) {
+            self.note_limit_change(log);
+        }
+        Ok(true)
+    }
+
+    /// Carries out a command again whose record is in the log, but whose file couldn't be stored. Nothing else may be
+    /// written before that worked.
+    pub fn finish_command(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        let Some(command) = log.unfinished.take() else {
+            return Ok(());
+        };
+        info!(
+            ?command,
+            "carrying out a change again that the log has, but not its file"
+        );
+        self.carry_out(log, &command, Record::Logged).map(|_| ())
+    }
+
+    /// Carries out the last change of the last log if it is a command that the files lack, because the process ended
+    /// in between.
+    pub fn finish_last_command(&self) -> Result<(), EngineError> {
+        let mut log = self.lock_log();
+        let Some(payload) = Wal::last_command(logs::path(&self.directory, log.number))? else {
+            return Ok(());
+        };
+        let command = Command::decode(&payload)?;
+        // Changing rules again changes nothing if they were stored. A deletion is carried out again only if the list
+        // lacks it, because the new log that it starts would leave out the writes that came after it.
+        if command.deletes() && !self.lacks_deletion_of(log.number) {
+            return Ok(());
+        }
+        info!(
+            ?command,
+            "carrying out the last change of the log, which its file lacks"
+        );
+        self.carry_out(&mut log, &command, Record::Logged)
+            .map(|_| ())
+    }
+}
+
+fn damaged() -> EngineError {
+    WalError::Corrupt("a command in the log is damaged").into()
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take(&mut self, length: usize) -> Result<&[u8], EngineError> {
+        if self.0.len() < length {
+            return Err(damaged());
+        }
+        let (taken, rest) = self.0.split_at(length);
+        self.0 = rest;
+        Ok(taken)
+    }
+
+    fn byte(&mut self) -> Result<u8, EngineError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn number(&mut self) -> Result<i64, EngineError> {
+        let bytes = self.take(8)?.try_into().map_err(|_| damaged())?;
+        Ok(i64::from_le_bytes(bytes))
+    }
+
+    fn count(&mut self) -> Result<usize, EngineError> {
+        let bytes = self.take(4)?.try_into().map_err(|_| damaged())?;
+        let count = usize::try_from(u32::from_le_bytes(bytes)).map_err(|_| damaged())?;
+        // Each item takes at least a byte, so a damaged count can't make anything large.
+        if count > self.0.len() {
+            return Err(damaged());
+        }
+        Ok(count)
+    }
+
+    fn text(&mut self) -> Result<String, EngineError> {
+        let length = self.count()?;
+        let text = std::str::from_utf8(self.take(length)?).map_err(|_| damaged())?;
+        Ok(text.to_owned())
+    }
+
+    fn parsed<T: std::str::FromStr>(&mut self) -> Result<T, EngineError> {
+        self.text()?.parse().map_err(|_| damaged())
+    }
+
+    fn retention(&mut self) -> Result<Retention, EngineError> {
+        Ok(Retention::from_millis(self.number()?.cast_unsigned()))
+    }
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn byte(&mut self, byte: u8) {
+        self.0.push(byte);
+    }
+
+    fn number(&mut self, number: i64) {
+        self.0.extend_from_slice(&number.to_le_bytes());
+    }
+
+    fn count(&mut self, count: usize) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.0.extend_from_slice(&count.to_le_bytes());
+    }
+
+    fn text(&mut self, text: &str) {
+        self.count(text.len());
+        self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn retention(&mut self, retention: Retention) {
+        let millis = retention.millis().map_or(0, std::num::NonZeroU64::get);
+        self.number(millis.cast_signed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_come_back_as_they_were() {
+        let commands = [
+            Command::DeleteSeries {
+                series: "cpu{host=\"a\"}".parse().unwrap(),
+                start: -5,
+                end: i64::MAX,
+            },
+            Command::DeleteMatching {
+                selector: "cpu{host=~\"a.*\"}".parse().unwrap(),
+                start: 1,
+                end: 2,
+            },
+            Command::SetRetention {
+                selector: "cpu".parse().unwrap(),
+                retention: Retention::from_millis(60_000),
+            },
+            Command::SetRetention {
+                selector: "cpu".parse().unwrap(),
+                retention: Retention::FOREVER,
+            },
+            Command::RemoveRetention {
+                selector: "cpu{host=\"a\"}".parse().unwrap(),
+            },
+            Command::SetRollup {
+                rollup: Rollup {
+                    name: "cpu:1m".into(),
+                    selector: "cpu{host=\"a\"}".parse().unwrap(),
+                    width_ms: 60_000,
+                    functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
+                    retention: Retention::from_millis(86_400_000),
+                },
+                created: -7,
+            },
+            Command::RemoveRollup {
+                name: "cpu:1m".into(),
+            },
+            Command::CreateSeries {
+                series: vec![
+                    (
+                        "cpu{host=\"a\"}".parse().unwrap(),
+                        Description {
+                            retention: Some(Retention::FOREVER),
+                            labels: vec![("team".into(), "web".into())],
+                        },
+                    ),
+                    ("mem".parse().unwrap(), Description::default()),
+                ],
+            },
+        ];
+        for command in commands {
+            let bytes = command.encode();
+            assert_eq!(Command::decode(&bytes).unwrap(), command);
+            assert_eq!(command.deletes(), bytes[0] <= DELETE_MATCHING);
+            // Every part counts: nothing may be missing, and nothing may follow.
+            for end in 0..bytes.len() {
+                assert_eq!(
+                    Command::decode(&bytes[..end]).unwrap_err().code(),
+                    "CORRUPT"
+                );
+            }
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(Command::decode(&longer).unwrap_err().code(), "CORRUPT");
+        }
+    }
+
+    #[test]
+    fn unknown_or_invalid_commands_are_refused() {
+        assert!(matches!(
+            Command::decode(&[9]),
+            Err(EngineError::Wal(WalError::UnsupportedRecord))
+        ));
+        let mut bytes = vec![REMOVE_RETENTION];
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(b"{{{");
+        assert_eq!(Command::decode(&bytes).unwrap_err().code(), "CORRUPT");
+        let mut bytes = vec![REMOVE_RETENTION];
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(Command::decode(&bytes).unwrap_err().code(), "CORRUPT");
+    }
+}

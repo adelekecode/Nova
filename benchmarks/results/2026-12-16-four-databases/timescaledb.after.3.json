@@ -1,0 +1,45 @@
+{
+  "database": "timescaledb",
+  "setup": "after",
+  "round": 3,
+  "version": "2.32.3 on 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+  "settings": [
+    "timescaledb-tune --memory 6GB --cpus 2",
+    "hypertable with chunks of a day",
+    "indexes on (host, ts) and (region, ts)"
+  ],
+  "load": {
+    "batch": 1000,
+    "bytes": 324912297,
+    "client_cpu_seconds": 1.8685999999999998,
+    "clients": 8,
+    "command": "load",
+    "points": 8640000,
+    "points_per_second": 246128.31156865638,
+    "request_ms": {
+      "max": 88.122,
+      "p50": 31.445,
+      "p90": 45.55,
+      "p99": 60.773
+    },
+    "requests": 8640,
+    "seconds": 35.10364145,
+    "target": "timescaledb",
+    "server_cpu_seconds": 65.25999999999999,
+    "server_cpu_us_per_point": 7.55324074074074,
+    "peak_memory_bytes": 1276760064
+  },
+  "settle_seconds": 1.608591079711914,
+  "disk_bytes": 2288526422,
+  "memory_after_load_bytes": 1272239104,
+  "check": {
+    "checked": {
+      "avg": 20,
+      "raw": 20,
+      "region": 10
+    },
+    "command": "check",
+    "ok": true,
+    "target": "timescaledb"
+  }
+}

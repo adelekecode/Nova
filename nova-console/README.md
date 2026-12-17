@@ -111,7 +111,7 @@ Connect the repository under **Workers & Pages > Create > Pages**:
 | Build command | `npm run build` |
 | Build output directory | `dist` |
 | Environment variable | `SERVER_URL`, the address from Railway |
-| Build watch paths | `nova-console/web/*`, `docs/*` |
+| Build watch paths | `nova-console/web/*`, `docs/*`, `benchmarks/results/*` |
 
 Use the address of the website as `WEB_URL` at Railway, and for the GitHub app. Cloudflare also builds previews of other branches. They show everything, but nobody can sign in there, because the server only trusts `WEB_URL`.
 

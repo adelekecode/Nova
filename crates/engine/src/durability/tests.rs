@@ -640,3 +640,40 @@ fn no_marks_follow_a_failed_synchronization() {
     drop(engine);
     assert_eq!(marks(&path), []);
 }
+
+/// A disk that hangs shows in how long the engine has waited for it, in each mode, so that automatic failover can give
+/// up the lease. The wait ends with the disk's answer.
+#[test]
+fn a_hung_disk_shows_how_long_it_has_kept_the_log_waiting() {
+    for durability in [Durability::Fast, Durability::Group, Durability::Always] {
+        let directory = tempdir().unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let hung = Arc::new(AtomicBool::new(false));
+        let is_hung = Arc::clone(&hung);
+        let hanging = hook(move |stage| {
+            // A hung disk keeps a write waiting where it stores frames, or where it synchronizes them.
+            if matches!(stage, Stage::LogSync | Stage::Append) && is_hung.load(SeqCst) {
+                let _ = held.lock().unwrap().recv();
+            }
+            Ok(())
+        });
+        let options = options(durability, 100, Duration::from_millis(1));
+        let engine = Arc::new(Engine::open_with_hook(directory.path(), options, hanging).unwrap());
+        write(&engine, 0).unwrap();
+        wait_until("the first write stays unsynchronized", || {
+            engine.status().unsynced_for.is_zero()
+        });
+        assert_eq!(engine.disk_waited(), Duration::ZERO, "{durability}");
+        hung.store(true, SeqCst);
+        let writer = Arc::clone(&engine);
+        let writing = thread::spawn(move || write(&writer, 1));
+        wait_until(&format!("the wait doesn't show with {durability}"), || {
+            engine.disk_waited() >= Duration::from_millis(50)
+        });
+        hung.store(false, SeqCst);
+        drop(release);
+        writing.join().unwrap().unwrap();
+        wait_until("the wait doesn't end", || engine.disk_waited().is_zero());
+    }
+}

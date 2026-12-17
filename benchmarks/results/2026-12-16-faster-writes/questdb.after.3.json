@@ -1,0 +1,45 @@
+{
+  "database": "questdb",
+  "setup": "after",
+  "round": 3,
+  "version": "10.3.0",
+  "settings": [
+    "cairo.commit.mode=adaptive",
+    "cairo.adaptive.commit.group.window=0",
+    "table with SYMBOL host INDEX, as its documentation recommends for columns that queries filter on"
+  ],
+  "load": {
+    "batch": 1000,
+    "bytes": 437232297,
+    "client_cpu_seconds": 2.095142,
+    "clients": 8,
+    "command": "load",
+    "points": 8640000,
+    "points_per_second": 464550.0344163264,
+    "request_ms": {
+      "max": 273.409,
+      "p50": 14.71,
+      "p90": 28.415,
+      "p99": 53.574
+    },
+    "requests": 8640,
+    "seconds": 18.598642471,
+    "target": "questdb",
+    "server_cpu_seconds": 38.61,
+    "server_cpu_us_per_point": 4.46875,
+    "peak_memory_bytes": 835287040
+  },
+  "settle_seconds": 0.008792877197265625,
+  "disk_bytes": 1287380992,
+  "memory_after_load_bytes": 835551232,
+  "check": {
+    "checked": {
+      "avg": 20,
+      "raw": 20,
+      "region": 10
+    },
+    "command": "check",
+    "ok": true,
+    "target": "questdb"
+  }
+}

@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
+  `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
+  in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of
+  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself. A
+  replica answers reads and refuses writes with `READ_ONLY`. It logs in as a user with the new right `replicate`.
+  Deletions, retention limits, rollups and created series reach replicas too, in their place among the writes. A replica gets rollup values from its primary and removes old points by the primary's clock, so both keep the same data. Both sides show how far a replica is behind, in changes and in seconds, in `/metrics` and `/status`, and with `max_replica_lag_ms` a replica that is too far behind answers 503 on `/ready`. `REPLICA` shows the role of a server and its replicas, and `REPLICA PROMOTE` makes a replica the primary: the primary hands over its last changes first, so no write is lost, and refuses writes from then on. When the primary is gone, `REPLICA PROMOTE FORCE` promotes the replica with what it has. Replication is off by default and changes nothing for a single server. **Automatic failover:** with `failover = "on"` and the same `voters` on three servers, or two and a small witness (`witness = true`), the voters confirm the primary's lease and make a replica the primary within about 5 seconds when the old one is gone. The primary confirms writes only while a majority confirms it, so one that is cut off stops with `NO_MAJORITY`, and one whose disk has kept writes waiting for 30 seconds (`failover_stall_ms`) gives up its lease; other replicas follow the new primary by themselves, and the old one refuses writes with `REPLACED` when it comes back. `REPLICA PROMOTE` asks the voters then, after the primary hands over its last changes. If a majority of the voters is lost for good, `REPLICA PROMOTE ALONE` makes a replica the primary without them, or lets a primary write again, and keeps failover off on that server. `REPLICA OF <address>` makes a replica follow another primary, or an old primary a replica of the new one, from where it is when the other server has every change of this one. Otherwise it writes the changes that only this server has to a file of their own in `replaced/`, says how many there are and over which time, and gets a new copy; `nova-server changes <file>` prints them as commands, so that you can decide which to send again. If its logs lack some of them, it answers `CHANGES_LOST` and changes nothing. A replica whose clock differs from the primary's by more than a minute, or whose default `retention` differs, doesn't stand for an election, since it would delete points by them; `REPLICA` shows `fits_primary=false`, and `REPLICA PROMOTE` still promotes it but answers with what differs. `failover = "observe"` only logs what it would do. `REPLICA`, `/status` and the new `nova_failover_*` metrics show the term, the lease, and the voters that can be reached, and `/ready?role=primary` answers 200 only on the primary that may write.
+  [RFC 0021](docs/rfcs/0021-replication.md), [RFC 0026](docs/rfcs/0026-automatic-failover.md)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
@@ -189,6 +196,26 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
+  named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
+  number rather than by their whole name. Points that come a little late, as they do when several clients write at
+  once, go straight between the others. On the machine of the comparison, one server took over 2 million points a
+  second where it took 1 million. The series take part of the memory that bodies of requests over HTTP have, a
+  sixteenth of it.
+- **Points move from memory to disk within 10 seconds**, and not only once a segment is full. A server that gets few
+  writes no longer keeps hours of them in memory and in its log, and starts faster after a stop. The new setting
+  `max_segment_age_ms` changes the time, and 0 keeps points in memory until a segment is full, as before.
+  [Settings](docs/OPERATIONS.md#configuration-file)
+- **`TS.GET`, `TS.RANGE` and `TS.MRANGE` write their answers straight from their points**, as `TS.MGET` does,
+  without first making a reply for each point. The answers are the same, byte for byte.
+- **On Linux, the server keeps its memory with jemalloc**, which is built into it, instead of glibc's allocator with
+  two heaps. It has four arenas and gives freed pages back after about a second. Writes from many connections no longer wait for the heaps' locks, and the server no longer starts itself
+  again to set `MALLOC_ARENA_MAX` and `MALLOC_MMAP_THRESHOLD_`. `/status` shows `memory_allocator` instead of
+  `memory_heaps`, and `memory_allocator_bytes` with what jemalloc keeps; the metrics `nova_allocator_*_bytes` say the
+  same. macOS keeps the system's allocator. On arm64 the server is built for 64 KiB pages, so that it starts on every
+  arm64 system, whatever its page size.
+- **`TS.MGET` writes its answer straight from the newest points**, without first making a reply for each series,
+  label and point. The answer is the same, byte for byte.
 - **`TS.GET` and `TS.MGET` answer from the newest point of each series**, which the server usually knows without a
   query, as Redis keeps it with each series. `TS.MGET` takes about half the processor time it did. Answers are the
   same. Where only a query can tell, such as after a deletion or with a damaged block, one runs as before, and an

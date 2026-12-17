@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use crc32fast::Hasher;
 
 use crate::{
-    DAMAGED_START, HEADER_BYTES, MAGIC, MAX_PAYLOAD_BYTES, Mark, WalError, WalRecord,
+    DAMAGED_START, HEADER_BYTES, LogPosition, MAGIC, MAX_PAYLOAD_BYTES, Mark, WalError, WalRecord,
     format::{Format, MAX_PLAIN_PAYLOAD_BYTES, START_BYTES, Start, header_checksum, recognize},
     payload,
 };
@@ -19,6 +19,12 @@ pub enum Frame {
     Complete { len: usize, records: Vec<WalRecord> },
     /// An intact mark of `len` bytes, which says how far the log was synchronized. Only salted logs have them.
     Mark { len: usize, mark: Mark },
+    /// An intact record of `len` bytes that says where the log begins in the stream of replication. Only salted logs
+    /// have one, as their first frame.
+    Position { len: usize, position: LogPosition },
+    /// An intact command of `len` bytes, such as a deletion, which the engine carried out when it wrote it. Only salted
+    /// logs have them.
+    Command { len: usize, command: Vec<u8> },
     /// The log ends partway through this frame, as after an interrupted append.
     Unfinished,
     /// A frame of `len` bytes that only a newer version can read. Only salted logs have them.
@@ -54,6 +60,17 @@ impl<R: Read> FrameReader<R> {
     /// The current position in the log.
     pub const fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// Reads a log of a known format from `offset` on, which `reader` begins at. It must be where a frame begins.
+    pub const fn resume(reader: R, format: Format, offset: u64) -> Self {
+        Self {
+            reader,
+            format,
+            buffer: Vec::new(),
+            start: 0,
+            offset,
+        }
     }
 
     /// Finds out the format of the log, and moves to its first write.
@@ -137,6 +154,23 @@ fn parse_salted(window: &[u8], salt: u32) -> Frame {
     if payload::is_mark(contents) {
         return match payload::decode_mark(contents) {
             Ok(mark) => Frame::Mark { len, mark },
+            Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
+            Err(error) => Frame::Damaged { len, error },
+        };
+    }
+    if payload::is_position(contents) {
+        return match payload::decode_position(contents) {
+            Ok(position) => Frame::Position { len, position },
+            Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
+            Err(error) => Frame::Damaged { len, error },
+        };
+    }
+    if payload::is_command(contents) {
+        return match payload::decode_command(contents) {
+            Ok(command) => Frame::Command {
+                len,
+                command: command.to_vec(),
+            },
             Err(WalError::UnsupportedRecord) => Frame::Unknown { len },
             Err(error) => Frame::Damaged { len, error },
         };

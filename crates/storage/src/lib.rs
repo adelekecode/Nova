@@ -47,9 +47,9 @@ pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
-    DamagedRange, IntactWrite, LogEnd, LogRepair, LogReport, LogStart, LogSync, Mark,
-    RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart, UnknownRecords, Wal, WalError, WalFrame,
-    WalRecord, cut, inspect, read_for_start, repair, sync,
+    Change, DamagedRange, IntactWrite, LogEnd, LogPosition, LogRepair, LogReport, LogStart,
+    LogSync, Mark, RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart, UnknownRecords, Wal,
+    WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start, repair, sync,
 };
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,

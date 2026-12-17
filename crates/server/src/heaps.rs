@@ -1,168 +1,129 @@
-//! How glibc keeps memory for Nova's threads.
+//! Which allocator keeps Nova's memory.
 //!
-//! glibc gives threads up to eight heaps for each core, and each keeps memory that was freed in it. With little
-//! memory, that kept memory was most of what Nova used beyond what it counts, so Nova keeps two heaps. Large blocks,
-//! from 1 MiB on, get pages of their own from the system, which go back to it as soon as the block is freed. By
-//! default glibc raises that limit up to 32 MiB once a large block was freed, and then keeps those blocks in its
-//! heaps as well. Under pressure, that difference decided whether the kernel stopped Nova.
+//! On Linux, Nova uses jemalloc, which it builds with itself. Each thread takes small blocks from a cache of its own,
+//! and threads spread over four arenas, so they rarely wait for each other, however many connections write at once.
+//! A thread of jemalloc gives pages that were freed back to the system after about a second, also while no requests
+//! come. Large blocks start where their pages begin, which saves a page for each.
 //!
-//! glibc only reads these variables when the program starts, so Nova starts itself again with them, once, as the same
-//! process. It never changes one that the person who started Nova set.
+//! jemalloc would keep freed pages for 10 seconds, in four arenas for each processor. Nova watches how much memory the
+//! system says it uses, and in 1 GiB next to another program, the pages kept that way were enough for the kernel to stop
+//! Nova. With four arenas and a second, Nova used less memory under pressure than with glibc, and no more processor
+//! time. The settings are given when jemalloc is built, in `.cargo/config.toml`.
+//!
+//! Other systems keep their own allocator, and so does a build with a sanitizer, which has to see every allocation.
+//! jemalloc would also start its thread without the sanitizer, which then crashes when that thread allocates.
 
-use std::ffi::OsStr;
+/// jemalloc's settings, as `.cargo/config.toml` gives them to its build.
+pub const SETTINGS: &str = "dirty_decay_ms:1000,narenas:4";
 
-/// The variable that says how many heaps glibc keeps.
-pub const HEAPS_VARIABLE: &str = "MALLOC_ARENA_MAX";
-/// How many heaps Nova keeps, unless `MALLOC_ARENA_MAX` says otherwise.
-pub const HEAPS: &str = "2";
-/// The variable that says from which size on a block gets pages of its own. Setting it also keeps glibc from raising it.
-pub const LARGE_VARIABLE: &str = "MALLOC_MMAP_THRESHOLD_";
-/// From 1 MiB on, unless `MALLOC_MMAP_THRESHOLD_` says otherwise.
-pub const LARGE_BYTES: &str = "1048576";
-/// What Nova sets, and to what.
-pub const SETTINGS: [(&str, &str); 2] = [(HEAPS_VARIABLE, HEAPS), (LARGE_VARIABLE, LARGE_BYTES)];
-/// Set by Nova when it starts itself again, so that it does that only once. It lists the variables that Nova set. It
-/// doesn't start with `NOVA_`, which is for settings.
-const DONE: &str = "MALLOC_ARENA_MAX_SET_BY_NOVA";
+/// The server's own allocator, which `main.rs` makes its global one. Other programs that use this library, such as
+/// the client, keep the system's. Its tests use the server's.
+#[cfg(all(target_os = "linux", not(sanitized)))]
+pub type Allocator = tikv_jemallocator::Jemalloc;
 
-/// The variables that Nova sets when it starts again: those that nobody chose. None if it doesn't start again, because
-/// it did already, or because all were chosen.
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn to_set(
-    chosen: [Option<&OsStr>; 2],
-    done: Option<&OsStr>,
-) -> Option<Vec<(&'static str, &'static str)>> {
-    if done.is_some() {
-        return None;
-    }
-    let missing: Vec<_> = SETTINGS
-        .into_iter()
-        .zip(chosen)
-        .filter_map(|(setting, chosen)| chosen.is_none().then_some(setting))
-        .collect();
-    (!missing.is_empty()).then_some(missing)
+#[cfg(all(target_os = "linux", not(sanitized), test))]
+#[global_allocator]
+static ALLOCATOR: Allocator = tikv_jemallocator::Jemalloc;
+
+/// What jemalloc says about the memory it keeps, in bytes. See [`allocated`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    /// In blocks that Nova uses now.
+    pub allocated: u64,
+    /// In pages that hold such blocks. More than `allocated` by the free room between blocks.
+    pub active: u64,
+    /// In pages that the system has given, which includes pages that were freed and not given back yet.
+    pub resident: u64,
+    /// Given back to the system, but kept as addresses for later.
+    pub retained: u64,
 }
 
-/// Starts this process again with the variables of glibc that nobody chose. It keeps its process number and
-/// arguments. Returns only if it doesn't start again, or if that fails: then with the reason.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// Returns what jemalloc keeps now, or `None` on systems where Nova doesn't use it.
+#[cfg(all(target_os = "linux", not(sanitized)))]
 #[must_use]
-pub fn limit() -> Option<std::io::Error> {
-    use std::os::unix::process::CommandExt;
+pub fn allocated() -> Option<Usage> {
+    use tikv_jemalloc_ctl::{epoch, stats};
 
-    let chosen = SETTINGS.map(|(variable, _)| std::env::var_os(variable));
-    let done = std::env::var_os(DONE);
-    let missing = to_set(chosen.each_ref().map(Option::as_deref), done.as_deref())?;
-    let mut arguments = std::env::args_os();
-    let mut command = std::process::Command::new("/proc/self/exe");
-    if let Some(name) = arguments.next() {
-        command.arg0(name);
-    }
-    let names: Vec<_> = missing.iter().map(|(variable, _)| *variable).collect();
-    Some(
-        command
-            .args(arguments)
-            .envs(missing)
-            .env(DONE, names.join(","))
-            .exec(),
-    )
+    let bytes =
+        |read: tikv_jemalloc_ctl::Result<usize>| read.ok().and_then(|it| u64::try_from(it).ok());
+    // jemalloc only counts again when it is asked to.
+    epoch::advance().ok()?;
+    Some(Usage {
+        allocated: bytes(stats::allocated::read())?,
+        active: bytes(stats::active::read())?,
+        resident: bytes(stats::resident::read())?,
+        retained: bytes(stats::retained::read())?,
+    })
 }
 
-/// Other systems and allocators don't keep heaps like this.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// Other systems keep their own allocator.
+#[cfg(any(not(target_os = "linux"), sanitized))]
 #[must_use]
-pub const fn limit() -> Option<std::io::Error> {
+pub const fn allocated() -> Option<Usage> {
     None
 }
 
-/// Says how glibc keeps memory for Nova, and who chose that.
+/// Says which allocator keeps Nova's memory.
+#[cfg(all(target_os = "linux", not(sanitized)))]
 #[must_use]
 pub fn describe() -> String {
-    let [heaps, large] = SETTINGS.map(|(variable, _)| std::env::var_os(variable));
-    describe_from(
-        cfg!(all(target_os = "linux", target_env = "gnu")),
-        [heaps.as_deref(), large.as_deref()],
-        std::env::var_os(DONE).as_deref(),
-    )
+    use tikv_jemalloc_ctl::{background_thread, config, version};
+
+    let full = version::read().unwrap_or("of an unknown version");
+    // Such as 5.4.0-0-g…, of which the first part is enough.
+    let release = full.split('-').next().unwrap_or(full);
+    let settings = config::malloc_conf::read().unwrap_or("");
+    // jemalloc's build can leave a space or a NUL at the end.
+    let settings = settings.trim_matches(|it: char| it.is_whitespace() || it == '\0');
+    let returns = if background_thread::read().unwrap_or(false) {
+        "a thread of its own gives freed pages back"
+    } else {
+        "freed pages go back while it allocates"
+    };
+    format!("jemalloc {release} ({settings}); {returns}")
 }
 
-fn describe_from(is_glibc: bool, chosen: [Option<&OsStr>; 2], done: Option<&OsStr>) -> String {
-    if !is_glibc {
-        return "as the system's allocator chooses".to_owned();
-    }
-    let done = done.and_then(OsStr::to_str).unwrap_or_default();
-    let by_whom = |variable: &str| {
-        if done.split(',').any(|name| name == variable) {
-            "set by Nova".to_owned()
-        } else {
-            format!("from {variable}")
-        }
-    };
-    let heaps = chosen[0].map_or_else(
-        || "glibc's own, up to eight for each core".to_owned(),
-        |heaps| format!("{}, {}", heaps.display(), by_whom(HEAPS_VARIABLE)),
-    );
-    let large = chosen[1].map_or_else(
-        || "glibc's own limit for large blocks".to_owned(),
-        |bytes| {
-            let by_whom = by_whom(LARGE_VARIABLE);
-            format!(
-                "blocks from {} bytes on given back at once, {by_whom}",
-                bytes.display()
-            )
-        },
-    );
-    format!("{heaps}; {large}")
+/// Says which allocator keeps Nova's memory.
+#[cfg(any(not(target_os = "linux"), sanitized))]
+#[must_use]
+pub fn describe() -> String {
+    "the system's own".to_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-
-    use super::{describe_from, to_set};
+    use super::{allocated, describe};
 
     #[test]
-    fn nova_starts_again_only_once_and_never_against_a_choice() {
-        let four = Some(OsStr::new("4"));
-        let done = Some(OsStr::new("MALLOC_ARENA_MAX"));
-        let both = vec![
-            ("MALLOC_ARENA_MAX", "2"),
-            ("MALLOC_MMAP_THRESHOLD_", "1048576"),
-        ];
-        assert_eq!(to_set([None, None], None), Some(both));
-        // As in a container image that sets the heaps: Nova only adds the other one.
-        let large = vec![("MALLOC_MMAP_THRESHOLD_", "1048576")];
-        assert_eq!(to_set([four, None], None), Some(large));
-        assert_eq!(
-            to_set([None, four], None),
-            Some(vec![("MALLOC_ARENA_MAX", "2")])
-        );
-        assert_eq!(to_set([four, four], None), None);
-        // If a variable was removed after Nova set it, Nova still doesn't start again and again.
-        assert_eq!(to_set([None, None], done), None);
-        assert_eq!(to_set([four, None], done), None);
+    #[cfg(all(target_os = "linux", not(sanitized)))]
+    fn jemalloc_keeps_the_memory_on_linux() {
+        use tikv_jemalloc_ctl::{config, opt};
+
+        // A build without .cargo/config.toml, or with other settings there, would keep much more memory.
+        let settings = config::malloc_conf::read().unwrap();
+        let given: Vec<&str> = settings
+            .split(',')
+            .map(|it| it.trim_matches(|it: char| it.is_whitespace() || it == '\0'))
+            .collect();
+        for setting in super::SETTINGS.split(',') {
+            assert!(given.contains(&setting), "{setting} isn't in {settings:?}");
+        }
+        // jemalloc adds an arena of its own for very large blocks, which arenas.narenas would count too.
+        assert_eq!(opt::narenas::read().unwrap(), 4);
+        assert!(describe().starts_with("jemalloc 5."), "{}", describe());
+        assert!(describe().contains("a thread of its own"), "{}", describe());
+        let kept: Vec<u8> = vec![1; 1 << 20];
+        let usage = allocated().unwrap();
+        assert!(usage.allocated >= 1 << 20, "{usage:?}");
+        assert!(usage.active >= usage.allocated, "{usage:?}");
+        assert!(usage.resident >= usage.active, "{usage:?}");
+        drop(kept);
     }
 
     #[test]
-    fn it_says_who_chose_what() {
-        let (two, large) = (Some(OsStr::new("2")), Some(OsStr::new("1048576")));
-        let both = Some(OsStr::new("MALLOC_ARENA_MAX,MALLOC_MMAP_THRESHOLD_"));
-        assert_eq!(
-            describe_from(true, [two, large], both),
-            "2, set by Nova; blocks from 1048576 bytes on given back at once, set by Nova"
-        );
-        let one = Some(OsStr::new("MALLOC_MMAP_THRESHOLD_"));
-        assert_eq!(
-            describe_from(true, [two, large], one),
-            "2, from MALLOC_ARENA_MAX; blocks from 1048576 bytes on given back at once, set by Nova"
-        );
-        assert_eq!(
-            describe_from(true, [None, None], None),
-            "glibc's own, up to eight for each core; glibc's own limit for large blocks"
-        );
-        assert_eq!(
-            describe_from(false, [None, None], None),
-            "as the system's allocator chooses"
-        );
+    #[cfg(any(not(target_os = "linux"), sanitized))]
+    fn other_systems_keep_their_own_allocator() {
+        assert_eq!(describe(), "the system's own");
+        assert_eq!(allocated(), None);
     }
 }

@@ -2,13 +2,14 @@
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use nova_engine::{Description, Engine, EngineError, Latest, PreparedWrite};
 use nova_protocol::{
-    resp::{Reply, Version},
+    resp::{Reply, Version, Writer},
     timeseries::{CreateOptions, NewPoint, RangeOptions, Search, ShownLabels, TimeSeriesCommand},
 };
 use nova_query::{Aggregation, Function, Operation, Query, QueryError, Selection, TimeRange};
@@ -276,19 +277,16 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             let read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
             runner.check_incomplete(&read.incomplete)?;
-            return Ok(Wanted::Newest.answer(read.latest.into_iter().collect(), &[]));
+            let mut writer = Writer::new(version, 64);
+            Wanted::Newest.write_points(&mut writer, read.latest.as_slice());
+            return Ok(writer.finish());
         }
         Read::Many(search, Wanted::Newest) => {
             let read = engine.latest_matching(&search.filters, limits, cancellation);
             let read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
             runner.check_incomplete(&read.incomplete)?;
-            let rows = read.latest.into_iter().map(|Latest { series, point }| {
-                let labels = show_labels(engine, &series, &search.labels, version);
-                let points = Wanted::Newest.answer(point.into_iter().collect(), &[]);
-                (Reply::Bulk(series.to_string()), labels, points)
-            });
-            return Ok(Wanted::Newest.table(rows, version));
+            return Ok(newest_table(engine, &read.latest, &search.labels, version));
         }
         Read::One(..) | Read::Many(..) => {}
     }
@@ -327,19 +325,35 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     // Also series without any points.
     let mut points = |series: &SeriesKey| {
         let points = found.remove(series).unwrap_or_default();
-        wanted.answer(points, &missing.remove(series).unwrap_or_default())
+        wanted.answered(points, &missing.remove(series).unwrap_or_default())
     };
-    Ok(match labels {
-        None => points(&series[0]),
-        Some(shown) => {
-            let rows = series.into_iter().map(|series| {
-                let labels = show_labels(engine, &series, shown, version);
-                let points = points(&series);
-                (Reply::Bulk(series.to_string()), labels, points)
-            });
-            wanted.table(rows, version)
-        }
-    })
+    let Some(shown) = labels else {
+        let points = points(&series[0]);
+        // Each point takes about 40 bytes.
+        let mut writer = Writer::new(version, points.len().saturating_mul(40) + 16);
+        wanted.write_points(&mut writer, &points);
+        return Ok(writer.finish());
+    };
+    let mut table = Table::new(wanted, shown, series.len(), version);
+    for series in &series {
+        table.row(engine, series, &points(series));
+    }
+    Ok(table.finish())
+}
+
+/// Writes the answer to `TS.MGET`.
+fn newest_table(
+    engine: &Engine,
+    latest: &[Latest],
+    shown: &ShownLabels,
+    version: Version,
+) -> Reply {
+    let wanted = Wanted::Newest;
+    let mut table = Table::new(&wanted, shown, latest.len(), version);
+    for Latest { series, point } in latest {
+        table.row(engine, series, point.as_slice());
+    }
+    table.finish()
 }
 
 impl Wanted {
@@ -369,15 +383,12 @@ impl Wanted {
 
     /// Returns the points of one series as they are answered. Buckets in which points of the series are `missing`
     /// are left out: what they would say, such as a sum or a maximum, could be wrong.
-    fn answer(&self, points: Vec<Point>, missing: &[TimeRange]) -> Reply {
-        let sample = |point: &Point| {
-            Reply::Array(vec![
-                Reply::Integer(point.timestamp),
-                Reply::Double(point.value),
-            ])
-        };
+    fn answered(&self, mut points: Vec<Point>, missing: &[TimeRange]) -> Vec<Point> {
         let options = match self {
-            Self::Newest => return points.first().map_or(Reply::Array(Vec::new()), sample),
+            Self::Newest => {
+                points.truncate(1);
+                return points;
+            }
             Self::Range(options) => options,
         };
         let is_wanted = |point: &Point| {
@@ -401,33 +412,98 @@ impl Wanted {
             }
             point
         });
-        let points = points.take(options.count.unwrap_or(usize::MAX));
-        Reply::Array(points.map(|point| sample(&point)).collect())
+        points.take(options.count.unwrap_or(usize::MAX)).collect()
     }
 
-    /// Returns the answer for many series, each with its key, labels, and points.
-    fn table(&self, rows: impl Iterator<Item = (Reply, Reply, Reply)>, version: Version) -> Reply {
-        if version == Version::Two {
-            let rows = rows.map(|(key, labels, points)| Reply::Array(vec![key, labels, points]));
-            return Reply::Array(rows.collect());
-        }
-        let aggregators = match self {
-            Self::Newest => None,
-            Self::Range(options) => {
-                let names = options.aggregation.map(|buckets| name(buckets.function));
-                let names = names.map(|name| Reply::Bulk(name.to_owned()));
-                let names = Reply::Array(names.into_iter().collect());
-                Some(Reply::Map(vec![(
-                    Reply::Bulk("aggregators".to_owned()),
-                    names,
-                )]))
+    /// Writes the answered points of one series. The newest point is written on its own, or as nothing.
+    fn write_points(&self, writer: &mut Writer, points: &[Point]) {
+        if let Self::Newest = self {
+            match points.first() {
+                Some(point) => {
+                    writer.array(2);
+                    writer.integer(point.timestamp);
+                    writer.double(point.value);
+                }
+                None => writer.array(0),
             }
+            return;
+        }
+        writer.array(points.len());
+        for point in points {
+            writer.array(2);
+            writer.integer(point.timestamp);
+            writer.double(point.value);
+        }
+    }
+
+    /// What version 3 says about the aggregation of each series, if anything.
+    fn aggregators(&self) -> Option<Reply> {
+        let Self::Range(options) = self else {
+            return None;
         };
-        let rows = rows.map(|(key, labels, points)| {
-            let parts = [Some(labels), aggregators.clone(), Some(points)];
-            (key, Reply::Array(parts.into_iter().flatten().collect()))
-        });
-        Reply::Map(rows.collect())
+        let names = options.aggregation.map(|buckets| name(buckets.function));
+        let names = names.map(|name| Reply::Bulk(name.to_owned()));
+        let names = Reply::Array(names.into_iter().collect());
+        Some(Reply::Map(vec![(
+            Reply::Bulk("aggregators".to_owned()),
+            names,
+        )]))
+    }
+}
+
+/// Writes the answer for many series, each with its key, labels and points.
+///
+/// Version 2 has an array of rows, each with the key, the labels and the points. Version 3 has a map from each key to
+/// the labels, what it says about the aggregation if it is a range, and the points.
+struct Table<'a> {
+    wanted: &'a Wanted,
+    writer: Writer,
+    aggregators: Option<Reply>,
+    shown: &'a ShownLabels,
+    key: String,
+}
+
+impl<'a> Table<'a> {
+    fn new(wanted: &'a Wanted, shown: &'a ShownLabels, rows: usize, version: Version) -> Self {
+        // A row without labels takes about 60 bytes, and each point about 40.
+        let mut writer = Writer::new(version, rows.saturating_mul(64));
+        match version {
+            Version::Two => writer.array(rows),
+            Version::Three => writer.map(rows),
+        }
+        let aggregators = (version == Version::Three)
+            .then(|| wanted.aggregators())
+            .flatten();
+        Self {
+            wanted,
+            writer,
+            aggregators,
+            shown,
+            key: String::new(),
+        }
+    }
+
+    fn row(&mut self, engine: &Engine, series: &SeriesKey, points: &[Point]) {
+        let writer = &mut self.writer;
+        let version = writer.version();
+        if version == Version::Two {
+            writer.array(3);
+        }
+        self.key.clear();
+        let _ = write!(self.key, "{series}");
+        writer.bulk(&self.key);
+        if version == Version::Three {
+            writer.array(2 + usize::from(self.aggregators.is_some()));
+        }
+        writer.reply(&show_labels(engine, series, self.shown, version));
+        if let Some(aggregators) = &self.aggregators {
+            writer.reply(aggregators);
+        }
+        self.wanted.write_points(writer, points);
+    }
+
+    fn finish(self) -> Reply {
+        self.writer.finish()
     }
 }
 
@@ -505,7 +581,13 @@ mod tests {
     use nova_query::Limits;
     use nova_types::{Point, SeriesKey};
 
-    use super::{Prepared, read};
+    use std::collections::HashMap;
+
+    use nova_engine::{Description, Engine};
+    use nova_query::{Cancellation, TimeRange};
+    use tempfile::tempdir;
+
+    use super::{Prepared, Read, Wanted, name, read, show_labels};
     use crate::{
         Monitor,
         queries::{
@@ -535,7 +617,10 @@ mod tests {
         // The points from 100 to 199 can't be read, of which one may be newer.
         let answer = read(get(), &queries, Version::Two).await.unwrap().answer;
         let expected = Reply::Array(vec![Reply::Integer(150), Reply::Double(2.0)]);
-        assert_eq!(answer, expected);
+        assert_eq!(
+            written(&answer, Version::Two),
+            written(&expected, Version::Two)
+        );
         let metrics = &monitor.metrics;
         assert_eq!(metrics.incomplete_answers.get(), 1);
         assert!(metrics.query_points_scanned.get() > 0);
@@ -544,6 +629,213 @@ mod tests {
         let refusal = read(get(), &refusing, Version::Two).await.err().unwrap();
         assert_eq!(refusal.code, "INCOMPLETE");
         assert_eq!(metrics.incomplete_answers.get(), 2);
+    }
+
+    // How answers were made before they were written straight, with a reply for each part.
+    /// Returns the points of one series as they were answered. Buckets in which points of the series are `missing`
+    /// are left out: what they would say, such as a sum or a maximum, could be wrong.
+    fn answer(wanted: &Wanted, points: Vec<Point>, missing: &[TimeRange]) -> Reply {
+        let sample = |point: &Point| {
+            Reply::Array(vec![
+                Reply::Integer(point.timestamp),
+                Reply::Double(point.value),
+            ])
+        };
+        let options = match wanted {
+            Wanted::Newest => return points.first().map_or(Reply::Array(Vec::new()), sample),
+            Wanted::Range(options) => options,
+        };
+        let is_wanted = |point: &Point| {
+            let mut limits = options.values.iter();
+            limits.all(|&(min, max)| min <= point.value && point.value <= max)
+        };
+        let buckets = options.aggregation;
+        let is_whole = |point: &Point| {
+            let Some(buckets) = buckets else {
+                return true;
+            };
+            let end = point.timestamp.saturating_add(buckets.width - 1);
+            let overlaps =
+                |range: &TimeRange| range.start() <= end && point.timestamp <= range.end();
+            !missing.iter().any(overlaps)
+        };
+        let points = points.into_iter().filter(is_whole).filter(is_wanted);
+        let points = points.map(|mut point| {
+            if let Some(buckets) = buckets {
+                point.timestamp = buckets.timestamp(point.timestamp);
+            }
+            point
+        });
+        let points = points.take(options.count.unwrap_or(usize::MAX));
+        Reply::Array(points.map(|point| sample(&point)).collect())
+    }
+
+    /// Returns the answer for many series, each with its key, labels, and points.
+    fn table(
+        wanted: &Wanted,
+        rows: impl Iterator<Item = (Reply, Reply, Reply)>,
+        version: Version,
+    ) -> Reply {
+        if version == Version::Two {
+            let rows = rows.map(|(key, labels, points)| Reply::Array(vec![key, labels, points]));
+            return Reply::Array(rows.collect());
+        }
+        let aggregators = match wanted {
+            Wanted::Newest => None,
+            Wanted::Range(options) => {
+                let names = options.aggregation.map(|buckets| name(buckets.function));
+                let names = names.map(|name| Reply::Bulk(name.to_owned()));
+                let names = Reply::Array(names.into_iter().collect());
+                Some(Reply::Map(vec![(
+                    Reply::Bulk("aggregators".to_owned()),
+                    names,
+                )]))
+            }
+        };
+        let rows = rows.map(|(key, labels, points)| {
+            let parts = [Some(labels), aggregators.clone(), Some(points)];
+            (key, Reply::Array(parts.into_iter().flatten().collect()))
+        });
+        Reply::Map(rows.collect())
+    }
+
+    /// What is sent of a reply.
+    fn written(reply: &Reply, version: Version) -> String {
+        let mut bytes = Vec::new();
+        reply.write(version, &mut bytes);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The answer to a command as it was made before, from a query also for the newest points.
+    fn made_before(engine: &Engine, command: &Read, version: Version) -> Reply {
+        let (series, wanted, labels) = match command {
+            Read::One(series, wanted) => (vec![series.clone()], wanted, None),
+            Read::Many(search, wanted) => (
+                engine.find_series(&search.filters, usize::MAX),
+                wanted,
+                Some(&search.labels),
+            ),
+        };
+        let mut found = HashMap::new();
+        let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
+        if !wanted.is_empty() {
+            let query = wanted.query(series.clone()).unwrap();
+            let result = engine.query(&query, &Limits::default(), &Cancellation::new());
+            let result = result.unwrap();
+            for gap in result.incomplete {
+                missing.entry(gap.series).or_default().push(gap.range);
+            }
+            found.extend(
+                result
+                    .series
+                    .into_iter()
+                    .map(|found| (found.key, found.points)),
+            );
+        }
+        let mut points = |series: &SeriesKey| {
+            let points = found.remove(series).unwrap_or_default();
+            answer(wanted, points, &missing.remove(series).unwrap_or_default())
+        };
+        match labels {
+            None => points(&series[0]),
+            Some(shown) => {
+                let rows = series.into_iter().map(|series| {
+                    let labels = show_labels(engine, &series, shown, version);
+                    let points = points(&series);
+                    (Reply::Bulk(series.to_string()), labels, points)
+                });
+                table(wanted, rows, version)
+            }
+        }
+    }
+
+    /// Checks that each command is answered with the same bytes as before, in both versions.
+    async fn answers_as_before(engine: &Arc<Engine>, commands: &[&str]) {
+        let queries = Queries::new(Arc::clone(engine), 1, Limits::default(), Arc::default());
+        for text in commands {
+            let words: Vec<_> = text.split(' ').collect();
+            let command = || {
+                let command = timeseries::parse(words[0], &words[1..]).unwrap();
+                let Ok(Prepared::Read(command)) = Prepared::new(command) else {
+                    unreachable!()
+                };
+                command
+            };
+            for version in [Version::Two, Version::Three] {
+                let answer = read(command(), &queries, version).await.unwrap().answer;
+                assert!(matches!(answer, Reply::Written(_)), "{text}");
+                let expected = made_before(engine, &command(), version);
+                assert_eq!(
+                    written(&answer, version),
+                    written(&expected, version),
+                    "{text} {version:?}"
+                );
+            }
+        }
+    }
+
+    /// Answers are written as the replies for their parts were, with or without labels, also for a series without
+    /// points.
+    #[tokio::test]
+    async fn answers_are_written_as_their_replies_were() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let labels = [("region", "eu"), ("host", "b")];
+        let labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let described = Description {
+            retention: None,
+            labels: labels.to_vec(),
+        };
+        engine
+            .create_series("mem".parse().unwrap(), described)
+            .unwrap();
+        let keys = [
+            r#"cpu{host="a",region="eu"}"#,
+            r#"cpu{host="c",region="eu"}"#,
+            r#"cpu{region="us"}"#,
+        ];
+        let points = keys.iter().zip(1_i32..).flat_map(|(key, step)| {
+            let key: SeriesKey = key.parse().unwrap();
+            (0..20).map(move |time| {
+                let value = f64::from(time * step) / 4.0 - 3.0;
+                (key.clone(), Point::new(i64::from(time) * 5, value))
+            })
+        });
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        let one = r#"cpu{host="a",region="eu"}"#;
+        let commands = [
+            format!("TS.GET {one}"),
+            "TS.GET mem".to_owned(),
+            format!("TS.RANGE {one} - +"),
+            format!("TS.RANGE {one} 10 60 COUNT 3"),
+            format!("TS.RANGE {one} - + FILTER_BY_VALUE -1 1"),
+            format!("TS.RANGE {one} - + AGGREGATION avg 20"),
+            format!("TS.RANGE {one} 200 300"),
+            "TS.RANGE mem - +".to_owned(),
+            "TS.MGET FILTER region=eu".to_owned(),
+            "TS.MGET WITHLABELS FILTER region=eu".to_owned(),
+            "TS.MGET SELECTED_LABELS host missing FILTER region=eu".to_owned(),
+            "TS.MRANGE - + FILTER region=eu".to_owned(),
+            "TS.MRANGE - + WITHLABELS AGGREGATION max 30 FILTER region=eu".to_owned(),
+            "TS.MRANGE 0 40 SELECTED_LABELS host COUNT 2 FILTER region=(eu,us)".to_owned(),
+        ];
+        let commands: Vec<_> = commands.iter().map(String::as_str).collect();
+        answers_as_before(&engine, &commands).await;
+    }
+
+    /// Buckets that lack points are left out as before.
+    #[tokio::test]
+    async fn answers_without_some_points_are_written_as_before() {
+        let (_directory, engine) = with_damaged_block(0).await;
+        let commands = [
+            "TS.RANGE cpu 0 199",
+            "TS.RANGE cpu 0 199 AGGREGATION sum 75",
+            "TS.RANGE cpu 0 199 AGGREGATION count 10",
+            "TS.GET cpu",
+        ];
+        answers_as_before(&engine, &commands).await;
     }
 
     #[tokio::test]
@@ -564,30 +856,18 @@ mod tests {
         let Ok(Prepared::Read(command)) = Prepared::new(command) else {
             unreachable!()
         };
-        let Reply::Array(buckets) = read(command, &queries, Version::Two).await.unwrap().answer
-        else {
-            unreachable!()
-        };
-        let found: Vec<_> = buckets
-            .iter()
-            .map(|bucket| match bucket {
-                Reply::Array(parts) => match parts[..] {
-                    [Reply::Integer(start), Reply::Double(sum)] => (start, sum),
-                    _ => panic!("{bucket:?}"),
-                },
-                _ => panic!("{bucket:?}"),
-            })
-            .collect();
+        let answer = read(command, &queries, Version::Two).await.unwrap().answer;
         // Each time from 0 to 199 has the value 1, so the sum of a bucket is the number of its times.
         let whole = [(0, 75.0), (75, 75.0), (150, 50.0)];
         let range = missing.range;
-        let expected: Vec<_> = whole
+        let expected = whole
             .into_iter()
             .filter(|&(start, _)| start + 74 < range.start() || range.end() < start)
-            .collect();
+            .map(|(start, sum)| Reply::Array(vec![Reply::Integer(start), Reply::Double(sum)]));
+        let expected = Reply::Array(expected.collect());
         assert_eq!(
-            found,
-            expected,
+            written(&answer, Version::Two),
+            written(&expected, Version::Two),
             "points from {} to {} are missing",
             range.start(),
             range.end()

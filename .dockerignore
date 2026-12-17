@@ -3,6 +3,7 @@
 !THIRD-PARTY-LICENSES.txt
 !Cargo.toml
 !Cargo.lock
+!.cargo
 !LICENSE
 !crates
 # For nova-console/server/Dockerfile. Its settings hold secrets, so they never go into an image.

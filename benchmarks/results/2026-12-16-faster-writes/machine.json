@@ -1,0 +1,13 @@
+{
+  "processor": "Intel(R) Xeon(R) Processor",
+  "cores": 4,
+  "memory_bytes": 16868507648,
+  "kernel": "6.18.44-fc-v2771",
+  "system": "Ubuntu 24.04.5 LTS",
+  "filesystem": "ext4 on a virtual disk (/dev/vda)",
+  "server_cores": "0,1",
+  "client_cores": "2,3",
+  "go": "go version go1.27.5 linux/amd64",
+  "python": "3.13.18",
+  "note": "The cloud machine restarted partway through, and every round in this folder ran after that restart. It restarted once more before these details were read, when it reported 2.30 GHz and kernel 6.18.44-fc-v2771; the first run of this folder read 2.10 GHz and kernel 6.18.44-fc-v2641."
+}

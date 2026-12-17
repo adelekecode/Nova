@@ -14,23 +14,26 @@ path = "src/main.rs"
 [features]
 default = ["http", "tls"]
 # Encrypted connections. This needs a C compiler.
-tls = ["dep:rustls", "dep:tokio-rustls"]
+tls = ["dep:rustls", "dep:tokio-rustls", "nova-client/tls"]
 # Writing and querying over HTTP, receiving data from Prometheus, and answering PromQL.
 http = ["dep:hyper", "dep:nova-prometheus", "dep:nova-prometheus-api", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
 getrandom.workspace = true
 hyper = { workspace = true, optional = true }
+nova-client.workspace = true
 nova-engine.workspace = true
 nova-metrics.workspace = true
 nova-prometheus = { workspace = true, optional = true }
 nova-prometheus-api = { workspace = true, optional = true }
 nova-protocol.workspace = true
 nova-query.workspace = true
+nova-replication.workspace = true
 nova-types.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process", "system"] }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -41,8 +44,12 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# jemalloc, built from source, as Redis builds it on Linux. Other systems keep their own allocator.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-ctl.workspace = true
+tikv-jemallocator.workspace = true
+
 [dev-dependencies]
-crc32fast.workspace = true
 nova-storage.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true

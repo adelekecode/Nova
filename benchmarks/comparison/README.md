@@ -1,7 +1,11 @@
 # Comparing Nova with other databases
 
 **The full comparison needs a dedicated Linux server, and hasn't run on one yet.** The part with Redis has run on a
-shared GitHub machine: [Nova and Redis, 2026-12-16](../results/2026-12-16-redis-comparison/README.md). Other numbers
+shared GitHub machine: [Nova and Redis, 2026-12-16](../results/2026-12-16-redis-comparison/README.md). Writes and
+reads next to VictoriaMetrics, QuestDB and TimescaleDB have run on a shared cloud machine, with
+[`http_compare.py`](http_compare.py) and [`tsload`](tsload):
+[four databases, 2026-12-16](../results/2026-12-16-four-databases/README.md), and
+[again after faster writes](../results/2026-12-16-faster-writes/README.md). Other numbers
 that Nova has published come from a [laptop](#what-has-to-be-measured-again).
 
 The rules are simple: the same data, the same limits, and the same promise about a loss of power. If another database

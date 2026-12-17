@@ -3,7 +3,7 @@
 
 use nova_types::{InvalidSeries, LabelSet, MetricName, Point, SeriesKey};
 
-use crate::{Mark, WalError, WalRecord, format::START_MARKER};
+use crate::{LogPosition, Mark, WalError, WalRecord, format::START_MARKER};
 
 // A payload that starts with a marker holds a batch. Any other payload is a single point and
 // starts with the length of its metric name, which is far lower than the markers. Every value with
@@ -19,6 +19,17 @@ pub const MOVED_MARKER: [u8; 2] = [0xFD, MARKER];
 pub const MARK_MARKER: [u8; 2] = [0xFA, MARKER];
 /// The length of the payload of a mark: the marker, its kind, a position, and a time.
 pub const MARK_BYTES: usize = 19;
+/// Only in salted logs, as their first frame: where the log begins in the stream of replication. It holds no points.
+pub const POSITION_MARKER: [u8; 2] = [0xF9, MARKER];
+/// Only in salted logs: a command, such as a deletion, that replication sends in order with the writes. What follows
+/// the version is up to the engine.
+pub const COMMAND_MARKER: [u8; 2] = [0xF8, MARKER];
+/// Later versions are from a newer Nova.
+const COMMAND_VERSION: u8 = 1;
+/// The marker, the version, the stream, the number and ID of the term, and the position.
+pub const POSITION_BYTES: usize = 2 + 1 + 16 + 8 + 16 + 8;
+/// Later versions are from a newer Nova.
+const POSITION_VERSION: u8 = 1;
 /// Kinds of marks. Later ones are from a newer version.
 const MORE_CAN_FOLLOW: u8 = 1;
 const LOG_IS_COMPLETE: u8 = 2;
@@ -97,6 +108,34 @@ pub fn add_point(payload: &mut Vec<u8>, series: &SeriesKey, point: &Point) -> Re
         payload.extend_from_slice(&1_u16.to_le_bytes());
     }
     encode_record(payload, series, point, labels)
+}
+
+/// Returns how many bytes [`add_point`] adds, or the error that it would return, without adding anything.
+pub fn check_point(series: &SeriesKey) -> Result<usize, WalError> {
+    let metric = series.metric.as_str().len();
+    if u16::try_from(metric).is_err() {
+        return Err(WalError::Corrupt("metric too long"));
+    }
+    let labels = Labels::of(series);
+    let mut bytes = 2 + metric + 16;
+    if labels != Labels::None {
+        let len_bytes = if labels == Labels::Long { 2 } else { 1 };
+        let too_long = |len: usize| match labels {
+            Labels::Long => u16::try_from(len).is_err(),
+            _ => u8::try_from(len).is_err(),
+        };
+        if too_long(series.labels.len()) {
+            return Err(WalError::Corrupt("label too long"));
+        }
+        bytes += 4 + len_bytes;
+        for text in series.labels.iter().flat_map(|(name, value)| [name, value]) {
+            if too_long(text.len()) {
+                return Err(WalError::Corrupt("label too long"));
+            }
+            bytes += len_bytes + text.len();
+        }
+    }
+    Ok(bytes)
 }
 
 /// The bytes that [`add_point`] adds at most.
@@ -191,6 +230,71 @@ pub fn decode_mark(payload: &[u8]) -> Result<Mark, WalError> {
     })
 }
 
+/// Encodes where a log begins in the stream of replication.
+pub fn encode_position(position: &LogPosition) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(POSITION_BYTES);
+    payload.extend_from_slice(&POSITION_MARKER);
+    payload.push(POSITION_VERSION);
+    payload.extend_from_slice(&position.stream);
+    payload.extend_from_slice(&position.term_number.to_le_bytes());
+    payload.extend_from_slice(&position.term_id);
+    payload.extend_from_slice(&position.position.to_le_bytes());
+    payload
+}
+
+/// Returns whether a payload of a salted log says where the log begins. It is decoded with [`decode_position`] then.
+pub fn is_position(payload: &[u8]) -> bool {
+    payload.starts_with(&POSITION_MARKER)
+}
+
+/// Decodes where a log begins. A version that this one doesn't know is from a newer Nova.
+pub fn decode_position(payload: &[u8]) -> Result<LogPosition, WalError> {
+    let mut rest = payload.get(POSITION_MARKER.len()..).ok_or(ENDS_EARLY)?;
+    match take_array(&mut rest)? {
+        [POSITION_VERSION] => {}
+        [0] => return Err(WalError::Corrupt("invalid version of a position")),
+        _ => return Err(WalError::UnsupportedRecord),
+    }
+    let position = LogPosition {
+        stream: take_array(&mut rest)?,
+        term_number: u64::from_le_bytes(take_array(&mut rest)?),
+        term_id: take_array(&mut rest)?,
+        position: u64::from_le_bytes(take_array(&mut rest)?),
+    };
+    if !rest.is_empty() {
+        return Err(WalError::Corrupt("invalid payload length"));
+    }
+    Ok(position)
+}
+
+/// Encodes a command, as [`COMMAND_MARKER`] says.
+pub fn encode_command(command: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(COMMAND_MARKER.len() + 1 + command.len());
+    payload.extend_from_slice(&COMMAND_MARKER);
+    payload.push(COMMAND_VERSION);
+    payload.extend_from_slice(command);
+    payload
+}
+
+/// Returns whether a payload of a salted log is a command. It is decoded with [`decode_command`] then.
+pub fn is_command(payload: &[u8]) -> bool {
+    payload.starts_with(&COMMAND_MARKER)
+}
+
+/// Returns what the engine put into a command. A version that this one doesn't know is from a newer Nova.
+pub fn decode_command(payload: &[u8]) -> Result<&[u8], WalError> {
+    let mut rest = payload.get(COMMAND_MARKER.len()..).ok_or(ENDS_EARLY)?;
+    match take_array(&mut rest)? {
+        [COMMAND_VERSION] => {}
+        [0] => return Err(WalError::Corrupt("invalid version of a command")),
+        _ => return Err(WalError::UnsupportedRecord),
+    }
+    if rest.is_empty() {
+        return Err(WalError::Corrupt("an empty command"));
+    }
+    Ok(rest)
+}
+
 /// Returns how many bytes of a batch one point of a series takes at most.
 ///
 /// Every length counts as two bytes, because another series in the batch can have a long label.
@@ -224,7 +328,9 @@ fn decode_with(payload: &[u8], new_key: NewKey) -> Result<Vec<WalRecord>, WalErr
                 BATCH_MARKER => Labels::None,
                 LABELED_BATCH_MARKER => Labels::Short,
                 LONG_BATCH_MARKER => Labels::Long,
-                MOVED_MARKER | START_MARKER | MARK_MARKER => return Err(MISPLACED_MARKER),
+                MOVED_MARKER | START_MARKER | MARK_MARKER | POSITION_MARKER | COMMAND_MARKER => {
+                    return Err(MISPLACED_MARKER);
+                }
                 _ => return Err(WalError::UnsupportedRecord),
             };
             rest = batch;
@@ -248,6 +354,8 @@ pub fn is_newer(payload: &[u8]) -> bool {
         MOVED_MARKER,
         START_MARKER,
         MARK_MARKER,
+        POSITION_MARKER,
+        COMMAND_MARKER,
     ];
     payload
         .first_chunk::<2>()
@@ -334,7 +442,7 @@ mod tests {
         SeriesKey,
     };
 
-    use super::{decode, decode_plain, encode_batch, encode_point, record_size};
+    use super::{check_point, decode, decode_plain, encode_batch, encode_point, record_size};
     use crate::{MAX_PAYLOAD_BYTES, WalError, WalRecord};
 
     fn record(labels: &[(&str, &str)]) -> WalRecord {
@@ -511,5 +619,26 @@ mod tests {
         let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
         assert_eq!(payload.len(), 13_336);
         assert_eq!(decode(&payload).unwrap()[0].series, series);
+    }
+
+    /// A check before a write, without encoding, knows what encoding would give.
+    #[test]
+    fn a_check_gives_the_size_of_the_payload() {
+        let long = "v".repeat(300);
+        let names: Vec<_> = (0..MAX_STORED_LABELS).map(|n| format!("{n:03}")).collect();
+        let many: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
+        let cases: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("a", "1")],
+            &[("a", "1"), ("host", "web")],
+            &[("a", "1"), ("b", long.as_str())],
+            &many,
+        ];
+        for labels in cases {
+            let series = SeriesKey::from_stored("cpu", labels).unwrap();
+            let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
+            assert_eq!(check_point(&series).unwrap(), payload.len(), "{labels:?}");
+            assert_eq!(crate::WalFrame::check_record(&series).ok(), Some(()));
+        }
     }
 }
