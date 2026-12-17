@@ -4,7 +4,7 @@ These are Nova's own measurements, with everything that you need to judge and re
 
 ## Against VictoriaMetrics, QuestDB and TimescaleDB
 
-The four took the same day of 1,000 series on one shared cloud machine and answered the same three questions. With the promise to lose nothing, Nova wrote the most, 1.98 million points a second, and it used the least memory and the least disk. VictoriaMetrics wrote 1.14 times as fast as Nova without that promise. Nova answered the fastest in five of the six measures of reads. [All the results](/benchmarks) show every number, where Nova is behind, and how to repeat it.
+The four took the same day of 1,000 series on one shared cloud machine and answered the same three questions. Nova wrote the most: 2.53 million points a second when the last second may be lost, 4% more than VictoriaMetrics, and 2.26 million with the promise to lose nothing, which VictoriaMetrics can't make. It used the least memory and the least disk, and answered the fastest in four of the six measures of reads. [All the results](/benchmarks) show every number, where Nova is behind, and how to repeat it.
 
 ## Against Redis
 
