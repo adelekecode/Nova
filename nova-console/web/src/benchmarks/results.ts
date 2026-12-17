@@ -29,7 +29,7 @@ const all = summary as unknown as Record<string, Setup> & {
 };
 
 export const DATABASES = {
-  nova: { name: "Nova", version: "dev at f0032ea" },
+  nova: { name: "Nova", version: "dev at 559923b" },
   victoriametrics: { name: "VictoriaMetrics", version: "1.158.0" },
   questdb: { name: "QuestDB", version: "10.3.0" },
   timescaledb: { name: "TimescaleDB", version: "2.32.3, on PostgreSQL 16" },

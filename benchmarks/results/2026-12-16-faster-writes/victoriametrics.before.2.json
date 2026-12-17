@@ -10,27 +10,27 @@
   "load": {
     "batch": 1000,
     "bytes": 428592297,
-    "client_cpu_seconds": 0.8961379999999997,
+    "client_cpu_seconds": 1.2469640000000002,
     "clients": 8,
     "command": "load",
     "points": 8640000,
-    "points_per_second": 2649572.0936468807,
+    "points_per_second": 2471032.0597041887,
     "request_ms": {
-      "max": 702.121,
-      "p50": 1.676,
-      "p90": 3.609,
-      "p99": 23.705
+      "max": 714.675,
+      "p50": 1.847,
+      "p90": 3.948,
+      "p99": 25.4
     },
     "requests": 8640,
-    "seconds": 3.26090391,
+    "seconds": 3.496514732,
     "target": "victoriametrics",
-    "server_cpu_seconds": 6.2299999999999995,
-    "server_cpu_us_per_point": 0.7210648148148148,
-    "peak_memory_bytes": 212897792
+    "server_cpu_seconds": 6.69,
+    "server_cpu_us_per_point": 0.7743055555555556,
+    "peak_memory_bytes": 209600512
   },
-  "settle_seconds": 5.155925989151001,
-  "disk_bytes": 11522048,
-  "memory_after_load_bytes": 225391616,
+  "settle_seconds": 5.175986051559448,
+  "disk_bytes": 11395072,
+  "memory_after_load_bytes": 128746496,
   "check": {
     "checked": {
       "avg": 20,
@@ -47,62 +47,62 @@
       "command": "query",
       "kind": "raw",
       "ms": {
-        "max": 4.042,
-        "p50": 0.399,
-        "p90": 0.576,
-        "p99": 1.129
+        "max": 3.259,
+        "p50": 0.571,
+        "p90": 0.801,
+        "p99": 1.261
       },
       "queries": 1000,
-      "queries_per_second": 2246.638449247206,
-      "seconds": 0.445109448,
+      "queries_per_second": 1652.9141892044986,
+      "seconds": 0.604992084,
       "target": "victoriametrics",
-      "server_cpu_ms_per_query": 0.3523809523809525
+      "server_cpu_ms_per_query": 0.47619047619047616
     },
     {
       "clients": 8,
       "command": "query",
       "kind": "raw",
       "ms": {
-        "max": 17.361,
-        "p50": 0.733,
-        "p90": 1.853,
-        "p99": 5.15
+        "max": 10.653,
+        "p50": 0.754,
+        "p90": 1.821,
+        "p99": 4.766
       },
       "queries": 2000,
-      "queries_per_second": 7706.453718032928,
-      "seconds": 0.259522742,
+      "queries_per_second": 7844.631395695127,
+      "seconds": 0.254951431,
       "target": "victoriametrics",
-      "server_cpu_ms_per_query": 0.2097560975609759
+      "server_cpu_ms_per_query": 0.20487804878048818
     },
     {
       "clients": 1,
       "command": "query",
       "kind": "avg",
       "ms": {
-        "max": 1.106,
-        "p50": 0.364,
-        "p90": 0.48,
-        "p99": 0.781
+        "max": 2.917,
+        "p50": 0.581,
+        "p90": 0.734,
+        "p99": 1.634
       },
       "queries": 300,
-      "queries_per_second": 2575.7570501990667,
-      "seconds": 0.116470612,
+      "queries_per_second": 1661.8644232058296,
+      "seconds": 0.180520141,
       "target": "victoriametrics",
-      "server_cpu_ms_per_query": 0.3124999999999989
+      "server_cpu_ms_per_query": 0.49999999999999484
     },
     {
       "clients": 8,
       "command": "query",
       "kind": "avg",
       "ms": {
-        "max": 7.208,
-        "p50": 0.875,
-        "p90": 1.979,
-        "p99": 6.155
+        "max": 7.124,
+        "p50": 0.891,
+        "p90": 1.686,
+        "p99": 4.588
       },
       "queries": 600,
-      "queries_per_second": 7136.682977515963,
-      "seconds": 0.084072671,
+      "queries_per_second": 7823.176904782224,
+      "seconds": 0.076695185,
       "target": "victoriametrics",
       "server_cpu_ms_per_query": 0.2419354838709683
     },
@@ -111,33 +111,33 @@
       "command": "query",
       "kind": "region",
       "ms": {
-        "max": 16.641,
-        "p50": 10.127,
-        "p90": 12.757,
-        "p99": 16.313
+        "max": 19.88,
+        "p50": 9.796,
+        "p90": 14.49,
+        "p99": 18.019
       },
       "queries": 100,
-      "queries_per_second": 94.13732339851074,
-      "seconds": 1.062277919,
+      "queries_per_second": 93.45496367264445,
+      "seconds": 1.070034122,
       "target": "victoriametrics",
-      "server_cpu_ms_per_query": 14.636363636363631
+      "server_cpu_ms_per_query": 13.545454545454547
     },
     {
       "clients": 8,
       "command": "query",
       "kind": "region",
       "ms": {
-        "max": 112.801,
-        "p50": 58.964,
-        "p90": 84.051,
-        "p99": 102.506
+        "max": 104.924,
+        "p50": 49.731,
+        "p90": 65.965,
+        "p99": 90.255
       },
       "queries": 200,
-      "queries_per_second": 132.77734863364165,
-      "seconds": 1.506281019,
+      "queries_per_second": 159.84200053017835,
+      "seconds": 1.251235591,
       "target": "victoriametrics",
-      "server_cpu_ms_per_query": 14.76190476190476
+      "server_cpu_ms_per_query": 12.428571428571427
     }
   ],
-  "memory_after_queries_bytes": 80974848
+  "memory_after_queries_bytes": 92959744
 }

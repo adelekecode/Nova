@@ -11,27 +11,27 @@
   "load": {
     "batch": 1000,
     "bytes": 437232297,
-    "client_cpu_seconds": 1.592772,
+    "client_cpu_seconds": 2.095142,
     "clients": 8,
     "command": "load",
     "points": 8640000,
-    "points_per_second": 506779.97766287357,
+    "points_per_second": 464550.0344163264,
     "request_ms": {
-      "max": 241.684,
-      "p50": 13.622,
-      "p90": 25.717,
-      "p99": 47.217
+      "max": 273.409,
+      "p50": 14.71,
+      "p90": 28.415,
+      "p99": 53.574
     },
     "requests": 8640,
-    "seconds": 17.048818779,
+    "seconds": 18.598642471,
     "target": "questdb",
-    "server_cpu_seconds": 34.44,
-    "server_cpu_us_per_point": 3.986111111111111,
-    "peak_memory_bytes": 834192384
+    "server_cpu_seconds": 38.61,
+    "server_cpu_us_per_point": 4.46875,
+    "peak_memory_bytes": 835287040
   },
-  "settle_seconds": 0.006707191467285156,
-  "disk_bytes": 1229717504,
-  "memory_after_load_bytes": 832858112,
+  "settle_seconds": 0.008792877197265625,
+  "disk_bytes": 1287380992,
+  "memory_after_load_bytes": 835551232,
   "check": {
     "checked": {
       "avg": 20,
