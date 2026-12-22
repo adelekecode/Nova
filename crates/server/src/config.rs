@@ -390,7 +390,8 @@ fn settings() -> Vec<Setting> {
             "primary_user",
             "The user as which a replica logs in to its primary. It needs the right replicate",
             |config| &mut config.replication.primary_user,
-        ),
+        )
+        .text(USER_NAME),
         setting(
             "primary_password_file",
             "A file with the password with which a replica logs in to its primary",
@@ -454,7 +455,8 @@ fn settings() -> Vec<Setting> {
             "voters_user",
             "The user as which a voter logs in to the others. It needs the right replicate",
             |config| &mut config.replication.failover.user,
-        ),
+        )
+        .text(USER_NAME),
         setting(
             "voters_password_file",
             "A file with the password with which a voter logs in to the others",
@@ -502,6 +504,9 @@ const OTHER_VARIABLES: [&str; 8] = [
 /// `nova-cli` uses `NOVA_PORT` itself.
 const OTHER_PREFIXES: [&str; 4] = ["NOVA_PORT", "NOVA_SERVICE_", "NOVA_BUILD_", "NOVA_TEST_"];
 
+/// What a setting that names a user can be.
+const USER_NAME: &str = "a user name, such as replica";
+
 /// One thing that can be set.
 struct Setting {
     name: &'static str,
@@ -517,6 +522,8 @@ struct Setting {
     is_global: bool,
     /// Whether a file can have a list of texts, which stands for them separated by commas.
     is_list: bool,
+    /// What the text can be, where it isn't what its kind says, such as a name rather than an address.
+    text: Option<&'static str>,
 }
 
 /// Declares a setting that sets this field.
@@ -534,6 +541,7 @@ fn setting<T: Value>(
         is_size: false,
         is_global: false,
         is_list: false,
+        text: None,
     }
 }
 
@@ -559,6 +567,12 @@ impl Setting {
         self
     }
 
+    /// Says what the text can be, in place of what its kind says.
+    const fn text(mut self, values: &'static str) -> Self {
+        self.text = Some(values);
+        self
+    }
+
     const fn also_after_subcommands(mut self) -> Self {
         self.is_global = true;
         self
@@ -576,7 +590,7 @@ impl Setting {
     fn values(&self) -> String {
         let number = match (self.field.kind(), self.least) {
             (Kind::Switch, _) => return "true or false".to_owned(),
-            (Kind::Text(values), _) => return values.to_owned(),
+            (Kind::Text(values), _) => return self.text.unwrap_or(values).to_owned(),
             (Kind::Number, 0) => "a whole number".to_owned(),
             (Kind::Number, least) => format!("a whole number of at least {least}"),
         };

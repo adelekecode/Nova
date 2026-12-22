@@ -13,8 +13,9 @@ services:
     environment:
       NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
     ports:
-      # Connections aren't encrypted yet. Without 127.0.0.1, others on the network could read the password and
-      # the data, and Docker opens the port even if a firewall such as ufw blocks it.
+      # Connections to this port aren't encrypted. Without 127.0.0.1, others on the network could read the password
+      # and the data, and Docker opens the port even if a firewall such as ufw blocks it. For others, give Nova an
+      # encrypted address: docs/OPERATIONS.md#on-a-network-that-you-dont-control
       - "127.0.0.1:7422:7422"
     volumes:
       - data:/data
