@@ -223,10 +223,12 @@ fn writes_wait_for_a_slow_disk_instead_of_breaking_the_promise() {
         engine.status().unsynced_for >= LIMIT
     });
     let before = foreground_syncs.load(SeqCst);
+    let last_written = Instant::now();
     write(&engine, 2).unwrap();
     assert_eq!(foreground_syncs.load(SeqCst), before + 1);
-    // Only the last write is left.
-    assert!(engine.status().unsynced_for < LIMIT);
+    // Only the last write is left. The earlier ones are older than it, however slow the machine is.
+    let unsynced_for = engine.status().unsynced_for;
+    assert!(unsynced_for <= last_written.elapsed());
     drop(release);
     drop(engine);
 }
