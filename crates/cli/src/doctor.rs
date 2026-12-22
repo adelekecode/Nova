@@ -7,8 +7,12 @@ use crate::{
     output::{Format, OutputMode, colorize, format_response, printable},
 };
 
+/// How a witness answers `INFO`.
+const WITNESS: &str = "ERR WITNESS ";
+
 /// Returns whether a server answers, which the health check of the container relies on. It also does if it
-/// needs a password that isn't known here, but not if the known one is wrong.
+/// needs a password that isn't known here, but not if the known one is wrong. A witness, which only votes for
+/// automatic failover, is healthy if it answers as one.
 pub async fn run_doctor(access: Access, output: OutputMode) -> bool {
     let address = access.address.clone();
     println!("Nova CLI doctor");
@@ -101,6 +105,12 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
                 }
             }
         }
+        // A witness has no data, so it refuses everything but PING, logging in, and what voting needs.
+        Ok(response) if response.starts_with(WITNESS) => {
+            let detail =
+                "this server is a witness: it only votes for automatic failover, and has no data";
+            print_line(output, Status::Ok, "role", detail);
+        }
         info => {
             healthy = false;
             print_failure(output, "INFO", info);
@@ -141,4 +151,34 @@ fn print_line(output: OutputMode, status: Status, label: &str, detail: &str) {
         Status::Fail => colorize(output.color, "31", "[fail]"),
     };
     println!("{status} {label:<12} {detail}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Format, OutputMode, run_doctor_on_connection};
+    use crate::connection::tests::{Answers, client_of, received};
+
+    const OUTPUT: OutputMode = OutputMode {
+        format: Format::Table,
+        color: false,
+        terminal: false,
+        notes: false,
+    };
+
+    #[tokio::test]
+    async fn a_witness_is_healthy() {
+        const ANSWERS: Answers = &[
+            "PONG\n",
+            "ERR WITNESS this server is a witness: it only votes for automatic failover, and has no data\n",
+        ];
+        let (mut client, commands) = client_of(&[ANSWERS]).await;
+        assert!(run_doctor_on_connection(&mut client, OUTPUT).await);
+        assert_eq!(received(commands), ["PING", "INFO"]);
+    }
+
+    #[tokio::test]
+    async fn another_refusal_of_info_is_not() {
+        let (mut client, _) = client_of(&[&["PONG\n", "ERR NOPERM this user can't read\n"]]).await;
+        assert!(!run_doctor_on_connection(&mut client, OUTPUT).await);
+    }
 }
