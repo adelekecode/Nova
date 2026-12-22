@@ -469,6 +469,16 @@ witness, the voters take a replica for the primary when the old one is gone for 
   server that restarts while it hands over takes over by itself only in the term right after the last one it has data
   of, in which nobody else can have confirmed a write. If another voter stood in that term, it waits: `REPLICA` names
   that voter as `failover_waits_for`, and `/status` says why.
+- A replica doesn't take over by itself if its data may be older than `max_failover_lag_ms`: it was further behind at
+  its last contact with the primary, or another voter heard from the primary for longer after that contact, so the
+  replica lacks what the primary confirmed meanwhile. A voter that has heard from no primary since it started can't
+  tell, and votes as before. `REPLICA` lists the voters that refused the replica in its last election, with the code of
+  each reason, such as `failover_refused=OLD_DATA@10.0.0.7:7422`, and `/status` shows the same as `failover_refused`.
+  The codes are `OLD_TERM`, `VOTED_ELSEWHERE`, `LEASE_HELD`, `SHORTER_HISTORY`, `BETTER_REPLICA`, and `OLD_DATA`. The
+  replica judges itself too, and lists its own address with `OLD_DATA` if it knows that the primary went on. When
+  `REPLICA PROMOTE` fails because voters refused, the answer names them; with `OLD_DATA`, `REPLICA PROMOTE FORCE`
+  takes over without the changes that the replica lacks. They stay in the old primary's log, which helps only if its
+  disk survived.
 - `REPLICA PROMOTE FORCE` asks the voters too, without the primary and without the limit of `max_failover_lag_ms`; they
   still wait until the old primary's lease is over, and so does the replica itself: **`FORCE` doesn't override a
   lease**. While the old primary still reaches the replica, its lease may rest on the replica, so the replica can't win,

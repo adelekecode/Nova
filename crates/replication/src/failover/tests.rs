@@ -6,6 +6,16 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::Position;
 
+/// A replica that just heard from its primary, without a limit on the age of its data: the simulation leaves that to
+/// tests of its own.
+const fn in_contact() -> Age {
+    Age::Known(DataAge {
+        lag_ms: 0,
+        since_contact_ms: 0,
+        limit_ms: u64::MAX,
+    })
+}
+
 /// Random numbers that the seed decides, so that a failure can be repeated.
 struct Random(u64);
 
@@ -199,6 +209,7 @@ impl Sim {
         );
         node.mistake = mistake;
         node.set_history(slot.history, slot.may_stand);
+        node.set_age(in_contact(), clock);
         node.set_handed_over(slot.role == Stored::HandedOver);
         slot.node = Some(node);
         slot.restarts += 1;
@@ -314,6 +325,13 @@ impl Sim {
         {
             slot.history = beat.history;
             node.set_history(slot.history, slot.may_stand);
+        }
+        if let VoterMessage::Beat(beat) = &delivery.message
+            && beat.primary
+            && !slot.setup.witness
+            && !node.is_primary()
+        {
+            node.set_age(in_contact(), clock);
         }
         let out = node.receive(delivery.from, &delivery.envelope, delivery.message, clock);
         self.carry_out(to, out)
@@ -1259,6 +1277,7 @@ fn a_vote_is_stored_before_it_leaves_and_holds_after_a_restart() {
                 term: 1,
                 position: Position::new(3),
             },
+            age: Age::Forced,
         })
     };
     // Right after its start, it waits for any lease to be over.
@@ -1454,6 +1473,7 @@ fn a_voter_reports_only_an_answer_that_changed() {
                 term: 1,
                 position: Position::new(3),
             },
+            age: Age::Forced,
         })
     };
     let mut reported = |message, now| {
@@ -1533,5 +1553,180 @@ fn replicas_with_the_same_history_stand_one_after_the_other() {
     assert!(
         slow.is_empty(),
         "split or slow takeovers (seed, ms, term increase): {slow:?}"
+    );
+}
+
+/// A voter that heard from the primary after a candidate last did refuses it if the candidate may lack more of the
+/// primary's changes than its limit: its lag at its last contact, and the time that the primary went on after. A voter
+/// that heard from no primary since it started can't tell, and says yes, and so does every voter to `FORCE`.
+#[test]
+fn a_voter_refuses_a_candidate_whose_data_is_too_old() {
+    let sim = Sim::new(3, THREE);
+    let setup = sim.slots[2].setup.clone();
+    let votes = Votes::new(setup.stream, setup.checksum, 1);
+    let envelope = |sender: u8, term| Envelope {
+        stream: setup.stream,
+        voters: setup.checksum,
+        term,
+        sender: ServerId::from_bytes([sender; 16]),
+    };
+    let ask = |term, age| {
+        VoterMessage::Ask(Ask {
+            pre: true,
+            term,
+            term_id: TermId::from_bytes([4; 16]),
+            history: History {
+                term: 1,
+                position: Position::new(3),
+            },
+            age,
+        })
+    };
+    let age = |lag_ms, since_contact_ms| {
+        Age::Known(DataAge {
+            lag_ms,
+            since_contact_ms,
+            limit_ms: 10_000,
+        })
+    };
+    let answer = |out: Vec<Output>| {
+        out.iter()
+            .find_map(|output| match output {
+                Output::Send {
+                    to: 1,
+                    message: VoterMessage::Voted { reason, .. },
+                    ..
+                } => Some(*reason),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let beat = VoterMessage::Beat(Beat {
+        primary: true,
+        history: History {
+            term: 1,
+            position: Position::new(9),
+        },
+        round: 1,
+        may_stand: false,
+    });
+
+    // Just started: it can't tell, whatever the candidate sends.
+    let mut witness = Node::new(setup.clone(), votes, false, History::default(), 1, 0);
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, age(0, 60_000)), 6_000)),
+        Reason::Yes
+    );
+
+    // The primary's last round arrived at 1 000, and its lease is over at 6 000 by this voter's clock.
+    let mut witness = Node::new(setup.clone(), votes, false, History::default(), 1, 0);
+    witness.receive(0, &envelope(1, 1), beat, 1_000);
+    let at = 6_500;
+    // The candidate last heard from the primary 9.5 s before the voter did: it lacks those changes, and its lag of
+    // 0.6 s.
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, age(600, 15_000)), at)),
+        Reason::OldData
+    );
+    // 9 s and its lag of 1 s are within the limit, just.
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, age(1_000, 14_500)), at)),
+        Reason::Yes
+    );
+    // Heard from the primary after the voter did: only its lag counts.
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, age(9_000, 1_000)), at)),
+        Reason::Yes
+    );
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, age(11_000, 1_000)), at)),
+        Reason::OldData
+    );
+    // FORCE, and a server that hands over, which has all that it confirmed as the primary.
+    for age in [Age::Forced, Age::NotReplica] {
+        assert_eq!(
+            answer(witness.receive(1, &envelope(2, 1), ask(2, age), at)),
+            Reason::Yes
+        );
+    }
+    // A replica that doesn't know its age doesn't pass as either.
+    assert_eq!(
+        answer(witness.receive(1, &envelope(2, 1), ask(2, Age::Unknown), at)),
+        Reason::OldData
+    );
+}
+
+/// A candidate sends the age of its data, but none for `REPLICA PROMOTE FORCE`, and judges its own as the others do:
+/// it may know, by its own voter link, that the primary went on after its last contact, though a voter that just
+/// restarted can't tell. It then doesn't vote for itself, and says so in its refusals.
+#[test]
+fn a_candidate_sends_and_judges_the_age_of_its_data() {
+    let sim = Sim::new(3, THREE);
+    let setup = sim.slots[1].setup.clone();
+    let history = sim.slots[1].history;
+    let beat = VoterMessage::Beat(Beat {
+        primary: true,
+        history,
+        round: 1,
+        may_stand: false,
+    });
+    let from_primary = Envelope {
+        stream: setup.stream,
+        voters: setup.checksum,
+        term: 1,
+        sender: ServerId::from_bytes([1; 16]),
+    };
+    let known = |since_contact_ms| {
+        Age::Known(DataAge {
+            lag_ms: 20,
+            since_contact_ms,
+            limit_ms: 10_000,
+        })
+    };
+    // The primary's last round arrives at 4 000, the server says the age at 5 000, and the replica stands at 9 500,
+    // once the lease is over.
+    let stand = |age: Age, heard: bool, force: bool| {
+        let votes = Votes::new(setup.stream, setup.checksum, 1);
+        let mut node = Node::new(setup.clone(), votes, false, history, 1, 0);
+        node.set_history(history, true);
+        if heard {
+            node.receive(0, &from_primary, beat.clone(), 4_000);
+        }
+        node.set_age(age, 5_000);
+        let out = node.stand_now(9_500, force);
+        let asked: Vec<_> = out
+            .iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    message: VoterMessage::Ask(ask),
+                    ..
+                } => Some(ask.age),
+                _ => None,
+            })
+            .collect();
+        (asked, node.refusals().collect::<Vec<_>>())
+    };
+    let old = Some((1, Reason::OldData));
+    // 4.8 s since its last contact, 5.5 s since its voter heard the primary: only its lag counts.
+    assert_eq!(
+        stand(known(300), true, false),
+        (vec![known(4_800); 2], vec![])
+    );
+    // 24.5 s since its last contact: the primary went on for 19 s after it.
+    let (asked, refused) = stand(known(20_000), true, false);
+    assert_eq!(
+        (asked, refused.first().copied()),
+        (vec![known(24_500); 2], old)
+    );
+    // The same, without a voter link to the primary since the start: it can't tell.
+    assert_eq!(stand(known(20_000), false, false).1, []);
+    assert_eq!(stand(Age::Unknown, true, false).1.first().copied(), old);
+    assert_eq!(
+        stand(Age::NotReplica, true, false),
+        (vec![Age::NotReplica; 2], vec![])
+    );
+    assert_eq!(
+        stand(known(20_000), true, true),
+        (vec![Age::Forced; 2], vec![])
     );
 }

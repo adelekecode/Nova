@@ -77,6 +77,25 @@ async fn follow_while_replica(
 ) {
     let mut pause = FIRST_PAUSE;
     loop {
+        #[cfg(test)]
+        if hub.cut_from_primary.load(Ordering::Relaxed) {
+            tokio::select! {
+                () = sleep(Duration::from_millis(100)) => {}
+                Some(promotion) = promotions.recv() => {
+                    // As when the primary doesn't answer.
+                    if promotion.force {
+                        promote_now(hub, promotion).await;
+                        if hub.role() != Role::Replica {
+                            return;
+                        }
+                    } else {
+                        promotion.into_answer().send(Err(hub.unreachable()));
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
+            continue;
+        }
         let Some(options) = hub.follow_options() else {
             return;
         };
@@ -302,6 +321,10 @@ async fn follow_once(
     let mut check = interval(HANDOVER_CHECK);
     let next: anyhow::Result<Next> = async {
         loop {
+            #[cfg(test)]
+            if hub.cut_from_primary.load(Ordering::Relaxed) {
+                bail!("tests cut the link to the primary");
+            }
             if let Some(Handover {
                 last: Some(last), ..
             }) = &handover

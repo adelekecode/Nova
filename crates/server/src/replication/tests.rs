@@ -2431,3 +2431,265 @@ async fn assert_replaced_names_no_primary(address: SocketAddr) {
         "{info:?}"
     );
 }
+
+/// Starts three voters with failover on, a lease of 1 s, and a limit of `max_lag_ms` on the age of a replica's data.
+/// The primary has a write, and the replica at place 1 has it too.
+async fn start_voters_with_limit(with_witness: bool, max_lag_ms: u64) -> Voters {
+    let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
+    let addresses = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    let directories = [data_directory(), data_directory(), data_directory()];
+    let mut index = 0;
+    let servers = listeners.map(|listener| {
+        let mut settings =
+            voters_settings(super::FailoverMode::On, with_witness, &addresses, index);
+        settings.failover.max_lag_ms = max_lag_ms;
+        let directory = directories[index].path();
+        index += 1;
+        Server::start_on(listener, directory, &settings, EngineOptions::default())
+    });
+    wait_for_write(servers[0].address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        servers[1].timestamps("cpu") == [1] && servers[1].hub.as_ref().unwrap().fit() == Fit::Fits
+    })
+    .await;
+    Voters {
+        servers,
+        addresses,
+        directories,
+    }
+}
+
+/// Makes each of the voters `servers` ignore the messages of the voters at `places`, as a cut network, or listen to
+/// everyone again with no places.
+fn deafen(servers: &[&Server], places: &[usize]) {
+    for server in servers {
+        let voting = server.hub.as_ref().unwrap().voting.as_ref().unwrap();
+        *voting.deaf_to.lock().unwrap() = places.to_vec();
+    }
+}
+
+/// Cuts the replica at place 1 off from the primary on both links, while the primary goes on with the third voter, for
+/// 4 s. Returns the writes that the replica has, and the last one that the primary confirmed.
+async fn cut_off_replica(voters: &Voters) -> (Vec<i64>, i64) {
+    let [primary, replica, _] = &voters.servers;
+    replica
+        .hub
+        .as_ref()
+        .unwrap()
+        .cut_from_primary
+        .store(true, Ordering::Relaxed);
+    deafen(&[replica], &[0]);
+    deafen(&[primary], &[1]);
+    // The connection ends at the next message from the primary, which says how far it is every second.
+    sleep(Duration::from_millis(1_500)).await;
+    let had = replica.timestamps("cpu");
+    let cut = Instant::now();
+    let mut timestamp = 2;
+    while cut.elapsed() < Duration::from_secs(4) {
+        write(primary.address, "cpu", timestamp..=timestamp).await;
+        timestamp += 1;
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(replica.timestamps("cpu"), had);
+    (had, timestamp - 1)
+}
+
+/// A replica cut off from the primary on both links doesn't take over by itself once the primary is gone, if the
+/// primary went on with the witness for longer than `max_failover_lag_ms` meanwhile: the witness heard from the
+/// primary so long after the replica last did that the replica lacks too many of the writes that it confirmed. The
+/// replica says why in `REPLICA` and `/status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_cut_off_long_ago_doesnt_take_over_by_itself() {
+    let voters = start_voters_with_limit(true, 1_000).await;
+    let (had, last) = cut_off_replica(&voters).await;
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+        ..
+    } = voters;
+    primary.stop().await;
+    let stopped = Instant::now();
+    let refused = format!("failover_refused=OLD_DATA@{}", addresses[2]);
+    let mut answer = String::new();
+    while stopped.elapsed() < Duration::from_secs(8) && !answer.contains(&refused) {
+        sleep(Duration::from_millis(100)).await;
+        answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    }
+    assert!(answer.contains(&refused), "{answer}");
+    assert_eq!(
+        failover_of(&replica).refused,
+        [(addresses[2].to_string(), "OLD_DATA")]
+    );
+    // Without FORCE, a replica that can't reach its primary isn't promoted, and the answer says to use FORCE.
+    let answer = ask(replica.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(
+        answer.starts_with("ERR ") && answer.contains("REPLICA PROMOTE FORCE"),
+        "{answer}"
+    );
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        replica.hub.as_ref().unwrap().role(),
+        Role::Replica,
+        "the replica took over without the writes {} to {last} that the primary confirmed after it was cut off",
+        had.len() + 1,
+    );
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// A replica that has every write takes over once the witness is back, though the witness was cut off from everyone
+/// for longer than `max_failover_lag_ms`, from the moment that the primary stopped: the witness heard nothing from the
+/// primary after the replica did. With the default limit of 10 s, this is the witness gone for 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_up_to_date_replica_takes_over_once_the_witness_is_back() {
+    let Voters {
+        servers: [primary, replica, witness],
+        directories: _directories,
+        ..
+    } = start_voters_with_limit(true, 1_000).await;
+    deafen(&[&witness], &[0, 1]);
+    deafen(&[&primary, &replica], &[2]);
+    primary.stop().await;
+    sleep(Duration::from_secs(5)).await;
+    deafen(&[&replica, &witness], &[]);
+    let back = Instant::now();
+    wait_until("the replica takes over", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    eprintln!(
+        "the replica took over {:?} after the witness was back",
+        back.elapsed()
+    );
+    assert_eq!(replica.timestamps("cpu"), [1]);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// A voter that has just restarted heard from no primary since, so it can't tell how old a replica's data is, and
+/// says yes: the replica that was cut off takes over, without the writes that the primary confirmed meanwhile, as
+/// before this check. A voter that heard from the primary after its restart judges again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_just_restarted_cant_judge_the_age_of_the_data() {
+    let voters = start_voters_with_limit(true, 1_000).await;
+    let (had, _) = cut_off_replica(&voters).await;
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = voters;
+    // The primary is gone first, so that the witness hears nothing from it after its restart.
+    primary.stop().await;
+    witness.stop().await;
+    let settings = voters_settings(super::FailoverMode::On, true, &addresses, 2);
+    let witness = Server::start_on(
+        bind_again(addresses[2]).await,
+        directories[2].path(),
+        &settings,
+        EngineOptions::default(),
+    );
+    wait_until("the replica takes over", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), had);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// With three servers with data, the replica that the primary went on with takes over, not the one cut off long
+/// before, and no confirmed write is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_three_data_servers_the_replica_that_has_the_writes_takes_over() {
+    let voters = start_voters_with_limit(false, 1_000).await;
+    let (_, last) = cut_off_replica(&voters).await;
+    let Voters {
+        servers: [primary, stale, replica],
+        directories: _directories,
+        ..
+    } = voters;
+    wait_until("the other replica has every write", || {
+        replica.timestamps("cpu").len() == usize::try_from(last).unwrap()
+    })
+    .await;
+    primary.stop().await;
+    wait_until("the other replica takes over", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    assert_eq!(stale.hub.as_ref().unwrap().role(), Role::Replica);
+    let expected: Vec<i64> = (1..=last).collect();
+    assert_eq!(replica.timestamps("cpu"), expected);
+    stale.stop().await;
+    replica.stop().await;
+}
+
+/// A server that was a replica, was promoted, and later hands over, goes on by itself when the new replica leaves:
+/// what it heard as a replica, long before, says nothing about what it has now, so the voters don't judge it by that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_replica_that_hands_over_goes_on_when_the_other_leaves() {
+    let Voters {
+        servers: [old, promoted, witness],
+        addresses,
+        directories: _directories,
+    } = start_voters_with_limit(true, 1_000).await;
+    let answer = ask(promoted.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(answer.starts_with("OK"), "{answer}");
+    wait_until("the old primary steps aside", || {
+        old.hub.as_ref().unwrap().role() == Role::Replaced
+    })
+    .await;
+    let rejoin = format!("REPLICA OF {}", addresses[1]);
+    assert_eq!(ask(old.address, &[&rejoin]).await, ["OK"]);
+    write(promoted.address, "cpu", 2..=3).await;
+    wait_until("the old primary follows", || {
+        old.timestamps("cpu") == [1, 2, 3] && old.hub.as_ref().unwrap().fit() == Fit::Fits
+    })
+    .await;
+    // Longer than the limit, and the time that a replica may wait for its primary, after its last contact as a replica.
+    sleep(Duration::from_secs(3)).await;
+    hang(&old).await;
+    let promoting = ask_to_promote(&old).await;
+    let hub = Arc::clone(promoted.hub.as_ref().unwrap());
+    wait_until("it gives up its lease", || {
+        hub.role() == Role::HandingOver && hub.lease_refusal().is_some()
+    })
+    .await;
+    drop(promoting);
+    old.stop().await;
+    let went_on = wait_for_write(promoted.address, "cpu", 4).await;
+    assert!(went_on < Duration::from_secs(10), "{went_on:?}");
+    assert_eq!(hub.role(), Role::Primary);
+    drop(hub);
+    promoted.stop().await;
+    witness.stop().await;
+}
+
+/// With the smallest limit, a replica that has every change still takes over from an idle primary, whenever within a
+/// second the primary stops: it hears where the primary is once a second, and the voters more often.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_up_to_date_replica_takes_over_with_the_smallest_limit() {
+    for offset in [0, 250, 500, 750] {
+        let Voters {
+            servers: [primary, replica, witness],
+            directories: _directories,
+            ..
+        } = start_voters_with_limit(true, 1).await;
+        sleep(Duration::from_millis(1_000 + offset)).await;
+        primary.stop().await;
+        let started = Instant::now();
+        while replica.hub.as_ref().unwrap().role() != Role::Primary {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "offset {offset} ms: {:?}",
+                failover_of(&replica).refused
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        replica.stop().await;
+        witness.stop().await;
+    }
+}

@@ -11,7 +11,7 @@ mod votes;
 use std::collections::VecDeque;
 
 pub use messages::{
-    Ask, Beat, Envelope, History, Reason, VoterMessage, decode_voter, encode_voter,
+    Age, Ask, Beat, DataAge, Envelope, History, Reason, VoterMessage, decode_voter, encode_voter,
 };
 pub use votes::{VOTES_FILE_NAME, VotersChecksum, Votes};
 
@@ -215,6 +215,16 @@ pub struct Node {
     answered: Option<(usize, u64, u64)>,
     /// When it last heard from a primary of its newest term.
     primary_seen_at: Millis,
+    /// When a `BEAT` of a primary last arrived, or it sent one, as the primary. `None` until then: after a start, it
+    /// can't tell how old a candidate's data is.
+    heard_primary_at: Option<Millis>,
+    /// How old this server's data may be, as the server last said, and when it said so.
+    age: (Age, Millis),
+    /// Why each voter refused it in its last candidacy, if it did, until it wins or follows a primary.
+    refused: Vec<Option<Reason>>,
+    /// Until when it asks for votes without the limit of the age of its data, since `REPLICA PROMOTE FORCE` asked it to
+    /// stand.
+    forced_until: Millis,
     primary: Option<usize>,
     /// When it asks for votes, once it decided to.
     election_at: Option<Millis>,
@@ -277,6 +287,10 @@ impl Node {
             handed_over: None,
             answered: None,
             primary_seen_at: now,
+            heard_primary_at: None,
+            refused: vec![None; count],
+            age: (Age::Unknown, now),
+            forced_until: 0,
             primary: None,
             election_at: None,
             next_beat: now,
@@ -321,6 +335,14 @@ impl Node {
             && now < self.primary_seen_at + timing.lease_ms + timing.extra_ms
     }
 
+    /// Returns the voters that refused it in its last candidacy, and why, until it wins or follows a primary.
+    pub fn refusals(&self) -> impl Iterator<Item = (usize, Reason)> + '_ {
+        self.refused
+            .iter()
+            .enumerate()
+            .filter_map(|(voter, reason)| reason.map(|reason| (voter, reason)))
+    }
+
     /// Returns the voter that it takes for the primary of its newest term.
     #[must_use]
     pub const fn primary(&self) -> Option<usize> {
@@ -336,6 +358,39 @@ impl Node {
         }
         self.history = history;
         self.may_stand = may_stand;
+    }
+
+    /// Notes how old this server's data may be, at the time `now`, for the voters to judge when it asks for votes.
+    pub const fn set_age(&mut self, age: Age, now: Millis) {
+        self.age = (age, now);
+    }
+
+    /// The age of its data, to send with a request for votes, as of `now`.
+    fn age_now(&self, now: Millis) -> Age {
+        if now < self.forced_until {
+            return Age::Forced;
+        }
+        match self.age {
+            (Age::Known(age), at) => Age::Known(DataAge {
+                since_contact_ms: age.since_contact_ms.saturating_add(now.saturating_sub(at)),
+                ..age
+            }),
+            (age, _) => age,
+        }
+    }
+
+    /// Whether a candidate's data is older than its limit, by what this voter heard from the primary: its lag at its
+    /// last contact with the primary, and the time that the primary went on after that. A voter that heard from no
+    /// primary since it started can't tell.
+    fn too_old(&self, age: Age, now: Millis) -> bool {
+        let Some(heard) = self.heard_primary_at else {
+            return false;
+        };
+        match age {
+            Age::Forced | Age::NotReplica => false,
+            Age::Unknown => true,
+            Age::Known(age) => age.age_ms(now.saturating_sub(heard)) > age.limit_ms,
+        }
     }
 
     /// Notes whether the server hands over, or handed over, its writes to a replica, and isn't the primary. It then
@@ -511,6 +566,7 @@ impl Node {
         if !self.setup.witness && (self.may_stand_now() || force) {
             let timing = self.setup.timing;
             self.asked_until = now.max(self.no_vote_until) + timing.lease_ms + timing.extra_ms;
+            self.forced_until = if force { self.asked_until } else { 0 };
             if matches!(self.role, Role::Follower) {
                 self.election_at = None;
                 #[cfg(test)]
@@ -606,6 +662,7 @@ impl Node {
                 }
                 // While it sends rounds, it is alive, and votes for nobody else.
                 self.no_vote_until = now + timing.lease_ms + timing.extra_ms;
+                self.heard_primary_at = Some(now);
                 Beat {
                     primary: true,
                     history: self.history,
@@ -637,6 +694,9 @@ impl Node {
             out.push(Output::Store(self.votes));
             self.note_next_term_by(term, self.setup.me);
         }
+        if pre {
+            self.refused = vec![None; self.setup.voters];
+        }
         let mut yes = vec![false; self.setup.voters];
         yes[self.setup.me] = true;
         self.role = Role::Candidate(Candidacy {
@@ -653,7 +713,16 @@ impl Node {
             term,
             term_id,
             history: self.history,
+            age: self.age_now(now),
         };
+        // It judges the age of its own data as the others do: it may know that the primary went on, though another
+        // voter, which just restarted, can't tell.
+        if self.too_old(ask.age, now)
+            && let Role::Candidate(candidacy) = &mut self.role
+        {
+            candidacy.yes[self.setup.me] = false;
+            self.refused[self.setup.me] = Some(Reason::OldData);
+        }
         self.broadcast(out, &VoterMessage::Ask(ask));
         self.count_votes(out, now);
     }
@@ -678,6 +747,7 @@ impl Node {
             confirmed: vec![None; self.setup.voters],
         });
         self.primary = Some(self.setup.me);
+        self.refused.fill(None);
         self.history.term = term;
         out.push(Output::Promote { term, term_id });
         let address = self.setup.address.clone();
@@ -746,6 +816,7 @@ impl Node {
                     && candidacy.pre == pre
                     && candidacy.term == term
                 {
+                    self.refused[from] = (reason != Reason::Yes).then_some(reason);
                     match reason {
                         Reason::Yes => {
                             candidacy.yes[from] = true;
@@ -847,6 +918,8 @@ impl Node {
         }
         self.primary = Some(from);
         self.primary_seen_at = now;
+        self.heard_primary_at = Some(now);
+        self.refused.fill(None);
         self.election_at = None;
         self.role = Role::Follower;
         self.answered = Some(match self.answered {
@@ -949,6 +1022,7 @@ impl Node {
     /// though the lease often ends a few milliseconds after the voter refused, and lose the time when another candidate,
     /// such as a replica with less data that it would refuse, stood meanwhile.
     fn ask_again(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let age = self.age_now(now);
         let Role::Candidate(candidacy) = &mut self.role else {
             return;
         };
@@ -962,6 +1036,7 @@ impl Node {
             term: candidacy.term,
             term_id: candidacy.term_id,
             history: self.history,
+            age,
         };
         for (to, _) in voters.iter().enumerate().filter(|&(_, &held)| held) {
             self.send(out, to, VoterMessage::Ask(ask));
@@ -1004,6 +1079,9 @@ impl Node {
         });
         if better {
             return Reason::BetterReplica;
+        }
+        if self.too_old(ask.age, now) {
+            return Reason::OldData;
         }
         Reason::Yes
     }
