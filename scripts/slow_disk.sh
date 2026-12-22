@@ -7,8 +7,11 @@
 
 set -euo pipefail
 
+output=
 fail() {
     echo "error: $*" >&2
+    # Once there are results, they say why there are no more.
+    [[ -z $output ]] || echo "error: $*" >>"$output/README.txt"
     exit 1
 }
 
@@ -101,8 +104,15 @@ time_limited() {
     echo $((($(date +%s%N) - started) / 1000000))
 }
 
-# Stops if the limit has no effect, so that nobody compares numbers from a disk without one. Both tests write as much
-# as the limit allows in three seconds.
+# Stops if three seconds of writing took so long that the numbers wouldn't be those of a disk with this speed.
+check_speed() {
+    (($2 <= 6000)) || fail "THIS MACHINE IS TOO SLOW, so nothing was measured: with the limit on $1, three seconds of" \
+        "writing took $2 ms. Either its disk is slower than the limit, or the disk divides writes into such small ones" \
+        "that they reach the limit on operations first"
+}
+
+# Stops if the limit has no effect, so that nobody compares numbers from a disk without one, or if the machine can't
+# reach it. Both tests write as much as the limit allows in three seconds.
 check_limit() {
     if ((${#limit[@]} == 0)); then
         echo "limit on the disk: NONE, these numbers are for the disk as it is"
@@ -113,12 +123,13 @@ check_limit() {
     # Delayed writes, synchronized at the end, as the server writes segments.
     took=$(time_limited dd if=/dev/zero of="$file" bs=1M count=$((3 * bytes / 1048576)) conv=fsync)
     ((took >= 2000)) || fail "the limit on bytes doesn't work: three seconds of writing took $took ms"
+    check_speed bytes "$took"
     echo "limit on bytes: WORKS, three seconds of writing took $took ms"
     # Each one waits for the disk, as the log does.
     took=$(time_limited dd if=/dev/zero of="$file" bs=4k count=$((3 * operations)) oflag=dsync)
     ((took >= 2000)) || fail "the limit on operations doesn't work: three seconds of writing took $took ms"
+    check_speed operations "$took"
     echo "limit on operations: WORKS, three seconds of writing took $took ms"
-    echo "(Much more than 3,000 ms means that the disk itself is slower than the limit.)"
     rm -f "$file"
 }
 

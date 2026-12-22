@@ -227,6 +227,13 @@ impl Shared {
             log.position = Some(end.unwrap_or(options.start));
             log.changes = 0;
         }
+        if log.unfinished.is_some() {
+            // A new log would hide the command from the next start. It begins once the command is carried out, and
+            // nothing can be written before that.
+            log.after_unfinished.is_new_log_due = true;
+            self.note_limit_change(&log);
+            return Ok(());
+        }
         self.try_replace_log(&mut log)?;
         self.note_limit_change(&log);
         info!(
@@ -486,6 +493,8 @@ impl Engine {
             return Err(WalError::Corrupt("replication is off").into());
         }
         let mut log = self.shared.lock_log();
+        // The new log mustn't follow one whose last command a start would then not find.
+        self.shared.finish_command(&mut log)?;
         log.term = (number, id);
         self.shared.try_replace_log(&mut log)?;
         self.shared.following.terms_begun.fetch_add(1, Relaxed);
@@ -575,6 +584,14 @@ pub fn describe_change(payload: &[u8]) -> Result<Vec<ChangeLine>, EngineError> {
             })
             .collect());
     };
+    Ok(vec![ChangeLine {
+        text: command_text(&Command::decode(command)?),
+        timestamp: None,
+    }])
+}
+
+/// Returns a command as a person can send it again, or a note that starts with `#` if it can't be sent as one.
+pub(crate) fn command_text(command: &Command) -> String {
     let range = |start: i64, end: i64| {
         if (start, end) == (i64::MIN, i64::MAX) {
             "ALL".to_owned()
@@ -582,15 +599,15 @@ pub fn describe_change(payload: &[u8]) -> Result<Vec<ChangeLine>, EngineError> {
             format!("{start} {end}")
         }
     };
-    let text = match Command::decode(command)? {
+    match command {
         Command::DeleteSeries { series, start, end } => {
-            format!("DELETE {series} {}", range(start, end))
+            format!("DELETE {series} {}", range(*start, *end))
         }
         Command::DeleteMatching {
             selector,
             start,
             end,
-        } => format!("DELETE MATCHING {selector} {}", range(start, end)),
+        } => format!("DELETE MATCHING {selector} {}", range(*start, *end)),
         Command::SetRetention {
             selector,
             retention,
@@ -605,11 +622,7 @@ pub fn describe_change(payload: &[u8]) -> Result<Vec<ChangeLine>, EngineError> {
             let names: Vec<_> = series.iter().map(|(key, _)| key.to_string()).collect();
             format!("# described: {}", names.join(", "))
         }
-    };
-    Ok(vec![ChangeLine {
-        text,
-        timestamp: None,
-    }])
+    }
 }
 
 #[cfg(test)]

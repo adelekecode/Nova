@@ -93,6 +93,7 @@ After `write()` alone, a point is only in the memory of your program:
 | What happens | What becomes of points without a confirmation |
 | --- | --- |
 | The server is away, restarts, or its memory or disk is full | They wait, and are written again until it works. The pauses grow to 5 seconds |
+| The server answers that it isn't the primary (`READ_ONLY` or `REPLACED`), or can't confirm that it still is (`NO_MAJORITY`) | The same, and idle connections are closed first. See [Replicas](#replicas) |
 | `flush()` takes longer than `timeout`, 30 seconds by default | It raises `NotStored`. The points still wait, and the writer goes on trying |
 | `close()` takes longer than that | It raises `NotStored`, and the writer ends. The points are only in `error.points` |
 | The server refuses them, for example because there are too many series | `flush()` or `close()` raises `NotStored` with them, and until then `write()` raises it too. The server stored nothing of their batch, and all other batches |
@@ -101,11 +102,28 @@ After `write()` alone, a point is only in the memory of your program:
 | The program ends without `close()`, or crashes | **They are lost** |
 
 `NotStored` means that there is no confirmation. If the connection was lost at the wrong moment, points can be stored anyway.
+After `NO_MAJORITY` they may have been stored too: the message then says so, and `error.may_be_stored` is true.
 
 **Writing a point again is safe.** A point with the same series and time replaces the one before, so nothing is
 there twice. This is why the writer repeats batches, and you can write `error.points` again too. There is one exception:
 if another program writes a different value for the same series and time meanwhile, or deletes it, then repeating
-brings back yours. This can't happen if every series has one source, as with most measurements.
+brings back yours, and replaces the newer value. This can't happen if every series has one source, as with most
+measurements.
+
+## Replicas
+
+Nova's replication and automatic failover are still being worked on. Don't rely on them yet. This is what the writer does
+already:
+
+- A server that isn't the primary refuses writes with `READ_ONLY`, which redis-py raises as `redis.ReadOnlyError`, or with
+  `REPLACED` if another server took over from it. A primary that can't reach a majority of the voters refuses them with
+  `NO_MAJORITY`, and may have stored them anyway.
+- After these answers, the writer keeps the points and writes them again, like after a lost connection. Each time, it first
+  closes the connections of the `redis.Redis` that nobody uses. Give it an address that always leads to the primary, such
+  as a name or a load balancer that asks the servers' [`/ready?role=primary`](../../../docs/OPERATIONS.md#monitoring), and
+  the points reach the new primary once it has taken over.
+- Other commands aren't changed: the error comes from redis-py, which doesn't send them again.
+- A `redis.Redis` has one address. Several are planned.
 
 ## Rollups and backups
 

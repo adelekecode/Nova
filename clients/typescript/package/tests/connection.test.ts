@@ -57,6 +57,15 @@ test("commands and answers", async (context) => {
   ok((await connection.send([["text"]], 1000))[0] instanceof NotConnected);
 });
 
+test("a replica's READONLY is READ_ONLY, as in Nova's own protocol", async (context) => {
+  const port = await listen(context, (command) => (command[0] === "HELLO" ? HELLO : "-READONLY this server is a replica; write to 10.0.0.5:7422\r\n"));
+  const connection = await openConnection(at(port));
+  const [answer] = await connection.send([["BATCH", "cpu", "1", "1"]], 1000);
+  ok(answer instanceof ServerError);
+  deepStrictEqual([answer.code, answer.message], ["READ_ONLY", "this server is a replica; write to 10.0.0.5:7422"]);
+  connection.close();
+});
+
 test("logging in", async (context) => {
   const logins: string[][] = [];
   const port = await listen(context, (command) => {

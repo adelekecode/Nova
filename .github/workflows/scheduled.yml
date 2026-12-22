@@ -48,7 +48,7 @@ jobs:
   # Runs tests in an interpreter that reports undefined behavior. Nova has no unsafe code, but relies
   # on that of the standard library and its dependencies.
   miri:
-    name: Miri on nova-${{ matrix.crate }} ${{ matrix.tests }}
+    name: Miri on nova-${{ matrix.crate }} ${{ matrix.tests }} ${{ matrix.only }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -63,7 +63,11 @@ jobs:
             tests: --lib
           - crate: compression
             tests: --test codecs
-            skip: --skip the_longest
+            skip: --skip the_longest --skip typical_columns
+          # By itself, because it takes half an hour.
+          - crate: compression
+            tests: --test codecs
+            only: typical_columns
           # The skipped tests measure memory with thousands of series, and the longest pattern. Smaller ones
           # reach the same code.
           - crate: index
@@ -78,6 +82,7 @@ jobs:
     env:
       CRATE: nova-${{ matrix.crate }}
       TESTS: ${{ matrix.tests }}
+      ONLY: ${{ matrix.only }}
       SKIP: ${{ matrix.skip }}
       PROPTEST_CASES: 4
       # The tests of snapshots need real files.
@@ -87,8 +92,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri,rust-src
-      # Not quoted, because it holds several options.
-      - run: cargo +nightly miri test -p "$CRATE" $TESTS -- $SKIP
+      # Not quoted, because they hold several options or none.
+      - run: cargo +nightly miri test -p "$CRATE" $TESTS -- $ONLY $SKIP
 
   # Reports threads that use the same memory without synchronizing, also in the servers that the tests
   # start as separate processes.

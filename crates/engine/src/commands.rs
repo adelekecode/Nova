@@ -5,13 +5,16 @@
 //! the file can't be stored afterwards, the change is carried out again before anything else is written, and a start
 //! after a crash carries out the last command of the last log if the files lack it.
 
+use std::time::{Duration, Instant};
+
+use nova_index::IndexError;
 use nova_storage::{Wal, WalFrame};
 use nova_types::{Retention, Selector, SeriesKey};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, Shared, WalError,
-    deletions::deletion_of, logs, rollups::Rollups,
+    deletions::deletion_of, logs, replication::command_text, rollups::Rollups,
 };
 
 const DELETE_SERIES: u8 = 1;
@@ -308,15 +311,13 @@ impl Shared {
                 self.delete_and_log(log, target, (start, end), command, record, in_log)?;
                 Ok(true)
             }
-            Command::SetRetention { .. } | Command::RemoveRetention { .. } => {
-                self.change_rules(|rules, rollups| {
-                    let is_changed = command.change_rules(rules, rollups)?;
-                    if is_changed {
-                        *in_log = self.log_command(log, command, record)?;
-                    }
-                    Ok(is_changed)
-                })
-            }
+            Command::SetRetention { .. } | Command::RemoveRetention { .. } => self.change_rules(
+                |rules, rollups| command.change_rules(rules, rollups),
+                || {
+                    *in_log = self.log_command(log, command, record)?;
+                    Ok(())
+                },
+            ),
             Command::SetRollup { rollup, created } => {
                 let request = (command, record);
                 self.set_rollup_locked(log, rollup, *created, request, in_log)?;
@@ -365,15 +366,45 @@ impl Shared {
 
     /// Carries out a command again whose record is in the log, but whose file couldn't be stored. Nothing else may be
     /// written before that worked.
+    ///
+    /// A new log that a start put off for that begins afterwards. Until both worked, nothing else is written.
     pub fn finish_command(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
-        let Some(command) = log.unfinished.take() else {
-            return Ok(());
-        };
-        info!(
-            ?command,
-            "carrying out a change again that the log has, but not its file"
-        );
-        self.carry_out(log, &command, Record::Logged).map(|_| ())
+        if let Some(command) = log.unfinished.take() {
+            info!(
+                ?command,
+                "carrying out a change again that the log has, but not its file"
+            );
+            self.carry_out(log, &command, Record::Logged)?;
+        }
+        // Until it exists, nothing is written, so that nothing goes into this log under the old term.
+        if log.after_unfinished.is_new_log_due {
+            self.try_replace_log(log)?;
+            log.after_unfinished.is_new_log_due = false;
+            self.note_limit_change(log);
+        }
+        log.after_unfinished.retry = None;
+        Ok(())
+    }
+
+    /// Carries out a command that the log has, but not its file, from the thread that synchronizes, so that a quiet
+    /// server doesn't wait for the next write. After a failure, it waits a while before the next attempt.
+    pub fn retry_unfinished(&self) {
+        let mut log = self.lock_log();
+        if !log.is_waiting()
+            || log
+                .after_unfinished
+                .retry
+                .is_some_and(|at| at > Instant::now())
+        {
+            return;
+        }
+        let is_first = log.after_unfinished.retry.is_none();
+        if let Err(error) = self.finish_command(&mut log) {
+            if is_first {
+                warn!(%error, "failed to carry out a change again; writes wait until it works, and it is tried again");
+            }
+            log.after_unfinished.retry = Some(Instant::now() + UNFINISHED_RETRY);
+        }
     }
 
     /// Carries out the last change of the last log if it is a command that the files lack, because the process ended
@@ -393,9 +424,51 @@ impl Shared {
             ?command,
             "carrying out the last change of the log, which its file lacks"
         );
-        self.carry_out(&mut log, &command, Record::Logged)
-            .map(|_| ())
+        match self.carry_out(&mut log, &command, Record::Logged) {
+            Ok(_) => Ok(()),
+            // Clients never got a success for it, and it can't ever succeed, so Nova goes on without it. Only a log
+            // that an earlier build wrote can have one.
+            Err(error) if is_refusal(&error) => {
+                log.unfinished = None;
+                warn!(
+                    %error,
+                    change = command_text(&command),
+                    "the last change of the log is refused when it is carried out again, so it is left out; give it \
+                     again if it is still wanted"
+                );
+                Ok(())
+            }
+            // It stays unfinished, as it does while Nova runs: writes wait for it, and it is tried again.
+            Err(error) if error.is_storage_failure() => {
+                warn!(
+                    %error,
+                    ?command,
+                    "the last change of the log can't be carried out yet; writes wait until it works"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
+}
+
+/// How long the thread that synchronizes waits before it tries a command again that failed.
+const UNFINISHED_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Returns whether carrying out a command failed because it is refused, so that it can never succeed.
+const fn is_refusal(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::RuleLimit
+            | EngineError::InvalidRule(_)
+            | EngineError::InvalidRollup(_)
+            | EngineError::RollupExists(_)
+            | EngineError::Index(IndexError::InvalidRegex { .. })
+    )
 }
 
 fn damaged() -> EngineError {

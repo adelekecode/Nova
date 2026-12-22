@@ -157,7 +157,8 @@ impl Options {
     }
 
     /// How often a request is repeated after a failed or lost connection, 3 times by default. There is a
-    /// pause before each, of 100 milliseconds at first and then twice as long as the last one.
+    /// pause before each, of 100 milliseconds at first and then twice as long as the last one. Writes that
+    /// a server refuses because it isn't the primary are repeated for up to 10 seconds instead, unless this is 0.
     ///
     /// [The documentation of this crate](crate#failures) says what is repeated.
     #[must_use]
@@ -167,7 +168,7 @@ impl Options {
     }
 
     /// Whether writes are also repeated if they may have been stored already, which they aren't by
-    /// default. They then fail with [`Error::Lost`].
+    /// default. They then fail with [`Error::Lost`], or with [`Error::Refused`] and the code `NO_MAJORITY`.
     ///
     /// Writing the same point again changes nothing, **unless something else wrote or removed a point of
     /// the same series with the same timestamp in between**. The repeated write would undo that. So turn

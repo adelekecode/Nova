@@ -182,6 +182,17 @@ test("an error of the server has its code", async () => {
   strictEqual(await nova.query("cpu").catch((error: Error) => error.message), "too many");
 });
 
+test("a command that a replica refuses isn't sent again, and its connection is closed", async () => {
+  const { server, nova } = start(() => new ServerError("READ_ONLY", "this server is a replica; write to 10.0.0.5:7422"));
+  await rejects(nova.command("RETENTION SET cpu 1d"), { name: "ServerError", code: "READ_ONLY" });
+  deepStrictEqual([server.commands.length, server.connections], [1, 1]);
+  server.answer = () => "SERIES 0";
+  deepStrictEqual(await nova.query("cpu"), []);
+  // The next command needs a new connection, which may reach the primary.
+  strictEqual(server.connections, 2);
+  await nova.close();
+});
+
 test("a refused password is not tried again and again", async () => {
   const { server, nova } = start();
   server.login = new ServerError("WRONGPASS", "wrong");

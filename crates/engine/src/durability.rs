@@ -325,6 +325,7 @@ pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()
                 } else {
                     shared.mark_log(&mut shared.lock_log());
                 }
+                shared.retry_unfinished();
                 shared.seal_if_old();
             }
             let _ = shared.sync_log(&mut shared.lock_log());

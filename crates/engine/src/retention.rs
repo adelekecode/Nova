@@ -239,10 +239,14 @@ impl SharedRules {
     }
 
     /// Changes the rules, on disk first, which `store` does. Nothing changes if `change` returns false or an error.
+    ///
+    /// `log` runs once the new rules are known to be valid, and before they are stored, so that the log never has a
+    /// change that is refused.
     pub fn change(
         &self,
         store: impl Fn(&StoredRules) -> Result<(), EngineError>,
         change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+        log: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
         let _changing = self.hold();
         let before = self.get();
@@ -255,6 +259,7 @@ impl SharedRules {
         let descriptions = Arc::clone(&before.descriptions);
         let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
         let rules = Arc::new(rules);
+        log()?;
         if let Err(error) = store(&stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that
             // were refused could apply after a restart.
@@ -296,6 +301,13 @@ impl Cutoffs {
     pub fn with_needs(self, needs: Needs) -> Self {
         let needs = Some(Arc::new(needs));
         Self { needs, ..self }
+    }
+
+    /// Notes that a segment was written again, so that rollups need as little of the new one.
+    pub fn note_rewritten(&mut self, segment: &Segment, replacement: &Segment) {
+        if let Some(needs) = &mut self.needs {
+            Arc::make_mut(needs).note_rewritten(segment, replacement);
+        }
     }
 
     /// Returns limits under which nothing has expired.

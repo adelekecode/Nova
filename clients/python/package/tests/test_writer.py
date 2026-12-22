@@ -18,6 +18,7 @@ class FakeServer:
         """Returns or raises an error for a batch, or returns None to store it."""
         self.is_open = threading.Event()
         self.is_open.set()
+        self.connection_pool = FakePool()
 
     def pipeline(self, transaction):
         assert transaction is False
@@ -26,6 +27,15 @@ class FakeServer:
     @property
     def stored(self):
         return {point[:2]: point[2] for batch in self.batches for point in batch}
+
+
+class FakePool:
+    def __init__(self):
+        self.disconnects = 0
+
+    def disconnect(self, inuse_connections):
+        assert inuse_connections is False
+        self.disconnects += 1
 
 
 class FakePipeline:
@@ -112,6 +122,20 @@ class Writing(unittest.TestCase):
                 log = 4 + sum(19 + metric[name] + labels[name] for name, _, _ in batch)
                 self.assertLessEqual(log, 16 * 1024)
 
+    def test_no_batch_needs_more_than_64_kib(self):
+        """A server that is short of memory takes no longer requests. Batches are kept to 16 KiB in its log, and short
+        names with the longest times and values need the most per point."""
+        with self.writer(max_points=100_000) as writer:
+            for index in range(5000):
+                writer.write("a", -(2**63) + index, -1.2345678901234567e-308)
+        self.assertEqual(sum(len(batch) for batch in self.server.batches), 5000)
+        largest = 0
+        for batch in self.server.batches:
+            words = ["BATCH", *(text for name, time_, value in batch for text in (name, str(time_), repr(value)))]
+            request = f"*{len(words)}\r\n" + "".join(f"${len(word.encode())}\r\n{word}\r\n" for word in words)
+            largest = max(largest, len(request.encode()))
+        self.assertTrue(48 * 1024 < largest <= 64 * 1024, largest)
+
     def test_what_cannot_be_a_point_is_refused_at_once(self):
         with self.writer(max_request_bytes=100) as writer:
             for error, *point in (
@@ -154,6 +178,45 @@ class Writing(unittest.TestCase):
                     self.server.behave = lambda batch: None
                     self.wait_for(lambda: len(self.server.stored) == 2)
                 self.assertEqual(self.server.stored, {("cpu", 1): 2, ("cpu", 2): 3})
+
+    def test_points_are_kept_while_another_server_takes_over(self):
+        # redis-py leaves the code READONLY out of the message, but not the others.
+        failures = [
+            redis.ReadOnlyError("this server is a replica; write to 10.0.0.5:7422"),
+            redis.ResponseError("REPLACED another server took over: the replica 10.0.0.6:7422"),
+            redis.ResponseError("NO_MAJORITY this server can't confirm that it is still the primary"),
+        ]
+        self.server.behave = lambda batch: failures.pop(0) if failures else None
+        with self.writer() as writer:
+            writer.write("cpu", 1, 2)
+            writer.flush()
+        self.assertEqual((self.server.stored, failures), ({("cpu", 1): 2}, []))
+        # Each refusal closes the idle connections, so that new ones can reach the server that took over.
+        self.assertEqual(self.server.connection_pool.disconnects, 3)
+
+    def test_points_that_got_no_majority_may_have_been_stored(self):
+        self.server.behave = lambda batch: redis.ResponseError("NO_MAJORITY may have been stored")
+        writer = self.writer(timeout=0.2)
+        writer.write("cpu", 1, 2)
+        errors = [self.expect_not_stored(writer.flush), self.expect_not_stored(writer.close)]
+        for error in errors:
+            self.assertTrue(error.may_be_stored)
+            self.assertIn("may have been stored", str(error))
+            self.assertNotRegex(str(error), "not stored|refused")
+            self.assertEqual(error.points, [("cpu", 1, 2.0)])
+        # Points stored later don't count any more.
+        self.server = FakeServer()
+        answers = [redis.ResponseError("NO_MAJORITY may have been stored")]
+        self.server.behave = lambda batch: answers.pop() if answers else None
+        with self.writer(timeout=0.5) as writer:
+            writer.write("cpu", 1, 2)
+            writer.flush()
+            self.server.behave = lambda batch: redis.ReadOnlyError("this server is a replica")
+            writer.write("cpu", 2, 3)
+            error = self.expect_not_stored(writer.flush)
+            self.assertFalse(error.may_be_stored)
+            self.assertEqual(str(error), "1 points still wait to be stored")
+            self.server.behave = lambda batch: None
 
     def test_the_order_stays_after_a_failure(self):
         """Otherwise, an older value could replace a newer one for the same time."""

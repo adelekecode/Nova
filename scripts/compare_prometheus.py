@@ -39,11 +39,16 @@ COUNTERS = ["requests", "errors"]
 LIMITS = ("SERIES_LIMIT ", "SCAN_LIMIT ", "RESULT_LIMIT ", "MEMORY_LIMIT ", "DEADLINE_EXCEEDED ")
 
 
+# Where Prometheus and Nova answer.
+AREAS = ("", "/prometheus")
+
+
 class Query:
     """A part of a query. Its text has a place for each of the smaller parts."""
 
-    def __init__(self, text, *parts, is_number=False):
-        self.template, self.parts, self.is_number = text, parts, is_number
+    def __init__(self, text, *parts, is_number=False, matching=None):
+        """`matching` is only set for a remainder. It says how the series of its two sides are matched."""
+        self.template, self.parts, self.is_number, self.matching = text, parts, is_number, matching
 
     def __str__(self):
         return self.template.format(*(str(part) for part in self.parts))
@@ -56,7 +61,16 @@ class Query:
                 if smaller.is_number == part.is_number:
                     parts = list(self.parts)
                     parts[position] = smaller
-                    yield Query(self.template, *parts, is_number=self.is_number)
+                    yield Query(self.template, *parts, is_number=self.is_number, matching=self.matching)
+
+    def sides(self):
+        """Returns queries for the two sides of a remainder, each with the series and labels of its answer."""
+        # Anything to the power of 0 is 1, so this only does the matching. Without its own parentheses, -3 ^ 0 is -1.
+        left, right = self.parts
+        return (
+            Query(f"({{}} *{self.matching} (({{}}) ^ 0))", left, right),
+            Query(f"((({{}}) ^ 0) *{self.matching} {{}})", left, right),
+        )
 
 
 def escape(text):
@@ -173,7 +187,7 @@ def number(choose, depth):
     if depth > 0 and choose.random() < 0.3:
         operator = choose.choice(["+", "-", "*", "/", "%", "^"])
         left, right = number(choose, depth - 1), number(choose, depth - 1)
-        return Query(f"({{}} {operator} {{}})", left, right, is_number=True)
+        return Query(f"({{}} {operator} {{}})", left, right, is_number=True, matching="" if operator == "%" else None)
     return Query(choose.choice(["0", "1", "2", "0.5", "-3", "100", "NaN", "Inf", "time()"]), is_number=True)
 
 
@@ -204,10 +218,17 @@ def vector(choose, depth):
     if kind < 0.87:
         parts = [vector(choose, depth - 1), number(choose, 1)]
         choose.shuffle(parts)
-        return Query(f"({{}} {operator} {{}})", *parts)
+        return Query(f"({{}} {operator} {{}})", *parts, matching="" if operator == "%" else None)
     labels = choose.choice(["", "host", "zone", "host, zone"])
     matching = choose.choice(["", "", f" on ({labels})", f" ignoring ({labels})"])
-    return Query(f"({{}} {operator}{matching} {{}})", vector(choose, depth - 1), vector(choose, depth - 1))
+    parts = [vector(choose, depth - 1), vector(choose, depth - 1)]
+    return Query(f"({{}} {operator}{matching} {{}})", *parts, matching=matching if operator == "%" else None)
+
+
+# Asked in every database, before the random queries. Prometheus answers -84 and Nova -88, see `is_rounded`.
+ROUNDED = Query(
+    "({} % {})", Query("((-51.1) ^ 13)", is_number=True), Query("100", is_number=True), is_number=True, matching=""
+)
 
 
 def random_times(choose, data):
@@ -320,9 +341,8 @@ def difference(expected, found):
 
 
 def compare(servers, query, times):
-    prometheus, nova = servers
-    expected = ask(prometheus, "", query, times)
-    return expected, difference(expected, ask(nova, "/prometheus", query, times))
+    expected, found = (ask(server, area, query, times) for server, area in zip(servers, AREAS))
+    return expected, difference(expected, found)
 
 
 def reduce(servers, query, times):
@@ -341,8 +361,38 @@ def reduce(servers, query, times):
     return query, times
 
 
+def remainder(a, b):
+    """Returns what both servers answer for a % b."""
+    return math.nan if math.isnan(a) or math.isnan(b) or math.isinf(a) or b == 0 else math.fmod(a, b)
+
+
+def is_rounded(servers, query, times):
+    """
+    Returns whether the answers for a reduced query only differ because `%` makes the last digits of its left side the
+    first ones of its answer. Then both servers agree about the two sides, up to these digits, and the answer of each is
+    exactly the remainder of its own sides.
+    """
+    if query.matching is None:
+        return False
+    sides = query.sides()
+    if any(compare(servers, side, times)[1] for side in sides):
+        return False
+    for server, area in zip(servers, AREAS):
+        kind, series = ask(server, area, query, times)
+        (left_kind, left), (right_kind, right) = (ask(server, area, side, times) for side in sides)
+        if None in (kind, left_kind, right_kind) or not series.keys() == left.keys() == right.keys():
+            return False
+        for key, points in series.items():
+            if not points.keys() == left[key].keys() == right[key].keys():
+                return False
+            for time_, value in points.items():
+                expected = remainder(left[key][time_], right[key][time_])
+                if value != expected and not (math.isnan(value) and math.isnan(expected)):
+                    return False
+    return True
+
+
 def report(servers, data, query, times):
-    query, times = reduce(servers, query, times)
     print(f"\nThe answers differ for {query}\nfrom {times[0]} to {times[1]} with a step of {times[2]} ms:")
     print(compare(servers, query, times)[1])
     print("\nThe data up to 25 minutes before:")
@@ -352,8 +402,19 @@ def report(servers, data, query, times):
             print(write_key(series), ", ".join(near[-200:]))
 
 
+def queries(choose, data, count):
+    """Returns the queries for one database with their times."""
+    yield ROUNDED, (START, START, 1_000)
+    for _ in range(count):
+        query = vector(choose, choose.randrange(4)) if choose.random() < 0.95 else number(choose, 3)
+        yield query, random_times(choose, data)
+
+
 def check_one_database(options, seed, folder):
-    """Returns how many answers had series, were empty, or were errors. Ends the program if one differs."""
+    """
+    Returns how many answers had series, were empty, or were errors, and how many only differ by rounding. Ends the
+    program if one differs otherwise.
+    """
     choose = random.Random(seed)
     data = random_data(choose)
     text = folder / "data.om"
@@ -370,7 +431,7 @@ def check_one_database(options, seed, folder):
     prometheus += [f"--web.listen-address=127.0.0.1:{port}", "--storage.tsdb.retention.time=100y"]
     nova = [options.nova, "--listen", f"127.0.0.1:{native_port}", "--http-listen", f"127.0.0.1:{nova_port}"]
     nova += ["--data-dir", folder / "nova", "--no-banner"]
-    counts = {"with series": 0, "empty": 0, "errors": 0}
+    counts = {"with series": 0, "empty": 0, "errors": 0, "rounded": 0}
     with (
         Server(prometheus, port, "/-/ready", folder / "prometheus.log") as reference,
         Server(nova, nova_port, "/ready", folder / "nova.log") as server,
@@ -382,13 +443,15 @@ def check_one_database(options, seed, folder):
             status, body = server.send("/v1/write", "\n".join(lines[first : first + 5_000]).encode())
             if status != 200:
                 sys.exit(f"Nova refused the data: {body.decode()}")
-        for _ in range(options.queries):
-            query = vector(choose, choose.randrange(4)) if choose.random() < 0.95 else number(choose, 3)
-            times = random_times(choose, data)
+        for query, times in queries(choose, data, options.queries):
             (kind, series), problem = compare(servers, query, times)
             if problem:
+                reduced = reduce(servers, query, times)
+                if is_rounded(servers, *reduced):
+                    counts["rounded"] += 1
+                    continue
                 print(f"{query} from {times[0]} to {times[1]} with a step of {times[2]} ms: {problem}")
-                report(servers, data, query, times)
+                report(servers, data, *reduced)
                 sys.exit(1)
             counts["errors" if kind is None else "with series" if series else "empty"] += 1
     return counts
@@ -400,11 +463,12 @@ def main():
     parser.add_argument("--nova", type=Path, required=True, help="the program nova-server")
     parser.add_argument("--seed", type=int, default=random.randrange(2**32), help="repeats a run")
     parser.add_argument("--databases", type=int, default=5, help="how often to begin with new data")
+    parser.add_argument("--first-database", type=int, default=1, help="skips those before it, to repeat a later one")
     parser.add_argument("--queries", type=int, default=1_000, help="how many to send to each database")
     options = parser.parse_args()
     print(f"--seed {options.seed}", flush=True)
     total = {}
-    for number_ in range(options.databases):
+    for number_ in range(options.first_database - 1, options.first_database - 1 + options.databases):
         with tempfile.TemporaryDirectory() as folder:
             counts = check_one_database(options, f"{options.seed} {number_}", Path(folder))
         print(f"database {number_ + 1}: {counts}", flush=True)

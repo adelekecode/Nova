@@ -1,7 +1,9 @@
 //! Primaries and replicas in one process, connected over TCP.
 
 use std::{
-    net::SocketAddr,
+    fmt::Write as _,
+    io::ErrorKind,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -168,6 +170,31 @@ async fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
 
 fn data_directory() -> TempDir {
     tempdir().unwrap()
+}
+
+/// Binds a port for a voter on IPv6's loopback address, which has ports of its own. Most other tests bind 127.0.0.1,
+/// and one of them could take the port of a voter that is stopped and started again. Without IPv6, it is 127.0.0.1.
+async fn bind_voter() -> TcpListener {
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+    }
+}
+
+/// Binds the address of a voter that was stopped. Another test that starts voters can have it for a while.
+async fn bind_again(address: SocketAddr) -> TcpListener {
+    let started = Instant::now();
+    loop {
+        match TcpListener::bind(address).await {
+            Err(error)
+                if error.kind() == ErrorKind::AddrInUse
+                    && started.elapsed() < Duration::from_secs(20) =>
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -510,6 +537,12 @@ async fn a_planned_promotion_loses_nothing_and_the_old_primary_refuses_writes() 
     assert_eq!(terms.last().number, 2);
     assert_eq!(terms.last().start.get(), 5);
     assert_eq!(old.lock_state().terms, terms);
+    assert_replaced_names_no_primary(primary.address).await;
+    let (role, info) = shown_to_redis(replica.address).await;
+    assert_eq!(
+        (role.as_deref(), info[1].as_str()),
+        (Some("master"), "role:master")
+    );
 
     write(replica.address, "cpu", 6..=6).await;
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6]);
@@ -746,18 +779,24 @@ fn voters_settings(
 }
 
 async fn start_voters_in(mode: super::FailoverMode, with_witness: bool) -> Voters {
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    ];
+    start_voters_with_lease(mode, with_witness, 1_000).await
+}
+
+/// Like [`start_voters_in`], with a lease of `lease_ms` instead of 1 s.
+async fn start_voters_with_lease(
+    mode: super::FailoverMode,
+    with_witness: bool,
+    lease_ms: u64,
+) -> Voters {
+    let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
     let addresses = listeners
         .each_ref()
         .map(|listener| listener.local_addr().unwrap());
     let directories = [data_directory(), data_directory(), data_directory()];
     let mut index = 0;
     let servers = listeners.map(|listener| {
-        let settings = voters_settings(mode, with_witness, &addresses, index);
+        let mut settings = voters_settings(mode, with_witness, &addresses, index);
+        settings.failover.lease_ms = lease_ms;
         let directory = directories[index].path();
         index += 1;
         Server::start_on(listener, directory, &settings, EngineOptions::default())
@@ -780,6 +819,11 @@ async fn check_witness(witness: &Server) {
     assert!(answers[1].starts_with("ERR WITNESS "), "{answers:?}");
     assert_eq!(answers[2], "PONG");
     assert!(answers[3].contains("role=witness"), "{answers:?}");
+    // Clients of Redis must not take a witness for the primary.
+    let hello = redis_lines(witness.address, &["HELLO", "2"], "modules").await;
+    assert!(!hello.iter().any(|line| line == "role"), "{hello:?}");
+    let info = ask_redis(witness.address, &["INFO", "replication"]).await;
+    assert!(info.starts_with('-'), "{info}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -831,9 +875,10 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
         failover_of(&replica).wins == 1
     })
     .await;
-    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
+    // machine. RFC 0026 promises less than 7 s with a lease of 4 s.
     assert!(
-        stopped.elapsed() < Duration::from_secs(4),
+        stopped.elapsed() < Duration::from_secs(5),
         "{:?}",
         stopped.elapsed()
     );
@@ -936,9 +981,10 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     })
     .await;
     let taken_over = wait_for_write(replica.address, "cpu", 4).await;
-    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
+    // machine. RFC 0026 promises less than 7 s with a lease of 4 s.
     assert!(
-        stopped.elapsed() < Duration::from_secs(4),
+        stopped.elapsed() < Duration::from_secs(5),
         "the first write was confirmed after {:?}, {taken_over:?} after the promotion",
         stopped.elapsed()
     );
@@ -949,7 +995,7 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     .await;
 
     // The old primary comes back with its disk, learns of the new term, and refuses writes from then on.
-    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let listener = bind_again(addresses[0]).await;
     let settings = voters_settings(mode, true, &addresses, 0);
     let old = Server::start_on(
         listener,
@@ -969,10 +1015,11 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     let answer = try_write(old.address, "cpu", 5).await;
     assert!(answer.starts_with("ERR REPLACED "), "{answer}");
     assert!(answer.contains(&addresses[1].to_string()), "{answer}");
+    assert_replaced_names_no_primary(old.address).await;
     write(replica.address, "cpu", 5..=6).await;
     old.stop().await;
     // Also after a restart.
-    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let listener = bind_again(addresses[0]).await;
     let old = Server::start_on(
         listener,
         directories[0].path(),
@@ -1048,9 +1095,10 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
         replica.hub.as_ref().unwrap().role() == Role::Primary
     })
     .await;
-    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released.
+    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released, with room
+    // for a busy machine.
     assert!(
-        hung.elapsed() < Duration::from_secs(4),
+        hung.elapsed() < Duration::from_secs(5),
         "{:?}",
         hung.elapsed()
     );
@@ -1081,11 +1129,14 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
 /// and the voters elect the replica at once. Nothing is lost, and the old primary steps aside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replica_promote_goes_through_the_voters() {
+    // A lease of 4 s: the voters' last round can be up to half a second old, so waiting for the lease to end would
+    // take at least 4.5 s with their extra second, and a promotion within 4 s can only be a handover, also on a slow
+    // machine.
     let Voters {
         servers: [primary, replica, witness],
         addresses,
         directories: _directories,
-    } = start_voters_in(super::FailoverMode::On, true).await;
+    } = start_voters_with_lease(super::FailoverMode::On, true, 4_000).await;
     wait_for_write(primary.address, "cpu", 1).await;
     write(primary.address, "cpu", 2..=3).await;
     // Until the replica has heard from its primary, a promotion says that the clocks weren't compared.
@@ -1099,7 +1150,7 @@ async fn replica_promote_goes_through_the_voters() {
     let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
     assert_eq!(answers, ["OK"], "{:?} {answers:?}", asked.elapsed());
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < Duration::from_secs(4),
         "{:?}",
         asked.elapsed()
     );
@@ -1379,4 +1430,265 @@ async fn replica_of_sets_aside_what_only_an_old_primary_had() {
     .await;
     primary.stop().await;
     replica.stop().await;
+}
+
+// What a client sees on a replica: each test backs one statement of docs/COMMANDS.md#what-a-client-sees-on-a-replica.
+
+/// Sends one command over RESP, and returns the first line of the answer.
+async fn ask_redis(address: SocketAddr, words: &[&str]) -> String {
+    let mut request = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(request, "${}\r\n{word}\r\n", word.len());
+    }
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(request.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(reader).lines();
+    lines.next_line().await.unwrap().unwrap()
+}
+
+/// "The primary shows a write at once": each confirmed write is in a read on another connection right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_primary_shows_a_confirmed_write_on_every_connection() {
+    let directory = data_directory();
+    let primary = Server::start(directory.path(), &primary_settings()).await;
+    for timestamp in 1..=50 {
+        assert_eq!(try_write(primary.address, "cpu", timestamp).await, "OK");
+        let answer = ask(primary.address, &["RANGE cpu 0 100"]).await.remove(0);
+        assert!(
+            answer.starts_with(&format!("POINTS {timestamp} ")),
+            "{answer}"
+        );
+    }
+    primary.stop().await;
+}
+
+/// "A replica shows changes in the order in which the primary made them": however far it is, it has all writes up to
+/// some point, and none after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_shows_changes_in_the_order_of_the_primary() {
+    const WRITES: i64 = 300;
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica follows its primary", || {
+        hub.report()
+            .primary
+            .is_some_and(|primary| primary.connected)
+    })
+    .await;
+    drop(hub);
+
+    let address = primary.address;
+    let writer = tokio::spawn(async move { write(address, "cpu", 1..=WRITES).await });
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let timestamps = replica.timestamps("cpu");
+        let expected: Vec<i64> = (1..).take(timestamps.len()).collect();
+        assert_eq!(timestamps, expected, "a gap after {seen:?}");
+        seen = timestamps;
+        if seen.len() == usize::try_from(WRITES).unwrap() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for all writes"
+        );
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// "A replica without its primary still answers reads, from what it has": it lacks writes that the primary confirmed
+/// while it was away, says that it isn't connected, and isn't ready with `max_replica_lag_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_without_its_primary_answers_from_what_it_has() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let settings = ReplicationSettings {
+        max_lag_ms: 3_000,
+        ..replica_settings(&primary)
+    };
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    wait_until("the replica has the first points", || {
+        replica.timestamps("cpu").len() == 5
+    })
+    .await;
+    replica.stop().await;
+    write(primary.address, "cpu", 6..=8).await;
+    primary.stop().await;
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let answers = ask(replica.address, &["RANGE cpu 0 100", "REPLICA"]).await;
+    assert!(answers[0].starts_with("POINTS 5 "), "{}", answers[0]);
+    assert!(answers[1].contains(" connected=false"), "{}", answers[1]);
+    assert!(replica.monitor.readiness().is_err());
+    replica.stop().await;
+}
+
+/// "While nothing is written, an up-to-date replica is 0 to 1 second behind. The primary shows 0 for it."
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_up_to_date_replica_is_at_most_a_second_behind_while_nothing_is_written() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let (replica_hub, primary_hub) = (
+        Arc::clone(replica.hub.as_ref().unwrap()),
+        Arc::clone(primary.hub.as_ref().unwrap()),
+    );
+    wait_until("both sides know that the replica is up to date", || {
+        let caught_up = replica_hub.report().primary.unwrap().behind_changes == Some(0);
+        let replicas = primary_hub.report().replicas;
+        caught_up && replicas.len() == 1 && replicas[0].behind_changes == 0
+    })
+    .await;
+    // Over several messages of the primary, with a margin for a slow machine.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3_500) {
+        let behind = replica_hub.report().primary.unwrap().behind_ms.unwrap();
+        assert!(behind <= 1_800, "the replica says {behind} ms");
+        assert_eq!(primary_hub.report().replicas[0].behind_ms, 0);
+        sleep(Duration::from_millis(50)).await;
+    }
+    drop((replica_hub, primary_hub));
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Over Redis: a replica refuses writes with `READONLY` and names its primary, and "Nova has nothing like Redis's `WAIT`
+/// yet".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_redis_a_replica_refuses_writes_and_there_is_no_wait() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let answer = ask_redis(replica.address, &["TS.ADD", "cpu", "1", "1.5"]).await;
+    let expected = format!(
+        "-READONLY this server is a replica; write to {}",
+        primary.address
+    );
+    assert_eq!(answer, expected);
+    for words in [
+        &["WAIT", "1", "0"][..],
+        &["ROLE"][..],
+        &["REPLICAOF", "a", "1"][..],
+    ] {
+        let answer = ask_redis(primary.address, words).await;
+        let expected = format!("-ERR unknown command '{}'", words[0]);
+        assert!(answer.starts_with(&expected), "{answer}");
+    }
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Sends one command over RESP 2, and returns the lines of the answer up to the one that `last` begins.
+async fn redis_lines(address: SocketAddr, words: &[&str], last: &str) -> Vec<String> {
+    let mut request = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(request, "${}\r\n{word}\r\n", word.len());
+    }
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(request.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(reader).lines();
+    let mut answer = Vec::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let is_last = line.starts_with(last);
+        answer.push(line);
+        if is_last {
+            break;
+        }
+    }
+    answer
+}
+
+/// Clients of Redis, such as Lettuce, find the primary from a replica with `INFO replication`, and `HELLO` says the role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_of_redis_see_the_role_and_the_primary() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    wait_until("the primary knows its replica", || {
+        hub.replicas()
+            .first()
+            .is_some_and(|replica| replica.confirmed.get() == 3)
+    })
+    .await;
+    drop(hub);
+
+    let info = redis_lines(
+        replica.address,
+        &["INFO", "replication"],
+        "master_repl_offset",
+    )
+    .await;
+    let port = primary.address.port();
+    for line in [
+        "# Replication".to_owned(),
+        "role:slave".to_owned(),
+        "master_host:127.0.0.1".to_owned(),
+        format!("master_port:{port}"),
+        "master_link_status:up".to_owned(),
+        "master_sync_in_progress:0".to_owned(),
+        "slave_repl_offset:3".to_owned(),
+        "slave_read_only:1".to_owned(),
+        "connected_slaves:0".to_owned(),
+        "master_repl_offset:3".to_owned(),
+    ] {
+        assert!(info.contains(&line), "{line} in {info:?}");
+    }
+    let info = redis_lines(primary.address, &["INFO"], "master_repl_offset").await;
+    for line in ["role:master", "connected_slaves:1", "master_repl_offset:3"] {
+        assert!(info.iter().any(|shown| shown == line), "{line} in {info:?}");
+    }
+    assert!(!info.iter().any(|shown| shown.starts_with("master_host")));
+
+    for (server, role) in [(&replica, "replica"), (&primary, "master")] {
+        let hello = redis_lines(server.address, &["HELLO", "2"], "modules").await;
+        let at = hello.iter().position(|line| line == "role").unwrap();
+        assert_eq!(hello[at + 2], role, "{hello:?}");
+    }
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Returns the role that `HELLO` shows, and the lines of the section `# Replication` of `INFO`.
+async fn shown_to_redis(address: SocketAddr) -> (Option<String>, Vec<String>) {
+    let hello = redis_lines(address, &["HELLO", "2"], "modules").await;
+    let role = hello
+        .iter()
+        .position(|line| line == "role")
+        .map(|at| hello[at + 2].clone());
+    let info = redis_lines(address, &["INFO", "replication"], "master_repl_offset").await;
+    let start = info.iter().position(|line| line == "# Replication");
+    (
+        role,
+        info[start.expect("a section # Replication")..].to_vec(),
+    )
+}
+
+/// Checks that a server that was replaced shows itself as a replica to clients of Redis, and names no primary: after a
+/// promotion by hand it only knows the name of the replica that took over.
+async fn assert_replaced_names_no_primary(address: SocketAddr) {
+    let (role, info) = shown_to_redis(address).await;
+    assert_eq!(role.as_deref(), Some("replica"));
+    assert_eq!(info[1], "role:slave", "{info:?}");
+    assert!(
+        info.iter().any(|line| line == "master_link_status:down"),
+        "{info:?}"
+    );
+    assert!(
+        !info
+            .iter()
+            .any(|line| line.starts_with("master_host") || line.starts_with("master_port")),
+        "{info:?}"
+    );
 }

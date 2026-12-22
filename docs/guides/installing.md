@@ -1,7 +1,8 @@
 # Install Nova
 
-There are two ways. **With Docker**, you need nothing else and have a password from the start. **From source**, you need
-[Rust](https://rustup.rs) 1.90 or newer, and get the two programs `nova-server` and `nova-cli`.
+There are three ways. **With Docker**, you need nothing else and have a password from the start. **From a release**, you
+get the two programs `nova-server` and `nova-cli` ready to run, and on Linux a script that installs Nova as a service.
+**From source**, you need [Rust](https://rustup.rs) 1.90 or newer, and get the same two programs.
 
 Nova has no release yet. File formats and commands can still change, so don't keep the only copy of important data in
 it.
@@ -20,7 +21,8 @@ The second to last command builds Nova, which takes a few minutes the first time
 answers and the password is right.
 
 Programs on this computer connect to `127.0.0.1:7422` with the password from the file `.env`. Others on the network
-can't connect, because connections to this port aren't encrypted. To let them, see
+can't connect, because connections to this port aren't encrypted, and anyone in between could read the password and the
+data. Nova can also accept encrypted connections on an address of their own. To let others connect that way, see
 [on a network that you don't control](../OPERATIONS.md#on-a-network-that-you-dont-control).
 
 | To | Use |
@@ -32,6 +34,35 @@ can't connect, because connections to this port aren't encrypted. To let them, s
 | Stop, and **delete the data** | `docker compose down --volumes` |
 
 Nova also starts again by itself when Docker does, unless you stopped it.
+
+## From a release
+
+Each release has packages on its [GitHub page](https://github.com/adelekecode/Nova/releases) for Linux and macOS, each
+for `amd64` and `arm64`. On Linux they need glibc 2.31 or newer, as in Debian 11 and Ubuntu 20.04. Get the package for
+your machine and the file `SHA256SUMS`, check the package, and unpack it. With the version and platform that you want:
+
+```bash
+version=0.1.0 platform=linux-amd64
+curl -fLO "https://github.com/adelekecode/Nova/releases/download/v$version/nova-$version-$platform.tar.gz"
+curl -fLO "https://github.com/adelekecode/Nova/releases/download/v$version/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "nova-$version-$platform.tar.gz"
+cd "nova-$version-$platform"
+```
+
+On macOS, check it with `shasum -a 256 --check --ignore-missing SHA256SUMS` instead. The last line of the check has to
+say `OK`. The directory has `nova-server`, `nova-cli`, the changelog, and the licenses. Start the server with
+`./nova-server`, and go on as [from source](#from-source) below.
+
+**On Linux with systemd**, the package also has `install.sh` and the unit `nova-server.service`. The script installs
+Nova as a service that starts with the machine, keeps its data in `/var/lib/nova`, and listens on `127.0.0.1:7422`:
+
+```bash
+sudo ./install.sh ./nova-server ./nova-cli
+nova-cli PING
+```
+
+[As a service](../OPERATIONS.md#as-a-service) explains what it does, where the settings are, and how to remove it.
 
 ## From source
 
@@ -85,8 +116,11 @@ docker run --rm --volume nova_data:/data:ro --volume "$PWD/../nova-backup:/copy"
 tar -tzf ../nova-backup/nova-data.tar.gz
 ```
 
-The last command lists what is in the copy. Only go on if `./nova.wal` is there. The file holds all your data and isn't
-encrypted, so keep it where only you can read it. Then get the new version, and start it:
+The last command lists what is in the copy. Only go on if it has the directory `./segments/` and at least one log, a
+file whose name begins with `./nova` and ends with `.wal`, such as `./nova.wal` or `./nova-00000000000000000001.wal`.
+Every data directory has both from its first start. Your data is spread over all the files, so **keep the whole copy**:
+no single file holds all of it. The copy isn't encrypted, so keep it where only you can read it. Then get the new
+version, and start it:
 
 ```bash
 git pull
@@ -105,7 +139,8 @@ docker run --rm --volume nova_data:/data --volume "$PWD/../nova-backup:/copy:ro"
 docker compose up --detach --wait
 ```
 
-The first command only checks that the copy can be read. To go back to the earlier version as well, run
+The first command only checks that the copy can be read: look for `./segments/` and a log, as above, before you go on.
+The copy takes the place of the whole data directory. To go back to the earlier version as well, run
 `git checkout <commit>` and `docker compose build` before the second one.
 
 ### From source
@@ -127,10 +162,33 @@ cargo install --locked --path crates/cli
 To go back, stop the server, install the earlier commit in the same way, and start it with
 `nova-server --data-dir nova-data-before-update`.
 
+### From a release, as a service
+
+Stop Nova, and copy the data directory:
+
+```bash
+sudo systemctl stop nova-server
+sudo cp -a /var/lib/nova /var/lib/nova-before-update
+```
+
+Then get and check the new package as [above](#from-a-release), and run its `install.sh` in the same way. It puts the
+new programs in place and starts Nova again. Your settings in `/etc/nova/nova.toml` stay as they are.
+
+To go back, put the copy in the place of the data directory, and then run the `install.sh` of the earlier package in
+its directory. **This deletes everything that was written after the copy:**
+
+```bash
+sudo systemctl stop nova-server
+sudo rm -r /var/lib/nova
+sudo cp -a /var/lib/nova-before-update /var/lib/nova
+sudo ./install.sh ./nova-server ./nova-cli
+```
+
 ## Remove
 
 With Docker, `docker compose down --volumes` deletes the container **and all data**. From source, stop the server, run
-`cargo uninstall nova-server nova-cli`, and delete the directory `nova-data`, **which holds all data**.
+`cargo uninstall nova-server nova-cli`, and delete the directory `nova-data`, **which holds all data**. As a service, see
+[the end of that section](../OPERATIONS.md#as-a-service).
 
 ## If something goes wrong
 

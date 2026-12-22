@@ -17,7 +17,7 @@ import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
 import type { Backup, Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Rollup, SeriesName, Time } from "./types.ts";
-import { measurementOf, refusedError, Writer } from "./writer.ts";
+import { givenUp, measurementOf, refusedError, Writer } from "./writer.ts";
 
 const DEFAULT_PORT = 7422;
 /** How many measurements of a `writeMany` wait at once, at most. */
@@ -128,8 +128,10 @@ export class Nova {
     if (this.#outbox.isFull) {
       throw new NotStored(`not written, because ${this.#outbox.size} measurements wait already`, [parcel.measurement], false, this.#outbox.failure);
     }
-    const { left, refused, reason } = await this.#carryOut(call, [parcel]);
-    if (left.length + refused.length > 0) throw new NotStored("not stored", [parcel.measurement], false, reason);
+    const { left, refused, reason, mayBeStored } = await this.#carryOut(call, [parcel]);
+    if (left.length + refused.length > 0) {
+      throw new NotStored(mayBeStored ? "not confirmed, and may have been stored" : "not stored", [parcel.measurement], false, reason, mayBeStored);
+    }
   }
 
   /**
@@ -156,6 +158,7 @@ export class Nova {
     });
     const refused: Measurement[] = [];
     let refusal: NovaError | undefined;
+    let mayBeStored = false;
     for (let start = 0; start < parcels.length; ) {
       await this.#untilRoom();
       const part = parcels.slice(start, start + Math.min(PART, this.#outbox.room));
@@ -163,9 +166,10 @@ export class Nova {
       refused.push(...result.refused);
       if (result.refused.length > 0) refusal = result.reason;
       start += part.length;
+      mayBeStored ||= result.mayBeStored;
       if (result.left.length > 0 || part.length === 0) {
         const points = [...refused, ...result.left, ...parcels.slice(start).map(({ measurement }) => measurement)];
-        throw new NotStored(`${points.length} of ${parcels.length} were not stored`, points, false, result.reason ?? this.#outbox.failure);
+        throw new NotStored(givenUp(`${points.length} of ${parcels.length}`, mayBeStored), points, false, result.reason ?? this.#outbox.failure, mayBeStored);
       }
     }
     if (refused.length > 0) throw refusedError(refused, refusal);
@@ -317,7 +321,8 @@ export class Nova {
     this.#connections.close();
     const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason as NotStored] : []));
     const points = errors.flatMap((error) => error.points);
-    if (points.length > 0) throw new NotStored(`${points.length} were not stored`, points, false, errors[0]!.cause);
+    const mayBeStored = errors.some((error) => error.mayBeStored);
+    if (points.length > 0) throw new NotStored(givenUp(points.length, mayBeStored), points, false, errors[0]!.cause, mayBeStored);
   }
 
   #checkOpen(): void {
@@ -363,7 +368,8 @@ export class Nova {
     this.#calls.delete(call);
     const left = parcels.filter((parcel) => !parcel.isOver);
     this.#outbox.drop(left);
-    return { left: left.map(({ measurement }) => measurement), refused: call.refused, reason: call.reason };
+    const mayBeStored = left.some((parcel) => parcel.mayBeStored);
+    return { left: left.map(({ measurement }) => measurement), refused: call.refused, reason: call.reason, mayBeStored };
   }
 
   #attempted(failure: NovaError | undefined): void {
@@ -384,6 +390,8 @@ interface Result {
   left: Measurement[];
   refused: Measurement[];
   reason: NovaError | undefined;
+  /** Whether some of `left` may have been stored. */
+  mayBeStored: boolean;
 }
 
 /** A call of `write` or `writeMany`, which waits for its measurements. */

@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -385,12 +386,20 @@ fn settings() -> Vec<Setting> {
             "How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, \
              the default, sets no limit. Queries are answered either way",
             |config| &mut config.replication.max_lag_ms,
+        )
+        // 0 sets no limit, so it isn't unwise.
+        .unwise_between(
+            1,
+            1_000,
+            "a replica that is up to date is up to a second behind while nothing is written, since its primary says \
+             where it is once a second, so /ready can answer 503 for part of each second",
         ),
         setting(
             "primary_user",
             "The user as which a replica logs in to its primary. It needs the right replicate",
             |config| &mut config.replication.primary_user,
-        ),
+        )
+        .text(USER_NAME),
         setting(
             "primary_password_file",
             "A file with the password with which a replica logs in to its primary",
@@ -454,7 +463,8 @@ fn settings() -> Vec<Setting> {
             "voters_user",
             "The user as which a voter logs in to the others. It needs the right replicate",
             |config| &mut config.replication.failover.user,
-        ),
+        )
+        .text(USER_NAME),
         setting(
             "voters_password_file",
             "A file with the password with which a voter logs in to the others",
@@ -502,6 +512,9 @@ const OTHER_VARIABLES: [&str; 8] = [
 /// `nova-cli` uses `NOVA_PORT` itself.
 const OTHER_PREFIXES: [&str; 4] = ["NOVA_PORT", "NOVA_SERVICE_", "NOVA_BUILD_", "NOVA_TEST_"];
 
+/// What a setting that names a user can be.
+const USER_NAME: &str = "a user name, such as replica";
+
 /// One thing that can be set.
 struct Setting {
     name: &'static str,
@@ -509,14 +522,16 @@ struct Setting {
     field: Box<dyn Field>,
     /// The smallest number that can work. Smaller ones stop the server.
     least: u64,
-    /// Numbers below this can work, but probably not as intended. Says what happens.
-    unwise: Option<(u64, &'static str)>,
+    /// Numbers in this range can work, but probably not as intended. Says what happens.
+    unwise: Option<(Range<u64>, &'static str)>,
     /// Whether the number counts bytes, so that it can have a unit.
     is_size: bool,
     /// Whether the option can also follow every subcommand, and not only [`CHECK_CONFIG`].
     is_global: bool,
     /// Whether a file can have a list of texts, which stands for them separated by commas.
     is_list: bool,
+    /// What the text can be, where it isn't what its kind says, such as a name rather than an address.
+    text: Option<&'static str>,
 }
 
 /// Declares a setting that sets this field.
@@ -534,6 +549,7 @@ fn setting<T: Value>(
         is_size: false,
         is_global: false,
         is_list: false,
+        text: None,
     }
 }
 
@@ -543,8 +559,13 @@ impl Setting {
         self
     }
 
-    const fn unwise_below(mut self, number: u64, effect: &'static str) -> Self {
-        self.unwise = Some((number, effect));
+    const fn unwise_below(self, number: u64, effect: &'static str) -> Self {
+        self.unwise_between(0, number, effect)
+    }
+
+    /// Numbers from `least` up to but without `number` can work, but probably not as intended.
+    const fn unwise_between(mut self, least: u64, number: u64, effect: &'static str) -> Self {
+        self.unwise = Some((least..number, effect));
         self
     }
 
@@ -556,6 +577,12 @@ impl Setting {
 
     const fn in_lists(mut self) -> Self {
         self.is_list = true;
+        self
+    }
+
+    /// Says what the text can be, in place of what its kind says.
+    const fn text(mut self, values: &'static str) -> Self {
+        self.text = Some(values);
         self
     }
 
@@ -576,7 +603,7 @@ impl Setting {
     fn values(&self) -> String {
         let number = match (self.field.kind(), self.least) {
             (Kind::Switch, _) => return "true or false".to_owned(),
-            (Kind::Text(values), _) => return values.to_owned(),
+            (Kind::Text(values), _) => return self.text.unwrap_or(values).to_owned(),
             (Kind::Number, 0) => "a whole number".to_owned(),
             (Kind::Number, least) => format!("a whole number of at least {least}"),
         };
@@ -1073,8 +1100,8 @@ impl Loader {
             if number < setting.least {
                 let values = setting.values();
                 self.problems.push(format!("{origin} must be {values}"));
-            } else if let Some((limit, effect)) = setting.unwise
-                && number < limit
+            } else if let Some((unwise, effect)) = &setting.unwise
+                && unwise.contains(&number)
             {
                 self.warnings
                     .push(format!("{origin} is very low: {effect}"));

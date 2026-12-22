@@ -206,6 +206,8 @@ struct ActiveLog {
     /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
     /// else is written.
     unfinished: Option<Command>,
+    /// What waits for [`ActiveLog::unfinished`].
+    after_unfinished: AfterUnfinished,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
@@ -229,9 +231,31 @@ impl ActiveLog {
             changes: 0,
             term,
             unfinished: None,
+            after_unfinished: AfterUnfinished {
+                retry: None,
+                is_new_log_due: false,
+            },
             is_closed: false,
         }
     }
+}
+
+impl ActiveLog {
+    /// Returns whether nothing may be written before [`Shared::finish_command`]: a command that the log has, but not
+    /// its file, or the log of a new term waits.
+    const fn is_waiting(&self) -> bool {
+        self.unfinished.is_some() || self.after_unfinished.is_new_log_due
+    }
+}
+
+/// What waits until the command that the log has, but not its file, is carried out.
+#[derive(Clone, Copy)]
+struct AfterUnfinished {
+    /// When the thread that synchronizes tries it again, once it has failed there.
+    retry: Option<Instant>,
+    /// Whether a new log has to begin then, for a term or stream that a start found. Until then nothing can be
+    /// written, so nothing goes into this log under the old term.
+    is_new_log_due: bool,
 }
 
 /// Lets tests observe or fail the steps of a checkpoint.
@@ -1076,7 +1100,10 @@ impl Engine {
         let Some(mut log) = shared.try_lock_log() else {
             return Err(writes);
         };
+        // A command that the log has, but not its file, is carried out before anything else is written: a deletion
+        // starts a new log, so a write after it in this one would count as being before it.
         let is_ready = !log.is_closed
+            && !log.is_waiting()
             && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
@@ -2130,10 +2157,6 @@ impl Shared {
         result
     }
 
-    /// Starts a new log and seals the points of the old one, so that they can move to disk.
-    ///
-    /// The old log is made durable first, because recovery relies on every log but the last being
-    /// complete. If this fails, the old log stays in use, and the next commit tries again.
     /// Moves the points that arrived last to disk once the first of them has been in memory for longer than
     /// [`MemoryLimits::segment_age`], if writing them fits in the memory now. Writes go on in the meantime.
     pub fn seal_if_old(&self) {
@@ -2146,7 +2169,27 @@ impl Shared {
         }
     }
 
+    /// Starts a new log and seals the points of the old one, so that they can move to disk.
+    ///
+    /// The old log is made durable first, because recovery relies on every log but the last being
+    /// complete. If this fails, the old log stays in use, and the next commit tries again.
+    ///
+    /// A command that the log has, but not its file, is carried out first. A start only looks for one at the end of
+    /// the last log, so it would be forgotten in an older one. If that fails, the log stays in use as well. Not for the
+    /// background thread, since carrying out a deletion can wait for it.
     fn replace_log(&self, log: &mut ActiveLog) {
+        let number = log.number;
+        if let Err(error) = self.finish_command(log) {
+            if !log.is_stuck {
+                warn!(%error, "failed to carry out a change again; the current log stays in use");
+            }
+            log.is_stuck = true;
+            return;
+        }
+        // A deletion starts a new log of its own.
+        if log.number != number {
+            return;
+        }
         if let Err(error) = self.try_replace_log(log) {
             if !log.is_stuck {
                 warn!(%error, "failed to start a new log; the current one stays in use");
@@ -2175,9 +2218,10 @@ impl Shared {
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
-        let (unfinished, is_closed) = (log.unfinished.take(), log.is_closed);
+        let (unfinished, after, is_closed) =
+            (log.unfinished.take(), log.after_unfinished, log.is_closed);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
-        (log.unfinished, log.is_closed) = (unfinished, is_closed);
+        (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }
@@ -2296,15 +2340,17 @@ impl Shared {
         }
     }
 
+    /// Changes the rules as [`SharedRules::change`] does, with `log` writing the change to the log.
     fn change_rules(
         &self,
         change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+        log: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
         let store = |rules: &StoredRules| {
             let store = || Ok(store_rules(&self.directory, rules)?);
             self.with_reserve(store)
         };
-        let is_changed = self.rules.change(store, change)?;
+        let is_changed = self.rules.change(store, change, log)?;
         if is_changed {
             self.require(RequiredFiles::RULES);
         }

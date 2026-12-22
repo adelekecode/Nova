@@ -109,7 +109,8 @@ class RedisConnection implements Connection {
 /** Nova's errors are a code and a text. */
 function serverError(error: ErrorReply): ServerError {
   const [, code = "ERR", message = error.message] = /^([A-Z_]+) (.*)$/s.exec(error.message) ?? [];
-  return new ServerError(code, message);
+  // Redis clients know a replica by READONLY, so Nova sends that code over RESP. Its own name is READ_ONLY.
+  return new ServerError(code === "READONLY" ? "READ_ONLY" : code, message);
 }
 
 /** Says what to do in the words of this package. The server's are for people who write commands. */

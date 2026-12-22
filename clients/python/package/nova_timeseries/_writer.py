@@ -26,6 +26,10 @@ _FIRST_PAUSE = 0.1
 _LAST_PAUSE = 5.0
 # Reasons that can go away by themselves. All others stay the same for the same points.
 _TEMPORARY = ("MEMORY_LIMIT", "DISK_FULL", "IO")
+# The server isn't the primary, or can't be sure that it still is. Another server can take over within seconds.
+_NOT_PRIMARY = ("READ_ONLY", "REPLACED", "NO_MAJORITY")
+# Points with this answer may have been stored.
+_MAY_BE_STORED = "NO_MAJORITY"
 # Prometheus uses this label for the name of the metric, so Nova doesn't store it.
 _RESERVED_LABEL = "__name__"
 
@@ -41,15 +45,20 @@ class NewPoint(NamedTuple):
 class NotStored(Exception):
     """Nova didn't confirm that some points are stored. ``__cause__`` says why, if the server or the connection did.
 
-    If the connection was lost, they can be stored anyway. Writing them again is safe.
+    If the connection was lost, or a server answered ``NO_MAJORITY``, they can be stored anyway. Writing them again is
+    safe.
     """
 
-    def __init__(self, message: str, points: list[NewPoint], still_waiting: bool) -> None:
+    def __init__(
+        self, message: str, points: list[NewPoint], still_waiting: bool, may_be_stored: bool = False
+    ) -> None:
         super().__init__(message)
         self.points = points
         """The points without a confirmation."""
         self.still_waiting = still_waiting
         """Whether the writer keeps them and goes on trying. If not, they are only here."""
+        self.may_be_stored = may_be_stored
+        """Whether a server answered ``NO_MAJORITY`` to some of them, so that they may have been stored."""
 
 
 class _Waiting(NamedTuple):
@@ -66,7 +75,9 @@ class Writer:
     written before. After ``write`` alone, it is only in the memory of this program. Use a ``with`` block, which calls
     ``close`` at its end. If the program ends without that, points that still wait are lost.
 
-    While the server can't be reached or has no room, the points are kept and written again and again. This is safe,
+    While the server can't be reached, has no room, or isn't the primary, the points are kept and written again and
+    again. After an answer that says that another server is or may become the primary, the connections that aren't in
+    use are closed, so that new ones can reach it if the address follows the primary. This is safe,
     because a point with the same series and time replaces the one before. The only exception: if something else writes
     another value for the same series and time, or deletes it, in the meantime, then repeating brings back the value
     from here.
@@ -113,6 +124,8 @@ class Writer:
         self._wanted = 0
         self._refused: list[NewPoint] = []
         self._refusal: BaseException | None = None
+        # How many of the points that wait, counted from the first, got NO_MAJORITY, so that they may be stored.
+        self._may_be_stored = 0
         # Why the last attempt failed. The points of that attempt still wait.
         self._failure: BaseException | None = None
         self._is_closed = False
@@ -167,7 +180,11 @@ class Writer:
                 raise _refused(refused) from self._refusal
             if not is_done:
                 points = [waiting.point for waiting in self._waiting]
-                raise NotStored(f"{len(points)} points still wait to be stored", points, True) from self._failure
+                may_be_stored = self._may_be_stored > 0
+                message = "still wait to be stored"
+                if may_be_stored:
+                    message = "still wait for a confirmation, and may have been stored"
+                raise NotStored(f"{len(points)} points {message}", points, True, may_be_stored) from self._failure
 
     def close(self) -> None:
         """Does the same as ``flush``, and ends the writer. Points that aren't stored by then are only in the error."""
@@ -182,10 +199,13 @@ class Writer:
                 self._given_up.set()
                 self._changed.notify_all()
             points = self._refused + [waiting.point for waiting in self._waiting]
+            may_be_stored = self._may_be_stored > 0
             self._refused = []
             self._waiting.clear()
+            self._may_be_stored = 0
             if not is_done:
-                raise NotStored(f"{len(points)} points were not stored", points, False) from self._failure
+                message = "weren't confirmed, and may have been stored" if may_be_stored else "were not stored"
+                raise NotStored(f"{len(points)} points {message}", points, False, may_be_stored) from self._failure
             if points:
                 raise _refused(points) from self._refusal
 
@@ -231,6 +251,9 @@ class Writer:
             # Whatever it is, the thread has to go on. Otherwise, nobody would learn about it.
             except Exception as error:
                 failure = error
+            if any(_code(answer) in _NOT_PRIMARY for answer in answers):
+                # The connection that got it is back in the pool. New ones can reach the server that took over.
+                self._redis.connection_pool.disconnect(inuse_connections=False)
             with self._changed:
                 if self._given_up.is_set():
                     return
@@ -277,7 +300,11 @@ class Writer:
         """Removes the points that were stored or refused, and returns why the others have to wait."""
         for batch, answer in zip(batches, answers):
             if isinstance(answer, redis.ResponseError):
-                if str(answer).split(" ", 1)[0] in _TEMPORARY:
+                code = _code(answer)
+                if code in _TEMPORARY or code in _NOT_PRIMARY:
+                    if code == _MAY_BE_STORED:
+                        # These wait at the front, because the batches before were stored or refused.
+                        self._may_be_stored = max(self._may_be_stored, len(batch))
                     # Later batches are written again too, even if they are stored. Otherwise, an older value could
                     # replace a newer one for the same time.
                     return answer
@@ -288,7 +315,18 @@ class Writer:
             for _ in batch:
                 self._waiting.popleft()
             self._finished += len(batch)
+            self._may_be_stored = max(self._may_be_stored - len(batch), 0)
         return None
+
+
+def _code(answer: object) -> str | None:
+    """Returns the code of an error of the server, such as ``MEMORY_LIMIT``."""
+    if not isinstance(answer, redis.ResponseError):
+        return None
+    # redis-py knows a replica's answer by its code READONLY, and leaves it out of the message.
+    if isinstance(answer, redis.ReadOnlyError):
+        return "READ_ONLY"
+    return str(answer).split(" ", 1)[0]
 
 
 def _refused(points: list[NewPoint]) -> NotStored:

@@ -362,12 +362,12 @@ fn over_time(
             if is_counter && increase > 0.0 && first >= 0.0 {
                 to_start = to_start.min(sampled * (first / increase));
             }
-            let result = increase * ((sampled + to_start + to_end) / sampled);
+            let mut factor = (sampled + to_start + to_end) / sampled;
             if function == Function::Rate {
-                result / seconds(end - start)
-            } else {
-                result
+                // Prometheus divides before it multiplies, which decides the last digit.
+                factor /= seconds(end - start);
             }
+            increase * factor
         }
         Function::Time => unreachable!("it has no window"),
     })

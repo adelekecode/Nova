@@ -71,10 +71,93 @@ pub struct PrimaryReport {
     pub position: Option<Position>,
     pub behind_changes: Option<u64>,
     pub behind_ms: Option<u64>,
+    /// How long ago this replica last heard from its primary, in milliseconds. Not known until it did.
+    pub heard_ms_ago: Option<u64>,
     /// How far this server's clock is ahead of the primary's, in milliseconds. Not known until the primary said.
     pub clock_off_ms: Option<i64>,
     /// How this server's clock or default limit differs from the primary's, if it does by too much.
     pub unfit: Option<String>,
+}
+
+/// Returns the section `# Replication` of `INFO`, with the fields of Redis that clients such as Lettuce read to find
+/// the primary: `role:slave`, `master_host`, and `master_port`. Fields that Nova has no equivalent for are left out, and
+/// so are the lines `slaveN`, since a primary doesn't know at which address its replicas take clients. A witness has
+/// no such section, as it has no data.
+pub fn redis_info(hub: Option<&Hub>) -> Option<String> {
+    let Some(hub) = hub else {
+        return replication_section(Role::Off, None, 0, 0, false);
+    };
+    let report = hub.report();
+    replication_section(
+        report.role,
+        report.primary.as_ref(),
+        report.replicas.len(),
+        report.position.unwrap_or(0),
+        hub.lacks_data(),
+    )
+}
+
+/// Writes the section `# Replication` for a server in `role`. `primary` is there only on a replica that follows its
+/// primary, and its address is the one that the replica connects to. A server that was replaced isn't given one: after
+/// a promotion by hand it only knows the name of the replica that took over, so it shows no `master_host`.
+fn replication_section(
+    role: Role,
+    primary: Option<&PrimaryReport>,
+    replicas: usize,
+    position: u64,
+    lacks_data: bool,
+) -> Option<String> {
+    let follows = match role {
+        Role::Witness => return None,
+        // A server that was replaced refuses writes, so clients must not take it for the primary.
+        Role::Replica | Role::Installing | Role::Replaced => true,
+        Role::Off | Role::Primary | Role::HandingOver => false,
+    };
+    let mut lines = vec![
+        "# Replication".to_owned(),
+        format!("role:{}", if follows { "slave" } else { "master" }),
+    ];
+    if follows {
+        if let Some((host, port)) = primary.and_then(|primary| host_and_port(&primary.address)) {
+            lines.push(format!("master_host:{host}"));
+            lines.push(format!("master_port:{port}"));
+        }
+        let connected = primary.is_some_and(|primary| primary.connected);
+        lines.push(format!(
+            "master_link_status:{}",
+            if connected { "up" } else { "down" }
+        ));
+        let heard = primary.and_then(|primary| primary.heard_ms_ago);
+        let seconds = heard.map_or(-1, |ms| i64::try_from(ms / 1000).unwrap_or(i64::MAX));
+        lines.push(format!("master_last_io_seconds_ago:{seconds}"));
+        lines.push(format!("master_sync_in_progress:{}", u8::from(lacks_data)));
+        lines.push(format!("slave_repl_offset:{position}"));
+        lines.push("slave_read_only:1".to_owned());
+    }
+    lines.push(format!("connected_slaves:{replicas}"));
+    lines.push(format!("master_repl_offset:{position}"));
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Splits an address such as `10.0.0.5:7422` or `[::1]:7422` into the host, without brackets, and the port.
+fn host_and_port(address: &str) -> Option<(&str, u16)> {
+    let (host, port) = address.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// Returns the role that `HELLO` shows to clients of Redis: `master` or `replica`, as Redis says, or none on a witness,
+/// as Redis shows none in Sentinel mode.
+pub fn redis_role(hub: Option<&Hub>) -> Option<&'static str> {
+    match hub.map_or(Role::Off, Hub::role) {
+        Role::Witness => None,
+        Role::Replica | Role::Installing | Role::Replaced => Some("replica"),
+        Role::Off | Role::Primary | Role::HandingOver => Some("master"),
+    }
 }
 
 /// Measures the logs that are kept for replicas now and then, until the server stops. Measuring reads a directory, so
@@ -115,7 +198,8 @@ impl Hub {
             let address = self.primary_address();
             let mut following = self.lock_following();
             let heard = following.primary.as_ref().map(|state| state.position);
-            let since = following.heard_at.map_or(0, |at| millis(at.elapsed()));
+            let heard_ms_ago = following.heard_at.map(|at| millis(at.elapsed()));
+            let since = heard_ms_ago.unwrap_or(0);
             let behind_ms = heard.map(|_| following.lag.behind_ms(own, since));
             PrimaryReport {
                 address,
@@ -124,6 +208,7 @@ impl Hub {
                 position: heard,
                 behind_changes: heard.map(|heard| heard.get().saturating_sub(own.get())),
                 behind_ms,
+                heard_ms_ago,
                 clock_off_ms: comparison.map(|comparison| comparison.clock_off_ms),
                 unfit,
             }
@@ -368,5 +453,133 @@ impl FailoverReport {
             "Elections that this server won.",
             self.wins,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_replication::Role;
+
+    use super::{PrimaryReport, host_and_port, replication_section};
+
+    fn primary(address: &str, connected: bool, heard_ms_ago: Option<u64>) -> PrimaryReport {
+        PrimaryReport {
+            address: address.to_owned(),
+            connected,
+            failure: None,
+            position: None,
+            behind_changes: None,
+            behind_ms: None,
+            heard_ms_ago,
+            clock_off_ms: None,
+            unfit: None,
+        }
+    }
+
+    fn lines(section: Option<String>) -> Vec<String> {
+        let section = section.expect("a section");
+        assert!(section.ends_with("\r\n"), "{section:?}");
+        section
+            .trim_end()
+            .split("\r\n")
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_primary_and_a_single_server_show_the_role_master() {
+        for role in [Role::Off, Role::Primary, Role::HandingOver] {
+            assert_eq!(
+                lines(replication_section(role, None, 2, 7, false)),
+                [
+                    "# Replication",
+                    "role:master",
+                    "connected_slaves:2",
+                    "master_repl_offset:7"
+                ],
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replica_names_its_primary() {
+        let following = primary("10.0.0.5:7422", true, Some(2_500));
+        assert_eq!(
+            lines(replication_section(
+                Role::Replica,
+                Some(&following),
+                0,
+                7,
+                false
+            )),
+            [
+                "# Replication",
+                "role:slave",
+                "master_host:10.0.0.5",
+                "master_port:7422",
+                "master_link_status:up",
+                "master_last_io_seconds_ago:2",
+                "master_sync_in_progress:0",
+                "slave_repl_offset:7",
+                "slave_read_only:1",
+                "connected_slaves:0",
+                "master_repl_offset:7",
+            ]
+        );
+        let ipv6 = primary("[::1]:7422", false, None);
+        let shown = lines(replication_section(Role::Replica, Some(&ipv6), 0, 0, true));
+        for line in [
+            "master_host:::1",
+            "master_port:7422",
+            "master_link_status:down",
+            "master_last_io_seconds_ago:-1",
+            "master_sync_in_progress:1",
+        ] {
+            assert!(
+                shown.iter().any(|shown| shown == line),
+                "{line} in {shown:?}"
+            );
+        }
+    }
+
+    /// A server that was replaced refuses writes, and may only know the name of the server that took over.
+    #[test]
+    fn a_replaced_server_and_one_without_a_primary_name_none() {
+        for role in [Role::Replaced, Role::Installing, Role::Replica] {
+            let shown = lines(replication_section(role, None, 0, 5, false));
+            assert_eq!(shown[1], "role:slave", "{role:?}");
+            assert!(
+                shown.iter().any(|line| line == "master_link_status:down"),
+                "{shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|line| line.starts_with("master_host")),
+                "{shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|line| line.starts_with("master_port")),
+                "{shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_witness_has_no_section() {
+        assert_eq!(replication_section(Role::Witness, None, 0, 0, false), None);
+    }
+
+    #[test]
+    fn addresses_are_split_into_host_and_port() {
+        assert_eq!(host_and_port("10.0.0.5:7422"), Some(("10.0.0.5", 7422)));
+        assert_eq!(host_and_port("[::1]:7422"), Some(("::1", 7422)));
+        assert_eq!(host_and_port("[fe80::1]:1"), Some(("fe80::1", 1)));
+        assert_eq!(
+            host_and_port("db.example.com:7422"),
+            Some(("db.example.com", 7422))
+        );
+        for address in ["", "test", "a:b", ":7422", "[]:7422", "host:99999"] {
+            assert_eq!(host_and_port(address), None, "{address}");
+        }
     }
 }
