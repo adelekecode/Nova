@@ -2129,6 +2129,7 @@ impl Shared {
                 replication.notify();
             }
             log.changes += frames.len() as u64;
+            self.note_end(log);
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
             // A mark in front of the frames counts too.
