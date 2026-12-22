@@ -15,7 +15,7 @@ use nova_replication::{Position, Role, Term, TermId, Terms};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Hub, Report, save};
+use super::{Hub, Report, fit::Fit, save};
 use crate::commands::Refusal;
 
 /// How long a replica waits for the last changes of its primary before it gives up a planned promotion.
@@ -214,10 +214,36 @@ impl Hub {
         if self.lacks_data() {
             return Err(copy_incomplete());
         }
+        if through_voters && !force {
+            // The primary would hand over, and then nobody would take over.
+            let reason = match self.fit() {
+                Fit::Fits => None,
+                Fit::Unknown => Some(
+                    "this replica hasn't heard from its primary since it started, so it can't compare its clock and \
+                     default limit with the primary's"
+                        .to_owned(),
+                ),
+                Fit::Unfit(reasons) => Some(reasons),
+            };
+            if let Some(reason) = reason {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "the voters wouldn't elect this replica: {reason}. REPLICA PROMOTE FORCE makes it stand all \
+                         the same, once the primary's lease is over"
+                    ),
+                ));
+            }
+        }
         if through_voters && force {
             // The primary is gone, or the person decided not to wait for it: the voters still choose.
             let (term, id) = self.stand(true).await?;
-            return self.elect(term, id).await;
+            let elected = self.elect(term, id).await;
+            if elected.is_err() {
+                // The voters needn't wait for a lease that this server can't use.
+                self.release_lease();
+            }
+            return elected;
         }
         let (sender, receiver) = oneshot::channel();
         let promotion = Promotion {
@@ -296,6 +322,8 @@ impl Hub {
             .map(|term| promoted_message(&term))
             .map_err(|error| {
                 warn!(error = format!("{error:#}"), "can't become the primary");
+                // If the voters elected it, they needn't wait for a lease that it can't use.
+                self.release_lease();
                 Refusal::new("PROMOTE_FAILED", format!("{error:#}"))
             })
     }
