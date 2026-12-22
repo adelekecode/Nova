@@ -536,7 +536,7 @@ impl Node {
             && now >= candidacy.until
         {
             self.role = Role::Follower;
-            self.election_at = Some(now + self.jitter());
+            self.election_at = Some(now + self.jitter(now));
         }
         self.ask_again(&mut out, now);
         self.resume_now(&mut out, now);
@@ -554,7 +554,7 @@ impl Node {
         }
         if self.wants_election(now) {
             match self.election_at {
-                None => self.election_at = Some(now + self.jitter()),
+                None => self.election_at = Some(now + self.jitter(now)),
                 Some(at) if now >= at => {
                     self.election_at = None;
                     self.stand(&mut out, now, true);
@@ -1031,16 +1031,28 @@ impl Node {
         }
     }
 
-    /// A random wait before it asks for votes, half as long if no replica told it of a longer history.
-    fn jitter(&mut self) -> Millis {
-        let longest = self.setup.timing.jitter_ms.max(1);
-        let wait = self.next_random() % longest;
-        let best = self
+    /// A wait before it asks for votes: random, up to half of `jitter_ms`, after a whole `jitter_ms` for each replica
+    /// that should go first. That is one that may stand and told this one, within `prefer_ms`, of a longer history, or
+    /// of the same one from an earlier place. Replicas with the same history then don't stand at the same moment, which
+    /// could split the votes so that nobody wins until the next try.
+    fn jitter(&mut self, now: Millis) -> Millis {
+        let span = self.setup.timing.jitter_ms.max(2);
+        let prefer_ms = self.setup.timing.prefer_ms;
+        let ahead = self
             .reports
             .iter()
-            .flatten()
-            .all(|report| report.history <= self.history);
-        if best { wait / 2 } else { wait }
+            .enumerate()
+            .filter(|&(voter, report)| {
+                voter != self.setup.me
+                    && report.is_some_and(|report| {
+                        report.may_stand
+                            && report.at + prefer_ms > now
+                            && (report.history > self.history
+                                || (report.history == self.history && voter < self.setup.me))
+                    })
+            })
+            .count();
+        ahead as Millis * span + self.next_random() % (span / 2)
     }
 
     fn random_term_id(&mut self) -> TermId {

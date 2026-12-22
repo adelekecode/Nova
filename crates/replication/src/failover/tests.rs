@@ -1481,3 +1481,57 @@ fn a_voter_reports_only_an_answer_that_changed() {
     assert_eq!(reported(ask(false, 2), 5_300), []);
     assert_eq!(reported(ask(true, 3), 5_400), [(3, true, Reason::Yes)]);
 }
+
+/// Runs three voters with data until the primary, voter 0, holds a lease, then lets nothing from it arrive. Returns
+/// how long the replicas took to elect one of them, by how much the term rose, and how often a voter crashed meanwhile.
+fn nothing_from_the_primary(seed: u64) -> (Millis, u64, u64) {
+    let mut sim = Sim::new(
+        seed,
+        Chaos {
+            witness: false,
+            drift: 0,
+            ..THREE
+        },
+    );
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    assert_eq!(sim.holder(), Some(0), "seed {seed}");
+    let term = sim.slots[0].node.as_ref().unwrap().votes().term;
+    sim.blocked = vec![(0, 1), (0, 2)];
+    let cut = sim.now;
+    let mut crashes = 0;
+    loop {
+        for voter in 0..3 {
+            if sim.slots[voter].node.is_none() && sim.now >= sim.slots[voter].down_until {
+                sim.start(voter, None);
+                crashes += 1;
+            }
+        }
+        sim.step().unwrap();
+        sim.now += STEP;
+        if let Some(holder @ (1 | 2)) = sim.holder() {
+            let won = sim.slots[holder].node.as_ref().unwrap().votes().term;
+            return (sim.now - cut, won - term, crashes);
+        }
+        assert!(sim.now - cut < 60_000, "seed {seed}: nobody took over");
+    }
+}
+
+/// Replicas with the same history don't stand at the same moment: the one at the earlier place goes first, and the
+/// other a whole random wait later. Otherwise both could vote for themselves in one term, and nobody would win it.
+#[test]
+fn replicas_with_the_same_history_stand_one_after_the_other() {
+    let mut slow = Vec::new();
+    for seed in 0..1_000 {
+        let (took, rose, crashes) = nothing_from_the_primary(seed);
+        if crashes == 0 && (rose > 1 || took >= 6_000) {
+            slow.push((seed, took, rose));
+        }
+    }
+    assert!(
+        slow.is_empty(),
+        "split or slow takeovers (seed, ms, term increase): {slow:?}"
+    );
+}
