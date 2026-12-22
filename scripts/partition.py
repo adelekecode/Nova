@@ -45,6 +45,10 @@ GOAL_SECONDS = 7.0
 # After a voter confirmed a lease, it votes for nobody else for the lease and this long.
 EXTRA_SECONDS = 1.0
 READ_CHUNK = 5_000
+# What `REPLICA` says of failover: who a server takes for the primary, whom it waits for, and why the voters refused it.
+FAILOVER_FACTS = ("role", "failover_term", "failover_failing", "failover_waits_for", "failover_refused", "failure")
+# How often the facts are read during a cut.
+SAMPLE_SECONDS = 0.5
 
 
 class Failure(Exception):
@@ -196,9 +200,9 @@ def request(address, command, timeout=5.0):
         return None
 
 
-def replica_report(address):
+def replica_report(address, timeout=2.0):
     """The facts of `REPLICA` as a dictionary, or None if the server doesn't answer."""
-    answer = request(address, "REPLICA", timeout=2.0)
+    answer = request(address, "REPLICA", timeout=timeout)
     if not answer or not answer.startswith("REPLICA "):
         return None
     facts = {}
@@ -432,7 +436,7 @@ class Cluster:
         self.show_lag(title, before)
         started = time.monotonic()
         cut(before)
-        time.sleep(seconds)
+        seen = self.sample_failover(started + seconds)
         others = [voter for voter in self.data_voters() if voter != before]
         firsts = [write[2] for voter in others for write in self.confirmed_by(voter, started)]
         if self.network.trial or expect_takeover is None:
@@ -440,11 +444,13 @@ class Cluster:
         elif expect_takeover:
             if not firsts:
                 self.fail(f"{title}: nobody took over within {seconds} s")
+                self.show_seen(title, seen)
             else:
                 taken = min(firsts) - started
                 print(f"{title}: a write was confirmed by another voter after {taken:.2f} s", flush=True)
                 if taken >= GOAL_SECONDS:
                     self.fail(f"{title}: taking over took {taken:.2f} s, not less than {GOAL_SECONDS} s")
+                    self.show_seen(title, seen)
         else:
             if firsts:
                 self.fail(f"{title}: another voter confirmed writes")
@@ -453,7 +459,55 @@ class Cluster:
             after = self.terms()
             if after != terms:
                 self.fail(f"{title}: the terms changed from {terms} to {after}")
+        self.show_failover(title)
         self.settle(title)
+
+    def failover_facts(self, timeout=2.0):
+        """What `REPLICA` says of failover on each data voter, as a dictionary for each, or None for no answer."""
+        found = {}
+        for voter in self.data_voters():
+            facts = replica_report(self.servers[voter].address, timeout)
+            found[voter] = None if facts is None else {name: facts[name] for name in FAILOVER_FACTS if name in facts}
+        return found
+
+    def show_failover(self, title):
+        """Prints what each data voter says of failover, before the links heal."""
+        parts = []
+        for voter, facts in self.failover_facts().items():
+            text = "no answer" if facts is None else " ".join(f"{name}={value}" for name, value in facts.items())
+            parts.append(f"voter {voter}: {text}")
+        print(f"{title}: at the end, " + "; ".join(parts), flush=True)
+
+    def sample_failover(self, until):
+        """Waits until `until`, and meanwhile reads the failover facts of each data voter. Returns, for each, the
+        refusals and failures that it reported, with when they were first seen, since a server that takes over late
+        no longer shows why it didn't earlier."""
+        seen = {voter: [] for voter in self.data_voters()}
+        started = time.monotonic()
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                return seen
+            sampled = time.monotonic()
+            for voter, facts in self.failover_facts(timeout=max(0.1, min(1.0, left))).items():
+                if not facts:
+                    continue
+                for name in ("failover_refused", "failure"):
+                    value = facts.get(name)
+                    if value and all(old != (name, value) for _, old in seen[voter]):
+                        seen[voter].append((sampled - started, (name, value)))
+                if facts.get("failover_failing") == "true" and all(old[0] != "failover_failing"
+                                                                    for _, old in seen[voter]):
+                    seen[voter].append((sampled - started, ("failover_failing", "true")))
+            time.sleep(max(0.0, min(SAMPLE_SECONDS - (time.monotonic() - sampled), until - time.monotonic())))
+
+    def show_seen(self, title, seen):
+        """Prints the refusals and failures seen during a cut, for a takeover that didn't come or came late."""
+        for voter, found in seen.items():
+            if not found:
+                print(f"{title}: voter {voter} reported no refusal or failure during the cut", flush=True)
+            for at, (name, value) in found:
+                print(f"{title}: voter {voter} after {at:.1f} s: {name}={value}", flush=True)
 
     def show_lag(self, title, primary):
         """Prints how far each replica is behind the primary just before the cut, since that decides how many
@@ -514,6 +568,7 @@ class Cluster:
                 self.network.drop(sender, receiver, self.options.loss)
         self.network.delay(20)
         time.sleep(cut_seconds * 2)
+        self.show_failover("lossy links")
         self.settle("lossy links")
 
         print(f"flapping links for {self.options.flap_seconds} s, seed {self.options.seed}", flush=True)
@@ -531,6 +586,7 @@ class Cluster:
                     self.network.drop(first, second, self.options.loss)
                     self.network.drop(second, first, self.options.loss)
             time.sleep(self.random.uniform(0.5, 3.0))
+        self.show_failover("flapping links")
         self.settle("flapping links")
 
     def check_one_writer_at_a_time(self, writes):
