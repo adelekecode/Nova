@@ -589,6 +589,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             self.refuse(request.kind(), refusal).await;
             return Ok(false);
         }
+        let changes = changes_data(&request);
         match request {
             redis::Request::Replicate(lowest, highest) => {
                 return Ok(self.start_replicating(lowest, highest).await);
@@ -598,10 +599,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
             redis::Request::Connection(command) => return self.manage(command).await,
             redis::Request::Login(login) => return self.authenticate(&login).await,
-            redis::Request::Nova(command) => self.execute(command).await,
+            redis::Request::Nova(command) => self.execute(command, changes).await,
             redis::Request::Info => self.show_info().await,
             redis::Request::Replica(command) => self.execute_replica(command).await,
-            redis::Request::TimeSeries(command) => self.execute_redis(command).await,
+            redis::Request::TimeSeries(command) => self.execute_redis(command, changes).await,
         }
         Ok(false)
     }
@@ -617,6 +618,18 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Refuses to confirm a write while this primary holds no lease from the voters of automatic failover.
     fn lease_refusal(&self) -> Option<Refusal> {
         self.services.replication.as_ref()?.lease_refusal()
+    }
+
+    /// Refuses to confirm a request that `changes` data, such as a deletion, once it is carried out, while this primary
+    /// holds no lease. Writes of points are checked as they are confirmed, in [`Self::finish_pending`].
+    fn confirm_change<T>(&self, changes: bool, answered: Result<T, Refusal>) -> Result<T, Refusal> {
+        if changes
+            && answered.is_ok()
+            && let Some(refusal) = self.lease_refusal()
+        {
+            return Err(refusal);
+        }
+        answered
     }
 
     /// Refuses all but logging in, `VOTE`, and `REPLICA` on a witness, which has no data.
@@ -822,7 +835,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Carries out a command, or starts to if it is a write.
-    async fn execute(&mut self, command: Command) {
+    async fn execute(&mut self, command: Command, changes: bool) {
         let started = Instant::now();
         let kind = RequestKind::from(&command);
         let metrics = self.services.monitor.metrics.request(kind);
@@ -835,6 +848,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
                 let answered = commands::execute(command, self.services).await;
+                let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
             Err(refusal) => {
@@ -863,7 +877,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Carries out one of the time-series commands of Redis, or starts to.
-    async fn execute_redis(&mut self, command: TimeSeriesCommand) {
+    async fn execute_redis(&mut self, command: TimeSeriesCommand, changes: bool) {
         let started = Instant::now();
         let kind = timeseries::Prepared::kind(&command);
         let running = self.services.monitor.metrics.request(kind).running.enter();
@@ -913,6 +927,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 };
                 let answered = timeseries::read(command, &self.services.queries, version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
+                let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
             Err(refusal) => {
@@ -963,7 +978,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             let result = result.unwrap_or(Ok(()));
             let writes = match (result, creation.writes) {
                 (Ok(()) | Err(EngineError::SeriesExists), Some(writes)) => writes,
-                (Ok(()), None) => Writes::known(Ok(Reply::ok())),
+                (Ok(()), None) => Writes::known(self.confirm_change(true, Ok(Reply::ok()))),
                 (Err(EngineError::SeriesExists), None) => {
                     Writes::known(Err(Refusal::new("ERR", "TSDB: key already exists")))
                 }

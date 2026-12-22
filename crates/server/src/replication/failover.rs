@@ -13,7 +13,7 @@
 //! number, so the write path takes no lock for it.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     fs::{self, File},
     io::{self, Write},
     net::{IpAddr, ToSocketAddrs, UdpSocket},
@@ -30,8 +30,8 @@ use anyhow::{Context, bail};
 use nova_replication::{
     Position, Role, StreamId, TermId,
     failover::{
-        Envelope, History, Millis, Node, Output, Setup, Timing, VOTES_FILE_NAME, VoterMessage,
-        VotersChecksum, Votes, decode_voter, encode_voter,
+        Envelope, History, Millis, Node, Output, Reason, Setup, Timing, VOTES_FILE_NAME,
+        VoterMessage, VotersChecksum, Votes, decode_voter, encode_voter,
     },
 };
 use tokio::{
@@ -45,8 +45,10 @@ use tracing::{info, warn};
 use super::{Hub, ReplicationState, encrypt, is_local};
 use crate::commands::Refusal;
 
-/// The versions of the messages between voters that this server speaks.
-const VERSION: u32 = 1;
+/// The versions of the messages between voters that this server speaks. Version 2 added the round to `RELEASE`, which
+/// a voter of version 1 would follow even when it came late, so the two don't vote together, and the age of the
+/// candidate's data to `ASK`.
+const VERSION: u32 = 2;
 /// How often the voter looks at its clock.
 const TICK: Duration = Duration::from_millis(50);
 /// Messages that wait for a connection to another voter. Older ones are worth little.
@@ -213,6 +215,38 @@ impl Plan {
             .collect::<anyhow::Result<_>>()?;
         Ok(())
     }
+}
+
+/// Says why the voters didn't elect this replica within `wait`, for `REPLICA PROMOTE`: the voters that refused it,
+/// with their reasons, and what a person can do.
+fn not_elected(refused: &[(String, &'static str)], wait: Duration) -> String {
+    let mut text = format!(
+        "a majority of the voters didn't elect this replica within {} seconds",
+        wait.as_secs()
+    );
+    if !refused.is_empty() {
+        let reasons: Vec<_> = refused
+            .iter()
+            .map(|(voter, code)| format!("{voter} {code}"))
+            .collect();
+        let _ = write!(text, ". They refused it: {}", reasons.join(", "));
+    }
+    if refused
+        .iter()
+        .any(|&(_, code)| code == Reason::OldData.code())
+    {
+        text.push_str(
+            ". OLD_DATA: by what a voter heard from the primary, this replica lacks more of the primary's changes than \
+             max_failover_lag_ms. REPLICA PROMOTE FORCE takes over without them. They stay in the old primary's log, \
+             which helps only if its disk survived",
+        );
+    } else {
+        text.push_str(
+            ". They may still choose a primary by themselves. If a majority is lost for good, REPLICA PROMOTE ALONE \
+             makes this server the primary without them",
+        );
+    }
+    text
 }
 
 /// The file that says that `REPLICA PROMOTE ALONE` turned failover off on this server, next to `VOTES`. Failover stays
@@ -401,8 +435,15 @@ pub struct FailoverReport {
     pub reachable: usize,
     /// Elections that this server won.
     pub wins: u64,
+    /// Whether another primary reached this voter within a lease, so that its lease may rest on this voter.
+    pub hears_primary: bool,
     /// Why failover can't do its work, if it can't.
     pub failing: Option<String>,
+    /// After a handover: the address of the voter that stood in the only term in which this server may take over.
+    pub waits_for: Option<String>,
+    /// The voters that refused this server in its last election, with the code of the reason, until it wins or follows
+    /// a primary.
+    pub refused: Vec<(String, &'static str)>,
 }
 
 impl FailoverReport {
@@ -438,16 +479,43 @@ pub struct Voting {
     stands_taken: Mutex<Option<mpsc::Receiver<Stand>>>,
     /// Asks the voter task to give up the lease, when this primary hands over to a replica.
     release: Notify,
+    /// Asks the voter task to be the primary again after a handover that nobody finished.
+    resume: Notify,
+    /// For each voter of another version of `VOTE`, what it answered, or what this one answered it, until they talk.
+    other_version: Mutex<Vec<Option<String>>>,
     /// Whether `REPLICA PROMOTE ALONE` turned failover off, and the signal for the voter task to stop.
     off: AtomicBool,
     stop: Notify,
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
     pub(super) hung_since: Mutex<Option<Instant>>,
+    /// How many more checks of the lease tests let pass, before the lease seems over.
+    #[cfg(test)]
+    pub(super) lease_checks_left: Mutex<Option<u32>>,
+    /// Whether tests keep the voter's history as it is on each tick, so that only a refresh for a message or a
+    /// request to stand can bring it up to date. A tick holds it while it refreshes.
+    #[cfg(test)]
+    pub(super) ticks_keep_history: Mutex<bool>,
+    /// How often the voter's history was brought up to date.
+    #[cfg(test)]
+    pub(super) history_refreshes: AtomicU64,
+    /// The places of the voters whose messages tests make this voter ignore, as a cut network.
+    #[cfg(test)]
+    pub(super) deaf_to: Mutex<Vec<usize>>,
+}
+
+/// The answer to a write or another change that this primary can't confirm.
+fn no_majority() -> Refusal {
+    Refusal::new(
+        "NO_MAJORITY",
+        "this server can't confirm with a majority of the voters that it is still the primary, so it accepts no \
+         changes until it can. A write or other change that got this answer may have been carried out",
+    )
 }
 
 impl Voting {
     pub(super) fn new(plan: Plan) -> Self {
+        let other_version = Mutex::new(vec![None; plan.voters.len()]);
         let (inbox, taken) = mpsc::channel(INBOX);
         let (stands, stands_taken) = mpsc::channel(1);
         let report = FailoverReport {
@@ -466,10 +534,20 @@ impl Voting {
             stands,
             stands_taken: Mutex::new(Some(stands_taken)),
             release: Notify::new(),
+            resume: Notify::new(),
+            other_version,
             off: AtomicBool::new(false),
             stop: Notify::new(),
             #[cfg(test)]
             hung_since: Mutex::new(None),
+            #[cfg(test)]
+            lease_checks_left: Mutex::new(None),
+            #[cfg(test)]
+            ticks_keep_history: Mutex::new(false),
+            #[cfg(test)]
+            history_refreshes: AtomicU64::new(0),
+            #[cfg(test)]
+            deaf_to: Mutex::new(Vec::new()),
         }
     }
 
@@ -561,19 +639,27 @@ impl Voting {
             ));
         }
         let timing = self.plan.timing;
-        let wait = Duration::from_millis(2 * (timing.lease_ms + timing.extra_ms));
+        // With FORCE, the replica first waits until a lease that rests on it is over, then stands as without.
+        let rounds = if force { 3 } else { 2 };
+        let wait = Duration::from_millis(rounds * (timing.lease_ms + timing.extra_ms));
         match timeout(wait, elected).await {
             Ok(Ok(Ok(term))) => Ok(term),
             Ok(Ok(Err(text))) => Err(Refusal::new("PROMOTE_FAILED", text)),
             Ok(Err(_)) => Err(Refusal::new("PROMOTE_FAILED", "the voters stopped")),
-            Err(_) => Err(Refusal::new(
+            Err(_) if force && self.lock_report().hears_primary => Err(Refusal::new(
                 "PROMOTE_FAILED",
                 format!(
-                    "a majority of the voters didn't elect this replica within {} seconds. They may still choose a \
-                     primary by themselves. If a majority is lost for good, REPLICA PROMOTE ALONE makes this server \
-                     the primary without them",
+                    "the primary still reaches this replica, so its lease may rest on it, and the voters didn't elect \
+                     it within {} seconds: FORCE doesn't override a lease. If the primary is gone for the others, stop \
+                     it, and this replica stands once its lease is over. REPLICA PROMOTE ALONE makes this server the \
+                     primary without asking anybody, and turns failover off on it: if the old primary still reaches \
+                     a majority, both accept writes then",
                     wait.as_secs()
                 ),
+            )),
+            Err(_) => Err(Refusal::new(
+                "PROMOTE_FAILED",
+                not_elected(&self.lock_report().refused, wait),
             )),
         }
     }
@@ -581,6 +667,24 @@ impl Voting {
     /// Gives up the primary's lease, so that the voters needn't wait for it to end.
     pub(super) fn release(&self) {
         self.release.notify_one();
+    }
+
+    /// Asks to be the primary again after giving up the lease for a handover that nobody finished. The voters answer
+    /// once the replica could have been elected, unless they elected it or another.
+    pub(super) fn resume(&self) {
+        self.resume.notify_one();
+    }
+
+    /// Notes what the voter at `index` of another version of `VOTE` answered, or `None` once they talk.
+    fn note_other_version(&self, index: usize, text: Option<String>) {
+        if let Some(slot) = self
+            .other_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(index)
+        {
+            *slot = text;
+        }
     }
 
     /// Publishes how long this primary holds its lease, for writes.
@@ -596,14 +700,22 @@ impl Voting {
 
     /// Refuses a write unless this primary holds a lease, with `failover = "on"`.
     pub(super) fn lease_refusal(&self) -> Option<Refusal> {
+        #[cfg(test)]
+        if let Some(left) = self
+            .lease_checks_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            if *left == 0 {
+                return Some(no_majority());
+            }
+            *left -= 1;
+        }
         if !self.promotes() || self.now() < self.lease_until.load(Ordering::Acquire) {
             return None;
         }
-        Some(Refusal::new(
-            "NO_MAJORITY",
-            "this server can't confirm with a majority of the voters that it is still the primary, so it accepts no \
-             writes until it can. A write that got this answer may have been stored",
-        ))
+        Some(no_majority())
     }
 
     fn lock_report(&self) -> MutexGuard<'_, FailoverReport> {
@@ -623,13 +735,17 @@ impl Voting {
     /// Returns the refusal for the other voter.
     pub fn admit(&self, lowest: u32, highest: u32, place: usize) -> Result<usize, Refusal> {
         if !(lowest..=highest).contains(&VERSION) {
-            return Err(Refusal::new(
-                "REPLICATION_VERSION",
-                format!(
-                    "the other voter speaks versions {lowest} to {highest} of VOTE, and this one only {VERSION}. \
-                     Upgrade the older one"
-                ),
-            ));
+            let text = format!(
+                "the other voter speaks versions {lowest} to {highest} of VOTE, and this one only {VERSION}, so they \
+                 don't vote together. Upgrade the older one"
+            );
+            warn!(place, text, "a voter of another version wants to vote");
+            let noted = format!(
+                "the voter at place {place} speaks versions {lowest} to {highest} of VOTE, and this one only \
+                 {VERSION}, so they don't vote together"
+            );
+            self.note_other_version(place.wrapping_sub(1), Some(noted));
+            return Err(Refusal::new("REPLICATION_VERSION", text));
         }
         if self.is_off() {
             return Err(Refusal::new(
@@ -649,6 +765,7 @@ impl Voting {
                 ),
             ));
         }
+        self.note_other_version(index, None);
         Ok(index)
     }
 }
@@ -703,6 +820,15 @@ pub async fn serve_voter(
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        if voting
+            .deaf_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&from)
+        {
+            continue;
+        }
         let received = Received {
             from,
             envelope,
@@ -769,17 +895,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     if voting.is_off() {
         return;
     }
-    let mut outboxes = Vec::with_capacity(plan.voters.len());
-    let mut links = JoinSet::new();
-    for (index, options) in plan.links.iter().enumerate() {
-        let Some(options) = options.clone() else {
-            outboxes.push(None);
-            continue;
-        };
-        let (sender, receiver) = mpsc::channel(OUTBOX);
-        outboxes.push(Some(sender));
-        links.spawn(link(options, plan.me, receiver, Arc::clone(&hub), index));
-    }
+    let (outboxes, mut links) = start_links(&hub, plan);
     let now = || voting.now();
     let mut node = start_node(&hub, plan, &state, now());
     info!(
@@ -810,6 +926,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 let force = stand.force;
                 stand.since = node.votes().term;
                 standing = Some(stand);
+                refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
                 node.stand_now(now(), force)
             }
             () = voting.stop.notified() => {
@@ -820,8 +937,16 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 info!("this primary hands over, so it gives up its lease");
                 node.release(now())
             }
+            () = voting.resume.notified() => {
+                info!("nobody finished the handover, so this server is the primary again once the replica can't win");
+                node.resume();
+                Vec::new()
+            }
             Some(received) = inbox.recv() => {
                 heard[received.from] = Some(Instant::now());
+                // It speaks this version, whatever it answered before.
+                voting.note_other_version(received.from, None);
+                refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
                 node.receive(received.from, &received.envelope, received.message, now())
             }
             _ = shutdown.changed() => break,
@@ -849,8 +974,28 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     links.shutdown().await;
 }
 
+/// Where to put the messages for each voter, but this one.
+type Outboxes = Vec<Option<mpsc::Sender<Vec<u8>>>>;
+
+/// Opens a connection to each of the other voters, and returns where to put what is for each.
+fn start_links(hub: &Arc<Hub>, plan: &Plan) -> (Outboxes, JoinSet<()>) {
+    let mut outboxes = Vec::with_capacity(plan.voters.len());
+    let mut links = JoinSet::new();
+    for (index, options) in plan.links.iter().enumerate() {
+        let Some(options) = options.clone() else {
+            outboxes.push(None);
+            continue;
+        };
+        let (sender, receiver) = mpsc::channel(OUTBOX);
+        outboxes.push(Some(sender));
+        links.spawn(link(options, plan.me, receiver, Arc::clone(hub), index));
+    }
+    (outboxes, links)
+}
+
 /// Lets time pass for the voter. A server whose disk has kept writes waiting for `failover_stall_ms` doesn't stand, and
-/// a primary gives up its lease, since it still sends `BEAT` and nobody would take over otherwise.
+/// a primary keeps quiet, since it would still get leases and nobody would take over otherwise. Its lease runs out, and
+/// once the disk answers again it asks for one again, which it gets unless the voters chose another primary meanwhile.
 fn on_tick(
     hub: &Hub,
     voting: &Voting,
@@ -866,25 +1011,45 @@ fn on_tick(
     let waited = voting.disk_waited(hub);
     let was_stalled = stalled.is_some();
     *stalled = (waited >= Duration::from_millis(plan.stall_ms)).then_some(waited);
-    let (history, may_stand) = history_of(hub, plan, false);
-    node.set_history(history, may_stand && stalled.is_none());
-    let mut out = Vec::new();
+    #[cfg(test)]
+    let keeps = voting
+        .ticks_keep_history
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    let keep = *keeps;
+    #[cfg(not(test))]
+    let keep = false;
+    if !keep {
+        refresh_history(hub, voting, node, false, stalled.is_some());
+    }
     if stalled.is_some() {
         if !was_stalled {
             warn!(
                 waited_ms = waited.as_millis(),
-                "the disk keeps writes waiting, so this server doesn't stand for primary, and gives up its lease if it \
-                 has one"
+                "the disk keeps writes waiting, so this server doesn't stand for primary, and asks for no lease"
             );
-        }
-        if node.is_primary() {
-            out = node.release(now);
         }
     } else if was_stalled {
         info!("the disk answers again");
     }
-    out.extend(node.tick(now));
-    out
+    node.set_quiet(stalled.is_some());
+    node.tick(now)
+}
+
+/// Tells the voter what this server has now, whether it may stand, and whether it hands over: on each tick, and before
+/// it judges a message or stands, so that it never asks or answers with a history that lacks a stored change. A
+/// witness has no history.
+fn refresh_history(hub: &Hub, voting: &Voting, node: &mut Node, witness: bool, stalled: bool) {
+    if witness {
+        return;
+    }
+    let (history, may_stand) = history_of(hub, &voting.plan, false);
+    node.set_history(history, may_stand && !stalled);
+    node.set_age(hub.age(voting.plan.max_lag_ms), voting.now());
+    node.set_handed_over(hub.role() == Role::HandingOver);
+    #[cfg(test)]
+    voting.history_refreshes.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Starts the voter with what this server has and what it stored.
@@ -910,6 +1075,7 @@ fn start_node(hub: &Hub, plan: &Plan, state: &ReplicationState, now: Millis) -> 
     let primary = state.role == Role::Primary;
     let mut node = Node::new(setup, votes, primary, history, seed(state), now);
     node.set_history(history, may_stand);
+    node.set_handed_over(state.role == Role::HandingOver);
     node
 }
 
@@ -949,12 +1115,19 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     let role = state.role;
     drop(state);
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
-    let may_stand = role == Role::Replica
-        && !hub.lacks_data()
-        && hub.fit() == super::fit::Fit::Fits
-        && hub
-            .lag_at_last_contact_ms()
-            .is_some_and(|behind| behind <= plan.max_lag_ms);
+    let may_stand = match role {
+        Role::Replica => {
+            !hub.lacks_data()
+                && hub.fit() == super::fit::Fit::Fits
+                && hub
+                    .lag_at_last_contact_ms()
+                    .is_some_and(|behind| behind <= plan.max_lag_ms)
+        }
+        // It has every change that it confirmed. The voter stands for it only in the term right after its history's,
+        // in which it can lack nothing that another primary confirmed.
+        Role::HandingOver => !hub.lacks_data(),
+        _ => false,
+    };
     (History { term, position }, may_stand)
 }
 
@@ -1042,17 +1215,21 @@ async fn carry_out(
                 }
             }
             Output::Follow {
-                voter: chosen,
+                voter,
                 term,
                 address,
-            } => {
-                info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
-                if voting.promotes() && chosen != plan.me {
-                    if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
-                        let text = format!("the voters chose {address} instead");
-                        let _ = stand.answer.send(Err(text));
+            } => new_primary(hub, voting, task, voter, term, &address).await,
+            Output::Resume { term } => {
+                info!(
+                    term,
+                    "nobody took over, so this server asks for a lease again, and accepts writes with one"
+                );
+                if voting.promotes() {
+                    let hub = Arc::clone(hub);
+                    let ended = tokio::task::spawn_blocking(move || hub.end_handover()).await;
+                    if let Err(error) = ended.map_err(anyhow::Error::from).and_then(|ended| ended) {
+                        warn!(error = format!("{error:#}"), "can't accept writes again");
                     }
-                    follow_elected(hub, plan, chosen, term, task.following).await;
                 }
             }
             Output::Decided {
@@ -1079,7 +1256,29 @@ async fn take_over(hub: &Arc<Hub>, term: u64, id: TermId) -> Result<(), Refusal>
     Ok(())
 }
 
-/// Acts on the primary that the voters chose: an old primary refuses writes, and a replica follows the new one.
+/// Follows the primary that the voters chose, and answers a request to stand that this ends.
+async fn new_primary(
+    hub: &Arc<Hub>,
+    voting: &Voting,
+    task: &mut Voter<'_>,
+    chosen: usize,
+    term: u64,
+    address: &str,
+) {
+    let plan = &voting.plan;
+    let address = primary_address(&plan.voters, chosen, address);
+    info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
+    if voting.promotes() && chosen != plan.me {
+        if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
+            let text = format!("the voters chose {address} instead");
+            let _ = stand.answer.send(Err(text));
+        }
+        follow_elected(hub, plan, chosen, term, task.following).await;
+    }
+}
+
+/// Acts on the primary that the voters chose: an old primary refuses writes, or learns the new one's address if the
+/// replica told it first, and a replica follows the new one.
 async fn follow_elected(
     hub: &Arc<Hub>,
     plan: &Plan,
@@ -1087,9 +1286,16 @@ async fn follow_elected(
     term: u64,
     following: &mut Option<usize>,
 ) {
+    #[cfg(test)]
+    while hub
+        .holds_voters_word
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let address = plan.voters[voter].clone();
     let result = match hub.role() {
-        Role::Primary | Role::HandingOver => {
+        Role::Primary | Role::HandingOver | Role::Replaced => {
             let hub = Arc::clone(hub);
             tokio::task::spawn_blocking(move || {
                 hub.become_replaced_by_voters(&address, term).map(drop)
@@ -1139,6 +1345,15 @@ fn note(
     let left = node.lease_left(now);
     report.lease_until = (left > 0).then(|| Instant::now() + Duration::from_millis(left));
     report.reachable = reachable;
+    report.hears_primary = node.hears_primary(now);
+    report.waits_for = node
+        .next_term_taken()
+        .and_then(|taken| taken.by)
+        .map(|voter| plan.voters[voter].clone());
+    report.refused = node
+        .refusals()
+        .map(|(voter, reason)| (plan.voters[voter].clone(), reason.code()))
+        .collect();
     let majority = plan.voters.len() / 2 + 1;
     if report
         .failing
@@ -1147,10 +1362,36 @@ fn note(
     {
         return;
     }
+    let other_version = voting
+        .other_version
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flatten()
+        .next()
+        .cloned();
+    if let Some(text) = other_version {
+        report.failing = Some(text);
+        return;
+    }
     if let Some(waited) = stalled {
         report.failing = Some(format!(
             "the disk has kept writes waiting for {} ms, so this server doesn't take writes or stand for primary",
             waited.as_millis()
+        ));
+        return;
+    }
+    if let Some(taken) = node.next_term_taken() {
+        let by = match taken.by {
+            Some(voter) if voter == plan.me => "this server, which didn't win it,".to_owned(),
+            Some(voter) => format!("the voter {}", plan.voters[voter]),
+            None => "another voter".to_owned(),
+        };
+        report.failing = Some(format!(
+            "this server handed over, and {by} stood in term {}, the only one in which this server may take over \
+             without losing writes that another primary confirmed. It waits for that voter to take over or come back, \
+             or for a primary to follow",
+            taken.term
         ));
         return;
     }
@@ -1186,12 +1427,27 @@ async fn link(
             }
         };
         let ended = match connected {
-            Ok(switched) if switched.answer.starts_with("OK 1 ") => {
+            Ok(switched) if switched.answer.starts_with(&format!("OK {VERSION} ")) => {
                 pause = FIRST_PAUSE;
                 last_failure.clear();
+                if let Some(voting) = hub.voting.as_ref() {
+                    voting.note_other_version(to, None);
+                }
                 send_all(switched, &mut outbox).await
             }
-            Ok(switched) => Err(anyhow::anyhow!("it refused: {}", switched.answer)),
+            Ok(switched) => {
+                // A voter of another version doesn't vote with this one, which says so in `REPLICA` too.
+                if switched.answer.contains("REPLICATION_VERSION")
+                    && let Some(voting) = hub.voting.as_ref()
+                {
+                    let address = &voting.plan.voters[to];
+                    voting.note_other_version(to, Some(format!(
+                        "the voter {address} speaks another version of VOTE, so they don't vote together: {}",
+                        switched.answer
+                    )));
+                }
+                Err(anyhow::anyhow!("it refused: {}", switched.answer))
+            }
             Err(error) => Err(anyhow::Error::new(error)),
         };
         match ended {
@@ -1276,9 +1532,58 @@ fn store(path: &Path, votes: &Votes) -> anyhow::Result<()> {
     write().with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// The address of the primary at `place`. A voter that learned of it from a beat has no address in the message, so it
+/// takes the one that the list of voters has for that place.
+fn primary_address<'a>(voters: &'a [String], place: usize, address: &'a str) -> &'a str {
+    if address.is_empty() {
+        &voters[place]
+    } else {
+        address
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When the voters don't elect a replica, `REPLICA PROMOTE` names those that refused it. For `OLD_DATA`, it says
+    /// what `FORCE` does instead of suggesting `ALONE`.
+    #[test]
+    fn a_failed_promotion_names_the_refusals() {
+        let wait = Duration::from_secs(10);
+        let text = not_elected(&[], wait);
+        assert!(
+            text.contains("within 10 seconds") && text.contains("ALONE"),
+            "{text}"
+        );
+        let refused = [("10.0.0.7:7422".to_owned(), "LEASE_HELD")];
+        let text = not_elected(&refused, wait);
+        assert!(
+            text.contains("refused it: 10.0.0.7:7422 LEASE_HELD") && text.contains("ALONE"),
+            "{text}"
+        );
+        let refused = [
+            ("10.0.0.7:7422".to_owned(), "OLD_DATA"),
+            ("10.0.0.6:7422".to_owned(), "OLD_DATA"),
+        ];
+        let text = not_elected(&refused, wait);
+        assert!(
+            text.contains("10.0.0.7:7422 OLD_DATA, 10.0.0.6:7422 OLD_DATA")
+                && text.contains("REPLICA PROMOTE FORCE takes over without them")
+                && !text.contains("ALONE"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_primary_learned_from_a_beat_is_named_by_its_place() {
+        let voters: Vec<String> = ["10.0.0.5:7001", "10.0.0.6:7001"].map(String::from).into();
+        assert_eq!(primary_address(&voters, 1, ""), "10.0.0.6:7001");
+        assert_eq!(
+            primary_address(&voters, 1, "10.0.0.6:7001"),
+            "10.0.0.6:7001"
+        );
+    }
 
     #[test]
     fn this_server_is_found_by_its_port_and_an_address_of_this_machine() {

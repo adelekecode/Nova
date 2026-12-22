@@ -380,7 +380,8 @@ fn settings() -> Vec<Setting> {
             "replica_name",
             "How the primary shows this replica. The name of the machine by default",
             |config| &mut config.replication.replica_name,
-        ),
+        )
+        .text("a name, such as db-2"),
         setting(
             "max_replica_lag_ms",
             "How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, \
@@ -442,8 +443,10 @@ fn settings() -> Vec<Setting> {
         .at_least(500),
         setting(
             "max_failover_lag_ms",
-            "How far behind its primary a replica may have been at its last contact, in milliseconds, and still take \
-             over by itself",
+            "How old a replica's data may be, in milliseconds, and the replica still take over by itself: how far \
+             behind its primary it was at its last contact, and how long the primary went on after that, by what the \
+             other voters heard, less the second in which a replica hears from its primary. Set on the replica; the \
+             voters use the value that it sends",
             |config| &mut config.replication.failover.max_lag_ms,
         )
         .at_least(1),

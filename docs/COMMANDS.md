@@ -459,13 +459,32 @@ witness, the voters take a replica for the primary when the old one is gone for 
   of them may follow another one.
 - The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
   and the new primary lacks stays in its log.
-- A primary whose disk has kept writes waiting for `failover_stall_ms` gives up its lease, so a replica takes over.
+- A primary whose disk has kept writes waiting for `failover_stall_ms` asks for no lease, so a replica takes over once
+  the lease is over. If the disk answers again before that, the primary gets a lease again.
 - A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
   does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
-- `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
-  voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
-  without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server
-  that isn't a replica, both are refused with `FAILOVER_ON`.
+- `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and
+  the voters elect the replica at once, so no write is lost. If they don't, because the replica leaves or can't win, the
+  primary accepts writes again by itself, about 10 seconds later with the default lease, and the replica follows it. A
+  server that restarts while it hands over takes over by itself only in the term right after the last one it has data
+  of, in which nobody else can have confirmed a write. If another voter stood in that term, it waits: `REPLICA` names
+  that voter as `failover_waits_for`, and `/status` says why.
+- A replica doesn't take over by itself if its data may be older than `max_failover_lag_ms`: it was further behind at
+  its last contact with the primary, or another voter heard from the primary for longer after that contact, so the
+  replica lacks what the primary confirmed meanwhile. A voter that has heard from no primary since it started can't
+  tell, and votes as before. `REPLICA` lists the voters that refused the replica in its last election, with the code of
+  each reason, such as `failover_refused=OLD_DATA@10.0.0.7:7422`, and `/status` shows the same as `failover_refused`.
+  The codes are `OLD_TERM`, `VOTED_ELSEWHERE`, `LEASE_HELD`, `SHORTER_HISTORY`, `BETTER_REPLICA`, and `OLD_DATA`. The
+  replica judges itself too, and lists its own address with `OLD_DATA` if it knows that the primary went on. When
+  `REPLICA PROMOTE` fails because voters refused, the answer names them; with `OLD_DATA`, `REPLICA PROMOTE FORCE`
+  takes over without the changes that the replica lacks. They stay in the old primary's log, which helps only if its
+  disk survived.
+- `REPLICA PROMOTE FORCE` asks the voters too, without the primary and without the limit of `max_failover_lag_ms`; they
+  still wait until the old primary's lease is over, and so does the replica itself: **`FORCE` doesn't override a
+  lease**. While the old primary still reaches the replica, its lease may rest on the replica, so the replica can't win,
+  and the answer says so. Sent to a server that isn't a replica, `REPLICA PROMOTE` is refused with `FAILOVER_ON`, with
+  `FORCE` or without. With failover on, `REPLICA PROMOTE` without `FORCE` is refused at once on a replica whose clock or
+  default `retention` doesn't fit, since the voters wouldn't elect it.
 - If two of three voters are lost for good, no majority is left and nothing is promoted, since the survivor can't know
   whether the others are off. **Make sure that they are**, then send `REPLICA PROMOTE ALONE`: it turns failover off on
   this server, and makes a replica the primary without votes. Sent to a primary that refuses writes with `NO_MAJORITY`,
@@ -580,7 +599,7 @@ identifier that a client can match on without parsing the human-readable message
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
 | `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
-| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
+| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes or other changes until it can. A write or other change with this answer may have been carried out |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |

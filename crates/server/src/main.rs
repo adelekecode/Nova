@@ -561,7 +561,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
             shutdown.as_mut(),
         )
         .await?;
-        if !replication.is_some_and(|hub| hub.has_copy()) {
+        if !replication.is_some_and(|hub| hub.starts_again()) {
             return Ok(());
         }
         close_engine(engine).await?;

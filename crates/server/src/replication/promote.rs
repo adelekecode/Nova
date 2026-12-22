@@ -15,7 +15,7 @@ use nova_replication::{Position, Role, Term, TermId, Terms};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Hub, Report, save};
+use super::{Hub, Report, fit::Fit, save};
 use crate::commands::Refusal;
 
 /// How long a replica waits for the last changes of its primary before it gives up a planned promotion.
@@ -214,10 +214,36 @@ impl Hub {
         if self.lacks_data() {
             return Err(copy_incomplete());
         }
+        if through_voters && !force {
+            // The primary would hand over, and then nobody would take over.
+            let reason = match self.fit() {
+                Fit::Fits => None,
+                Fit::Unknown => Some(
+                    "this replica hasn't heard from its primary since it started, so it can't compare its clock and \
+                     default limit with the primary's"
+                        .to_owned(),
+                ),
+                Fit::Unfit(reasons) => Some(reasons),
+            };
+            if let Some(reason) = reason {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "the voters wouldn't elect this replica: {reason}. REPLICA PROMOTE FORCE makes it stand all \
+                         the same, once the primary's lease is over"
+                    ),
+                ));
+            }
+        }
         if through_voters && force {
             // The primary is gone, or the person decided not to wait for it: the voters still choose.
             let (term, id) = self.stand(true).await?;
-            return self.elect(term, id).await;
+            let elected = self.elect(term, id).await;
+            if elected.is_err() {
+                // The voters needn't wait for a lease that this server can't use.
+                self.release_lease();
+            }
+            return elected;
         }
         let (sender, receiver) = oneshot::channel();
         let promotion = Promotion {
@@ -251,6 +277,21 @@ impl Hub {
     ///
     /// Says why it can't.
     pub(super) async fn elect(self: &Arc<Self>, term: u64, id: TermId) -> Result<String, Refusal> {
+        if self.role() == Role::HandingOver {
+            // Nothing follows a primary then. It takes over only in the term right after its history's, in which it
+            // lacks nothing that another primary confirmed.
+            let next = self.lock_state().terms.last().number + 1;
+            if term != next {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "this server handed over, so it takes over only in term {next}, not in term {term}: it could \
+                         lack writes that another primary confirmed"
+                    ),
+                ));
+            }
+            return self.promote_now(Some((term, id))).await;
+        }
         if self.role() != Role::Replica {
             return Err(Refusal::new(
                 "NOT_REPLICA",
@@ -296,6 +337,8 @@ impl Hub {
             .map(|term| promoted_message(&term))
             .map_err(|error| {
                 warn!(error = format!("{error:#}"), "can't become the primary");
+                // If the voters elected it, they needn't wait for a lease that it can't use.
+                self.release_lease();
                 Refusal::new("PROMOTE_FAILED", format!("{error:#}"))
             })
     }
@@ -329,6 +372,13 @@ impl Hub {
     ///
     /// Fails when the state of replication or the log can't be stored.
     pub fn become_primary(&self, elected: Option<(u64, TermId)>) -> anyhow::Result<Term> {
+        #[cfg(test)]
+        if self
+            .promotion_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("a test makes the promotion fail");
+        }
         let mut state = self.lock_state();
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();
@@ -464,6 +514,22 @@ impl Hub {
     /// Fails when the state of replication or the log can't be stored.
     pub fn become_replaced_by_voters(&self, address: &str, term: u64) -> anyhow::Result<bool> {
         let mut state = self.lock_state();
+        // The replica may say that it took over before the voters do, and names itself then. The voters' address
+        // replaces that name, but only theirs for the term in which it took over: a word of an older term comes late.
+        if state.role == Role::Replaced {
+            if term == state.terms.last().number && state.address != address {
+                let mut named = state.clone();
+                address.clone_into(&mut named.address);
+                save(&self.path, &named)?;
+                *state = named;
+                info!(
+                    term,
+                    primary = address,
+                    "the voters named the server that took over"
+                );
+            }
+            return Ok(false);
+        }
         if !matches!(state.role, Role::Primary | Role::HandingOver)
             || term <= state.terms.last().number
         {
@@ -553,6 +619,17 @@ pub fn show(report: &Report) -> String {
         );
         // Why it fails is in /status, since this answer ends with the one text that has spaces.
         field("failover_failing", &failover.failing.is_some());
+        if let Some(voter) = &failover.waits_for {
+            field("failover_waits_for", voter);
+        }
+        if !failover.refused.is_empty() {
+            let refused: Vec<_> = failover
+                .refused
+                .iter()
+                .map(|(voter, code)| format!("{code}@{voter}"))
+                .collect();
+            field("failover_refused", &refused.join(","));
+        }
     }
     if let Some(failure) = failure {
         field("failure", &failure.replace(['\r', '\n'], " "));
@@ -603,7 +680,32 @@ pub fn promoted_message(term: &Term) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplicaCommand, parse_replica};
+    use nova_replication::Role;
+
+    use super::{ReplicaCommand, parse_replica, show};
+    use crate::replication::{FailoverReport, Report};
+
+    /// A server that handed over, and whose next term another voter took, names that voter.
+    #[test]
+    fn replica_names_the_voter_that_a_server_waits_for() {
+        let mut failover = FailoverReport::default();
+        failover.failing = Some("this server handed over".to_owned());
+        failover.waits_for = Some("10.0.0.6:7422".to_owned());
+        let report = Report {
+            role: Role::HandingOver,
+            position: Some(3),
+            kept_log_bytes: 0,
+            copies: 0,
+            replicas: Vec::new(),
+            primary: None,
+            failover: Some(failover),
+        };
+        let line = show(&report);
+        assert!(
+            line.contains(" failover_failing=true failover_waits_for=10.0.0.6:7422"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn replica_commands_are_recognised_in_any_case() {

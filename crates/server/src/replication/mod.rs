@@ -37,6 +37,7 @@ use nova_engine::ReplicationOptions;
 use nova_replication::{
     Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
     StreamState, Terms, decide_join,
+    failover::{Age, DataAge},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
@@ -67,6 +68,10 @@ const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 const REPLICA_SILENCE: Duration = Duration::from_secs(30);
 /// How often the primary says where it is, and a replica what it has.
 const BEAT: Duration = Duration::from_secs(1);
+/// How much longer than the voters a replica may wait to hear from its primary: one `BEAT`, which says where the primary
+/// is, and a margin for its delivery. Voters hear from the primary more often, so this is left out of the time since a
+/// replica's last contact, and a replica that has everything doesn't seem older than it is.
+const STATE_GAP_MS: u64 = 1_200;
 
 /// The settings for replication.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -423,6 +428,8 @@ pub struct Hub {
     copied: Option<copy::About>,
     /// Becomes true once a copy from the primary is complete, and the server has to start again to put it in place.
     copy_ready: watch::Sender<bool>,
+    /// Set once someone asked the server to stop. A copy that completes after that doesn't make it start again.
+    stop_asked: AtomicBool,
     /// How far behind a replica may be and still be ready.
     max_lag_ms: Option<u64>,
     /// What the logs that are kept for replicas take, as last measured. Measuring reads a directory.
@@ -437,6 +444,30 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
+    #[cfg(test)]
+    pub(super) store_paused: AtomicBool,
+    /// How many milliseconds tests make each store take, as a slow disk.
+    #[cfg(test)]
+    pub(super) store_delay_ms: std::sync::atomic::AtomicU64,
+    /// Whether tests keep this replica from reaching its primary, as a broken link.
+    #[cfg(test)]
+    pub(super) cut_from_primary: AtomicBool,
+    /// Whether tests make promotions fail.
+    #[cfg(test)]
+    pub(super) promotion_fails: AtomicBool,
+    /// How often a handover ended without the replica taking over, for tests.
+    #[cfg(test)]
+    pub(super) handovers_failed: AtomicU64,
+    /// Whether tests keep this server from acting on the primary that the voters chose.
+    #[cfg(test)]
+    pub(super) holds_voters_word: AtomicBool,
+    /// Whether tests keep this primary from acting on a replica's word that it took over.
+    #[cfg(test)]
+    pub(super) holds_replicas_word: AtomicBool,
+    /// How often this primary acted on a replica's word that it took over, for tests.
+    #[cfg(test)]
+    pub(super) replicas_words: AtomicU64,
 }
 
 impl Hub {
@@ -473,6 +504,7 @@ impl Hub {
             name,
             copied,
             copy_ready: watch::Sender::new(false),
+            stop_asked: AtomicBool::new(false),
             max_lag_ms,
             kept_bytes: AtomicU64::new(0),
             promotions,
@@ -480,6 +512,22 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            #[cfg(test)]
+            store_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            store_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            cut_from_primary: AtomicBool::new(false),
+            #[cfg(test)]
+            promotion_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            handovers_failed: AtomicU64::new(0),
+            #[cfg(test)]
+            holds_voters_word: AtomicBool::new(false),
+            #[cfg(test)]
+            holds_replicas_word: AtomicBool::new(false),
+            #[cfg(test)]
+            replicas_words: AtomicU64::new(0),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -539,6 +587,27 @@ impl Hub {
         let mut following = self.lock_following();
         following.primary.as_ref()?;
         Some(following.lag.behind_ms(own, 0))
+    }
+
+    /// Returns how old this server's data may be, for the voters to judge against `limit_ms`, as it asks for votes. Only
+    /// a replica has an age: a server that hands over has every change that it confirmed, and what it heard as a
+    /// replica, before it was promoted, says nothing about that. A replica that heard from no primary since it started
+    /// doesn't know its age.
+    fn age(&self, limit_ms: u64) -> Age {
+        if self.role() != Role::Replica {
+            return Age::NotReplica;
+        }
+        let own = Position::new(self.engine.replication_position().unwrap_or(0));
+        let mut following = self.lock_following();
+        let (Some(_), Some(heard_at)) = (following.primary.as_ref(), following.heard_at) else {
+            return Age::Unknown;
+        };
+        let since = u64::try_from(heard_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Age::Known(DataAge {
+            lag_ms: following.lag.behind_ms(own, 0),
+            since_contact_ms: since.saturating_sub(STATE_GAP_MS),
+            limit_ms,
+        })
     }
 
     /// Returns how this replica connects to its primary now.
@@ -621,6 +690,13 @@ impl Hub {
         }
     }
 
+    /// Asks to be the primary again after giving up the lease for a handover that nobody finished.
+    pub(super) fn resume_lease(&self) {
+        if let Some(voting) = &self.voting {
+            voting.resume();
+        }
+    }
+
     /// Refuses a write unless this primary holds a lease from the voters, if failover needs one. Checked without a
     /// lock, when a write arrives and when it is confirmed.
     #[must_use]
@@ -653,6 +729,18 @@ impl Hub {
     #[must_use]
     pub fn has_copy(&self) -> bool {
         *self.copy_ready.borrow()
+    }
+
+    /// Returns whether the server starts again to put a copy in place: a copy is complete, and nobody asked the server
+    /// to stop. A copy that completes while it stops goes in place at the next start of the process.
+    #[must_use]
+    pub fn starts_again(&self) -> bool {
+        self.has_copy() && !self.stop_asked.load(Ordering::Relaxed)
+    }
+
+    /// Notes that someone asked the server to stop.
+    pub(crate) fn note_stop(&self) {
+        self.stop_asked.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether this replica lacks data that it can follow from: it has none yet, waits for a copy to be put in

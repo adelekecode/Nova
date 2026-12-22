@@ -246,6 +246,137 @@ jobs:
         if: failure()
         run: sudo journalctl --unit nova-server --no-pager
 
+  service-replication:
+    name: Replication between services of systemd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Tell a primary from the answer of its status address, without systemd
+        run: scripts/test_install.sh
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p nova-server -p nova-cli
+      # The primary is the service that install.sh makes. The replica and the witness run under a copy of the same unit,
+      # with a settings file and a data directory of their own, so that all three have the same restrictions.
+      - name: Install a primary, a replica, and a witness
+        run: |
+          sudo scripts/install.sh target/debug/nova-server target/debug/nova-cli
+          sudo systemctl stop nova-server
+          sudo find /var/lib/nova -mindepth 1 -delete
+          settings() {
+            local name=$1 port=$2
+            shift 2
+            printf '%s\n' "listen = \"127.0.0.1:$port\"" "status_listen = \"127.0.0.1:$((port + 10))\"" "$@" \
+              'failover = "on"' 'voters = ["127.0.0.1:7501", "127.0.0.1:7502", "127.0.0.1:7503"]' |
+              sudo tee "/etc/nova/$name.toml"
+            sudo chown root:nova "/etc/nova/$name.toml"
+            sudo chmod 0640 "/etc/nova/$name.toml"
+          }
+          # The primary keeps no logs for replicas, and its segments are small, so a new replica needs a copy.
+          settings nova 7501 'data_dir = "/var/lib/nova"' 'replication = true' 'replication_log_bytes = 0' \
+            'max_segment_points = 2'
+          settings replica 7502 'data_dir = "/var/lib/nova-replica"' 'replica_of = "127.0.0.1:7501"' \
+            'replica_name = "replica"'
+          settings witness 7503 'data_dir = "/var/lib/nova-witness"' 'witness = true'
+          sed -e 's|^StateDirectory=nova$|StateDirectory=nova-%i|' -e 's|/etc/nova/nova.toml|/etc/nova/%i.toml|' \
+            /etc/systemd/system/nova-server.service | sudo tee /etc/systemd/system/nova-server@.service >/dev/null
+          grep --quiet '^StateDirectory=nova-%i$' /etc/systemd/system/nova-server@.service
+          grep --quiet -- '--config /etc/nova/%i.toml$' /etc/systemd/system/nova-server@.service
+          sudo systemctl daemon-reload
+          cd /
+          for name in nova replica witness; do
+            sudo runuser -u nova -- /usr/local/bin/nova-server --no-banner --config "/etc/nova/$name.toml" check-config
+          done
+      - name: The primary gets a lease from the witness, and its first changes go
+        run: |
+          sudo systemctl start nova-server nova-server@witness
+          for _ in {1..60}; do curl --silent --fail http://127.0.0.1:7511/ready?role=primary && break; sleep 1; done
+          curl --silent --fail http://127.0.0.1:7511/ready?role=primary
+          for point in {1..7}; do
+            [[ $(nova-cli -p 7501 --raw WRITE cpu "${point}000" "$point") == OK ]]
+          done
+          # A new replica gets a copy once no log has the first changes. Once its points are in segments, a log moves to
+          # kept-logs, which is made for the first one, and with replication_log_bytes = 0 it is deleted there at once.
+          # Logs go in order, so an empty kept-logs means that the first changes are in no log.
+          gone() { sudo test -d /var/lib/nova/kept-logs && [[ -z $(sudo ls -A /var/lib/nova/kept-logs) ]]; }
+          for _ in {1..60}; do gone && break; sleep 1; done
+          sudo ls -lR /var/lib/nova
+          if ! gone; then
+            echo "::error::the primary still keeps its first changes, so a new replica wouldn't need a copy"
+            exit 1
+          fi
+      # A copy is put in place by starting the server again within the same process, so systemd sees no restart.
+      - name: The replica starts from a copy, in the same process
+        run: |
+          sudo systemctl start nova-server@replica
+          pid=$(systemctl show --property MainPID --value nova-server@replica)
+          for _ in {1..60}; do
+            [[ $(nova-cli -p 7502 --raw RANGE cpu 0 10000) == "POINTS 7 "* ]] && break
+            sleep 1
+          done
+          [[ $(nova-cli -p 7502 --raw RANGE cpu 0 10000) == "POINTS 7 "* ]]
+          answer=$(nova-cli -p 7502 --raw REPLICA)
+          echo "$answer"
+          [[ $answer == "REPLICA role=replica "* && $answer == *" copies=1 "* ]]
+          [[ $(systemctl show --property MainPID --value nova-server@replica) == "$pid" ]]
+          [[ $(systemctl show --property NRestarts --value nova-server@replica) == 0 ]]
+          sudo find /var/lib/nova-replica -maxdepth 1 | sort
+      - name: All three vote, and agree on the primary
+        run: |
+          # The primary says that it is one and how long its lease lasts. The others name it, once they heard of it.
+          agrees() {
+            local answer
+            answer=$(nova-cli -p "$1" --raw REPLICA) || return 1
+            [[ $answer == *" voters_reachable=3/3 "* && $answer == *" failover_failing=false" ]] || return 1
+            if [[ $1 == 7501 ]]; then
+              [[ $answer == "REPLICA role=primary "* && $answer == *" lease_ms="* ]]
+            else
+              [[ $answer == *" failover_primary=127.0.0.1:7501 "* ]]
+            fi
+          }
+          for port in 7501 7502 7503; do
+            for _ in {1..30}; do agrees "$port" && break; sleep 1; done
+            nova-cli -p "$port" --raw REPLICA
+            agrees "$port"
+          done
+          # The replica and the witness aren't the primary, and say so: any other reason would mean a fault.
+          for port in 7512 7513; do
+            url="http://127.0.0.1:$port/ready?role=primary"
+            answer=$(curl --silent --write-out ' %{http_code}' "$url")
+            echo "$port: $answer"
+            [[ $answer == "not the primary"$'\n'" 503" ]]
+          done
+          # The replica started again with a copy, in the same process, and nothing is wrong with it.
+          curl --silent --fail http://127.0.0.1:7512/health
+      - name: Installing a new version leaves the primary running
+        run: |
+          # The primary stored its term at its start, so install.sh knows that it votes.
+          sudo test -e /var/lib/nova/VOTES
+          # Another program, as a new version would be.
+          cp target/debug/nova-server "$RUNNER_TEMP/nova-server"
+          printf '\n' >>"$RUNNER_TEMP/nova-server"
+          pid=$(systemctl show --property MainPID --value nova-server)
+          for _ in 1 2; do
+            output=$(sudo scripts/install.sh "$RUNNER_TEMP/nova-server" target/debug/nova-cli)
+            echo "$output"
+            grep --quiet "Nova wasn't restarted: it is the primary" <<<"$output"
+          done
+          cmp "$RUNNER_TEMP/nova-server" /usr/local/bin/nova-server
+          [[ $(systemctl show --property MainPID --value nova-server) == "$pid" ]]
+      - name: Stop cleanly
+        run: |
+          sudo systemctl stop nova-server@replica nova-server@witness nova-server
+          for unit in nova-server@replica nova-server@witness nova-server; do
+            [[ $(systemctl show --property Result --value "$unit") == success ]]
+          done
+      - name: Show what the services wrote
+        if: failure()
+        run: |
+          for unit in nova-server nova-server@replica nova-server@witness; do
+            sudo journalctl --unit "$unit" --no-pager
+          done
+
   minimum-rust:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest

@@ -11,7 +11,7 @@ mod votes;
 use std::collections::VecDeque;
 
 pub use messages::{
-    Ask, Beat, Envelope, History, Reason, VoterMessage, decode_voter, encode_voter,
+    Age, Ask, Beat, DataAge, Envelope, History, Reason, VoterMessage, decode_voter, encode_voter,
 };
 pub use votes::{VOTES_FILE_NAME, VotersChecksum, Votes};
 
@@ -20,6 +20,9 @@ use crate::{Refusal, ServerId, StreamId, TermId};
 /// Milliseconds of a clock that can't be set, from any moment on. Every voter has its own, and never compares it with
 /// another's.
 pub type Millis = u64;
+
+/// How soon a candidate asks again a voter that refused it because it still owed a primary its lease.
+const ASK_AGAIN_MS: Millis = 100;
 
 /// How long things take. All voters need the same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,13 +86,17 @@ pub enum Output {
     Promote { term: u64, term_id: TermId },
     /// It was the primary, and learned of the newer term `term`. It must stop confirming writes at once.
     StepDown { term: u64 },
-    /// The voter at this place is the primary of `term`, at `address`, as far as this one knows.
+    /// The voter at this place is the primary of `term`, as far as this one knows. `address` is the one that the
+    /// primary sent when it won, and empty when this voter learned of the primary from a beat.
     Follow {
         voter: usize,
         term: u64,
         address: String,
     },
-    /// It answered a request for its vote, which the server logs.
+    /// It gave up its lease, nobody took over, and it is the primary of `term` again: it may accept writes, once it
+    /// holds a lease.
+    Resume { term: u64 },
+    /// It answered a request for its vote differently than it last answered that candidate, which the server logs.
     Decided {
         candidate: usize,
         pre: bool,
@@ -109,6 +116,32 @@ struct Leases {
     confirmed: Vec<Option<Millis>>,
 }
 
+/// A lease that a primary gave up.
+#[derive(Clone, Copy, Debug)]
+struct Released {
+    term: u64,
+    round: u64,
+    at: Millis,
+    /// Whether it is to be the primary again once it may, since nobody took over.
+    resume: bool,
+}
+
+/// A server that handed over its writes to a replica, and isn't the primary now.
+#[derive(Clone, Copy, Debug, Default)]
+struct HandedOver {
+    /// The voter that stood in the term right after this server's history, as far as it knows.
+    next_term_by: Option<usize>,
+}
+
+/// The term right after a server's history, which another voter stood in, so that the server that handed over
+/// doesn't stand by itself anymore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NextTermTaken {
+    pub term: u64,
+    /// The voter that stood in it, if this one knows.
+    pub by: Option<usize>,
+}
+
 /// A replica that asks for votes.
 #[derive(Clone, Debug)]
 struct Candidacy {
@@ -116,6 +149,9 @@ struct Candidacy {
     term: u64,
     term_id: TermId,
     yes: Vec<bool>,
+    /// The voters that refused it because they still owed a primary its lease, to be asked again at `ask_again_at`.
+    lease_held: Vec<bool>,
+    ask_again_at: Option<Millis>,
     until: Millis,
 }
 
@@ -142,6 +178,12 @@ pub(crate) enum Mistake {
     LeaseFromAnswer,
     /// Vote, also for itself, as soon as the lease is over, without the extra second.
     NoExtraWait,
+    /// Stand at once when asked, and count its own vote, while a lease that it confirmed may last.
+    StandDespiteLease,
+    /// Follow a `RELEASE` even if it is older than a round that it answered since.
+    ReleaseWithoutRound,
+    /// After handing over, stand for any term, and not only for the one right after its history's.
+    StandAfterNextTerm,
 }
 
 /// One voter.
@@ -157,8 +199,32 @@ pub struct Node {
     /// Until when `REPLICA PROMOTE` asked this voter to stand, so that it stands again at once when the primary
     /// releases its lease, in case its first `ASK` came before the release.
     asked_until: Millis,
+    /// Whether `REPLICA PROMOTE` asked it to stand while it still owed a primary its lease: it stands once that is
+    /// over.
+    stand_waiting: bool,
+    /// The last answer that it gave each voter: the term, whether it was a trial, and the reason. A candidate that it
+    /// refused for a lease asks again ten times a second, so it reports only an answer that changed.
+    last_answers: Vec<Option<(u64, bool, Reason)>>,
+    /// Whether this primary keeps quiet, since its disk keeps writes waiting: it asks for no lease meanwhile.
+    quiet: bool,
+    /// The term and the last round of a lease that it gave up, and when.
+    released: Option<Released>,
+    /// Set while the server hands over, or handed over: it then stands only for the term right after its history's.
+    handed_over: Option<HandedOver>,
+    /// The newest round that it answered, of which voter, in which term. A `RELEASE` of an older round came late.
+    answered: Option<(usize, u64, u64)>,
     /// When it last heard from a primary of its newest term.
     primary_seen_at: Millis,
+    /// When a `BEAT` of a primary last arrived, or it sent one, as the primary. `None` until then: after a start, it
+    /// can't tell how old a candidate's data is.
+    heard_primary_at: Option<Millis>,
+    /// How old this server's data may be, as the server last said, and when it said so.
+    age: (Age, Millis),
+    /// Why each voter refused it in its last candidacy, if it did, until it wins or follows a primary.
+    refused: Vec<Option<Reason>>,
+    /// Until when it asks for votes without the limit of the age of its data, since `REPLICA PROMOTE FORCE` asked it to
+    /// stand.
+    forced_until: Millis,
     primary: Option<usize>,
     /// When it asks for votes, once it decided to.
     election_at: Option<Millis>,
@@ -214,7 +280,17 @@ impl Node {
             may_stand: false,
             no_vote_until: now + timing.lease_ms + timing.extra_ms,
             asked_until: 0,
+            stand_waiting: false,
+            last_answers: vec![None; count],
+            quiet: false,
+            released: None,
+            handed_over: None,
+            answered: None,
             primary_seen_at: now,
+            heard_primary_at: None,
+            refused: vec![None; count],
+            age: (Age::Unknown, now),
+            forced_until: 0,
             primary: None,
             election_at: None,
             next_beat: now,
@@ -250,6 +326,23 @@ impl Node {
         matches!(self.role, Role::Candidate(_))
     }
 
+    /// Returns whether a primary other than this voter reached it within the lease and the extra second, so that it
+    /// may still hold a lease that rests on this voter.
+    #[must_use]
+    pub fn hears_primary(&self, now: Millis) -> bool {
+        let timing = self.setup.timing;
+        self.primary.is_some_and(|primary| primary != self.setup.me)
+            && now < self.primary_seen_at + timing.lease_ms + timing.extra_ms
+    }
+
+    /// Returns the voters that refused it in its last candidacy, and why, until it wins or follows a primary.
+    pub fn refusals(&self) -> impl Iterator<Item = (usize, Reason)> + '_ {
+        self.refused
+            .iter()
+            .enumerate()
+            .filter_map(|(voter, reason)| reason.map(|reason| (voter, reason)))
+    }
+
     /// Returns the voter that it takes for the primary of its newest term.
     #[must_use]
     pub const fn primary(&self) -> Option<usize> {
@@ -258,8 +351,104 @@ impl Node {
 
     /// Notes how much of the stream this server has, and whether it may stand in an election.
     pub const fn set_history(&mut self, history: History, may_stand: bool) {
+        if history.term != self.history.term
+            && let Some(handed_over) = &mut self.handed_over
+        {
+            handed_over.next_term_by = None;
+        }
         self.history = history;
         self.may_stand = may_stand;
+    }
+
+    /// Notes how old this server's data may be, at the time `now`, for the voters to judge when it asks for votes.
+    pub const fn set_age(&mut self, age: Age, now: Millis) {
+        self.age = (age, now);
+    }
+
+    /// The age of its data, to send with a request for votes, as of `now`.
+    fn age_now(&self, now: Millis) -> Age {
+        if now < self.forced_until {
+            return Age::Forced;
+        }
+        match self.age {
+            (Age::Known(age), at) => Age::Known(DataAge {
+                since_contact_ms: age.since_contact_ms.saturating_add(now.saturating_sub(at)),
+                ..age
+            }),
+            (age, _) => age,
+        }
+    }
+
+    /// Whether a candidate's data is older than its limit, by what this voter heard from the primary: its lag at its
+    /// last contact with the primary, and the time that the primary went on after that. A voter that heard from no
+    /// primary since it started can't tell.
+    fn too_old(&self, age: Age, now: Millis) -> bool {
+        let Some(heard) = self.heard_primary_at else {
+            return false;
+        };
+        match age {
+            Age::Forced | Age::NotReplica => false,
+            Age::Unknown => true,
+            Age::Known(age) => age.age_ms(now.saturating_sub(heard)) > age.limit_ms,
+        }
+    }
+
+    /// Notes whether the server hands over, or handed over, its writes to a replica, and isn't the primary. It then
+    /// stands by itself only for the term right after its history's, and not at all once it gave up its lease, as long
+    /// as it knows: the replica may win then, and this server goes on by itself if it asked to and the replica doesn't.
+    /// After a restart, it doesn't know, and may stand. Winning that term proves that nobody else won it, and nobody
+    /// won a later one before, since every majority shares a voter with this one, which would have refused it. So it
+    /// lacks nothing that another primary confirmed. In a later term, it could.
+    pub fn set_handed_over(&mut self, handed_over: bool) {
+        if !handed_over {
+            self.handed_over = None;
+        } else if self.handed_over.is_none() {
+            self.handed_over = Some(HandedOver::default());
+        }
+    }
+
+    /// Returns the term right after this server's history, if it handed over, and another voter stood in that term,
+    /// so that this one doesn't stand by itself, and waits for that one or a primary to follow.
+    #[must_use]
+    pub fn next_term_taken(&self) -> Option<NextTermTaken> {
+        let handed_over = self.handed_over?;
+        (matches!(self.role, Role::Follower)
+            && self.primary.is_none()
+            && self.votes.term > self.history.term)
+            .then_some(NextTermTaken {
+                term: self.history.term + 1,
+                by: handed_over.next_term_by,
+            })
+    }
+
+    /// Notes that `voter` stood in `term`, if that is the term right after the history of this server, which handed
+    /// over.
+    fn note_next_term_by(&mut self, term: u64, voter: usize) {
+        if term == self.history.term + 1
+            && let Some(handed_over) = &mut self.handed_over
+            && handed_over.next_term_by.is_none()
+        {
+            handed_over.next_term_by = Some(voter);
+        }
+    }
+
+    /// Whether it may stand by itself now.
+    fn may_stand_now(&self) -> bool {
+        if !self.may_stand {
+            return false;
+        }
+        if self.handed_over.is_none() {
+            return true;
+        }
+        if self.released.is_some() {
+            // The replica may still win, and this server goes on if it asked to and the replica doesn't.
+            return false;
+        }
+        #[cfg(test)]
+        if self.mistake == Some(Mistake::StandAfterNextTerm) {
+            return true;
+        }
+        self.votes.term == self.history.term
     }
 
     /// Returns how much longer the primary holds its lease at `now`, or 0 if it holds none. A primary confirms a
@@ -298,30 +487,98 @@ impl Node {
         self.lease_left(now) > 0
     }
 
+    /// Keeps a primary quiet, or lets it speak again: while it is quiet, it sends no rounds, so its lease runs out as
+    /// if it were paused, and a replica may take over. Its `BEAT` still says whom it reaches. Once it speaks again, it
+    /// holds a lease as soon as a majority still takes it for the primary. Unlike [`Node::release`], this tells the
+    /// voters nothing, so that nothing they receive late can make them vote while it holds a lease again.
+    pub const fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     /// Gives up the lease, for a planned promotion: it confirms no writes from now on, and tells the voters that they
     /// needn't wait.
     pub fn release(&mut self, now: Millis) -> Vec<Output> {
         let mut out = std::mem::take(&mut self.pending);
         if let Role::Primary(leases) = &mut self.role {
-            leases.confirmed.fill(None);
-            leases.sent.clear();
+            let (term, round) = (leases.term, leases.round);
             self.role = Role::Follower;
             self.no_vote_until = now;
-            self.broadcast(&mut out, &VoterMessage::Release);
+            self.released = Some(Released {
+                term,
+                round,
+                at: now,
+                resume: false,
+            });
+            self.broadcast(&mut out, &VoterMessage::Release { round });
         }
         out
     }
 
+    /// Asks to be the primary again after it gave up its lease, since nobody took over. It asks the voters for leases
+    /// in its term again once the replica that it gave up its lease for could have been elected: twice the lease and
+    /// the extra second after it gave it up, as long as the replica waits for its election. Its rounds are newer than
+    /// the one in its `RELEASE`, so a voter that answers one ignores that `RELEASE` if it arrives later. A voter that
+    /// voted in a newer term meanwhile refuses it, and it learns that term. Does nothing unless it gave up a lease in
+    /// its newest term.
+    pub const fn resume(&mut self) {
+        if let Some(released) = &mut self.released {
+            released.resume = true;
+        }
+    }
+
+    /// Becomes the primary again, if it asked to and may now.
+    fn resume_now(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let Some(released) = self.released.filter(|released| released.resume) else {
+            return;
+        };
+        let timing = self.setup.timing;
+        if released.term != self.votes.term || released.term != self.history.term {
+            // Another was elected meanwhile, or this one voted for it.
+            self.released = None;
+            return;
+        }
+        if !matches!(self.role, Role::Follower)
+            || now < released.at + 2 * (timing.lease_ms + timing.extra_ms)
+        {
+            return;
+        }
+        self.released = None;
+        self.role = Role::Primary(Leases {
+            term: released.term,
+            round: released.round,
+            sent: VecDeque::new(),
+            confirmed: vec![None; self.setup.voters],
+        });
+        self.primary = Some(self.setup.me);
+        self.election_at = None;
+        self.next_beat = now;
+        out.push(Output::Resume {
+            term: released.term,
+        });
+    }
+
     /// Stands at once, for `REPLICA PROMOTE`: without the random wait, and with `force` even if this replica may not
-    /// stand by itself. The others still vote only once the primary's lease is gone or released. Does nothing on a
+    /// stand by itself. The others still vote only once the primary's lease is gone or released, and so does this voter
+    /// itself: while a lease that it confirmed may last, it waits, and stands once that is over. Does nothing on a
     /// witness, on the primary, or while this voter stands already.
     pub fn stand_now(&mut self, now: Millis, force: bool) -> Vec<Output> {
         let mut out = std::mem::take(&mut self.pending);
-        if !self.setup.witness && (self.may_stand || force) {
-            self.asked_until = now + self.setup.timing.lease_ms + self.setup.timing.extra_ms;
+        if !self.setup.witness && (self.may_stand_now() || force) {
+            let timing = self.setup.timing;
+            self.asked_until = now.max(self.no_vote_until) + timing.lease_ms + timing.extra_ms;
+            self.forced_until = if force { self.asked_until } else { 0 };
             if matches!(self.role, Role::Follower) {
                 self.election_at = None;
-                self.stand(&mut out, now, true);
+                #[cfg(test)]
+                let free =
+                    self.mistake == Some(Mistake::StandDespiteLease) || now >= self.no_vote_until;
+                #[cfg(not(test))]
+                let free = now >= self.no_vote_until;
+                if free {
+                    self.stand(&mut out, now, true);
+                } else {
+                    self.stand_waiting = true;
+                }
             }
         }
         out
@@ -335,7 +592,16 @@ impl Node {
             && now >= candidacy.until
         {
             self.role = Role::Follower;
-            self.election_at = Some(now + self.jitter());
+            self.election_at = Some(now + self.jitter(now));
+        }
+        self.ask_again(&mut out, now);
+        self.resume_now(&mut out, now);
+        if self.stand_waiting && now >= self.no_vote_until {
+            self.stand_waiting = false;
+            if now < self.asked_until && matches!(self.role, Role::Follower) {
+                self.election_at = None;
+                self.stand(&mut out, now, true);
+            }
         }
         // A witness sends `BEAT` too, though it has no history, so that every voter knows which ones it can reach.
         if now >= self.next_beat {
@@ -344,7 +610,7 @@ impl Node {
         }
         if self.wants_election(now) {
             match self.election_at {
-                None => self.election_at = Some(now + self.jitter()),
+                None => self.election_at = Some(now + self.jitter(now)),
                 Some(at) if now >= at => {
                     self.election_at = None;
                     self.stand(&mut out, now, true);
@@ -369,7 +635,7 @@ impl Node {
         let extra_ms = timing.extra_ms;
         matches!(self.role, Role::Follower)
             && !self.setup.witness
-            && self.may_stand
+            && self.may_stand_now()
             && now >= self.primary_seen_at + timing.lease_ms + extra_ms
             && now + timing.extra_ms - extra_ms >= self.no_vote_until
     }
@@ -377,6 +643,13 @@ impl Node {
     fn beat(&mut self, out: &mut Vec<Output>, now: Millis) {
         let timing = self.setup.timing;
         let beat = match &mut self.role {
+            // It still says that it is there, though not as the primary, so that the others know whom it reaches.
+            Role::Primary(_) if self.quiet => Beat {
+                primary: false,
+                history: self.history,
+                round: 0,
+                may_stand: false,
+            },
             Role::Primary(leases) => {
                 leases.round += 1;
                 leases.sent.push_back((leases.round, now));
@@ -389,6 +662,7 @@ impl Node {
                 }
                 // While it sends rounds, it is alive, and votes for nobody else.
                 self.no_vote_until = now + timing.lease_ms + timing.extra_ms;
+                self.heard_primary_at = Some(now);
                 Beat {
                     primary: true,
                     history: self.history,
@@ -400,7 +674,7 @@ impl Node {
                 primary: false,
                 history: self.history,
                 round: 0,
-                may_stand: self.may_stand,
+                may_stand: self.may_stand_now(),
             },
         };
         self.broadcast(out, &VoterMessage::Beat(beat));
@@ -408,6 +682,7 @@ impl Node {
 
     /// Asks the others for votes in the next term: first only whether they would, then for real.
     fn stand(&mut self, out: &mut Vec<Output>, now: Millis, pre: bool) {
+        self.stand_waiting = false;
         let (term, term_id) = match &self.role {
             Role::Candidate(candidacy) => (candidacy.term, candidacy.term_id),
             _ => (self.votes.term + 1, self.random_term_id()),
@@ -417,6 +692,10 @@ impl Node {
             self.votes.term_id = term_id;
             self.votes.voted_for = Some(self.setup.server);
             out.push(Output::Store(self.votes));
+            self.note_next_term_by(term, self.setup.me);
+        }
+        if pre {
+            self.refused = vec![None; self.setup.voters];
         }
         let mut yes = vec![false; self.setup.voters];
         yes[self.setup.me] = true;
@@ -425,6 +704,8 @@ impl Node {
             term,
             term_id,
             yes,
+            lease_held: vec![false; self.setup.voters],
+            ask_again_at: None,
             until: now + self.setup.timing.ask_ms,
         });
         let ask = Ask {
@@ -432,7 +713,16 @@ impl Node {
             term,
             term_id,
             history: self.history,
+            age: self.age_now(now),
         };
+        // It judges the age of its own data as the others do: it may know that the primary went on, though another
+        // voter, which just restarted, can't tell.
+        if self.too_old(ask.age, now)
+            && let Role::Candidate(candidacy) = &mut self.role
+        {
+            candidacy.yes[self.setup.me] = false;
+            self.refused[self.setup.me] = Some(Reason::OldData);
+        }
         self.broadcast(out, &VoterMessage::Ask(ask));
         self.count_votes(out, now);
     }
@@ -457,6 +747,7 @@ impl Node {
             confirmed: vec![None; self.setup.voters],
         });
         self.primary = Some(self.setup.me);
+        self.refused.fill(None);
         self.history.term = term;
         out.push(Output::Promote { term, term_id });
         let address = self.setup.address.clone();
@@ -524,10 +815,19 @@ impl Node {
                 if let Role::Candidate(candidacy) = &mut self.role
                     && candidacy.pre == pre
                     && candidacy.term == term
-                    && reason == Reason::Yes
                 {
-                    candidacy.yes[from] = true;
-                    self.count_votes(&mut out, now);
+                    self.refused[from] = (reason != Reason::Yes).then_some(reason);
+                    match reason {
+                        Reason::Yes => {
+                            candidacy.yes[from] = true;
+                            self.count_votes(&mut out, now);
+                        }
+                        Reason::LeaseHeld => {
+                            candidacy.lease_held[from] = true;
+                            candidacy.ask_again_at.get_or_insert(now + ASK_AGAIN_MS);
+                        }
+                        _ => {}
+                    }
                 }
             }
             VoterMessage::NewPrimary { term, address, .. } => {
@@ -535,8 +835,15 @@ impl Node {
                     self.follow(&mut out, from, address, now);
                 }
             }
-            VoterMessage::Release => {
-                if envelope.term == self.votes.term && self.primary == Some(from) {
+            VoterMessage::Release { round } => {
+                // A `RELEASE` that arrives after the primary went on with newer rounds, and this voter answered one, is
+                // over: the primary may hold a lease from this voter again.
+                let late = self.answered.is_some_and(|answered| {
+                    answered.0 == from && answered.1 == envelope.term && answered.2 > round
+                });
+                #[cfg(test)]
+                let late = late && self.mistake != Some(Mistake::ReleaseWithoutRound);
+                if envelope.term == self.votes.term && self.primary == Some(from) && !late {
                     self.no_vote_until = now;
                     self.primary_seen_at = 0;
                     let trying = match &self.role {
@@ -611,8 +918,16 @@ impl Node {
         }
         self.primary = Some(from);
         self.primary_seen_at = now;
+        self.heard_primary_at = Some(now);
+        self.refused.fill(None);
         self.election_at = None;
         self.role = Role::Follower;
+        self.answered = Some(match self.answered {
+            Some((voter, answered_term, round)) if voter == from && answered_term == term => {
+                (from, term, round.max(beat.round))
+            }
+            _ => (from, term, beat.round),
+        });
         self.send(out, from, VoterMessage::Lease { round: beat.round });
     }
 
@@ -662,6 +977,9 @@ impl Node {
         ask: Ask,
         now: Millis,
     ) {
+        if !ask.pre {
+            self.note_next_term_by(ask.term, from);
+        }
         let reason = self.judge(from, sender, &ask, now);
         if reason == Reason::Yes && !ask.pre {
             let changed = self.votes.voted_for != Some(sender) || self.votes.term != ask.term;
@@ -679,12 +997,15 @@ impl Node {
             self.primary_seen_at = now;
             self.election_at = None;
         }
-        out.push(Output::Decided {
-            candidate: from,
-            pre: ask.pre,
-            term: ask.term,
-            reason,
-        });
+        let answer = Some((ask.term, ask.pre, reason));
+        if std::mem::replace(&mut self.last_answers[from], answer) != answer {
+            out.push(Output::Decided {
+                candidate: from,
+                pre: ask.pre,
+                term: ask.term,
+                reason,
+            });
+        }
         self.send(
             out,
             from,
@@ -694,6 +1015,32 @@ impl Node {
                 reason,
             },
         );
+    }
+
+    /// Asks the voters that refused this candidate because they owed a primary its lease once more, with the same term:
+    /// their wait may have ended since. Otherwise the candidate would wait for the end of its candidacy, 2 seconds,
+    /// though the lease often ends a few milliseconds after the voter refused, and lose the time when another candidate,
+    /// such as a replica with less data that it would refuse, stood meanwhile.
+    fn ask_again(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let age = self.age_now(now);
+        let Role::Candidate(candidacy) = &mut self.role else {
+            return;
+        };
+        if candidacy.ask_again_at.is_none_or(|at| now < at) {
+            return;
+        }
+        candidacy.ask_again_at = None;
+        let voters = std::mem::replace(&mut candidacy.lease_held, vec![false; self.setup.voters]);
+        let ask = Ask {
+            pre: candidacy.pre,
+            term: candidacy.term,
+            term_id: candidacy.term_id,
+            history: self.history,
+            age,
+        };
+        for (to, _) in voters.iter().enumerate().filter(|&(_, &held)| held) {
+            self.send(out, to, VoterMessage::Ask(ask));
+        }
     }
 
     fn judge(&self, from: usize, sender: ServerId, ask: &Ask, now: Millis) -> Reason {
@@ -733,6 +1080,9 @@ impl Node {
         if better {
             return Reason::BetterReplica;
         }
+        if self.too_old(ask.age, now) {
+            return Reason::OldData;
+        }
         Reason::Yes
     }
 
@@ -759,16 +1109,28 @@ impl Node {
         }
     }
 
-    /// A random wait before it asks for votes, half as long if no replica told it of a longer history.
-    fn jitter(&mut self) -> Millis {
-        let longest = self.setup.timing.jitter_ms.max(1);
-        let wait = self.next_random() % longest;
-        let best = self
+    /// A wait before it asks for votes: random, up to half of `jitter_ms`, after a whole `jitter_ms` for each replica
+    /// that should go first. That is one that may stand and told this one, within `prefer_ms`, of a longer history, or
+    /// of the same one from an earlier place. Replicas with the same history then don't stand at the same moment, which
+    /// could split the votes so that nobody wins until the next try.
+    fn jitter(&mut self, now: Millis) -> Millis {
+        let span = self.setup.timing.jitter_ms.max(2);
+        let prefer_ms = self.setup.timing.prefer_ms;
+        let ahead = self
             .reports
             .iter()
-            .flatten()
-            .all(|report| report.history <= self.history);
-        if best { wait / 2 } else { wait }
+            .enumerate()
+            .filter(|&(voter, report)| {
+                voter != self.setup.me
+                    && report.is_some_and(|report| {
+                        report.may_stand
+                            && report.at + prefer_ms > now
+                            && (report.history > self.history
+                                || (report.history == self.history && voter < self.setup.me))
+                    })
+            })
+            .count();
+        ahead as Millis * span + self.next_random() % (span / 2)
     }
 
     fn random_term_id(&mut self) -> TermId {

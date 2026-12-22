@@ -37,7 +37,12 @@ target/release/nova-cli`. It does this, and waits until Nova answers:
   [`deploy/nova-server.service`](../deploy/nova-server.service) in `/etc/systemd/system`, and starts Nova.
 
 **Run it again** for a newer version. It changes only what differs, and restarts Nova only if its program or its unit
-changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
+changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running. A server that votes
+for [automatic failover](rfcs/0026-automatic-failover.md) is restarted only if `/ready?role=primary` on its
+`status_listen` says that it isn't the primary, since the others would choose a new one. A primary that is starting,
+stopping, or not healthy can't say so, and isn't restarted either. Then the script puts the new version in place,
+leaves the old one running, and says what to do. Since the new program is already in place, a crash or a reboot also
+starts it.
 
 The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
 without any privileges. If it stops because of a crash or
@@ -785,7 +790,7 @@ the directory, or write `./~/` to use it.
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
-| `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
+| `replica_name` | not set | a name, such as db-2 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
 | `primary_user` | not set | a user name, such as replica | The user as which a replica logs in to its primary. It needs the right replicate |
 | `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
@@ -795,7 +800,7 @@ the directory, or write `./~/` to use it.
 | `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md |
 | `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
 | `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
-| `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
+| `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How old a replica's data may be, in milliseconds, and the replica still take over by itself: how far behind its primary it was at its last contact, and how long the primary went on after that, by what the other voters heard, less the second in which a replica hears from its primary. Set on the replica; the voters use the value that it sends |
 | `failover_stall_ms` | `30000` | a whole number of at least 1000 | How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of a primary and stops standing for one. A disk that is full doesn't count |
 | `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
 | `voters_user` | not set | a user name, such as replica | The user as which a voter logs in to the others. It needs the right replicate |
