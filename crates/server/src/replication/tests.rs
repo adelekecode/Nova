@@ -10,7 +10,7 @@ use std::{
 };
 
 use nova_engine::{Engine, EngineOptions};
-use nova_replication::Role;
+use nova_replication::{Role, TermId};
 use nova_types::{Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 use tokio::{
@@ -1443,6 +1443,74 @@ async fn a_primary_goes_on_at_once_when_the_replica_leaves_before_the_last_chang
     assert_eq!(hub.role(), Role::Primary);
     drop(hub);
     primary.stop().await;
+    witness.stop().await;
+}
+
+/// A server that handed over takes over only in the term right after its history's, in which it can lack nothing
+/// that another primary confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_handed_over_takes_over_only_in_the_next_term() {
+    let directory = data_directory();
+    let primary = Server::start(directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=1).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let handing_over = Arc::clone(&hub);
+    let last = tokio::task::spawn_blocking(move || handing_over.begin_handover())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(last.is_some());
+    let term = hub.lock_state().terms.last().number;
+    let id = TermId::random().unwrap();
+    let refused = hub.elect(term + 2, id).await.unwrap_err();
+    assert!(
+        format!("{refused}").contains(&format!("only in term {}", term + 1)),
+        "{refused}"
+    );
+    assert_eq!(hub.role(), Role::HandingOver);
+    hub.elect(term + 1, id).await.unwrap();
+    assert_eq!(hub.role(), Role::Primary);
+    drop(hub);
+    write(primary.address, "cpu", 2..=2).await;
+    primary.stop().await;
+}
+
+/// A primary that restarts while it hands over, and whose replica is gone, takes the next term with the witness, and
+/// accepts writes again by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_restarted_while_handing_over_takes_the_next_term() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = voters_ready_to_promote().await;
+    replica.stop().await;
+    let term = failover_of(&primary).term;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let handing_over = Arc::clone(&hub);
+    let last = tokio::task::spawn_blocking(move || handing_over.begin_handover())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(last.is_some());
+    hub.release_lease();
+    drop(hub);
+    primary.stop().await;
+    // On its address, which the others know.
+    let settings = voters_settings(super::FailoverMode::On, true, &addresses, 0);
+    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let again = Server::start_on(
+        listener,
+        directories[0].path(),
+        &settings,
+        EngineOptions::default(),
+    );
+    assert_eq!(again.hub.as_ref().unwrap().role(), Role::HandingOver);
+    let went_on = wait_for_write(again.address, "cpu", 4).await;
+    assert!(went_on < Duration::from_secs(10), "{went_on:?}");
+    assert_eq!(failover_of(&again).term, term + 1);
+    assert_eq!(again.timestamps("cpu"), [1, 2, 3, 4]);
+    again.stop().await;
     witness.stop().await;
 }
 

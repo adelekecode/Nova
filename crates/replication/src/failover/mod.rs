@@ -122,6 +122,22 @@ struct Released {
     resume: bool,
 }
 
+/// A server that handed over its writes to a replica, and isn't the primary now.
+#[derive(Clone, Copy, Debug, Default)]
+struct HandedOver {
+    /// The voter that stood in the term right after this server's history, as far as it knows.
+    next_term_by: Option<usize>,
+}
+
+/// The term right after a server's history, which another voter stood in, so that the server that handed over
+/// doesn't stand by itself anymore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NextTermTaken {
+    pub term: u64,
+    /// The voter that stood in it, if this one knows.
+    pub by: Option<usize>,
+}
+
 /// A replica that asks for votes.
 #[derive(Clone, Debug)]
 struct Candidacy {
@@ -159,6 +175,8 @@ pub(crate) enum Mistake {
     StandDespiteLease,
     /// Follow a `RELEASE` even if it is older than a round that it answered since.
     ReleaseWithoutRound,
+    /// After handing over, stand for any term, and not only for the one right after its history's.
+    StandAfterNextTerm,
 }
 
 /// One voter.
@@ -180,6 +198,8 @@ pub struct Node {
     quiet: bool,
     /// The term and the last round of a lease that it gave up, and when.
     released: Option<Released>,
+    /// Set while the server hands over, or handed over: it then stands only for the term right after its history's.
+    handed_over: Option<HandedOver>,
     /// The newest round that it answered, of which voter, in which term. A `RELEASE` of an older round came late.
     answered: Option<(usize, u64, u64)>,
     /// When it last heard from a primary of its newest term.
@@ -242,6 +262,7 @@ impl Node {
             stand_waiting: false,
             quiet: false,
             released: None,
+            handed_over: None,
             answered: None,
             primary_seen_at: now,
             primary: None,
@@ -296,8 +317,71 @@ impl Node {
 
     /// Notes how much of the stream this server has, and whether it may stand in an election.
     pub const fn set_history(&mut self, history: History, may_stand: bool) {
+        if history.term != self.history.term
+            && let Some(handed_over) = &mut self.handed_over
+        {
+            handed_over.next_term_by = None;
+        }
         self.history = history;
         self.may_stand = may_stand;
+    }
+
+    /// Notes whether the server hands over, or handed over, its writes to a replica, and isn't the primary. It then
+    /// stands by itself only for the term right after its history's, and not at all once it gave up its lease, as long
+    /// as it knows: the replica may win then, and this server goes on by itself if it asked to and the replica
+    /// doesn't. After a restart, it doesn't know, and may stand. Winning that term proves that nobody else won it, and nobody won a later one before, since every
+    /// majority shares a voter with this one, which would have refused it. So it lacks nothing that another primary
+    /// confirmed. In a later term, it could.
+    pub fn set_handed_over(&mut self, handed_over: bool) {
+        if !handed_over {
+            self.handed_over = None;
+        } else if self.handed_over.is_none() {
+            self.handed_over = Some(HandedOver::default());
+        }
+    }
+
+    /// Returns the term right after this server's history, if it handed over, and another voter stood in that term,
+    /// so that this one doesn't stand by itself, and waits for that one or a primary to follow.
+    #[must_use]
+    pub fn next_term_taken(&self) -> Option<NextTermTaken> {
+        let handed_over = self.handed_over?;
+        (matches!(self.role, Role::Follower)
+            && self.primary.is_none()
+            && self.votes.term > self.history.term)
+            .then_some(NextTermTaken {
+                term: self.history.term + 1,
+                by: handed_over.next_term_by,
+            })
+    }
+
+    /// Notes that `voter` stood in `term`, if that is the term right after the history of this server, which handed
+    /// over.
+    fn note_next_term_by(&mut self, term: u64, voter: usize) {
+        if term == self.history.term + 1
+            && let Some(handed_over) = &mut self.handed_over
+            && handed_over.next_term_by.is_none()
+        {
+            handed_over.next_term_by = Some(voter);
+        }
+    }
+
+    /// Whether it may stand by itself now.
+    fn may_stand_now(&self) -> bool {
+        if !self.may_stand {
+            return false;
+        }
+        if self.handed_over.is_none() {
+            return true;
+        }
+        if self.released.is_some() {
+            // The replica may still win, and this server goes on if it asked to and the replica doesn't.
+            return false;
+        }
+        #[cfg(test)]
+        if self.mistake == Some(Mistake::StandAfterNextTerm) {
+            return true;
+        }
+        self.votes.term == self.history.term
     }
 
     /// Returns how much longer the primary holds its lease at `now`, or 0 if it holds none. A primary confirms a
@@ -412,7 +496,7 @@ impl Node {
     /// witness, on the primary, or while this voter stands already.
     pub fn stand_now(&mut self, now: Millis, force: bool) -> Vec<Output> {
         let mut out = std::mem::take(&mut self.pending);
-        if !self.setup.witness && (self.may_stand || force) {
+        if !self.setup.witness && (self.may_stand_now() || force) {
             let timing = self.setup.timing;
             self.asked_until = now.max(self.no_vote_until) + timing.lease_ms + timing.extra_ms;
             if matches!(self.role, Role::Follower) {
@@ -482,7 +566,7 @@ impl Node {
         let extra_ms = timing.extra_ms;
         matches!(self.role, Role::Follower)
             && !self.setup.witness
-            && self.may_stand
+            && self.may_stand_now()
             && now >= self.primary_seen_at + timing.lease_ms + extra_ms
             && now + timing.extra_ms - extra_ms >= self.no_vote_until
     }
@@ -520,7 +604,7 @@ impl Node {
                 primary: false,
                 history: self.history,
                 round: 0,
-                may_stand: self.may_stand,
+                may_stand: self.may_stand_now(),
             },
         };
         self.broadcast(out, &VoterMessage::Beat(beat));
@@ -538,6 +622,7 @@ impl Node {
             self.votes.term_id = term_id;
             self.votes.voted_for = Some(self.setup.server);
             out.push(Output::Store(self.votes));
+            self.note_next_term_by(term, self.setup.me);
         }
         let mut yes = vec![false; self.setup.voters];
         yes[self.setup.me] = true;
@@ -796,6 +881,9 @@ impl Node {
         ask: Ask,
         now: Millis,
     ) {
+        if !ask.pre {
+            self.note_next_term_by(ask.term, from);
+        }
         let reason = self.judge(from, sender, &ask, now);
         if reason == Reason::Yes && !ask.pre {
             let changed = self.votes.voted_for != Some(sender) || self.votes.term != ask.term;
