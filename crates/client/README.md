@@ -58,6 +58,15 @@ If `main` returns an error, as above, Rust prints it in a form for developers, s
 **Know this before you write:** if the connection is lost before the server has answered, nobody knows whether a
 write was stored. The client then reports an error, and doesn't write again. If every point has only one source,
 as with most measurements, writing twice is harmless, and `Options::repeat_writes(true)` makes the client do it.
+If another program writes a different value for the same series and time in between, the repeated write replaces
+that newer value.
+
+Nova's replication and automatic failover are still being worked on, so don't rely on them yet. A server that isn't
+the primary refuses writes with `READ_ONLY` or `REPLACED`, and the client then writes again on a new connection, for up
+to 10 seconds, which is about twice as long as choosing another primary takes. An address that always leads to the
+primary, such as a load balancer that asks the servers' `/ready?role=primary`, then reaches the new one. A primary that
+can't reach a majority of the voters answers `NO_MAJORITY`, and may have stored the write anyway. Then the client writes
+again only with `repeat_writes(true)`, and `Error::is_uncertain` is true.
 
 The documentation has [all rules about failures](src/lib.rs), every setting, and more examples:
 
