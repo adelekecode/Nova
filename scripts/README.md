@@ -75,6 +75,11 @@ Linux. Redis needs its time series, which Homebrew's Redis doesn't have.
 runs it with a fixed number, and each week with others. It prints the number, which repeats a run with `--seed`. If an
 answer differs, it prints the smallest query that shows it, with the data.
 
+Powers can differ in their last digit, because Go calculates them in its own way, and `%` makes a large number's last
+digit the first one of its answer. So if the smallest query that differs is a `%`, the script asks both servers for its
+two sides. Only if these agree, and each server's answer is exactly the remainder of its own sides, it counts the query
+as `rounded` and goes on.
+
 ```bash
 scripts/get_prometheus.sh target/prometheus
 cargo build -p nova-server
@@ -159,8 +164,8 @@ The databases are created in the given directory, and are deleted again. They ne
 `target/slow-disk`: latencies, the longest wait of every second, the server's metrics, and its log with the time of every
 segment. The last lines of `results.txt` have the middle one of the runs for each server.
 
-With a speed, the script first checks that the limit works, and stops if it doesn't. `README.txt` next to the results
-says so.
+With a speed, the script first checks that the limit works. It stops with an error if it doesn't, or if the machine is
+so slow that writing takes more than twice as long as the limit allows. `README.txt` next to the results says so.
 
 Limiting the disk needs Linux with systemd, version 2 of control groups, and a file system whose delayed writes are
 counted, such as ext4. The script uses `sudo` for this, and only to start the server, which then runs as
