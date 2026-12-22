@@ -1886,6 +1886,44 @@ async fn replica_promote_goes_through_the_voters() {
     witness.stop().await;
 }
 
+/// A replica asks for votes with every change that it stored, also if no tick told its voter of them yet: the old
+/// primary, which has them too, would refuse it otherwise. With the witness gone, the replica needs that vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_asks_with_every_change_that_it_stored() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    let voting = replica.hub.as_ref().unwrap().voting.as_ref().unwrap();
+    // The voter starts once the replica has data, with what it has then.
+    wait_until("the replica's voter runs", || {
+        voting.history_refreshes.load(Ordering::Relaxed) > 0
+    })
+    .await;
+    // This waits for a tick that refreshes meanwhile.
+    *voting.ticks_keep_history.lock().unwrap() = true;
+    write(primary.address, "cpu", 4..=5).await;
+    wait_until("the replica has the new writes", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5]
+    })
+    .await;
+    // The old primary's voter knows of the writes once it brought its history up to date after them.
+    let primary_voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
+    let refreshed = primary_voting.history_refreshes.load(Ordering::Relaxed);
+    wait_until("the primary's voter knows of the writes", || {
+        primary_voting.history_refreshes.load(Ordering::Relaxed) >= refreshed + 2
+    })
+    .await;
+    witness.stop().await;
+    let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
+    assert_eq!(answers, ["OK"]);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5]);
+    primary.stop().await;
+    replica.stop().await;
+}
+
 /// `REPLICA PROMOTE FORCE` asks the voters too, once the primary is gone, and doesn't wait for the lag limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replica_promote_force_asks_the_voters_when_the_primary_is_gone() {

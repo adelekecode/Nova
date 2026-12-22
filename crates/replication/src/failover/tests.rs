@@ -769,6 +769,56 @@ fn a_replica_asked_to_stand_wins_once_the_lease_is_released() {
     }
 }
 
+/// A planned promotion in which `RELEASE` reaches the witness only after the replica asked: the old primary, which gave
+/// up its lease, votes for the replica, since the replica asks with every change that it has, and the two are a
+/// majority. The replica doesn't wait for the witness, nor for its own election wait to end.
+#[test]
+fn a_release_late_at_the_witness_doesnt_hold_up_the_replica() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        sim.slots[0].handing_over = true;
+        let last = sim.slots[0].history.position;
+        while sim.slots[1].history.position < last {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let out = sim.release(0, false);
+        sim.carry_out(0, out).unwrap();
+        // The witness gets the RELEASE 3 s late, long after the replica asked.
+        let late: Vec<_> = sim
+            .queue
+            .iter()
+            .filter(|(_, delivery)| {
+                delivery.to == 2 && matches!(delivery.message, VoterMessage::Release { .. })
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        assert!(!late.is_empty(), "seed {seed}");
+        for key in late {
+            let delivery = sim.queue.remove(&key).unwrap();
+            sim.queue.insert((sim.now + 3_000, key.1), delivery);
+        }
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+        sim.slots[1].handing_over = true;
+        let asked = sim.now;
+        while sim.holder() != Some(1) {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now - asked < 200,
+                "seed {seed}: the replica didn't win at once"
+            );
+        }
+    }
+}
+
 /// `REPLICA PROMOTE FORCE` on a replica that the primary's lease rests on, while the witness no longer hears from the
 /// primary. Returns what the checker found, and whether the replica won.
 fn forced_promotion(seed: u64, mistake: Option<Mistake>) -> Result<bool, String> {
