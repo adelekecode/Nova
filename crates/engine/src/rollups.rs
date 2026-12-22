@@ -509,11 +509,16 @@ impl Shared {
             }
             self.check_new_rollup(rules.rollups(), &rule)?;
         }
-        self.change_rules(|_, rollups| {
-            rollups.set(rule);
-            *in_log = self.log_command(log, command, record)?;
-            Ok(true)
-        })?;
+        self.change_rules(
+            |_, rollups| {
+                rollups.set(rule);
+                Ok(true)
+            },
+            || {
+                *in_log = self.log_command(log, command, record)?;
+                Ok(())
+            },
+        )?;
         self.add_rollups_to_store()?;
         self.rollup_signals.request();
         info!(name, "set a rollup");
@@ -531,25 +536,34 @@ impl Shared {
     ) -> Result<(), EngineError> {
         let rules = self.rules.get();
         let mut active = rules.rollups().active();
-        let rule = active
-            .find(|rule| rule.rollup.name == name)
-            .ok_or_else(|| EngineError::UnknownRollup(name.to_owned()))?;
-        self.change_rules(|limits, rollups| {
-            for metric in rule.metrics() {
-                let selector = Selector {
-                    metric: metric.clone(),
-                    matchers: Vec::new(),
-                };
-                limits.retain(|limit| limit.selector != selector);
-                limits.push(RetentionRule {
-                    selector,
-                    retention: rule.rollup.retention,
-                });
+        let Some(rule) = active.find(|rule| rule.rollup.name == name) else {
+            if !matches!(record, Record::Logged) {
+                return Err(EngineError::UnknownRollup(name.to_owned()));
             }
-            rollups.start_removing(rule.number)?;
-            *in_log = self.log_command(log, command, record)?;
-            Ok(true)
-        })?;
+            // The log has it, and it is done already, as at a start after a stop.
+            return Ok(());
+        };
+        self.change_rules(
+            |limits, rollups| {
+                for metric in rule.metrics() {
+                    let selector = Selector {
+                        metric: metric.clone(),
+                        matchers: Vec::new(),
+                    };
+                    limits.retain(|limit| limit.selector != selector);
+                    limits.push(RetentionRule {
+                        selector,
+                        retention: rule.rollup.retention,
+                    });
+                }
+                rollups.start_removing(rule.number)?;
+                Ok(true)
+            },
+            || {
+                *in_log = self.log_command(log, command, record)?;
+                Ok(())
+            },
+        )?;
         info!(name, "removed a rollup");
         // If this fails, the thread tries it again.
         let _ = self.finish_removing_rollups();
@@ -724,10 +738,13 @@ impl Shared {
             let mut files = self.settled_files()?;
             self.with_reserve(|| Ok(files.store.remove_rollup(number)?))?;
         }
-        self.change_rules(|_, rollups| {
-            rollups.forget_removed(&removed);
-            Ok(true)
-        })?;
+        self.change_rules(
+            |_, rollups| {
+                rollups.forget_removed(&removed);
+                Ok(true)
+            },
+            || Ok(()),
+        )?;
         Ok(())
     }
 }

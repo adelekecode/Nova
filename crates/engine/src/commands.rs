@@ -308,15 +308,13 @@ impl Shared {
                 self.delete_and_log(log, target, (start, end), command, record, in_log)?;
                 Ok(true)
             }
-            Command::SetRetention { .. } | Command::RemoveRetention { .. } => {
-                self.change_rules(|rules, rollups| {
-                    let is_changed = command.change_rules(rules, rollups)?;
-                    if is_changed {
-                        *in_log = self.log_command(log, command, record)?;
-                    }
-                    Ok(is_changed)
-                })
-            }
+            Command::SetRetention { .. } | Command::RemoveRetention { .. } => self.change_rules(
+                |rules, rollups| command.change_rules(rules, rollups),
+                || {
+                    *in_log = self.log_command(log, command, record)?;
+                    Ok(())
+                },
+            ),
             Command::SetRollup { rollup, created } => {
                 let request = (command, record);
                 self.set_rollup_locked(log, rollup, *created, request, in_log)?;
