@@ -374,7 +374,8 @@ does, the answer is `OK` followed by what differs, for example `OK its default l
 30d`. A replica that hasn't heard from its primary since it started says that it couldn't compare.
 
 `REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
-again, in a new term. Other replicas don't follow the new primary by themselves yet: send them `REPLICA OF`. Both
+again, in a new term. Without [automatic failover](#automatic-failover), other replicas don't follow the new primary by
+themselves: send them `REPLICA OF`. Both
 commands need the right `admin`.
 
 ### Following another primary
@@ -413,7 +414,7 @@ replaced can. It needs the right `admin`.
 
 ### Automatic failover
 
-With the setting [`failover`](OPERATIONS.md#settings) `"on"` and three voters, such as a primary, a replica, and a
+With the setting [`failover`](OPERATIONS.md#configuration-file) `"on"` and three voters, such as a primary, a replica, and a
 witness, the voters take a replica for the primary when the old one is gone for about 5 seconds, as [RFC
 0026](rfcs/0026-automatic-failover.md) describes:
 

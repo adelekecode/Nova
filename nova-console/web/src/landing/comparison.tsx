@@ -85,7 +85,7 @@ export function Comparison() {
         <div className="mt-10 grid gap-x-16 gap-y-8 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
           <div className="space-y-3 text-sm text-muted">
             <p>
-              <b className="font-semibold text-ink">Three rounds on a shared machine.</b> Both ran in Docker on the same cloud machine, each on 2 of its 4 cores, with Nova from {REDIS_MEASURED} (dev at 2fc1b5b). The load came from redis-benchmark with 2 threads and 100,000 random series, for 3 seconds per case after a warm-up of 1 second, and the charts show the median of three rounds. A shared machine varies, so the ratios say more than the absolute numbers. Reads are on the benchmarks page.
+              <b className="font-semibold text-ink">Three rounds on a shared machine.</b> Both ran in Docker on the same cloud machine, each on 2 of its 4 cores, with Nova from {REDIS_MEASURED} (dev at cfce441). The load came from redis-benchmark with 2 threads and 100,000 random series, for 3 seconds per case after a warm-up of 1 second, and the charts show the median of three rounds. A shared machine varies, so the ratios say more than the absolute numbers. Reads are on the benchmarks page.
             </p>
             <p>
               Only like is compared with like: each mode pairs settings that make the same promise about a power failure. Redis's default setting doesn't write each change to disk, so it isn't compared.

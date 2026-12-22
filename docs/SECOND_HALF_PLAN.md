@@ -1,6 +1,6 @@
 # Plan for the second half
 
-Written on 2026-12-13 against commit `c972c6a`, and updated twice on 2026-12-14, last against `196c8d3`. This plan
+Written on 2026-12-13 against commit `c972c6a`, and last brought up to date on 2026-12-22. This plan
 covers every item that was open in [`ROADMAP.md`](../ROADMAP.md) then, and divides the work so that several agents can
 build it.
 
@@ -10,15 +10,13 @@ keeps its number when the order changes.
 
 **In short**
 
-- **100 of 162 items are finished, and 62 are open.** 48 of these are in issues, and the other 14 have to wait for real
+- **121 of 162 items are finished, and 41 are open.** 27 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
-- **Ten issues are done:** data expires (N-14), Redis clients can connect (N-15), installing in one step (N-16), four
-  languages (N-17), deleting (N-19), the Rust client (N-21), `nova-cli` (N-23), checked settings (N-24), writing
-  and querying over HTTP (N-27), and checking and repairing segments (N-31).
-- **Four are done in part:** passwords (N-18), seeing and limiting what is stored (N-20), full disks (N-25), and the
-  gaps in testing (N-32). [Section 2](#2-issues) says what is missing in each.
-- **PromQL (N-29) is begun.** The designs for data from Prometheus (N-28),
-  rollups (N-22), and backups (N-26) are accepted.
+- **Most issues are done.** Since the last update, these were added: encryption and users with rights (N-18), rollups
+  (N-22), complete backups (N-26), data from Prometheus (N-28), PromQL (N-29), segment format 2 (N-33), and replication
+  with automatic failover (N-41 to N-45). [Section 2](#2-issues) says what is missing in each.
+- **What holds up the first release** is its version and date (decision 3), and longer names
+  ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), which change the files.
 - **The owner has answered almost everything that held up work.** [Section 4](#4-decisions-for-the-owner) says what is
   still open, and [section 3](#3-what-comes-next) what comes next.
 
@@ -34,21 +32,21 @@ server, and count as open.
 
 | Milestone | Items | Done | Open | Of these `[~]` | In issues | Not yet |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 Foundation | 15 | 13 | 2 | | 2 | |
+| 0 Foundation | 15 | 14 | 1 | | 1 | |
 | 1 Durable single node | 19 | 19 | 0 | | | |
-| 2 Benchmarks and observability | 10 | 8 | 2 | | 1 | 1 |
+| 2 Benchmarks and observability | 10 | 9 | 1 | | | 1 |
 | 3 Memory segments | 11 | 10 | 1 | | 1 | |
 | 4 Segment storage | 11 | 10 | 1 | | 1 | |
-| 5 Compression | 11 | 9 | 2 | 2 | 2 | |
-| 6 Labels and index | 10 | 7 | 3 | 1 | 3 | |
-| 7 Queries | 13 | 10 | 3 | | 3 | |
-| 8 Retention and compaction | 10 | 6 | 4 | | 4 | |
-| 9 Protocols and integrations | 11 | 7 | 4 | | 4 | |
-| 10 Production operations | 12 | 1 | 11 | | 8 | 3 |
-| 11 Replication | 10 | 0 | 10 | | 10 | |
-| 12 Clustering and tiering | 10 | 0 | 10 | | 3 | 7 |
+| 5 Compression | 11 | 10 | 1 | 1 | 1 | |
+| 6 Labels and index | 10 | 9 | 1 | | 1 | |
+| 7 Queries | 13 | 11 | 2 | | 2 | |
+| 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
+| 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
+| 10 Production operations | 12 | 3 | 9 | | 6 | 3 |
+| 11 Replication | 10 | 8 | 2 | | 2 | |
+| 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **162** | **100** | **62** | **3** | **48** | **14** |
+| **Total** | **162** | **121** | **41** | **1** | **27** | **14** |
 
 ### What exists of the open items
 
@@ -59,15 +57,13 @@ work should be planned.
 
 | Item | What exists | What is missing |
 | --- | --- | --- |
-| Flame graph and allocation scripts | Both scripts, and [the first allocation profiles](../benchmarks/results/2026-12-14-profiling/README.md) | A recorded flame graph |
-| Fuzz targets | For both protocols, PromQL, and every file format of a database. Ten ran on GitHub and found nothing | A run of those that were added since |
-| Sanitizer and Miri | A weekly job for each | A complete run on GitHub |
-| Passwords, rights, and encryption | A password, and a server whose connections can be something else than plain TCP | Users with different rights, and encryption |
-| Aggregates from stored statistics | `MIN`, `MAX`, and `COUNT` already skip blocks (`crates/engine/src/view.rs`) | `SUM`, `AVG`, and `LAST 1`, because blocks don't store a sum or a last value |
-| Label explosions | Limits on series, labels, and memory, and on how fast one address creates series | A benchmark that shows the effect |
+| Fuzz targets | For both protocols, PromQL, replication, and every file format of a database. They run each week | On 2026-12-21, the target `manifest` failed. It expects Nova to refuse a database whose segment is missing, and Nova opens it now and reports the segment |
+| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes |
+| Label explosions | Limits on series, labels, and memory | A benchmark that shows the effect |
 | Background work | It has a thread of its own, checkpoints go before merges, and it waits for room on a full disk | A limit on how much it writes, if measurements on a slow disk show that it helps |
-| PromQL | Queries are read and checked (`crates/promql`) | Computing the answers, and the paths that Grafana uses |
-| Rollups | The arithmetic for combining values | Rules, storing the values, and the commands |
+| Reading from replicas | Replicas answer queries, refuse writes, and show how far they are behind | Documentation of what a client can see after its own write, with a test for each statement |
+| Replication between versions | Servers agree on a version when they connect | A second version, and a test with both |
+| Grafana | Its Prometheus data source works with Nova | A ready dashboard |
 
 **Facts that matter for the plan**
 
@@ -75,8 +71,8 @@ work should be planned.
    alone in a way of their own, and PromQL needs the same.
 2. **A batch can't be larger than 16 KiB in the log**, which is about 600 points. Larger requests, from
    Prometheus for example, have to be split and are then not stored as one unit.
-3. **Log records don't say when they were written.** Restoring a database to a point in time isn't possible until
-   they do.
+3. **The log notes the time at least once a second,** in its marks. Restoring a database to a point in time still needs
+   a way to stop at one of them.
 4. **Series IDs change at each restart.** Nothing stored, and nothing sent to a replica, can use an ID.
    [RFC 0025](rfcs/0025-store-the-index.md) explains why it stays this way.
 5. **A setting is declared once,** in `crates/server/src/config.rs`. Everything else about it follows from that.
@@ -98,21 +94,21 @@ an RFC and several pull requests.
 | [N-23](#n-23-upgrade-nova-cli) | Upgrade `nova-cli` (**done**) | 1 | Large | N-15 |
 | [N-16](#n-16-install-nova-in-one-step) | Install Nova in one step (**done**, not published) | 1 | Medium | |
 | [N-17](#n-17-use-nova-from-python-typescript-go-and-java) | Use Nova from Python, TypeScript, Go, and Java (**done**) | 1 | Medium | N-15 |
-| [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**password done**) | 1 | Large | N-15 |
+| [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**done**) | 1 | Large | N-15 |
 | [N-19](#n-19-delete-points-and-series) | Delete points and series (**done**) | 1 | Large | N-14, N-15 |
 | [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**benchmark missing**) | 3 | Medium | N-15 |
 | [N-21](#n-21-a-rust-client) | A Rust client (**done**) | 1 | Medium | N-15 |
-| [N-22](#n-22-rollups) | Rollups | 2 | Large | N-14 |
+| [N-22](#n-22-rollups) | Rollups (**done**) | 2 | Large | N-14 |
 | [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**done**) | 1 | Medium | N-18 |
 | [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**full disk done**) | 3 | Medium | N-14 |
-| [N-26](#n-26-back-up-and-restore) | Back up and restore | 2 | Large | N-25 |
+| [N-26](#n-26-back-up-and-restore) | Back up and restore (**complete backups done**) | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP (**done**) | 1 | Medium | N-18, N-24 |
-| [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus | 1 | Medium | N-27 |
-| [N-29](#n-29-answer-promql-queries) | Answer PromQL queries (**begun**) | 1 | Large | N-20, N-27 |
-| [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana | 1 | Small | N-29 |
+| [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus (**done**, longer names missing) | 1 | Medium | N-27 |
+| [N-29](#n-29-answer-promql-queries) | Answer PromQL queries (**done**) | 1 | Large | N-20, N-27 |
+| [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana (**ready dashboard missing**) | 1 | Small | N-29 |
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
-| [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**begun**) | 3 | Large | N-14, N-31 |
+| [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
 | [N-34](#n-34-faster-reads) | Faster reads | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
@@ -120,13 +116,13 @@ an RFC and several pull requests.
 | [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-37 |
 | [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
-| [N-41](#n-41-the-replication-stream) | The replication stream | 2 | Large | N-19, N-26 |
-| [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica | 3 | Large | N-18, N-41 |
-| [N-43](#n-43-read-from-replicas) | Read from replicas | 2 | Medium | N-42 |
-| [N-44](#n-44-promote-a-replica) | Promote a replica | 2 | Large | N-43 |
-| [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work | 2 | Small | N-41 |
+| [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
+| [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica (**done**) | 3 | Large | N-18, N-41 |
+| [N-43](#n-43-read-from-replicas) | Read from replicas (**documentation missing**) | 2 | Medium | N-42 |
+| [N-44](#n-44-promote-a-replica) | Promote a replica (**done**) | 2 | Large | N-43 |
+| [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work (**done, and built**) | 2 | Small | N-41 |
 | [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage | 2 | Large | N-33, N-38 |
-| [N-47](#n-47-compare-nova-on-a-dedicated-server) | Compare Nova on a dedicated server (**prepared**) | 1 | Large | A server |
+| [N-47](#n-47-compare-nova-on-a-dedicated-server) | Compare Nova on a dedicated server (**measured on shared machines**) | 1 | Large | A server |
 
 N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md) and is done. It closes no open item, so it
 isn't listed here.
@@ -937,8 +933,9 @@ all but the first. Of installing, CI runs the steps for Docker that copy the dat
 
 ### N-41: The replication stream
 
-**A design is proposed** for N-41 to N-44, as [RFC 0021](rfcs/0021-replication.md), with six questions for the owner. It
-follows the recommendation of decision [6](#4-decisions-for-the-owner).
+**Built** with N-42 to N-44, as [RFC 0021](rfcs/0021-replication.md) describes. It follows the recommendation of decision
+[6](#4-decisions-for-the-owner). The RFC lists [what isn't built
+yet](rfcs/0021-replication.md#changes-while-building-it).
 
 **Goal:** There is a numbered stream of all changes that another server can follow.
 
@@ -947,7 +944,7 @@ follows the recommendation of decision [6](#4-decisions-for-the-owner).
 - "Ordered replication log with monotonic offsets" (Milestone 11)
 - "Cross-version replication compatibility" (Milestone 11)
 
-**Changes:** `crates/replication`, which now only has a number type, and `crates/wal` for reading a log while it
+**Changes:** `crates/replication`, which only had a number type then, and `crates/wal` for reading a log while it
 is written. **RFC** for all of replication, N-41 to N-44.
 
 **Needs first:** N-19 and N-26, so that the log has all its kinds of records, and decision
@@ -1036,8 +1033,8 @@ documentation has to say so, and how an operator makes sure.
 
 ### N-45: Decide how failover should work
 
-**A design is proposed** as [RFC 0026](rfcs/0026-automatic-failover.md), with four questions for the owner. It
-recommends votes and leases among the servers, with a witness as the third voter.
+**Built,** beyond the goal below, as [RFC 0026](rfcs/0026-automatic-failover.md) describes: votes and leases among the
+servers, with a witness as the third voter. It is off by default. The weekly test with a cut network is missing.
 
 **Goal:** There is a reviewed design for automatic failover before anyone builds it.
 
@@ -1139,60 +1136,26 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 
 | What | Issue | Lane |
 | --- | --- | --- |
-| Segment format 2 | N-33 | Engine |
 | Longer names and labels ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), before the first release | N-28 | Engine |
-| Encryption, and users with different rights | N-18 | Server |
-| Computing PromQL queries | N-29 | Separate, until the server uses it |
-| Complete backups | N-26 | Engine, and parts in `crates/storage` |
-| Rollups | N-22 | Engine |
-| A complete weekly run on GitHub, and repairs of what it finds | N-32 | Separate |
+| The failures of the weekly run, listed in [section 1](#what-exists-of-the-open-items) | N-32 | Separate |
+| What a client sees on a replica, documented and tested | N-43 | Server |
+| The weekly failover test with a cut network | N-39, N-45 | Separate |
+| A ready dashboard for Grafana | N-30 | Separate |
+| Preview and record administrative commands | N-36 | Server |
 | The benchmark for new series | N-20 | Separate |
 | Measuring a slow disk | N-25 | Separate |
-| Running Nova with systemd. The guide to capacity comes after N-33 | N-40 | Separate |
-| Try the Redis data source in Grafana | N-30 | Separate |
-| What a request costs in Nova itself, then `nova-bench` for other databases | N-47 | Separate |
+| The guide to capacity | N-40 | Separate |
 
 **Wait for the owner:**
 
 | What | [Decision](#4-decisions-for-the-owner) | What waits for it in turn |
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
-| A dedicated server, for N-47 | Decided. The owner gets it | Every result that the README can rely on, and whether one writer stays |
-| N-41 replication stream | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) | N-42 to N-45 |
+| A dedicated server, for N-47 | Decided. The owner gets it | Results that don't depend on a shared machine, and whether one writer stays |
 | N-37 protocol versions, N-38 upgrades | The questions of [RFC 0022](rfcs/0022-protocol-versions.md#questions-for-the-owner) and [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
+| How replication and failover behave, which is built as recommended | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) and [RFC 0026](rfcs/0026-automatic-failover.md#questions-for-the-owner) | Announcing them as finished |
 
-**Wait for other issues:**
-
-| What | Waits for |
-| --- | --- |
-| N-28 Prometheus | N-27, and longer names |
-| N-30 Grafana | N-29 |
-| N-34 faster reads | N-33 |
-| N-36 preview and record | N-18, N-26 |
-| N-37 protocol versions | N-27 |
-| N-38 upgrades | N-33, N-37 |
-| N-39 failures on purpose, the rest of N-40 | N-26, N-38 |
-| N-41 replication stream | N-26, and decision 6 |
-| N-42, N-43, N-44, N-45 replicas and failover | N-41, one after the other. N-42 also needs the encryption of N-18 |
-| N-46 object storage | N-33, N-38 |
-
-**Suggested order in the two shared lanes:**
-
-| Lane | Order |
-| --- | --- |
-| Engine | N-33 and longer names, N-26, N-22, N-42, N-44, N-46 |
-| Server | N-27, the rest of N-18, N-29, N-28, N-37, N-36, N-43 |
-
-This follows what Nova's users would miss first. What the first users report can change it.
-
-**Where lanes touch**
-
-- **N-22 and N-26** each add commands. The engine part comes first. The few lines in `crates/protocol` and
-  `crates/server` are added at the end, after the issue in the server lane is merged.
-- **N-33 and N-34** change one function in `crates/engine/src/view.rs`. That change is a pull request of its own.
-- **N-22 and N-34** both change `crates/query`. N-22 only adds functions, and is merged second.
-- **N-41** reads the log, which belongs to the engine lane. It only adds a way to read, and doesn't change how
-  anything is written.
+**Wait for other issues:** N-46 (object storage) and the rest of N-39 wait for N-38.
 
 **File formats must change in this order,** so that each version is released and tested before the next:
 
@@ -1220,7 +1183,7 @@ a server running.
 **Answered on 2026-12-14:** 7, 8, 10, 11, 12, and 13, each as recommended. Part of 3 is answered too. The texts below
 stay, since they say what was decided. Decisions 1, 2, and 4 were built as recommended, and 5 is settled.
 
-**Still open:** the rest of 3, which the first release needs, 6, which replication needs, and 9.
+**Still open:** the rest of 3, which the first release needs, 6, which was built as recommended but not confirmed, and 9.
 
 **1. What is a Redis key in Nova, and what happens when a timestamp is written twice?** (N-15)
 
@@ -1265,7 +1228,7 @@ fixes.
 Recommendation: as in Redis. One server takes writes and doesn't wait for replicas. Replicas can be read and may
 be slightly behind. An operator decides when to promote one. A command to wait for a number of replicas can come
 later. This is the smallest design that protects against losing a machine, at the price that the last moments
-before a failure can be lost. Automatic failover is designed (N-45) but not built until someone needs it.
+before a failure can be lost. Automatic failover (N-45) is built too, and off by default.
 
 **7. How much of PromQL?** (N-29)
 

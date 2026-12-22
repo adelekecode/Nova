@@ -104,10 +104,11 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
+| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** more than one server, and a release that can be installed without building it.
+**Not yet:** data divided among several servers, and a release that can be installed without building it.
 
 ## What comes next
 
@@ -269,8 +270,8 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 ```
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
-encoding for values. The server, its log, local segments, rollups, and the clients and integrations at the top exist.
-Tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+encoding for values. The server, its log, local segments, rollups, replication, and the clients and integrations at the
+top exist. Tiers and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
 design in detail.
 
 ## Workspace
@@ -289,7 +290,7 @@ crates/
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs
-├── replication     Replication and failover primitives
+├── replication     Messages, terms, votes, and leases of replication and failover
 ├── types           Shared domain types and validation
 ├── cli             User and operator command-line client
 ├── client          Client library for Rust programs

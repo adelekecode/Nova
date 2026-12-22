@@ -27,10 +27,10 @@ cloud machine of the same kind.
 
 | Commit | What it does |
 | --- | --- |
-| `58bf152` | The server keeps the series that recent requests named, in a sixteenth of the memory for request bodies, so a name that comes again isn't parsed, sorted and checked again. Names and labels are shared rather than copied, consecutive points of one series look up its number once, and tables keyed by series numbers hash with a multiply |
-| `2dfd8c7` | A segment in memory moves to disk once its first point has waited `max_segment_age_ms`, 10 seconds by default, and not only when it is full |
-| `f0032ea` | This comparison gives Nova 12 seconds to move its points to disk before reading, as VictoriaMetrics is flushed and given 5 |
-| `e0bc682` | A request keeps the series it read, so preparing its log records doesn't look each name up again, and each series remembers its number from the last write, which memory checks before it hashes the whole key. Points that are late by at most 64 others of their series, as when 8 clients send different moments at once, go between the others rather than into a tree of late points |
+| `572aa0d` | The server keeps the series that recent requests named, in a sixteenth of the memory for request bodies, so a name that comes again isn't parsed, sorted and checked again. Names and labels are shared rather than copied, consecutive points of one series look up its number once, and tables keyed by series numbers hash with a multiply |
+| `4db69c2` | A segment in memory moves to disk once its first point has waited `max_segment_age_ms`, 10 seconds by default, and not only when it is full |
+| `6956cbc` | This comparison gives Nova 12 seconds to move its points to disk before reading, as VictoriaMetrics is flushed and given 5 |
+| `e8680b3` | A request keeps the series it read, so preparing its log records doesn't look each name up again, and each series remembers its number from the last write, which memory checks before it hashes the whole key. Points that are late by at most 64 others of their series, as when 8 clients send different moments at once, go between the others rather than into a tree of late points |
 
 ## How it was measured
 
@@ -38,7 +38,7 @@ cloud machine of the same kind.
 | --- | --- |
 | Machine | A shared cloud machine: 4 cores of an Intel(R) Xeon(R) Processor, 15.7 GB of memory, Ubuntu 24.04.5 LTS, ext4 on a virtual disk. It restarted partway through, and every round here ran after that restart, so all of them share one machine. `machine.json` says more |
 | Cores | Each database was pinned to cores 0 and 1 with `taskset`, the load tool to cores 2 and 3 |
-| Nova | `dev` at `559923b`, built in release mode, `--max-memory-bytes 3GiB`. Its server is as at `e0bc682`; the commit after changes only a test |
+| Nova | `dev` at `0e0dea5`, built in release mode, `--max-memory-bytes 3GiB`. Its server is as at `e8680b3`; the commit after changes only a test |
 | VictoriaMetrics | 1.158.0, the single-node release binary, `-retentionPeriod=100y` |
 | QuestDB | 10.3.0, the release with its own Java runtime. The table `cpu` is created first, with `host` as an indexed `SYMBOL`, `region` as a `SYMBOL`, partitions of a day and WAL, as its documentation recommends for columns that queries filter on |
 | TimescaleDB | 2.32.3 on PostgreSQL 16, built from its tag, set up by `timescaledb-tune --memory 6GB --cpus 2`. A hypertable with chunks of a day and indexes on `(host, ts)` and `(region, ts)` |

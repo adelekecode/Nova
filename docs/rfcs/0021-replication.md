@@ -1,6 +1,6 @@
 # RFC 0021: Replication
 
-- Status: being built on `dev`. Part 1 and following a primary work; copying, promotion, and the rest follow. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
+- Status: built, except for what [the changes while building it](#changes-while-building-it) list as not built yet. It follows the recommendation of [decision 6](../SECOND_HALF_PLAN.md#4-decisions-for-the-owner),
   which the owner hasn't confirmed yet. The [questions](#questions-for-the-owner) are at the end
 - Checked against the code on 2026-12-16. [What changed since the first version](#changes-on-2026-12-16) is listed
   before the alternatives. Switching over without a person is [RFC 0026](0026-automatic-failover.md)

@@ -2,7 +2,7 @@
   "nova.after": {
     "database": "nova",
     "setup": "after",
-    "version": "dev at 00cf9e1",
+    "version": "dev at a3569ad",
     "settings": [
       "--durability",
       "group",
@@ -61,7 +61,7 @@
   "nova.before": {
     "database": "nova",
     "setup": "before",
-    "version": "dev at 00cf9e1",
+    "version": "dev at a3569ad",
     "settings": [
       "--durability",
       "fast",

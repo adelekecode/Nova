@@ -306,16 +306,20 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 11 — replication and high availability
 
-- [ ] Ordered replication log with monotonic offsets
-- [ ] Full snapshot plus incremental catch-up
-- [ ] Primary-to-replica streaming
-- [ ] Replica lag, health, and durability metrics
-- [ ] Read-only replicas and documented consistency
-- [ ] Reconnect and partial resynchronization
-- [ ] Manual promotion with fencing
-- [ ] Automated failover design and failure model
-- [ ] Split-brain prevention
-- [ ] Cross-version replication compatibility
+- [x] Ordered replication log with monotonic offsets
+- [x] Full snapshot plus incremental catch-up
+- [x] Primary-to-replica streaming
+- [x] Replica lag, health, and durability metrics
+- [ ] Read-only replicas and documented consistency. Replicas answer queries and refuse writes. The documentation doesn't
+  say yet what a client can see on a replica after its own write
+- [x] Reconnect and partial resynchronization
+- [x] Manual promotion with fencing ([how to use it](docs/COMMANDS.md#promoting-a-replica))
+- [x] Automated failover design and failure model ([RFC 0026](docs/rfcs/0026-automatic-failover.md)). It is built too, and
+  [off by default](docs/COMMANDS.md#automatic-failover)
+- [x] Split-brain prevention, with automatic failover turned on. With only two servers, a person has to make sure that
+  the old primary is off
+- [ ] Cross-version replication compatibility. Servers agree on a version when they connect, and there is no second
+  version to test yet
 
 **Exit criteria**
 
@@ -334,7 +338,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Local SSD to object-storage tiering
 - [ ] Object immutability, checksums, caching, and lifecycle rules
 - [ ] Disaster recovery across failure domains
-- [ ] Evaluate Raft or another consensus mechanism for metadata and failover coordination
+- [x] Evaluate Raft or another consensus mechanism for metadata and failover coordination
+  ([RFC 0026](docs/rfcs/0026-automatic-failover.md#alternatives))
 - [ ] Multi-region architecture only with explicit latency and consistency tradeoffs
 
 **Exit criteria**

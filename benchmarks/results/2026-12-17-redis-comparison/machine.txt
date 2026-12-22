@@ -1,4 +1,4 @@
-Nova: dev at 2fc1b5b, release build in gcr.io/distroless/cc-debian13, image sha256:761970c83702bbbca31f0249c7b28acf1b22440d445639762513a2b52cdb1018
+Nova: dev at cfce441, release build in gcr.io/distroless/cc-debian13, image sha256:761970c83702bbbca31f0249c7b28acf1b22440d445639762513a2b52cdb1018
 redis:8.12.2 sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
 redis-benchmark 7.0.15
 Server pinned to cores 0-1 (docker --cpuset-cpus), 6 GB of memory, no swap. redis-benchmark ran on the same machine, not pinned.

@@ -1,7 +1,8 @@
 # RFC 0026: Automatic failover
 
-- Status: proposed. It builds on [RFC 0021](0021-replication.md), which is proposed too. The
-  [questions for the owner](#questions-for-the-owner) are at the end
+- Status: built, and off by default. The weekly test that cuts the network between real processes is missing. It builds on
+  [RFC 0021](0021-replication.md). The owner hasn't answered the [questions](#questions-for-the-owner) at the end yet, and
+  the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
   "Evaluate Raft or another consensus mechanism for metadata and failover coordination" (issue N-45)
 
@@ -362,7 +363,7 @@ It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 c
 
 ## Changes while building it
 
-Steps 1 to 3 of the rollout are built, and the hung disk of step 4:
+Steps 1 to 3 of the rollout are built, and step 4 except for its weekly test with a cut network:
 `crates/replication/src/failover` holds the votes and leases without a network, and a simulation checks them, and the
 server votes with them in `failover = "observe"` or `"on"`. These came up, and the code follows them:
 

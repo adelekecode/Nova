@@ -22,7 +22,7 @@ cloud machine, so it shows how the two compare, and a dedicated server will give
 | | |
 | --- | --- |
 | Machine | A cloud machine shared with other users: 4 cores of an Intel Xeon at 2.30 GHz, 16 GB of memory, ext4 on a virtual disk, Ubuntu 24.04, Docker 29.10.1. Details in [machine.txt](machine.txt) |
-| Nova | `dev` at [`2fc1b5b`](https://github.com/adelekecode/Nova/commit/2fc1b5b), built in release mode, in a Docker image based on `gcr.io/distroless/cc-debian13` |
+| Nova | `dev` at [`cfce441`](https://github.com/adelekecode/Nova/commit/cfce441), built in release mode, in a Docker image based on `gcr.io/distroless/cc-debian13` |
 | Redis | `redis:8.12.2` from Docker Hub, whose time series are part of it |
 | Limits | Each server on cores 0 and 1 (`--cpuset-cpus 0-1`), with 6 GB of memory. `redis-benchmark` 7.0.15 ran on the same machine with 2 threads, not limited to other cores |
 | Writes | `TS.ADD` with `ON_DUPLICATE LAST` to 100,000 random series, from 1, 50, or 500 clients, each sending 1, 16, or 100 writes before it waits for the answers. 1 second of warm-up, then 3 seconds measured |
@@ -110,7 +110,7 @@ GitHub machine, with one round. To see how much of the difference comes from Nov
 at `26c1a07` ran again on this machine, with the same settings and three rounds. Its raw results and `summary.json` are
 in [`nova-26c1a07`](nova-26c1a07).
 
-| Clients | Writes sent together | A second may be lost, 26c1a07 → 2fc1b5b | Nothing may be lost, 26c1a07 → 2fc1b5b |
+| Clients | Writes sent together | A second may be lost, 26c1a07 → cfce441 | Nothing may be lost, 26c1a07 → cfce441 |
 | ---: | ---: | ---: | ---: |
 | 1 | 1 | 23,077 → 25,028 (1.08×) | 5,178 → 5,901 (1.14×) |
 | 50 | 1 | 103,505 → 144,640 (1.40×) | 67,689 → 80,063 (1.18×) |
@@ -122,7 +122,7 @@ in [`nova-26c1a07`](nova-26c1a07).
 | 50 | 100 | 351,604 → 743,293 (2.11×) | 397,320 → 808,250 (2.03×) |
 | 500 | 100 | 274,811 → 709,641 (2.58×) | 274,629 → 679,591 (2.47×) |
 
-| Query, answers per second with 50 clients | 26c1a07 | 2fc1b5b |
+| Query, answers per second with 50 clients | 26c1a07 | cfce441 |
 | --- | ---: | ---: |
 | Latest value of one series | 44,103 | 149,872 (3.4×) |
 | Latest value of every series of one region | 1,408 | 10,744 (7.6×) |
