@@ -1,4 +1,4 @@
-//! A store must open exactly as its manifest says, or not at all.
+//! A store must open exactly as its manifest says, or not at all. Segments that are missing are named.
 
 #![no_main]
 
@@ -47,30 +47,41 @@ fuzz_target!(|input: &[u8]| {
         return;
     };
 
-    // A missing segment is named. Once all of them exist, the store opens.
     let names: Vec<_> = segments
         .iter()
         .map(|number| directory.join(format!("{number:020}.seg")))
         .collect();
-    for (position, name) in names.iter().take(MAX_FILES).enumerate() {
-        if position != absent {
-            fs::write(name, layout::segment(1, &[], &layout::PLAIN)).expect("write a segment");
+    let (mut present, mut missing) = (Vec::new(), Vec::new());
+    for (position, name) in names.into_iter().enumerate() {
+        if position < MAX_FILES && position != absent {
+            fs::write(&name, layout::segment(1, &[], &layout::PLAIN)).expect("write a segment");
+            present.push(name);
+        } else {
+            missing.push(name);
         }
-    }
-    if let Some(absent) = names.get(absent.min(MAX_FILES)) {
-        let error = SegmentStore::open(directory).expect_err("a segment is missing");
-        assert!(
-            matches!(&error, StorageError::MissingSegment(path) if path == absent),
-            "{error}"
-        );
-        return;
     }
     if segments.contains(&u64::MAX) {
         let error = SegmentStore::open(directory).expect_err("no number is left for a segment");
         assert_eq!(error.code(), "CORRUPT");
         return;
     }
+    // A missing segment doesn't stop the store from opening. It is listed, and keeps its place in the manifest, which
+    // the checks of the next manifest below show.
     let mut store = SegmentStore::open(directory).expect("the manifest is intact");
+    let listed: Vec<_> = store
+        .unusable()
+        .iter()
+        .map(|segment| {
+            assert!(
+                matches!(&segment.error, StorageError::MissingSegment(path) if *path == segment.path),
+                "{}",
+                segment.error
+            );
+            assert!(segment.index.is_none());
+            segment.path.as_path()
+        })
+        .collect();
+    assert_eq!(listed, missing);
     assert_eq!(
         (store.generation(), store.first_log()),
         (generation, first_log)
@@ -96,7 +107,7 @@ fuzz_target!(|input: &[u8]| {
         .iter()
         .map(|segment| segment.path())
         .collect();
-    assert_eq!(found, names);
+    assert_eq!(found, present);
     assert!(store.orphans().is_empty());
 
     commit(&mut store, files, &path, &manifest, &segments, &rollups);
