@@ -157,6 +157,12 @@ pub enum Stage {
     /// A step starts that can use the space that is kept for it.
     #[cfg(test)]
     SpaceNeeded,
+    /// The file of a segment whose points have all expired goes before the manifest no longer lists it. Only counted.
+    #[cfg(test)]
+    FileReleased,
+    /// A merged segment that the manifest couldn't list for lack of space was given up. Only counted.
+    #[cfg(test)]
+    MergeGivenUp,
 }
 
 /// What writers and the background thread tell each other.
@@ -508,6 +514,9 @@ pub struct Checkpointer {
     /// How many merged segments were given up because what their plan relied on changed. A plan for removing points
     /// ends then, and the next one starts from what is true now.
     given_up: u64,
+    /// When a merged segment was given up since the last attempt to merge, because the disk had no room to list it.
+    /// Merging then waits as after any failure, so that the same segment isn't written again at once.
+    gave_up_for_room: Option<Instant>,
     /// Segments whose index has no copy yet.
     without_index_copy: Vec<Arc<DiskSegment>>,
     /// When to try again to read segments that couldn't be read, if there are any.
@@ -572,6 +581,7 @@ impl Checkpointer {
             was_short: false,
             expiry_at: Instant::now(),
             given_up: 0,
+            gave_up_for_room: None,
             without_index_copy,
             unusable_at,
             unusable_tries: 0,
@@ -842,9 +852,18 @@ impl Checkpointer {
     /// writes. While points can't be moved to disk, this only deletes whole segments.
     fn try_merge(&mut self) {
         self.is_waiting_for_room = false;
+        self.gave_up_for_room = None;
         let started = Instant::now();
+        let given_up = self.given_up;
         // An earlier attempt may have stopped before this.
         let result = self.use_merged().and_then(|_| self.merge_segments());
+        if result.is_err() && self.given_up != given_up {
+            // The merged segment that was given up left room, which removing points uses first. This still counts as a
+            // failure, so the next attempt to merge waits.
+            if let Err(error) = self.remove_points() {
+                debug!(%error, "failed to remove points after giving up a merged segment");
+            }
+        }
         let mut relief_at = None;
         if let Err(error) = result {
             let retry = self.merge_retry.fail();
@@ -885,15 +904,22 @@ impl Checkpointer {
         self.expiry_at = Instant::now();
         // Whether this round makes room. The checkpoint can still have to see that an earlier one did.
         let earlier = mem::replace(&mut self.has_made_room, false);
-        let result = self.use_merged().and_then(|_| self.remove_points());
+        let given_up = self.given_up;
+        let result = match self.use_merged() {
+            // Its space is free now, and removing points goes on.
+            Err(_) if self.given_up != given_up => Ok(None),
+            result => result,
+        };
+        let result = result.and_then(|_| self.remove_points());
         let is_room_made = self.has_made_room;
         self.has_made_room |= earlier;
         match result {
             Ok(()) => {
                 self.removal_at = None;
                 // The merge that failed may work now, and its failure is no longer true otherwise. Without room, it
-                // waits as after any failure.
-                if is_room_made {
+                // waits as after any failure, and so does one that was given up for room, or it would fill the disk
+                // again.
+                if is_room_made && self.gave_up_for_room.is_none() {
                     self.merge_at = Some(Instant::now());
                 }
             }
@@ -1358,6 +1384,8 @@ impl Checkpointer {
             {
                 continue;
             }
+            #[cfg(test)]
+            let _ = shared.reach(Stage::FileReleased);
             let mut memory = shared.write_memory();
             memory.replace_disk_segments(std::slice::from_ref(segment), None);
             memory.set_unusable(&files.store);
@@ -1431,7 +1459,8 @@ impl Checkpointer {
             // Here, so that it has its turn even if there is always something to merge. If it fails,
             // merging may still work.
             if let Err(error) = self.remove_points() {
-                if self.merged.is_some() {
+                // Merging can't go on while that waits, nor write more after one was given up for room.
+                if self.merged.is_some() || self.gave_up_for_room.is_some() {
                     return Err(error);
                 }
                 removed = Err(error);
@@ -1627,7 +1656,9 @@ impl Checkpointer {
                     return Ok(None);
                 }
                 Err(error) => {
-                    self.merged = Some(merged);
+                    if !self.give_up_for_room(&merged, &error) {
+                        self.merged = Some(merged);
+                    }
                     return Err(error);
                 }
             }
@@ -1661,6 +1692,39 @@ impl Checkpointer {
         drop(merged);
         self.shared.reach(Stage::MergedFilesRemoved)?;
         Ok(replacement)
+    }
+
+    /// Gives up a merged segment that the manifest doesn't list, after the manifest couldn't be written because the disk is
+    /// full and the space that was kept for this is gone. Its file goes once nothing uses it, and its inputs stay. Returns
+    /// false if that can't be done now, because the manifest on disk may already list it.
+    ///
+    /// Otherwise, every attempt to list it fails, and nothing else is tried before it, so the disk would stay full.
+    fn give_up_for_room(&mut self, merged: &Merged, error: &EngineError) -> bool {
+        let Some(segment) = &merged.segment else {
+            return false;
+        };
+        if !error.is_disk_full() || self.shared.reserve.exists() {
+            return false;
+        }
+        let mut files = self.shared.lock_files();
+        // This writes the manifest again first if a copy of the new one may be in place, which fails as well then.
+        if files.store.abandon(Some(segment)).is_err() {
+            return false;
+        }
+        files.notes.start_merge(&[]);
+        drop(files);
+        #[cfg(test)]
+        let _ = self.shared.reach(Stage::MergeGivenUp);
+        self.given_up += 1;
+        self.gave_up_for_room = Some(Instant::now());
+        self.expiry_at = Instant::now();
+        warn!(
+            path = %segment.path().display(),
+            see = "docs/guides/problems/disk-full.md",
+            "the disk is full and the space that was kept for this is used up, so a merged segment that isn't listed yet \
+             is deleted and its inputs stay"
+        );
+        true
     }
 
     /// Changes the manifest. Returns false if that isn't right anymore.
