@@ -324,15 +324,21 @@ jobs:
           sudo find /var/lib/nova-replica -maxdepth 1 | sort
       - name: All three vote, and agree on the primary
         run: |
+          # The primary says that it is one and how long its lease lasts. The others name it, once they heard of it.
+          agrees() {
+            local answer
+            answer=$(nova-cli -p "$1" --raw REPLICA) || return 1
+            [[ $answer == *" voters_reachable=3/3 "* && $answer == *" failover_failing=false" ]] || return 1
+            if [[ $1 == 7501 ]]; then
+              [[ $answer == "REPLICA role=primary "* && $answer == *" lease_ms="* ]]
+            else
+              [[ $answer == *" failover_primary=127.0.0.1:7501 "* ]]
+            fi
+          }
           for port in 7501 7502 7503; do
-            for _ in {1..30}; do
-              [[ $(nova-cli -p "$port" --raw REPLICA) == *" voters_reachable=3/3 "* ]] && break
-              sleep 1
-            done
-            answer=$(nova-cli -p "$port" --raw REPLICA)
-            echo "$answer"
-            [[ $answer == *" failover_primary=127.0.0.1:7501 "* && $answer == *" voters_reachable=3/3 "* ]]
-            [[ $answer == *" failover_failing=false"* ]]
+            for _ in {1..30}; do agrees "$port" && break; sleep 1; done
+            nova-cli -p "$port" --raw REPLICA
+            agrees "$port"
           done
           # The replica and the witness aren't the primary.
           for port in 7512 7513; do
