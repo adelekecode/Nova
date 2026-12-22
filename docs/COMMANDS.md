@@ -459,7 +459,8 @@ witness, the voters take a replica for the primary when the old one is gone for 
   of them may follow another one.
 - The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
   and the new primary lacks stays in its log.
-- A primary whose disk has kept writes waiting for `failover_stall_ms` gives up its lease, so a replica takes over.
+- A primary whose disk has kept writes waiting for `failover_stall_ms` asks for no lease, so a replica takes over once
+  the lease is over. If the disk answers again before that, the primary gets a lease again.
 - A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
   does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
 - `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the

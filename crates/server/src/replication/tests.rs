@@ -1209,7 +1209,7 @@ async fn the_other_replica_follows_the_new_primary() {
     second.stop().await;
 }
 
-/// A primary whose disk hangs still sends `BEAT`, so it gives up its lease once writes have waited for
+/// A primary whose disk hangs would still get leases, so it asks for none once writes have waited for
 /// `failover_stall_ms`, and a replica takes over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
@@ -1231,8 +1231,8 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
         replica.hub.as_ref().unwrap().role() == Role::Primary
     })
     .await;
-    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released, with room
-    // for a busy machine.
+    // The stall of 1 s, the lease of 1 s, the voters' extra second, and a random wait of at most 0.5 s, with room for a
+    // busy machine.
     assert!(
         hung.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -1252,10 +1252,14 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
     let answer = try_write(primary.address, "cpu", 3).await;
     assert!(answer.starts_with("ERR REPLACED "), "{answer}");
     assert!(answer.contains(&addresses[1].to_string()), "{answer}");
-    // A disk that answers again doesn't make it stand: it isn't a replica.
+    // A disk that answers again doesn't make it stand, since it isn't a replica, and gets it no lease in its old term.
     *voting.hung_since.lock().unwrap() = None;
     write(replica.address, "cpu", 3..=4).await;
+    sleep(Duration::from_secs(2)).await;
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    assert!(voting.lease_refusal().is_some());
+    let answer = try_write(primary.address, "cpu", 5).await;
+    assert!(answer.starts_with("ERR REPLACED "), "{answer}");
     primary.stop().await;
     replica.stop().await;
     witness.stop().await;
@@ -1289,6 +1293,32 @@ async fn a_forced_promotion_doesnt_override_a_lease() {
     write(primary.address, "cpu", 2..=2).await;
     primary.stop().await;
     replica.stop().await;
+    witness.stop().await;
+}
+
+/// A primary whose disk answers again before a replica took over gets a lease again, and confirms writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_disk_answers_again_confirms_writes_again() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    // Nobody can take over.
+    replica.stop().await;
+    let voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
+    *voting.hung_since.lock().unwrap() = Some(Instant::now());
+    wait_until("the primary holds no lease", || {
+        voting.lease_refusal().is_some()
+    })
+    .await;
+    let answer = try_write(primary.address, "cpu", 2).await;
+    assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
+    *voting.hung_since.lock().unwrap() = None;
+    wait_for_write(primary.address, "cpu", 3).await;
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    primary.stop().await;
     witness.stop().await;
 }
 
