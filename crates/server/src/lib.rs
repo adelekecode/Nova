@@ -302,7 +302,7 @@ pub async fn serve(
 
 /// Does the same as [`serve`], and sends changes to replicas or follows a primary, as `replication` says. Also stops
 /// once a replica received a copy of the whole database from its primary, which goes in place of its data when it
-/// starts again: see [`Hub::has_copy`].
+/// starts again: see [`Hub::starts_again`].
 ///
 /// # Errors
 ///
@@ -418,7 +418,7 @@ pub async fn serve_replicated(
     )
     .await?;
     // A replica serves again once its copy is in place. Until then it is starting, and nothing is wrong with it.
-    if replication.is_some_and(|hub| hub.has_copy()) {
+    if replication.is_some_and(|hub| hub.starts_again()) {
         monitor.start_again();
     }
     Ok(())
@@ -434,7 +434,10 @@ async fn until_copied(
         return shutdown.await;
     };
     tokio::select! {
-        signal = shutdown => signal,
+        signal = shutdown => {
+            hub.note_stop();
+            signal
+        }
         () = hub.wait_for_copy() => {
             info!("the copy from the primary goes in place of the data when Nova starts again");
             Ok(())

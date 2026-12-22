@@ -481,6 +481,45 @@ async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
     primary.stop().await;
 }
 
+/// A replica that has nothing to follow from yet, for tests that need its hub but no server.
+fn idle_replica(directory: &Path) -> (Arc<Engine>, Arc<Hub>) {
+    let settings = ReplicationSettings {
+        replica_of: Some("127.0.0.1:9".to_owned()),
+        replica_name: Some("test".to_owned()),
+        ..ReplicationSettings::default()
+    };
+    let prepared = prepare(directory, &settings).unwrap().unwrap();
+    let options = EngineOptions {
+        replication: prepared.engine_options(),
+        ..EngineOptions::default()
+    };
+    let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
+    let hub = Hub::start(prepared, &engine);
+    (engine, hub)
+}
+
+#[tokio::test]
+async fn a_stop_that_was_asked_for_ends_the_server_also_when_a_copy_completes() {
+    // The stop comes first, and the copy completes before the task that receives it has stopped.
+    let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
+    crate::until_copied(async { Ok(()) }, Some(Arc::clone(&hub)))
+        .await
+        .unwrap();
+    hub.copy_is_ready();
+    assert!(hub.has_copy());
+    assert!(!hub.starts_again());
+
+    // Without a stop, the server starts again to put the copy in place.
+    let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
+    let stop = std::future::pending::<anyhow::Result<()>>();
+    let waiting = tokio::spawn(crate::until_copied(stop, Some(Arc::clone(&hub))));
+    hub.copy_is_ready();
+    waiting.await.unwrap().unwrap();
+    assert!(hub.starts_again());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deletions_and_retention_rules_reach_a_replica() {
     let primary_directory = data_directory();

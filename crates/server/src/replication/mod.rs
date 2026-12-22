@@ -423,6 +423,8 @@ pub struct Hub {
     copied: Option<copy::About>,
     /// Becomes true once a copy from the primary is complete, and the server has to start again to put it in place.
     copy_ready: watch::Sender<bool>,
+    /// Set once someone asked the server to stop. A copy that completes after that doesn't make it start again.
+    stop_asked: AtomicBool,
     /// How far behind a replica may be and still be ready.
     max_lag_ms: Option<u64>,
     /// What the logs that are kept for replicas take, as last measured. Measuring reads a directory.
@@ -473,6 +475,7 @@ impl Hub {
             name,
             copied,
             copy_ready: watch::Sender::new(false),
+            stop_asked: AtomicBool::new(false),
             max_lag_ms,
             kept_bytes: AtomicU64::new(0),
             promotions,
@@ -653,6 +656,18 @@ impl Hub {
     #[must_use]
     pub fn has_copy(&self) -> bool {
         *self.copy_ready.borrow()
+    }
+
+    /// Returns whether the server starts again to put a copy in place: a copy is complete, and nobody asked the server
+    /// to stop. A copy that completes while it stops goes in place at the next start of the process.
+    #[must_use]
+    pub fn starts_again(&self) -> bool {
+        self.has_copy() && !self.stop_asked.load(Ordering::Relaxed)
+    }
+
+    /// Notes that someone asked the server to stop.
+    pub(crate) fn note_stop(&self) {
+        self.stop_asked.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether this replica lacks data that it can follow from: it has none yet, waits for a copy to be put in
