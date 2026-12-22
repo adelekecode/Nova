@@ -38,6 +38,30 @@ pub struct Beat {
     pub may_stand: bool,
 }
 
+/// How old a candidate's data may be, for the voters to judge: they may have heard from the primary after the
+/// candidate last did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataAge {
+    /// How many milliseconds of the primary's changes it lacked when it last heard from the primary.
+    pub lag_ms: u64,
+    /// How many milliseconds ago it last heard from the primary, less the longest gap between two messages that say
+    /// where the primary is, with a margin for their delivery: voters hear from the primary more often, so a replica that
+    /// has everything would otherwise seem that much older.
+    pub since_contact_ms: u64,
+    /// How old its data may be, and the candidate still take over by itself: `max_failover_lag_ms` on its server.
+    pub limit_ms: u64,
+}
+
+impl DataAge {
+    /// How many milliseconds of the primary's changes the candidate may lack, given that a voter last heard from the
+    /// primary `heard_ms_ago`: its lag, and the time that the primary went on after its last contact.
+    #[must_use]
+    pub const fn age_ms(&self, heard_ms_ago: u64) -> u64 {
+        self.lag_ms
+            .saturating_add(self.since_contact_ms.saturating_sub(heard_ms_ago))
+    }
+}
+
 /// A candidate asks for a vote in `term`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ask {
@@ -47,6 +71,20 @@ pub struct Ask {
     pub term: u64,
     pub term_id: TermId,
     pub history: History,
+    /// How old its data may be.
+    pub age: Age,
+}
+
+/// What a candidate says of the age of its data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Age {
+    /// `REPLICA PROMOTE FORCE`, which takes over without the limit: the voters don't judge it.
+    Forced,
+    /// It isn't a replica: it hands over, and has every change that it confirmed as the primary.
+    NotReplica,
+    /// A replica that heard from no primary since it started. A voter that heard from one refuses it.
+    Unknown,
+    Known(DataAge),
 }
 
 /// Why a voter said no, or yes.
@@ -63,6 +101,9 @@ pub enum Reason {
     ShorterHistory,
     /// A replica told it recently that it has a longer history.
     BetterReplica,
+    /// It heard from the primary so long after the candidate last did that the candidate may lack more of the
+    /// primary's changes than its limit.
+    OldData,
     /// A code of a newer version.
     Other(u8),
 }
@@ -76,6 +117,7 @@ impl Reason {
             Self::LeaseHeld => 3,
             Self::ShorterHistory => 4,
             Self::BetterReplica => 5,
+            Self::OldData => 6,
             Self::Other(code) => code,
         }
     }
@@ -88,6 +130,7 @@ impl Reason {
             3 => Self::LeaseHeld,
             4 => Self::ShorterHistory,
             5 => Self::BetterReplica,
+            6 => Self::OldData,
             code => Self::Other(code),
         }
     }
@@ -102,6 +145,7 @@ impl Reason {
             Self::LeaseHeld => "LEASE_HELD",
             Self::ShorterHistory => "SHORTER_HISTORY",
             Self::BetterReplica => "BETTER_REPLICA",
+            Self::OldData => "OLD_DATA",
             Self::Other(_) => "OTHER",
         }
     }
@@ -172,6 +216,23 @@ pub fn encode_voter(envelope: &Envelope, message: &VoterMessage, buffer: &mut Ve
                 .u64(ask.term)
                 .bytes16(ask.term_id.to_bytes());
             add_history(&mut out, ask.history);
+            match ask.age {
+                Age::Forced => {
+                    out.u8(0);
+                }
+                Age::Known(age) => {
+                    out.u8(1)
+                        .u64(age.lag_ms)
+                        .u64(age.since_contact_ms)
+                        .u64(age.limit_ms);
+                }
+                Age::NotReplica => {
+                    out.u8(2);
+                }
+                Age::Unknown => {
+                    out.u8(3);
+                }
+            }
         }
         VoterMessage::Voted { pre, term, reason } => {
             out.u8(u8::from(*pre)).u64(*term).u8(reason.to_byte());
@@ -254,6 +315,17 @@ pub fn decode_voter(bytes: &[u8]) -> Result<Option<(Envelope, VoterMessage, usiz
             term: input.u64()?,
             term_id: input.term_id()?,
             history: read_history(&mut input)?,
+            age: match input.u8()? {
+                0 => Age::Forced,
+                1 => Age::Known(DataAge {
+                    lag_ms: input.u64()?,
+                    since_contact_ms: input.u64()?,
+                    limit_ms: input.u64()?,
+                }),
+                2 => Age::NotReplica,
+                3 => Age::Unknown,
+                _ => return Err(Damaged("an unknown kind of age in ASK").into()),
+            },
         }),
         23 => VoterMessage::Voted {
             pre: input.flag()?,
@@ -315,6 +387,32 @@ mod tests {
                 term: 10,
                 term_id: TermId::from_bytes([5; 16]),
                 history,
+                age: Age::Known(DataAge {
+                    lag_ms: 12,
+                    since_contact_ms: 3_456,
+                    limit_ms: 10_000,
+                }),
+            }),
+            VoterMessage::Ask(Ask {
+                pre: false,
+                term: 10,
+                term_id: TermId::from_bytes([5; 16]),
+                history,
+                age: Age::Forced,
+            }),
+            VoterMessage::Ask(Ask {
+                pre: false,
+                term: 10,
+                term_id: TermId::from_bytes([5; 16]),
+                history,
+                age: Age::NotReplica,
+            }),
+            VoterMessage::Ask(Ask {
+                pre: false,
+                term: 10,
+                term_id: TermId::from_bytes([5; 16]),
+                history,
+                age: Age::Unknown,
             }),
             VoterMessage::Voted {
                 pre: false,

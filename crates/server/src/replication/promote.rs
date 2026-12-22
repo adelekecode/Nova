@@ -622,6 +622,14 @@ pub fn show(report: &Report) -> String {
         if let Some(voter) = &failover.waits_for {
             field("failover_waits_for", voter);
         }
+        if !failover.refused.is_empty() {
+            let refused: Vec<_> = failover
+                .refused
+                .iter()
+                .map(|(voter, code)| format!("{code}@{voter}"))
+                .collect();
+            field("failover_refused", &refused.join(","));
+        }
     }
     if let Some(failure) = failure {
         field("failure", &failure.replace(['\r', '\n'], " "));

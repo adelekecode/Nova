@@ -13,7 +13,7 @@
 //! number, so the write path takes no lock for it.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     fs::{self, File},
     io::{self, Write},
     net::{IpAddr, ToSocketAddrs, UdpSocket},
@@ -30,8 +30,8 @@ use anyhow::{Context, bail};
 use nova_replication::{
     Position, Role, StreamId, TermId,
     failover::{
-        Envelope, History, Millis, Node, Output, Setup, Timing, VOTES_FILE_NAME, VoterMessage,
-        VotersChecksum, Votes, decode_voter, encode_voter,
+        Envelope, History, Millis, Node, Output, Reason, Setup, Timing, VOTES_FILE_NAME,
+        VoterMessage, VotersChecksum, Votes, decode_voter, encode_voter,
     },
 };
 use tokio::{
@@ -46,7 +46,8 @@ use super::{Hub, ReplicationState, encrypt, is_local};
 use crate::commands::Refusal;
 
 /// The versions of the messages between voters that this server speaks. Version 2 added the round to `RELEASE`, which
-/// a voter of version 1 would follow even when it came late, so the two don't vote together.
+/// a voter of version 1 would follow even when it came late, so the two don't vote together, and the age of the
+/// candidate's data to `ASK`.
 const VERSION: u32 = 2;
 /// How often the voter looks at its clock.
 const TICK: Duration = Duration::from_millis(50);
@@ -214,6 +215,38 @@ impl Plan {
             .collect::<anyhow::Result<_>>()?;
         Ok(())
     }
+}
+
+/// Says why the voters didn't elect this replica within `wait`, for `REPLICA PROMOTE`: the voters that refused it,
+/// with their reasons, and what a person can do.
+fn not_elected(refused: &[(String, &'static str)], wait: Duration) -> String {
+    let mut text = format!(
+        "a majority of the voters didn't elect this replica within {} seconds",
+        wait.as_secs()
+    );
+    if !refused.is_empty() {
+        let reasons: Vec<_> = refused
+            .iter()
+            .map(|(voter, code)| format!("{voter} {code}"))
+            .collect();
+        let _ = write!(text, ". They refused it: {}", reasons.join(", "));
+    }
+    if refused
+        .iter()
+        .any(|&(_, code)| code == Reason::OldData.code())
+    {
+        text.push_str(
+            ". OLD_DATA: by what a voter heard from the primary, this replica lacks more of the primary's changes than \
+             max_failover_lag_ms. REPLICA PROMOTE FORCE takes over without them. They stay in the old primary's log, \
+             which helps only if its disk survived",
+        );
+    } else {
+        text.push_str(
+            ". They may still choose a primary by themselves. If a majority is lost for good, REPLICA PROMOTE ALONE \
+             makes this server the primary without them",
+        );
+    }
+    text
 }
 
 /// The file that says that `REPLICA PROMOTE ALONE` turned failover off on this server, next to `VOTES`. Failover stays
@@ -408,6 +441,9 @@ pub struct FailoverReport {
     pub failing: Option<String>,
     /// After a handover: the address of the voter that stood in the only term in which this server may take over.
     pub waits_for: Option<String>,
+    /// The voters that refused this server in its last election, with the code of the reason, until it wins or follows
+    /// a primary.
+    pub refused: Vec<(String, &'static str)>,
 }
 
 impl FailoverReport {
@@ -463,6 +499,9 @@ pub struct Voting {
     /// How often the voter's history was brought up to date.
     #[cfg(test)]
     pub(super) history_refreshes: AtomicU64,
+    /// The places of the voters whose messages tests make this voter ignore, as a cut network.
+    #[cfg(test)]
+    pub(super) deaf_to: Mutex<Vec<usize>>,
 }
 
 /// The answer to a write or another change that this primary can't confirm.
@@ -507,6 +546,8 @@ impl Voting {
             ticks_keep_history: Mutex::new(false),
             #[cfg(test)]
             history_refreshes: AtomicU64::new(0),
+            #[cfg(test)]
+            deaf_to: Mutex::new(Vec::new()),
         }
     }
 
@@ -618,12 +659,7 @@ impl Voting {
             )),
             Err(_) => Err(Refusal::new(
                 "PROMOTE_FAILED",
-                format!(
-                    "a majority of the voters didn't elect this replica within {} seconds. They may still choose a \
-                     primary by themselves. If a majority is lost for good, REPLICA PROMOTE ALONE makes this server \
-                     the primary without them",
-                    wait.as_secs()
-                ),
+                not_elected(&self.lock_report().refused, wait),
             )),
         }
     }
@@ -784,6 +820,15 @@ pub async fn serve_voter(
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        if voting
+            .deaf_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&from)
+        {
+            continue;
+        }
         let received = Received {
             from,
             envelope,
@@ -1001,6 +1046,7 @@ fn refresh_history(hub: &Hub, voting: &Voting, node: &mut Node, witness: bool, s
     }
     let (history, may_stand) = history_of(hub, &voting.plan, false);
     node.set_history(history, may_stand && !stalled);
+    node.set_age(hub.age(voting.plan.max_lag_ms), voting.now());
     node.set_handed_over(hub.role() == Role::HandingOver);
     #[cfg(test)]
     voting.history_refreshes.fetch_add(1, Ordering::Relaxed);
@@ -1304,6 +1350,10 @@ fn note(
         .next_term_taken()
         .and_then(|taken| taken.by)
         .map(|voter| plan.voters[voter].clone());
+    report.refused = node
+        .refusals()
+        .map(|(voter, reason)| (plan.voters[voter].clone(), reason.code()))
+        .collect();
     let majority = plan.voters.len() / 2 + 1;
     if report
         .failing
@@ -1495,6 +1545,35 @@ fn primary_address<'a>(voters: &'a [String], place: usize, address: &'a str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When the voters don't elect a replica, `REPLICA PROMOTE` names those that refused it. For `OLD_DATA`, it says
+    /// what `FORCE` does instead of suggesting `ALONE`.
+    #[test]
+    fn a_failed_promotion_names_the_refusals() {
+        let wait = Duration::from_secs(10);
+        let text = not_elected(&[], wait);
+        assert!(
+            text.contains("within 10 seconds") && text.contains("ALONE"),
+            "{text}"
+        );
+        let refused = [("10.0.0.7:7422".to_owned(), "LEASE_HELD")];
+        let text = not_elected(&refused, wait);
+        assert!(
+            text.contains("refused it: 10.0.0.7:7422 LEASE_HELD") && text.contains("ALONE"),
+            "{text}"
+        );
+        let refused = [
+            ("10.0.0.7:7422".to_owned(), "OLD_DATA"),
+            ("10.0.0.6:7422".to_owned(), "OLD_DATA"),
+        ];
+        let text = not_elected(&refused, wait);
+        assert!(
+            text.contains("10.0.0.7:7422 OLD_DATA, 10.0.0.6:7422 OLD_DATA")
+                && text.contains("REPLICA PROMOTE FORCE takes over without them")
+                && !text.contains("ALONE"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_primary_learned_from_a_beat_is_named_by_its_place() {

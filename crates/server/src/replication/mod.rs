@@ -37,6 +37,7 @@ use nova_engine::ReplicationOptions;
 use nova_replication::{
     Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
     StreamState, Terms, decide_join,
+    failover::{Age, DataAge},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
@@ -67,6 +68,10 @@ const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 const REPLICA_SILENCE: Duration = Duration::from_secs(30);
 /// How often the primary says where it is, and a replica what it has.
 const BEAT: Duration = Duration::from_secs(1);
+/// How much longer than the voters a replica may wait to hear from its primary: one `BEAT`, which says where the primary
+/// is, and a margin for its delivery. Voters hear from the primary more often, so this is left out of the time since a
+/// replica's last contact, and a replica that has everything doesn't seem older than it is.
+const STATE_GAP_MS: u64 = 1_200;
 
 /// The settings for replication.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -445,6 +450,9 @@ pub struct Hub {
     /// How many milliseconds tests make each store take, as a slow disk.
     #[cfg(test)]
     pub(super) store_delay_ms: std::sync::atomic::AtomicU64,
+    /// Whether tests keep this replica from reaching its primary, as a broken link.
+    #[cfg(test)]
+    pub(super) cut_from_primary: AtomicBool,
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
@@ -508,6 +516,8 @@ impl Hub {
             store_paused: AtomicBool::new(false),
             #[cfg(test)]
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            cut_from_primary: AtomicBool::new(false),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -577,6 +587,27 @@ impl Hub {
         let mut following = self.lock_following();
         following.primary.as_ref()?;
         Some(following.lag.behind_ms(own, 0))
+    }
+
+    /// Returns how old this server's data may be, for the voters to judge against `limit_ms`, as it asks for votes. Only
+    /// a replica has an age: a server that hands over has every change that it confirmed, and what it heard as a
+    /// replica, before it was promoted, says nothing about that. A replica that heard from no primary since it started
+    /// doesn't know its age.
+    fn age(&self, limit_ms: u64) -> Age {
+        if self.role() != Role::Replica {
+            return Age::NotReplica;
+        }
+        let own = Position::new(self.engine.replication_position().unwrap_or(0));
+        let mut following = self.lock_following();
+        let (Some(_), Some(heard_at)) = (following.primary.as_ref(), following.heard_at) else {
+            return Age::Unknown;
+        };
+        let since = u64::try_from(heard_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Age::Known(DataAge {
+            lag_ms: following.lag.behind_ms(own, 0),
+            since_contact_ms: since.saturating_sub(STATE_GAP_MS),
+            limit_ms,
+        })
     }
 
     /// Returns how this replica connects to its primary now.
