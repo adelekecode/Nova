@@ -60,6 +60,12 @@ pub enum SendError {
          BACKUP STATUS to see how far it is or how it ended"
     )]
     UnknownBackup(#[source] io::Error),
+    /// `REPLICA PROMOTE` or `REPLICA OF` was sent once, without an answer.
+    #[error(
+        "the connection was lost before the server answered. It may have changed its role or not, so the command \
+         was not sent again. REPLICA shows its role now"
+    )]
+    UnknownRole(#[source] io::Error),
     /// The server carried out nothing.
     #[error(
         "the server needs a password. Put it into a file and give its name with --password-file or \
@@ -240,6 +246,9 @@ impl Client {
                     if starts_backup(command) {
                         return Err(SendError::UnknownBackup(error));
                     }
+                    if changes_role(command) {
+                        return Err(SendError::UnknownRole(error));
+                    }
                     if !only_reads(command) {
                         return Err(SendError::UnknownOutcome(error));
                     }
@@ -326,6 +335,18 @@ fn only_reads(command: &str) -> bool {
             | Command::Backup(BackupCommand::Status)
             | Command::Info)
     )
+}
+
+/// Whether the command is `REPLICA PROMOTE` or `REPLICA OF`, which the server knows but `parse` doesn't.
+fn changes_role(command: &str) -> bool {
+    let mut words = command.split_ascii_whitespace();
+    let is = |word: Option<&str>, expected: &str| {
+        word.is_some_and(|word| word.eq_ignore_ascii_case(expected))
+    };
+    is(words.next(), "REPLICA") && {
+        let action = words.next();
+        is(action, "PROMOTE") || is(action, "OF")
+    }
 }
 
 fn starts_backup(command: &str) -> bool {
@@ -681,6 +702,30 @@ pub mod tests {
         assert_eq!(client.send("PING").await.unwrap(), "PONG");
         assert!(client.is_connected());
         assert_eq!(received(commands), [WRITE, "PING"]);
+    }
+
+    /// A promotion that may have happened must not be asked for again: `FORCE` could make a second primary.
+    #[tokio::test]
+    async fn a_lost_promotion_is_not_sent_again() {
+        for command in [
+            "REPLICA PROMOTE",
+            "replica promote force",
+            "REPLICA OF 10.0.0.5:7422",
+        ] {
+            let (mut client, commands) = client_of(&[&[""], &["PONG\n"]]).await;
+            let error = client.send(command).await.unwrap_err();
+            assert!(
+                matches!(error, SendError::UnknownRole(_)),
+                "{command}: {error}"
+            );
+            assert_eq!(client.send("PING").await.unwrap(), "PONG");
+            assert_eq!(received(commands), [command, "PING"]);
+        }
+        // Showing the role changes nothing, but only commands that the client knows are sent again.
+        let (mut client, commands) = client_of(&[&[""], &["PONG\n"]]).await;
+        let error = client.send("REPLICA").await.unwrap_err();
+        assert!(matches!(error, SendError::UnknownOutcome(_)), "{error}");
+        assert_eq!(received(commands), ["REPLICA"]);
     }
 
     /// An answer that was cut off must not look complete.

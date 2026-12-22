@@ -19,6 +19,8 @@ Nova has not had a release yet.
   later and in the primary's order, and Nova has nothing like Redis's `WAIT` yet. `check-config` warns about a
   `max_replica_lag_ms` below 1000, at which an up-to-date replica comes and goes on `/ready`.
   [What a client sees](docs/COMMANDS.md#what-a-client-sees-on-a-replica)
+- **nova-cli knows `REPLICA`**: it completes and explains it, and says what to do after `READ_ONLY`, `NO_MAJORITY`,
+  `WITNESS` and `REPLACED`. A `REPLICA PROMOTE` or `REPLICA OF` whose answer was lost isn't sent again.
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
