@@ -144,6 +144,10 @@ async fn promote_now(hub: &Arc<Hub>, promotion: Promotion) {
         Ok(Err(error)) => Err(format!("{error:#}")),
         Err(error) => Err(error.to_string()),
     };
+    if result.is_err() {
+        // If the voters elected it, they needn't wait for a lease that it can't use.
+        hub.release_lease();
+    }
     promotion
         .into_answer()
         .send(result.map_err(|error| Refusal::new("PROMOTE_FAILED", error)));
@@ -296,79 +300,118 @@ async fn follow_once(
     )));
     let mut handover: Option<Handover> = None;
     let mut check = interval(HANDOVER_CHECK);
-    loop {
-        if let Some(Handover {
-            last: Some(last), ..
-        }) = &handover
-            && confirmed.load(Ordering::Relaxed) >= last.get()
-        {
-            let handover = handover.take().expect("a handover is under way");
-            store_rest(changes, &mut storer).await??;
-            return take_over(hub, handover.answer, control, &mut sender).await;
-        }
-        let until = handover
-            .as_ref()
-            .map_or_else(far_future, |handover| handover.until);
-        let message = tokio::select! {
-            message = timeout(PRIMARY_SILENCE, messages.next()) => message,
-            ended = &mut storer.0 => return ended?.map(|()| None),
-            Some(promotion) = promotions.recv() => {
-                if promotion.force {
-                    // What arrived is stored first, and nothing after it.
-                    if let Err(error) = store_rest(changes, &mut storer).await? {
-                        warn!(error = format!("{error:#}"), "the last changes of the primary weren't stored");
+    let next: anyhow::Result<Next> = async {
+        loop {
+            if let Some(Handover {
+                last: Some(last), ..
+            }) = &handover
+                && confirmed.load(Ordering::Relaxed) >= last.get()
+            {
+                return Ok(Next::TakeOver(handover.take().expect("a handover is under way")));
+            }
+            let until = handover
+                .as_ref()
+                .map_or_else(far_future, |handover| handover.until);
+            let message = tokio::select! {
+                message = timeout(PRIMARY_SILENCE, messages.next()) => message,
+                ended = &mut storer.0 => {
+                    let ended = ended.map_err(anyhow::Error::from).and_then(|ended| ended);
+                    return Ok(Next::StorerEnded(ended));
+                }
+                Some(promotion) = promotions.recv() => {
+                    if promotion.force {
+                        return Ok(Next::Promote(promotion));
                     }
-                    return Ok(Some(promotion));
+                    ask_to_take_over(promotion, &mut handover, &control).await?;
+                    continue;
                 }
-                ask_to_take_over(promotion, &mut handover, &control).await?;
-                continue;
-            }
-            _ = retarget.changed(), if handover.is_none() => {
-                store_rest(changes, &mut storer).await??;
-                return Ok(None);
-            }
-            () = sleep_until(until), if handover.is_some() => {
-                give_up(handover.take().expect("a handover is under way"), &control).await?;
-                continue;
-            }
-            _ = check.tick(), if handover.as_ref().is_some_and(|handover| handover.last.is_some()) => continue,
-        };
-        match message.context("the primary sent nothing for 10 seconds")?? {
-            Some(Message::Changes { before, payloads }) => {
-                ensure!(
-                    before == expected,
-                    "the primary sent changes after {before}, but this replica expected them after {expected}"
-                );
-                expected = expected.after(payloads.len() as u64);
-                if changes.send(payloads).await.is_err() {
-                    return (&mut storer.0).await?.map(|()| None);
+                _ = retarget.changed(), if handover.is_none() => return Ok(Next::Ended),
+                () = sleep_until(until), if handover.is_some() => {
+                    give_up(handover.take().expect("a handover is under way"), &control).await?;
+                    continue;
                 }
-            }
-            Some(Message::State(state)) => {
-                hub.note_primary(state);
-            }
-            Some(Message::Last(last)) => {
-                if let Some(handover) = &mut handover {
+                _ = check.tick(), if handover.as_ref().is_some_and(|handover| handover.last.is_some()) => continue,
+            };
+            match message.context("the primary sent nothing for 10 seconds")?? {
+                Some(Message::Changes { before, payloads }) => {
                     ensure!(
-                        last == expected,
-                        "the primary handed over at {last}, but sent changes up to {expected}"
+                        before == expected,
+                        "the primary sent changes after {before}, but this replica expected them after {expected}"
                     );
-                    handover.last = Some(last);
+                    expected = expected.after(payloads.len() as u64);
+                    // Only when the storer ended, which says why below.
+                    if changes.send(payloads).await.is_err() {
+                        return Ok(Next::Ended);
+                    }
                 }
+                Some(Message::State(state)) => {
+                    hub.note_primary(state);
+                }
+                Some(Message::Last(last)) => {
+                    if let Some(handover) = &mut handover {
+                        ensure!(
+                            last == expected,
+                            "the primary handed over at {last}, but sent changes up to {expected}"
+                        );
+                        handover.last = Some(last);
+                    }
+                }
+                Some(Message::Refused { refusal, text }) => {
+                    bail!("the primary stopped with {}: {text}", refusal.code())
+                }
+                Some(_) => bail!("the primary sent an unexpected message"),
+                None => return Ok(Next::Ended),
             }
-            Some(Message::Refused { refusal, text }) => {
-                bail!("the primary stopped with {}: {text}", refusal.code())
+        }
+    }
+    .await;
+    // However the connection ends, what arrived is stored, and nothing after it, before this replica takes over or
+    // joins again. Changes that were still being stored when it joins again would arrive once more after the position
+    // that JOIN reads, and be stored twice.
+    let stored = match &next {
+        Ok(Next::StorerEnded(_)) => Ok(()),
+        _ => store_rest(changes, &mut storer).await?,
+    };
+    match next {
+        Ok(Next::TakeOver(handover)) => {
+            stored?;
+            take_over(hub, handover.answer, control, &mut sender).await
+        }
+        Ok(Next::Promote(promotion)) => {
+            if let Err(error) = stored {
+                warn!(
+                    error = format!("{error:#}"),
+                    "the last changes of the primary weren't stored"
+                );
             }
-            Some(_) => bail!("the primary sent an unexpected message"),
-            None => {
-                drop(sender);
-                return Ok(None);
+            Ok(Some(promotion))
+        }
+        Ok(Next::Ended) => stored.map(|()| None),
+        Ok(Next::StorerEnded(ended)) => ended.map(|()| None),
+        Err(error) => {
+            if let Err(stored) = stored {
+                warn!(
+                    error = format!("{stored:#}"),
+                    "the last changes of the primary weren't stored"
+                );
             }
+            Err(error)
         }
     }
 }
 
-/// How a connection to the primary begins.
+/// How following the primary over one connection ends.
+enum Next {
+    /// The connection ended, or the voters chose another primary.
+    Ended,
+    /// The storer ended, with what went wrong if anything did.
+    StorerEnded(anyhow::Result<()>),
+    /// This replica has the primary's last change, and takes over.
+    TakeOver(Handover),
+    /// A forced promotion, which happens once what arrived is stored.
+    Promote(Promotion),
+}
+
 /// Stores what arrived, and nothing after it.
 async fn store_rest(
     changes: mpsc::Sender<Vec<Vec<u8>>>,
@@ -378,6 +421,7 @@ async fn store_rest(
     (&mut storer.0).await
 }
 
+/// How a connection to the primary begins.
 enum Started {
     /// The changes of the primary follow the given position.
     Follow(Writer, Messages<Reader>, Position),
@@ -517,6 +561,8 @@ async fn take_over(
     let term = match promoted {
         Ok(term) => term,
         Err(error) => {
+            // The voters needn't wait for a lease that this server can't use.
+            hub.release_lease();
             answer.send(Err(Refusal::new("PROMOTE_FAILED", format!("{error:#}"))));
             return Err(error);
         }

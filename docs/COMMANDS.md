@@ -468,7 +468,8 @@ witness, the voters take a replica for the primary when the old one is gone for 
   without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over, and so does the
   replica itself: **`FORCE` doesn't override a lease**. While the old primary still reaches the replica, its lease may
   rest on the replica, so the replica can't win, and the answer says so. Sent to a server that isn't a replica, both
-  are refused with `FAILOVER_ON`.
+  are refused with `FAILOVER_ON`. With failover on, `REPLICA PROMOTE` without `FORCE` is refused at once on a replica
+  whose clock or default `retention` doesn't fit, since the voters wouldn't elect it.
 - If two of three voters are lost for good, no majority is left and nothing is promoted, since the survivor can't know
   whether the others are off. **Make sure that they are**, then send `REPLICA PROMOTE ALONE`: it turns failover off on
   this server, and makes a replica the primary without votes. Sent to a primary that refuses writes with `NO_MAJORITY`,
