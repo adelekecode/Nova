@@ -362,6 +362,18 @@ A full disk doesn't change the first two, because reads still work. To find out 
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
 machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
 
+### Replicas and load balancers
+
+A load balancer can send reads to replicas and take out those that `/ready` calls not ready. With `max_replica_lag_ms`,
+that includes a replica that is further behind its primary than this many milliseconds.
+
+**Set it to 1000 or more.** While nothing is written, a replica that is up to date is still up to a second behind,
+because its primary says where it is once a second. With a lower number, `/ready` answers 503 for part of each second,
+and the load balancer takes the replica out and puts it back again and again. `check-config` warns about such a number.
+
+A replica that is ready can still lack the latest writes. [What a client sees on a
+replica](COMMANDS.md#what-a-client-sees-on-a-replica) says what to expect, and how to read a write of your own.
+
 ### Disk space
 
 Nova looks at the free space of its disk every second. Alert on `nova_disk_low`, which is 1 below a limit:

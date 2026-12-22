@@ -350,6 +350,34 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
 the end. It needs the right `admin`.
 
+### What a client sees on a replica
+
+The primary confirms a write before any replica has it, as Redis does. So what a client reads depends on where it reads:
+
+- **The primary shows a write at once.** Once it confirmed a write, every later read on the primary has it, also on
+  other connections.
+- **A replica shows it a little later,** once the change has reached it and is stored. How long that takes depends on
+  the network and the load. `REPLICA`, `/status`, and the metrics `nova_replica_lag_changes` and
+  `nova_replica_lag_seconds` say how far behind a replica is. Until it has the change, a read on the replica answers
+  without it, and doesn't say so.
+- **A replica shows changes in the order in which the primary made them.** Once it shows a write, it also shows every
+  change that the primary made before it.
+- **A replica without its primary still answers reads,** from what it has, however old that gets. `REPLICA` then says
+  `connected=false`, and the distance in seconds keeps growing. With the setting
+  [`max_replica_lag_ms`](OPERATIONS.md#replicas-and-load-balancers), `/ready` answers 503 then, so that a load balancer
+  stops sending it reads.
+- **While nothing is written, an up-to-date replica is 0 to 1 second behind,** because the primary says where it is once
+  a second. The primary shows 0 for it.
+- **Nova has nothing like Redis's `WAIT` yet,** which waits until replicas have a write. To read a write of your own at
+  once, read it from the primary.
+- **A promotion with `REPLICA PROMOTE` loses no confirmed write.** One with `REPLICA PROMOTE FORCE`, and [automatic
+  failover](#automatic-failover), can lose the last writes that only the old primary had, as [RFC
+  0021](rfcs/0021-replication.md#what-can-be-lost) explains. [`REPLICA OF`](#following-another-primary) sets them aside
+  on the old primary.
+- **A change that was answered with `NO_MAJORITY` may have been carried out.** Once a primary accepts writes, writing a
+  point again with its time is [safe](REDIS.md#writing-again-is-safe). Before you send any other change again, such as
+  a deletion, look whether it was carried out.
+
 ### Promoting a replica
 
 `REPLICA PROMOTE`, sent to a replica, makes it the primary without losing a write:
