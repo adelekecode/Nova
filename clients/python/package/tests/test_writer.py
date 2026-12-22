@@ -122,6 +122,20 @@ class Writing(unittest.TestCase):
                 log = 4 + sum(19 + metric[name] + labels[name] for name, _, _ in batch)
                 self.assertLessEqual(log, 16 * 1024)
 
+    def test_no_batch_needs_more_than_64_kib(self):
+        """A server that is short of memory takes no longer requests. Batches are kept to 16 KiB in its log, and short
+        names with the longest times and values need the most per point."""
+        with self.writer(max_points=100_000) as writer:
+            for index in range(5000):
+                writer.write("a", -(2**63) + index, -1.2345678901234567e-308)
+        self.assertEqual(sum(len(batch) for batch in self.server.batches), 5000)
+        largest = 0
+        for batch in self.server.batches:
+            words = ["BATCH", *(text for name, time_, value in batch for text in (name, str(time_), repr(value)))]
+            request = f"*{len(words)}\r\n" + "".join(f"${len(word.encode())}\r\n{word}\r\n" for word in words)
+            largest = max(largest, len(request.encode()))
+        self.assertTrue(48 * 1024 < largest <= 64 * 1024, largest)
+
     def test_what_cannot_be_a_point_is_refused_at_once(self):
         with self.writer(max_request_bytes=100) as writer:
             for error, *point in (
