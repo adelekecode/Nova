@@ -77,7 +77,7 @@ Every algorithm for this assumes something. This one assumes:
 
 If the first assumption fails, for example in a virtual machine that is frozen and moved without its clock noticing,
 two servers can accept writes for a short time. The terms of RFC 0021 still make sure that nothing is dropped silently:
-the old primary's last writes end up in its `replaced-<term>-<time>.changes` file.
+the old primary's last writes end up in its `replaced/<term>-<time>.changes` file.
 
 ## Setting it up
 
@@ -299,7 +299,7 @@ The same as an [unplanned promotion](0021-replication.md#what-can-be-lost), and 
 | `fast`, the default | The same, and up to `max_unsynced_ms` more |
 
 **If the old primary comes back with its disk,** it learns of the new term from the first voter that it reaches, and
-keeps those changes in its `replaced-<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
+keeps those changes in its `replaced/<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
 
 What `failover` adds is that this happens without a person. So the documentation says plainly: a primary that dies can
 lose its last second of writes, and nobody is asked first. Who can't accept that keeps `failover` off, or waits for

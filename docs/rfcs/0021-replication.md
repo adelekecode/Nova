@@ -565,8 +565,8 @@ fails. It is off by default.
 `REPLICA OF <new address>` makes it a replica.
 
 - **If it has nothing that the new one lacks,** it goes on where it was.
-- **Otherwise,** the changes after the beginning of the new term are kept in the file `replaced-<term>-<time>.changes`
-  in the data directory, and it gets a new copy. The answer, the log, and `/status` say how many there are, and over
+- **Otherwise,** the changes after the beginning of the new term are kept in the file `replaced/<term>-<time>.changes`
+  of the data directory, and it gets a new copy. The answer, the log, and `/status` say how many there are, and over
   which time.
 
 `nova-server changes <file>` prints them as commands, such as `WRITE` and `DELETE`, so a person can decide which to send
