@@ -156,9 +156,21 @@ fn recovers_once_data_expires(disk: &Path) {
     // It can start like this. Deleting what has expired then makes room.
     server.kill();
     let (mut server, mut client) = start(&directory, "--retention=1d");
-    wait_until("writes", || {
-        client.send(&format!("WRITE other {} 1", now())) == "OK"
-    });
+    let started = Instant::now();
+    loop {
+        let answer = client.send(&format!("WRITE other {} 1", now()));
+        if answer == "OK" {
+            break;
+        }
+        if started.elapsed() >= PATIENCE {
+            server.kill();
+            let (_, output) = server.wait_for_exit();
+            panic!(
+                "waited for writes, the last answer was: {answer}\nwhat the server wrote:\n{output}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let left = client.send(&count);
     assert!(left.ends_with(&format!(" {recent}")), "{left}");
     wait_until("the last segment", || {

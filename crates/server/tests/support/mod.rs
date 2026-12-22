@@ -1,14 +1,11 @@
 //! Runs the real server binary for tests that need a separate process.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     net::SocketAddr,
     path::Path,
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
 };
-
-#[cfg(unix)]
-use std::{io::Read, process::ExitStatus};
 
 /// A running server process, killed when dropped so a failed test leaves nothing behind.
 pub struct ServerProcess {
@@ -148,7 +145,6 @@ impl ServerProcess {
     }
 
     /// Waits for the server to exit and returns its status and remaining output.
-    #[cfg(unix)]
     #[allow(
         dead_code,
         reason = "each test binary uses a different subset of this module"
