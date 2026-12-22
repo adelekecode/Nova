@@ -98,8 +98,8 @@ impl Error {
 
 /// Says what [`Error::is_uncertain`] says, unless the server did already.
 fn note(code: &str, message: &str) -> &'static str {
-    if code == NO_MAJORITY && !message.contains("may have been stored") {
-        ". The write may have been stored"
+    if code == NO_MAJORITY && !message.contains("may have been") {
+        ". It may have been carried out anyway: a write may have been stored"
     } else {
         ""
     }

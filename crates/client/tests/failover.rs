@@ -127,6 +127,54 @@ async fn a_write_that_got_no_majority_may_have_been_stored() {
     assert_eq!(server.requests(), 2);
 }
 
+/// Writes in several requests, which are sent before their answers are read.
+async fn write_many(server: &FakeServer, repeat_writes: bool) -> Result<(), Error> {
+    let options = Options::new(&server.address)
+        .max_request_bytes(40)
+        .repeat_writes(repeat_writes);
+    let points = (0..20).map(|time| (cpu(), Point::new(time, 1.0)));
+    options.connect().await.unwrap().write_many(points).await
+}
+
+#[tokio::test]
+async fn a_refusal_is_uncertain_if_a_later_request_may_have_been_stored() {
+    let all = FakeServer::start(|_| "OK").await;
+    write_many(&all, false).await.unwrap();
+    let requests = all.requests();
+    assert!(requests > 2, "{requests}");
+
+    // The role changed between two requests, so the second one was stored.
+    let server = FakeServer::start(|number| if number == 0 { READ_ONLY } else { "OK" }).await;
+    let error = write_many(&server, false).await.unwrap_err();
+    assert_eq!(code(&error), "READ_ONLY");
+    assert_eq!((server.requests(), server.connections()), (requests, 1));
+    let server = FakeServer::start(|number| if number == 0 { READ_ONLY } else { "OK" }).await;
+    write_many(&server, true).await.unwrap();
+    assert_eq!(server.requests(), 2 * requests);
+
+    let server =
+        FakeServer::start(|number| [READ_ONLY, NO_MAJORITY].get(number).unwrap_or(&"OK")).await;
+    let error = write_many(&server, false).await.unwrap_err();
+    assert_eq!((code(&error), server.requests()), ("NO_MAJORITY", requests));
+    assert!(error.is_uncertain());
+}
+
+#[test]
+fn no_majority_says_that_the_request_may_have_been_carried_out_once() {
+    let refusal = |message: &str| Error::Refused {
+        code: "NO_MAJORITY".to_owned(),
+        message: message.to_owned(),
+    };
+    let ours = refusal("can't confirm").to_string();
+    assert!(
+        ours.contains("may have been carried out") && ours.contains("may have been stored"),
+        "{ours}"
+    );
+    let server = refusal("can't confirm. A request that got this answer may have been carried out")
+        .to_string();
+    assert_eq!(server.matches("may have been").count(), 1, "{server}");
+}
+
 #[tokio::test]
 async fn after_10_seconds_the_error_says_that_the_write_may_have_been_stored() {
     let server =
