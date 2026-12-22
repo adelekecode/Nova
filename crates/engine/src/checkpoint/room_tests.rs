@@ -196,6 +196,125 @@ fn a_merge_that_fails_on_a_full_disk_keeps_its_pace_while_nothing_expired() {
     assert_eq!(read(&engine, "kept").len(), 100);
 }
 
+/// A disk that fills up once a merged segment is written, so that the manifest can't list it, and that stays full as
+/// long as there are as many files of segments as then.
+struct FullAfterMerge {
+    directory: PathBuf,
+    /// How many files of segments there were when the disk became full, or zero while it has room.
+    files: AtomicUsize,
+    is_armed: AtomicBool,
+    /// How often a merged segment was written.
+    merges: AtomicUsize,
+    /// How often the file of a segment went before the manifest no longer listed it.
+    released: AtomicUsize,
+}
+
+impl FullAfterMerge {
+    /// `expire` happens at the same moment.
+    fn open(setup: &Setup, directory: &Path, expire: bool) -> (Arc<Self>, Engine) {
+        let full = Arc::new(Self {
+            directory: directory.to_owned(),
+            files: AtomicUsize::new(0),
+            is_armed: AtomicBool::new(true),
+            merges: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        });
+        let (hook, clock) = (Arc::clone(&full), setup.clock.clone());
+        let engine = setup.open_with(directory, move |stage| {
+            match stage {
+                Stage::MergeWritten => {
+                    hook.merges.fetch_add(1, SeqCst);
+                }
+                Stage::MergePublished if hook.is_armed.swap(false, SeqCst) => {
+                    hook.files.store(files(&hook.directory), SeqCst);
+                    if expire {
+                        clock.advance(25 * HOUR);
+                    }
+                }
+                Stage::FileReleased => {
+                    hook.released.fetch_add(1, SeqCst);
+                }
+                Stage::SpaceNeeded => {
+                    let full_at = hook.files.load(SeqCst);
+                    if full_at > 0 && files(&hook.directory) >= full_at {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        (full, engine)
+    }
+
+    fn is_full(&self) -> bool {
+        self.files.load(SeqCst) > 0
+    }
+}
+
+/// Writes three segments, which are merged then.
+fn fill_three(engine: &Engine) {
+    fill_old(engine);
+    fill_last(engine);
+}
+
+/// Writes a third segment, with the newest point.
+fn fill_last(engine: &Engine) {
+    let kept = (0..POINTS - 1).map(|index| START + 20 * HOUR + index);
+    write(engine, "kept", kept);
+    write(engine, "new", [START + 25 * HOUR]);
+}
+
+/// The merged segment takes the room that the manifest needs. Giving it up frees that again, and the segments that
+/// expired are then removed as usual, without deleting a file first.
+#[test]
+fn a_merged_segment_that_cannot_be_listed_is_given_up_for_room() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let (full, engine) = FullAfterMerge::open(&setup, directory.path(), true);
+    assert!(!directory.path().join("RESERVE").exists());
+    fill_old(&engine);
+    let old = paths(directory.path(), "seg");
+    fill_last(&engine);
+    wait_until("the full disk", || full.is_full());
+    wait_until("the removal", || old.iter().all(|path| !path.exists()));
+    wait_until("the copies", || {
+        old.iter().all(|path| !copy_of(path).exists())
+    });
+    let_it_run(&engine);
+    assert_eq!(full.released.load(SeqCst), 0);
+    assert_eq!(engine.status().unusable_segments, 0);
+    assert!(read(&engine, "old").is_empty());
+    assert_eq!(read(&engine, "kept").len(), 99);
+    assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}
+
+/// While nothing else makes room, the merged segment is written again only as often as merging is tried after a
+/// failure, also while writes are refused, which tries removing points every few milliseconds.
+#[test]
+fn a_merged_segment_that_was_given_up_is_not_written_again_at_once() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let (full, engine) = FullAfterMerge::open(&setup, directory.path(), false);
+    fill_three(&engine);
+    wait_until("the full disk", || full.is_full());
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        engine.shared.note_refused(std::iter::empty());
+        thread::sleep(Duration::from_millis(1));
+    }
+    // After 10, 20, 40 ms and so on, which is 9 attempts in this time.
+    let merges = full.merges.load(SeqCst);
+    assert!((2..=12).contains(&merges), "{merges}");
+    assert_eq!(full.released.load(SeqCst), 0);
+
+    full.files.store(0, SeqCst);
+    wait_until("the merge", || files(directory.path()) == 1);
+    assert_eq!(read(&engine, "old").len(), 200);
+    assert_eq!(read(&engine, "kept").len(), 99);
+    assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}
+
 /// Lets a backup go on once it is dropped.
 struct Resume(mpsc::Sender<()>);
 
