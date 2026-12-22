@@ -486,6 +486,8 @@ impl Engine {
             return Err(WalError::Corrupt("replication is off").into());
         }
         let mut log = self.shared.lock_log();
+        // The new log mustn't follow one whose last command a start would then not find.
+        self.shared.finish_command(&mut log)?;
         log.term = (number, id);
         self.shared.try_replace_log(&mut log)?;
         self.shared.following.terms_begun.fetch_add(1, Relaxed);

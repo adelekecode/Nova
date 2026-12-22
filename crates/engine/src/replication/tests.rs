@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     io,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,7 +16,7 @@ use tempfile::tempdir;
 
 use super::ReplicationOptions;
 use crate::{
-    Engine, EngineError, EngineOptions, PreparedWrite,
+    Durability, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{Stage, tests::hook},
     logs,
 };
@@ -374,6 +375,88 @@ fn a_command_whose_file_failed_is_carried_out_before_the_next_write_or_at_a_star
         assert_eq!(timestamps(&engine, "cpu"), expected);
         assert_eq!(engine.metrics().deletions.get(), 0);
     }
+}
+
+/// Opens a database whose next deletion fails to store its file once, so that the log has it but the file doesn't.
+fn with_failing_deletion(directory: &Path, options: EngineOptions) -> (Engine, Arc<AtomicBool>) {
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&is_armed);
+    let failing = hook(move |stage| {
+        if stage == Stage::DeletionStored && armed.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("planned"));
+        }
+        Ok(())
+    });
+    (
+        Engine::open_with_hook(directory, options, failing).unwrap(),
+        is_armed,
+    )
+}
+
+/// A write that doesn't wait for the writer would otherwise land in the log of the deletion, behind it, and the
+/// deletion that is carried out again would remove it on the primary alone.
+#[test]
+fn a_write_after_an_unfinished_command_counts_as_after_it_on_primary_and_replica() {
+    let (directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let fast = EngineOptions {
+        durability: Durability::Fast,
+        ..options(1 << 30)
+    };
+    let (primary, is_armed) = with_failing_deletion(directory.path(), fast);
+    let replica = Engine::open_with_options(replica_directory.path(), options(1 << 30)).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    is_armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        primary
+            .delete_series(key("cpu"), 0, 100)
+            .unwrap_err()
+            .code(),
+        "IO"
+    );
+    let write = PreparedWrite::point(key("cpu"), Point::new(50, 1.0)).unwrap();
+    match primary.try_commit(vec![write]) {
+        Ok(commit) => commit.result.unwrap(),
+        Err(writes) => {
+            primary.commit(writes).unwrap();
+        }
+    }
+    primary.write(key("cpu"), &Point::new(60, 1.0)).unwrap();
+    primary.flush().unwrap();
+    let position = primary.replication_position().unwrap();
+    assert_eq!(
+        replica.apply_changes(&changes_after(&primary, 0)).unwrap(),
+        position
+    );
+    assert_eq!(timestamps(&replica, "cpu"), [50, 60]);
+    assert_eq!(timestamps(&primary, "cpu"), [50, 60]);
+    drop(primary);
+    let primary = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&primary, "cpu"), [50, 60]);
+}
+
+/// A start only finds a command that the files lack at the end of the last log, so a new log mustn't begin before it
+/// is carried out.
+#[test]
+fn a_new_log_carries_out_an_unfinished_command_first() {
+    let directory = tempdir().unwrap();
+    let (engine, is_armed) = with_failing_deletion(directory.path(), options(1 << 30));
+    for timestamp in 1..=3 {
+        engine
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    is_armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
+        "IO"
+    );
+    // As when points have been in memory for long.
+    new_log(&engine);
+    assert!(engine.shared.lock_log().unfinished.is_none());
+    assert_eq!(timestamps(&engine, "cpu"), [2, 3]);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [2, 3]);
 }
 
 /// A deletion stays listed while its log is the last one, so that a start knows that it was stored.
