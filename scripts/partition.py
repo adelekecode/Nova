@@ -429,6 +429,7 @@ class Cluster:
             raise Failure(f"no single primary before: {title}")
         terms = self.terms()
         print(f"{title}: the primary is voter {before}, terms {terms}", flush=True)
+        self.show_lag(title, before)
         started = time.monotonic()
         cut(before)
         time.sleep(seconds)
@@ -453,6 +454,21 @@ class Cluster:
             if after != terms:
                 self.fail(f"{title}: the terms changed from {terms} to {after}")
         self.settle(title)
+
+    def show_lag(self, title, primary):
+        """Prints how far each replica is behind the primary just before the cut, since that decides how many
+        confirmed writes a takeover can set aside."""
+        facts = replica_report(self.servers[primary].address) or {}
+        parts = [f"primary at {facts.get('position', '?')}"]
+        for voter in self.data_voters():
+            if voter == primary:
+                continue
+            facts = replica_report(self.servers[voter].address) or {}
+            parts.append(
+                f"voter {voter} at {facts.get('position', '?')}, {facts.get('behind_changes', '?')} changes "
+                f"and {facts.get('behind_ms', '?')} ms behind, connected={facts.get('connected', '?')}"
+            )
+        print(f"{title}: before the cut, " + "; ".join(parts), flush=True)
 
     def scenarios(self):
         count = self.network.count
