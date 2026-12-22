@@ -128,8 +128,9 @@ pub enum VoterMessage {
         term_id: TermId,
         address: String,
     },
-    /// 25: the primary gives up its lease, so that a replica can take over at once.
-    Release,
+    /// 25: the primary gives up its lease, so that a replica can take over at once. `round` is the last round that it
+    /// sent, so that a voter that answered a newer one knows that this message came late.
+    Release { round: u64 },
     /// 26
     Refused { refusal: Refusal, text: String },
 }
@@ -142,7 +143,7 @@ impl VoterMessage {
             Self::Ask(_) => 22,
             Self::Voted { .. } => 23,
             Self::NewPrimary { .. } => 24,
-            Self::Release => 25,
+            Self::Release { .. } => 25,
             Self::Refused { .. } => 26,
         }
     }
@@ -163,7 +164,7 @@ pub fn encode_voter(envelope: &Envelope, message: &VoterMessage, buffer: &mut Ve
             add_history(&mut out, beat.history);
             out.u64(beat.round).u8(u8::from(beat.may_stand));
         }
-        VoterMessage::Lease { round } => {
+        VoterMessage::Lease { round } | VoterMessage::Release { round } => {
             out.u64(*round);
         }
         VoterMessage::Ask(ask) => {
@@ -182,7 +183,6 @@ pub fn encode_voter(envelope: &Envelope, message: &VoterMessage, buffer: &mut Ve
         } => {
             out.u64(*term).bytes16(term_id.to_bytes()).text(address);
         }
-        VoterMessage::Release => {}
         VoterMessage::Refused { refusal, text } => {
             out.u8(refusal.to_byte()).text(text);
         }
@@ -265,7 +265,9 @@ pub fn decode_voter(bytes: &[u8]) -> Result<Option<(Envelope, VoterMessage, usiz
             term_id: input.term_id()?,
             address: input.text()?.to_owned(),
         },
-        25 => VoterMessage::Release,
+        25 => VoterMessage::Release {
+            round: input.u64()?,
+        },
         26 => VoterMessage::Refused {
             refusal: Refusal::from_byte(input.u8()?),
             text: input.text()?.to_owned(),
@@ -329,7 +331,7 @@ mod tests {
                 term_id: TermId::from_bytes([5; 16]),
                 address: "10.0.0.6:7422".to_owned(),
             },
-            VoterMessage::Release,
+            VoterMessage::Release { round: 7 },
             VoterMessage::Refused {
                 refusal: Refusal::OtherStream,
                 text: "another setup".to_owned(),
@@ -390,7 +392,7 @@ mod tests {
             }
         }
         let mut bytes = Vec::new();
-        encode_voter(&envelope(), &VoterMessage::Release, &mut bytes);
+        encode_voter(&envelope(), &VoterMessage::Release { round: 1 }, &mut bytes);
         bytes[4] = 30;
         let checksum = crc32fast::hash(&bytes[..bytes.len() - 4]);
         let end = bytes.len() - 4;

@@ -464,7 +464,8 @@ witness, the voters take a replica for the primary when the old one is gone for 
 - A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
   does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
 - `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
-  voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
+  voters elect the replica at once, so no write is lost. If they don't, because the replica leaves or can't win, the
+  primary accepts writes again by itself, about 10 seconds later with the default lease, and the replica follows it. `REPLICA PROMOTE FORCE` asks them too, without the primary and
   without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over, and so does the
   replica itself: **`FORCE` doesn't override a lease**. While the old primary still reaches the replica, its lease may
   rest on the replica, so the replica can't win, and the answer says so. Sent to a server that isn't a replica, both

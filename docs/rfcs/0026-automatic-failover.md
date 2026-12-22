@@ -195,7 +195,7 @@ sender's highest term.
 | 22 `ASK` | Candidate | The new term with its ID, its last term, and its position |
 | 23 `VOTED` | Voter | Yes or no for that term, with a code for the reason |
 | 24 `NEW_PRIMARY` | New primary | Its term and the address that clients use |
-| 25 `RELEASE` | Primary | It gives up its lease, in a [planned promotion](#part-3-what-changes-for-rfc-0021) |
+| 25 `RELEASE` | Primary | It gives up its lease, in a [planned promotion](#part-3-what-changes-for-rfc-0021). It carries the last round that the primary sent, so that a voter that answered a newer round ignores it |
 | 26 `REFUSED` | Any | A code and a text for people, as in RFC 0021 |
 
 A voter that gets a message with a higher term stores it in `VOTES` first. A primary that sees one stops accepting
@@ -307,9 +307,40 @@ replicas before writes are confirmed, which RFC 0021 leaves for later.
 
 - Without `failover`, nothing changes, and `VOTES` doesn't exist.
 - `failover = "observe"` can run next to manual promotion for as long as an operator wants, to see what it would do.
+- Version 2 of `VOTE` added the round to `RELEASE`. A voter of version 1 would follow a `RELEASE` that came late, so the
+  two don't vote together: each refuses the other with `REPLICATION_VERSION`, logs it, and `REPLICA` shows it as
+  `failover_failing`. See [updating from version 1](#updating-from-version-1-of-vote).
 - A server of the previous minor version can't vote. Upgrade with `failover = "observe"`, as in [RFC
   0021](0021-replication.md#servers-with-different-versions), and set it back to `on` when all three are new.
 - Turning it off leaves `VOTES` in place. Turning it on again checks that the stream and the list match.
+
+### Updating from version 1 of `VOTE`
+
+Servers are updated one at a time. Two voters of the same version are a majority, and the third, of the other version,
+is alone: nobody votes with it. So the second server to be updated decides what happens.
+
+- If the one left alone is a replica or the witness, nothing stops. The primary keeps its lease with the other new one.
+- If the one left alone is the primary, it can't renew its lease, and refuses writes once it ends. The two new ones elect
+  the replica, as after any failure of the primary, after the lease and the extra wait: 5 seconds with the defaults.
+  Writes stop until then, and the old primary follows the new one once it is updated too.
+
+So the primary has to be among the first two:
+
+1. Update the witness. The primary keeps its lease with the replica, which is still of version 1.
+2. Update the primary, with a restart in place, not a planned promotion: the replica it would hand over to is still of
+   version 1, and the witness wouldn't vote for it. Writes stop for as long as the restart takes, and the primary gets
+   its lease back from the witness. Meanwhile nobody can elect the replica, which is alone.
+3. Update the replica. It votes with the other two again.
+
+Without even that pause, set `failover = "observe"` on all three first, update them, and set it back to `on`. In
+`observe`, a primary needs no lease, so nothing stops, but each server restarts twice, and nothing takes over by itself
+meanwhile.
+
+**Later versions** should not need either. `VOTE` already says the lowest and highest version that a voter speaks, so a
+new voter can speak the old version to an old one, and leave out only what the old one can't handle safely, until all
+three speak the new one. For this change that would have meant: while a voter of version 1 takes part, a primary that
+hands over never releases its lease, and the replica waits for the lease to end, a few seconds longer. A version should
+be refused only when no such safe subset exists.
 
 ## Observability and security
 
@@ -377,7 +408,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | The primary refuses to vote while it holds a lease | It refuses while it **sends rounds**, as a voter that confirmed one would, so a primary that only lost its answers still doesn't vote for another server |
 | The checker of the simulation finds planted mistakes | It finds a lease counted from the answer, and a vote without the extra second. A vote answered before `VOTES` is stored can't be found there: after a restart, a voter waits a whole lease before its first vote, which also protects that case. A test checks the order of storing and answering instead |
 | Step 2: the server votes, with `failover = "observe"` | Built |
-| Step 3: `on`, with automatic promotion and `REPLICA PROMOTE` through the voters | Built. `REPLICA PROMOTE` runs the handover of RFC 0021, and the primary sends `RELEASE` once the replica confirmed its last change: released earlier, the voters could elect the replica before that change arrives. If the replica leaves before that, the primary still holds its lease, so nobody can have taken over, and it accepts writes again. The replica then **stands at once**, without the random wait, and stands again when `RELEASE` reaches it, in case its first `ASK` came earlier. Another replica may still win, and the command then says which. `FORCE` skips the handover and `max_failover_lag_ms`, but not a lease that the replica confirmed: it votes for itself only once that is over, as it would for another. Without `FORCE`, a replica whose clock or default limit doesn't fit is refused before the handover, since the voters wouldn't elect it. On a server that isn't a replica, both are refused with `FAILOVER_ON`, since a term that the voters didn't choose would leave it without a lease. The old primary accepts the new term from the replica even if it is more than one above its own |
+| Step 3: `on`, with automatic promotion and `REPLICA PROMOTE` through the voters | Built. `REPLICA PROMOTE` runs the handover of RFC 0021, and the primary sends `RELEASE` once the replica confirmed its last change: released earlier, the voters could elect the replica before that change arrives. If the replica leaves before that, the primary still holds its lease, so nobody can have taken over, and it accepts writes again. If the voters don't elect the replica after the release, because it leaves or can't win, the primary **goes on by itself**: twice the lease and the extra second after the release, when the replica's own wait for its election is over too, it asks the voters for leases in its term again, and accepts writes once it holds one, about 10 seconds with the default lease. A voter that voted for another meanwhile refuses it, so this can't give two leases. Its new rounds are newer than the one in its `RELEASE`, and a voter that answered one ignores that `RELEASE` if it comes late, so it can't vote for the replica while the primary's lease rests on it again. The replica that had the last change follows the primary again. The replica then **stands at once**, without the random wait, and stands again when `RELEASE` reaches it, in case its first `ASK` came earlier. Another replica may still win, and the command then says which. `FORCE` skips the handover and `max_failover_lag_ms`, but not a lease that the replica confirmed: it votes for itself only once that is over, as it would for another, so it waits for its election that much longer: three times the lease and the extra second, against twice without `FORCE`. Without `FORCE`, a replica whose clock or default limit doesn't fit is refused before the handover, since the voters wouldn't elect it. On a server that isn't a replica, both are refused with `FAILOVER_ON`, since a term that the voters didn't choose would leave it without a lease. The old primary accepts the new term from the replica even if it is more than one above its own |
 | The new primary's term in `REPLICATION` | It has the **number of the voters' term**, which may be more than one above the last, since elections that nobody won count too. Up to 1,000 above is accepted, as for any term |
 | A write that waited while the lease ended is refused with `NOT_PRIMARY`, and one that arrives without a lease with `NO_MAJORITY` | Both get **`NO_MAJORITY`**, whose message says that the write may have been stored. So do other changes, such as deletions, checked the same way. The voter task publishes the end of the lease in an atomic number, so a write reads it without a lock, once when it arrives and once before its answer. Without `failover = "on"`, nothing is read |
 | The other replicas follow the new primary as in RFC 0021 | RFC 0021 doesn't have that yet, so failover does it: a replica that learns of a new primary from the voters stores its address in `REPLICATION` and follows it, with the settings for a primary (`primary_user`, `primary_password_file`, `primary_tls`). With `on`, these have to fit every voter, which the server checks at its start |

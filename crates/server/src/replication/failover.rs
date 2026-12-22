@@ -45,8 +45,9 @@ use tracing::{info, warn};
 use super::{Hub, ReplicationState, encrypt, is_local};
 use crate::commands::Refusal;
 
-/// The versions of the messages between voters that this server speaks.
-const VERSION: u32 = 1;
+/// The versions of the messages between voters that this server speaks. Version 2 added the round to `RELEASE`, which
+/// a voter of version 1 would follow even when it came late, so the two don't vote together.
+const VERSION: u32 = 2;
 /// How often the voter looks at its clock.
 const TICK: Duration = Duration::from_millis(50);
 /// Messages that wait for a connection to another voter. Older ones are worth little.
@@ -440,6 +441,10 @@ pub struct Voting {
     stands_taken: Mutex<Option<mpsc::Receiver<Stand>>>,
     /// Asks the voter task to give up the lease, when this primary hands over to a replica.
     release: Notify,
+    /// Asks the voter task to be the primary again after a handover that nobody finished.
+    resume: Notify,
+    /// For each voter of another version of `VOTE`, what it answered, or what this one answered it, until they talk.
+    other_version: Mutex<Vec<Option<String>>>,
     /// Whether `REPLICA PROMOTE ALONE` turned failover off, and the signal for the voter task to stop.
     off: AtomicBool,
     stop: Notify,
@@ -462,6 +467,7 @@ fn no_majority() -> Refusal {
 
 impl Voting {
     pub(super) fn new(plan: Plan) -> Self {
+        let other_version = Mutex::new(vec![None; plan.voters.len()]);
         let (inbox, taken) = mpsc::channel(INBOX);
         let (stands, stands_taken) = mpsc::channel(1);
         let report = FailoverReport {
@@ -480,6 +486,8 @@ impl Voting {
             stands,
             stands_taken: Mutex::new(Some(stands_taken)),
             release: Notify::new(),
+            resume: Notify::new(),
+            other_version,
             off: AtomicBool::new(false),
             stop: Notify::new(),
             #[cfg(test)]
@@ -612,6 +620,24 @@ impl Voting {
         self.release.notify_one();
     }
 
+    /// Asks to be the primary again after giving up the lease for a handover that nobody finished. The voters answer
+    /// once the replica could have been elected, unless they elected it or another.
+    pub(super) fn resume(&self) {
+        self.resume.notify_one();
+    }
+
+    /// Notes what the voter at `index` of another version of `VOTE` answered, or `None` once they talk.
+    fn note_other_version(&self, index: usize, text: Option<String>) {
+        if let Some(slot) = self
+            .other_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(index)
+        {
+            *slot = text;
+        }
+    }
+
     /// Publishes how long this primary holds its lease, for writes.
     fn publish_lease(&self, node: &Node, now: Millis) {
         let left = if node.is_primary() {
@@ -660,13 +686,17 @@ impl Voting {
     /// Returns the refusal for the other voter.
     pub fn admit(&self, lowest: u32, highest: u32, place: usize) -> Result<usize, Refusal> {
         if !(lowest..=highest).contains(&VERSION) {
-            return Err(Refusal::new(
-                "REPLICATION_VERSION",
-                format!(
-                    "the other voter speaks versions {lowest} to {highest} of VOTE, and this one only {VERSION}. \
-                     Upgrade the older one"
-                ),
-            ));
+            let text = format!(
+                "the other voter speaks versions {lowest} to {highest} of VOTE, and this one only {VERSION}, so they \
+                 don't vote together. Upgrade the older one"
+            );
+            warn!(place, text, "a voter of another version wants to vote");
+            let noted = format!(
+                "the voter at place {place} speaks versions {lowest} to {highest} of VOTE, and this one only \
+                 {VERSION}, so they don't vote together"
+            );
+            self.note_other_version(place.wrapping_sub(1), Some(noted));
+            return Err(Refusal::new("REPLICATION_VERSION", text));
         }
         if self.is_off() {
             return Err(Refusal::new(
@@ -686,6 +716,7 @@ impl Voting {
                 ),
             ));
         }
+        self.note_other_version(index, None);
         Ok(index)
     }
 }
@@ -806,17 +837,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     if voting.is_off() {
         return;
     }
-    let mut outboxes = Vec::with_capacity(plan.voters.len());
-    let mut links = JoinSet::new();
-    for (index, options) in plan.links.iter().enumerate() {
-        let Some(options) = options.clone() else {
-            outboxes.push(None);
-            continue;
-        };
-        let (sender, receiver) = mpsc::channel(OUTBOX);
-        outboxes.push(Some(sender));
-        links.spawn(link(options, plan.me, receiver, Arc::clone(&hub), index));
-    }
+    let (outboxes, mut links) = start_links(&hub, plan);
     let now = || voting.now();
     let mut node = start_node(&hub, plan, &state, now());
     info!(
@@ -857,8 +878,15 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 info!("this primary hands over, so it gives up its lease");
                 node.release(now())
             }
+            () = voting.resume.notified() => {
+                info!("nobody finished the handover, so this server is the primary again once the replica can't win");
+                node.resume();
+                Vec::new()
+            }
             Some(received) = inbox.recv() => {
                 heard[received.from] = Some(Instant::now());
+                // It speaks this version, whatever it answered before.
+                voting.note_other_version(received.from, None);
                 node.receive(received.from, &received.envelope, received.message, now())
             }
             _ = shutdown.changed() => break,
@@ -884,6 +912,25 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     // Ends the connections to the others.
     drop(outboxes);
     links.shutdown().await;
+}
+
+/// Where to put the messages for each voter, but this one.
+type Outboxes = Vec<Option<mpsc::Sender<Vec<u8>>>>;
+
+/// Opens a connection to each of the other voters, and returns where to put what is for each.
+fn start_links(hub: &Arc<Hub>, plan: &Plan) -> (Outboxes, JoinSet<()>) {
+    let mut outboxes = Vec::with_capacity(plan.voters.len());
+    let mut links = JoinSet::new();
+    for (index, options) in plan.links.iter().enumerate() {
+        let Some(options) = options.clone() else {
+            outboxes.push(None);
+            continue;
+        };
+        let (sender, receiver) = mpsc::channel(OUTBOX);
+        outboxes.push(Some(sender));
+        links.spawn(link(options, plan.me, receiver, Arc::clone(hub), index));
+    }
+    (outboxes, links)
 }
 
 /// Lets time pass for the voter. A server whose disk has kept writes waiting for `failover_stall_ms` doesn't stand, and
@@ -1088,6 +1135,19 @@ async fn carry_out(
                     follow_elected(hub, plan, chosen, term, task.following).await;
                 }
             }
+            Output::Resume { term } => {
+                info!(
+                    term,
+                    "nobody took over, so this server asks for a lease again, and accepts writes with one"
+                );
+                if voting.promotes() {
+                    let hub = Arc::clone(hub);
+                    let ended = tokio::task::spawn_blocking(move || hub.end_handover()).await;
+                    if let Err(error) = ended.map_err(anyhow::Error::from).and_then(|ended| ended) {
+                        warn!(error = format!("{error:#}"), "can't accept writes again");
+                    }
+                }
+            }
             Output::Decided {
                 candidate,
                 pre,
@@ -1181,6 +1241,18 @@ fn note(
     {
         return;
     }
+    let other_version = voting
+        .other_version
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flatten()
+        .next()
+        .cloned();
+    if let Some(text) = other_version {
+        report.failing = Some(text);
+        return;
+    }
     if let Some(waited) = stalled {
         report.failing = Some(format!(
             "the disk has kept writes waiting for {} ms, so this server doesn't take writes or stand for primary",
@@ -1220,12 +1292,27 @@ async fn link(
             }
         };
         let ended = match connected {
-            Ok(switched) if switched.answer.starts_with("OK 1 ") => {
+            Ok(switched) if switched.answer.starts_with(&format!("OK {VERSION} ")) => {
                 pause = FIRST_PAUSE;
                 last_failure.clear();
+                if let Some(voting) = hub.voting.as_ref() {
+                    voting.note_other_version(to, None);
+                }
                 send_all(switched, &mut outbox).await
             }
-            Ok(switched) => Err(anyhow::anyhow!("it refused: {}", switched.answer)),
+            Ok(switched) => {
+                // A voter of another version doesn't vote with this one, which says so in `REPLICA` too.
+                if switched.answer.contains("REPLICATION_VERSION")
+                    && let Some(voting) = hub.voting.as_ref()
+                {
+                    let address = &voting.plan.voters[to];
+                    voting.note_other_version(to, Some(format!(
+                        "the voter {address} speaks another version of VOTE, so they don't vote together: {}",
+                        switched.answer
+                    )));
+                }
+                Err(anyhow::anyhow!("it refused: {}", switched.answer))
+            }
             Err(error) => Err(anyhow::Error::new(error)),
         };
         match ended {

@@ -31,7 +31,8 @@ struct Slot {
     node: Option<Node>,
     setup: Setup,
     stored: Votes,
-    /// What `REPLICATION` says: whether it was the primary.
+    /// What `REPLICATION` says: whether it was the primary. A primary that gave up its lease to hand over isn't, until
+    /// it goes on.
     was_primary: bool,
     history: History,
     may_stand: bool,
@@ -181,7 +182,9 @@ impl Sim {
         slot.restarts += 1;
     }
 
-    fn faults(&mut self, mistake: Option<Mistake>) {
+    /// Brings faults at random, and returns the voter that gives up its lease for a handover that nobody finishes, if
+    /// any.
+    fn faults(&mut self, mistake: Option<Mistake>) -> Option<usize> {
         let voters = self.slots.len();
         let random = &mut self.random;
         if self.now >= self.groups_until && random.chance(2_000) {
@@ -209,6 +212,10 @@ impl Sim {
             let voter = usize::try_from(random.below(voters as u64)).unwrap();
             self.slots[voter].paused_until = self.now + 100 + random.below(9_000);
         }
+        // A planned promotion that nobody finishes: the primary gives up its lease, and goes on once it may.
+        let releases = random
+            .chance(300)
+            .then(|| usize::try_from(random.below(voters as u64)).unwrap());
         // A disk that hangs, and answers again.
         if random.chance(600) {
             let voter = usize::try_from(random.below(voters as u64)).unwrap();
@@ -219,6 +226,7 @@ impl Sim {
                 self.start(voter, mistake);
             }
         }
+        releases
     }
 
     fn calm(&mut self, mistake: Option<Mistake>) {
@@ -287,6 +295,35 @@ impl Sim {
         self.carry_out(to, out)
     }
 
+    /// Makes the primary `voter` give up its lease for a handover, and returns what it sends. Like the server, which
+    /// is then `handing_over`, it doesn't count as the primary on restart, and doesn't stand by itself.
+    fn release(&mut self, voter: usize, resume: bool) -> Vec<Output> {
+        let clock = self.slots[voter].clock(self.now);
+        let slot = &mut self.slots[voter];
+        slot.was_primary = false;
+        slot.may_stand = false;
+        let node = slot.node.as_mut().unwrap();
+        let out = node.release(clock);
+        if resume {
+            node.resume();
+        }
+        node.set_history(slot.history, false);
+        out
+    }
+
+    /// Makes `voter` give up its lease, if it is the primary, and go on once nobody took over.
+    fn release_and_resume(&mut self, voter: usize) -> Result<(), String> {
+        let primary = self.slots[voter]
+            .node
+            .as_ref()
+            .is_some_and(Node::is_primary);
+        if !self.slots[voter].running(self.now) || !primary {
+            return Ok(());
+        }
+        let out = self.release(voter, true);
+        self.carry_out(voter, out)
+    }
+
     fn carry_out(&mut self, voter: usize, out: Vec<Output>) -> Result<(), String> {
         for output in out {
             match output {
@@ -337,6 +374,11 @@ impl Sim {
                     slot.history.term = term;
                 }
                 Output::StepDown { .. } => self.slots[voter].was_primary = false,
+                Output::Resume { .. } => {
+                    let slot = &mut self.slots[voter];
+                    slot.was_primary = true;
+                    slot.may_stand = !slot.setup.witness;
+                }
                 Output::Follow { .. } | Output::Decided { .. } => {}
             }
         }
@@ -398,7 +440,9 @@ fn run(seed: u64, chaos: Chaos) -> Result<Sim, String> {
     let mut sim = Sim::new(seed, chaos);
     let fail = |error: String| format!("seed {seed}: {error}");
     while sim.now < chaos.faulty_seconds * 1000 {
-        sim.faults(chaos.mistake);
+        if let Some(voter) = sim.faults(chaos.mistake) {
+            sim.release_and_resume(voter).map_err(fail)?;
+        }
         sim.step().map_err(fail)?;
         sim.now += STEP;
     }
@@ -592,17 +636,10 @@ fn a_released_lease_lets_a_replica_take_over_at_once() {
         sim.step().unwrap();
         sim.now += STEP;
     }
+    let out = sim.release(0, false);
     let clock = sim.slots[0].clock(sim.now);
-    let out = sim.slots[0].node.as_mut().unwrap().release(clock);
     assert!(!sim.slots[0].node.as_ref().unwrap().holds_lease(clock));
     sim.carry_out(0, out).unwrap();
-    sim.slots[0].may_stand = false;
-    let history = sim.slots[0].history;
-    sim.slots[0]
-        .node
-        .as_mut()
-        .unwrap()
-        .set_history(history, false);
     let released = sim.now;
     while sim.holder().is_none() {
         sim.step().unwrap();
@@ -637,13 +674,8 @@ fn a_replica_asked_to_stand_wins_once_the_lease_is_released() {
             .as_mut()
             .unwrap()
             .set_history(history, true);
-        let clock = sim.slots[0].clock(sim.now);
-        let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+        let out = sim.release(0, false);
         sim.carry_out(0, out).unwrap();
-        sim.slots[0].may_stand = false;
-        let history = sim.slots[0].history;
-        let node = sim.slots[0].node.as_mut().unwrap();
-        node.set_history(history, false);
         let clock = sim.slots[1].clock(sim.now);
         let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
         sim.carry_out(1, out).unwrap();
@@ -674,6 +706,9 @@ fn forced_promotion(seed: u64, mistake: Option<Mistake>) -> Result<bool, String>
         sim.step()?;
         sim.now += STEP;
     }
+    // From now on the old primary still reaches the replica, but hears nothing back: what the replica confirmed keeps
+    // its lease for a while, and a vote of the replica for itself must wait for that.
+    sim.blocked.push((1, 0));
     let clock = sim.slots[1].clock(sim.now);
     let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, true);
     sim.carry_out(1, out)?;
@@ -742,16 +777,8 @@ fn hand_over(seed: u64, release_once_the_replica_has_all: bool) -> (Position, Po
             assert!(sim.now < 5_000, "seed {seed}: the replica didn't catch up");
         }
     }
-    let clock = sim.slots[0].clock(sim.now);
-    let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+    let out = sim.release(0, false);
     sim.carry_out(0, out).unwrap();
-    sim.slots[0].may_stand = false;
-    let history = sim.slots[0].history;
-    sim.slots[0]
-        .node
-        .as_mut()
-        .unwrap()
-        .set_history(history, false);
     if release_once_the_replica_has_all {
         // The replica asks once it stored the last change.
         let clock = sim.slots[1].clock(sim.now);
@@ -790,6 +817,130 @@ fn a_handover_releases_the_lease_only_once_the_replica_has_the_last_change() {
     );
 }
 
+/// A planned promotion where the replica dies once the primary gave up its lease: the primary goes on by itself, once
+/// the replica could have been elected, and nobody acts.
+#[test]
+fn a_primary_goes_on_when_nobody_takes_over_after_its_release() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let out = sim.release(0, true);
+        sim.carry_out(0, out).unwrap();
+        sim.slots[1].node = None;
+        sim.slots[1].down_until = u64::MAX;
+        let released = sim.now;
+        let term = sim.slots[0].node.as_ref().unwrap().votes().term;
+        // Not while the replica could still have been elected.
+        while sim.now - released < 9_000 {
+            assert_eq!(sim.holder(), None, "seed {seed}");
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now - released < 13_000,
+                "seed {seed}: the primary didn't go on"
+            );
+        }
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        // In the same term: it went on, and wasn't elected again.
+        assert_eq!(
+            sim.slots[0].node.as_ref().unwrap().votes().term,
+            term,
+            "seed {seed}"
+        );
+    }
+}
+
+/// The primary gives up its lease, nobody takes over, and it goes on with newer rounds, which the witness answers. Its
+/// `RELEASE` reaches the witness only then, twice. The witness ignores it, so the replica that is asked to stand can't
+/// win while the primary's lease rests on the witness. Returns what the checker found, and whether the replica won.
+fn late_release(seed: u64, mistake: Option<Mistake>) -> Result<bool, String> {
+    let mut sim = Sim::new(seed, THREE);
+    while sim.now < 3_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    sim.slots[2].node.as_mut().unwrap().mistake = mistake;
+    // The replica stands only when asked.
+    sim.slots[1].may_stand = false;
+    let history = sim.slots[1].history;
+    sim.slots[1]
+        .node
+        .as_mut()
+        .unwrap()
+        .set_history(history, false);
+    let out = sim.release(0, true);
+    let (late, out): (Vec<_>, Vec<_>) = out.into_iter().partition(|output| {
+        matches!(
+            output,
+            Output::Send {
+                to: 2,
+                message: VoterMessage::Release { .. },
+                ..
+            }
+        )
+    });
+    sim.carry_out(0, out)?;
+    let released = sim.now;
+    while sim.now - released < 500 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    // From now on, the primary's lease rests on the witness alone.
+    sim.blocked = vec![(0, 1), (1, 0)];
+    while sim.holder() != Some(0) {
+        sim.step()?;
+        sim.now += STEP;
+        if sim.now - released > 15_000 {
+            return Err("the primary didn't go on".to_owned());
+        }
+    }
+    for output in late.iter().chain(&late) {
+        if let Output::Send {
+            to,
+            envelope,
+            message,
+        } = output
+        {
+            sim.sent += 1;
+            let delivery = Delivery {
+                from: 0,
+                to: *to,
+                envelope: *envelope,
+                message: message.clone(),
+            };
+            sim.queue.insert((sim.now + 1, sim.sent), delivery);
+        }
+    }
+    let clock = sim.slots[1].clock(sim.now);
+    let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, true);
+    sim.carry_out(1, out)?;
+    let elections = sim.elections_won;
+    let end = sim.now + 10_000;
+    while sim.now < end {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    Ok(sim.elections_won > elections)
+}
+
+#[test]
+fn a_release_that_arrives_after_the_primary_went_on_is_ignored() {
+    for seed in 0..20 {
+        assert_eq!(late_release(seed, None), Ok(false), "seed {seed}");
+    }
+    let found =
+        (0..20).find_map(|seed| late_release(seed, Some(Mistake::ReleaseWithoutRound)).err());
+    let error = found.expect("the simulation didn't find a late RELEASE that was followed");
+    assert!(error.contains("hold a lease"), "{error}");
+}
+
 #[test]
 fn voters_of_another_setup_are_refused() {
     let mut sim = Sim::new(1, THREE);
@@ -800,7 +951,7 @@ fn voters_of_another_setup_are_refused() {
         term: 99,
         sender: ServerId::from_bytes([9; 16]),
     };
-    let out = node.receive(0, &envelope, VoterMessage::Release, 0);
+    let out = node.receive(0, &envelope, VoterMessage::Release { round: 0 }, 0);
     assert!(matches!(
         out.as_slice(),
         [Output::Send {
@@ -822,8 +973,14 @@ fn voters_of_another_setup_are_refused() {
         stream: StreamId::from_bytes([7; 16]),
         ..envelope
     };
-    assert!(node.receive(1, &own, VoterMessage::Release, 0).is_empty());
-    assert!(node.receive(3, &own, VoterMessage::Release, 0).is_empty());
+    assert!(
+        node.receive(1, &own, VoterMessage::Release { round: 0 }, 0)
+            .is_empty()
+    );
+    assert!(
+        node.receive(3, &own, VoterMessage::Release { round: 0 }, 0)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -958,9 +1115,9 @@ fn a_new_witness_learns_the_stream_from_the_first_voter_with_the_same_list() {
         voters: VotersChecksum([1; 32]),
         ..envelope
     };
-    node.receive(0, &other, VoterMessage::Release, 0);
+    node.receive(0, &other, VoterMessage::Release { round: 0 }, 0);
     assert!(node.stream().is_none());
-    let out = node.receive(0, &envelope, VoterMessage::Release, 0);
+    let out = node.receive(0, &envelope, VoterMessage::Release { round: 0 }, 0);
     assert_eq!(node.stream(), stream);
     assert!(matches!(out.first(), Some(Output::Store(votes)) if votes.stream == stream));
     // Then it holds on to it.
@@ -968,6 +1125,6 @@ fn a_new_witness_learns_the_stream_from_the_first_voter_with_the_same_list() {
         stream: StreamId::from_bytes([8; 16]),
         ..envelope
     };
-    node.receive(0, &another, VoterMessage::Release, 0);
+    node.receive(0, &another, VoterMessage::Release { round: 0 }, 0);
     assert_eq!(node.stream(), stream);
 }
