@@ -158,6 +158,32 @@ jobs:
           python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus"
           --nova target/release/nova-server --databases 60 --queries 2000
 
+  # Automatic failover with real processes while the network between the servers fails: links are cut, lost in one
+  # direction, lossy, or change at random, and clients write throughout. Namespaces and iptables need root, so this
+  # runs only here. The output has a number to repeat the random links with.
+  partition:
+    name: Failover with a failing network (${{ matrix.voters }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        voters: [witness, three-replicas]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo build --release --locked -p nova-server
+      - run: >
+          sudo python3 scripts/partition.py target/release/nova-server --work "$RUNNER_TEMP/partition"
+          ${{ matrix.voters == 'three-replicas' && '--no-witness' || '' }}
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: partition-${{ matrix.voters }}
+          path: ${{ runner.temp }}/partition/*/nova.log
+          if-no-files-found: ignore
+
   advisories:
     name: New dependency advisories
     runs-on: ubuntu-latest
