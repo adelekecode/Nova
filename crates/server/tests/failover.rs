@@ -277,6 +277,18 @@ fn confirmed_writes_survive_when_the_primary_is_killed() {
         "{} writes confirmed by the old primary, {only_old} of them only in its log",
         old.len()
     );
+    // A replica gets only what the primary synchronized, so this is about one synchronization at most.
+    if let Some(oldest) = old
+        .iter()
+        .filter(|write| !on_new.contains(&write.timestamp))
+        .map(|write| write.answered)
+        .min()
+    {
+        eprintln!(
+            "the oldest of them was confirmed {:?} before the kill",
+            killed.saturating_duration_since(oldest)
+        );
+    }
 }
 
 #[test]
