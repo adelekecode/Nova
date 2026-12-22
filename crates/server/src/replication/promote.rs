@@ -372,6 +372,13 @@ impl Hub {
     ///
     /// Fails when the state of replication or the log can't be stored.
     pub fn become_primary(&self, elected: Option<(u64, TermId)>) -> anyhow::Result<Term> {
+        #[cfg(test)]
+        if self
+            .promotion_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("a test makes the promotion fail");
+        }
         let mut state = self.lock_state();
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();

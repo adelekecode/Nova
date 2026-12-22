@@ -621,15 +621,23 @@ async fn store_all(
     confirmed: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
     while let Some(mut payloads) = changes.recv().await {
-        #[cfg(test)]
-        while hub.store_paused.load(Ordering::Relaxed) {
-            sleep(Duration::from_millis(10)).await;
-        }
         while let Ok(more) = changes.try_recv() {
             payloads.extend(more);
         }
-        let engine = Arc::clone(&hub.engine);
-        let stored = tokio::task::spawn_blocking(move || engine.apply_changes(&payloads)).await?;
+        let storing = Arc::clone(&hub);
+        let stored = tokio::task::spawn_blocking(move || {
+            // Tests make the disk slow here, where an aborted task can't stop it.
+            #[cfg(test)]
+            while storing.store_paused.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(test)]
+            std::thread::sleep(Duration::from_millis(
+                storing.store_delay_ms.load(Ordering::Relaxed),
+            ));
+            storing.engine.apply_changes(&payloads)
+        })
+        .await?;
         let position = stored.context("can't store what the primary sent")?;
         confirmed.store(position, Ordering::Relaxed);
         if outgoing
