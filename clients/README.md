@@ -22,6 +22,29 @@ There are also packages of our own. They write points in batches, keep them whil
 
 Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol.
 
+## Replicas
+
+Nova's replication and automatic failover are still being worked on, so don't rely on them yet. When they are in use, a
+server refuses writes in three ways:
+
+| Code | Means | Stored? |
+| --- | --- | --- |
+| `READ_ONLY` (`READONLY` in the Redis protocol) | This server is a replica, or hands over to one | No |
+| `REPLACED` | Another server took over from this one | No |
+| `NO_MAJORITY` | This primary can't reach a majority of the voters, so it can't be sure that it still is the primary | **Maybe** |
+
+Each client takes one address, so give it one that always leads to the primary, such as a load balancer that asks the
+servers' [`/ready?role=primary`](../docs/OPERATIONS.md#monitoring). Choosing another primary takes about 5 seconds.
+
+- Our packages and `nova-client` keep the points of a write after these answers, and write them again on a new
+  connection. After `NO_MAJORITY`, their error says that the points may have been stored. `nova-client` repeats such
+  a write only with `repeat_writes(true)`.
+- Of the Redis clients, go-redis repeats a command after `READONLY` and closes that connection. redis-py, node-redis, and
+  Jedis report the error, and keep the connection, unless they use Redis Sentinel, which Nova doesn't have.
+
+A write that is sent again can replace a newer value that another program wrote for the same series and time in
+between. That can't happen if every series has one source, as with most measurements.
+
 ## How this is tested
 
 [`checks.txt`](checks.txt) lists what has to work. Each language has one program that checks all of it, with
