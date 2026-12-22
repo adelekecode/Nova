@@ -37,7 +37,7 @@ export function FourDatabases() {
   const most = Math.max(...WRITES.before.map((bar) => bar.points_per_second.median));
   const shown = PROMISES[promise];
   return (
-    <section id="four-databases" aria-labelledby="four-databases-title" className="relative border-t border-line">
+    <section id="four-databases" aria-labelledby="four-databases-title" className="relative border-t border-line bg-ground">
       <div className="mx-auto max-w-[1200px] px-5 py-20 sm:px-8 lg:px-12 lg:py-32">
         <div className="grid items-end gap-x-16 gap-y-5 lg:grid-cols-2">
           <div>

@@ -1,0 +1,101 @@
+# Nova with Grafana, and a Prometheus that brings in Nova's own metrics. From this directory, make the passwords first,
+# which Compose reads from the file .env:
+#   echo "NOVA_PASSWORD=$(openssl rand -hex 32)" > .env
+#   echo "NOVA_GRAFANA_PASSWORD=$(openssl rand -hex 32)" >> .env
+#   echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)" >> .env
+#   docker compose up --detach
+# Then open http://127.0.0.1:3000 and sign in as admin with GRAFANA_ADMIN_PASSWORD. README.md says what is there.
+name: nova-grafana
+
+services:
+  # Writes the users file of Nova: a user `grafana` that may only read, with the hash of NOVA_GRAFANA_PASSWORD.
+  # The file holds no password. It uses the shell of the Prometheus image, so that no other image is needed.
+  users:
+    image: prom/prometheus:v3.17.0
+    user: "0"
+    environment:
+      NOVA_GRAFANA_PASSWORD: ${NOVA_GRAFANA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        hash=$$(printf %s "$$NOVA_GRAFANA_PASSWORD" | sha256sum | cut -d " " -f 1) &&
+        printf '[users.grafana]\nrights = ["read"]\npassword_sha256 = ["%s"]\n' "$$hash" > /users/nova-users.toml &&
+        chmod 644 /users/nova-users.toml
+    volumes:
+      - users:/users
+
+  nova:
+    depends_on:
+      users:
+        condition: service_completed_successfully
+    build:
+      context: ../..
+      args:
+        # Shown by `INFO`. Set it with: export NOVA_COMMIT="$(git rev-parse HEAD)"
+        NOVA_COMMIT: ${NOVA_COMMIT:-}
+    environment:
+      # The user `default` may do everything. Prometheus uses it.
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+      NOVA_USERS_FILE: /users/nova-users.toml
+      # PromQL for Grafana, and writes from Prometheus.
+      NOVA_HTTP_LISTEN: 0.0.0.0:7424
+      # /metrics, which Prometheus reads.
+      NOVA_STATUS_LISTEN: 0.0.0.0:7423
+    ports:
+      # Connections aren't encrypted. Without 127.0.0.1, others on the network could read the password and the data,
+      # and Docker opens the port even if a firewall such as ufw blocks it.
+      - "127.0.0.1:7422:7422"
+      - "127.0.0.1:7424:7424"
+    volumes:
+      - data:/data
+      - users:/users:ro
+    restart: unless-stopped
+    # On SIGTERM, Nova gives clients up to five seconds and then writes everything to disk.
+    stop_grace_period: 30s
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    depends_on:
+      nova:
+        condition: service_healthy
+    environment:
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+    # Prometheus reads passwords only from files, so the password goes into one that only its own user can read.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        umask 077 && printf %s "$$NOVA_PASSWORD" > /prometheus/nova-password &&
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+        --storage.tsdb.retention.time=2h
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    depends_on:
+      nova:
+        condition: service_healthy
+    environment:
+      # Read by provisioning/datasources/nova.yaml: Grafana signs in to Nova as `grafana`, who may only read.
+      NOVA_GRAFANA_PASSWORD: ${NOVA_GRAFANA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+      # Nobody sees anything without signing in.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/nova-server.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    ports:
+      # Grafana's connection isn't encrypted either. Put a proxy with TLS in front of it before others may reach it.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  data:
+  grafana:
+  users:

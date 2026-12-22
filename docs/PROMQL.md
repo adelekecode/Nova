@@ -26,6 +26,8 @@ A name that Prometheus doesn't know either is an `unknown function`, so it is pr
 Start the server with an [address for HTTP](HTTP.md). In Grafana, add a data source of the type *Prometheus* with the address
 `http://127.0.0.1:7424/prometheus`. If the server has a password, enter it under *Basic auth* with the user `default`.
 *Scrape interval* should say how often your programs write, because Grafana computes `$__rate_interval` from it.
+[deploy/grafana](../deploy/grafana/README.md) has two ready dashboards, and a setup with Docker that shows them with
+data.
 
 Other programs can send what they would send to Prometheus:
 

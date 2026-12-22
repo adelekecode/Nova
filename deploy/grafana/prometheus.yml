@@ -1,0 +1,21 @@
+# Reads Nova's own metrics, and those of Prometheus itself, and sends all of them to Nova. Prometheus keeps them for two
+# hours only: Grafana reads them from Nova.
+global:
+  scrape_interval: 10s
+
+scrape_configs:
+  - job_name: nova
+    static_configs:
+      - targets: ["nova:7423"]
+    basic_auth:
+      username: default
+      password_file: /prometheus/nova-password
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+remote_write:
+  - url: http://nova:7424/prometheus/api/v1/write
+    basic_auth:
+      username: default
+      password_file: /prometheus/nova-password

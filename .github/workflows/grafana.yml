@@ -1,0 +1,51 @@
+# Starts Nova with Grafana and Prometheus from deploy/grafana, and checks that every panel of its dashboards shows data.
+name: Grafana
+
+on:
+  pull_request:
+    paths:
+      - deploy/grafana/**
+      - scripts/grafana_check.py
+      - .github/workflows/grafana.yml
+      - Dockerfile
+      - crates/promql/**
+      - crates/prometheus/**
+      - crates/prometheus-api/**
+      - crates/server/src/http/**
+      - crates/server/src/monitor.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dashboards:
+    name: Dashboards show data
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: deploy/grafana
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make passwords
+        run: |
+          {
+            echo "NOVA_PASSWORD=$(openssl rand -hex 32)"
+            echo "NOVA_GRAFANA_PASSWORD=$(openssl rand -hex 32)"
+            echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)"
+          } > .env
+      - name: Build and start
+        env:
+          NOVA_COMMIT: ${{ github.sha }}
+        run: docker compose up --build --detach
+      - name: Check every panel
+        run: |
+          set -a; . ./.env; set +a
+          python3 ../../scripts/grafana_check.py
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - name: Stop
+        if: always()
+        run: docker compose down --volumes
