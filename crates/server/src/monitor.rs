@@ -33,8 +33,9 @@ pub struct Monitor {
     phase: Mutex<Phase>,
     /// What the server serves now. A replica serves another engine once it put a copy in place.
     serving: Mutex<Option<Arc<Serving>>>,
-    /// Set when the task that stores writes has ended.
-    writer_stopped: AtomicBool,
+    /// Whether the task that stores writes has ended. Each start of serving has its own, so that the end of an earlier
+    /// one, as when a replica starts again with a copy, doesn't count.
+    writer: Mutex<WriterEnd>,
     /// Why changed files with passwords or certificates can't be used.
     reload_failure: Mutex<Option<String>>,
     /// What the server listens on. Nothing until it does.
@@ -42,6 +43,20 @@ pub struct Monitor {
     pub(crate) metrics: ServerMetrics,
     /// How short memory is.
     pub(crate) pressure: Pressure,
+}
+
+/// Set once the task that stores writes has ended, also when a panic ended it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriterEnd(Arc<AtomicBool>);
+
+impl WriterEnd {
+    pub(crate) fn report(&self) {
+        self.0.store(true, Relaxed);
+    }
+
+    fn has_happened(&self) -> bool {
+        self.0.load(Relaxed)
+    }
 }
 
 /// Which addresses there are, and whether connections to them are encrypted.
@@ -114,7 +129,7 @@ impl Default for Monitor {
             started_at: SystemTime::now(),
             phase: Mutex::new(Phase::Starting),
             serving: Mutex::default(),
-            writer_stopped: AtomicBool::new(false),
+            writer: Mutex::default(),
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
@@ -160,6 +175,12 @@ impl Monitor {
         *self.lock_phase() = Phase::Stopping;
     }
 
+    /// Says that the server will start serving again, as a replica does once it received a copy.
+    pub(crate) fn start_again(&self) {
+        *self.lock_serving() = None;
+        *self.lock_phase() = Phase::Starting;
+    }
+
     /// Says why changed files with passwords or certificates can't be used, or that they are.
     pub(crate) fn report_reload(&self, failure: Option<String>) {
         *self.lock_reload() = failure;
@@ -175,8 +196,21 @@ impl Monitor {
         failure.unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns what a new task that stores writes reports its end to. From now on, only its end counts.
+    pub(crate) fn writer_starts(&self) -> WriterEnd {
+        let end = WriterEnd::default();
+        *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = end.clone();
+        end
+    }
+
+    fn writer_has_ended(&self) -> bool {
+        let end = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        end.has_happened()
+    }
+
+    #[cfg(test)]
     pub(crate) fn report_writer_stopped(&self) {
-        self.writer_stopped.store(true, Relaxed);
+        self.writer.lock().unwrap().report();
     }
 
     fn lock_phase(&self) -> MutexGuard<'_, Phase> {
@@ -197,7 +231,7 @@ impl Monitor {
         if *self.lock_phase() != Phase::Running {
             return None;
         }
-        if self.writer_stopped.load(Relaxed) {
+        if self.writer_has_ended() {
             return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
@@ -1226,6 +1260,31 @@ mod tests {
         assert!(monitor.health().is_ok());
         drop(queue);
         task.await.unwrap();
+        assert_eq!(monitor.health(), Err(WRITER_STOPPED));
+    }
+
+    /// A replica that received a copy serves again in the same process, with another write task.
+    #[tokio::test]
+    async fn only_the_write_task_of_the_current_round_counts() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Arc::new(Monitor::default());
+        let (first, first_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        monitor.stop();
+        monitor.start_again();
+        assert_eq!(
+            (monitor.health(), monitor.readiness()),
+            (Ok(()), Err("starting"))
+        );
+        let (second, second_task) = WriteQueue::start(Arc::clone(&engine), Arc::clone(&monitor));
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        // The first may even end after the second began.
+        drop(first);
+        first_task.await.unwrap();
+        assert_eq!((monitor.health(), monitor.readiness()), (Ok(()), Ok(())));
+        drop(second);
+        second_task.await.unwrap();
         assert_eq!(monitor.health(), Err(WRITER_STOPPED));
     }
 

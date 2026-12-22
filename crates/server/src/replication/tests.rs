@@ -54,6 +54,33 @@ impl Server {
         settings: &ReplicationSettings,
         options: EngineOptions,
     ) -> Self {
+        let monitor = Arc::new(Monitor::default());
+        Self::start_watched(listener, directory, settings, options, monitor)
+    }
+
+    /// Starts a server again in the same process, as a replica does once it received a copy: the monitor stays.
+    async fn start_again(
+        directory: &Path,
+        settings: &ReplicationSettings,
+        monitor: Arc<Monitor>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_watched(
+            listener,
+            directory,
+            settings,
+            EngineOptions::default(),
+            monitor,
+        )
+    }
+
+    fn start_watched(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+        monitor: Arc<Monitor>,
+    ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
             replication: prepared.as_ref().and_then(super::Prepared::engine_options),
@@ -64,7 +91,6 @@ impl Server {
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
-        let monitor = Arc::new(Monitor::default());
         let task = tokio::spawn({
             let engine = Arc::clone(&engine);
             let hub = hub.clone();
@@ -314,12 +340,18 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     let hub = Arc::clone(replica.hub.as_ref().unwrap());
     wait_until("the replica received a copy", || hub.has_copy()).await;
     drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
     replica.stop().await;
     assert!(
         replica_directory
             .path()
             .join(super::copy::INCOMING_NAME)
             .exists()
+    );
+    // While the copy goes in place, the server is starting, and nothing is wrong with it.
+    assert_eq!(
+        (monitor.health(), monitor.readiness()),
+        (Ok(()), Err("starting"))
     );
     // What a voter stored, and changes that only an old primary had, outlive the data.
     let kept = ["VOTES", "FAILOVER_OFF", "replaced/1-x.changes"];
@@ -328,8 +360,14 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
         std::fs::write(replica_directory.path().join(name), name).unwrap();
     }
 
-    // At its next start, the copy takes the place of its data, and it follows from where the copy ends.
-    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    // At its next start, the copy takes the place of its data, and it follows from where the copy ends. The process
+    // stays the same, and so does what it knows about its health.
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
     assert!(
         !replica_directory
             .path()
@@ -353,6 +391,12 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
         || replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7],
     )
     .await;
+    assert_eq!(replica.monitor.health(), Ok(()));
+    wait_until("the replica is ready", || {
+        replica.monitor.readiness().is_ok()
+    })
+    .await;
+    assert_eq!(replica.monitor.primary_readiness(), Err("not the primary"));
     write(primary.address, "cpu", 8..=9).await;
     wait_until("the replica follows after the copy", || {
         replica.timestamps("cpu").len() == 9
@@ -385,6 +429,54 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     })
     .await;
 
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    let mut options = EngineOptions::default();
+    options.limits.memory.segment_points = 2;
+    let primary = Server::start_with(primary_directory.path(), &settings, options).await;
+    write(primary.address, "cpu", 1..=7).await;
+    wait_until("the first changes are gone from the logs", || {
+        primary.engine.find_change(0).unwrap().is_none()
+    })
+    .await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    // Its points came with the copy. It can hand over only once it is connected to the primary again.
+    let started = Instant::now();
+    while !ask(replica.address, &["REPLICA"]).await[0].contains(" connected=true ") {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for: the replica is connected"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // A load balancer sends writes to the new primary once it says that it is ready to be one.
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    wait_until("the new primary is ready", || {
+        replica.monitor.primary_readiness().is_ok()
+    })
+    .await;
     replica.stop().await;
     primary.stop().await;
 }
