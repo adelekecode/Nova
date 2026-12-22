@@ -291,7 +291,15 @@ impl Shared {
         record: Record<'_>,
     ) -> Result<bool, EngineError> {
         let mut in_log = matches!(record, Record::Logged);
-        let result = self.carry_out_once(log, command, record, &mut in_log);
+        let mut result = self.carry_out_once(log, command, record, &mut in_log);
+        // The primary's log has every change that it sends, so this log needs it as well, or the positions of the two
+        // differ. It can change nothing, as when the copy that the replica started from has it already.
+        if matches!(record, Record::Given(_)) && !in_log && result.is_ok() {
+            match self.log_command(log, command, record) {
+                Ok(logged) => in_log = logged,
+                Err(error) => result = Err(error),
+            }
+        }
         if result.is_err() && in_log {
             log.unfinished = Some(command.clone());
         }

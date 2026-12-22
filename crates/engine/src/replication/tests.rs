@@ -715,6 +715,53 @@ fn a_new_log_replaces_one_that_an_attempt_left() {
     assert_eq!(engine.replication_position(), position);
 }
 
+/// A copy for a replica can have a change already that comes after its position, such as a rule or a rollup that was
+/// removed while the copy was made. Carrying it out again changes nothing, but the replica's log needs it all the same,
+/// or its position and the primary's differ from then on.
+#[test]
+fn a_replica_logs_a_change_that_its_copy_has_already() {
+    let primary_directory = tempdir().unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    let years = Retention::from_millis(10 * 365 * 24 * 60 * 60 * 1000);
+    primary.set_retention(selector("disk"), years).unwrap();
+    let rollup = Rollup {
+        name: Rollup::default_name(&selector("cpu").metric, 60_000),
+        selector: selector("cpu"),
+        width_ms: 60_000,
+        functions: RollupFunctions::ALL,
+        retention: Retention::FOREVER,
+    };
+    let name = rollup.name.clone();
+    primary.set_rollup(rollup).unwrap();
+    let copied = primary.replication_position().unwrap();
+    // The copy is made from here on, and has neither of them anymore.
+    assert!(primary.remove_retention(selector("disk")).unwrap());
+    primary.remove_rollup(&name).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    let position = primary.replication_position().unwrap();
+
+    let directory = tempdir().unwrap();
+    let mut from_copy = options(1 << 30);
+    from_copy.replication.as_mut().unwrap().start = copied;
+    let replica = Engine::open_with_options(directory.path(), from_copy).unwrap();
+    assert_eq!(replica.replication_position(), Some(copied));
+    assert_eq!(
+        replica
+            .apply_changes(&changes_after(&primary, copied))
+            .unwrap(),
+        position
+    );
+    assert_eq!(replica.replication_position(), Some(position));
+    assert_eq!(
+        changes_after(&replica, copied),
+        changes_after(&primary, copied)
+    );
+    drop(replica);
+    let replica = Engine::open_with_options(directory.path(), from_copy).unwrap();
+    assert_eq!(replica.replication_position(), Some(position));
+    assert_eq!(timestamps(&replica, "cpu"), [1]);
+}
+
 /// A deletion stays listed while its log is the last one, so that a start knows that it was stored.
 #[test]
 fn a_stored_deletion_is_not_carried_out_again_at_a_start() {
