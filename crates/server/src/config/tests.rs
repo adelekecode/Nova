@@ -552,6 +552,27 @@ fn probable_mistakes_are_reported() {
     );
 }
 
+/// An up-to-date replica is up to a second behind while nothing is written, so a lower limit for `/ready` makes it come
+/// and go. 0 sets no limit.
+#[test]
+fn a_replica_lag_limit_below_a_second_is_reported() {
+    let warnings = |value: &str| {
+        let (_, warnings) = load_all(None, &[("NOVA_MAX_REPLICA_LAG_MS", value)], &[]).unwrap();
+        warnings
+    };
+    assert_eq!(
+        warnings("500"),
+        [
+            "NOVA_MAX_REPLICA_LAG_MS is very low: a replica that is up to date is up to a second behind while nothing \
+             is written, since its primary says where it is once a second, so /ready can answer 503 for part of each \
+             second"
+        ]
+    );
+    for value in ["0", "1000", "5000"] {
+        assert_eq!(warnings(value), [""; 0], "{value}");
+    }
+}
+
 /// Scripts that also start older versions of Nova still set them.
 #[test]
 fn settings_that_no_longer_have_an_effect_are_only_a_warning() {

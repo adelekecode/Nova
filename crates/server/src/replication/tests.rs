@@ -1,6 +1,7 @@
 //! Primaries and replicas in one process, connected over TCP.
 
 use std::{
+    fmt::Write as _,
     net::SocketAddr,
     path::Path,
     sync::Arc,
@@ -1379,4 +1380,159 @@ async fn replica_of_sets_aside_what_only_an_old_primary_had() {
     .await;
     primary.stop().await;
     replica.stop().await;
+}
+
+// What a client sees on a replica: each test backs one statement of docs/COMMANDS.md#what-a-client-sees-on-a-replica.
+
+/// Sends one command over RESP, and returns the first line of the answer.
+async fn ask_redis(address: SocketAddr, words: &[&str]) -> String {
+    let mut request = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(request, "${}\r\n{word}\r\n", word.len());
+    }
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(request.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(reader).lines();
+    lines.next_line().await.unwrap().unwrap()
+}
+
+/// "The primary shows a write at once": each confirmed write is in a read on another connection right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_primary_shows_a_confirmed_write_on_every_connection() {
+    let directory = data_directory();
+    let primary = Server::start(directory.path(), &primary_settings()).await;
+    for timestamp in 1..=50 {
+        assert_eq!(try_write(primary.address, "cpu", timestamp).await, "OK");
+        let answer = ask(primary.address, &["RANGE cpu 0 100"]).await.remove(0);
+        assert!(
+            answer.starts_with(&format!("POINTS {timestamp} ")),
+            "{answer}"
+        );
+    }
+    primary.stop().await;
+}
+
+/// "A replica shows changes in the order in which the primary made them": however far it is, it has all writes up to
+/// some point, and none after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_shows_changes_in_the_order_of_the_primary() {
+    const WRITES: i64 = 300;
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica follows its primary", || {
+        hub.report()
+            .primary
+            .is_some_and(|primary| primary.connected)
+    })
+    .await;
+    drop(hub);
+
+    let address = primary.address;
+    let writer = tokio::spawn(async move { write(address, "cpu", 1..=WRITES).await });
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let timestamps = replica.timestamps("cpu");
+        let expected: Vec<i64> = (1..).take(timestamps.len()).collect();
+        assert_eq!(timestamps, expected, "a gap after {seen:?}");
+        seen = timestamps;
+        if seen.len() == usize::try_from(WRITES).unwrap() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for all writes"
+        );
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// "A replica without its primary still answers reads, from what it has": it lacks writes that the primary confirmed
+/// while it was away, says that it isn't connected, and isn't ready with `max_replica_lag_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_without_its_primary_answers_from_what_it_has() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let settings = ReplicationSettings {
+        max_lag_ms: 3_000,
+        ..replica_settings(&primary)
+    };
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    wait_until("the replica has the first points", || {
+        replica.timestamps("cpu").len() == 5
+    })
+    .await;
+    replica.stop().await;
+    write(primary.address, "cpu", 6..=8).await;
+    primary.stop().await;
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let answers = ask(replica.address, &["RANGE cpu 0 100", "REPLICA"]).await;
+    assert!(answers[0].starts_with("POINTS 5 "), "{}", answers[0]);
+    assert!(answers[1].contains(" connected=false"), "{}", answers[1]);
+    assert!(replica.monitor.readiness().is_err());
+    replica.stop().await;
+}
+
+/// "While nothing is written, an up-to-date replica is 0 to 1 second behind. The primary shows 0 for it."
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_up_to_date_replica_is_at_most_a_second_behind_while_nothing_is_written() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let (replica_hub, primary_hub) = (
+        Arc::clone(replica.hub.as_ref().unwrap()),
+        Arc::clone(primary.hub.as_ref().unwrap()),
+    );
+    wait_until("both sides know that the replica is up to date", || {
+        let caught_up = replica_hub.report().primary.unwrap().behind_changes == Some(0);
+        let replicas = primary_hub.report().replicas;
+        caught_up && replicas.len() == 1 && replicas[0].behind_changes == 0
+    })
+    .await;
+    // Over several messages of the primary, with a margin for a slow machine.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3_500) {
+        let behind = replica_hub.report().primary.unwrap().behind_ms.unwrap();
+        assert!(behind <= 1_800, "the replica says {behind} ms");
+        assert_eq!(primary_hub.report().replicas[0].behind_ms, 0);
+        sleep(Duration::from_millis(50)).await;
+    }
+    drop((replica_hub, primary_hub));
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Over Redis: a replica refuses writes with `READONLY` and names its primary, and "Nova has nothing like Redis's `WAIT`
+/// yet".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_redis_a_replica_refuses_writes_and_there_is_no_wait() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let answer = ask_redis(replica.address, &["TS.ADD", "cpu", "1", "1.5"]).await;
+    let expected = format!(
+        "-READONLY this server is a replica; write to {}",
+        primary.address
+    );
+    assert_eq!(answer, expected);
+    for words in [
+        &["WAIT", "1", "0"][..],
+        &["ROLE"][..],
+        &["REPLICAOF", "a", "1"][..],
+    ] {
+        let answer = ask_redis(primary.address, words).await;
+        let expected = format!("-ERR unknown command '{}'", words[0]);
+        assert!(answer.starts_with(&expected), "{answer}");
+    }
+    replica.stop().await;
+    primary.stop().await;
 }
