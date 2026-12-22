@@ -50,6 +50,19 @@ pub struct Replication {
     active: Mutex<(u64, LogSync)>,
     /// Called whenever more may be durable.
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// The position after the last change in the log, or [`UNKNOWN`] while the stream has no position. Set with the
+    /// log locked whenever that changes, so that it can be read while a write holds the log for as long as the disk
+    /// takes.
+    end: AtomicU64,
+}
+
+/// What [`Replication::end`] holds while the stream has no position.
+const UNKNOWN: u64 = u64::MAX;
+
+/// Returns the position after the last change in a log, or [`UNKNOWN`].
+fn end_of(log: &ActiveLog) -> u64 {
+    log.position
+        .map_or(UNKNOWN, |position| position + log.changes)
 }
 
 /// Why changes can't be read from the logs. A replica then needs a copy.
@@ -61,7 +74,20 @@ impl Replication {
             options,
             active: Mutex::new((log.number, log.wal.syncer())),
             notify: OnceLock::new(),
+            end: AtomicU64::new(end_of(log)),
         }
+    }
+
+    /// Notes where the log ends now. The caller holds the log.
+    pub fn note_end(&self, log: &ActiveLog) {
+        self.end
+            .store(end_of(log), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns the position after the last change in the log, without waiting for it.
+    fn end(&self) -> Option<u64> {
+        let end = self.end.load(std::sync::atomic::Ordering::Acquire);
+        (end != UNKNOWN).then_some(end)
     }
 
     /// Returns what a [`Shared`] keeps: set with options, empty without.
@@ -84,6 +110,7 @@ impl Replication {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (log.number, log.wal.syncer());
+        self.note_end(log);
         self.notify();
     }
 
@@ -200,6 +227,13 @@ impl Shared {
         Some(time).filter(|time| *time > i64::MIN)
     }
 
+    /// Notes where the log ends now, with replication. The caller holds the log.
+    pub(crate) fn note_end(&self, log: &ActiveLog) {
+        if let Some(replication) = self.replication.get() {
+            replication.note_end(log);
+        }
+    }
+
     /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
     /// another term, a new log begins. A command at the end of the last log that the files lack is carried out first.
     pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
@@ -219,6 +253,7 @@ impl Shared {
             log.position = Some(at.position);
             log.changes = count_writes(&path)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
+                self.note_end(&log);
                 self.note_limit_change(&log);
                 return Ok(());
             }
@@ -227,6 +262,7 @@ impl Shared {
             log.position = Some(end.unwrap_or(options.start));
             log.changes = 0;
         }
+        self.note_end(&log);
         if log.unfinished.is_some() {
             // A new log would hide the command from the next start. It begins once the command is carried out, and
             // nothing can be written before that.
@@ -270,9 +306,7 @@ impl Engine {
     /// Returns how many changes the stream has, as far as this engine wrote them, or `None` without replication.
     #[must_use]
     pub fn replication_position(&self) -> Option<u64> {
-        self.shared.replication.get()?;
-        let log = self.shared.lock_log();
-        log.position.map(|position| position + log.changes)
+        self.shared.replication.get()?.end()
     }
 
     /// Calls `notify` whenever more changes may be durable. Only the first call counts.

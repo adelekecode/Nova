@@ -142,6 +142,32 @@ fn positions_survive_a_restart_and_a_new_term_starts_a_new_log() {
     assert_eq!(changes_after(&engine, 0).len(), 6);
 }
 
+/// The position can be read while a write holds the log, as it does while the disk hangs, so that a voter that asks
+/// for it goes on.
+#[test]
+fn the_position_is_read_while_the_log_is_held() {
+    let directory = tempdir().unwrap();
+    let engine = Arc::new(Engine::open_with_options(directory.path(), options(1 << 30)).unwrap());
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    assert_eq!(engine.replication_position(), Some(1));
+    let held = engine.shared.lock_log();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = thread::spawn({
+        let engine = Arc::clone(&engine);
+        move || sender.send(engine.replication_position()).unwrap()
+    });
+    let position = receiver.recv_timeout(Duration::from_secs(5));
+    drop(held);
+    reader.join().unwrap();
+    assert_eq!(position, Ok(Some(1)));
+    // A new log, and a new term, keep it.
+    new_log(&engine);
+    assert_eq!(engine.replication_position(), Some(1));
+    assert_eq!(engine.start_term(2, [2; 16]).unwrap(), 1);
+    engine.write(key("cpu"), &Point::new(2, 1.0)).unwrap();
+    assert_eq!(engine.replication_position(), Some(2));
+}
+
 #[test]
 fn closed_writes_refuse_all_but_a_primarys_until_they_open_again() {
     let (directory, primary_directory) = (tempdir().unwrap(), tempdir().unwrap());
