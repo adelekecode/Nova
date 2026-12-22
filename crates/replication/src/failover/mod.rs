@@ -21,6 +21,9 @@ use crate::{Refusal, ServerId, StreamId, TermId};
 /// another's.
 pub type Millis = u64;
 
+/// How soon a candidate asks again a voter that refused it because it still owed a primary its lease.
+const ASK_AGAIN_MS: Millis = 100;
+
 /// How long things take. All voters need the same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Timing {
@@ -93,7 +96,7 @@ pub enum Output {
     /// It gave up its lease, nobody took over, and it is the primary of `term` again: it may accept writes, once it
     /// holds a lease.
     Resume { term: u64 },
-    /// It answered a request for its vote, which the server logs.
+    /// It answered a request for its vote differently than it last answered that candidate, which the server logs.
     Decided {
         candidate: usize,
         pre: bool,
@@ -146,6 +149,9 @@ struct Candidacy {
     term: u64,
     term_id: TermId,
     yes: Vec<bool>,
+    /// The voters that refused it because they still owed a primary its lease, to be asked again at `ask_again_at`.
+    lease_held: Vec<bool>,
+    ask_again_at: Option<Millis>,
     until: Millis,
 }
 
@@ -196,6 +202,9 @@ pub struct Node {
     /// Whether `REPLICA PROMOTE` asked it to stand while it still owed a primary its lease: it stands once that is
     /// over.
     stand_waiting: bool,
+    /// The last answer that it gave each voter: the term, whether it was a trial, and the reason. A candidate that it
+    /// refused for a lease asks again ten times a second, so it reports only an answer that changed.
+    last_answers: Vec<Option<(u64, bool, Reason)>>,
     /// Whether this primary keeps quiet, since its disk keeps writes waiting: it asks for no lease meanwhile.
     quiet: bool,
     /// The term and the last round of a lease that it gave up, and when.
@@ -262,6 +271,7 @@ impl Node {
             no_vote_until: now + timing.lease_ms + timing.extra_ms,
             asked_until: 0,
             stand_waiting: false,
+            last_answers: vec![None; count],
             quiet: false,
             released: None,
             handed_over: None,
@@ -528,6 +538,7 @@ impl Node {
             self.role = Role::Follower;
             self.election_at = Some(now + self.jitter());
         }
+        self.ask_again(&mut out, now);
         self.resume_now(&mut out, now);
         if self.stand_waiting && now >= self.no_vote_until {
             self.stand_waiting = false;
@@ -633,6 +644,8 @@ impl Node {
             term,
             term_id,
             yes,
+            lease_held: vec![false; self.setup.voters],
+            ask_again_at: None,
             until: now + self.setup.timing.ask_ms,
         });
         let ask = Ask {
@@ -732,10 +745,18 @@ impl Node {
                 if let Role::Candidate(candidacy) = &mut self.role
                     && candidacy.pre == pre
                     && candidacy.term == term
-                    && reason == Reason::Yes
                 {
-                    candidacy.yes[from] = true;
-                    self.count_votes(&mut out, now);
+                    match reason {
+                        Reason::Yes => {
+                            candidacy.yes[from] = true;
+                            self.count_votes(&mut out, now);
+                        }
+                        Reason::LeaseHeld => {
+                            candidacy.lease_held[from] = true;
+                            candidacy.ask_again_at.get_or_insert(now + ASK_AGAIN_MS);
+                        }
+                        _ => {}
+                    }
                 }
             }
             VoterMessage::NewPrimary { term, address, .. } => {
@@ -903,12 +924,15 @@ impl Node {
             self.primary_seen_at = now;
             self.election_at = None;
         }
-        out.push(Output::Decided {
-            candidate: from,
-            pre: ask.pre,
-            term: ask.term,
-            reason,
-        });
+        let answer = Some((ask.term, ask.pre, reason));
+        if std::mem::replace(&mut self.last_answers[from], answer) != answer {
+            out.push(Output::Decided {
+                candidate: from,
+                pre: ask.pre,
+                term: ask.term,
+                reason,
+            });
+        }
         self.send(
             out,
             from,
@@ -918,6 +942,30 @@ impl Node {
                 reason,
             },
         );
+    }
+
+    /// Asks the voters that refused this candidate because they owed a primary its lease once more, with the same term:
+    /// their wait may have ended since. Otherwise the candidate would wait for the end of its candidacy, 2 seconds,
+    /// though the lease often ends a few milliseconds after the voter refused, and lose the time when another candidate,
+    /// such as a replica with less data that it would refuse, stood meanwhile.
+    fn ask_again(&mut self, out: &mut Vec<Output>, now: Millis) {
+        let Role::Candidate(candidacy) = &mut self.role else {
+            return;
+        };
+        if candidacy.ask_again_at.is_none_or(|at| now < at) {
+            return;
+        }
+        candidacy.ask_again_at = None;
+        let voters = std::mem::replace(&mut candidacy.lease_held, vec![false; self.setup.voters]);
+        let ask = Ask {
+            pre: candidacy.pre,
+            term: candidacy.term,
+            term_id: candidacy.term_id,
+            history: self.history,
+        };
+        for (to, _) in voters.iter().enumerate().filter(|&(_, &held)| held) {
+            self.send(out, to, VoterMessage::Ask(ask));
+        }
     }
 
     fn judge(&self, from: usize, sender: ServerId, ask: &Ask, now: Millis) -> Reason {
