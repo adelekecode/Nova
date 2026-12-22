@@ -340,8 +340,10 @@ fn a_command_whose_file_failed_is_carried_out_before_the_next_write_or_at_a_star
         let directory = tempdir().unwrap();
         let is_armed = Arc::new(AtomicBool::new(false));
         let armed = Arc::clone(&is_armed);
+        // Storing fails until the test lets it work, so that the thread that synchronizes can't carry the deletion out
+        // first.
         let failing = hook(move |stage| {
-            if stage == Stage::DeletionStored && armed.swap(false, Ordering::SeqCst) {
+            if stage == Stage::DeletionStored && armed.load(Ordering::SeqCst) {
                 return Err(io::Error::other("planned"));
             }
             Ok(())
@@ -359,10 +361,12 @@ fn a_command_whose_file_failed_is_carried_out_before_the_next_write_or_at_a_star
         );
         let position = engine.replication_position().unwrap();
         assert_eq!(position, 4);
+        assert!(engine.shared.lock_log().unfinished.is_some());
         let engine = if is_restart {
             drop(engine);
             Engine::open_with_options(directory.path(), options(1 << 30)).unwrap()
         } else {
+            is_armed.store(false, Ordering::SeqCst);
             engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
             engine
         };
