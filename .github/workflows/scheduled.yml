@@ -5,6 +5,20 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      job:
+        description: The one job to run, or all of them
+        type: choice
+        default: all
+        options:
+          - all
+          - fuzz
+          - miri
+          - threads
+          - long-tests
+          - prometheus
+          - partition
+          - advisories
 
 permissions:
   contents: read
@@ -14,6 +28,8 @@ env:
 
 jobs:
   fuzz:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'fuzz'
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -48,6 +64,8 @@ jobs:
   # Runs tests in an interpreter that reports undefined behavior. Nova has no unsafe code, but relies
   # on that of the standard library and its dependencies.
   miri:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'miri'
     name: Miri on nova-${{ matrix.crate }} ${{ matrix.tests }} ${{ matrix.only }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -98,6 +116,8 @@ jobs:
   # Reports threads that use the same memory without synchronizing, also in the servers that the tests
   # start as separate processes.
   threads:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'threads'
     name: ThreadSanitizer
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -134,6 +154,8 @@ jobs:
   # The tests of crashes and power loss check every state here, and the random tests that take longest run all their
   # cases. In other runs, they check one state of each kind and fewer cases.
   long-tests:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
     name: Long tests of crashes, power loss, and random cases
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -146,6 +168,8 @@ jobs:
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'prometheus'
     name: Compare PromQL with Prometheus
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -162,6 +186,8 @@ jobs:
   # direction, lossy, or change at random, and clients write throughout. Namespaces and iptables need root, so this
   # runs only here. The output has a number to repeat the random links with.
   partition:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'partition'
     name: Failover with a failing network (${{ matrix.voters }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -185,6 +211,8 @@ jobs:
           if-no-files-found: ignore
 
   advisories:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'advisories'
     name: New dependency advisories
     runs-on: ubuntu-latest
     steps:
