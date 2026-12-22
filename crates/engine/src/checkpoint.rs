@@ -381,6 +381,14 @@ struct Merged {
     is_live: bool,
 }
 
+/// How an attempt to merge segments, or to write one again, ended.
+enum Attempt {
+    /// It is over. This has the segment that took the place of the inputs, if there is one.
+    Over(Option<Arc<DiskSegment>>),
+    /// Something else is more important.
+    Stopped,
+}
+
 /// Which points a merge can leave out.
 pub struct Keep {
     /// Not set if nothing can be removed now.
@@ -807,7 +815,7 @@ impl Checkpointer {
         self.is_waiting_for_room = false;
         let started = Instant::now();
         // An earlier attempt may have stopped before this.
-        let result = self.use_merged().and_then(|()| self.merge_segments());
+        let result = self.use_merged().and_then(|_| self.merge_segments());
         let mut relief_at = None;
         if let Err(error) = result {
             let retry = self.merge_retry.fail();
@@ -1098,7 +1106,7 @@ impl Checkpointer {
             frozen,
             is_live: false,
         });
-        self.use_merged()
+        self.use_merged().map(drop)
     }
 
     /// Removes expired and deleted points from the segments on disk, as long as that is worthwhile.
@@ -1183,9 +1191,16 @@ impl Checkpointer {
                 cutoffs: plan.cutoffs().cloned(),
                 older,
             };
-            match self.merge_or_skip(vec![input], &keep) {
-                Ok(true) => blocked.extend(self.damaged.iter().cloned()),
-                Ok(false) => {
+            match self.merge_or_skip(vec![Arc::clone(&input)], &keep) {
+                Ok(Attempt::Over(replacement)) => {
+                    blocked.extend(self.damaged.iter().cloned());
+                    // The plan and this share what rollups need.
+                    drop(keep);
+                    if let Some(replacement) = replacement {
+                        plan.note_rewritten(&input, &replacement);
+                    }
+                }
+                Ok(Attempt::Stopped) => {
                     self.expiry_at = Instant::now();
                     return Ok(());
                 }
@@ -1306,7 +1321,7 @@ impl Checkpointer {
                     .filter(|_| self.unusable_at.is_none()),
                 older: segments[..range.start].to_vec(),
             };
-            if !self.merge_or_skip(inputs, &keep)? {
+            if matches!(self.merge_or_skip(inputs, &keep)?, Attempt::Stopped) {
                 return Ok(());
             }
         }
@@ -1338,31 +1353,30 @@ impl Checkpointer {
         next_relief(&divided.sizes, &freed, least)
     }
 
-    /// Lets a merged segment replace its inputs, or remembers that one of them is damaged. Returns false
-    /// if something else is more important. It ends with another call of [`Checkpointer::try_merge`].
+    /// Lets a merged segment replace its inputs, or remembers that one of them is damaged. If something else is more
+    /// important, it ends with another call of [`Checkpointer::try_merge`].
     fn merge_or_skip(
         &mut self,
         inputs: Vec<Arc<DiskSegment>>,
         keep: &Keep,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Attempt, EngineError> {
         let merged = self.merge(inputs, keep);
         if !matches!(merged, Ok(Some(_))) {
             self.shared.lock_files().notes.start_merge(&[]);
         }
         match merged {
-            Ok(None) => Ok(false),
+            Ok(None) => Ok(Attempt::Stopped),
             Ok(merged) => {
                 self.merged = merged;
                 self.shared.reach(Stage::MergePublished)?;
-                self.use_merged()?;
-                Ok(true)
+                self.use_merged().map(Attempt::Over)
             }
             Err(EngineError::Storage(StorageError::DamagedBlock(damage))) => {
                 warn!(%damage, see = "docs/guides/problems/merge-failed.md", "a segment cannot be merged");
                 self.shared.metrics.merge_failures.increment();
                 self.damage = Some(damage.to_string());
                 self.damaged.insert(damage.path);
-                Ok(true)
+                Ok(Attempt::Over(None))
             }
             Err(error) => Err(error),
         }
@@ -1433,14 +1447,14 @@ impl Checkpointer {
         }))
     }
 
-    /// Lets the merged segment, if there is one, replace its inputs. Then removes the series from the index
-    /// that have no points left.
+    /// Lets the merged segment, if there is one, replace its inputs, and returns it. Then removes the series from the
+    /// index that have no points left.
     ///
     /// If points were left out that may be needed now, because the rules or the clock were changed, or because a
     /// rollup needs them, it is given up instead. Whoever planned it has to plan again.
-    fn use_merged(&mut self) -> Result<(), EngineError> {
+    fn use_merged(&mut self) -> Result<Option<Arc<DiskSegment>>, EngineError> {
         let Some(mut merged) = self.merged.take() else {
-            return Ok(());
+            return Ok(None);
         };
         if !merged.is_live {
             match self.make_live(&merged) {
@@ -1449,7 +1463,7 @@ impl Checkpointer {
                     self.shared.lock_files().notes.start_merge(&[]);
                     self.given_up += 1;
                     self.expiry_at = Instant::now();
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(error) => {
                     self.merged = Some(merged);
@@ -1473,10 +1487,11 @@ impl Checkpointer {
         if merged.expired > 0 || merged.deleted > 0 {
             self.remove_unused_series(&merged);
         }
+        let replacement = merged.segment.clone();
         // The inputs' files are removed here, or by the last read that still uses them.
         drop(merged);
         self.shared.reach(Stage::MergedFilesRemoved)?;
-        Ok(())
+        Ok(replacement)
     }
 
     /// Changes the manifest. Returns false if that isn't right anymore.

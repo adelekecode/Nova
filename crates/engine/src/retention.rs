@@ -303,6 +303,13 @@ impl Cutoffs {
         Self { needs, ..self }
     }
 
+    /// Notes that a segment was written again, so that rollups need as little of the new one.
+    pub fn note_rewritten(&mut self, segment: &Segment, replacement: &Segment) {
+        if let Some(needs) = &mut self.needs {
+            Arc::make_mut(needs).note_rewritten(segment, replacement);
+        }
+    }
+
     /// Returns limits under which nothing has expired.
     pub const fn none(rules: Arc<Rules>) -> Self {
         Self::new(rules, i64::MIN)

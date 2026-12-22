@@ -62,6 +62,13 @@ impl Plan {
         self.busy = busy;
     }
 
+    /// Must be called when a segment was written again, before the next decision.
+    pub fn note_rewritten(&mut self, segment: &Segment, replacement: &Segment) {
+        if let Some(cutoffs) = &mut self.cutoffs {
+            cutoffs.note_rewritten(segment, replacement);
+        }
+    }
+
     fn is_busy(&self, segment: &Segment) -> bool {
         self.busy.contains(segment.path())
     }
