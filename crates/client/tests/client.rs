@@ -280,8 +280,13 @@ async fn retention_can_be_read_and_changed() {
 async fn a_restart_goes_unnoticed() {
     let directory = tempdir().unwrap();
     // Other tests start servers on any free port of 127.0.0.1, and one could take this port while it is free. They
-    // don't use IPv6, which has ports of its own.
-    let server = Server::start_at("[::1]:0", directory.path(), ServerLimits::default()).await;
+    // don't use IPv6, which has ports of its own. A machine without IPv6 has only 127.0.0.1.
+    let any_port = if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        "[::1]:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let server = Server::start_at(any_port, directory.path(), ServerLimits::default()).await;
     let address = server.address.to_string();
     let client = Client::connect(&address).await.unwrap();
     client.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
