@@ -464,8 +464,10 @@ witness, the voters take a replica for the primary when the old one is gone for 
   does, since it would delete points by them after a promotion. `REPLICA` shows `fits_primary=false` then.
 - `REPLICA PROMOTE` on a replica asks the voters: the primary hands over its last changes and gives up its lease, and the
   voters elect the replica at once, so no write is lost. `REPLICA PROMOTE FORCE` asks them too, without the primary and
-  without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over. Sent to a server
-  that isn't a replica, both are refused with `FAILOVER_ON`.
+  without the limit of `max_failover_lag_ms`; they still wait until the old primary's lease is over, and so does the
+  replica itself: **`FORCE` doesn't override a lease**. While the old primary still reaches the replica, its lease may
+  rest on the replica, so the replica can't win, and the answer says so. Sent to a server that isn't a replica, both
+  are refused with `FAILOVER_ON`.
 - If two of three voters are lost for good, no majority is left and nothing is promoted, since the survivor can't know
   whether the others are off. **Make sure that they are**, then send `REPLICA PROMOTE ALONE`: it turns failover off on
   this server, and makes a replica the primary without votes. Sent to a primary that refuses writes with `NO_MAJORITY`,

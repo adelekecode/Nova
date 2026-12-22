@@ -401,6 +401,8 @@ pub struct FailoverReport {
     pub reachable: usize,
     /// Elections that this server won.
     pub wins: u64,
+    /// Whether another primary reached this voter within a lease, so that its lease may rest on this voter.
+    pub hears_primary: bool,
     /// Why failover can't do its work, if it can't.
     pub failing: Option<String>,
 }
@@ -561,11 +563,24 @@ impl Voting {
             ));
         }
         let timing = self.plan.timing;
-        let wait = Duration::from_millis(2 * (timing.lease_ms + timing.extra_ms));
+        // With FORCE, the replica first waits until a lease that rests on it is over, then stands as without.
+        let rounds = if force { 3 } else { 2 };
+        let wait = Duration::from_millis(rounds * (timing.lease_ms + timing.extra_ms));
         match timeout(wait, elected).await {
             Ok(Ok(Ok(term))) => Ok(term),
             Ok(Ok(Err(text))) => Err(Refusal::new("PROMOTE_FAILED", text)),
             Ok(Err(_)) => Err(Refusal::new("PROMOTE_FAILED", "the voters stopped")),
+            Err(_) if force && self.lock_report().hears_primary => Err(Refusal::new(
+                "PROMOTE_FAILED",
+                format!(
+                    "the primary still reaches this replica, so its lease may rest on it, and the voters didn't elect \
+                     it within {} seconds: FORCE doesn't override a lease. If the primary is gone for the others, stop \
+                     it, and this replica stands once its lease is over. REPLICA PROMOTE ALONE makes this server the \
+                     primary without asking anybody, and turns failover off on it: if the old primary still reaches \
+                     a majority, both accept writes then",
+                    wait.as_secs()
+                ),
+            )),
             Err(_) => Err(Refusal::new(
                 "PROMOTE_FAILED",
                 format!(
@@ -1139,6 +1154,7 @@ fn note(
     let left = node.lease_left(now);
     report.lease_until = (left > 0).then(|| Instant::now() + Duration::from_millis(left));
     report.reachable = reachable;
+    report.hears_primary = node.hears_primary(now);
     let majority = plan.voters.len() / 2 + 1;
     if report
         .failing
