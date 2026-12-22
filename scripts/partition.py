@@ -52,7 +52,48 @@ class Failure(Exception):
 
 
 def run(*command, check=True):
-    return subprocess.run(command, check=check, capture_output=True, text=True)
+    done = subprocess.run(command, capture_output=True, text=True)
+    if check and done.returncode != 0:
+        # A feature that the runner's kernel or iptables lacks shows only here.
+        output = (done.stderr.strip() or done.stdout.strip() or "nothing").replace("\n", "\n    ")
+        raise Failure(f"`{' '.join(command)}` failed with exit code {done.returncode}, and printed:\n    {output}")
+    return done
+
+
+class Releases:
+    """Notes when a server says in its log that it gives up its lease early, as a primary whose disk hangs does. The
+    voters may then elect another at once, without waiting for the lease and the extra second."""
+
+    MARK = "gives up its lease"
+
+    def __init__(self, servers, stopping):
+        self.servers = servers
+        self.stopping = stopping
+        self.seen = [[] for _ in servers]
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+
+    def watch(self):
+        offsets = [0] * len(self.servers)
+        while not self.stopping.wait(0.05):
+            for voter, server in enumerate(self.servers):
+                path = server.directory / "nova.log"
+                try:
+                    with open(path, "rb") as log:
+                        log.seek(offsets[voter])
+                        lines = log.read().split(b"\n")
+                except OSError:
+                    continue
+                # The last part may be a line that isn't complete yet.
+                offsets[voter] += sum(len(line) + 1 for line in lines[:-1])
+                if any(self.MARK.encode() in line for line in lines[:-1]):
+                    with self.lock:
+                        self.seen[voter].append(time.monotonic())
+
+    def between(self, voter, start, end):
+        """Whether the voter gave up its lease between two moments, seen in its log a little later."""
+        with self.lock:
+            return any(start - 0.1 <= at <= end + 1.0 for at in self.seen[voter])
 
 
 class Network:
@@ -314,6 +355,7 @@ class Cluster:
         self.writers = [Writer(voter, server.address, self.stopping) for voter, server in enumerate(self.servers)]
         self.failures = []
         self.random = random.Random(options.seed)
+        self.releases = Releases(self.servers, self.stopping)
 
     def data_voters(self):
         return [server.voter for server in self.servers if not server.witness]
@@ -484,7 +526,10 @@ class Cluster:
         primary in a newer term, which begins after c plus the extra second, and an older term of X had ended before Y's
         began. A write of X that was sent after a write of Y was answered, and was answered itself less than the extra
         second after that write of Y was sent, is a moment with two primaries.
+
+        A server that gives up its lease early, which its log says, may be followed by another one at once.
         """
+        excused = 0
         for voter, own in enumerate(writes):
             for other, theirs in enumerate(writes):
                 if other == voter or not theirs:
@@ -505,12 +550,19 @@ class Cluster:
                         else:
                             high = middle
                     if low and done < latest_sent[low - 1] + EXTRA_SECONDS:
+                        if self.releases.between(other, latest_sent[low - 1], done):
+                            # The voters needn't wait after a lease that was given up.
+                            excused += 1
+                            continue
                         self.fail(f"voter {voter} confirmed {timestamp} while voter {other} could still hold a lease: "
                                   f"answered {done - latest_sent[low - 1]:.3f} s after a write to voter {other} was "
                                   f"sent, which was answered before {timestamp} was sent")
                         return
+        if excused:
+            print(f"{excused} writes confirmed within the extra second after another server gave up its lease",
+                  flush=True)
 
-    def check_nothing_lost(self, writes, primary):
+    def check_nothing_lost(self, writes, primary, settled):
         last = [max((write[0] - BASE * (voter + 1) for write in own), default=0) for voter, own in enumerate(writes)]
         on_primary = self.servers[primary].timestamps(last)
         kept = 0
@@ -522,23 +574,31 @@ class Cluster:
             lost = [timestamp for timestamp in missing if timestamp not in aside]
             kept += len(missing) - len(lost)
             if lost:
+                # After a failure, a replaced server may not have been brought back, so nothing was set aside yet.
+                unsure = "" if settled else " (the cluster didn't settle, so they may still be on that voter)"
                 self.fail(f"{len(lost)} writes that voter {voter} confirmed are neither on the primary nor set aside, "
-                          f"such as {lost[:5]}")
+                          f"such as {lost[:5]}{unsure}")
         confirmed = sum(len(own) for own in writes)
         print(f"{confirmed} writes confirmed, {kept} of them only in files in replaced/", flush=True)
 
     def run(self):
         self.network.create()
+        for server in self.servers:
+            server.start()
+        self.wait("one primary", 60, self.primary)
+        self.releases.thread.start()
+        for writer in self.writers:
+            writer.thread.start()
+        # Once clients write, the writes are checked whatever happens.
+        primary, settled = None, False
         try:
-            for server in self.servers:
-                server.start()
-            self.wait("one primary", 60, self.primary)
-            for writer in self.writers:
-                writer.thread.start()
             self.settle("the start")
             self.scenarios()
-            primary = self.settle("the end")
+            primary, settled = self.settle("the end"), True
             time.sleep(2)
+        except Failure as error:
+            self.fail(str(error))
+            primary = self.primary()
         finally:
             self.stopping.set()
             for writer in self.writers:
@@ -547,7 +607,10 @@ class Cluster:
         for voter, writer in enumerate(self.writers):
             print(f"voter {voter}: answers {dict(sorted(writer.answers.items()))}", flush=True)
         self.check_one_writer_at_a_time(writes)
-        self.check_nothing_lost(writes, primary)
+        if primary is None:
+            self.fail("no single primary was left to read from, so the check that nothing was lost couldn't be done")
+        else:
+            self.check_nothing_lost(writes, primary, settled)
 
     def stop(self):
         self.stopping.set()
