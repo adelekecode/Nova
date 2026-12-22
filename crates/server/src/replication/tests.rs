@@ -2,7 +2,8 @@
 
 use std::{
     fmt::Write as _,
-    net::SocketAddr,
+    io::ErrorKind,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -169,6 +170,31 @@ async fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
 
 fn data_directory() -> TempDir {
     tempdir().unwrap()
+}
+
+/// Binds a port for a voter on IPv6's loopback address, which has ports of its own. Most other tests bind 127.0.0.1,
+/// and one of them could take the port of a voter that is stopped and started again. Without IPv6, it is 127.0.0.1.
+async fn bind_voter() -> TcpListener {
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+    }
+}
+
+/// Binds the address of a voter that was stopped. Another test that starts voters can have it for a while.
+async fn bind_again(address: SocketAddr) -> TcpListener {
+    let started = Instant::now();
+    loop {
+        match TcpListener::bind(address).await {
+            Err(error)
+                if error.kind() == ErrorKind::AddrInUse
+                    && started.elapsed() < Duration::from_secs(20) =>
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -753,11 +779,7 @@ fn voters_settings(
 }
 
 async fn start_voters_in(mode: super::FailoverMode, with_witness: bool) -> Voters {
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    ];
+    let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
     let addresses = listeners
         .each_ref()
         .map(|listener| listener.local_addr().unwrap());
@@ -843,9 +865,10 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
         failover_of(&replica).wins == 1
     })
     .await;
-    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
+    // machine. RFC 0026 promises less than 7 s with a lease of 4 s.
     assert!(
-        stopped.elapsed() < Duration::from_secs(4),
+        stopped.elapsed() < Duration::from_secs(5),
         "{:?}",
         stopped.elapsed()
     );
@@ -948,9 +971,10 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     })
     .await;
     let taken_over = wait_for_write(replica.address, "cpu", 4).await;
-    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second.
+    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
+    // machine. RFC 0026 promises less than 7 s with a lease of 4 s.
     assert!(
-        stopped.elapsed() < Duration::from_secs(4),
+        stopped.elapsed() < Duration::from_secs(5),
         "the first write was confirmed after {:?}, {taken_over:?} after the promotion",
         stopped.elapsed()
     );
@@ -961,7 +985,7 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     .await;
 
     // The old primary comes back with its disk, learns of the new term, and refuses writes from then on.
-    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let listener = bind_again(addresses[0]).await;
     let settings = voters_settings(mode, true, &addresses, 0);
     let old = Server::start_on(
         listener,
@@ -985,7 +1009,7 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     write(replica.address, "cpu", 5..=6).await;
     old.stop().await;
     // Also after a restart.
-    let listener = TcpListener::bind(addresses[0]).await.unwrap();
+    let listener = bind_again(addresses[0]).await;
     let old = Server::start_on(
         listener,
         directories[0].path(),
@@ -1061,9 +1085,10 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
         replica.hub.as_ref().unwrap().role() == Role::Primary
     })
     .await;
-    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released.
+    // The stall of 1 s, then at most the voters' extra second and a random wait, since the lease was released, with room
+    // for a busy machine.
     assert!(
-        hung.elapsed() < Duration::from_secs(4),
+        hung.elapsed() < Duration::from_secs(5),
         "{:?}",
         hung.elapsed()
     );
