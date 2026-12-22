@@ -8,9 +8,9 @@ mod support;
 use std::{
     collections::BTreeSet,
     io::{BufRead, BufReader, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     thread::{self, JoinHandle},
@@ -25,12 +25,26 @@ const LEASE_MS: u64 = 1_000;
 /// The goal of RFC 0026 for the time from losing the primary until a write is confirmed again.
 const GOAL: Duration = Duration::from_secs(7);
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The address of the voters. Their ports have to be chosen before they start, and are free for a moment then, and
+/// again while a stopped server is away. Most other tests bind 127.0.0.1, so IPv6's loopback address is used, which
+/// has ports of its own. Without IPv6, it is 127.0.0.1, where another test can take such a port.
+fn loopback() -> IpAddr {
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        Ipv6Addr::LOCALHOST.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    }
+}
+
+fn free_address(ip: IpAddr) -> SocketAddr {
+    TcpListener::bind((ip, 0)).unwrap().local_addr().unwrap()
+}
+
+/// The tests here run one after another, so that one can't take a port that the other freed. cargo-nextest runs them
+/// apart too, as `.config/nextest.toml` says.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A primary, a replica, and a witness, which vote in this order.
@@ -41,8 +55,9 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
+        let ip = loopback();
         Self {
-            addresses: [0, 1, 2].map(|_| format!("127.0.0.1:{}", free_port())),
+            addresses: [0, 1, 2].map(|_| free_address(ip).to_string()),
             directories: [0, 1, 2].map(|_| tempdir().unwrap()),
         }
     }
@@ -222,6 +237,7 @@ fn check_nothing_confirmed_is_lost(
 
 #[test]
 fn confirmed_writes_survive_when_the_primary_is_killed() {
+    let _alone = one_at_a_time();
     let cluster = Cluster::new();
     let (mut primary, primary_address) = cluster.start(0);
     let (_replica, replica_address) = cluster.start(1);
@@ -265,6 +281,7 @@ fn confirmed_writes_survive_when_the_primary_is_killed() {
 
 #[test]
 fn a_frozen_primary_confirms_nothing_once_a_replica_took_over() {
+    let _alone = one_at_a_time();
     let cluster = Cluster::new();
     let (primary, primary_address) = cluster.start(0);
     let (_replica, replica_address) = cluster.start(1);
