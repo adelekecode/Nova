@@ -8,6 +8,9 @@ const point = (metric: string, timestamp: number, value: number): Measurement =>
 const away = () => new NotConnected("gone");
 const full = () => new ServerError("MEMORY_LIMIT", "full");
 const tooMany = () => new ServerError("SERIES_LIMIT", "too many series");
+const replica = () => new ServerError("READ_ONLY", "this server is a replica; write to 10.0.0.5:7422");
+const replaced = () => new ServerError("REPLACED", "another server took over: the replica 10.0.0.6:7422. This one accepts no writes");
+const noMajority = () => new ServerError("NO_MAJORITY", "this server can't confirm that it is still the primary. A write that got this answer may have been stored");
 
 /** Runs something that has to fail with `NotStored`, and returns the error. */
 async function notStored(action: () => unknown): Promise<NotStored> {
@@ -153,6 +156,50 @@ test("everything is kept while the server is away", async () => {
   server.isAway = false;
   await write;
   strictEqual(server.stored["mem 1"], "2");
+});
+
+test("while another server takes over, points are kept, and each refusal opens a new connection", async () => {
+  const server = new FakeServer();
+  const nova = new Nova();
+  const writer = nova.writer();
+  const failures = [replica(), replaced(), noMajority()];
+  server.behave = () => failures.shift();
+  writer.add("cpu", 1, 1);
+  await writer.flush();
+  // The first connection, and one after each refusal. A name that follows the primary leads the new ones there.
+  deepStrictEqual([server.stored, failures, server.connections], [{ "cpu 1": "1" }, [], 4]);
+  const more = [noMajority(), replica()];
+  server.behave = () => more.shift();
+  await Promise.all([nova.write("mem", 2, 1), nova.writeMany([point("disk", 1, 3)])]);
+  deepStrictEqual([server.stored["mem 1"], server.stored["disk 1"], more], ["2", "3", []]);
+  await nova.close();
+});
+
+test("points that got NO_MAJORITY may have been stored, and no error says otherwise", async () => {
+  const server = new FakeServer();
+  server.behave = noMajority;
+  const nova = new Nova("localhost", { timeout: "150ms" });
+  const writer = nova.writer({ timeout: "150ms" });
+  writer.add("cpu", 2, 1);
+  const errors = [
+    await notStored(() => writer.flush()),
+    await notStored(() => writer.close()),
+    await notStored(() => nova.write("cpu", 3, 2)),
+    await notStored(() => nova.writeMany([point("cpu", 3, 4), point("cpu", 4, 5)])),
+  ];
+  deepStrictEqual(errors.map(({ points }) => points.length), [1, 1, 1, 2]);
+  for (const error of errors) {
+    ok(error.mayBeStored && /may have been stored/.test(error.message), error.message);
+    ok(!/not stored|refused/.test(error.message), error.message);
+  }
+  const writing = new Nova("localhost", { timeout: "150ms" });
+  writing.writer({ timeout: "150ms" }).add("mem", 1, 1);
+  const closing = await notStored(() => writing.close());
+  ok(closing.mayBeStored && /may have been stored/.test(closing.message), closing.message);
+  // Without NO_MAJORITY, nothing changes.
+  server.behave = replica;
+  const other = await notStored(() => new Nova("localhost", { timeout: "150ms" }).write("cpu", 1, 1));
+  deepStrictEqual([other.mayBeStored, other.message.startsWith("not stored:")], [false, true]);
 });
 
 test("the order stays after a failure", async () => {

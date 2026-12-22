@@ -1,6 +1,6 @@
 // Measurements that wait to be stored, and the loop that sends them in batches.
 
-import { type Answer, type Command, isLoginRefused, isTemporary, LOGIN_PAUSE } from "./connection.ts";
+import { type Answer, type Command, isLoginRefused, isTemporary, LOGIN_PAUSE, mayBeStored } from "./connection.ts";
 import { type NovaError, ServerError } from "./errors.ts";
 import { checkLabels, checkMetric, checkTime, numberText, seriesText, utf8Bytes } from "./names.ts";
 import { unexpected } from "./answers.ts";
@@ -37,6 +37,8 @@ export interface Parcel {
   isAlone: boolean;
   /** Stored, refused, or given up. */
   isOver: boolean;
+  /** A server refused it, but may have stored it anyway. */
+  mayBeStored: boolean;
 }
 
 export interface OutboxSettings {
@@ -210,6 +212,7 @@ export class Outbox {
         if (!isOrderLost) for (const parcel of batch) if (this.#end(parcel)) parcel.owner.onStored(parcel);
       } else if (typeof answer === "string" || !(answer instanceof ServerError) || isTemporary(answer)) {
         failure ??= typeof answer === "string" ? unexpected(answer) : answer;
+        if (mayBeStored(answer)) for (const parcel of batch) parcel.mayBeStored = true;
         isOrderLost = true;
       } else if (batch.some((parcel) => parcel.series !== batch[0]!.series)) {
         // The server stores all of a batch or nothing. One new series too many mustn't cost the others their place.
@@ -266,6 +269,7 @@ export class Packer {
       owner,
       isAlone: false,
       isOver: false,
+      mayBeStored: false,
     };
   }
 

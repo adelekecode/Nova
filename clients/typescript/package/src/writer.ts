@@ -24,6 +24,8 @@ export class Writer {
   /** Refused, and not reported yet. */
   #refused: Measurement[] = [];
   #refusal: ServerError | undefined;
+  /** Whether some of those that were given up may have been stored. */
+  #leftMayBeStored = false;
   /** Every `flush` and `close` that waits. */
   readonly #waiting = new Set<Waiting>();
   /** What was given up when the writer ended. */
@@ -99,13 +101,15 @@ export class Writer {
       return;
     }
     const isOver = this.#left.length > 0;
-    const left = isOver ? this.#left : this.#outbox.parcels().map((parcel) => parcel.measurement);
+    const parcels = isOver ? [] : this.#outbox.parcels();
+    const left = isOver ? this.#left : parcels.map((parcel) => parcel.measurement);
     // The others still wait. The next call says what became of them.
     if (!isOver && refused.length > 0) throw refusedError(refused, this.#refusal);
-    throw new NotStored(
-      isOver ? `${left.length + refused.length} were not stored` : `${left.length} still wait to be stored`,
-      [...refused, ...left], !isOver, this.#outbox.failure,
-    );
+    const mayBeStored = isOver ? this.#leftMayBeStored : parcels.some((parcel) => parcel.mayBeStored);
+    const count = isOver ? left.length + refused.length : left.length;
+    const waitText = mayBeStored ? "still wait for a confirmation, and may have been stored" : "still wait to be stored";
+    const message = isOver ? givenUp(count, mayBeStored) : `${count} ${waitText}`;
+    throw new NotStored(message, [...refused, ...left], !isOver, this.#outbox.failure, mayBeStored);
   }
 
   /** Does the same as `flush`, and ends the writer. What isn't stored by then is only in the error. */
@@ -115,12 +119,14 @@ export class Writer {
 
   async #close(): Promise<void> {
     const { refused } = await this.#untilFinished();
-    this.#left = this.#outbox.stop().map((parcel) => parcel.measurement);
+    const parcels = this.#outbox.stop();
+    this.#left = parcels.map((parcel) => parcel.measurement);
+    this.#leftMayBeStored = parcels.some((parcel) => parcel.mayBeStored);
     this.#closed();
     for (const { end } of this.#waiting) end();
     if (this.#left.length > 0) {
       const points = [...refused, ...this.#left];
-      throw new NotStored(`${points.length} were not stored`, points, false, this.#outbox.failure);
+      throw new NotStored(givenUp(points.length, this.#leftMayBeStored), points, false, this.#outbox.failure, this.#leftMayBeStored);
     }
     if (refused.length > 0) throw refusedError(refused, this.#refusal);
   }
@@ -160,6 +166,11 @@ interface Waiting {
   refused: Measurement[];
   check(): void;
   end(): void;
+}
+
+/** Says that measurements were given up. A server that answered `NO_MAJORITY` may have stored them, and nobody can tell. */
+export function givenUp(count: number | string, mayBeStored: boolean): string {
+  return mayBeStored ? `${count} weren't confirmed, and may have been stored` : `${count} were not stored`;
 }
 
 export function refusedError(points: Measurement[], reason: NovaError | undefined): NotStored {

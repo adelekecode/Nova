@@ -141,6 +141,7 @@ Nothing is lost silently, unless your program ends in the middle:
 | What happens | What becomes of numbers without a confirmation |
 | --- | --- |
 | The server is away, restarts, or has no more memory or disk space | They wait, and are sent again until it works. The pauses grow to 5 seconds |
+| The server answers that it isn't the primary (`READ_ONLY` or `REPLACED`), or can't confirm that it still is (`NO_MAJORITY`) | The same, and each time on a new connection. See [Replicas](#replicas) |
 | That takes longer than `timeout`, 30 seconds by default | `write` and `writeMany` throw `NotStored` and give up. `flush` throws it too, but its numbers still wait, and the writer goes on |
 | The same with `close` | It throws `NotStored`, and the writer ends. The numbers are only in `error.points` |
 | The server refuses some, for example because there are too many series | `NotStored` has exactly these. All others are stored. A writer reports them with the next `flush` or `close`, and until then `add` throws too |
@@ -150,11 +151,29 @@ Nothing is lost silently, unless your program ends in the middle:
 | `process.exit()`, a crash, or a signal such as Ctrl-C | **They are lost** |
 
 `NotStored` means that there is no confirmation. If the connection was lost at the wrong moment, the numbers can be stored anyway.
-`error.points` is an array for `writeMany`, and `error.cause` says why.
+After `NO_MAJORITY` they may have been stored too: the message then says so, and `error.mayBeStored` is true. `error.points` is an
+array for `writeMany`, and `error.cause` says why.
 
 **Writing the same again is safe.** A number with the same name, labels, and time replaces the one before, so nothing is there
 twice. This is why the package repeats batches, and you can write `error.points` again too. There is one exception: if another
-program writes a different value for the same time meanwhile, or deletes it, then repeating brings back yours.
+program writes a different value for the same time meanwhile, or deletes it, then repeating brings back yours, and replaces the
+newer value.
+
+### Replicas
+
+Nova's replication and automatic failover are still being worked on. Don't rely on them yet. This is what the package does
+already:
+
+- A server that isn't the primary refuses writes with `READ_ONLY` (`READONLY` in the Redis protocol, which is `READ_ONLY` here too),
+  or with `REPLACED` if another server took over from it. A primary that can't reach a majority of the voters refuses them with
+  `NO_MAJORITY`, and may have stored them anyway.
+- After these answers, `write`, `writeMany`, and writers keep the numbers and send them again until `timeout`, like after a lost
+  connection. Each time, they first open a new connection. Give `connect` an address that always leads to the primary, such as a
+  name or a load balancer that asks the servers' [`/ready?role=primary`](../../../docs/OPERATIONS.md#monitoring), and the numbers reach the new
+  primary once it has taken over.
+- Other commands, such as `command("RETENTION SET ...")`, aren't sent again. They throw the `ServerError`, and the next command goes
+  on a new connection.
+- `connect` takes one address. Several are planned.
 
 A program that should end properly does this:
 
@@ -274,7 +293,7 @@ the commands. Times are in milliseconds here: only `nova-cli` understands `-1h` 
 - A connection that does nothing doesn't keep your program running. Numbers that wait do.
 - Reading tries again for 5 seconds while the server is away, and then throws `NotConnected`. Up to 4 questions run at once, and
   others wait.
-- If Nova refuses something, the error is a `ServerError` with a `code`, such as `SCAN_LIMIT`. A wrong name, number, or time is a
+- If Nova refuses something, the error is a `ServerError` with a `code`, such as `SCAN_LIMIT` or `READ_ONLY`. A wrong name, number, or time is a
   `RangeError` or a `TypeError`, before anything is sent.
 - Labels with very many values, such as the id of a request, need much memory. Nova stops at 100,000 series for a name.
 - Nova also understands the [usual client for Redis](../README.md). This package is easier if you only need time series.
