@@ -584,7 +584,7 @@ identifier that a client can match on without parsing the human-readable message
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
 | `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
-| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes until it can. A write with this answer may have been stored |
+| `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes or other changes until it can. A write or other change with this answer may have been carried out |
 | `WITNESS` | The server is a witness for [automatic failover](rfcs/0026-automatic-failover.md), which has no data. It only answers logging in, `PING`, `VOTE`, and `REPLICA` |
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |

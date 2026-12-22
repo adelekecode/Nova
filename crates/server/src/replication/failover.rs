@@ -446,6 +446,18 @@ pub struct Voting {
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
     pub(super) hung_since: Mutex<Option<Instant>>,
+    /// How many more checks of the lease tests let pass, before the lease seems over.
+    #[cfg(test)]
+    pub(super) lease_checks_left: Mutex<Option<u32>>,
+}
+
+/// The answer to a write or another change that this primary can't confirm.
+fn no_majority() -> Refusal {
+    Refusal::new(
+        "NO_MAJORITY",
+        "this server can't confirm with a majority of the voters that it is still the primary, so it accepts no \
+         changes until it can. A write or other change that got this answer may have been carried out",
+    )
 }
 
 impl Voting {
@@ -472,6 +484,8 @@ impl Voting {
             stop: Notify::new(),
             #[cfg(test)]
             hung_since: Mutex::new(None),
+            #[cfg(test)]
+            lease_checks_left: Mutex::new(None),
         }
     }
 
@@ -611,14 +625,22 @@ impl Voting {
 
     /// Refuses a write unless this primary holds a lease, with `failover = "on"`.
     pub(super) fn lease_refusal(&self) -> Option<Refusal> {
+        #[cfg(test)]
+        if let Some(left) = self
+            .lease_checks_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            if *left == 0 {
+                return Some(no_majority());
+            }
+            *left -= 1;
+        }
         if !self.promotes() || self.now() < self.lease_until.load(Ordering::Acquire) {
             return None;
         }
-        Some(Refusal::new(
-            "NO_MAJORITY",
-            "this server can't confirm with a majority of the voters that it is still the primary, so it accepts no \
-             writes until it can. A write that got this answer may have been stored",
-        ))
+        Some(no_majority())
     }
 
     fn lock_report(&self) -> MutexGuard<'_, FailoverReport> {

@@ -1296,6 +1296,33 @@ async fn a_forced_promotion_doesnt_override_a_lease() {
     witness.stop().await;
 }
 
+/// A change other than a write of points is confirmed only if the lease still holds once it is carried out, and the
+/// answer says that it may have been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_is_confirmed_only_with_a_lease() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    let voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
+    // The lease holds when the request arrives, and is over when it is answered.
+    *voting.lease_checks_left.lock().unwrap() = Some(1);
+    // `TS.CREATE other`, as clients of Redis send it.
+    let create = "*2\r\n$9\r\nTS.CREATE\r\n$5\r\nother\r";
+    let answer = ask(primary.address, &[create]).await.remove(0);
+    assert!(answer.contains("NO_MAJORITY "), "{answer}");
+    assert!(answer.contains("may have been carried out"), "{answer}");
+    *voting.lease_checks_left.lock().unwrap() = Some(1);
+    let answer = ask(primary.address, &["DELETE cpu 1 1"]).await.remove(0);
+    assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
+    *voting.lease_checks_left.lock().unwrap() = None;
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
 /// A primary whose disk answers again before a replica took over gets a lease again, and confirms writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_whose_disk_answers_again_confirms_writes_again() {
