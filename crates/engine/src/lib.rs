@@ -206,6 +206,8 @@ struct ActiveLog {
     /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
     /// else is written.
     unfinished: Option<Command>,
+    /// What waits for [`ActiveLog::unfinished`].
+    after_unfinished: AfterUnfinished,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
@@ -229,9 +231,23 @@ impl ActiveLog {
             changes: 0,
             term,
             unfinished: None,
+            after_unfinished: AfterUnfinished {
+                retry: None,
+                is_new_log_due: false,
+            },
             is_closed: false,
         }
     }
+}
+
+/// What waits until the command that the log has, but not its file, is carried out.
+#[derive(Clone, Copy)]
+struct AfterUnfinished {
+    /// When the thread that synchronizes tries it again, once it has failed there.
+    retry: Option<Instant>,
+    /// Whether a new log has to begin then, for a term or stream that a start found. Until then nothing can be
+    /// written, so nothing goes into this log under the old term.
+    is_new_log_due: bool,
 }
 
 /// Lets tests observe or fail the steps of a checkpoint.
@@ -2194,9 +2210,14 @@ impl Shared {
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
-        let (unfinished, is_closed) = (log.unfinished.take(), log.is_closed);
+        let (unfinished, after, is_closed) = (
+            log.unfinished.take(),
+            log.after_unfinished.retry,
+            log.is_closed,
+        );
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
-        (log.unfinished, log.is_closed) = (unfinished, is_closed);
+        (log.unfinished, log.after_unfinished.retry, log.is_closed) =
+            (unfinished, after, is_closed);
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }

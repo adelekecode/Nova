@@ -682,8 +682,12 @@ impl Shared {
             return Err(EngineError::DeletionLimit);
         }
 
-        // Everything that was written so far is now in an older log, or in a segment that was started already.
-        self.start_empty_log(log)?;
+        // Everything that was written so far is now in an older log, or in a segment that was started already. A record
+        // that is carried out again is the only change of its log already, since nothing is written after it, so its log
+        // stays: a new one would hide it from the next start if storing failed again.
+        if !matches!(record, Record::Logged) {
+            self.start_empty_log(log)?;
+        }
         let mut files = self.settled_files()?;
         // Nothing can expire anymore that is needed to calculate some values again.
         values.check_frozen(files.store.rollups())?;
