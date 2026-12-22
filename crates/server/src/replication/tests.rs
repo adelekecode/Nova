@@ -1261,6 +1261,37 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
     witness.stop().await;
 }
 
+/// `REPLICA PROMOTE FORCE` doesn't override a lease: while the primary still reaches the replica, the replica doesn't
+/// win, and the answer says why and what `ALONE` would do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_promotion_doesnt_override_a_lease() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    let answer = ask(replica.address, &["REPLICA PROMOTE FORCE"])
+        .await
+        .remove(0);
+    assert!(answer.starts_with("ERR PROMOTE_FAILED "), "{answer}");
+    assert!(
+        answer.contains("FORCE doesn't override a lease"),
+        "{answer}"
+    );
+    assert!(answer.contains("REPLICA PROMOTE ALONE"), "{answer}");
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    write(primary.address, "cpu", 2..=2).await;
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
 /// With failover on, `REPLICA PROMOTE` asks the voters: the primary hands over its last changes and gives up its lease,
 /// and the voters elect the replica at once. Nothing is lost, and the old primary steps aside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

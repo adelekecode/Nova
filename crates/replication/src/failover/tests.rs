@@ -41,6 +41,10 @@ struct Slot {
     down_until: Millis,
     paused_until: Millis,
     restarts: u64,
+    /// Whether it hands over to a replica: it confirms no writes meanwhile.
+    handing_over: bool,
+    /// Until when its disk keeps writes waiting, so that it keeps quiet if it is the primary.
+    quiet_until: Millis,
 }
 
 impl Slot {
@@ -82,6 +86,8 @@ struct Sim {
     /// Voters in different groups can't reach each other.
     groups: Vec<u8>,
     groups_until: Millis,
+    /// Links that lose every message, from one voter to another.
+    blocked: Vec<(usize, usize)>,
     drop_per_million: u64,
     longest_delay: Millis,
     winners: HashMap<u64, usize>,
@@ -131,6 +137,8 @@ impl Sim {
                     down_until: 0,
                     paused_until: 0,
                     restarts: 0,
+                    handing_over: false,
+                    quiet_until: 0,
                 }
             })
             .collect();
@@ -142,6 +150,7 @@ impl Sim {
             sent: 0,
             groups: vec![0; chaos.voters],
             groups_until: 0,
+            blocked: Vec::new(),
             drop_per_million: 0,
             longest_delay: 5,
             winners: HashMap::new(),
@@ -200,6 +209,11 @@ impl Sim {
             let voter = usize::try_from(random.below(voters as u64)).unwrap();
             self.slots[voter].paused_until = self.now + 100 + random.below(9_000);
         }
+        // A disk that hangs, and answers again.
+        if random.chance(600) {
+            let voter = usize::try_from(random.below(voters as u64)).unwrap();
+            self.slots[voter].quiet_until = self.now + 100 + random.below(9_000);
+        }
         for voter in 0..voters {
             if self.slots[voter].node.is_none() && self.now >= self.slots[voter].down_until {
                 self.start(voter, mistake);
@@ -213,6 +227,7 @@ impl Sim {
         self.longest_delay = 5;
         for voter in 0..self.slots.len() {
             self.slots[voter].paused_until = self.slots[voter].paused_until.min(self.now);
+            self.slots[voter].quiet_until = self.slots[voter].quiet_until.min(self.now);
             if self.slots[voter].node.is_none() {
                 self.start(voter, mistake);
             }
@@ -241,7 +256,10 @@ impl Sim {
         for voter in 0..self.slots.len() {
             if self.slots[voter].running(self.now) {
                 let clock = self.slots[voter].clock(self.now);
-                let out = self.slots[voter].node.as_mut().unwrap().tick(clock);
+                let quiet = self.now < self.slots[voter].quiet_until;
+                let node = self.slots[voter].node.as_mut().unwrap();
+                node.set_quiet(quiet);
+                let out = node.tick(clock);
                 self.carry_out(voter, out)?;
             }
         }
@@ -289,6 +307,7 @@ impl Sim {
                     message,
                 } => {
                     if self.groups[voter] != self.groups[to]
+                        || self.blocked.contains(&(voter, to))
                         || self.random.chance(self.drop_per_million)
                     {
                         continue;
@@ -327,7 +346,7 @@ impl Sim {
     /// The primary confirms a write whenever it holds a lease.
     fn write(&mut self) {
         for slot in &mut self.slots {
-            if !slot.running(self.now) {
+            if !slot.running(self.now) || slot.handing_over {
                 continue;
             }
             let clock = slot.clock(self.now);
@@ -637,6 +656,138 @@ fn a_replica_asked_to_stand_wins_once_the_lease_is_released() {
         }
         assert_eq!(sim.holder(), Some(1), "seed {seed}");
     }
+}
+
+/// `REPLICA PROMOTE FORCE` on a replica that the primary's lease rests on, while the witness no longer hears from the
+/// primary. Returns what the checker found, and whether the replica won.
+fn forced_promotion(seed: u64, mistake: Option<Mistake>) -> Result<bool, String> {
+    let mut sim = Sim::new(seed, THREE);
+    while sim.now < 3_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    assert_eq!(sim.holder(), Some(0), "seed {seed}");
+    sim.slots[1].node.as_mut().unwrap().mistake = mistake;
+    // The witness stops waiting for the primary's lease.
+    sim.blocked = vec![(0, 2), (2, 0)];
+    while sim.now < 10_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    let clock = sim.slots[1].clock(sim.now);
+    let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, true);
+    sim.carry_out(1, out)?;
+    let elections = sim.elections_won;
+    while sim.now < 20_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    Ok(sim.elections_won > elections)
+}
+
+/// The replica doesn't vote for itself while the primary's lease may rest on it, so it can't win with the witness
+/// while the primary still confirms writes. Standing at once, it can, and the checker sees two leases.
+#[test]
+fn a_forced_promotion_waits_for_the_lease_that_rests_on_the_replica() {
+    for seed in 0..20 {
+        assert_eq!(forced_promotion(seed, None), Ok(false), "seed {seed}");
+    }
+    let found =
+        (0..20).find_map(|seed| forced_promotion(seed, Some(Mistake::StandDespiteLease)).err());
+    let error = found.expect("the simulation didn't find a replica that stood despite a lease");
+    assert!(error.contains("hold a lease"), "{error}");
+}
+
+/// Once the primary is gone, a replica asked to stand does so, though only after the lease that rested on it.
+#[test]
+fn a_forced_promotion_wins_once_the_lease_is_over() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        sim.slots[0].node = None;
+        sim.slots[0].down_until = u64::MAX;
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, true);
+        sim.carry_out(1, out).unwrap();
+        let asked = sim.now;
+        while sim.holder().is_none() {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now - asked < 7_000,
+                "seed {seed}: the replica didn't stand"
+            );
+        }
+        assert_eq!(sim.holder(), Some(1), "seed {seed}");
+    }
+}
+
+/// A planned promotion, as RFC 0026 makes it: the primary confirms no more writes, and the replica receives the
+/// last changes. Returns how far the primary got, and how far the voter got that won next.
+fn hand_over(seed: u64, release_once_the_replica_has_all: bool) -> (Position, Position) {
+    let mut sim = Sim::new(seed, THREE);
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    sim.slots[0].handing_over = true;
+    let last = sim.slots[0].history.position;
+    if release_once_the_replica_has_all {
+        while sim.slots[1].history.position < last {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(sim.now < 5_000, "seed {seed}: the replica didn't catch up");
+        }
+    }
+    let clock = sim.slots[0].clock(sim.now);
+    let out = sim.slots[0].node.as_mut().unwrap().release(clock);
+    sim.carry_out(0, out).unwrap();
+    sim.slots[0].may_stand = false;
+    let history = sim.slots[0].history;
+    sim.slots[0]
+        .node
+        .as_mut()
+        .unwrap()
+        .set_history(history, false);
+    if release_once_the_replica_has_all {
+        // The replica asks once it stored the last change.
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+    }
+    // The winner writes nothing, so that it shows what it had.
+    sim.slots[1].handing_over = true;
+    let released = sim.now;
+    let winner = loop {
+        if let Some(winner) = sim.holder() {
+            break winner;
+        }
+        sim.step().unwrap();
+        sim.now += STEP;
+        assert!(sim.now - released < 2_000, "seed {seed}: nobody won");
+    };
+    (last, sim.slots[winner].history.position)
+}
+
+/// The primary gives up its lease only once the replica has its last change, so the replica that wins lacks nothing.
+/// Given up earlier, the replica can win without the last changes, which the primary confirmed.
+#[test]
+fn a_handover_releases_the_lease_only_once_the_replica_has_the_last_change() {
+    for seed in 0..20 {
+        let (last, winner) = hand_over(seed, true);
+        assert_eq!(winner, last, "seed {seed}");
+    }
+    let short = (0..20).any(|seed| {
+        let (last, winner) = hand_over(seed, false);
+        winner < last
+    });
+    assert!(
+        short,
+        "the simulation didn't find a replica that won without the last changes"
+    );
 }
 
 #[test]

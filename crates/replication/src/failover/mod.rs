@@ -142,6 +142,8 @@ pub(crate) enum Mistake {
     LeaseFromAnswer,
     /// Vote, also for itself, as soon as the lease is over, without the extra second.
     NoExtraWait,
+    /// Stand at once when asked, and count its own vote, while a lease that it confirmed may last.
+    StandDespiteLease,
 }
 
 /// One voter.
@@ -157,6 +159,10 @@ pub struct Node {
     /// Until when `REPLICA PROMOTE` asked this voter to stand, so that it stands again at once when the primary
     /// releases its lease, in case its first `ASK` came before the release.
     asked_until: Millis,
+    /// Whether `REPLICA PROMOTE` asked it to stand while it still owed a primary its lease: it stands once that is over.
+    stand_waiting: bool,
+    /// Whether this primary keeps quiet, since its disk keeps writes waiting: it asks for no lease meanwhile.
+    quiet: bool,
     /// When it last heard from a primary of its newest term.
     primary_seen_at: Millis,
     primary: Option<usize>,
@@ -214,6 +220,8 @@ impl Node {
             may_stand: false,
             no_vote_until: now + timing.lease_ms + timing.extra_ms,
             asked_until: 0,
+            stand_waiting: false,
+            quiet: false,
             primary_seen_at: now,
             primary: None,
             election_at: None,
@@ -248,6 +256,15 @@ impl Node {
     #[must_use]
     pub const fn is_candidate(&self) -> bool {
         matches!(self.role, Role::Candidate(_))
+    }
+
+    /// Returns whether a primary other than this voter reached it within the lease and the extra second, so that it
+    /// may still hold a lease that rests on this voter.
+    #[must_use]
+    pub fn hears_primary(&self, now: Millis) -> bool {
+        let timing = self.setup.timing;
+        self.primary.is_some_and(|primary| primary != self.setup.me)
+            && now < self.primary_seen_at + timing.lease_ms + timing.extra_ms
     }
 
     /// Returns the voter that it takes for the primary of its newest term.
@@ -298,6 +315,14 @@ impl Node {
         self.lease_left(now) > 0
     }
 
+    /// Keeps a primary quiet, or lets it speak again: while it is quiet, it sends no rounds, so its lease runs out as if
+    /// it were paused, and a replica may take over. Its `BEAT` still says whom it reaches. Once it speaks again, it
+    /// holds a lease as soon as a majority still takes it for the primary. Unlike [`Node::release`], this tells the
+    /// voters nothing, so that nothing they receive late can make them vote while it holds a lease again.
+    pub const fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     /// Gives up the lease, for a planned promotion: it confirms no writes from now on, and tells the voters that they
     /// needn't wait.
     pub fn release(&mut self, now: Millis) -> Vec<Output> {
@@ -313,15 +338,26 @@ impl Node {
     }
 
     /// Stands at once, for `REPLICA PROMOTE`: without the random wait, and with `force` even if this replica may not
-    /// stand by itself. The others still vote only once the primary's lease is gone or released. Does nothing on a
+    /// stand by itself. The others still vote only once the primary's lease is gone or released, and so does this voter
+    /// itself: while a lease that it confirmed may last, it waits, and stands once that is over. Does nothing on a
     /// witness, on the primary, or while this voter stands already.
     pub fn stand_now(&mut self, now: Millis, force: bool) -> Vec<Output> {
         let mut out = std::mem::take(&mut self.pending);
         if !self.setup.witness && (self.may_stand || force) {
-            self.asked_until = now + self.setup.timing.lease_ms + self.setup.timing.extra_ms;
+            let timing = self.setup.timing;
+            self.asked_until = now.max(self.no_vote_until) + timing.lease_ms + timing.extra_ms;
             if matches!(self.role, Role::Follower) {
                 self.election_at = None;
-                self.stand(&mut out, now, true);
+                #[cfg(test)]
+                let free =
+                    self.mistake == Some(Mistake::StandDespiteLease) || now >= self.no_vote_until;
+                #[cfg(not(test))]
+                let free = now >= self.no_vote_until;
+                if free {
+                    self.stand(&mut out, now, true);
+                } else {
+                    self.stand_waiting = true;
+                }
             }
         }
         out
@@ -336,6 +372,13 @@ impl Node {
         {
             self.role = Role::Follower;
             self.election_at = Some(now + self.jitter());
+        }
+        if self.stand_waiting && now >= self.no_vote_until {
+            self.stand_waiting = false;
+            if now < self.asked_until && matches!(self.role, Role::Follower) {
+                self.election_at = None;
+                self.stand(&mut out, now, true);
+            }
         }
         // A witness sends `BEAT` too, though it has no history, so that every voter knows which ones it can reach.
         if now >= self.next_beat {
@@ -377,6 +420,13 @@ impl Node {
     fn beat(&mut self, out: &mut Vec<Output>, now: Millis) {
         let timing = self.setup.timing;
         let beat = match &mut self.role {
+            // It still says that it is there, though not as the primary, so that the others know whom it reaches.
+            Role::Primary(_) if self.quiet => Beat {
+                primary: false,
+                history: self.history,
+                round: 0,
+                may_stand: false,
+            },
             Role::Primary(leases) => {
                 leases.round += 1;
                 leases.sent.push_back((leases.round, now));
@@ -408,6 +458,7 @@ impl Node {
 
     /// Asks the others for votes in the next term: first only whether they would, then for real.
     fn stand(&mut self, out: &mut Vec<Output>, now: Millis, pre: bool) {
+        self.stand_waiting = false;
         let (term, term_id) = match &self.role {
             Role::Candidate(candidacy) => (candidacy.term, candidacy.term_id),
             _ => (self.votes.term + 1, self.random_term_id()),
