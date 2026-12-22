@@ -514,6 +514,22 @@ impl Hub {
     /// Fails when the state of replication or the log can't be stored.
     pub fn become_replaced_by_voters(&self, address: &str, term: u64) -> anyhow::Result<bool> {
         let mut state = self.lock_state();
+        // The replica may say that it took over before the voters do, and names itself then. The voters' address
+        // replaces that name, but only theirs for the term in which it took over: a word of an older term comes late.
+        if state.role == Role::Replaced {
+            if term == state.terms.last().number && state.address != address {
+                let mut named = state.clone();
+                address.clone_into(&mut named.address);
+                save(&self.path, &named)?;
+                *state = named;
+                info!(
+                    term,
+                    primary = address,
+                    "the voters named the server that took over"
+                );
+            }
+            return Ok(false);
+        }
         if !matches!(state.role, Role::Primary | Role::HandingOver)
             || term <= state.terms.last().number
         {

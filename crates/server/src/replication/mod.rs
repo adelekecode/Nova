@@ -451,6 +451,15 @@ pub struct Hub {
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
+    /// Whether tests keep this server from acting on the primary that the voters chose.
+    #[cfg(test)]
+    pub(super) holds_voters_word: AtomicBool,
+    /// Whether tests keep this primary from acting on a replica's word that it took over.
+    #[cfg(test)]
+    pub(super) holds_replicas_word: AtomicBool,
+    /// How often this primary acted on a replica's word that it took over, for tests.
+    #[cfg(test)]
+    pub(super) replicas_words: AtomicU64,
 }
 
 impl Hub {
@@ -503,6 +512,12 @@ impl Hub {
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
+            #[cfg(test)]
+            holds_voters_word: AtomicBool::new(false),
+            #[cfg(test)]
+            holds_replicas_word: AtomicBool::new(false),
+            #[cfg(test)]
+            replicas_words: AtomicU64::new(0),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {

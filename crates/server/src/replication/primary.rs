@@ -155,9 +155,20 @@ async fn note_replaced(
     last: Position,
     name: &str,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    while hub
+        .holds_replicas_word
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let replaced = Arc::clone(hub);
     let name = name.to_owned();
-    tokio::task::spawn_blocking(move || replaced.become_replaced(terms, last, &name)).await?
+    tokio::task::spawn_blocking(move || replaced.become_replaced(terms, last, &name)).await??;
+    #[cfg(test)]
+    hub.replicas_words
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 /// Ends a handover that the replica didn't finish. Before this server gave up its lease, nobody can have taken over,
