@@ -246,12 +246,18 @@ budgets. When those budgets are exhausted, Nova applies observable backpressure.
 
 ## Replication and distribution
 
-The first distributed model will likely stream an ordered log from a primary to replicas, with
-snapshot plus incremental catch-up. Exact consistency and failover guarantees will be published
-only after fault testing.
+A primary streams its log to replicas ([RFC 0021](docs/rfcs/0021-replication.md)). Every change has a position, and
+every promotion begins a new term, so two servers can tell whether they share a history. A replica that was away
+catches up from the logs that the primary keeps, or gets a copy of the whole database when they are gone. Writes don't
+wait for replicas, so a replica can be slightly behind, and the last moments before a failure can be missing on it.
+
+Automatic failover ([RFC 0026](docs/rfcs/0026-automatic-failover.md)) uses votes and leases among three or more voters,
+one of which can be a witness without data. A primary confirms writes only while a majority confirms its lease. Both are
+off by default. `crates/replication` decides without a network or a disk, so a simulation can test it with lost messages,
+cuts, and crashes, and `crates/server/src/replication` moves the bytes.
 
 Sharding, cluster membership, and consensus are intentionally deferred until the single-node
-storage and recovery model is stable. Consensus may coordinate metadata and failover; it is not a
+storage and recovery model is stable. Consensus may coordinate metadata; it is not a
 substitute for designing correct local persistence.
 
 ## Crate boundaries
@@ -268,7 +274,7 @@ crates/
 ├── metrics       Counters, histograms, and the text format for monitoring systems
 ├── wal           Append-only log format, synchronization, repair, and replay
 ├── compression   Timestamp, value, and metadata codecs for segments
-├── replication   Log streaming, replica state, snapshots, and failover primitives
+├── replication   Messages, terms, votes, and leases of replication and failover
 ├── types         Shared domain types and validation
 ├── cli           User and operator command-line client
 ├── client        Client library for Rust programs: connections, batches, and repeated requests

@@ -2,7 +2,7 @@
   "database": "nova",
   "setup": "before",
   "round": 3,
-  "version": "dev at 00cf9e1",
+  "version": "dev at a3569ad",
   "settings": [
     "--durability",
     "fast",

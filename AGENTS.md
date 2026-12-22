@@ -14,3 +14,10 @@ owner makes one in the conversation.
 - **Delete a branch as soon as it is merged**, locally and on GitHub, along with its worktree.
 - Never delete `dev` or `main`.
 - Name a branch after the work, such as `data-expiry`. Never use the name of an AI tool.
+
+## Commits and pull requests
+
+- **Commit as the person you work for.** Before the first commit, set `user.name` and `user.email` to theirs, for the
+  author and the committer. If you don't know them, ask. Never commit under the name or address of an AI tool.
+- **Add no attribution to a tool,** such as `Co-Authored-By` lines, "Generated with" lines, or links to a session. This
+  covers commits, pull requests, and comments.

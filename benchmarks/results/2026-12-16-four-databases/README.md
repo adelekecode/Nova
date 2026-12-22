@@ -22,7 +22,7 @@ machine, so it shows how the four compare, and a dedicated server will give the 
 | --- | --- |
 | Machine | A shared cloud machine: 4 cores of an Intel(R) Xeon(R) Processor @ 2.30GHz, 15.7 GB of memory, Ubuntu 24.04.5 LTS, kernel 6.18.44-fc-v2641, ext4 on a virtual disk |
 | Cores | Each database was pinned to cores 0 and 1 with `taskset`, the load tool to cores 2 and 3 |
-| Nova | `dev` at `00cf9e1`, built in release mode, `--max-memory-bytes 3GiB` |
+| Nova | `dev` at `a3569ad`, built in release mode, `--max-memory-bytes 3GiB` |
 | VictoriaMetrics | 1.158.0, the single-node release binary, `-retentionPeriod=100y` |
 | QuestDB | 10.3.0, the release with its own Java runtime. The table `cpu` is created first, with `host` as an indexed `SYMBOL`, `region` as a `SYMBOL`, partitions of a day and WAL, as its documentation recommends for columns that queries filter on |
 | TimescaleDB | 2.32.3 on PostgreSQL 16, built from its tag, set up by `timescaledb-tune --memory 6GB --cpus 2`. A hypertable with chunks of a day and indexes on `(host, ts)` and `(region, ts)` |

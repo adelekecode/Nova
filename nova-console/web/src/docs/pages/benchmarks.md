@@ -8,25 +8,38 @@ The four took the same day of 1,000 series on one shared cloud machine and answe
 
 ## Against Redis
 
-Nova and Redis 8.12.2 with its time series, on the same shared GitHub machine, with the same load and the same promise about a loss of power. Clients send `TS.ADD`, which both understand, to 100,000 series, and some send several writes before they wait for the answers. The figures are Nova's writes per second as a share of Redis's:
+Nova and Redis 8.12.2 with its time series, on the same shared cloud machine, with the same load and the same promise about a loss of power, in three rounds on 17 December 2026. Clients send `TS.ADD`, which both understand, to 100,000 series, and some send several writes before they wait for the answers. The figures are Nova's writes per second as a share of Redis's:
 
 | Clients | Writes sent together | A second may be lost | Nothing may be lost |
 | ---: | ---: | ---: | ---: |
-| 1 | 1 | **1.15×** | 0.89× |
-| 50 | 1 | **1.54×** | **1.22×** |
-| 500 | 1 | **1.48×** | **1.71×** |
-| 1 | 16 | **1.26×** | 0.91× |
-| 50 | 16 | **1.63×** | **1.45×** |
-| 500 | 16 | **1.81×** | **1.61×** |
-| 1 | 100 | **1.48×** | 0.79× |
-| 50 | 100 | **1.86×** | **1.77×** |
-| 500 | 100 | **1.38×** | **1.48×** |
+| 1 | 1 | **1.16×** | 0.84× |
+| 50 | 1 | **1.33×** | **1.18×** |
+| 500 | 1 | **1.31×** | **1.27×** |
+| 1 | 16 | **1.26×** | 0.86× |
+| 50 | 16 | **1.27×** | **1.91×** |
+| 500 | 16 | **1.61×** | **2.27×** |
+| 1 | 100 | **1.46×** | 1.00× |
+| 50 | 100 | **1.98×** | **2.30×** |
+| 500 | 100 | **2.41×** | **2.47×** |
 
 "A second may be lost" is Nova with `--durability fast` against Redis with `appendfsync everysec`. "Nothing may be lost" is Nova with `--durability group` against Redis with `appendfsync always`, so every write is on disk before it is confirmed. Redis's default setting doesn't write each change to disk, so it isn't compared.
 
-If a second may be lost, Nova writes faster in every case, at up to 519,000 points per second. If nothing may be lost, a single client waits for the disk with every write in both databases, and Redis is a little ahead. With more clients, Nova saves the writes that arrive together at once, and is up to 1.77 times as fast. In batches, Nova also takes less processor time for each point than Redis: 3.3 µs against 4.8 µs with 50 clients sending 100 writes together.
+If a second may be lost, Nova writes faster in every case, at up to 743,000 points per second, and up to 2.41 times as fast as Redis. If nothing may be lost, a single client waits for the disk with every write, and Redis is a little ahead or level. With more clients, Nova saves the writes that arrive together at once, and is up to 2.47 times as fast. In batches, Nova also takes less processor time for each point than Redis, and while writing it used 22 to 187 MB of memory against Redis's 180 to 653 MB.
 
-This ran once, on 16 December 2026, on a shared GitHub runner (ubuntu-24.04), with both databases in Docker and Nova from that day. A shared machine varies, so the ratios matter more than the exact figures. Every figure, the setup, and the raw results are in the [full report](https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-16-redis-comparison/README.md), and the [run itself](https://github.com/adelekecode/Nova/actions/runs/49687838065) is on GitHub. A comparison with other databases on a dedicated Linux server comes next.
+Both then took the same day of 2,000 series, 8,640,000 points, and answered six queries. Every answer was checked against the data first. The typical wait is with one client, and the last column is Nova's answers per second as a share of Redis's, with 50 clients:
+
+| Query | Typical wait, Nova | Typical wait, Redis | Answers per second |
+| --- | ---: | ---: | ---: |
+| Latest value of one series | 0.04 ms | 0.04 ms | 0.86× |
+| Latest value of every series of one region | 0.21 ms | 0.20 ms | **1.99×** |
+| One series over the last 10 minutes, every point | 0.05 ms | 0.05 ms | 0.94× |
+| One series over all its data, average of each hour | 0.08 ms | 0.10 ms | **2.15×** |
+| Every series of one region, average of each hour | 8.8 ms | 13.8 ms | **3.18×** |
+| Every series, average of all its data | 3.0 ms | 101 ms | **54.89×** |
+
+Nova answers the queries over many points or many series faster, up to 55 times as many a second for the average of every series. For the latest value of one series and the last 10 minutes of one series, both answer one client as fast, and Redis gives 7 to 17% more answers a second to 50 clients. With the day of data, Nova kept 26 MB in memory and 34 MB on disk, Redis 96 MB and 69 MB.
+
+The machine is shared, so the ratios matter more than the exact figures. Every figure, the setup, and the raw results are in the [full report](https://github.com/adelekecode/Nova/blob/dev/benchmarks/results/2026-12-17-redis-comparison/README.md).
 
 ## On a laptop
 
@@ -98,7 +111,7 @@ A Mac waits until the drive has really stored the data, which takes longer than 
 
 ## What is missing
 
-- **Other databases.** So far Nova has only been compared with Redis, [above](#against-redis). Others follow on the same computer, with the same data, and with the same promise about what is on disk.
+- **Other databases on a server.** Nova has been compared with Redis and with three time-series databases [above](#against-redis), on shared machines. The rest of the comparison follows on a dedicated server, with the same data and the same promise about what is on disk.
 - **A server.** The comparison ran on a shared machine, and the rest is from one laptop.
 
 ## Measure it yourself

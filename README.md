@@ -22,11 +22,11 @@ answers questions about them quickly. It takes what made Redis last: one small s
 predictable speed, and a design that a person can understand. Everything below the commands is built for
 time series.
 
-| **9 of 9** | **6 of 9** | **519,000** | **0.06 ms** | **3 to 7 bytes** |
+| **9 of 9** | **6 of 9** | **743,000** | **4 of 6** | **3 to 7 bytes** |
 | :---: | :---: | :---: | :---: | :---: |
-| cases in which Nova writes faster than Redis, if a second may be lost | cases in which it does, if nothing may be lost | points per second in batches on a shared Linux machine, 1.86 times Redis's | to read the latest value of a series | on disk for a point that takes 16 uncompressed |
+| cases in which Nova writes faster than Redis, if a second may be lost | cases in which it does, if nothing may be lost | points per second in batches on a shared Linux machine, 1.98 times Redis's | queries for which Nova gives more answers a second than Redis | on disk for a point that takes 16 uncompressed |
 
-<div align="center"><sub>Writes: Nova and Redis 8.12.2 on the same GitHub machine. Reads and storage: a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
+<div align="center"><sub>Writes and reads: Nova and Redis 8.12.2 on the same cloud machine. Storage: a laptop. <a href="#how-fast-is-it">How, and what it means</a></sub></div>
 
 > [!WARNING]
 > Nova is pre-alpha software and has no release yet. File formats and commands will change. Don't use it
@@ -104,10 +104,11 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
+| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
-**Not yet:** more than one server, and a release that can be installed without building it.
+**Not yet:** data divided among several servers, and a release that can be installed without building it.
 
 ## What comes next
 
@@ -125,29 +126,49 @@ The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned
 
 ### Against Redis
 
-Nova and Redis 8.12.2 with its time series, on the same shared GitHub machine, with the same load and the same promise
-about a loss of power. Clients send `TS.ADD`, which both understand, to 100,000 series, and some send several writes
-before they wait for the answers. The figures are Nova's writes per second as a share of Redis's:
+Nova and Redis 8.12.2 with its time series, on the same shared cloud machine, with the same load and the same promise
+about a loss of power, in three rounds on 17 December 2026. Clients send `TS.ADD`, which both understand, to 100,000
+series, and some send several writes before they wait for the answers. The figures are Nova's writes per second as a
+share of Redis's:
 
 | Clients | Writes sent together | A second may be lost | Nothing may be lost |
 | ---: | ---: | ---: | ---: |
-| 1 | 1 | **1.15×** | 0.89× |
-| 50 | 1 | **1.54×** | **1.22×** |
-| 500 | 1 | **1.48×** | **1.71×** |
-| 1 | 16 | **1.26×** | 0.91× |
-| 50 | 16 | **1.63×** | **1.45×** |
-| 500 | 16 | **1.81×** | **1.61×** |
-| 1 | 100 | **1.48×** | 0.79× |
-| 50 | 100 | **1.86×** | **1.77×** |
-| 500 | 100 | **1.38×** | **1.48×** |
+| 1 | 1 | **1.16×** | 0.84× |
+| 50 | 1 | **1.33×** | **1.18×** |
+| 500 | 1 | **1.31×** | **1.27×** |
+| 1 | 16 | **1.26×** | 0.86× |
+| 50 | 16 | **1.27×** | **1.91×** |
+| 500 | 16 | **1.61×** | **2.27×** |
+| 1 | 100 | **1.46×** | 1.00× |
+| 50 | 100 | **1.98×** | **2.30×** |
+| 500 | 100 | **2.41×** | **2.47×** |
 
-If a second may be lost, Nova writes faster in every case, at up to 519,000 points per second. If nothing may be lost,
-a single client waits for the disk with every write in both databases, and Redis is a little ahead. With more clients,
-Nova saves the writes that arrive together at once, and is up to 1.77 times as fast. In batches, Nova also takes less
-processor time for each point than Redis.
+If a second may be lost, Nova writes faster in every case, at up to 743,000 points per second, and up to 2.41 times as
+fast as Redis. If nothing may be lost, a single client waits for the disk with every write, and Redis is a little
+ahead or level. With more clients, Nova saves the writes that arrive together at once, and is up to 2.47 times as fast.
+In batches, Nova also takes less processor time for each point than Redis, and while writing it used 22 to 187 MB of
+memory against Redis's 180 to 653 MB.
 
-This ran once on a shared machine, so the ratios matter more than the exact figures. Every figure, the setup, and the
-raw results are in the [full report](benchmarks/results/2026-12-16-redis-comparison/README.md). The
+Both then took the same day of 2,000 series, 8,640,000 points, and answered six queries. Every answer was checked
+against the data first. The typical wait is with one client, and the last column is Nova's answers per second as a
+share of Redis's, with 50 clients:
+
+| Query | Typical wait, Nova | Typical wait, Redis | Answers per second |
+| --- | ---: | ---: | ---: |
+| Latest value of one series | 0.04 ms | 0.04 ms | 0.86× |
+| Latest value of every series of one region | 0.21 ms | 0.20 ms | **1.99×** |
+| One series over the last 10 minutes, every point | 0.05 ms | 0.05 ms | 0.94× |
+| One series over all its data, average of each hour | 0.08 ms | 0.10 ms | **2.15×** |
+| Every series of one region, average of each hour | 8.8 ms | 13.8 ms | **3.18×** |
+| Every series, average of all its data | 3.0 ms | 101 ms | **54.89×** |
+
+Nova answers the queries over many points or many series faster, up to 55 times as many a second for the average of
+every series. For the latest value of one series and the last 10 minutes of one series, both answer one client as fast,
+and Redis gives 7 to 17% more answers a second to 50 clients. With the day of data, Nova kept 26 MB in memory and 34 MB
+on disk, Redis 96 MB and 69 MB.
+
+The machine is shared, so the ratios matter more than the exact figures. Every figure, the setup, and the raw results
+are in the [full report](benchmarks/results/2026-12-17-redis-comparison/README.md). The
 [comparison with other databases](benchmarks/comparison/README.md) on a dedicated Linux server comes next.
 
 ### On a laptop
@@ -249,8 +270,8 @@ throughput, predictable latency, compact files, and quick recovery. [The vision]
 ```
 
 Points are grouped into segments, and compressed on disk with delta-of-delta encoding for timestamps and XOR
-encoding for values. The server, its log, local segments, rollups, and the clients and integrations at the top exist.
-Tiers, replication, and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+encoding for values. The server, its log, local segments, rollups, replication, and the clients and integrations at the
+top exist. Tiers and object storage don't yet. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
 design in detail.
 
 ## Workspace
@@ -269,7 +290,7 @@ crates/
 ├── metrics         Counters, histograms, and their text format
 ├── wal             Checksummed append-only log and recovery
 ├── compression     Timestamp, value, and metadata codecs
-├── replication     Replication and failover primitives
+├── replication     Messages, terms, votes, and leases of replication and failover
 ├── types           Shared domain types and validation
 ├── cli             User and operator command-line client
 ├── client          Client library for Rust programs
