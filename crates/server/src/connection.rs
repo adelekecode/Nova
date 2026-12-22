@@ -1008,7 +1008,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.finish_writes().await;
         let facts = commands::info(&self.services.engine);
         let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
-        let reply = Reply::Bulk(format!("# Nova\r\n{}", facts.concat()));
+        let mut text = format!("# Nova\r\n{}", facts.concat());
+        if let Some(replication) = replication::redis_info(self.services.replication.as_deref()) {
+            text = format!("{text}\r\n{replication}");
+        }
+        let reply = Reply::Bulk(text);
         self.finish(RequestKind::Info, started, Ok(reply));
     }
 
@@ -1060,7 +1064,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             return Ok(true);
         };
         let is_end = command == Connection::Quit;
-        let reply = command.answer(version, self.id);
+        let role = if matches!(command, Connection::Hello(..)) {
+            replication::redis_role(self.services.replication.as_deref())
+        } else {
+            None
+        };
+        let reply = command.answer(version, self.id, role);
         self.finish(RequestKind::Connection, started, Ok(reply));
         Ok(is_end)
     }

@@ -219,8 +219,9 @@ fn unknown_command(name: &str, form: Option<&str>) -> String {
 }
 
 impl Connection {
-    /// Returns the answer, and changes the version if the client asked for that.
-    pub fn answer(self, version: &mut Version, id: i64) -> Reply {
+    /// Returns the answer, and changes the version if the client asked for that. `role` is what `HELLO` shows: `master`
+    /// or `replica`, or nothing, as on a witness.
+    pub fn answer(self, version: &mut Version, id: i64, role: Option<&str>) -> Reply {
         let text = |text: &str| Reply::Bulk(text.to_owned());
         match self {
             Self::Ping(None) => Reply::Simple("PONG".to_owned()),
@@ -231,15 +232,16 @@ impl Connection {
                     Version::Two => 2,
                     Version::Three => 3,
                 };
-                Reply::Map(vec![
+                let mut fields = vec![
                     (text("server"), text("nova")),
                     (text("version"), text(VERSION)),
                     (text("proto"), Reply::Integer(number)),
                     (text("id"), Reply::Integer(id)),
                     (text("mode"), text("standalone")),
-                    (text("role"), text("master")),
-                    (text("modules"), Reply::Array(Vec::new())),
-                ])
+                ];
+                fields.extend(role.map(|role| (text("role"), text(role))));
+                fields.push((text("modules"), Reply::Array(Vec::new())));
+                Reply::Map(fields)
             }
             Self::Accept | Self::Quit => Reply::ok(),
             Self::Name => Reply::Null,
@@ -423,11 +425,33 @@ mod tests {
     #[test]
     fn the_version_lasts_until_it_is_changed() {
         let mut version = Version::Two;
-        let hello = Connection::Hello(Some(Version::Three), None).answer(&mut version, 1);
+        let master = Some("master");
+        let hello = Connection::Hello(Some(Version::Three), None).answer(&mut version, 1, master);
         assert!(matches!(hello, Reply::Map(_)));
-        Connection::Hello(None, None).answer(&mut version, 1);
+        Connection::Hello(None, None).answer(&mut version, 1, master);
         assert_eq!(version, Version::Three);
-        Connection::Reset.answer(&mut version, 1);
+        Connection::Reset.answer(&mut version, 1, master);
         assert_eq!(version, Version::Two);
+    }
+
+    /// Clients of Redis find the primary by the role. A witness shows none, as Redis's Sentinel doesn't.
+    #[test]
+    fn hello_shows_the_role() {
+        let role_of = |role| {
+            let Reply::Map(fields) =
+                Connection::Hello(None, None).answer(&mut Version::Three, 1, role)
+            else {
+                unreachable!()
+            };
+            let role = fields
+                .iter()
+                .find(|(name, _)| *name == Reply::Bulk("role".to_owned()));
+            role.map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            role_of(Some("replica")),
+            Some(Reply::Bulk("replica".to_owned()))
+        );
+        assert_eq!(role_of(None), None);
     }
 }

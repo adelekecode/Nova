@@ -370,6 +370,12 @@ The primary confirms a write before any replica has it, as Redis does. So what a
   a second. The primary shows 0 for it.
 - **Nova has nothing like Redis's `WAIT` yet,** which waits until replicas have a write. To read a write of your own at
   once, read it from the primary.
+- **Clients of Redis can find the primary from a replica, but not the replicas from the primary.** On a replica, `INFO`
+  says `role:slave` with `master_host` and `master_port`, and `HELLO` says `replica`. A primary doesn't know at which
+  address its replicas take clients, so its `INFO` lists none, and Redis's `ROLE` isn't supported. A server that another
+  one replaced says `role:slave` without `master_host`, since it doesn't say which server took over. So a client like
+  Lettuce can't start from it until [`REPLICA OF`](#following-another-primary) makes it follow the new primary: give
+  such a client an address that leads to the primary. [Over Redis](REDIS.md) lists what else differs.
 - **A promotion with `REPLICA PROMOTE` loses no confirmed write.** One with `REPLICA PROMOTE FORCE`, and [automatic
   failover](#automatic-failover), can lose the last writes that only the old primary had, as [RFC
   0021](rfcs/0021-replication.md#what-can-be-lost) explains. [`REPLICA OF`](#following-another-primary) sets them aside
