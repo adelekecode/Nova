@@ -773,7 +773,7 @@ the directory, or write `./~/` to use it.
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
-| `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
+| `replica_name` | not set | a name, such as db-2 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
 | `primary_user` | not set | a user name, such as replica | The user as which a replica logs in to its primary. It needs the right replicate |
 | `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
