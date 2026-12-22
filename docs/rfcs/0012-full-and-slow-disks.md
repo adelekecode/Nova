@@ -177,6 +177,13 @@ its index then says what it had. If that copy is intact and shows that every poi
 removes the segment from the manifest, with the others, and deletes the copy. If the copy is damaged or missing, or it
 shows points that haven't expired, nothing more is deleted, as for any segment that can't be read.
 
+A merged segment can take the last space before the manifest that lists it is written. Then that manifest never fits,
+and Nova tries it before anything else, so nothing would be deleted. In this case, and again only without `RESERVE`,
+Nova gives up the merged segment and deletes its file, if no copy of a new manifest can be in place yet. The segments
+it was merged from stay as they are. If a copy can be in place, the manifest has to be written again first, as before.
+That attempt then only deletes, as above, and merging waits as after any failure, so that it doesn't fill the disk
+again at once.
+
 A replica decides on its own, as for every deletion: by its own files, and never later than the primary's clock allows.
 Nothing about it goes to other servers. On a full disk of its own, it takes the same steps.
 

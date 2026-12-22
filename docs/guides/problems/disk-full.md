@@ -27,6 +27,14 @@ Nova keeps some space for cleaning up, in the file `RESERVE`. When that is used 
 anymore, and that list has to change before a file can go. So Nova deletes the file of a segment whose points have all
 expired first, and keeps the copy of its index. This is safe: nothing that hasn't expired goes.
 
+A merged segment can also take the last space before the list that names it fits. Then this is logged:
+
+```text
+WARN the disk is full and the space that was kept for this is used up, so a merged segment that isn't listed yet is deleted and its inputs stay
+```
+
+Nothing is lost: the segments it was made from stay, and are merged again later.
+
 Until the list is written, `segments_unusable` on `/status` counts the segment, also after a restart. It drops to 0
 again by itself. If the limit for these points was made longer in the meantime, that only happens once the points have
 expired under the new limit, and no other expired points are deleted until then. Setting the limit back ends this.

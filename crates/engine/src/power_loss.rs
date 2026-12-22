@@ -37,7 +37,10 @@ use tempfile::{TempDir, tempdir};
 
 use crate::{
     Description, DiskLimits, Durability, Engine, EngineError, EngineOptions, Hook,
-    checkpoint::tests::{is_long, keeps, limits},
+    checkpoint::{
+        Stage,
+        tests::{is_long, keeps, limits},
+    },
     retention::Moment,
 };
 
@@ -922,6 +925,8 @@ struct Test {
     expected: Vec<Seen>,
     /// Whether every segment must be readable once a start has gone on, since what can't be read has expired.
     leaves_all_readable: bool,
+    /// How often a merged segment was given up for room.
+    given_up: Arc<AtomicUsize>,
 }
 
 impl Test {
@@ -942,6 +947,7 @@ impl Test {
             steps,
             expected,
             leaves_all_readable: false,
+            given_up: Arc::default(),
         }
     }
 
@@ -951,7 +957,14 @@ impl Test {
             wall: 1_700_000_000_000,
             steady: Duration::ZERO,
         };
+        let given_up = Arc::clone(&self.given_up);
         let hook = Hook {
+            call: Some(Box::new(move |stage| {
+                if stage == Stage::MergeGivenUp {
+                    given_up.fetch_add(1, SeqCst);
+                }
+                Ok(())
+            })),
             clock: Some(Box::new(move || now)),
             ..Hook::default()
         };
@@ -1318,12 +1331,35 @@ fn fill_up_until_freed(test: &Test, synced: usize, freed: &mut usize) -> Option<
     was_full.then_some(images.after_losing_power)
 }
 
+/// The same, with a third segment, so that the three are merged. Once the merged segment is written, the manifest may
+/// not fit anymore.
+fn merged_expiry_steps() -> Vec<Step> {
+    let mut steps = expiry_steps();
+    let later = i64::try_from(2 * YEAR).unwrap();
+    let points = (1..4).map(|index| ("cpu", later - index, 1.0));
+    steps.insert(2, Step::Write(points.collect()));
+    steps
+}
+
 /// Without the space that Nova keeps, the files of segments whose points have all expired make room for the manifest
 /// that no longer lists them. Losing power before or after it must leave a database that starts, removes what is left
 /// by itself, and keeps everything else.
 #[test]
 fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
-    let mut test = Test::new(expiry_steps());
+    room_is_made_with_the_power(expiry_steps());
+}
+
+/// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
+/// power is lost before, after, or between the two copies of the manifest.
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
+    let given_up = room_is_made_with_the_power(merged_expiry_steps());
+    assert!(given_up > 0);
+}
+
+/// Returns how often a merged segment was given up.
+fn room_is_made_with_the_power(steps: Vec<Step>) -> usize {
+    let mut test = Test::new(steps);
     test.options.expiry_delay = Duration::ZERO;
     test.leaves_all_readable = true;
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
@@ -1339,10 +1375,15 @@ fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room(
             seen.insert((tree, image.progress))
         }));
     }
-    println!("{} images, made room {freed} times", images.len());
+    let given_up = test.given_up.load(SeqCst);
+    println!(
+        "{} images, made room {freed} times, gave up {given_up} merged segments",
+        images.len()
+    );
     assert!(freed > 0);
     let (problems, _) = test.recover_all(&images, false);
     assert!(problems.is_empty(), "{problems:#?}");
+    given_up
 }
 
 /// Writes that are larger than a page, so that what wasn't synchronized can be in several of them.
