@@ -34,7 +34,7 @@ use tokio::{
     task::{self, JoinHandle},
 };
 
-use crate::{Monitor, SharedEngine};
+use crate::{Monitor, SharedEngine, monitor::WriterEnd};
 
 /// Most memory that the writes in the queue and those being stored take, in units of [`MEMORY_UNIT`] bytes.
 /// Connections wait for it. This also bounds how many messages wait in the queue, since each holds some of it, and the
@@ -171,12 +171,14 @@ pub type TryCommit =
 struct Direct {
     try_commit: TryCommit,
     monitor: Arc<Monitor>,
+    /// Where the writer reports its end, and so does a write stored halfway.
+    end: WriterEnd,
 }
 
 /// Stops all writes if storing one ends halfway, as when the writer stops.
 struct Halfway<'a> {
     flow: &'a Flow,
-    monitor: &'a Monitor,
+    end: &'a WriterEnd,
     is_finished: bool,
 }
 
@@ -190,7 +192,7 @@ impl Drop for Halfway<'_> {
     fn drop(&mut self) {
         if !self.is_finished {
             self.flow.stopped.store(true, Ordering::Release);
-            self.monitor.report_writer_stopped();
+            self.end.report();
         }
     }
 }
@@ -250,17 +252,19 @@ impl WriteQueue {
             Durability::Always => 1,
             Durability::Group | Durability::Fast => usize::MAX,
         };
+        let end = monitor.writer_starts();
         let direct = (durability == Durability::Fast).then(|| {
             Arc::new(Direct {
                 try_commit,
-                monitor: Arc::clone(&monitor),
+                monitor,
+                end: end.clone(),
             })
         });
         let flow = Arc::new(Flow::default());
         let writer_flow = Arc::clone(&flow);
         let writer = task::spawn_blocking(move || {
             // Also when a panic ends it. Every later write is then refused.
-            let _stopped = ReportStopped(&monitor);
+            let _stopped = ReportStopped(end);
             commit_groups(receiver, max_writes, &writer_flow, |writes| {
                 engine.commit(writes)
             });
@@ -311,7 +315,7 @@ impl WriteQueue {
         let count = u64::try_from(writes.len()).unwrap_or(u64::MAX);
         let halfway = Halfway {
             flow,
-            monitor: &direct.monitor,
+            end: &direct.end,
             is_finished: false,
         };
         let DirectCommit { result, is_full } = match (direct.try_commit)(writes) {
@@ -578,11 +582,11 @@ impl Commit {
     }
 }
 
-struct ReportStopped<'a>(&'a Monitor);
+struct ReportStopped(WriterEnd);
 
-impl Drop for ReportStopped<'_> {
+impl Drop for ReportStopped {
     fn drop(&mut self) {
-        self.0.report_writer_stopped();
+        self.0.report();
     }
 }
 
@@ -1104,6 +1108,7 @@ mod tests {
         let monitor = Arc::new(Monitor::default());
         queue.direct = Some(Arc::new(Direct {
             try_commit,
+            end: monitor.writer_starts(),
             monitor: Arc::clone(&monitor),
         }));
         (queue, receiver, monitor)

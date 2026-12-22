@@ -416,7 +416,12 @@ pub async fn serve_replicated(
         write_task,
         &engine,
     )
-    .await
+    .await?;
+    // A replica serves again once its copy is in place. Until then it is starting, and nothing is wrong with it.
+    if replication.is_some_and(|hub| hub.has_copy()) {
+        monitor.start_again();
+    }
+    Ok(())
 }
 
 /// Waits for the signal to shut down, or until a replica received a copy from its primary, which goes in place of
