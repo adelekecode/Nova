@@ -51,7 +51,7 @@ pub use failover::{
 pub use primary::serve_replica;
 pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
-pub use report::{Report, measure};
+pub use report::{Report, measure, redis_info, redis_role};
 
 /// The versions of the protocol that this server speaks.
 const VERSION: u32 = 1;

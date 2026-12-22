@@ -17,7 +17,9 @@ Nova has not had a release yet.
   [RFC 0021](docs/rfcs/0021-replication.md), [RFC 0026](docs/rfcs/0026-automatic-failover.md)
 - **The documentation says what a client sees on a replica**: the primary shows a write at once, a replica a little
   later and in the primary's order, and Nova has nothing like Redis's `WAIT` yet. `check-config` warns about a
-  `max_replica_lag_ms` below 1000, at which an up-to-date replica comes and goes on `/ready`.
+  `max_replica_lag_ms` below 1000, at which an up-to-date replica comes and goes on `/ready`. Over Redis, `HELLO`
+  shows the role as `master` or `replica`, and `INFO` has a section `# Replication` with `role`, and on a replica
+  `master_host` and `master_port`, by which clients such as Lettuce find the primary. It said `master` on every server before.
   [What a client sees](docs/COMMANDS.md#what-a-client-sees-on-a-replica)
 - **nova-cli knows `REPLICA`**: it completes and explains it, and says what to do after `READ_ONLY`, `NO_MAJORITY`,
   `WITNESS` and `REPLACED`. A `REPLICA PROMOTE` or `REPLICA OF` whose answer was lost isn't sent again.

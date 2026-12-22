@@ -511,6 +511,12 @@ async fn a_planned_promotion_loses_nothing_and_the_old_primary_refuses_writes() 
     assert_eq!(terms.last().number, 2);
     assert_eq!(terms.last().start.get(), 5);
     assert_eq!(old.lock_state().terms, terms);
+    assert_replaced_names_no_primary(primary.address).await;
+    let (role, info) = shown_to_redis(replica.address).await;
+    assert_eq!(
+        (role.as_deref(), info[1].as_str()),
+        (Some("master"), "role:master")
+    );
 
     write(replica.address, "cpu", 6..=6).await;
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6]);
@@ -781,6 +787,11 @@ async fn check_witness(witness: &Server) {
     assert!(answers[1].starts_with("ERR WITNESS "), "{answers:?}");
     assert_eq!(answers[2], "PONG");
     assert!(answers[3].contains("role=witness"), "{answers:?}");
+    // Clients of Redis must not take a witness for the primary.
+    let hello = redis_lines(witness.address, &["HELLO", "2"], "modules").await;
+    assert!(!hello.iter().any(|line| line == "role"), "{hello:?}");
+    let info = ask_redis(witness.address, &["INFO", "replication"]).await;
+    assert!(info.starts_with('-'), "{info}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -970,6 +981,7 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
     let answer = try_write(old.address, "cpu", 5).await;
     assert!(answer.starts_with("ERR REPLACED "), "{answer}");
     assert!(answer.contains(&addresses[1].to_string()), "{answer}");
+    assert_replaced_names_no_primary(old.address).await;
     write(replica.address, "cpu", 5..=6).await;
     old.stop().await;
     // Also after a restart.
@@ -1535,4 +1547,110 @@ async fn over_redis_a_replica_refuses_writes_and_there_is_no_wait() {
     }
     replica.stop().await;
     primary.stop().await;
+}
+
+/// Sends one command over RESP 2, and returns the lines of the answer up to the one that `last` begins.
+async fn redis_lines(address: SocketAddr, words: &[&str], last: &str) -> Vec<String> {
+    let mut request = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(request, "${}\r\n{word}\r\n", word.len());
+    }
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(request.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(reader).lines();
+    let mut answer = Vec::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let is_last = line.starts_with(last);
+        answer.push(line);
+        if is_last {
+            break;
+        }
+    }
+    answer
+}
+
+/// Clients of Redis, such as Lettuce, find the primary from a replica with `INFO replication`, and `HELLO` says the role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_of_redis_see_the_role_and_the_primary() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    wait_until("the primary knows its replica", || {
+        hub.replicas()
+            .first()
+            .is_some_and(|replica| replica.confirmed.get() == 3)
+    })
+    .await;
+    drop(hub);
+
+    let info = redis_lines(
+        replica.address,
+        &["INFO", "replication"],
+        "master_repl_offset",
+    )
+    .await;
+    let port = primary.address.port();
+    for line in [
+        "# Replication".to_owned(),
+        "role:slave".to_owned(),
+        "master_host:127.0.0.1".to_owned(),
+        format!("master_port:{port}"),
+        "master_link_status:up".to_owned(),
+        "master_sync_in_progress:0".to_owned(),
+        "slave_repl_offset:3".to_owned(),
+        "slave_read_only:1".to_owned(),
+        "connected_slaves:0".to_owned(),
+        "master_repl_offset:3".to_owned(),
+    ] {
+        assert!(info.contains(&line), "{line} in {info:?}");
+    }
+    let info = redis_lines(primary.address, &["INFO"], "master_repl_offset").await;
+    for line in ["role:master", "connected_slaves:1", "master_repl_offset:3"] {
+        assert!(info.iter().any(|shown| shown == line), "{line} in {info:?}");
+    }
+    assert!(!info.iter().any(|shown| shown.starts_with("master_host")));
+
+    for (server, role) in [(&replica, "replica"), (&primary, "master")] {
+        let hello = redis_lines(server.address, &["HELLO", "2"], "modules").await;
+        let at = hello.iter().position(|line| line == "role").unwrap();
+        assert_eq!(hello[at + 2], role, "{hello:?}");
+    }
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Returns the role that `HELLO` shows, and the lines of the section `# Replication` of `INFO`.
+async fn shown_to_redis(address: SocketAddr) -> (Option<String>, Vec<String>) {
+    let hello = redis_lines(address, &["HELLO", "2"], "modules").await;
+    let role = hello
+        .iter()
+        .position(|line| line == "role")
+        .map(|at| hello[at + 2].clone());
+    let info = redis_lines(address, &["INFO", "replication"], "master_repl_offset").await;
+    let start = info.iter().position(|line| line == "# Replication");
+    (
+        role,
+        info[start.expect("a section # Replication")..].to_vec(),
+    )
+}
+
+/// Checks that a server that was replaced shows itself as a replica to clients of Redis, and names no primary: after a
+/// promotion by hand it only knows the name of the replica that took over.
+async fn assert_replaced_names_no_primary(address: SocketAddr) {
+    let (role, info) = shown_to_redis(address).await;
+    assert_eq!(role.as_deref(), Some("replica"));
+    assert_eq!(info[1], "role:slave", "{info:?}");
+    assert!(
+        info.iter().any(|line| line == "master_link_status:down"),
+        "{info:?}"
+    );
+    assert!(
+        !info
+            .iter()
+            .any(|line| line.starts_with("master_host") || line.starts_with("master_port")),
+        "{info:?}"
+    );
 }
