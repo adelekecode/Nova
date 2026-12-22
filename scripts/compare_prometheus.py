@@ -225,6 +225,12 @@ def vector(choose, depth):
     return Query(f"({{}} {operator}{matching} {{}})", *parts, matching=matching if operator == "%" else None)
 
 
+# Asked in every database, before the random queries. Prometheus answers -84 and Nova -88, see `is_rounded`.
+ROUNDED = Query(
+    "({} % {})", Query("((-51.1) ^ 13)", is_number=True), Query("100", is_number=True), is_number=True, matching=""
+)
+
+
 def random_times(choose, data):
     """Returns start, end, and step. Many steps are exactly where a point just belongs to a window, or just doesn't."""
     times = [time_ for points in data.values() for time_, _ in points]
@@ -396,6 +402,14 @@ def report(servers, data, query, times):
             print(write_key(series), ", ".join(near[-200:]))
 
 
+def queries(choose, data, count):
+    """Returns the queries for one database with their times."""
+    yield ROUNDED, (START, START, 1_000)
+    for _ in range(count):
+        query = vector(choose, choose.randrange(4)) if choose.random() < 0.95 else number(choose, 3)
+        yield query, random_times(choose, data)
+
+
 def check_one_database(options, seed, folder):
     """
     Returns how many answers had series, were empty, or were errors, and how many only differ by rounding. Ends the
@@ -429,9 +443,7 @@ def check_one_database(options, seed, folder):
             status, body = server.send("/v1/write", "\n".join(lines[first : first + 5_000]).encode())
             if status != 200:
                 sys.exit(f"Nova refused the data: {body.decode()}")
-        for _ in range(options.queries):
-            query = vector(choose, choose.randrange(4)) if choose.random() < 0.95 else number(choose, 3)
-            times = random_times(choose, data)
+        for query, times in queries(choose, data, options.queries):
             (kind, series), problem = compare(servers, query, times)
             if problem:
                 reduced = reduce(servers, query, times)
@@ -451,11 +463,12 @@ def main():
     parser.add_argument("--nova", type=Path, required=True, help="the program nova-server")
     parser.add_argument("--seed", type=int, default=random.randrange(2**32), help="repeats a run")
     parser.add_argument("--databases", type=int, default=5, help="how often to begin with new data")
+    parser.add_argument("--first-database", type=int, default=1, help="skips those before it, to repeat a later one")
     parser.add_argument("--queries", type=int, default=1_000, help="how many to send to each database")
     options = parser.parse_args()
     print(f"--seed {options.seed}", flush=True)
     total = {}
-    for number_ in range(options.databases):
+    for number_ in range(options.first_database - 1, options.first_database - 1 + options.databases):
         with tempfile.TemporaryDirectory() as folder:
             counts = check_one_database(options, f"{options.seed} {number_}", Path(folder))
         print(f"database {number_ + 1}: {counts}", flush=True)
