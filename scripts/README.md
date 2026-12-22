@@ -72,8 +72,9 @@ Linux. Redis needs its time series, which Homebrew's Redis doesn't have.
 ## Comparing PromQL with Prometheus
 
 `scripts/compare_prometheus.py` asks Nova and a real Prometheus the same random queries about the same random data. CI
-runs it with a fixed number, and each week with others. It prints the number, which repeats a run with `--seed`. If an
-answer differs, it prints the smallest query that shows it, with the data.
+runs it with fixed numbers, and each week with others. It prints the number, which repeats a run with `--seed`, or only
+a later database of it with `--first-database`. If an answer differs, it prints the smallest query that shows it, with
+the data.
 
 Powers can differ in their last digit, because Go calculates them in its own way, and `%` makes a large number's last
 digit the first one of its answer. So if the smallest query that differs is a `%`, the script asks both servers for its
