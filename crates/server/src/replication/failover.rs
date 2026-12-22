@@ -1174,7 +1174,6 @@ async fn take_over(hub: &Arc<Hub>, term: u64, id: TermId) -> Result<(), Refusal>
     Ok(())
 }
 
-/// Acts on the primary that the voters chose: an old primary refuses writes, and a replica follows the new one.
 /// Follows the primary that the voters chose, and answers a request to stand that this ends.
 async fn new_primary(
     hub: &Arc<Hub>,
@@ -1196,6 +1195,8 @@ async fn new_primary(
     }
 }
 
+/// Acts on the primary that the voters chose: an old primary refuses writes, or learns the new one's address if the
+/// replica told it first, and a replica follows the new one.
 async fn follow_elected(
     hub: &Arc<Hub>,
     plan: &Plan,

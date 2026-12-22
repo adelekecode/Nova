@@ -83,8 +83,8 @@ pub enum Output {
     Promote { term: u64, term_id: TermId },
     /// It was the primary, and learned of the newer term `term`. It must stop confirming writes at once.
     StepDown { term: u64 },
-    /// The voter at this place is the primary of `term`, as far as this one knows. `address` is the one that the primary
-    /// sent when it won, and empty when this voter learned of the primary from a beat.
+    /// The voter at this place is the primary of `term`, as far as this one knows. `address` is the one that the
+    /// primary sent when it won, and empty when this voter learned of the primary from a beat.
     Follow {
         voter: usize,
         term: u64,
@@ -193,7 +193,8 @@ pub struct Node {
     /// Until when `REPLICA PROMOTE` asked this voter to stand, so that it stands again at once when the primary
     /// releases its lease, in case its first `ASK` came before the release.
     asked_until: Millis,
-    /// Whether `REPLICA PROMOTE` asked it to stand while it still owed a primary its lease: it stands once that is over.
+    /// Whether `REPLICA PROMOTE` asked it to stand while it still owed a primary its lease: it stands once that is
+    /// over.
     stand_waiting: bool,
     /// Whether this primary keeps quiet, since its disk keeps writes waiting: it asks for no lease meanwhile.
     quiet: bool,
@@ -329,10 +330,10 @@ impl Node {
 
     /// Notes whether the server hands over, or handed over, its writes to a replica, and isn't the primary. It then
     /// stands by itself only for the term right after its history's, and not at all once it gave up its lease, as long
-    /// as it knows: the replica may win then, and this server goes on by itself if it asked to and the replica
-    /// doesn't. After a restart, it doesn't know, and may stand. Winning that term proves that nobody else won it, and nobody won a later one before, since every
-    /// majority shares a voter with this one, which would have refused it. So it lacks nothing that another primary
-    /// confirmed. In a later term, it could.
+    /// as it knows: the replica may win then, and this server goes on by itself if it asked to and the replica doesn't.
+    /// After a restart, it doesn't know, and may stand. Winning that term proves that nobody else won it, and nobody
+    /// won a later one before, since every majority shares a voter with this one, which would have refused it. So it
+    /// lacks nothing that another primary confirmed. In a later term, it could.
     pub fn set_handed_over(&mut self, handed_over: bool) {
         if !handed_over {
             self.handed_over = None;
@@ -421,8 +422,8 @@ impl Node {
         self.lease_left(now) > 0
     }
 
-    /// Keeps a primary quiet, or lets it speak again: while it is quiet, it sends no rounds, so its lease runs out as if
-    /// it were paused, and a replica may take over. Its `BEAT` still says whom it reaches. Once it speaks again, it
+    /// Keeps a primary quiet, or lets it speak again: while it is quiet, it sends no rounds, so its lease runs out as
+    /// if it were paused, and a replica may take over. Its `BEAT` still says whom it reaches. Once it speaks again, it
     /// holds a lease as soon as a majority still takes it for the primary. Unlike [`Node::release`], this tells the
     /// voters nothing, so that nothing they receive late can make them vote while it holds a lease again.
     pub const fn set_quiet(&mut self, quiet: bool) {

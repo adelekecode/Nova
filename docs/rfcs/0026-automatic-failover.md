@@ -320,9 +320,9 @@ Servers are updated one at a time. Two voters of the same version are a majority
 is alone: nobody votes with it. So the second server to be updated decides what happens.
 
 - If the one left alone is a replica or the witness, nothing stops. The primary keeps its lease with the other new one.
-- If the one left alone is the primary, it can't renew its lease, and refuses writes once it ends. The two new ones elect
-  the replica, as after any failure of the primary, after the lease and the extra wait: 5 seconds with the defaults.
-  Writes stop until then, and the old primary follows the new one once it is updated too.
+- If the one left alone is the primary, it can't renew its lease, and refuses writes once it ends. The two new ones
+  elect the replica, as after any failure of the primary, after the lease and the extra wait: 5 seconds with the
+  defaults. Writes stop until then, and the old primary follows the new one once it is updated too.
 
 So the primary has to be among the first two:
 
