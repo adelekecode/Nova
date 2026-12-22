@@ -2315,15 +2315,17 @@ impl Shared {
         }
     }
 
+    /// Changes the rules as [`SharedRules::change`] does, with `log` writing the change to the log.
     fn change_rules(
         &self,
         change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+        log: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
         let store = |rules: &StoredRules| {
             let store = || Ok(store_rules(&self.directory, rules)?);
             self.with_reserve(store)
         };
-        let is_changed = self.rules.change(store, change)?;
+        let is_changed = self.rules.change(store, change, log)?;
         if is_changed {
             self.require(RequiredFiles::RULES);
         }

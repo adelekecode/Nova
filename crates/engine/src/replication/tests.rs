@@ -19,6 +19,7 @@ use crate::{
     Durability, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{Stage, tests::hook},
     logs,
+    rollups::{Rollup, RollupFunctions},
 };
 
 const STREAM: [u8; 16] = [5; 16];
@@ -457,6 +458,51 @@ fn a_new_log_carries_out_an_unfinished_command_first() {
     drop(engine);
     let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
     assert_eq!(timestamps(&engine, "cpu"), [2, 3]);
+}
+
+/// A rule that is refused never reaches the log, or every later write and the next start would carry it out again.
+#[test]
+fn a_refused_rule_leaves_no_trace_in_the_log() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    let position = engine.replication_position().unwrap();
+    let years = Retention::from_millis(10 * 365 * 24 * 60 * 60 * 1000);
+    // The pattern can't be compiled, which only the rules find out.
+    let error = engine
+        .set_retention(selector(r#"cpu{a=~"("}"#), years)
+        .unwrap_err();
+    assert!(!error.is_storage_failure(), "{error}");
+    assert_eq!(engine.replication_position(), Some(position));
+    assert!(engine.shared.lock_log().unfinished.is_none());
+    engine.write(key("cpu"), &Point::new(2, 1.0)).unwrap();
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 2]);
+    assert!(engine.retention_rules().is_empty());
+}
+
+/// Removing a rollup is the last change when a quiet server stops, and the start finds it done.
+#[test]
+fn a_removed_rollup_doesnt_keep_a_start_from_working() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let selector = selector("cpu");
+    let rollup = Rollup {
+        name: Rollup::default_name(&selector.metric, 60_000),
+        selector,
+        width_ms: 60_000,
+        functions: RollupFunctions::ALL,
+        retention: Retention::FOREVER,
+    };
+    let name = rollup.name.clone();
+    engine.set_rollup(rollup).unwrap();
+    engine.remove_rollup(&name).unwrap();
+    let position = engine.replication_position().unwrap();
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(engine.replication_position(), Some(position));
+    assert!(engine.rollups().is_empty());
 }
 
 /// A deletion stays listed while its log is the last one, so that a start knows that it was stored.
