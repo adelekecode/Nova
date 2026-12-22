@@ -1,0 +1,19 @@
+# Nova as a data source of the type Prometheus, which Grafana has without a plugin.
+apiVersion: 1
+
+datasources:
+  - name: Nova
+    uid: nova
+    type: prometheus
+    access: proxy
+    url: http://nova:7424/prometheus
+    isDefault: true
+    basicAuth: true
+    basicAuthUser: default
+    jsonData:
+      # How often Prometheus sends points, so that $__rate_interval spans enough of them.
+      timeInterval: 10s
+      httpMethod: POST
+    secureJsonData:
+      basicAuthPassword: $NOVA_PASSWORD
+    editable: false
