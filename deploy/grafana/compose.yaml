@@ -1,0 +1,76 @@
+# Nova with Grafana, and a Prometheus that brings in Nova's own metrics. From this directory, make a password first,
+# which Compose reads from the file .env:
+#   echo "NOVA_PASSWORD=$(openssl rand -hex 32)" > .env
+#   docker compose up --detach --wait
+# Then open http://127.0.0.1:3000. README.md says what is there.
+name: nova-grafana
+
+services:
+  nova:
+    build:
+      context: ../..
+      args:
+        # Shown by `INFO`. Set it with: export NOVA_COMMIT="$(git rev-parse HEAD)"
+        NOVA_COMMIT: ${NOVA_COMMIT:-}
+    environment:
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing. The first lines of compose.yaml say how to make one}
+      # PromQL for Grafana, and writes from Prometheus.
+      NOVA_HTTP_LISTEN: 0.0.0.0:7424
+      # /metrics, which Prometheus reads.
+      NOVA_STATUS_LISTEN: 0.0.0.0:7423
+    ports:
+      # Connections aren't encrypted. Without 127.0.0.1, others on the network could read the password and the data,
+      # and Docker opens the port even if a firewall such as ufw blocks it.
+      - "127.0.0.1:7422:7422"
+      - "127.0.0.1:7424:7424"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # On SIGTERM, Nova gives clients up to five seconds and then writes everything to disk.
+    stop_grace_period: 30s
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    depends_on:
+      nova:
+        condition: service_healthy
+    environment:
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing}
+    # Prometheus reads passwords only from files, so the password goes into one that only its own user can read.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        umask 077 && printf %s "$$NOVA_PASSWORD" > /prometheus/nova-password &&
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+        --storage.tsdb.retention.time=2h
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    depends_on:
+      nova:
+        condition: service_healthy
+    environment:
+      # Read by provisioning/datasources/nova.yaml.
+      NOVA_PASSWORD: ${NOVA_PASSWORD:?is missing}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Anyone who can open the page sees the dashboards, and only the admin can change them.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/nova-server.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  data:
+  grafana:

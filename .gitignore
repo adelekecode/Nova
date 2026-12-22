@@ -10,4 +10,5 @@ nova-data/
 /.venv/
 # Holds the password for compose.yaml.
 /.env
+/deploy/grafana/.env
 

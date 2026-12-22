@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: Nova
+    folder: Nova
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
