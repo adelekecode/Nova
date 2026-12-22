@@ -350,6 +350,14 @@ impl Report {
             if let Some(failing) = &failover.failing {
                 line("failover_failing", failing.clone());
             }
+            if !failover.refused.is_empty() {
+                let refused: Vec<_> = failover
+                    .refused
+                    .iter()
+                    .map(|(voter, code)| format!("{voter} {code}"))
+                    .collect();
+                line("failover_refused", refused.join(", "));
+            }
         }
         lines
     }

@@ -96,7 +96,7 @@ answers no queries, and refuses every command but logging in, `VOTE`, `REPLICA`,
 | `failover` | `off` by default. `observe` votes and logs what it would do, but never promotes. `on` promotes |
 | `voters` | The address of every voter, this one included. All of them need the same list |
 | `failover_lease_ms` | How long a primary's lease lasts. 4,000 by default. Voters wait 1,000 more |
-| `max_failover_lag_ms` | A replica that was further behind than this at its last contact never [takes over by itself](#who-takes-over). 10,000 by default |
+| `max_failover_lag_ms` | A replica whose data may be older than this never [takes over by itself](#who-takes-over): it was further behind at its last contact with the primary, or the other voters heard from the primary for longer after it. 10,000 by default |
 | `failover_stall_ms` | How long writes may wait for a [hung disk](#a-hung-disk) before the primary stops asking for a lease. 30,000 by default |
 | `witness` | This server only votes |
 
@@ -173,6 +173,7 @@ A voter says yes if all of these are true, and otherwise says no with the reason
 | The lease that it last confirmed is over by its clock, with the extra second | The old primary has stopped |
 | The candidate's history is at least as long as its own: a later last term, or the same and at least the same position | Raft's rule. A witness has no history, so this always holds for it |
 | No other replica told it in the last 2 seconds that it has a longer history | Prefer the replica that has the most |
+| The candidate's data is at most its `max_failover_lag_ms` old, by what this voter heard: the candidate's lag at its last contact with the primary, and the time that the primary went on after that, until the voter last heard from it | A replica cut off long ago, while the primary went on with the others, lacks what the primary confirmed meanwhile. The candidate can't tell that itself. A voter that has heard from no primary since it started can't tell either, and says yes |
 | The checksum of the list of voters and the stream are its own | Voters from different setups never mix |
 
 With a majority, the candidate takes over as in steps 5 and 6 of [the planned
@@ -193,7 +194,7 @@ sender's highest term.
 | --- | --- | --- |
 | 20 `BEAT` | Any server with data | Its role, its last term with its ID, its position, and for the primary the number of the round |
 | 21 `LEASE` | Voter | The number of the round that it confirms |
-| 22 `ASK` | Candidate | The new term with its ID, its last term, and its position |
+| 22 `ASK` | Candidate | The new term with its ID, its last term, and its position. Then how old its data may be: how far behind it was at its last contact with the primary, how long ago that was less 1.2 s, and its `max_failover_lag_ms`. Or instead that it is forced, isn't a replica, or doesn't know |
 | 23 `VOTED` | Voter | Yes or no for that term, with a code for the reason |
 | 24 `NEW_PRIMARY` | New primary | Its term and the address that clients use |
 | 25 `RELEASE` | Primary | It gives up its lease, in a [planned promotion](#part-3-what-changes-for-rfc-0021). It carries the last round that the primary sent, so that a voter that answered a newer round ignores it |
@@ -206,6 +207,36 @@ writes at once, before its lease ends.
 
 Only a replica that has the whole copy, follows the same stream, and was at most `max_failover_lag_ms` behind at its
 last contact with the primary stands. RFC 0021 measures that in seconds, by the primary's clock.
+
+That alone doesn't show how much it lacks: a replica cut off from the primary long ago, while the primary went on with
+the other voters, was up to date at its last contact. So it sends with `ASK` how far behind it was then, how long ago
+that was by its own clock, and its own `max_failover_lag_ms`. Each voter adds the time that the primary went on after
+that contact, by when it last heard a `BEAT` of the primary, and refuses with `OLD_DATA` if the sum is over the limit.
+No two clocks are compared: each side counts only time that passed by its own. The limit travels in `ASK`, so it is
+set where the data is, on the replica, and a witness needs no setting for it.
+
+- A replica hears where the primary is once a second, by RFC 0021, and the voters hear a `BEAT` more often. So the
+  replica leaves 1.2 seconds out of the time since its last contact: one such message and a margin for its delivery.
+  Otherwise a replica that has everything would seem up to a second older than it is, and with a small limit never
+  win. Its lag at that contact counts in full.
+- The candidate judges its own data in the same way, by when its own voter last heard the primary, and doesn't vote
+  for itself if it is too old. Its replication link may have broken while its voter link didn't, so it may know that
+  the primary went on when the other voters can't tell.
+- Only a replica sends an age. A server that hands over has every change that it confirmed as the primary, and what it
+  heard as a replica, before it was promoted, says nothing about that: it sends that it isn't a replica, and the voters
+  don't judge it. A replica that heard from no primary since it started sends that it doesn't know, and a voter that
+  heard from a primary refuses it. `REPLICA PROMOTE FORCE` sends that it is forced.
+- A voter that has heard no primary since it started says yes, since it can't tell. If the primary goes on with the
+  witness, and the witness restarts just before the election, a replica cut off long ago can win as before this check,
+  without the changes that it lacks, unless it knows itself: these stay in the old primary's log, as after any
+  takeover, which helps only if its disk survived. Once the restarted voter hears from a primary again, it judges
+  again.
+- Time counts by a clock that can't be set. On a server that was suspended, such as a paused virtual machine, it may
+  not have run meanwhile, so that server counts too little time since its last contact, as with the lease.
+
+`REPLICA PROMOTE` without `FORCE` says which voters refused the replica, and why. For `OLD_DATA` it says that `FORCE`
+takes over without the changes that the replica lacks. They stay in the old primary's log, which helps only if its disk
+survived.
 
 If no replica qualifies, **nothing is promoted.** `/status` and `REPLICA` say why, and a person decides with
 `REPLICA PROMOTE FORCE`, which still asks the voters but skips the limit.
@@ -241,7 +272,7 @@ the replica's disk is likely as full, and moving doesn't help.
 | In RFC 0021 | With `failover` |
 | --- | --- |
 | `REPLICA PROMOTE` | Asks the voters for the next term. The old primary stops writes, and sends `RELEASE` once the replica has its last change, so the voters needn't wait, and nothing is lost |
-| `REPLICA PROMOTE FORCE` | Also asks the voters, but ignores `max_failover_lag_ms` |
+| `REPLICA PROMOTE FORCE` | Also asks the voters, but ignores `max_failover_lag_ms`, and they don't judge the age of its data |
 | Two replicas promoted at the same time | Can't happen. A term has one winner |
 | The old primary waits 5 s at its start | It waits for a lease instead |
 | `min_replicas` | Refused. The lease replaces it |
@@ -308,9 +339,10 @@ replicas before writes are confirmed, which RFC 0021 leaves for later.
 
 - Without `failover`, nothing changes, and `VOTES` doesn't exist.
 - `failover = "observe"` can run next to manual promotion for as long as an operator wants, to see what it would do.
-- Version 2 of `VOTE` added the round to `RELEASE`. A voter of version 1 would follow a `RELEASE` that came late, so the
-  two don't vote together: each refuses the other with `REPLICATION_VERSION`, logs it, and `REPLICA` shows it as
-  `failover_failing`. See [updating from version 1](#updating-from-version-1-of-vote).
+- Version 2 of `VOTE` added the round to `RELEASE`, and the age of the candidate's data to `ASK`. A voter of version 1
+  would follow a `RELEASE` that came late, so the two don't vote together: each refuses the other with
+  `REPLICATION_VERSION`, logs it, and `REPLICA` shows it as `failover_failing`. See [updating from version
+  1](#updating-from-version-1-of-vote).
 - A server of the previous minor version can't vote. Upgrade with `failover = "observe"`, as in [RFC
   0021](0021-replication.md#servers-with-different-versions), and set it back to `on` when all three are new.
 - Turning it off leaves `VOTES` in place. Turning it on again checks that the stream and the list match.
@@ -370,7 +402,8 @@ go in, messages and stored files come out. That allows a simulation of thousands
   step, pauses, and clocks whose speeds differ by up to 10%. A checker with the simulation's own clock fails if two
   servers hold a lease at the same moment, or two win the same term.
 - **No change is dropped.** With writes running: every confirmed change is on the new primary, or in a replaced file.
-- **The lag limit.** A replica that is further behind than `max_failover_lag_ms` never wins without `FORCE`.
+- **The lag limit.** A replica that is further behind than `max_failover_lag_ms` never wins without `FORCE`, nor one cut
+  off long before the primary stopped.
 - **Planted mistakes,** which the checker must find: counting the lease from the answer instead of from sending,
   forgetting to synchronize `VOTES`, voting before the extra second, checking the lease when a write arrives instead of
   when it is confirmed.
@@ -427,6 +460,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | `voters_user`, `voters_password_file`, `voters_tls_ca` | Also `voters_tls` and `voters_allow_unencrypted`, as for a replica and its primary. A voter on another machine needs one of them |
 | `REPLICA` shows failover | It shows the mode, the term, the primary that the voters know, the lease left on the primary, how many voters it reaches, and whether failover fails. Why it fails is in `/status`, since `REPLICA` answers one line |
 | A replica doesn't stand while its clock or default expiry differs | Built. It compares its clock with the one that the primary sent last in `STATE`, plus the time since by a clock that can't be set, and the default limit that the primary sends there, which was always 0 before. `REPLICA` shows `clock_off_ms` and `fits_primary=false`, and `/status` shows `unfit_to_promote` with what differs. A person can still promote it, and the answer says what differs |
+| A replica that was at most `max_failover_lag_ms` behind at its last contact may stand | That says nothing of what the primary confirmed **after** that contact. A replica cut off on both links, while the primary went on with the witness, could take over once the primary stopped, without those writes. Judging that on the replica alone, with the time since its last contact, kept an up-to-date replica from ever taking over after a witness that was away for longer than the limit. So the **other voters judge it**, as above. `REPLICA` shows the voters that refused the replica in its last election, with their reasons, as `failover_refused`, and so does `/status` |
 | A candidate that a voter refused asks again after its candidacy, 2 s later | A voter that refused it with `LeaseHeld` is **asked again 100 ms later**, with the same term, until the candidacy ends: its wait often ends a few milliseconds after it refused. The weekly network test found that, with three data servers, a replica that had lost only the primary asked at its own rhythm, just before the other replica's wait for the lease ended. The other stood right after with fewer changes, was refused, and the takeover took 7.1 s. With a witness, which never stands, the same costs up to 2 s. A voter writes `voted` to its log only when its answer to that candidate changes, so the asks don't fill it |
 | The random wait keeps two replicas from asking at the same moment | Not reliably: two replicas with the same history could still ask within one round trip, each vote for itself, and **split the term**, about 5 times in 100 in the simulation with three data servers. A replica now waits 500 ms for each replica that should go first, by history and then by place, before its random wait of up to 250 ms, as Redis Cluster ranks replicas by their offset. A replica that is down stops counting once its last report is 2 s old |
 
