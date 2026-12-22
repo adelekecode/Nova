@@ -730,8 +730,12 @@ impl SegmentStore {
             required: self.manifest.required.with(self.required_next),
             rollups,
         };
-        self.is_uncertain = true;
-        manifest.store(&self.directory)?;
+        // The manifest on disk stays the one here as long as no copy of the new one can be in place. If one can, or
+        // could after an earlier attempt, only a manifest that was written in full says which is.
+        let mut may_be_in_place = false;
+        let stored = manifest.store_noting(&self.directory, &mut may_be_in_place);
+        self.is_uncertain |= may_be_in_place;
+        stored?;
         self.is_uncertain = false;
         self.rollups.clone_from(&manifest.rollups);
         self.manifest = manifest;
