@@ -8,6 +8,7 @@ Small helpers for development. They fail clearly, document what they need, and c
 `sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
 `nova`, the programs in `/usr/local/bin`, `/etc/nova/nova.toml`, and the unit of systemd, and starts Nova.
 [OPERATIONS.md](../docs/OPERATIONS.md#as-a-service) explains it. CI runs it on Linux for every change.
+`scripts/test_install.sh` tests, without systemd, how it tells whether a server is the primary.
 
 ## Versions
 

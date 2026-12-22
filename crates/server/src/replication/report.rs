@@ -255,6 +255,8 @@ impl Hub {
     ///
     /// Says why it isn't the primary.
     pub fn primary_readiness(&self) -> Result<(), &'static str> {
+        // scripts/install.sh restarts a server that votes for automatic failover only if /ready?role=primary gives
+        // exactly this reason, and takes the reason below for a primary. Change them together with the script.
         if !self.role().accepts_writes() {
             return Err("not the primary");
         }
