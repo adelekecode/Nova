@@ -35,7 +35,7 @@ pub enum Error {
         limit: usize,
     },
     /// The server answered that it can't carry out the request.
-    #[error("{code}: {message}")]
+    #[error("{code}: {message}{}", note(.code, .message))]
     Refused {
         /// What is wrong. It stays the same across releases, unlike the message.
         code: String,
@@ -53,14 +53,30 @@ pub enum Error {
     Unexpected(String),
 }
 
+/// Codes with which a server refuses a write because it isn't the primary, or can't be sure that it still is.
+/// Another server can take over within seconds.
+const NOT_PRIMARY: [&str; 3] = ["READ_ONLY", "REPLACED", "NO_MAJORITY"];
+/// The code of a primary that can't reach a majority of the voters. It checks that again before it answers, so
+/// a write with this answer may have been stored.
+const NO_MAJORITY: &str = "NO_MAJORITY";
+
 impl Error {
     /// Whether the server may have carried out the request although there is no confirmation.
     ///
     /// If this is false, the request had no effect. Requests for
     /// [`write_many`](crate::Client::write_many) are the exception, because it can send several.
     #[must_use]
-    pub const fn is_uncertain(&self) -> bool {
-        matches!(self, Self::Lost(_) | Self::Timeout | Self::Unexpected(_))
+    pub fn is_uncertain(&self) -> bool {
+        match self {
+            Self::Lost(_) | Self::Timeout | Self::Unexpected(_) => true,
+            Self::Refused { code, .. } => code == NO_MAJORITY,
+            _ => false,
+        }
+    }
+
+    /// Whether the server refused this because another one is or may become the primary.
+    pub(crate) fn is_not_primary(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if NOT_PRIMARY.contains(&code.as_str()))
     }
 
     /// Reads an answer that starts with `ERR`.
@@ -77,5 +93,14 @@ impl Error {
     pub(crate) fn unexpected(answer: &impl fmt::Display) -> Self {
         const MAX_CHARACTERS: usize = 100;
         Self::Unexpected(answer.to_string().chars().take(MAX_CHARACTERS).collect())
+    }
+}
+
+/// Says what [`Error::is_uncertain`] says, unless the server did already.
+fn note(code: &str, message: &str) -> &'static str {
+    if code == NO_MAJORITY && !message.contains("may have been stored") {
+        ". The write may have been stored"
+    } else {
+        ""
     }
 }

@@ -48,11 +48,20 @@
 //! | The server closed the connection because it needed the place, and says that it did not read the request | Repeated | Repeated |
 //! | The connection was lost before the answer arrived | Repeated | [`Error::Lost`], or repeated with [`Options::repeat_writes`] |
 //! | No answer arrived in time | [`Error::Timeout`] | [`Error::Timeout`] |
+//! | The server isn't the primary: `READ_ONLY` or `REPLACED` | [`Error::Refused`] | Repeated for up to 10 seconds |
+//! | The server can't confirm that it is still the primary: `NO_MAJORITY` | [`Error::Refused`] | [`Error::Refused`], or repeated for up to 10 seconds with [`Options::repeat_writes`] |
 //! | The server refused the request, or the password | [`Error::Refused`] | [`Error::Refused`] |
 //!
 //! Requests without an answer in time aren't repeated, because the server may still be busy with the first
 //! one. Changes of how long points are kept are never repeated once they were sent. [`Options::reconnect`] can
-//! turn all repetitions off. [`Error::is_uncertain`] tells whether a failed write may have been stored.
+//! turn all repetitions off, and so can 0 [`Options::retries`]. [`Error::is_uncertain`] tells whether a failed
+//! write may have been stored, which is the case after `NO_MAJORITY`.
+//!
+//! Replication and automatic failover in Nova are still being worked on, so don't rely on them yet. After one of
+//! their refusals, the connection is closed, and a write is repeated on a new one, with pauses that grow to a
+//! second. Choosing another primary takes about 5 seconds, so an address that always leads to the primary, such
+//! as a name or a load balancer that asks the servers' `/ready?role=primary`, then reaches the new one. Other
+//! failures keep their own number of [retries](Options::retries).
 //!
 //! # Security
 //!
@@ -75,7 +84,7 @@ use std::{
     io::{self, ErrorKind},
     ops::RangeInclusive,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nova_protocol::{Command, QueryCommand, RetentionCommand, parse_result, parse_retention_list};
@@ -103,6 +112,11 @@ use requests::{EncodedPoint, Requests};
 const MAX_REQUESTS_AHEAD: usize = 64;
 /// How long to wait before the first repetition.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
+/// How long writes are repeated while servers answer that they aren't the primary, or can't be sure that they
+/// still are. Another server takes over in about 5 seconds.
+const FAILOVER_WAIT: Duration = Duration::from_secs(10);
+/// The longest pause between such repetitions.
+const MAX_FAILOVER_PAUSE: Duration = Duration::from_secs(1);
 
 /// A connection pool for one Nova server. Clones share it.
 #[derive(Clone)]
@@ -423,10 +437,34 @@ impl Client {
         } else {
             0
         };
+        // Until when writes are repeated after a server answered that it isn't the primary.
+        let mut failover_end = None;
+        let mut failover_pause = FIRST_PAUSE;
         loop {
             let result = self.try_send(requests, &mut answers).await;
-            if let Some(refusal) = answers.iter().find_map(|answer| Error::from_answer(answer)) {
-                return Err(refusal);
+            let mut refused = answers.iter().enumerate();
+            let refusal =
+                refused.find_map(|(index, answer)| Some((index, Error::from_answer(answer)?)));
+            if let Some((index, refusal)) = refusal {
+                let is_repeated = options.reconnect && options.retries > 0;
+                if !(refusal.is_not_primary() && effect == Effect::Write && is_repeated) {
+                    return Err(refusal);
+                }
+                // Nothing was stored, unless the answer was NO_MAJORITY.
+                let can_repeat = !refusal.is_uncertain() || options.repeat_writes;
+                if refusal.is_uncertain() {
+                    uncertainty = Some(refusal.clone());
+                }
+                let end = *failover_end.get_or_insert_with(|| Instant::now() + FAILOVER_WAIT);
+                if !can_repeat || Instant::now() + failover_pause > end {
+                    return Err(uncertainty.unwrap_or(refusal));
+                }
+                // The connection is closed, so the next one goes to the address again, which can lead to
+                // the new primary. Later requests are sent again too, so that the order stays.
+                answers.truncate(index);
+                sleep(failover_pause).await;
+                failover_pause = failover_pause.saturating_mul(2).min(MAX_FAILOVER_PAUSE);
+                continue;
             }
             let (error, can_repeat) = match result {
                 Ok(()) => return Ok(answers),
@@ -464,6 +502,7 @@ impl Client {
     ) -> Result<(), Failure> {
         let options = self.options();
         let mut lease = self.0.pool.take(options).await.map_err(Failure::NotSent)?;
+        let start = answers.len();
         let result = lease
             .connection()
             .exchange(
@@ -475,7 +514,14 @@ impl Client {
             .await;
         match result {
             Ok(()) => {
-                lease.give_back(options);
+                let mut refusals = answers[start..]
+                    .iter()
+                    .filter_map(|answer| Error::from_answer(answer));
+                let is_from_old_primary = refusals.any(|refusal| refusal.is_not_primary());
+                // Another server may have taken over. A new connection to the same address can reach it.
+                if !(is_from_old_primary && options.reconnect) {
+                    lease.give_back(options);
+                }
                 Ok(())
             }
             Err(Interrupted::Unread) => {
