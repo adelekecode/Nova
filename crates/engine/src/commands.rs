@@ -5,10 +5,7 @@
 //! the file can't be stored afterwards, the change is carried out again before anything else is written, and a start
 //! after a crash carries out the last command of the last log if the files lack it.
 
-use std::{
-    mem,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use nova_index::IndexError;
 use nova_storage::{Wal, WalFrame};
@@ -370,25 +367,22 @@ impl Shared {
     /// Carries out a command again whose record is in the log, but whose file couldn't be stored. Nothing else may be
     /// written before that worked.
     ///
-    /// A new log that a start put off for that begins afterwards, unless a deletion has begun one already.
+    /// A new log that a start put off for that begins afterwards. Until both worked, nothing else is written.
     pub fn finish_command(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
-        let Some(command) = log.unfinished.take() else {
-            return Ok(());
-        };
-        info!(
-            ?command,
-            "carrying out a change again that the log has, but not its file"
-        );
-        let number = log.number;
-        self.carry_out(log, &command, Record::Logged)?;
-        log.after_unfinished.retry = None;
-        if mem::take(&mut log.after_unfinished.is_new_log_due) && log.number == number {
-            if let Err(error) = self.try_replace_log(log) {
-                log.after_unfinished.is_new_log_due = true;
-                return Err(error);
-            }
+        if let Some(command) = log.unfinished.take() {
+            info!(
+                ?command,
+                "carrying out a change again that the log has, but not its file"
+            );
+            self.carry_out(log, &command, Record::Logged)?;
+        }
+        // Until it exists, nothing is written, so that nothing goes into this log under the old term.
+        if log.after_unfinished.is_new_log_due {
+            self.try_replace_log(log)?;
+            log.after_unfinished.is_new_log_due = false;
             self.note_limit_change(log);
         }
+        log.after_unfinished.retry = None;
         Ok(())
     }
 
@@ -396,7 +390,7 @@ impl Shared {
     /// server doesn't wait for the next write. After a failure, it waits a while before the next attempt.
     pub fn retry_unfinished(&self) {
         let mut log = self.lock_log();
-        if log.unfinished.is_none()
+        if !log.is_waiting()
             || log
                 .after_unfinished
                 .retry

@@ -442,7 +442,7 @@ impl Wal {
         position: Option<&LogPosition>,
     ) -> Result<Self, WalError> {
         let path = path.as_ref();
-        if file_len(path)?.is_some() && Self::has_frames(path)? {
+        if file_len(path)?.is_some() && Self::has_writes(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
         let salt = format::random_salt()?;
@@ -612,6 +612,25 @@ impl Wal {
         }
         let is_salted = matches!(recognize(window), Start::Salted(_));
         Ok(!is_salted || window.len() > START_BYTES)
+    }
+
+    /// Returns whether creating a log again would lose anything: whether it holds more than an intact start and the
+    /// intact position that it begins with. An attempt to create it can fail after it has its name, and the next one
+    /// has to be able to replace it. An unfinished or damaged frame counts as a write.
+    fn has_writes(path: &Path) -> Result<bool, WalError> {
+        if !Self::has_frames(path)? {
+            return Ok(false);
+        }
+        let mut reader = FrameReader::new(File::open(path)?);
+        let Ok(format @ Format::Salted(_)) = reader.begin() else {
+            return Ok(true);
+        };
+        let offset = reader.offset();
+        let Frame::Position { len, .. } = parse(format, reader.window()?, offset, false) else {
+            return Ok(true);
+        };
+        reader.advance(len);
+        Ok(!reader.window()?.is_empty())
     }
 
     /// Replaces a WAL file whose contents were stored elsewhere with a small marker.

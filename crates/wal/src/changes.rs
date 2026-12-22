@@ -309,6 +309,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_log_that_holds_only_its_position_is_created_again() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log.wal");
+        drop(Wal::create_at(&path, Some(&position())).unwrap());
+        let next = LogPosition {
+            position: 42,
+            ..position()
+        };
+        let mut wal = Wal::create_at(&path, Some(&next)).unwrap();
+        assert_eq!(Wal::read_position(&path).unwrap(), Some(next));
+        let only_position = std::fs::read(&path).unwrap();
+        wal.append_frames(&[write(1)]).unwrap();
+        wal.flush().unwrap();
+        drop(wal);
+
+        // A write after the position, or a position that is cut off or damaged, is kept.
+        let written = std::fs::read(&path).unwrap();
+        let mut damaged = only_position.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for log in [
+            &written[..],
+            &only_position[..only_position.len() - 1],
+            &damaged,
+        ] {
+            std::fs::write(&path, log).unwrap();
+            let Err(crate::WalError::Io(error)) = Wal::create_at(&path, Some(&position())) else {
+                panic!("a log with {} bytes was replaced", log.len());
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), log);
+        }
+    }
+
     /// A salted log whose first frame is a position with another version byte, and `extra` bytes after it.
     fn log_with_position_version(path: &std::path::Path, version: u8, extra: usize) {
         let salt = 0x1234_5678;

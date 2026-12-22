@@ -240,6 +240,14 @@ impl ActiveLog {
     }
 }
 
+impl ActiveLog {
+    /// Returns whether nothing may be written before [`Shared::finish_command`]: a command that the log has, but not
+    /// its file, or the log of a new term waits.
+    const fn is_waiting(&self) -> bool {
+        self.unfinished.is_some() || self.after_unfinished.is_new_log_due
+    }
+}
+
 /// What waits until the command that the log has, but not its file, is carried out.
 #[derive(Clone, Copy)]
 struct AfterUnfinished {
@@ -1095,7 +1103,7 @@ impl Engine {
         // A command that the log has, but not its file, is carried out before anything else is written: a deletion
         // starts a new log, so a write after it in this one would count as being before it.
         let is_ready = !log.is_closed
-            && log.unfinished.is_none()
+            && !log.is_waiting()
             && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
@@ -2210,14 +2218,10 @@ impl Shared {
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
-        let (unfinished, after, is_closed) = (
-            log.unfinished.take(),
-            log.after_unfinished.retry,
-            log.is_closed,
-        );
+        let (unfinished, after, is_closed) =
+            (log.unfinished.take(), log.after_unfinished, log.is_closed);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
-        (log.unfinished, log.after_unfinished.retry, log.is_closed) =
-            (unfinished, after, is_closed);
+        (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }

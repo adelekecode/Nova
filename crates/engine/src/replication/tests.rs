@@ -600,6 +600,91 @@ fn a_start_with_a_new_term_waits_with_its_log_for_an_unfinished_command() {
     assert_eq!(engine.metrics().deletions.get(), 0);
 }
 
+/// The command of a start with a new term can succeed while the term's log can't be created yet. Writes wait for that
+/// log as well, so that none goes into the old one under the old term.
+#[test]
+fn writes_wait_for_the_log_of_a_new_term() {
+    let directory = tempdir().unwrap();
+    let (engine, failures) = with_failing_deletion(directory.path(), options(1 << 30));
+    for timestamp in 1..=3 {
+        engine
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    failures.store(1, Ordering::SeqCst);
+    assert_eq!(
+        engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
+        "IO"
+    );
+    drop(engine);
+
+    // The start fails to store the deletion. Carrying it out later works, but then the new log fails once.
+    let (deletion_failed, log_failed) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (deletion, log) = (Arc::clone(&deletion_failed), Arc::clone(&log_failed));
+    let failing = hook(move |stage| {
+        let fails = match stage {
+            Stage::DeletionStored => !deletion.swap(true, Ordering::SeqCst),
+            Stage::LogCreated => {
+                deletion.load(Ordering::SeqCst) && !log.swap(true, Ordering::SeqCst)
+            }
+            _ => false,
+        };
+        if fails {
+            return Err(io::Error::other("planned"));
+        }
+        Ok(())
+    });
+    let mut next_term = options(1 << 30);
+    next_term.replication.as_mut().unwrap().term = (2, [2; 16]);
+    let engine = Engine::open_with_hook(directory.path(), next_term, failing).unwrap();
+    let number = engine.shared.lock_log().number;
+    wait_until("the command is carried out", || {
+        engine.shared.lock_log().unfinished.is_none()
+    });
+    engine.write(key("cpu"), &Point::new(10, 1.0)).unwrap();
+    assert!(log_failed.load(Ordering::SeqCst));
+    let log = engine.shared.lock_log();
+    assert!(log.number > number);
+    let at = Wal::read_position(logs::path(directory.path(), log.number))
+        .unwrap()
+        .unwrap();
+    assert_eq!(at.term_number, 2);
+    drop(log);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), next_term).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [2, 3, 10]);
+}
+
+/// Creating a log can fail after it has its name. It then holds where it begins and nothing else, and the next
+/// attempt replaces it.
+#[test]
+fn a_new_log_replaces_one_that_an_attempt_left() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    let log = engine.shared.lock_log();
+    let (number, left) = (
+        log.number,
+        engine.shared.replication.get().unwrap().new_position(&log),
+    );
+    drop(log);
+    drop(Wal::create_at(logs::path(directory.path(), number + 1), left.as_ref()).unwrap());
+    new_log(&engine);
+    let log = engine.shared.lock_log();
+    assert_eq!(log.number, number + 1);
+    assert!(!log.is_stuck);
+    drop(log);
+    engine.write(key("cpu"), &Point::new(2, 1.0)).unwrap();
+    let position = engine.replication_position();
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 2]);
+    assert_eq!(engine.replication_position(), position);
+}
+
 /// A deletion stays listed while its log is the last one, so that a start knows that it was stored.
 #[test]
 fn a_stored_deletion_is_not_carried_out_again_at_a_start() {
