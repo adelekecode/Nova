@@ -10,7 +10,7 @@ use std::{
 };
 
 use nova_storage::MAX_BLOCK_POINTS;
-use nova_types::{Point, Retention, STALE_MARKER};
+use nova_types::{Point, Retention, STALE_MARKER, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -780,12 +780,87 @@ fn remove_with_a_deletion(is_held: bool) {
 
     // The values follow once the rollup can go on.
     is_holding.store(false, Ordering::SeqCst);
-    roll(&opened);
+    // The thread also counts as idle after an attempt that failed, or while a merge holds the segments, so one look
+    // can be too early. If the value never comes, it was lost, and this fails.
+    wait_until("the value of the period that the deletion cut", || {
+        roll(&opened);
+        values(&opened, "cpu:1h:sum").len() > 1
+    });
     assert_eq!(
         values(&opened, "cpu:1h:sum"),
         [(first, sum), (first + HOUR, 1.0)]
     );
+    assert_eq!(opened.status().rollup_failure, None);
     engine.lock().unwrap().take();
+}
+
+/// While expired points are removed, a segment that was written again for a deletion can still have some of them,
+/// because an older segment has them too. It must not be written again and again when a newer segment waits for it.
+#[test]
+fn a_segment_written_again_for_a_deletion_does_not_hold_the_removal_up() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 64,
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    // Values that hardly get smaller, so that the number of points decides how large a segment is.
+    let points = |start: i64, count: i32| {
+        (0..count).map(move |point| (start + i64::from(point), f64::from(point + 1).sin()))
+    };
+    let (expiring, kept, deleted) = (
+        key(r#"cpu{n="expiring"}"#),
+        key(r#"cpu{n="kept"}"#),
+        key(r#"cpu{n="deleted"}"#),
+    );
+    let of = |key: &SeriesKey, points: &mut dyn Iterator<Item = (i64, f64)>| {
+        let points = points.map(|(time, value)| (key.clone(), Point::new(time, value)));
+        points.collect::<Vec<_>>()
+    };
+    let later = START + 20 * HOUR;
+    // Three segments. All of them have points that expire, at the same times, so the older ones have to go first. The
+    // second one is by far the largest, which also keeps them from being merged.
+    for batch in [
+        [
+            of(&expiring, &mut points(START, 2)),
+            of(&kept, &mut points(later, 100)),
+        ],
+        [
+            of(&expiring, &mut points(START, 2)),
+            of(&deleted, &mut points(later, 1000)),
+        ],
+        [of(&expiring, &mut points(START, 200)), Vec::new()],
+    ] {
+        engine.write_batch(batch.concat()).unwrap();
+    }
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    settle(&setup, &engine);
+    setup.clock.advance(DAY + 2 * HOUR);
+    write(&engine, "other", [setup.clock.now().wall]);
+    settle(&setup, &engine);
+    let segments_with = |key: &SeriesKey| {
+        let segments = engine.shared.lock_files().store.segments().to_vec();
+        let with = segments.iter().filter(|segment| segment.get(key).is_some());
+        with.count()
+    };
+    // They have expired, but the second segment has too much else to be written again for them.
+    assert_eq!(segments_with(&expiring), 3);
+    let sums = values(&engine, r#"cpu:1h:sum{n="expiring"}"#);
+    assert_eq!(sums.len(), 1);
+
+    // Now it is worthwhile. A pass that never ends fails here.
+    engine
+        .delete_series(deleted.clone(), later, later + HOUR - 1)
+        .unwrap();
+    wait_until("the expired and deleted points to go", || {
+        let_it_run(&engine);
+        segments_with(&expiring) == 0 && segments_with(&deleted) == 0
+    });
+    roll(&engine);
+    assert_eq!(engine.status().rollup_failure, None);
+    assert_eq!(values(&engine, r#"cpu:1h:sum{n="expiring"}"#), sums);
+    assert_eq!(values(&engine, r#"cpu{n="kept"}"#).len(), 100);
+    assert!(values(&engine, r#"cpu:1h:sum{n="deleted"}"#).is_empty());
 }
 
 #[test]
