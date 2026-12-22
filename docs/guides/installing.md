@@ -85,8 +85,11 @@ docker run --rm --volume nova_data:/data:ro --volume "$PWD/../nova-backup:/copy"
 tar -tzf ../nova-backup/nova-data.tar.gz
 ```
 
-The last command lists what is in the copy. Only go on if `./nova.wal` is there. The file holds all your data and isn't
-encrypted, so keep it where only you can read it. Then get the new version, and start it:
+The last command lists what is in the copy. Only go on if it has the directory `./segments/` and at least one log, a
+file whose name begins with `./nova` and ends with `.wal`, such as `./nova.wal` or `./nova-00000000000000000001.wal`.
+Every data directory has both from its first start. Your data is spread over all the files, so **keep the whole copy**:
+no single file holds all of it. The copy isn't encrypted, so keep it where only you can read it. Then get the new
+version, and start it:
 
 ```bash
 git pull
@@ -105,7 +108,8 @@ docker run --rm --volume nova_data:/data --volume "$PWD/../nova-backup:/copy:ro"
 docker compose up --detach --wait
 ```
 
-The first command only checks that the copy can be read. To go back to the earlier version as well, run
+The first command only checks that the copy can be read: look for `./segments/` and a log, as above, before you go on.
+The copy takes the place of the whole data directory. To go back to the earlier version as well, run
 `git checkout <commit>` and `docker compose build` before the second one.
 
 ### From source
