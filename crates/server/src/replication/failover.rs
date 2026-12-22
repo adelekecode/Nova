@@ -865,7 +865,8 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
 }
 
 /// Lets time pass for the voter. A server whose disk has kept writes waiting for `failover_stall_ms` doesn't stand, and
-/// a primary gives up its lease, since it still sends `BEAT` and nobody would take over otherwise.
+/// a primary keeps quiet, since it would still get leases and nobody would take over otherwise. Its lease runs out, and
+/// once the disk answers again it asks for one again, which it gets unless the voters chose another primary meanwhile.
 fn on_tick(
     hub: &Hub,
     voting: &Voting,
@@ -883,23 +884,18 @@ fn on_tick(
     *stalled = (waited >= Duration::from_millis(plan.stall_ms)).then_some(waited);
     let (history, may_stand) = history_of(hub, plan, false);
     node.set_history(history, may_stand && stalled.is_none());
-    let mut out = Vec::new();
     if stalled.is_some() {
         if !was_stalled {
             warn!(
                 waited_ms = waited.as_millis(),
-                "the disk keeps writes waiting, so this server doesn't stand for primary, and gives up its lease if it \
-                 has one"
+                "the disk keeps writes waiting, so this server doesn't stand for primary, and asks for no lease"
             );
-        }
-        if node.is_primary() {
-            out = node.release(now);
         }
     } else if was_stalled {
         info!("the disk answers again");
     }
-    out.extend(node.tick(now));
-    out
+    node.set_quiet(stalled.is_some());
+    node.tick(now)
 }
 
 /// Starts the voter with what this server has and what it stored.
