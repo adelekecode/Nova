@@ -340,12 +340,15 @@ jobs:
             nova-cli -p "$port" --raw REPLICA
             agrees "$port"
           done
-          # The replica and the witness aren't the primary.
+          # The replica and the witness aren't the primary, and say so: any other reason would mean a fault.
           for port in 7512 7513; do
             url="http://127.0.0.1:$port/ready?role=primary"
-            code=$(curl --silent --output /dev/null --write-out '%{http_code}' "$url")
-            [[ $code == 503 ]]
+            answer=$(curl --silent --write-out ' %{http_code}' "$url")
+            echo "$port: $answer"
+            [[ $answer == "not the primary"$'\n'" 503" ]]
           done
+          # The replica started again with a copy, in the same process, and nothing is wrong with it.
+          curl --silent --fail http://127.0.0.1:7512/health
       - name: Installing a new version leaves the primary running
         run: |
           # The primary stored its term at its start, so install.sh knows that it votes.
