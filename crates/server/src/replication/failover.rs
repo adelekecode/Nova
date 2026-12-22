@@ -1133,19 +1133,10 @@ async fn carry_out(
                 }
             }
             Output::Follow {
-                voter: chosen,
+                voter,
                 term,
                 address,
-            } => {
-                info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
-                if voting.promotes() && chosen != plan.me {
-                    if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
-                        let text = format!("the voters chose {address} instead");
-                        let _ = stand.answer.send(Err(text));
-                    }
-                    follow_elected(hub, plan, chosen, term, task.following).await;
-                }
-            }
+            } => new_primary(hub, voting, task, voter, term, &address).await,
             Output::Resume { term } => {
                 info!(
                     term,
@@ -1184,6 +1175,27 @@ async fn take_over(hub: &Arc<Hub>, term: u64, id: TermId) -> Result<(), Refusal>
 }
 
 /// Acts on the primary that the voters chose: an old primary refuses writes, and a replica follows the new one.
+/// Follows the primary that the voters chose, and answers a request to stand that this ends.
+async fn new_primary(
+    hub: &Arc<Hub>,
+    voting: &Voting,
+    task: &mut Voter<'_>,
+    chosen: usize,
+    term: u64,
+    address: &str,
+) {
+    let plan = &voting.plan;
+    let address = primary_address(&plan.voters, chosen, address);
+    info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
+    if voting.promotes() && chosen != plan.me {
+        if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
+            let text = format!("the voters chose {address} instead");
+            let _ = stand.answer.send(Err(text));
+        }
+        follow_elected(hub, plan, chosen, term, task.following).await;
+    }
+}
+
 async fn follow_elected(
     hub: &Arc<Hub>,
     plan: &Plan,
@@ -1426,9 +1438,29 @@ fn store(path: &Path, votes: &Votes) -> anyhow::Result<()> {
     write().with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// The address of the primary at `place`. A voter that learned of it from a beat has no address in the message, so it
+/// takes the one that the list of voters has for that place.
+fn primary_address<'a>(voters: &'a [String], place: usize, address: &'a str) -> &'a str {
+    if address.is_empty() {
+        &voters[place]
+    } else {
+        address
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_primary_learned_from_a_beat_is_named_by_its_place() {
+        let voters: Vec<String> = ["10.0.0.5:7001", "10.0.0.6:7001"].map(String::from).into();
+        assert_eq!(primary_address(&voters, 1, ""), "10.0.0.6:7001");
+        assert_eq!(
+            primary_address(&voters, 1, "10.0.0.6:7001"),
+            "10.0.0.6:7001"
+        );
+    }
 
     #[test]
     fn this_server_is_found_by_its_port_and_an_address_of_this_machine() {
