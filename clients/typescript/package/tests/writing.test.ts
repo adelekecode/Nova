@@ -117,6 +117,20 @@ test("batches keep every limit", async () => {
   }
 });
 
+test("no batch needs more than 64 KiB, which a server that is short of memory still takes", async () => {
+  // Batches are kept to 16 KiB in the server's log. Short names with the longest times and values need the most per point.
+  const server = new FakeServer();
+  const writer = new Nova().writer({ maxPoints: 100_000 });
+  for (let index = 0; index < 5000; index++) writer.add("a", -1.2345678901234567e-308, -8.64e15 + index);
+  await writer.close();
+  strictEqual(server.all.length, 5000);
+  const largest = Math.max(...server.batches.map((batch) => {
+    const words = ["BATCH", ...batch.flat()];
+    return Buffer.byteLength(`*${words.length}\r\n` + words.map((word) => `$${Buffer.byteLength(word)}\r\n${word}\r\n`).join(""));
+  }));
+  ok(largest > 48 * 1024 && largest <= 64 * 1024, String(largest));
+});
+
 test("a writer sends what waits after a while, or once there is enough", async () => {
   const server = new FakeServer();
   const nova = new Nova();
