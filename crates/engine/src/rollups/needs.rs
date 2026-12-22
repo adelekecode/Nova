@@ -13,7 +13,7 @@ use super::{RollupRule, Rollups};
 use crate::deletions::{Deletion, Deletions};
 
 /// Which points every rollup has, at one moment. All others must not be removed because they expired.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Needs {
     rollups: HashMap<u64, Progress>,
     /// Periods that have to be calculated again from the points that a deletion left.
@@ -22,7 +22,7 @@ pub struct Needs {
     last_deletion: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Progress {
     complete: i64,
     /// The numbers of the segments that it is done with.
@@ -55,6 +55,22 @@ impl Needs {
     pub fn include(&self, deletions: &Deletions) -> bool {
         let mut waiting = deletions.waiting();
         !waiting.any(|deletion| deletion.id() > self.last_deletion)
+    }
+
+    /// Notes that a segment was written again. A rollup that was done with it is done with the new one, which has no
+    /// other points.
+    ///
+    /// Without this, all of its points would count as needed. If a newer segment then had to wait until the expired
+    /// ones among them are gone, it would be written again without end.
+    pub fn note_rewritten(&mut self, segment: &Segment, replacement: &Segment) {
+        let numbers = segment_number(segment).zip(segment_number(replacement));
+        for progress in self.rollups.values_mut() {
+            if let Some((number, new)) = numbers
+                && progress.done.contains(&number)
+            {
+                progress.done.insert(new);
+            }
+        }
     }
 
     /// Returns the first timestamp of a series in a segment that one of the rollups that select it needs.
