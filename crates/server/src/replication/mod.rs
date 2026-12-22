@@ -448,6 +448,9 @@ pub struct Hub {
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
+    /// How often a handover ended without the replica taking over, for tests.
+    #[cfg(test)]
+    pub(super) handovers_failed: AtomicU64,
 }
 
 impl Hub {
@@ -498,6 +501,8 @@ impl Hub {
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            handovers_failed: AtomicU64::new(0),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {

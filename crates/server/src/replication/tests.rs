@@ -1579,6 +1579,31 @@ async fn a_replica_forced_during_a_handover_lacks_nothing() {
     witness.stop().await;
 }
 
+/// A handover that the replica finished isn't taken for one that it left: the old primary neither goes on nor asks
+/// for a lease again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_handover_isnt_ended_as_a_failed_one() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    wait_until("the old primary steps aside", || {
+        hub.role() == Role::Replaced
+    })
+    .await;
+    // The connection to the new primary has ended by now, or ends soon after.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(hub.handovers_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(hub.role(), Role::Replaced);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
 /// A replica that the voters elected, but that can't become the primary, gives up its lease, so that the voters can
 /// elect it or another again, in a planned promotion and in a forced one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
