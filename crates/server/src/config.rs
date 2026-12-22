@@ -380,7 +380,8 @@ fn settings() -> Vec<Setting> {
             "replica_name",
             "How the primary shows this replica. The name of the machine by default",
             |config| &mut config.replication.replica_name,
-        ),
+        )
+        .text("a name, such as db-2"),
         setting(
             "max_replica_lag_ms",
             "How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, \
