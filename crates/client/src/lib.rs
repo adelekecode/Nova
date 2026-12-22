@@ -450,11 +450,23 @@ impl Client {
                 if !(refusal.is_not_primary() && effect == Effect::Write && is_repeated) {
                     return Err(refusal);
                 }
-                // Nothing was stored, unless the answer was NO_MAJORITY.
-                let can_repeat = !refusal.is_uncertain() || options.repeat_writes;
-                if refusal.is_uncertain() {
+                // Nothing was stored, unless the answer was NO_MAJORITY. Requests are sent ahead of their
+                // answers, so if the role changed in between, a later one may have been stored all the same.
+                let mut is_uncertain = refusal.is_uncertain();
+                if is_uncertain {
                     uncertainty = Some(refusal.clone());
                 }
+                for later in &answers[index + 1..] {
+                    match Error::from_answer(later) {
+                        Some(error) if !error.is_uncertain() => {}
+                        Some(error) => {
+                            is_uncertain = true;
+                            uncertainty.get_or_insert(error);
+                        }
+                        None => is_uncertain = true,
+                    }
+                }
+                let can_repeat = !is_uncertain || options.repeat_writes;
                 let end = *failover_end.get_or_insert_with(|| Instant::now() + FAILOVER_WAIT);
                 if !can_repeat || Instant::now() + failover_pause > end {
                     return Err(uncertainty.unwrap_or(refusal));
