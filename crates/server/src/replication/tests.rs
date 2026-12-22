@@ -1604,6 +1604,86 @@ async fn a_finished_handover_isnt_ended_as_a_failed_one() {
     witness.stop().await;
 }
 
+/// The address that `hub` stored for the server that replaced it.
+fn stored_address(hub: &Hub) -> String {
+    let bytes = std::fs::read(&hub.path).unwrap();
+    nova_replication::ReplicationState::decode(&bytes)
+        .unwrap()
+        .address
+}
+
+/// If the replica says that it took over before the voters do, the old primary first knows it only by its name. The
+/// voters' word then gives it the address, and a word of an older term changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_primary_names_its_successor_when_the_replica_tells_it_first() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    hub.holds_voters_word.store(true, Ordering::Relaxed);
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    wait_until("the replica's word arrives", || {
+        hub.role() == Role::Replaced
+    })
+    .await;
+    let named = hub.primary_address();
+    assert_ne!(named, addresses[1].to_string());
+    hub.holds_voters_word.store(false, Ordering::Relaxed);
+    let successor = addresses[1].to_string();
+    wait_until("the voters' word arrives", || {
+        hub.primary_address() == successor
+    })
+    .await;
+    assert_eq!(stored_address(&hub), successor);
+    let answer = try_write(primary.address, "cpu", 4).await;
+    assert!(answer.contains(&successor), "{answer}");
+    let term = hub.lock_state().terms.last().number;
+    assert!(
+        !hub.become_replaced_by_voters("192.0.2.1:7001", term - 1)
+            .unwrap()
+    );
+    assert_eq!(hub.primary_address(), successor);
+    assert_eq!(stored_address(&hub), successor);
+    assert_eq!(hub.handovers_failed.load(Ordering::Relaxed), 0);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// If the voters say first who took over, the replica's word that follows keeps their address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_primary_names_its_successor_when_the_voters_tell_it_first() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    hub.holds_replicas_word.store(true, Ordering::Relaxed);
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    let successor = addresses[1].to_string();
+    wait_until("the voters' word arrives", || {
+        hub.role() == Role::Replaced && hub.primary_address() == successor
+    })
+    .await;
+    assert_eq!(hub.replicas_words.load(Ordering::Relaxed), 0);
+    hub.holds_replicas_word.store(false, Ordering::Relaxed);
+    wait_until("the replica's word arrives", || {
+        hub.replicas_words.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    assert_eq!(hub.primary_address(), successor);
+    assert_eq!(stored_address(&hub), successor);
+    assert_eq!(hub.handovers_failed.load(Ordering::Relaxed), 0);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
 /// A replica that the voters elected, but that can't become the primary, gives up its lease, so that the voters can
 /// elect it or another again, in a planned promotion and in a forced one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1776,8 +1856,10 @@ async fn replica_promote_goes_through_the_voters() {
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
     wait_for_write(replica.address, "cpu", 4).await;
-    wait_until("the old primary steps aside", || {
-        primary.hub.as_ref().unwrap().role() == Role::Replaced
+    // The replica names itself if it tells the old primary before the voters do, so this waits for the address.
+    wait_until("the old primary names the new one", || {
+        let hub = primary.hub.as_ref().unwrap();
+        hub.role() == Role::Replaced && hub.primary_address() == addresses[1].to_string()
     })
     .await;
     let answer = try_write(primary.address, "cpu", 5).await;

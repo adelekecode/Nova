@@ -1203,9 +1203,16 @@ async fn follow_elected(
     term: u64,
     following: &mut Option<usize>,
 ) {
+    #[cfg(test)]
+    while hub
+        .holds_voters_word
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let address = plan.voters[voter].clone();
     let result = match hub.role() {
-        Role::Primary | Role::HandingOver => {
+        Role::Primary | Role::HandingOver | Role::Replaced => {
             let hub = Arc::clone(hub);
             tokio::task::spawn_blocking(move || {
                 hub.become_replaced_by_voters(&address, term).map(drop)
