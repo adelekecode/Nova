@@ -61,72 +61,99 @@ pub async fn serve_replica(
     // When this primary had which change, to say how far the replica is behind.
     let (mut lag, mut noted_at, mut confirmed) = (Lag::default(), Instant::now(), after);
     // The last change, once this server hands over to the replica. If the connection ends then, it keeps refusing
-    // writes, since it can't know whether the replica took over.
+    // writes, since it can't know whether the replica took over, unless it still holds its lease from the voters.
     let mut handed_over: Option<Position> = None;
-    loop {
-        durable.mark_unchanged();
-        cursor = send_changes(&hub, cursor, &mut writer).await?;
-        tokio::select! {
-            changed = durable.changed() => {
-                if changed.is_err() {
-                    return Ok(());
+    // Whether it gave up its lease, which it does once the replica has the last change: the voters may then elect the
+    // replica at once. Given up earlier, they could elect it before the last changes arrive, which it would then lack.
+    let mut released = false;
+    let served: anyhow::Result<()> = async {
+        loop {
+            durable.mark_unchanged();
+            cursor = send_changes(&hub, cursor, &mut writer).await?;
+            tokio::select! {
+                changed = durable.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
                 }
-            }
-            _ = beat.tick() => {
-                let clock_ms = now_ms();
-                lag.note(clock_ms, Position::new(cursor.position));
-                noted_at = Instant::now();
-                hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
-                let state = Message::State(StreamState {
-                    clock_ms,
-                    position: Position::new(cursor.position),
-                    last_limit_change: Position::new(hub.engine.last_limit_change()),
-                    default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
-                });
-                send(&mut writer, &state).await?;
-            }
-            message = messages.next() => match message? {
-                Some(Message::Confirm(position)) => {
-                    confirmed = confirmed.max(position);
+                _ = beat.tick() => {
+                    let clock_ms = now_ms();
+                    lag.note(clock_ms, Position::new(cursor.position));
+                    noted_at = Instant::now();
                     hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
-                    silent_until = Instant::now() + REPLICA_SILENCE;
+                    let state = Message::State(StreamState {
+                        clock_ms,
+                        position: Position::new(cursor.position),
+                        last_limit_change: Position::new(hub.engine.last_limit_change()),
+                        default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
+                    });
+                    send(&mut writer, &state).await?;
                 }
-                Some(Message::TakeOver) if handed_over.is_none() => {
-                    let Some(last) = begin_handover(&hub).await? else {
-                        let text = "this server isn't the primary anymore, or hands over to another replica";
-                        return refuse(&mut writer, Refusal::NotPrimary, text).await;
-                    };
-                    info!(replica = name, %last, "a replica takes over");
-                    // It confirms no more writes, so the voters needn't wait for its lease to end.
-                    hub.release_lease();
-                    cursor = send_changes(&hub, cursor, &mut writer).await?;
-                    ensure!(
-                        cursor.position == last.get(),
-                        "the changes up to the handover end at {}, not at {last}",
-                        cursor.position
-                    );
-                    send(&mut writer, &Message::Last(last)).await?;
-                    handed_over = Some(last);
-                }
-                Some(Message::Replaced(terms)) => {
-                    let last = handed_over.context("a replica took over without asking")?;
-                    let hub = Arc::clone(&hub);
-                    let name = name.clone();
-                    tokio::task::spawn_blocking(move || hub.become_replaced(terms, last, &name)).await??;
-                    return Ok(());
-                }
-                Some(Message::Refused { .. }) if handed_over.is_some() => {
-                    handed_over = None;
-                    let hub = Arc::clone(&hub);
-                    tokio::task::spawn_blocking(move || hub.end_handover()).await??;
-                }
-                None => return Ok(()),
-                Some(_) => bail!("a replica sent a message that it can't send while it follows"),
-            },
-            () = sleep_until(silent_until) => bail!("the replica confirmed nothing for {REPLICA_SILENCE:?}"),
-            _ = shutdown.changed() => return Ok(()),
+                message = messages.next() => match message? {
+                    Some(Message::Confirm(position)) => {
+                        confirmed = confirmed.max(position);
+                        hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
+                        silent_until = Instant::now() + REPLICA_SILENCE;
+                        if let Some(last) = handed_over && !released && confirmed >= last {
+                            info!(replica = name, "the replica has the last change, so this server gives up its lease");
+                            hub.release_lease();
+                            released = true;
+                        }
+                    }
+                    Some(Message::TakeOver) if handed_over.is_none() => {
+                        let Some(last) = begin_handover(&hub).await? else {
+                            let text = "this server isn't the primary anymore, or hands over to another replica";
+                            return refuse(&mut writer, Refusal::NotPrimary, text).await;
+                        };
+                        info!(replica = name, %last, "a replica takes over");
+                        cursor = send_changes(&hub, cursor, &mut writer).await?;
+                        ensure!(
+                            cursor.position == last.get(),
+                            "the changes up to the handover end at {}, not at {last}",
+                            cursor.position
+                        );
+                        send(&mut writer, &Message::Last(last)).await?;
+                        handed_over = Some(last);
+                        // It confirms no more writes, so the voters needn't wait for its lease to end, once the replica
+                        // has everything.
+                        if confirmed >= last {
+                            hub.release_lease();
+                            released = true;
+                        }
+                    }
+                    Some(Message::Replaced(terms)) => {
+                        let last = handed_over.context("a replica took over without asking")?;
+                        let hub = Arc::clone(&hub);
+                        let name = name.clone();
+                        tokio::task::spawn_blocking(move || hub.become_replaced(terms, last, &name)).await??;
+                        return Ok(());
+                    }
+                    Some(Message::Refused { .. }) if handed_over.is_some() => {
+                        handed_over = None;
+                        released = false;
+                        let hub = Arc::clone(&hub);
+                        tokio::task::spawn_blocking(move || hub.end_handover()).await??;
+                    }
+                    None => return Ok(()),
+                    Some(_) => bail!("a replica sent a message that it can't send while it follows"),
+                },
+                () = sleep_until(silent_until) => bail!("the replica confirmed nothing for {REPLICA_SILENCE:?}"),
+                _ = shutdown.changed() => return Ok(()),
+            }
         }
     }
+    .await;
+    // With failover on, the replica can't have been elected while this server holds its lease, which it didn't give
+    // up: it may accept writes again.
+    if handed_over.is_some() && !released && hub.failover_promotes() {
+        warn!(
+            replica = name,
+            "the replica left before it had the last change, so this server doesn't hand over"
+        );
+        let hub = Arc::clone(&hub);
+        tokio::task::spawn_blocking(move || hub.end_handover()).await??;
+    }
+    served
 }
 
 /// A replica that may follow, once it gets the answer to its JOIN.
