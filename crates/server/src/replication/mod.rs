@@ -439,9 +439,15 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
-    /// Whether tests keep this replica from storing what its primary sends.
+    /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
     #[cfg(test)]
     pub(super) store_paused: AtomicBool,
+    /// How many milliseconds tests make each store take, as a slow disk.
+    #[cfg(test)]
+    pub(super) store_delay_ms: std::sync::atomic::AtomicU64,
+    /// Whether tests make promotions fail.
+    #[cfg(test)]
+    pub(super) promotion_fails: AtomicBool,
 }
 
 impl Hub {
@@ -488,6 +494,10 @@ impl Hub {
             wants_copy: AtomicBool::new(wants_copy),
             #[cfg(test)]
             store_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            store_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            promotion_fails: AtomicBool::new(false),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
