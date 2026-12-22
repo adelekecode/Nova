@@ -537,10 +537,10 @@ impl Shared {
         let rules = self.rules.get();
         let mut active = rules.rollups().active();
         let Some(rule) = active.find(|rule| rule.rollup.name == name) else {
-            if !matches!(record, Record::Logged) {
+            if matches!(record, Record::New) {
                 return Err(EngineError::UnknownRollup(name.to_owned()));
             }
-            // The log has it, and it is done already, as at a start after a stop.
+            // A log has it, and it is done already: at a start after a stop, or on a replica whose copy has it.
             return Ok(());
         };
         self.change_rules(
