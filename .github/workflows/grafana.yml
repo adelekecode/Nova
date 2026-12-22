@@ -32,12 +32,13 @@ jobs:
         run: |
           {
             echo "NOVA_PASSWORD=$(openssl rand -hex 32)"
+            echo "NOVA_GRAFANA_PASSWORD=$(openssl rand -hex 32)"
             echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)"
           } > .env
       - name: Build and start
         env:
           NOVA_COMMIT: ${{ github.sha }}
-        run: docker compose up --build --detach --wait --wait-timeout 1800
+        run: docker compose up --build --detach
       - name: Check every panel
         run: |
           set -a; . ./.env; set +a

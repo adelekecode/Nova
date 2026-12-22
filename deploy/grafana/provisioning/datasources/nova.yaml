@@ -9,11 +9,12 @@ datasources:
     url: http://nova:7424/prometheus
     isDefault: true
     basicAuth: true
-    basicAuthUser: default
+    # A user of Nova that may only read, from compose.yaml.
+    basicAuthUser: grafana
     jsonData:
       # How often Prometheus sends points, so that $__rate_interval spans enough of them.
       timeInterval: 10s
       httpMethod: POST
     secureJsonData:
-      basicAuthPassword: $NOVA_PASSWORD
+      basicAuthPassword: $NOVA_GRAFANA_PASSWORD
     editable: false
