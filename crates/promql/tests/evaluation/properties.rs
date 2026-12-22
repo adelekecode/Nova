@@ -285,3 +285,23 @@ proptest! {
         compare(&format!("{function}x[{window}])"), steps, &stored, true)?;
     }
 }
+
+/// A remainder makes a difference in the last digit of a rate much larger, so the slow calculation has to round rates as
+/// Nova and Prometheus do.
+#[test]
+fn a_remainder_of_a_rate_can_depend_on_its_last_digit() {
+    let points = vec![
+        (12_000, 3.25),
+        (15_000, 4.25),
+        (15_001, -0.75),
+        (26_000, -1.75),
+    ];
+    let steps = Steps::range(0, 35_000, 7_000).unwrap();
+    compare(
+        "-(1 % (rate(y[30s])))",
+        steps,
+        &[(key("y", &[]), points)],
+        false,
+    )
+    .unwrap();
+}
