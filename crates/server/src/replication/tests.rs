@@ -462,6 +462,9 @@ async fn both_sides_report_how_far_the_replica_is_behind() {
     assert!(report.connected);
     assert!(report.behind_ms.unwrap() < 3_000);
     assert_eq!(replica.monitor.readiness(), Ok(()));
+    // scripts/install.sh relies on this text to restart a replica.
+    assert_eq!(replica.monitor.primary_readiness(), Err("not the primary"));
+    assert_eq!(primary.monitor.primary_readiness(), Ok(()));
     let metrics = replica.monitor.exposition();
     for line in [
         "nova_replication_role{role=\"replica\"} 1",
@@ -824,6 +827,8 @@ async fn check_witness(witness: &Server) {
     assert!(!hello.iter().any(|line| line == "role"), "{hello:?}");
     let info = ask_redis(witness.address, &["INFO", "replication"]).await;
     assert!(info.starts_with('-'), "{info}");
+    // scripts/install.sh relies on this text to restart a witness.
+    assert_eq!(witness.monitor.primary_readiness(), Err("not the primary"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

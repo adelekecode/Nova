@@ -37,7 +37,12 @@ target/release/nova-cli`. It does this, and waits until Nova answers:
   [`deploy/nova-server.service`](../deploy/nova-server.service) in `/etc/systemd/system`, and starts Nova.
 
 **Run it again** for a newer version. It changes only what differs, and restarts Nova only if its program or its unit
-changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running.
+changed. If the settings are wrong, it stops before the restart, so a Nova that runs keeps running. A server that votes
+for [automatic failover](rfcs/0026-automatic-failover.md) is restarted only if `/ready?role=primary` on its
+`status_listen` says that it isn't the primary, since the others would choose a new one. A primary that is starting,
+stopping, or not healthy can't say so, and isn't restarted either. Then the script puts the new version in place,
+leaves the old one running, and says what to do. Since the new program is already in place, a crash or a reboot also
+starts it.
 
 The unit lets Nova write only in `/var/lib/nova`, and hides or protects the rest of the system. Nova runs as `nova`,
 without any privileges. If it stops because of a crash or
