@@ -77,17 +77,8 @@ pub async fn serve_replica(
                     }
                 }
                 _ = beat.tick() => {
-                    let clock_ms = now_ms();
-                    lag.note(clock_ms, Position::new(cursor.position));
-                    noted_at = Instant::now();
-                    hub.confirm(server, confirmed, behind(&mut lag, confirmed, noted_at));
-                    let state = Message::State(StreamState {
-                        clock_ms,
-                        position: Position::new(cursor.position),
-                        last_limit_change: Position::new(hub.engine.last_limit_change()),
-                        default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
-                    });
-                    send(&mut writer, &state).await?;
+                    let position = Position::new(cursor.position);
+                    noted_at = beat_once(&hub, server, &mut lag, confirmed, position, &mut writer).await?;
                 }
                 message = messages.next() => match message? {
                     Some(Message::Confirm(position)) => {
@@ -130,9 +121,8 @@ pub async fn serve_replica(
                     }
                     Some(Message::Refused { .. }) if handed_over.is_some() => {
                         handed_over = None;
+                        handover_failed(&hub, released).await?;
                         released = false;
-                        let hub = Arc::clone(&hub);
-                        tokio::task::spawn_blocking(move || hub.end_handover()).await??;
                     }
                     None => return Ok(()),
                     Some(_) => bail!("a replica sent a message that it can't send while it follows"),
@@ -143,17 +133,53 @@ pub async fn serve_replica(
         }
     }
     .await;
-    // With failover on, the replica can't have been elected while this server holds its lease, which it didn't give
-    // up: it may accept writes again.
-    if handed_over.is_some() && !released && hub.failover_promotes() {
+    // With failover on, a replica that left can't have been elected while this server holds its lease.
+    if handed_over.is_some() && hub.failover_promotes() {
         warn!(
             replica = name,
-            "the replica left before it had the last change, so this server doesn't hand over"
+            released,
+            "the replica left during the handover, so this server goes on: at once while it holds its lease, and \
+             otherwise once the voters can't elect the replica anymore"
         );
-        let hub = Arc::clone(&hub);
-        tokio::task::spawn_blocking(move || hub.end_handover()).await??;
+        handover_failed(&hub, released).await?;
     }
     served
+}
+
+/// Ends a handover that the replica didn't finish. Before this server gave up its lease, nobody can have taken over,
+/// and it accepts writes again at once. Once it gave it up, the voters may still elect the replica, and it is the
+/// primary again once they can't anymore, if they didn't.
+async fn handover_failed(hub: &Arc<Hub>, released: bool) -> anyhow::Result<()> {
+    if released {
+        hub.resume_lease();
+        return Ok(());
+    }
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || hub.end_handover()).await?
+}
+
+/// Notes when this primary had which change, and tells the replica where the stream is and what this primary's clock
+/// says. Returns when it noted it.
+async fn beat_once(
+    hub: &Hub,
+    server: ServerId,
+    lag: &mut Lag,
+    confirmed: Position,
+    position: Position,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<Instant> {
+    let clock_ms = now_ms();
+    lag.note(clock_ms, position);
+    let noted_at = Instant::now();
+    hub.confirm(server, confirmed, behind(lag, confirmed, noted_at));
+    let state = Message::State(StreamState {
+        clock_ms,
+        position,
+        last_limit_change: Position::new(hub.engine.last_limit_change()),
+        default_limit_ms: super::fit::limit_ms(hub.engine.default_retention()),
+    });
+    send(writer, &state).await?;
+    Ok(noted_at)
 }
 
 /// A replica that may follow, once it gets the answer to its JOIN.

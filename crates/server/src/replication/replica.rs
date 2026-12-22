@@ -332,35 +332,9 @@ async fn follow_once(
                 }
                 _ = check.tick(), if handover.as_ref().is_some_and(|handover| handover.last.is_some()) => continue,
             };
-            match message.context("the primary sent nothing for 10 seconds")?? {
-                Some(Message::Changes { before, payloads }) => {
-                    ensure!(
-                        before == expected,
-                        "the primary sent changes after {before}, but this replica expected them after {expected}"
-                    );
-                    expected = expected.after(payloads.len() as u64);
-                    // Only when the storer ended, which says why below.
-                    if changes.send(payloads).await.is_err() {
-                        return Ok(Next::Ended);
-                    }
-                }
-                Some(Message::State(state)) => {
-                    hub.note_primary(state);
-                }
-                Some(Message::Last(last)) => {
-                    if let Some(handover) = &mut handover {
-                        ensure!(
-                            last == expected,
-                            "the primary handed over at {last}, but sent changes up to {expected}"
-                        );
-                        handover.last = Some(last);
-                    }
-                }
-                Some(Message::Refused { refusal, text }) => {
-                    bail!("the primary stopped with {}: {text}", refusal.code())
-                }
-                Some(_) => bail!("the primary sent an unexpected message"),
-                None => return Ok(Next::Ended),
+            let message = message.context("the primary sent nothing for 10 seconds")??;
+            if !take_message(hub, message, &mut expected, &mut handover, &changes).await? {
+                return Ok(Next::Ended);
             }
         }
     }
@@ -368,35 +342,71 @@ async fn follow_once(
     // However the connection ends, what arrived is stored, and nothing after it, before this replica takes over or
     // joins again. Changes that were still being stored when it joins again would arrive once more after the position
     // that JOIN reads, and be stored twice.
-    let stored = match &next {
+    let all_stored = match &next {
         Ok(Next::StorerEnded(_)) => Ok(()),
         _ => store_rest(changes, &mut storer).await?,
     };
     match next {
         Ok(Next::TakeOver(handover)) => {
-            stored?;
+            all_stored?;
             take_over(hub, handover.answer, control, &mut sender).await
         }
         Ok(Next::Promote(promotion)) => {
-            if let Err(error) = stored {
-                warn!(
-                    error = format!("{error:#}"),
-                    "the last changes of the primary weren't stored"
-                );
-            }
+            note_unstored(all_stored);
             Ok(Some(promotion))
         }
-        Ok(Next::Ended) => stored.map(|()| None),
+        Ok(Next::Ended) => all_stored.map(|()| None),
         Ok(Next::StorerEnded(ended)) => ended.map(|()| None),
         Err(error) => {
-            if let Err(stored) = stored {
-                warn!(
-                    error = format!("{stored:#}"),
-                    "the last changes of the primary weren't stored"
-                );
-            }
+            note_unstored(all_stored);
             Err(error)
         }
+    }
+}
+
+/// Takes what the primary sent. Returns `false` once the connection ended, or the storer did, which says why.
+async fn take_message(
+    hub: &Hub,
+    message: Option<Message>,
+    expected: &mut Position,
+    handover: &mut Option<Handover>,
+    changes: &mpsc::Sender<Vec<Vec<u8>>>,
+) -> anyhow::Result<bool> {
+    match message {
+        Some(Message::Changes { before, payloads }) => {
+            ensure!(
+                before == *expected,
+                "the primary sent changes after {before}, but this replica expected them after {expected}"
+            );
+            *expected = expected.after(payloads.len() as u64);
+            return Ok(changes.send(payloads).await.is_ok());
+        }
+        Some(Message::State(state)) => hub.note_primary(state),
+        Some(Message::Last(last)) => {
+            if let Some(handover) = handover {
+                ensure!(
+                    last == *expected,
+                    "the primary handed over at {last}, but sent changes up to {expected}"
+                );
+                handover.last = Some(last);
+            }
+        }
+        Some(Message::Refused { refusal, text }) => {
+            bail!("the primary stopped with {}: {text}", refusal.code())
+        }
+        Some(_) => bail!("the primary sent an unexpected message"),
+        None => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Logs that the last changes of the primary weren't stored, after something else went wrong.
+fn note_unstored(stored: anyhow::Result<()>) {
+    if let Err(error) = stored {
+        warn!(
+            error = format!("{error:#}"),
+            "the last changes of the primary weren't stored"
+        );
     }
 }
 
@@ -611,6 +621,10 @@ async fn store_all(
     confirmed: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
     while let Some(mut payloads) = changes.recv().await {
+        #[cfg(test)]
+        while hub.store_paused.load(Ordering::Relaxed) {
+            sleep(Duration::from_millis(10)).await;
+        }
         while let Ok(more) = changes.try_recv() {
             payloads.extend(more);
         }

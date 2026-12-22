@@ -439,6 +439,9 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Whether tests keep this replica from storing what its primary sends.
+    #[cfg(test)]
+    pub(super) store_paused: AtomicBool,
 }
 
 impl Hub {
@@ -483,6 +486,8 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            #[cfg(test)]
+            store_paused: AtomicBool::new(false),
         });
         let notified = Arc::downgrade(&hub);
         engine.on_durable_changes(Box::new(move || {
@@ -621,6 +626,13 @@ impl Hub {
     pub(super) fn release_lease(&self) {
         if let Some(voting) = &self.voting {
             voting.release();
+        }
+    }
+
+    /// Asks to be the primary again after giving up the lease for a handover that nobody finished.
+    pub(super) fn resume_lease(&self) {
+        if let Some(voting) = &self.voting {
+            voting.resume();
         }
     }
 
