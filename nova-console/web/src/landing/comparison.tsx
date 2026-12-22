@@ -34,11 +34,22 @@ const MOST = Math.max(...MODES.flatMap((mode) => mode.cases.flatMap(([, , nova, 
 const exact = new Intl.NumberFormat("en");
 const ratio = (nova: number, redis: number) => `${(nova / redis).toFixed(2)}×`;
 const wins = (mode: (typeof MODES)[number]) => mode.cases.filter(([, , nova, redis]) => nova > redis).length;
+/** Bold for the larger of two numbers, muted for the smaller, and plain when they are equal. */
+const winner = (one: number, other: number) => (one > other ? "font-semibold" : one < other ? "text-muted" : "");
 const describe = (clients: number, together: number) =>
   `${clients === 1 ? "1 client" : `${clients} clients`}, ${together === 1 ? "one write at a time" : `${together} writes sent together`}`;
 
 const ALL = (["before", "after"] as const).flatMap((setup) => REDIS_WRITES[setup].map((one) => ({ setup, ...one })));
 const TOP = ALL.reduce((best, one) => (one.nova.points_per_second.median / one.redis.points_per_second.median > best.nova.points_per_second.median / best.redis.points_per_second.median ? one : best));
+/** The cases where Redis wrote more, and by how much at most. */
+const BEHIND = ALL.filter((one) => one.nova.points_per_second.median < one.redis.points_per_second.median);
+const LEAD = Math.round((Math.max(1, ...BEHIND.map((one) => one.redis.points_per_second.median / one.nova.points_per_second.median)) - 1) * 100);
+const BEHIND_ALONE = BEHIND.length > 0 && BEHIND.every((one) => one.clients === 1 && one.setup === "after");
+const behind = () =>
+  !BEHIND.length
+    ? ""
+    : ` Redis wrote more in the other ${BEHIND.length}, by up to ${LEAD}%${BEHIND_ALONE ? ", all with one client in the nothing-lost mode, where each write waits for the disk" : ""}.`;
+
 const FIGURES = [
   [`${MODES.reduce((sum, mode) => sum + wins(mode), 0)} of ${ALL.length}`, "cases where Nova stored more writes per second"],
   [`Up to ${ratio(TOP.nova.points_per_second.median, TOP.redis.points_per_second.median)}`, `the writes per second, with ${TOP.clients} clients sending ${TOP.batch} together${TOP.setup === "after" ? " and nothing lost" : ""}`],
@@ -55,7 +66,7 @@ export function Comparison() {
             <h2 id="comparison-title" className="display text-[clamp(2.6rem,4.6vw,4rem)]">Writing time series, side by side</h2>
           </div>
           <p className="max-w-[50ch] text-[17px] text-muted">
-            Nova and Redis 8.12.2 with its time series, on the same machine and with the same promise about a power failure. In these tests Nova was faster at writing time series in {MODES.reduce((sum, mode) => sum + wins(mode), 0)} of the {ALL.length} cases. With one client in the nothing-lost mode, where each write waits for the disk, Redis is a little ahead or level.
+            Nova and Redis 8.12.2 with its time series, on the same machine and with the same promise about a power failure. In these tests Nova was faster at writing time series in {MODES.reduce((sum, mode) => sum + wins(mode), 0)} of the {ALL.length} cases.{behind()}
           </p>
         </div>
 
@@ -187,9 +198,9 @@ function CaseTable({ mode }: { mode: (typeof MODES)[number] }) {
           {mode.cases.map(([clients, together, nova, redis]) => (
             <tr key={`${clients}x${together}`} className="border-b border-line last:border-0">
               <th scope="row" className="py-1.5 pr-3 text-left font-normal">{clients} × {together}</th>
-              <td className="py-1.5 pr-3 text-right">{exact.format(nova)}</td>
-              <td className="py-1.5 pr-3 text-right">{exact.format(redis)}</td>
-              <td className={`py-1.5 text-right ${nova > redis ? "font-semibold" : "text-muted"}`}>{ratio(nova, redis)}</td>
+              <td className={`py-1.5 pr-3 text-right ${winner(nova, redis)}`}>{exact.format(nova)}</td>
+              <td className={`py-1.5 pr-3 text-right ${winner(redis, nova)}`}>{exact.format(redis)}</td>
+              <td className="py-1.5 text-right text-muted">{ratio(nova, redis)}</td>
             </tr>
           ))}
         </tbody>

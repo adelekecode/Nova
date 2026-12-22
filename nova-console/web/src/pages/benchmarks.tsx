@@ -13,6 +13,8 @@ import { PublicFooter, PublicHeader } from "./frame.tsx";
 const whole = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
 const tenths = new Intl.NumberFormat("en", { maximumFractionDigits: 1, minimumFractionDigits: 1 });
 const ms = (value: number) => (value < 10 ? `${value.toFixed(2)} ms` : value < 100 ? `${value.toFixed(1)} ms` : `${whole.format(value)} ms`);
+/** Bold for the better of two numbers given larger-is-better, muted for the other, and plain when they are equal. */
+const winner = (one: number, other: number) => (one > other ? "font-semibold" : one < other ? "text-muted" : "");
 const times = (value: number) => `${tenths.format(value)}×`;
 
 /** One bar: what it is, the median, and the lowest and highest of the rounds when there were several. */
@@ -299,25 +301,23 @@ function AgainstRedis() {
             <h3 id={`redis-${mode.key}`} className="title text-lg">Writes, {mode.title.toLowerCase()}</h3>
             <p className="mt-1 font-mono text-[12px] text-muted">{mode.settings}</p>
             <div className="scroll-x mt-5">
-              <table className="w-full min-w-[26rem] text-sm">
+              <table className="w-full text-sm">
                 <caption className="sr-only">Points written per second with TS.ADD, {mode.title.toLowerCase()}</caption>
                 <thead>
                   <tr className="border-b border-line text-left text-[12px] text-muted">
-                    <th className="py-2 font-semibold">Clients</th>
-                    <th className="py-2 text-right font-semibold">Sent together</th>
-                    <th className="py-2 text-right font-semibold">Nova/s</th>
-                    <th className="py-2 text-right font-semibold">Redis/s</th>
-                    <th className="py-2 text-right font-semibold">Nova ÷ Redis</th>
+                    <th scope="col" className="py-2 pr-3 font-semibold">Clients × together</th>
+                    <th scope="col" className="py-2 pr-3 text-right font-semibold">Nova/s</th>
+                    <th scope="col" className="py-2 pr-3 text-right font-semibold">Redis/s</th>
+                    <th scope="col" className="py-2 text-right font-semibold">Nova ÷ Redis</th>
                   </tr>
                 </thead>
                 <tbody>
                   {mode.cases.map((one) => (
                     <tr key={`${one.clients}.${one.batch}`} className="border-b border-line last:border-0">
-                      <td className="figures py-1.5">{one.clients}</td>
-                      <td className="figures py-1.5 text-right">{one.batch}</td>
-                      <td className="figures py-1.5 text-right">{whole.format(one.nova.points_per_second.median)}</td>
-                      <td className="figures py-1.5 text-right">{whole.format(one.redis.points_per_second.median)}</td>
-                      <td className={`figures py-1.5 text-right ${ratio(one) > 1 ? "font-semibold" : "text-muted"}`}>{ratio(one).toFixed(2)}×</td>
+                      <th scope="row" className="figures py-1.5 pr-3 text-left font-normal whitespace-nowrap">{one.clients} × {one.batch}</th>
+                      <td className={`figures py-1.5 pr-3 text-right ${winner(one.nova.points_per_second.median, one.redis.points_per_second.median)}`}>{whole.format(one.nova.points_per_second.median)}</td>
+                      <td className={`figures py-1.5 pr-3 text-right ${winner(one.redis.points_per_second.median, one.nova.points_per_second.median)}`}>{whole.format(one.redis.points_per_second.median)}</td>
+                      <td className="figures py-1.5 text-right text-muted">{ratio(one).toFixed(2)}×</td>
                     </tr>
                   ))}
                 </tbody>
@@ -326,10 +326,10 @@ function AgainstRedis() {
           </figure>
         ))}
       </div>
-      <div className="scroll-x mt-6 rounded-xl border border-line bg-ground p-5 sm:p-6">
+      <div className="mt-6 rounded-xl border border-line bg-ground p-5 sm:p-6">
         <h3 className="title text-lg">Reads of a day of 2,000 series</h3>
         <p className="mt-1 max-w-[64ch] text-sm text-muted">Both took the same 8,640,000 points with TS.MADD, and every answer was checked against the data before it was timed. One client shows how long an answer takes, and 50 clients how many answers a second each gives.</p>
-        <table className="mt-5 w-full min-w-[44rem] text-sm">
+        <table className="mt-5 hidden w-full text-sm md:table">
           <caption className="sr-only">Six queries in Nova and in Redis</caption>
           <thead>
             <tr className="border-b border-line text-left text-[12px] text-muted">
@@ -344,14 +344,29 @@ function AgainstRedis() {
             {REDIS_QUERIES.map((one) => (
               <tr key={one.name} className="border-b border-line last:border-0">
                 <td className="py-2">{one.about}</td>
-                <td className={`figures py-2 text-right ${one.nova.p50_ms.median <= one.redis.p50_ms.median ? "font-semibold" : ""}`}>{ms(one.nova.p50_ms.median)}</td>
-                <td className="figures py-2 text-right text-muted">{ms(one.redis.p50_ms.median)}</td>
-                <td className={`figures py-2 text-right ${one.nova.queries_per_second.median >= one.redis.queries_per_second.median ? "font-semibold" : ""}`}>{whole.format(one.nova.queries_per_second.median)}</td>
-                <td className="figures py-2 text-right text-muted">{whole.format(one.redis.queries_per_second.median)}</td>
+                <td className={`figures py-2 text-right ${winner(one.redis.p50_ms.median, one.nova.p50_ms.median)}`}>{ms(one.nova.p50_ms.median)}</td>
+                <td className={`figures py-2 text-right ${winner(one.nova.p50_ms.median, one.redis.p50_ms.median)}`}>{ms(one.redis.p50_ms.median)}</td>
+                <td className={`figures py-2 text-right ${winner(one.nova.queries_per_second.median, one.redis.queries_per_second.median)}`}>{whole.format(one.nova.queries_per_second.median)}</td>
+                <td className={`figures py-2 text-right ${winner(one.redis.queries_per_second.median, one.nova.queries_per_second.median)}`}>{whole.format(one.redis.queries_per_second.median)}</td>
               </tr>
             ))}
           </tbody>
         </table>
+        <ul className="mt-4 divide-y divide-line text-sm md:hidden">
+          {REDIS_QUERIES.map((one) => (
+            <li key={one.name} className="py-3">
+              <p className="font-semibold">{one.about}</p>
+              <dl className="mt-2 grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-4 gap-y-1">
+                <dt className="text-muted">Typical, 1 client</dt>
+                <dd className={`figures text-right ${winner(one.redis.p50_ms.median, one.nova.p50_ms.median)}`}>Nova {ms(one.nova.p50_ms.median)}</dd>
+                <dd className={`figures text-right ${winner(one.nova.p50_ms.median, one.redis.p50_ms.median)}`}>Redis {ms(one.redis.p50_ms.median)}</dd>
+                <dt className="text-muted">Answers/s, 50 clients</dt>
+                <dd className={`figures text-right ${winner(one.nova.queries_per_second.median, one.redis.queries_per_second.median)}`}>Nova {whole.format(one.nova.queries_per_second.median)}</dd>
+                <dd className={`figures text-right ${winner(one.redis.queries_per_second.median, one.nova.queries_per_second.median)}`}>Redis {whole.format(one.redis.queries_per_second.median)}</dd>
+              </dl>
+            </li>
+          ))}
+        </ul>
       </div>
       <dl className="mt-6 grid gap-6 sm:grid-cols-2">
         {loaded.map(([name, one]) => (

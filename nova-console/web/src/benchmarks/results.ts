@@ -28,19 +28,20 @@ const all = summary as unknown as Record<string, Setup> & {
   size: Record<string, { disk_bytes: number; points: number }>;
 };
 
-export const DATABASES = {
-  nova: { name: "Nova", version: "dev at 0e0dea5" },
-  victoriametrics: { name: "VictoriaMetrics", version: "1.158.0" },
-  questdb: { name: "QuestDB", version: "10.3.0" },
-  timescaledb: { name: "TimescaleDB", version: "2.32.3, on PostgreSQL 16" },
-} as const;
-export type Key = keyof typeof DATABASES;
-
 export const setup = (key: string) => {
   const found = all[key];
   if (!found) throw new Error(`benchmarks: no results for ${key}`);
   return found;
 };
+
+/** Nova's version is the commit the results name, so it can't fall behind them. */
+export const DATABASES = {
+  nova: { name: "Nova", version: setup("nova.before").version },
+  victoriametrics: { name: "VictoriaMetrics", version: "1.158.0" },
+  questdb: { name: "QuestDB", version: "10.3.0" },
+  timescaledb: { name: "TimescaleDB", version: "2.32.3, on PostgreSQL 16" },
+} as const;
+export type Key = keyof typeof DATABASES;
 
 /** Writes in the two promises about a power failure. VictoriaMetrics has no setting that syncs every write. */
 export const WRITES = {
