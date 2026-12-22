@@ -23,6 +23,12 @@ Nova has not had a release yet.
   [What a client sees](docs/COMMANDS.md#what-a-client-sees-on-a-replica)
 - **nova-cli knows `REPLICA`**: it completes and explains it, and says what to do after `READ_ONLY`, `NO_MAJORITY`,
   `WITNESS` and `REPLACED`. A `REPLICA PROMOTE` or `REPLICA OF` whose answer was lost isn't sent again.
+- **Nova's own clients keep writing while another server takes over.** After `READ_ONLY`, `REPLACED` or `NO_MAJORITY`,
+  the Python and Node.js writers keep the points and send them again on a new connection, so that an address that
+  follows the primary reaches the new one. `nova-client` does the same for up to 10 seconds, after `NO_MAJORITY` only
+  with `repeat_writes`. After `NO_MAJORITY` their errors say that the points may have been stored, and
+  `is_uncertain()` is true. In Node.js, the code of `READONLY` is `READ_ONLY`, as in the rest of Nova.
+  [Clients and replicas](clients/README.md#replicas)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
