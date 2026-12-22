@@ -55,8 +55,24 @@ pub fn exists(path: &Path) -> Result<bool, StorageError> {
 ///
 /// Returns an error if either can't be written. The first can be the new version then, and the second the old one.
 pub fn publish(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    publish_noting(path, bytes, &mut false)
+}
+
+/// Does the same, and sets `may_be_in_place` once a copy of the new version can be in place, as
+/// [`UnpublishedFile::publish_noting`] does. If that is so when the second copy fails, the first one already is.
+///
+/// # Errors
+///
+/// As [`publish`].
+pub fn publish_noting(
+    path: &Path,
+    bytes: &[u8],
+    may_be_in_place: &mut bool,
+) -> Result<(), StorageError> {
     for path in [path.to_owned(), second(path)] {
-        write(&path, bytes)?;
+        let mut file = UnpublishedFile::create(path)?;
+        file.write(bytes)?;
+        file.publish_noting(may_be_in_place)?;
     }
     Ok(())
 }
