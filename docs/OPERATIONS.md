@@ -775,7 +775,7 @@ the directory, or write `./~/` to use it.
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
 | `replica_name` | not set | a host and a port, such as 127.0.0.1:7422 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
-| `primary_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a replica logs in to its primary. It needs the right replicate |
+| `primary_user` | not set | a user name, such as replica | The user as which a replica logs in to its primary. It needs the right replicate |
 | `primary_password_file` | not set | a path | A file with the password with which a replica logs in to its primary |
 | `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
 | `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
@@ -786,7 +786,7 @@ the directory, or write `./~/` to use it.
 | `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How far behind its primary a replica may have been at its last contact, in milliseconds, and still take over by itself |
 | `failover_stall_ms` | `30000` | a whole number of at least 1000 | How long writes may wait for a disk that hangs, in milliseconds, before this server gives up the lease of a primary and stops standing for one. A disk that is full doesn't count |
 | `witness` | `false` | true or false | This server only votes for automatic failover, and has no data. It needs a data directory of its own |
-| `voters_user` | not set | a host and a port, such as 127.0.0.1:7422 | The user as which a voter logs in to the others. It needs the right replicate |
+| `voters_user` | not set | a user name, such as replica | The user as which a voter logs in to the others. It needs the right replicate |
 | `voters_password_file` | not set | a path | A file with the password with which a voter logs in to the others |
 | `voters_tls` | `false` | true or false | Whether a voter encrypts its connections to the others |
 | `voters_tls_ca` | not set | a path | Certificates that a voter trusts for the others, in PEM. Those of the system by default |
