@@ -456,6 +456,13 @@ pub struct Voting {
     /// How many more checks of the lease tests let pass, before the lease seems over.
     #[cfg(test)]
     pub(super) lease_checks_left: Mutex<Option<u32>>,
+    /// Whether tests keep the voter's history as it is on each tick, so that only a refresh for a message or a
+    /// request to stand can bring it up to date. A tick holds it while it refreshes.
+    #[cfg(test)]
+    pub(super) ticks_keep_history: Mutex<bool>,
+    /// How often the voter's history was brought up to date.
+    #[cfg(test)]
+    pub(super) history_refreshes: AtomicU64,
 }
 
 /// The answer to a write or another change that this primary can't confirm.
@@ -496,6 +503,10 @@ impl Voting {
             hung_since: Mutex::new(None),
             #[cfg(test)]
             lease_checks_left: Mutex::new(None),
+            #[cfg(test)]
+            ticks_keep_history: Mutex::new(false),
+            #[cfg(test)]
+            history_refreshes: AtomicU64::new(0),
         }
     }
 
@@ -870,6 +881,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 let force = stand.force;
                 stand.since = node.votes().term;
                 standing = Some(stand);
+                refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
                 node.stand_now(now(), force)
             }
             () = voting.stop.notified() => {
@@ -889,6 +901,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 heard[received.from] = Some(Instant::now());
                 // It speaks this version, whatever it answered before.
                 voting.note_other_version(received.from, None);
+                refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
                 node.receive(received.from, &received.envelope, received.message, now())
             }
             _ = shutdown.changed() => break,
@@ -953,9 +966,18 @@ fn on_tick(
     let waited = voting.disk_waited(hub);
     let was_stalled = stalled.is_some();
     *stalled = (waited >= Duration::from_millis(plan.stall_ms)).then_some(waited);
-    let (history, may_stand) = history_of(hub, plan, false);
-    node.set_history(history, may_stand && stalled.is_none());
-    node.set_handed_over(hub.role() == Role::HandingOver);
+    #[cfg(test)]
+    let keeps = voting
+        .ticks_keep_history
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    let keep = *keeps;
+    #[cfg(not(test))]
+    let keep = false;
+    if !keep {
+        refresh_history(hub, voting, node, false, stalled.is_some());
+    }
     if stalled.is_some() {
         if !was_stalled {
             warn!(
@@ -968,6 +990,20 @@ fn on_tick(
     }
     node.set_quiet(stalled.is_some());
     node.tick(now)
+}
+
+/// Tells the voter what this server has now, whether it may stand, and whether it hands over: on each tick, and before
+/// it judges a message or stands, so that it never asks or answers with a history that lacks a stored change. A
+/// witness has no history.
+fn refresh_history(hub: &Hub, voting: &Voting, node: &mut Node, witness: bool, stalled: bool) {
+    if witness {
+        return;
+    }
+    let (history, may_stand) = history_of(hub, &voting.plan, false);
+    node.set_history(history, may_stand && !stalled);
+    node.set_handed_over(hub.role() == Role::HandingOver);
+    #[cfg(test)]
+    voting.history_refreshes.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Starts the voter with what this server has and what it stored.
