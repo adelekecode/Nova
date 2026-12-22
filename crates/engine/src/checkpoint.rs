@@ -1223,6 +1223,10 @@ impl Checkpointer {
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return,
         };
+        // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
+        if log.unfinished.is_some() {
+            return;
+        }
         if self.shared.read_memory().active().is_empty() {
             self.memory_since = None;
             return;

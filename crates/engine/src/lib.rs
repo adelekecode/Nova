@@ -1076,7 +1076,10 @@ impl Engine {
         let Some(mut log) = shared.try_lock_log() else {
             return Err(writes);
         };
+        // A command that the log has, but not its file, is carried out before anything else is written: a deletion
+        // starts a new log, so a write after it in this one would count as being before it.
         let is_ready = !log.is_closed
+            && log.unfinished.is_none()
             && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
@@ -2130,10 +2133,6 @@ impl Shared {
         result
     }
 
-    /// Starts a new log and seals the points of the old one, so that they can move to disk.
-    ///
-    /// The old log is made durable first, because recovery relies on every log but the last being
-    /// complete. If this fails, the old log stays in use, and the next commit tries again.
     /// Moves the points that arrived last to disk once the first of them has been in memory for longer than
     /// [`MemoryLimits::segment_age`], if writing them fits in the memory now. Writes go on in the meantime.
     pub fn seal_if_old(&self) {
@@ -2146,7 +2145,27 @@ impl Shared {
         }
     }
 
+    /// Starts a new log and seals the points of the old one, so that they can move to disk.
+    ///
+    /// The old log is made durable first, because recovery relies on every log but the last being
+    /// complete. If this fails, the old log stays in use, and the next commit tries again.
+    ///
+    /// A command that the log has, but not its file, is carried out first. A start only looks for one at the end of
+    /// the last log, so it would be forgotten in an older one. If that fails, the log stays in use as well. Not for the
+    /// background thread, since carrying out a deletion can wait for it.
     fn replace_log(&self, log: &mut ActiveLog) {
+        let number = log.number;
+        if let Err(error) = self.finish_command(log) {
+            if !log.is_stuck {
+                warn!(%error, "failed to carry out a change again; the current log stays in use");
+            }
+            log.is_stuck = true;
+            return;
+        }
+        // A deletion starts a new log of its own.
+        if log.number != number {
+            return;
+        }
         if let Err(error) = self.try_replace_log(log) {
             if !log.is_stuck {
                 warn!(%error, "failed to start a new log; the current one stays in use");
