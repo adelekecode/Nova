@@ -187,7 +187,13 @@ fn timestamp_columns_over_the_limit_are_refused() {
 #[test]
 #[should_panic(expected = "column is too long")]
 fn value_columns_over_the_limit_are_refused() {
-    let _ = encode_values(&vec![0.0; MAX_COLUMN_POINTS + 1]);
+    let column = vec![0.0; MAX_COLUMN_POINTS + 1];
+    // Every codec checks the length. Finding the smallest one for so many values takes Miri most of an hour.
+    let _ = if cfg!(miri) {
+        ValueCodec::Plain.encode(&column)
+    } else {
+        encode_values(&column)
+    };
 }
 
 #[test]
