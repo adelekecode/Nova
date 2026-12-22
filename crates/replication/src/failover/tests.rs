@@ -26,14 +26,23 @@ impl Random {
     }
 }
 
+/// What a voter's stored role says, which survives its crashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Replica,
+    Primary,
+    /// It handed over its writes, as the server's role `handing over` says, and isn't the primary: it stands only for
+    /// the term right after its history's. A primary that gave up its lease to hand over is this, until it goes on.
+    HandedOver,
+}
+
 /// One voter in the simulation, with what survives its crashes.
 struct Slot {
     node: Option<Node>,
     setup: Setup,
     stored: Votes,
-    /// What `REPLICATION` says: whether it was the primary. A primary that gave up its lease to hand over isn't, until
-    /// it goes on.
-    was_primary: bool,
+    /// What its stored role says.
+    role: Stored,
     history: History,
     may_stand: bool,
     /// Its clock runs this many thousandths as fast as the simulation's.
@@ -65,6 +74,11 @@ struct Delivery {
     message: VoterMessage,
 }
 
+/// Orders histories: by term, then by position.
+fn order(history: History) -> (u64, u64) {
+    (history.term, history.position.get())
+}
+
 /// What a run may do to the voters.
 #[derive(Clone, Copy)]
 struct Chaos {
@@ -92,6 +106,8 @@ struct Sim {
     drop_per_million: u64,
     longest_delay: Millis,
     winners: HashMap<u64, usize>,
+    /// The newest write that a primary confirmed.
+    confirmed: History,
     leases_seen: u64,
     elections_won: u64,
 }
@@ -129,7 +145,11 @@ impl Sim {
                 Slot {
                     node: None,
                     stored: Votes::new(stream, checksum, 1),
-                    was_primary: me == 0,
+                    role: if me == 0 {
+                        Stored::Primary
+                    } else {
+                        Stored::Replica
+                    },
                     history: if witness { History::default() } else { first },
                     may_stand: !witness,
                     setup,
@@ -156,6 +176,7 @@ impl Sim {
             longest_delay: 5,
             winners: HashMap::new(),
             leases_seen: 0,
+            confirmed: History::default(),
             elections_won: 0,
         };
         for voter in 0..chaos.voters {
@@ -171,13 +192,14 @@ impl Sim {
         let mut node = Node::new(
             slot.setup.clone(),
             slot.stored,
-            slot.was_primary,
+            slot.role == Stored::Primary,
             slot.history,
             seed,
             clock,
         );
         node.mistake = mistake;
         node.set_history(slot.history, slot.may_stand);
+        node.set_handed_over(slot.role == Stored::HandedOver);
         slot.node = Some(node);
         slot.restarts += 1;
     }
@@ -265,8 +287,10 @@ impl Sim {
             if self.slots[voter].running(self.now) {
                 let clock = self.slots[voter].clock(self.now);
                 let quiet = self.now < self.slots[voter].quiet_until;
+                let handed_over = self.slots[voter].role == Stored::HandedOver;
                 let node = self.slots[voter].node.as_mut().unwrap();
                 node.set_quiet(quiet);
+                node.set_handed_over(handed_over);
                 let out = node.tick(clock);
                 self.carry_out(voter, out)?;
             }
@@ -296,18 +320,18 @@ impl Sim {
     }
 
     /// Makes the primary `voter` give up its lease for a handover, and returns what it sends. Like the server, which
-    /// is then `handing_over`, it doesn't count as the primary on restart, and doesn't stand by itself.
+    /// is then `handing over`, it doesn't count as the primary on restart, and stands only for the term right after
+    /// its history's.
     fn release(&mut self, voter: usize, resume: bool) -> Vec<Output> {
         let clock = self.slots[voter].clock(self.now);
         let slot = &mut self.slots[voter];
-        slot.was_primary = false;
-        slot.may_stand = false;
+        slot.role = Stored::HandedOver;
         let node = slot.node.as_mut().unwrap();
+        node.set_handed_over(true);
         let out = node.release(clock);
         if resume {
             node.resume();
         }
-        node.set_history(slot.history, false);
         out
     }
 
@@ -367,17 +391,37 @@ impl Sim {
                     {
                         return Err(format!("voters {winner} and {voter} both won term {term}"));
                     }
+                    let slot = &self.slots[voter];
+                    // Async replication may lose the last writes of a primary that dies, within a limit. A server
+                    // that handed over, though, must lack nothing that a primary confirmed after it.
+                    if slot.role == Stored::HandedOver
+                        && order(slot.history) < order(self.confirmed)
+                    {
+                        return Err(format!(
+                            "voter {voter} handed over at {:?}, and won term {term} without the writes confirmed up \
+                             to {:?}",
+                            slot.history, self.confirmed
+                        ));
+                    }
                     self.winners.insert(term, voter);
                     self.elections_won += 1;
                     let slot = &mut self.slots[voter];
-                    slot.was_primary = true;
+                    slot.role = Stored::Primary;
                     slot.history.term = term;
                 }
-                Output::StepDown { .. } => self.slots[voter].was_primary = false,
-                Output::Resume { .. } => {
+                Output::StepDown { .. } => {
                     let slot = &mut self.slots[voter];
-                    slot.was_primary = true;
-                    slot.may_stand = !slot.setup.witness;
+                    if slot.role == Stored::Primary {
+                        slot.role = Stored::Replica;
+                    }
+                }
+                Output::Resume { .. } => self.slots[voter].role = Stored::Primary,
+                // It follows another primary, and isn't handing over anymore.
+                Output::Follow { voter: other, .. } if other != voter => {
+                    let slot = &mut self.slots[voter];
+                    if slot.role == Stored::HandedOver {
+                        slot.role = Stored::Replica;
+                    }
                 }
                 Output::Follow { .. } | Output::Decided { .. } => {}
             }
@@ -396,6 +440,9 @@ impl Sim {
             if node.is_primary() && node.holds_lease(clock) {
                 slot.history.position = Position::new(slot.history.position.get() + 1);
                 node.set_history(slot.history, slot.may_stand);
+                if order(slot.history) > order(self.confirmed) {
+                    self.confirmed = slot.history;
+                }
             }
         }
     }
@@ -420,6 +467,26 @@ impl Sim {
         }
         self.leases_seen += holders.len() as u64;
         Ok(())
+    }
+
+    /// Whether nobody is the primary only since the server with the longest history handed over, and another voter
+    /// took the term right after its history: it waits for that one, or for a primary to follow.
+    fn waits_after_handover(&self) -> bool {
+        let longest = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.setup.witness)
+            .map(|slot| order(slot.history))
+            .max();
+        self.holder().is_none()
+            && self.slots.iter().any(|slot| {
+                slot.role == Stored::HandedOver
+                    && Some(order(slot.history)) == longest
+                    && slot
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.next_term_taken().is_some())
+            })
     }
 
     fn holder(&self) -> Option<usize> {
@@ -474,6 +541,7 @@ const THREE: Chaos = Chaos {
 #[test]
 fn never_two_leases_or_two_winners_of_a_term_and_a_primary_once_all_is_well() {
     let mut elections = 0;
+    let mut waiting = Vec::new();
     for (chaos, seeds) in [
         (THREE, 0..runs()),
         (
@@ -487,6 +555,12 @@ fn never_two_leases_or_two_winners_of_a_term_and_a_primary_once_all_is_well() {
     ] {
         for seed in seeds {
             let sim = run(seed, chaos).unwrap_or_else(|error| panic!("{error}"));
+            // A server that handed over stands only for the term right after its history's. If another voter took
+            // that term and is gone, nobody may stand for the newest writes, and they wait for it.
+            if sim.waits_after_handover() {
+                waiting.push(seed);
+                continue;
+            }
             assert!(
                 sim.holder().is_some(),
                 "seed {seed}: no primary after {} calm seconds",
@@ -498,6 +572,11 @@ fn never_two_leases_or_two_winners_of_a_term_and_a_primary_once_all_is_well() {
     }
     // The faults are rough enough that primaries are replaced often.
     assert!(elections > runs(), "only {elections} elections");
+    eprintln!(
+        "{} of {} runs ended waiting for the voter that took the term after a handover: seeds {waiting:?}",
+        waiting.len(),
+        runs() * 2
+    );
 }
 
 #[test]
@@ -939,6 +1018,85 @@ fn a_release_that_arrives_after_the_primary_went_on_is_ignored() {
         (0..20).find_map(|seed| late_release(seed, Some(Mistake::ReleaseWithoutRound)).err());
     let error = found.expect("the simulation didn't find a late RELEASE that was followed");
     assert!(error.contains("hold a lease"), "{error}");
+}
+
+/// The primary hands over and stops at once. The replica wins the next term with the witness, confirms writes, and
+/// stops for good. The old primary comes back: the witness, which has no history, would vote for it, but the term after
+/// its history is taken, so it doesn't stand. In a later term, it would win without the replica's writes. Returns
+/// what the checker found, and who holds a lease at the end.
+fn back_after_handover(seed: u64, mistake: Option<Mistake>) -> Result<Option<usize>, String> {
+    let mut sim = Sim::new(seed, THREE);
+    while sim.now < 3_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    let out = sim.release(0, false);
+    sim.carry_out(0, out)?;
+    sim.slots[0].node = None;
+    sim.slots[0].down_until = u64::MAX;
+    let clock = sim.slots[1].clock(sim.now);
+    let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+    sim.carry_out(1, out)?;
+    let start = sim.now;
+    while sim.holder() != Some(1) || sim.now - start < 5_000 {
+        sim.step()?;
+        sim.now += STEP;
+        if sim.now - start > 15_000 {
+            return Err("the replica didn't take over".to_owned());
+        }
+    }
+    sim.slots[1].node = None;
+    sim.slots[1].down_until = u64::MAX;
+    sim.slots[0].down_until = sim.now;
+    sim.start(0, mistake);
+    let back = sim.now;
+    while sim.now - back < 20_000 {
+        sim.step()?;
+        sim.now += STEP;
+    }
+    Ok(sim.holder())
+}
+
+#[test]
+fn a_server_that_handed_over_doesnt_win_a_term_after_the_next() {
+    for seed in 0..20 {
+        assert_eq!(back_after_handover(seed, None), Ok(None), "seed {seed}");
+    }
+    let found =
+        (0..20).find_map(|seed| back_after_handover(seed, Some(Mistake::StandAfterNextTerm)).err());
+    let error = found.expect("the simulation didn't find a server that stood after the next term");
+    assert!(error.contains("without the writes confirmed"), "{error}");
+}
+
+/// After a restart, a server that handed over doesn't know whether it gave up its lease, and stands for the term
+/// right after its history's when nobody else does.
+#[test]
+fn a_server_that_handed_over_and_restarted_takes_the_next_term() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let out = sim.release(0, true);
+        sim.carry_out(0, out).unwrap();
+        // The replica is gone, and the old primary restarts before it would go on.
+        sim.slots[1].node = None;
+        sim.slots[1].down_until = u64::MAX;
+        sim.slots[0].node = None;
+        sim.slots[0].down_until = sim.now + 1_000;
+        let term = sim.slots[0].history.term;
+        let start = sim.now;
+        while sim.holder() != Some(0) {
+            if sim.now >= sim.slots[0].down_until && sim.slots[0].node.is_none() {
+                sim.start(0, None);
+            }
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(sim.now - start < 15_000, "seed {seed}: nobody took over");
+        }
+        assert_eq!(sim.slots[0].history.term, term + 1, "seed {seed}");
+    }
 }
 
 #[test]

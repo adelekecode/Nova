@@ -406,6 +406,8 @@ pub struct FailoverReport {
     pub hears_primary: bool,
     /// Why failover can't do its work, if it can't.
     pub failing: Option<String>,
+    /// After a handover: the address of the voter that stood in the only term in which this server may take over.
+    pub waits_for: Option<String>,
 }
 
 impl FailoverReport {
@@ -953,6 +955,7 @@ fn on_tick(
     *stalled = (waited >= Duration::from_millis(plan.stall_ms)).then_some(waited);
     let (history, may_stand) = history_of(hub, plan, false);
     node.set_history(history, may_stand && stalled.is_none());
+    node.set_handed_over(hub.role() == Role::HandingOver);
     if stalled.is_some() {
         if !was_stalled {
             warn!(
@@ -990,6 +993,7 @@ fn start_node(hub: &Hub, plan: &Plan, state: &ReplicationState, now: Millis) -> 
     let primary = state.role == Role::Primary;
     let mut node = Node::new(setup, votes, primary, history, seed(state), now);
     node.set_history(history, may_stand);
+    node.set_handed_over(state.role == Role::HandingOver);
     node
 }
 
@@ -1029,12 +1033,19 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     let role = state.role;
     drop(state);
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
-    let may_stand = role == Role::Replica
-        && !hub.lacks_data()
-        && hub.fit() == super::fit::Fit::Fits
-        && hub
-            .lag_at_last_contact_ms()
-            .is_some_and(|behind| behind <= plan.max_lag_ms);
+    let may_stand = match role {
+        Role::Replica => {
+            !hub.lacks_data()
+                && hub.fit() == super::fit::Fit::Fits
+                && hub
+                    .lag_at_last_contact_ms()
+                    .is_some_and(|behind| behind <= plan.max_lag_ms)
+        }
+        // It has every change that it confirmed. The voter stands for it only in the term right after its history's,
+        // in which it can lack nothing that another primary confirmed.
+        Role::HandingOver => !hub.lacks_data(),
+        _ => false,
+    };
     (History { term, position }, may_stand)
 }
 
@@ -1233,6 +1244,10 @@ fn note(
     report.lease_until = (left > 0).then(|| Instant::now() + Duration::from_millis(left));
     report.reachable = reachable;
     report.hears_primary = node.hears_primary(now);
+    report.waits_for = node
+        .next_term_taken()
+        .and_then(|taken| taken.by)
+        .map(|voter| plan.voters[voter].clone());
     let majority = plan.voters.len() / 2 + 1;
     if report
         .failing
@@ -1257,6 +1272,20 @@ fn note(
         report.failing = Some(format!(
             "the disk has kept writes waiting for {} ms, so this server doesn't take writes or stand for primary",
             waited.as_millis()
+        ));
+        return;
+    }
+    if let Some(taken) = node.next_term_taken() {
+        let by = match taken.by {
+            Some(voter) if voter == plan.me => "this server, which didn't win it,".to_owned(),
+            Some(voter) => format!("the voter {}", plan.voters[voter]),
+            None => "another voter".to_owned(),
+        };
+        report.failing = Some(format!(
+            "this server handed over, and {by} stood in term {}, the only one in which this server may take over \
+             without losing writes that another primary confirmed. It waits for that voter to take over or come back, \
+             or for a primary to follow",
+            taken.term
         ));
         return;
     }

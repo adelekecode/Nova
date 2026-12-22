@@ -277,6 +277,21 @@ impl Hub {
     ///
     /// Says why it can't.
     pub(super) async fn elect(self: &Arc<Self>, term: u64, id: TermId) -> Result<String, Refusal> {
+        if self.role() == Role::HandingOver {
+            // Nothing follows a primary then. It takes over only in the term right after its history's, in which it
+            // lacks nothing that another primary confirmed.
+            let next = self.lock_state().terms.last().number + 1;
+            if term != next {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "this server handed over, so it takes over only in term {next}, not in term {term}: it could \
+                         lack writes that another primary confirmed"
+                    ),
+                ));
+            }
+            return self.promote_now(Some((term, id))).await;
+        }
         if self.role() != Role::Replica {
             return Err(Refusal::new(
                 "NOT_REPLICA",
@@ -581,6 +596,9 @@ pub fn show(report: &Report) -> String {
         );
         // Why it fails is in /status, since this answer ends with the one text that has spaces.
         field("failover_failing", &failover.failing.is_some());
+        if let Some(voter) = &failover.waits_for {
+            field("failover_waits_for", voter);
+        }
     }
     if let Some(failure) = failure {
         field("failure", &failure.replace(['\r', '\n'], " "));
@@ -631,7 +649,32 @@ pub fn promoted_message(term: &Term) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplicaCommand, parse_replica};
+    use nova_replication::Role;
+
+    use super::{ReplicaCommand, parse_replica, show};
+    use crate::replication::{FailoverReport, Report};
+
+    /// A server that handed over, and whose next term another voter took, names that voter.
+    #[test]
+    fn replica_names_the_voter_that_a_server_waits_for() {
+        let mut failover = FailoverReport::default();
+        failover.failing = Some("this server handed over".to_owned());
+        failover.waits_for = Some("10.0.0.6:7422".to_owned());
+        let report = Report {
+            role: Role::HandingOver,
+            position: Some(3),
+            kept_log_bytes: 0,
+            copies: 0,
+            replicas: Vec::new(),
+            primary: None,
+            failover: Some(failover),
+        };
+        let line = show(&report);
+        assert!(
+            line.contains(" failover_failing=true failover_waits_for=10.0.0.6:7422"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn replica_commands_are_recognised_in_any_case() {
