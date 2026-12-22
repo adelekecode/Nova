@@ -208,13 +208,22 @@ impl Setup {
 
     /// Opens an engine that gives its changes positions in one stream.
     pub fn open_replicated(&self, directory: &Path) -> Engine {
+        self.open_replicated_with(directory, |_| Ok(()))
+    }
+
+    /// Opens with replication, and calls a function at every stage of the background thread.
+    pub fn open_replicated_with(
+        &self,
+        directory: &Path,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
         let replication = crate::ReplicationOptions {
             stream: [7; 16],
             term: (1, [1; 16]),
             start: 0,
             keep_log_bytes: 1 << 30,
         };
-        self.open_with_options(directory, Some(replication), |_| Ok(()))
+        self.open_with_options(directory, Some(replication), call)
     }
 
     fn open_with_options(

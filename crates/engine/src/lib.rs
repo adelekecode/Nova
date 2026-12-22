@@ -168,9 +168,7 @@ struct Shared {
     disk_limits: DiskLimits,
     backups: Backups,
     reserve: Reserve,
-    /// The newest timestamp of writes that the disk had no space for. See
-    /// [`Shared::newest`].
-    newest_refused: AtomicI64,
+    refused: Refused,
     metrics: EngineMetrics,
     /// Points on disk that can't be read.
     gaps: GapBook,
@@ -423,6 +421,23 @@ pub struct PreparedWrite {
     frame: WalFrame,
     /// Where the series of some records were found before, by the position of the record, in order.
     hints: Vec<(usize, Arc<SeriesHint>)>,
+}
+
+/// Writes that the disk had no space for.
+struct Refused {
+    /// Their newest timestamp. See [`Shared::newest`].
+    newest: AtomicI64,
+    /// How many times writes were refused.
+    count: AtomicU64,
+}
+
+impl Default for Refused {
+    fn default() -> Self {
+        Self {
+            newest: AtomicI64::new(i64::MIN),
+            count: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Where a series was found in memory the last time it was written, so that it can usually be found again without
@@ -961,7 +976,7 @@ impl Engine {
             disk_limits,
             backups: Backups::default(),
             reserve: Reserve::new(directory),
-            newest_refused: AtomicI64::new(i64::MIN),
+            refused: Refused::default(),
             metrics: EngineMetrics::default(),
             gaps,
             failures: Mutex::default(),
@@ -2288,14 +2303,20 @@ impl Shared {
     /// that were refused, nothing would expire anymore on a full disk, and it would stay full.
     fn newest(&self) -> Option<i64> {
         let stored = self.read_memory().newest()?;
-        Some(stored.max(self.newest_refused.load(Relaxed)))
+        Some(stored.max(self.refused.newest.load(Relaxed)))
     }
 
     /// Remembers the timestamps of writes that the disk had no space for. See [`Shared::newest`].
     fn note_refused(&self, timestamps: impl Iterator<Item = i64>) {
+        self.refused.count.fetch_add(1, Relaxed);
         if let Some(newest) = timestamps.max() {
-            self.newest_refused.fetch_max(newest, Relaxed);
+            self.refused.newest.fetch_max(newest, Relaxed);
         }
+    }
+
+    /// Returns how many times writes were refused so far because the disk had no space for them.
+    fn refusals(&self) -> u64 {
+        self.refused.count.load(Relaxed)
     }
 
     /// Returns how many bytes the disk has left if they are too few for writes.

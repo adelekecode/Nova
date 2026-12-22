@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashSet,
-    io,
+    io, mem,
     ops::Range,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
@@ -85,6 +85,14 @@ const UNUSABLE_RETRIES: [Duration; 3] = if cfg!(test) {
         Duration::from_secs(60),
         Duration::from_secs(60 * 60),
     ]
+};
+/// How soon to try again to remove whole segments that expired, while writes are refused because the disk is full.
+/// Unlike merging, this doesn't wait longer after each failure: writes wait for it, and it writes no more than a
+/// manifest.
+const REFUSED_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(1)
 };
 /// How often to look for expired and deleted points.
 const EXPIRY_PERIOD: Duration = if cfg!(test) {
@@ -484,6 +492,8 @@ pub struct Checkpointer {
     /// Describes the damage that was found last.
     damage: Option<String>,
     checkpoint_retry: Retry,
+    /// When to try moving points to disk again after a failure.
+    checkpoint_at: Option<Instant>,
     merge_retry: Retry,
     /// When to try merging again after a failure.
     merge_at: Option<Instant>,
@@ -513,6 +523,10 @@ pub struct Checkpointer {
     kept_removed_at: Option<Instant>,
     /// Since when the disk is too full for writes, as far as this thread has seen.
     shortage_since: Option<Instant>,
+    /// When to try removing whole segments again after that failed because the disk is full, if writes are refused.
+    removal_at: Option<Instant>,
+    /// How many writes had been refused for lack of space at the last of those attempts.
+    refusals_seen: u64,
 }
 
 impl Checkpointer {
@@ -550,6 +564,7 @@ impl Checkpointer {
             damaged: HashSet::new(),
             damage: None,
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
+            checkpoint_at: None,
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
             is_waiting_for_room: false,
@@ -565,6 +580,8 @@ impl Checkpointer {
             memory_since: None,
             kept_removed_at: None,
             shortage_since: None,
+            removal_at: None,
+            refusals_seen: 0,
         };
         thread::Builder::new()
             .name("nova-checkpoint".into())
@@ -578,7 +595,11 @@ impl Checkpointer {
         while shared.signals.wait_for_work(self.next_wait()) {
             let is_early = shared.signals.take_merge_early();
             let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
-            self.try_checkpoint();
+            let is_removal_due = self.removal_at.is_some_and(|time| time <= Instant::now());
+            // A removal can be due before it, and has to find room first.
+            if self.checkpoint_at.is_none_or(|time| time <= Instant::now()) {
+                self.try_checkpoint();
+            }
             self.retry_unusable();
             self.check_gaps();
             self.keep_reserve();
@@ -586,6 +607,8 @@ impl Checkpointer {
             // Also after a failure. Deleting expired segments can make the room that was missing.
             if is_merge_due {
                 self.try_merge();
+            } else if is_removal_due {
+                self.try_removal();
             }
             self.write_index_copies();
             // Only what nothing else could make room for.
@@ -757,8 +780,11 @@ impl Checkpointer {
     }
 
     fn next_wait(&self) -> Wait {
-        if let Some(pause) = self.checkpoint_retry.delay {
-            return Wait::Pause(pause);
+        if let Some(checkpoint_at) = self.checkpoint_at {
+            let next = self
+                .removal_at
+                .map_or(checkpoint_at, |time| time.min(checkpoint_at));
+            return Wait::Pause(next.saturating_duration_since(Instant::now()));
         }
         let expiry_at = self.can_remove_points().then_some(self.expiry_at);
         // After a failure, looking for points to remove has to wait as well.
@@ -767,6 +793,7 @@ impl Checkpointer {
         let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
         let next = next
             .into_iter()
+            .chain(self.removal_at)
             .chain(self.unusable_at)
             .chain(self.kept_due())
             .chain(gaps_at)
@@ -792,6 +819,7 @@ impl Checkpointer {
         let result = self.checkpoint();
         if let Err(error) = &result {
             let retry = self.checkpoint_retry.fail();
+            self.checkpoint_at = Some(Instant::now() + retry);
             self.shared.metrics.checkpoint_failures.increment();
             warn!(
                 %error,
@@ -801,6 +829,7 @@ impl Checkpointer {
             );
         } else {
             self.checkpoint_retry.delay = None;
+            self.checkpoint_at = None;
         }
         self.shared.lock_failures().checkpoint = result.as_ref().err().map(ToString::to_string);
         self.shared
@@ -829,7 +858,9 @@ impl Checkpointer {
                 "failed to merge segments or to remove points"
             );
             self.merge_at = Some(Instant::now() + retry);
+            self.removal_at = error.is_disk_full().then(|| Instant::now() + REFUSED_RETRY);
         } else if !self.is_failing() {
+            self.removal_at = None;
             self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
             let is_waiting = self.is_waiting_for_room;
@@ -839,6 +870,41 @@ impl Checkpointer {
         self.shared
             .signals
             .report(|state| state.relief_at = relief_at);
+    }
+
+    /// Tries again to remove whole segments that expired, after that failed because the disk is full, if writes have
+    /// been refused since the last attempt. Merging still waits as after any failure.
+    fn try_removal(&mut self) {
+        self.removal_at = Some(Instant::now() + REFUSED_RETRY);
+        let refusals = self.shared.refusals();
+        let is_refusing = refusals != self.refusals_seen || self.shared.disk_shortage().is_some();
+        self.refusals_seen = refusals;
+        if !is_refusing {
+            return;
+        }
+        self.expiry_at = Instant::now();
+        // Whether this round makes room. The checkpoint can still have to see that an earlier one did.
+        let earlier = mem::replace(&mut self.has_made_room, false);
+        let result = self.use_merged().and_then(|_| self.remove_points());
+        let is_room_made = self.has_made_room;
+        self.has_made_room |= earlier;
+        match result {
+            Ok(()) => {
+                self.removal_at = None;
+                // The merge that failed may work now, and its failure is no longer true otherwise. Without room, it
+                // waits as after any failure.
+                if is_room_made {
+                    self.merge_at = Some(Instant::now());
+                }
+            }
+            Err(error) => {
+                if !error.is_disk_full() {
+                    self.removal_at = None;
+                }
+                self.shared.metrics.merge_failures.increment();
+                debug!(%error, "failed to remove expired segments while writes are refused");
+            }
+        }
     }
 
     /// Deletes the oldest files that a start kept for a damaged log, while the disk is so full that writes are refused.
@@ -1111,11 +1177,7 @@ impl Checkpointer {
 
     /// Removes expired and deleted points from the segments on disk, as long as that is worthwhile.
     fn remove_points(&mut self) -> Result<(), EngineError> {
-        // A segment that can't be read may hold earlier values of expired points, or deleted points.
-        if Instant::now() < self.expiry_at
-            || !self.can_remove_points()
-            || self.unusable_at.is_some()
-        {
+        if Instant::now() < self.expiry_at || !self.can_remove_points() {
             return Ok(());
         }
         self.expiry_at = Instant::now() + EXPIRY_PERIOD;
@@ -1125,6 +1187,11 @@ impl Checkpointer {
                 self.expiry_at = Instant::now() + period;
             }
             self.shared.signals.report(|state| state.sweeps += 1);
+        }
+        // A segment that can't be read may hold earlier values of expired points, or deleted points. Without a copy of
+        // its index, nobody knows which.
+        if self.unusable_at.is_some() && self.shared.lock_files().store.listed().is_none() {
+            return Ok(());
         }
         self.seal_old_points();
         let (cutoffs, deletions) = (self.removable_with_needs(), self.shared.deletions());
@@ -1142,10 +1209,8 @@ impl Checkpointer {
         while self.given_up == given_up
             && (plan.cutoffs().is_none() || self.is_current(plan.cutoffs()))
         {
-            let segments = {
-                let files = self.shared.lock_files();
-                plan.set_busy(files.notes.in_round().clone());
-                files.store.segments().to_vec()
+            let Some((segments, unusable)) = self.listed(&mut plan) else {
+                break;
             };
             for segment in &segments {
                 if plan.measure(segment) && !self.let_checkpoint_run() {
@@ -1155,11 +1220,14 @@ impl Checkpointer {
                 }
             }
             let whole = plan.whole(&segments);
+            if is_blocked(&plan, &segments, &whole, &unusable) {
+                break;
+            }
             if !whole.is_empty() {
-                self.remove_whole(&plan, &segments, &whole)?;
+                self.remove_or_release(&plan, &segments, &whole)?;
                 continue;
             }
-            if self.is_failing() {
+            if self.is_failing() || !unusable.is_empty() {
                 break;
             }
             let (position, older) = if let Some(position) = plan.next_deletion(&segments, &blocked)
@@ -1213,6 +1281,99 @@ impl Checkpointer {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Returns all live segments with the copies of the indexes of those that can't be read, and the paths of the latter.
+    /// Returns `None` if one of those copies can't be read either.
+    fn listed(&self, plan: &mut Plan) -> Option<(Vec<Arc<DiskSegment>>, HashSet<PathBuf>)> {
+        let files = self.shared.lock_files();
+        plan.set_busy(files.notes.in_round().clone());
+        let unusable = files.store.unusable().iter();
+        let unusable = unusable.map(|segment| segment.path.clone()).collect();
+        Some((files.store.listed()?, unusable))
+    }
+
+    /// Removes segments as a whole. If the disk is too full even for that, deletes the file of one of them first.
+    fn remove_or_release(
+        &mut self,
+        plan: &Plan,
+        segments: &[Arc<DiskSegment>],
+        whole: &[usize],
+    ) -> Result<(), EngineError> {
+        match self.remove_whole(plan, segments, whole) {
+            Err(error) if self.can_release(&error) => {
+                // Nothing was written for it.
+                self.merged = None;
+                if self.release(plan, segments, whole)? {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// Returns whether a failure to remove whole segments can be overcome by deleting the file of one of them first: the
+    /// disk is too full for the manifest, the space that was kept for this is gone, and nothing was written for it.
+    fn can_release(&self, error: &EngineError) -> bool {
+        let merged = self.merged.as_ref();
+        let is_unwritten = merged.is_some_and(|merged| merged.segment.is_none() && !merged.is_live);
+        error.is_disk_full() && is_unwritten && !self.shared.reserve.exists()
+    }
+
+    /// Deletes the file of one segment whose points have all expired, before the manifest stops listing it, so that
+    /// there is room for the manifest. Returns false if there is none whose copy of the index can be read, or the plan
+    /// isn't right anymore.
+    ///
+    /// The copy of its index stays until the manifest no longer lists the segment. After a restart, it says that the
+    /// points have expired, and the segment is removed then. Nothing uses the file anymore when it goes: reads, backups,
+    /// and copies for replicas keep it until they are done.
+    fn release(
+        &mut self,
+        plan: &Plan,
+        segments: &[Arc<DiskSegment>],
+        whole: &[usize],
+    ) -> Result<bool, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        // As for removing them: whoever changes a rule waits for this, and the plan has to hold with the clock and the
+        // rules as they are now.
+        let _unchanged = shared.rules.hold();
+        if plan.cutoffs().is_none() || !self.is_current(plan.cutoffs()) {
+            return Ok(false);
+        }
+        let mut files = shared.lock_files();
+        for &position in whole {
+            let segment = &segments[position];
+            let is_readable = files
+                .store
+                .segments()
+                .iter()
+                .any(|live| Arc::ptr_eq(live, segment));
+            let is_busy = files.notes.in_round().contains(segment.path());
+            if !is_readable
+                || is_busy
+                || !has_expired(plan, segment)
+                || !files.store.release(segment)?
+            {
+                continue;
+            }
+            let mut memory = shared.write_memory();
+            memory.replace_disk_segments(std::slice::from_ref(segment), None);
+            memory.set_unusable(&files.store);
+            drop(memory);
+            drop(files);
+            self.unusable_at
+                .get_or_insert_with(|| Instant::now() + UNUSABLE_RETRIES[0]);
+            warn!(
+                path = %segment.path().display(),
+                see = "docs/guides/problems/disk-full.md",
+                "the disk is full and the space that was kept for this is used up, so the file of a segment whose \
+                 points have all expired is deleted before the manifest no longer lists it"
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Returns whether everything that has expired according to some limits can still be removed.
@@ -1478,10 +1639,18 @@ impl Checkpointer {
             }
         }
         self.has_made_room |= merged.segment.is_none();
-        self.shared.lock_files().notes.start_merge(&[]);
-        self.shared
-            .write_memory()
-            .replace_disk_segments(&merged.inputs, merged.segment.clone());
+        let mut files = self.shared.lock_files();
+        files.notes.start_merge(&[]);
+        let mut memory = self.shared.write_memory();
+        memory.replace_disk_segments(&merged.inputs, merged.segment.clone());
+        // Some of them may have been segments that couldn't be read.
+        memory.set_unusable(&files.store);
+        let has_unusable = !files.store.unusable().is_empty();
+        drop(memory);
+        drop(files);
+        if !has_unusable {
+            self.unusable_at = None;
+        }
         // Writes may wait for the memory that this freed.
         self.shared.signals.report(|_| ());
         if merged.expired > 0 || merged.deleted > 0 {
@@ -1591,6 +1760,27 @@ impl Checkpointer {
     }
 }
 
+/// Returns whether a segment that can't be read stops removing: it only goes as a whole, once all of its points have
+/// expired, and nothing else goes before.
+fn is_blocked(
+    plan: &Plan,
+    segments: &[Arc<DiskSegment>],
+    whole: &[usize],
+    unusable: &HashSet<PathBuf>,
+) -> bool {
+    let mut positions = segments.iter().enumerate();
+    positions.any(|(position, segment)| {
+        unusable.contains(segment.path())
+            && !(whole.contains(&position) && has_expired(plan, segment))
+    })
+}
+
+/// Returns whether all points of a segment that the plan measured have expired, and none of them was deleted instead.
+fn has_expired(plan: &Plan, segment: &DiskSegment) -> bool {
+    let (expired, deleted) = plan.points(segment);
+    deleted == 0 && expired == segment.points()
+}
+
 /// Estimates how much less memory the indexes of two segments take once they are merged.
 fn bytes_saved_by_merging(one: &DiskSegment, other: &DiskSegment) -> usize {
     let mut others = other.series().peekable();
@@ -1614,6 +1804,9 @@ impl Drop for ReportStopped<'_> {
 
 #[cfg(test)]
 mod relief_tests;
+
+#[cfg(test)]
+mod room_tests;
 
 #[cfg(test)]
 pub mod tests {
