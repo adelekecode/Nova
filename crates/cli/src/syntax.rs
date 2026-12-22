@@ -16,6 +16,7 @@ pub const COMMANDS: &[&str] = &[
     "DELETE",
     "BACKUP",
     "INFO",
+    "REPLICA",
     "IMPORT",
     "EXPORT",
     "CHART",
@@ -114,6 +115,7 @@ pub fn following(words: &[&str]) -> Following {
         "ROLLUP" => rollup(arguments),
         "DELETE" => delete(arguments),
         "BACKUP" => backup(arguments),
+        "REPLICA" => replica(arguments),
         "IMPORT" => match arguments {
             [] => Following::arguments(IMPORT),
             [.., option] if arguments.len() % 2 == 0 => {
@@ -336,6 +338,21 @@ fn backup(arguments: &[&str]) -> Following {
             arguments: &["START [<name>] | STATUS"],
         },
         [start] if start.eq_ignore_ascii_case("START") => Following::arguments(&["[<name>]"]),
+        _ => Following::default(),
+    }
+}
+
+fn replica(arguments: &[&str]) -> Following {
+    match arguments {
+        [] => Following {
+            keywords: &["PROMOTE", "OF"],
+            arguments: &["[PROMOTE [FORCE | ALONE] | OF <address>]"],
+        },
+        [promote] if promote.eq_ignore_ascii_case("PROMOTE") => Following {
+            keywords: &["FORCE", "ALONE"],
+            arguments: &["[FORCE | ALONE]"],
+        },
+        [of] if of.eq_ignore_ascii_case("OF") => Following::arguments(&["<address>"]),
         _ => Following::default(),
     }
 }
@@ -600,6 +617,21 @@ mod tests {
             ("BACKUP start", "[<name>]"),
             ("BACKUP START nightly", ""),
             ("BACKUP STATUS", ""),
+        ] {
+            assert_eq!(missing(words), expected, "{words}");
+        }
+    }
+
+    #[test]
+    fn knows_what_a_replica_command_still_needs() {
+        for (words, expected) in [
+            ("REPLICA", "[PROMOTE [FORCE | ALONE] | OF <address>]"),
+            ("REPLICA promote", "[FORCE | ALONE]"),
+            ("REPLICA PROMOTE FORCE", ""),
+            ("REPLICA PROMOTE ALONE", ""),
+            ("REPLICA of", "<address>"),
+            ("REPLICA OF 10.0.0.5:7422", ""),
+            ("REPLICA THINGS", ""),
         ] {
             assert_eq!(missing(words), expected, "{words}");
         }

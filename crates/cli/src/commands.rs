@@ -77,6 +77,10 @@ Server commands:
                        Wait until a backup is complete, which can take hours
   BACKUP STATUS
   INFO
+  REPLICA              The role of this server, how far it is behind, and its replicas
+  REPLICA PROMOTE [FORCE | ALONE]
+                       Make this replica the primary, which can take 30 seconds
+  REPLICA OF <address> Follow another primary
 
 Files:
   IMPORT <file> [INTO <series>] [PRECISION ns|us|ms|s] [AS csv|jsonl|influx]

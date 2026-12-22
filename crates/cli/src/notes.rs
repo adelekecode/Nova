@@ -91,6 +91,28 @@ async fn ask(client: &mut Client, command: &str) -> Option<String> {
     Unattended::new(client).client.send(command).await.ok()
 }
 
+/// Returns what a person should know when a server of a replicated database refused a command because of its role.
+pub fn note_about_refusal(answer: &str) -> Option<&'static str> {
+    let code = answer.strip_prefix("ERR ")?.split(' ').next()?;
+    Some(match code {
+        "READ_ONLY" => {
+            "writes go to the primary. The answer names it, or REPLICA shows it. Connect to it with \
+             nova-cli --address <its address>"
+        }
+        "NO_MAJORITY" => {
+            "the change may have been carried out. Once a primary accepts writes, writing a point again with its time \
+             is safe. Before sending any other change again, look whether it was carried out"
+        }
+        "WITNESS" => {
+            "a witness only votes for automatic failover. Connect to the primary or a replica for data"
+        }
+        "REPLACED" => {
+            "another server is the primary now, so write there. REPLICA OF <its address> makes this server follow it"
+        }
+        _ => return None,
+    })
+}
+
 /// Returns what a person should know if the server refused a command from a command line because the shell removed
 /// its quotes, as in `nova-cli WRITE cpu{host="a"} now 1`.
 pub fn note_about_quotes(words: &[String], answer: &str) -> Option<&'static str> {
@@ -109,7 +131,7 @@ pub fn note_about_quotes(words: &[String], answer: &str) -> Option<&'static str>
 
 #[cfg(test)]
 mod tests {
-    use super::{find_note, note_about_quotes};
+    use super::{find_note, note_about_quotes, note_about_refusal};
     use crate::{
         connection::tests::{Answers, client_of, received},
         times::now,
@@ -197,6 +219,27 @@ mod tests {
             ("PING", "PONG"),
         ] {
             assert_eq!(note(command, answer, &[&[]]).await, (None, Vec::new()));
+        }
+    }
+
+    #[test]
+    fn refusals_of_replication_are_explained() {
+        for answer in [
+            "ERR READ_ONLY this server is a replica; write to 10.0.0.5:7422",
+            "ERR READ_ONLY this server is handing over, and accepts no writes",
+            "ERR NO_MAJORITY this server can't confirm with a majority of the voters ...",
+            "ERR WITNESS this server is a witness: it only votes for automatic failover, and has no data",
+            "ERR REPLACED another server took over: the replica 10.0.0.6:7422. This one accepts no writes",
+        ] {
+            assert!(note_about_refusal(answer).is_some(), "{answer}");
+        }
+        for answer in [
+            "OK",
+            "ERR NOPERM this needs the right `write`",
+            "ERR READ_ONLYX x",
+            "POINTS 0",
+        ] {
+            assert_eq!(note_about_refusal(answer), None, "{answer}");
         }
     }
 

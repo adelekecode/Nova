@@ -14,7 +14,7 @@ use crate::{
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
     names::Names,
-    notes::{find_note, note_about_quotes},
+    notes::{find_note, note_about_quotes, note_about_refusal},
     output::{OutputMode, colorize, is_refused, print_note, print_response},
     syntax::{Beginning, split},
     times::{check_deletion, now, resolve},
@@ -207,6 +207,11 @@ async fn send_command(
     let answer = client.send(&command).await?;
     print_response(&answer, output);
     if is_refused(&answer) {
+        if output.notes
+            && let Some(note) = note_about_refusal(&answer)
+        {
+            print_note(note, output);
+        }
         return Ok((Outcome::Refused, answer));
     }
     if let Some(warning) = warning_about_backup(&answer) {
