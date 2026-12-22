@@ -96,7 +96,7 @@ answers no queries, and refuses every command but logging in, `VOTE`, `REPLICA`,
 | `failover` | `off` by default. `observe` votes and logs what it would do, but never promotes. `on` promotes |
 | `voters` | The address of every voter, this one included. All of them need the same list |
 | `failover_lease_ms` | How long a primary's lease lasts. 4,000 by default. Voters wait 1,000 more |
-| `max_failover_lag_ms` | A replica whose data may be older than this never [takes over by itself](#who-takes-over): it was further behind at its last contact with the primary, or the other voters heard from the primary for longer after it. 10,000 by default |
+| `max_failover_lag_ms` | A replica whose data may be older than this never [takes over by itself](#who-takes-over): it was further behind at its last contact with the primary, or the other voters heard from the primary for longer after it. 10,000 by default. With `fast`, a primary sends replicas only what it synchronized, every `max_unsynced_ms` / 2, so a replica that keeps up is up to about that plus one synchronization behind: keep the limit well above that, or a busy primary has no replica that may take over |
 | `failover_stall_ms` | How long writes may wait for a [hung disk](#a-hung-disk) before the primary stops asking for a lease. 30,000 by default |
 | `witness` | This server only votes |
 
