@@ -779,6 +779,15 @@ fn voters_settings(
 }
 
 async fn start_voters_in(mode: super::FailoverMode, with_witness: bool) -> Voters {
+    start_voters_with_lease(mode, with_witness, 1_000).await
+}
+
+/// Like [`start_voters_in`], with a lease of `lease_ms` instead of 1 s.
+async fn start_voters_with_lease(
+    mode: super::FailoverMode,
+    with_witness: bool,
+    lease_ms: u64,
+) -> Voters {
     let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
     let addresses = listeners
         .each_ref()
@@ -786,7 +795,8 @@ async fn start_voters_in(mode: super::FailoverMode, with_witness: bool) -> Voter
     let directories = [data_directory(), data_directory(), data_directory()];
     let mut index = 0;
     let servers = listeners.map(|listener| {
-        let settings = voters_settings(mode, with_witness, &addresses, index);
+        let mut settings = voters_settings(mode, with_witness, &addresses, index);
+        settings.failover.lease_ms = lease_ms;
         let directory = directories[index].path();
         index += 1;
         Server::start_on(listener, directory, &settings, EngineOptions::default())
@@ -1119,11 +1129,14 @@ async fn a_replica_takes_over_from_a_primary_whose_disk_hangs() {
 /// and the voters elect the replica at once. Nothing is lost, and the old primary steps aside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replica_promote_goes_through_the_voters() {
+    // A lease of 4 s: the voters' last round can be up to half a second old, so waiting for the lease to end would
+    // take at least 4.5 s with their extra second, and a promotion within 4 s can only be a handover, also on a slow
+    // machine.
     let Voters {
         servers: [primary, replica, witness],
         addresses,
         directories: _directories,
-    } = start_voters_in(super::FailoverMode::On, true).await;
+    } = start_voters_with_lease(super::FailoverMode::On, true, 4_000).await;
     wait_for_write(primary.address, "cpu", 1).await;
     write(primary.address, "cpu", 2..=3).await;
     // Until the replica has heard from its primary, a promotion says that the clocks weren't compared.
@@ -1137,7 +1150,7 @@ async fn replica_promote_goes_through_the_voters() {
     let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
     assert_eq!(answers, ["OK"], "{:?} {answers:?}", asked.elapsed());
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < Duration::from_secs(4),
         "{:?}",
         asked.elapsed()
     );
