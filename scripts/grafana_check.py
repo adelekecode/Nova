@@ -7,7 +7,7 @@ dashboard, if a query returns an error, or if it returns no values.
 
     python3 scripts/grafana_check.py [--grafana http://127.0.0.1:3000]
 
-The admin password is GRAFANA_ADMIN_PASSWORD, or `admin`.
+It signs in as `admin` with GRAFANA_ADMIN_PASSWORD, which compose.yaml requires too.
 """
 
 import argparse
@@ -128,9 +128,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--grafana", default="http://127.0.0.1:3000")
     arguments = parser.parse_args()
-    grafana = Grafana(arguments.grafana, os.environ.get("GRAFANA_ADMIN_PASSWORD", "admin"))
+    password = os.environ.get("GRAFANA_ADMIN_PASSWORD")
+    if not password:
+        sys.exit("GRAFANA_ADMIN_PASSWORD is missing. It is in deploy/grafana/.env")
+    grafana = Grafana(arguments.grafana, password)
 
-    wait("Grafana", 180, lambda: grafana.call("/api/health")[1].get("database") == "ok")
+    wait("Grafana", 300, lambda: grafana.call("/api/health")[1].get("database") == "ok")
     boards = [json.loads(path.read_text()) for path in sorted(DASHBOARDS.glob("*.json"))]
     if not boards:
         sys.exit(f"No dashboards in {DASHBOARDS}")
