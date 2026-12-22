@@ -65,7 +65,11 @@ export class Connections {
         this.#nextWriter ??= this.#connect().finally(() => (this.#nextWriter = undefined));
         this.#writer = await this.#nextWriter;
       }
-      return await this.#writer.send(commands, WRITE_TIMEOUT);
+      const writer = this.#writer;
+      const answers = await writer.send(commands, WRITE_TIMEOUT);
+      // The next connection to the same address can reach the server that took over, if the address follows the primary.
+      if (answers.some(isNotPrimary)) writer.close();
+      return answers;
     } catch (error) {
       return commands.map(() => asNovaError(error));
     }
@@ -87,7 +91,8 @@ export class Connections {
           const connection = this.#takeIdle() ?? (await this.#connect());
           wasSent = true;
           [answer] = (await connection.send([command], timeout)) as [Answer];
-          if (connection.isOpen) this.#idle.push(connection);
+          if (isNotPrimary(answer)) connection.close();
+          else if (connection.isOpen) this.#idle.push(connection);
         } catch (error) {
           answer = asNovaError(error);
         }
@@ -144,9 +149,24 @@ export function isLoginRefused(error: unknown): error is ServerError {
   return error instanceof ServerError && ["WRONGPASS", "NOAUTH", "NO_PASSWORD_SET"].includes(error.code);
 }
 
+/**
+ * Whether a server refused a write because it isn't the primary, or can't be sure that it still is. Another server can take
+ * over within seconds.
+ */
+export function isNotPrimary(error: unknown): error is ServerError {
+  return error instanceof ServerError && ["READ_ONLY", "REPLACED", "NO_MAJORITY"].includes(error.code);
+}
+
+/** Whether a write may have been stored although the server refused it. */
+export function mayBeStored(error: unknown): boolean {
+  return error instanceof ServerError && error.code === "NO_MAJORITY";
+}
+
 /** Whether the same command can be right later, without any change to it. */
 export function isTemporary(error: NovaError): boolean {
-  if (error instanceof ServerError) return ["MEMORY_LIMIT", "DISK_FULL", "IO", "TOO_MANY_ATTEMPTS"].includes(error.code) || isLoginRefused(error);
+  if (error instanceof ServerError) {
+    return ["MEMORY_LIMIT", "DISK_FULL", "IO", "TOO_MANY_ATTEMPTS"].includes(error.code) || isLoginRefused(error) || isNotPrimary(error);
+  }
   return true;
 }
 

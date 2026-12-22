@@ -39,7 +39,7 @@ export class UnexpectedAnswer extends NovaError {
 /**
  * Nova didn't confirm that some measurements are stored. The `cause` says why.
  *
- * If the connection was lost, they can be stored anyway. Writing them again is safe.
+ * If the connection was lost, or a server answered `NO_MAJORITY`, they can be stored anyway. Writing them again is safe.
  */
 export class NotStored extends NovaError {
   static {
@@ -50,11 +50,14 @@ export class NotStored extends NovaError {
   readonly points: Measurement[];
   /** Whether a writer keeps them and goes on trying. If not, they are only here. */
   readonly stillWaiting: boolean;
+  /** Whether a server answered `NO_MAJORITY` to some of them, so that they may have been stored. */
+  readonly mayBeStored: boolean;
 
-  constructor(message: string, points: Measurement[], stillWaiting: boolean, cause?: unknown) {
+  constructor(message: string, points: Measurement[], stillWaiting: boolean, cause?: unknown, mayBeStored = false) {
     // Often only the message is logged.
     super(cause instanceof Error ? `${message}: ${cause.message}` : message, cause === undefined ? undefined : { cause });
     this.points = points;
     this.stillWaiting = stillWaiting;
+    this.mayBeStored = mayBeStored;
   }
 }
