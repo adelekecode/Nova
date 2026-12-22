@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use nova_engine::ChangeCursor;
-use nova_replication::{MAX_CHANGES_BYTES, Message, Position, Refusal, ServerId, StreamState};
+use nova_replication::{
+    MAX_CHANGES_BYTES, Message, Position, Refusal, ServerId, StreamState, Terms,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{OwnedSemaphorePermit, watch},
@@ -114,9 +116,9 @@ pub async fn serve_replica(
                     }
                     Some(Message::Replaced(terms)) => {
                         let last = handed_over.context("a replica took over without asking")?;
-                        let hub = Arc::clone(&hub);
-                        let name = name.clone();
-                        tokio::task::spawn_blocking(move || hub.become_replaced(terms, last, &name)).await??;
+                        note_replaced(&hub, terms, last, &name).await?;
+                        // The handover is over. If this server couldn't note it, the cleanup below still runs.
+                        handed_over = None;
                         return Ok(());
                     }
                     Some(Message::Refused { .. }) if handed_over.is_some() => {
@@ -146,10 +148,25 @@ pub async fn serve_replica(
     served
 }
 
+/// Notes that the replica `name` took over, after `last` and with `terms`, as it says.
+async fn note_replaced(
+    hub: &Arc<Hub>,
+    terms: Terms,
+    last: Position,
+    name: &str,
+) -> anyhow::Result<()> {
+    let replaced = Arc::clone(hub);
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || replaced.become_replaced(terms, last, &name)).await?
+}
+
 /// Ends a handover that the replica didn't finish. Before this server gave up its lease, nobody can have taken over,
 /// and it accepts writes again at once. Once it gave it up, the voters may still elect the replica, and it is the
 /// primary again once they can't anymore, if they didn't.
 async fn handover_failed(hub: &Arc<Hub>, released: bool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    hub.handovers_failed
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if released {
         hub.resume_lease();
         return Ok(());
