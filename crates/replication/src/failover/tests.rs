@@ -1336,3 +1336,202 @@ fn a_new_witness_learns_the_stream_from_the_first_voter_with_the_same_list() {
     node.receive(0, &another, VoterMessage::Release { round: 0 }, 0);
     assert_eq!(node.stream(), stream);
 }
+
+/// Runs three voters until the primary, voter 0, holds a lease. Then one replica loses the primary, and keeps asking
+/// for votes at its own rhythm, which the third voter refuses while it owes the primary its lease. `offset` ms later,
+/// nothing from the primary reaches the third voter either. With three servers with data, voter 2 is the replica that
+/// lost the primary, and gets every change by replication again just then, though its voter link stays cut: voter 1
+/// then stands with a shorter history, as `scripts/partition.py` found. With a witness, voter 1 is that replica, and
+/// voter 2 the witness. Returns how long the replica took to take over, by how much the term rose, and how often a
+/// voter crashed meanwhile.
+fn lease_held_by_the_last_voter(seed: u64, offset: Millis, witness: bool) -> (Millis, u64, u64) {
+    let mut sim = Sim::new(
+        seed,
+        Chaos {
+            witness,
+            drift: 0,
+            ..THREE
+        },
+    );
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    assert_eq!(sim.holder(), Some(0), "seed {seed}");
+    let term = sim.slots[0].node.as_ref().unwrap().votes().term;
+    let (lonely, other) = if witness { (1, 2) } else { (2, 1) };
+    sim.blocked = vec![(0, lonely), (lonely, 0)];
+    let cut = sim.now + offset;
+    while sim.now < cut {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    sim.blocked.push((0, other));
+    if !witness {
+        let primary = sim.slots[0].history;
+        let replica = &mut sim.slots[lonely];
+        replica.history = primary;
+        if let Some(node) = replica.node.as_mut() {
+            node.set_history(primary, replica.may_stand);
+        }
+    }
+    let mut crashes = 0;
+    loop {
+        for voter in 0..3 {
+            if sim.slots[voter].node.is_none() && sim.now >= sim.slots[voter].down_until {
+                sim.start(voter, None);
+                crashes += 1;
+            }
+        }
+        sim.step().unwrap();
+        sim.now += STEP;
+        if let Some(holder @ (1 | 2)) = sim.holder() {
+            let won = sim.slots[holder].node.as_ref().unwrap().votes().term;
+            return (sim.now - cut, won - term, crashes);
+        }
+        assert!(
+            sim.now - cut < 60_000,
+            "seed {seed}, offset {offset}: nobody took over"
+        );
+    }
+}
+
+/// Lists the takeovers that took 6 s or more, at offsets 6 to 8.5 s, against the rhythm of the replica's asks.
+fn slow_after_a_lease_held(witness: bool) -> Vec<(Millis, Millis, u64)> {
+    let mut slow = Vec::new();
+    for offset in (6_000..8_500).step_by(10) {
+        let (took, rose, crashes) = lease_held_by_the_last_voter(offset, offset, witness);
+        if crashes == 0 && took >= 6_000 {
+            slow.push((offset, took, rose));
+        }
+    }
+    slow
+}
+
+/// A replica that a voter refused because it still owed the old primary its lease asks it again soon after, since the
+/// lease may end a few milliseconds later. Without that, it asked again only 2 seconds later, after the other
+/// replica, which has less, stood and was refused.
+#[test]
+fn a_voter_that_refused_for_a_lease_is_asked_again_soon() {
+    let slow = slow_after_a_lease_held(false);
+    assert!(
+        slow.is_empty(),
+        "slow takeovers (offset, ms, term increase): {slow:?}"
+    );
+}
+
+/// The same with a witness, which never stands itself: a replica that lost only the primary asks at its own rhythm,
+/// so its ask can reach the witness just before the witness's wait for the lease ends.
+#[test]
+fn a_witness_that_refused_for_a_lease_is_asked_again_soon() {
+    let slow = slow_after_a_lease_held(true);
+    assert!(
+        slow.is_empty(),
+        "slow takeovers (offset, ms, term increase): {slow:?}"
+    );
+}
+
+/// A voter reports an answer to a candidate only when it differs from the last one that it gave that candidate, since
+/// one that it refused for a lease asks again ten times a second, and the server logs each report.
+#[test]
+fn a_voter_reports_only_an_answer_that_changed() {
+    let sim = Sim::new(3, THREE);
+    let setup = sim.slots[2].setup.clone();
+    let votes = Votes::new(setup.stream, setup.checksum, 1);
+    let mut witness = Node::new(setup.clone(), votes, false, History::default(), 1, 0);
+    let envelope = Envelope {
+        stream: setup.stream,
+        voters: setup.checksum,
+        term: 1,
+        sender: ServerId::from_bytes([2; 16]),
+    };
+    let ask = |pre, term| {
+        VoterMessage::Ask(Ask {
+            pre,
+            term,
+            term_id: TermId::from_bytes([4; 16]),
+            history: History {
+                term: 1,
+                position: Position::new(3),
+            },
+        })
+    };
+    let mut reported = |message, now| {
+        let out = witness.receive(1, &envelope, message, now);
+        assert!(
+            out.iter()
+                .any(|output| matches!(output, Output::Send { to: 1, .. }))
+        );
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Decided {
+                    pre, term, reason, ..
+                } => Some((*term, *pre, *reason)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reported(ask(true, 2), 10), [(2, true, Reason::LeaseHeld)]);
+    for now in (110..4_000).step_by(100) {
+        assert_eq!(reported(ask(true, 2), now), [], "at {now}");
+    }
+    assert_eq!(reported(ask(true, 2), 5_000), [(2, true, Reason::Yes)]);
+    assert_eq!(reported(ask(true, 2), 5_100), []);
+    assert_eq!(reported(ask(false, 2), 5_200), [(2, false, Reason::Yes)]);
+    assert_eq!(reported(ask(false, 2), 5_300), []);
+    assert_eq!(reported(ask(true, 3), 5_400), [(3, true, Reason::Yes)]);
+}
+
+/// Runs three voters with data until the primary, voter 0, holds a lease, then lets nothing from it arrive. Returns
+/// how long the replicas took to elect one of them, by how much the term rose, and how often a voter crashed meanwhile.
+fn nothing_from_the_primary(seed: u64) -> (Millis, u64, u64) {
+    let mut sim = Sim::new(
+        seed,
+        Chaos {
+            witness: false,
+            drift: 0,
+            ..THREE
+        },
+    );
+    while sim.now < 3_000 {
+        sim.step().unwrap();
+        sim.now += STEP;
+    }
+    assert_eq!(sim.holder(), Some(0), "seed {seed}");
+    let term = sim.slots[0].node.as_ref().unwrap().votes().term;
+    sim.blocked = vec![(0, 1), (0, 2)];
+    let cut = sim.now;
+    let mut crashes = 0;
+    loop {
+        for voter in 0..3 {
+            if sim.slots[voter].node.is_none() && sim.now >= sim.slots[voter].down_until {
+                sim.start(voter, None);
+                crashes += 1;
+            }
+        }
+        sim.step().unwrap();
+        sim.now += STEP;
+        if let Some(holder @ (1 | 2)) = sim.holder() {
+            let won = sim.slots[holder].node.as_ref().unwrap().votes().term;
+            return (sim.now - cut, won - term, crashes);
+        }
+        assert!(sim.now - cut < 60_000, "seed {seed}: nobody took over");
+    }
+}
+
+/// Replicas with the same history don't stand at the same moment: the one at the earlier place goes first, and the
+/// other a whole random wait later. Otherwise both could vote for themselves in one term, and nobody would win it.
+#[test]
+fn replicas_with_the_same_history_stand_one_after_the_other() {
+    let mut slow = Vec::new();
+    for seed in 0..1_000 {
+        let (took, rose, crashes) = nothing_from_the_primary(seed);
+        if crashes == 0 && (rose > 1 || took >= 6_000) {
+            slow.push((seed, took, rose));
+        }
+    }
+    assert!(
+        slow.is_empty(),
+        "split or slow takeovers (seed, ms, term increase): {slow:?}"
+    );
+}

@@ -155,8 +155,9 @@ its first vote anyway.
 ### When it starts
 
 A replica starts an election when it hasn't heard a `BEAT` for `failover_lease_ms` plus 1 second, and isn't too far
-behind (below). It waits a little more first, at random between 0 and 500 ms, less if it has more changes. This lets the
-best replica ask first, and keeps two from asking at the same moment.
+behind (below). It waits a little more first: at random up to 250 ms, and 500 ms more for each replica that should ask
+before it, one with more changes, or with as many from an earlier place. This lets the best replica ask first, and keeps
+two from asking at the same moment.
 
 It then stores the next term in `VOTES`, votes for itself, and sends `ASK` to the other voters with that term, the last
 term of RFC 0021 that it has, and its position.
@@ -219,7 +220,7 @@ clock after a promotion can delete data once its wait is over.
 | --- | --- |
 | The last lease that the primary got runs out | Up to 4 s after the last answer |
 | The voters' extra second | 1 s |
-| The random wait of the best replica | 0 to 0.5 s |
+| The random wait of the best replica | 0 to 0.25 s |
 | Votes, storing the term, and a new log | About 50 ms |
 | **Total** | **About 5 to 6 s, and less than 7** |
 
@@ -426,6 +427,8 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | `voters_user`, `voters_password_file`, `voters_tls_ca` | Also `voters_tls` and `voters_allow_unencrypted`, as for a replica and its primary. A voter on another machine needs one of them |
 | `REPLICA` shows failover | It shows the mode, the term, the primary that the voters know, the lease left on the primary, how many voters it reaches, and whether failover fails. Why it fails is in `/status`, since `REPLICA` answers one line |
 | A replica doesn't stand while its clock or default expiry differs | Built. It compares its clock with the one that the primary sent last in `STATE`, plus the time since by a clock that can't be set, and the default limit that the primary sends there, which was always 0 before. `REPLICA` shows `clock_off_ms` and `fits_primary=false`, and `/status` shows `unfit_to_promote` with what differs. A person can still promote it, and the answer says what differs |
+| A candidate that a voter refused asks again after its candidacy, 2 s later | A voter that refused it with `LeaseHeld` is **asked again 100 ms later**, with the same term, until the candidacy ends: its wait often ends a few milliseconds after it refused. The weekly network test found that, with three data servers, a replica that had lost only the primary asked at its own rhythm, just before the other replica's wait for the lease ended. The other stood right after with fewer changes, was refused, and the takeover took 7.1 s. With a witness, which never stands, the same costs up to 2 s. A voter writes `voted` to its log only when its answer to that candidate changes, so the asks don't fill it |
+| The random wait keeps two replicas from asking at the same moment | Not reliably: two replicas with the same history could still ask within one round trip, each vote for itself, and **split the term**, about 5 times in 100 in the simulation with three data servers. A replica now waits 500 ms for each replica that should go first, by history and then by place, before its random wait of up to 250 ms, as Redis Cluster ranks replicas by their offset. A replica that is down stops counting once its last report is 2 s old |
 
 ## Alternatives
 
