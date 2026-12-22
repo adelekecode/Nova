@@ -285,7 +285,7 @@ jobs:
           for name in nova replica witness; do
             sudo runuser -u nova -- /usr/local/bin/nova-server --no-banner --config "/etc/nova/$name.toml" check-config
           done
-      - name: The primary gets a lease from the witness, and its first log goes
+      - name: The primary gets a lease from the witness, and its first changes go
         run: |
           sudo systemctl start nova-server nova-server@witness
           for _ in {1..60}; do curl --silent --fail http://127.0.0.1:7511/ready?role=primary && break; sleep 1; done
@@ -293,10 +293,14 @@ jobs:
           for point in {1..7}; do
             [[ $(nova-cli -p 7501 --raw WRITE cpu "${point}000" "$point") == OK ]]
           done
-          for _ in {1..60}; do sudo test -e /var/lib/nova/nova.wal || break; sleep 1; done
-          sudo ls -l /var/lib/nova
-          if sudo test -e /var/lib/nova/nova.wal; then
-            echo "::error::the primary still has its first log, so the replica wouldn't need a copy"
+          # A new replica gets a copy once no log has the first changes. Once its points are in segments, a log moves to
+          # kept-logs, which is made for the first one, and with replication_log_bytes = 0 it is deleted there at once.
+          # Logs go in order, so an empty kept-logs means that the first changes are in no log.
+          gone() { sudo test -d /var/lib/nova/kept-logs && [[ -z $(sudo ls -A /var/lib/nova/kept-logs) ]]; }
+          for _ in {1..60}; do gone && break; sleep 1; done
+          sudo ls -lR /var/lib/nova
+          if ! gone; then
+            echo "::error::the primary still keeps its first changes, so a new replica wouldn't need a copy"
             exit 1
           fi
       # A copy is put in place by starting the server again within the same process, so systemd sees no restart.
@@ -335,6 +339,8 @@ jobs:
           done
       - name: Installing a new version leaves the primary running
         run: |
+          # The primary stored its term at its start, so install.sh knows that it votes.
+          sudo test -e /var/lib/nova/VOTES
           # Another program, as a new version would be.
           cp target/debug/nova-server "$RUNNER_TEMP/nova-server"
           printf '\n' >>"$RUNNER_TEMP/nova-server"
