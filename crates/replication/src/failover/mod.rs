@@ -83,7 +83,8 @@ pub enum Output {
     Promote { term: u64, term_id: TermId },
     /// It was the primary, and learned of the newer term `term`. It must stop confirming writes at once.
     StepDown { term: u64 },
-    /// The voter at this place is the primary of `term`, at `address`, as far as this one knows.
+    /// The voter at this place is the primary of `term`, as far as this one knows. `address` is the one that the primary
+    /// sent when it won, and empty when this voter learned of the primary from a beat.
     Follow {
         voter: usize,
         term: u64,
