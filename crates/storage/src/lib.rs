@@ -29,6 +29,7 @@ mod segment;
 mod segment_copy;
 mod segment_writer;
 mod store;
+mod watch;
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
@@ -64,3 +65,4 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, UnusableSegment, segment_number};
+pub use watch::{OperationWatch, watch_thread};

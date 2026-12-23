@@ -26,6 +26,7 @@ use crate::{
     EngineError, Shared,
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
+    durability::{BackgroundWatch, Waiter},
     gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
@@ -603,6 +604,11 @@ impl Checkpointer {
 
     fn run(mut self) {
         let shared = Arc::clone(&self.shared);
+        let waiter = Waiter::Checkpoint;
+        nova_storage::watch_thread(Arc::new(BackgroundWatch {
+            shared: Arc::clone(&shared),
+            waiter,
+        }));
         // Also when a panic ends the thread, so that no write waits for it forever.
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {

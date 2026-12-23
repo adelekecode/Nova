@@ -276,6 +276,9 @@ struct Hook {
     /// Replaces looking at the disk with the backups.
     #[cfg(test)]
     backup_disk: Option<Box<dyn Fn() -> nova_storage::DiskSpace + Send + Sync>>,
+    /// Runs when an operation of a background thread on the disk begins, and counts already.
+    #[cfg(test)]
+    background_disk: Option<Box<dyn Fn(Waiter) + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -2332,7 +2335,9 @@ impl Shared {
         };
         if !is_done(true) {
             let started = Instant::now();
+            let blocked = self.busy.on_others();
             self.signals.wait_for_progress(is_done);
+            drop(blocked);
             self.metrics.memory_wait.add(started.elapsed());
         }
         has_room
@@ -2498,7 +2503,15 @@ impl Shared {
 
     // Files are only changed as a whole, and what is in memory only afterwards.
     fn lock_files(&self) -> MutexGuard<'_, Files> {
-        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+        match self.files.try_lock() {
+            Ok(files) => files,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Another thread can be working on the disk with them.
+                let _blocked = self.busy.on_others();
+                self.files.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        }
     }
 
     fn lock_unsynced(&self) -> MutexGuard<'_, Unsynced> {
