@@ -433,6 +433,338 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     primary.stop().await;
 }
 
+/// What a replica noted about a change of its primary that it refused.
+fn refused_of(directory: &Path) -> Option<super::refused::Refused> {
+    super::refused::Refused::read(directory).unwrap()
+}
+
+fn primary_failure(server: &Server) -> Option<String> {
+    let report = server.hub.as_ref().unwrap().report();
+    report.primary.and_then(|primary| primary.failure)
+}
+
+/// Starts a primary with points 1 and 2, and a replica that has them.
+async fn primary_and_replica(
+    primary_directory: &Path,
+    replica_directory: &Path,
+) -> (Server, Server) {
+    let primary = Server::start(primary_directory, &primary_settings()).await;
+    write(primary.address, "cpu", 1..=2).await;
+    let replica = Server::start(replica_directory, &replica_settings(&primary)).await;
+    wait_until("the replica follows", || {
+        replica.timestamps("cpu") == [1, 2]
+    })
+    .await;
+    (primary, replica)
+}
+
+/// Lets a replica refuse the next change of `primary`, and waits until it received a copy for that. Starts it again,
+/// as the server does then.
+async fn refuse_until_copied(
+    primary: &Server,
+    replica: Server,
+    directory: &Path,
+    timestamp: i64,
+) -> Server {
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(1, Ordering::Relaxed);
+    write(primary.address, "cpu", timestamp..=timestamp).await;
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    Server::start_again(directory, &replica_settings(primary), monitor).await
+}
+
+/// A replica that refuses a change of its primary can't store anything after it. It asks for a new copy, which has
+/// the change, and follows after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_refuses_a_change_gets_a_new_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let replica = refuse_until_copied(&primary, replica, replica_directory.path(), 3).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!(
+        (
+            refused.after,
+            refused.code.as_str(),
+            refused.copies,
+            refused.asked
+        ),
+        (after, "RULE_LIMIT", 1, true)
+    );
+    wait_until("the replica has the copy", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+
+    // Once it stored a change after the one it refused, the next refusal is the first one again.
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A refusal that comes back after the copy waits longer before each copy, and goes on by itself. The count outlives
+/// the copy and a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_comes_back_after_a_copy_waits_before_the_next_one() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let replica = refuse_until_copied(&primary, replica, replica_directory.path(), 3).await;
+    wait_until("the replica has the copy", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+
+    // The next change is refused too, before the replica stored any after the first one.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(1, Ordering::Relaxed);
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica counted the second copy", || {
+        refused_of(replica_directory.path()).is_some_and(|refused| refused.copies == 2)
+            && primary_failure(&replica).is_some_and(|failure| failure.contains("number 2"))
+    })
+    .await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert!(!refused.asked);
+    assert!(!hub.has_copy());
+    let due = refused.due_ms;
+    let failure = primary_failure(&replica).unwrap();
+    assert!(
+        failure.contains("refused the primary's change after position"),
+        "{failure}"
+    );
+    assert!(failure.contains("with RULE_LIMIT"), "{failure}");
+    assert!(failure.contains("asks for a new copy in"), "{failure}");
+    // It keeps its data meanwhile.
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
+
+    // A restart in between keeps the count and the time that the copy is due, and then it asks for that copy.
+    drop(hub);
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received the second copy", || hub.has_copy()).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!(
+        (refused.copies, refused.asked, refused.due_ms),
+        (2, true, due)
+    );
+    assert!(
+        super::refused::now_ms() >= due,
+        "the copy came before it was due"
+    );
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    wait_until("the replica has the second copy", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    write(primary.address, "cpu", 5..=5).await;
+    wait_until("the replica forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that fails to store a change tries it again: that can work, and a copy wouldn't help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_fails_to_store_a_change_asks_for_no_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(2, Ordering::Relaxed);
+    write(primary.address, "cpu", 3..=3).await;
+    wait_until("the replica failed to store it", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("almost full"))
+    })
+    .await;
+    assert_eq!(refused_of(replica_directory.path()), None);
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    hub.store_fails.store(0, Ordering::Relaxed);
+    wait_until("the replica stored it after all", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert!(!hub.has_copy());
+    drop(hub);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A note of a refused change, as a replica writes it, with the next copy due in ten years.
+fn refused_years_ahead(primary: String, after: u64, copies: u32) -> super::refused::Refused {
+    super::refused::Refused {
+        primary,
+        after,
+        code: "RULE_LIMIT".to_owned(),
+        text: "too many rules".to_owned(),
+        copies,
+        due_ms: super::refused::now_ms() + 10 * 365 * 24 * 60 * 60 * 1000,
+        asked: false,
+    }
+}
+
+/// The time that the next copy is due comes from the clock. If that was far ahead when it was written, and is right
+/// again after a restart, the replica still waits no longer than the wait for its count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_that_was_ahead_holds_back_no_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let address = replica.hub.as_ref().unwrap().primary_address();
+    replica.stop().await;
+    refused_years_ahead(address, after, 3)
+        .write(replica_directory.path())
+        .unwrap();
+
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received the copy", || hub.has_copy()).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!((refused.copies, refused.asked), (3, true));
+    assert!(refused.due_ms <= super::refused::now_ms());
+    drop(hub);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A refusal belongs to the primary that sent the change. Another one may not have it, so the replica joins that one at
+/// once, without a copy, and keeps the count. A server that is not a replica forgets the refusal, after a promotion as
+/// well as at a start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_of_another_primary_holds_back_nothing_and_ends_with_a_promotion() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    replica.stop().await;
+    // Its count waits 8 seconds, and it is never past the position.
+    refused_years_ahead("198.51.100.1:7379".to_owned(), u64::MAX / 2, 9)
+        .write(replica_directory.path())
+        .unwrap();
+
+    let started = Instant::now();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 3..=3).await;
+    wait_until("the replica follows", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the replica waited for the copy of another primary"
+    );
+    assert!(!replica.hub.as_ref().unwrap().has_copy());
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    assert_eq!(
+        refused_of(replica_directory.path()).map(|refused| refused.copies),
+        Some(9)
+    );
+
+    let started = Instant::now();
+    while !ask(replica.address, &["REPLICA"]).await[0].contains(" connected=true ") {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for: the replica is connected"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    wait_until("the new primary forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+
+    // A start as the primary forgets it as well.
+    let directory = data_directory();
+    refused_years_ahead("198.51.100.1:7379".to_owned(), 0, 2)
+        .write(directory.path())
+        .unwrap();
+    let server = Server::start(directory.path(), &primary_settings()).await;
+    wait_until("the primary forgot the refusal", || {
+        refused_of(directory.path()).is_none()
+    })
+    .await;
+    server.stop().await;
+}
+
+/// A replica that refused a change and asked for a copy can still be promoted with its old data while its primary is
+/// gone. The refusal and the copy that it asked for go with the old primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_asked_for_a_copy_after_a_refusal_forgets_both_when_forced_to_be_the_primary()
+ {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let address = replica.hub.as_ref().unwrap().primary_address();
+    let settings = replica_settings(&primary);
+    replica.stop().await;
+    primary.stop().await;
+    let refused = super::refused::Refused {
+        asked: true,
+        ..refused_years_ahead(address, after, 3)
+    };
+    refused.write(replica_directory.path()).unwrap();
+    let wanted = replica_directory
+        .path()
+        .join(super::rejoin::COPY_WANTED_NAME);
+    std::fs::write(&wanted, b"").unwrap();
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica read the note", || {
+        hub.following().refused.is_some()
+    })
+    .await;
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.starts_with("OK this server goes on with its own data"),
+        "{answer}"
+    );
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(refused_of(replica_directory.path()), None);
+    assert!(hub.following().refused.is_none());
+    assert!(!wanted.exists());
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    write(replica.address, "cpu", 3..=3).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
+    drop(hub);
+    replica.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
     let primary_directory = data_directory();

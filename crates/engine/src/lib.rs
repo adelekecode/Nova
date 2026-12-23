@@ -834,6 +834,35 @@ impl EngineError {
         }
     }
 
+    /// Returns whether a replica refused a change of its primary, so that it can't follow any further with what it has,
+    /// but a new copy, which has the change, helps.
+    ///
+    /// These depend on the version, or on what this server has and has removed, and trying again doesn't change them:
+    /// a rule, rollup, or deletion that isn't valid; the limits on rules and rollups, which are the same for every
+    /// server of a version; a rollup that exists already or doesn't exist; the name of a rollup that series here use
+    /// already; a change to the values of a rollup; and a deletion of values of a rollup whose points are gone here.
+    ///
+    /// Everything else stays as it is, and the replica tries again: a disk or memory that is short or fails, the limits
+    /// that this server's settings set, deletions that wait for their points to be removed, and a change that this
+    /// version can't read, which a copy from the same primary can't help with either.
+    #[must_use]
+    pub const fn needs_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::RuleLimit
+                | Self::InvalidRule(_)
+                | Self::InvalidRollup(_)
+                | Self::RollupExists(_)
+                | Self::UnknownRollup(_)
+                | Self::RollupName(_)
+                | Self::RollupOutput(_)
+                | Self::RollupFrozen { .. }
+                | Self::InvalidRange
+                | Self::InvalidDeletion
+                | Self::Index(IndexError::InvalidRegex { .. })
+        )
+    }
+
     /// Returns whether storing something failed, so that it can work if it is tried again.
     fn is_storage_failure(&self) -> bool {
         matches!(self.code(), "IO" | "DISK_FULL")

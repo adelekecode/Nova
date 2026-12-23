@@ -15,6 +15,7 @@ mod frames;
 mod lag;
 mod primary;
 mod promote;
+mod refused;
 mod rejoin;
 mod replica;
 mod report;
@@ -387,6 +388,8 @@ pub struct Following {
     pub primary: Option<StreamState>,
     /// Why the replica isn't following, if it isn't.
     pub failure: Option<String>,
+    /// A change of the primary that the replica refused, until it stored one after it.
+    pub refused: Option<refused::Refused>,
     /// Whether a connection is open.
     pub connected: bool,
     /// When the primary reached which position, by its clock.
@@ -475,6 +478,9 @@ pub struct Hub {
     /// After which step tests make a promotion with the old data end, as if the server crashed there.
     #[cfg(test)]
     pub(super) promotion_crashes_after: std::sync::atomic::AtomicU8,
+    /// How tests make this replica fail to store what its primary sends: 1 refuses it, 2 fails to store it.
+    #[cfg(test)]
+    pub(super) store_fails: std::sync::atomic::AtomicU8,
     /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
     #[cfg(test)]
     pub(super) store_paused: AtomicBool,
@@ -559,6 +565,8 @@ impl Hub {
             promotion_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             store_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            store_fails: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
