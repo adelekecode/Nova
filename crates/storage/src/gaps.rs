@@ -35,8 +35,8 @@ const MAGIC: [u8; 4] = *b"NVGP";
 const VERSION: u32 = 1;
 /// The most notes that a database keeps. Beyond that, the engine joins notes into wider ones.
 pub const MAX_GAPS: usize = 10_000;
-/// Longest file that is read, which bounds the memory that this can use.
-/// The longest file of notes. [`Gap::stored_bytes`] says how much of it a note takes.
+/// The longest file of notes, which bounds the memory that reading it can use. [`Gap::stored_bytes`] says how much of
+/// it a note takes.
 pub const MAX_GAPS_BYTES: u64 = 64 * 1024 * 1024;
 /// What the file has besides its notes: the header, the generation, and the checksum.
 pub const GAPS_FILE_BYTES: u64 = HEADER_BYTES as u64 + 8 + 4;
