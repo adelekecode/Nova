@@ -109,42 +109,50 @@ impl Unsynced {
 
 /// Since when the log's disk has kept a write or a synchronization waiting, so that automatic failover notices a disk
 /// that hangs (RFC 0026). Read without a lock, since a voter asks twice a second.
+///
+/// Two waits can overlap, since the background thread synchronizes without keeping the log locked. Each kind has a
+/// time of its own, so that one that ends never hides the other.
 #[derive(Debug)]
 pub struct Busy {
     base: Instant,
-    /// Microseconds after `base`, plus 1, when the oldest wait that hasn't ended began. 0 while nothing waits.
-    since: AtomicU64,
+    /// For each [`Waiter`], microseconds after `base`, plus 1, when its wait began. 0 while it doesn't wait.
+    since: [AtomicU64; 2],
+}
+
+/// Who waits for the disk. Each waits at most once at a time.
+#[derive(Clone, Copy, Debug)]
+pub enum Waiter {
+    /// A store or synchronization of the log while it is locked.
+    Log,
+    /// The background thread's synchronization, which doesn't keep the log locked.
+    Syncer,
 }
 
 impl Default for Busy {
     fn default() -> Self {
         Self {
             base: Instant::now(),
-            since: AtomicU64::new(0),
+            since: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 }
 
 impl Busy {
-    /// Notes that a wait for the disk begins, unless an older one hasn't ended. It ends when the result is dropped.
-    pub fn wait(&self) -> Waiting<'_> {
+    /// Notes that a wait for the disk begins. It ends when the result is dropped.
+    pub fn wait(&self, waiter: Waiter) -> Waiting<'_> {
         let micros = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
-        let mark = micros + 1;
-        let started = self
-            .since
-            .compare_exchange(0, mark, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-        Waiting {
-            busy: self,
-            mark: if started { mark } else { 0 },
-        }
+        let since = &self.since[waiter as usize];
+        debug_assert_eq!(since.load(Ordering::Acquire), 0, "{waiter:?} waits twice");
+        since.store(micros + 1, Ordering::Release);
+        Waiting { since }
     }
 
     /// Returns for how long the oldest wait that hasn't ended has lasted.
     pub fn waited(&self) -> Duration {
-        match self.since.load(Ordering::Acquire) {
-            0 => Duration::ZERO,
-            since => self
+        let begun = self.since.iter().map(|since| since.load(Ordering::Acquire));
+        match begun.filter(|&since| since != 0).min() {
+            None => Duration::ZERO,
+            Some(since) => self
                 .base
                 .elapsed()
                 .saturating_sub(Duration::from_micros(since - 1)),
@@ -154,16 +162,12 @@ impl Busy {
 
 /// A wait for the disk, which ends when this is dropped.
 pub struct Waiting<'a> {
-    busy: &'a Busy,
-    mark: u64,
+    since: &'a AtomicU64,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if self.mark != 0 {
-            let since = &self.busy.since;
-            let _ = since.compare_exchange(self.mark, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+        self.since.store(0, Ordering::Release);
     }
 }
 
@@ -212,7 +216,7 @@ impl Shared {
             return Ok(());
         }
         let started = Instant::now();
-        let waiting = self.busy.wait();
+        let waiting = self.busy.wait(Waiter::Log);
         let result = self.reach(Stage::LogSync).and_then(|()| log.wal.flush());
         drop(waiting);
         self.finish_sync(log, started, &result);
@@ -238,7 +242,7 @@ impl Shared {
         drop(log);
 
         let started = Instant::now();
-        let waiting = self.busy.wait();
+        let waiting = self.busy.wait(Waiter::Syncer);
         let result = self.reach(Stage::LogSync).and_then(|()| syncer.sync());
         drop(waiting);
         let mut log = self.lock_log();

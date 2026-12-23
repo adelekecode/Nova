@@ -16,7 +16,7 @@ use nova_storage::{LogEnd, Mark, UnclearStart, inspect};
 use nova_types::{Point, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
-use super::{Durability, MARK_PERIOD, Unsynced};
+use super::{Busy, Durability, MARK_PERIOD, Unsynced, Waiter, Waiting};
 use crate::{
     Description, Engine, EngineOptions, MAX_LOG_BYTES, PreparedWrite,
     checkpoint::{
@@ -678,4 +678,117 @@ fn a_hung_disk_shows_how_long_it_has_kept_the_log_waiting() {
         writing.join().unwrap().unwrap();
         wait_until("the wait doesn't end", || engine.disk_waited().is_zero());
     }
+}
+
+/// A wait for the disk that has begun, with the times between which it began.
+struct Begun<'a> {
+    before: Instant,
+    after: Instant,
+    waiting: Waiting<'a>,
+}
+
+fn begin(busy: &Busy, waiter: Waiter) -> Begun<'_> {
+    let before = Instant::now();
+    let waiting = busy.wait(waiter);
+    let after = Instant::now();
+    thread::sleep(Duration::from_millis(20));
+    Begun {
+        before,
+        after,
+        waiting,
+    }
+}
+
+/// Checks that the time waited is that of the oldest wait that hasn't ended, and never that of one that has.
+fn assert_waited(busy: &Busy, oldest: Option<&Begun<'_>>, case: &str) {
+    let Some(oldest) = oldest else {
+        assert_eq!(busy.waited(), Duration::ZERO, "{case}");
+        return;
+    };
+    let least = oldest.after.elapsed();
+    let waited = busy.waited();
+    // Times are kept in microseconds.
+    let most = oldest.before.elapsed() + Duration::from_micros(1);
+    assert!(
+        least <= waited && waited <= most,
+        "{case}: {waited:?} not within {least:?} to {most:?}"
+    );
+}
+
+/// Two waits can overlap: one while the log is locked, and the background thread's synchronization. Whichever began
+/// first and whichever ends first, the time is always that of the oldest one that is still waiting.
+#[test]
+fn overlapping_waits_count_from_the_oldest_that_hasnt_ended() {
+    for (first, second) in [(Waiter::Log, Waiter::Syncer), (Waiter::Syncer, Waiter::Log)] {
+        for first_ends_first in [true, false] {
+            let case = format!("{first:?} began first, the first ends first: {first_ends_first}");
+            let busy = Busy::default();
+            assert_waited(&busy, None, &case);
+            let a = begin(&busy, first);
+            assert_waited(&busy, Some(&a), &case);
+            let b = begin(&busy, second);
+            assert_waited(&busy, Some(&a), &case);
+            if first_ends_first {
+                drop(a.waiting);
+                thread::sleep(Duration::from_millis(20));
+                assert_waited(&busy, Some(&b), &case);
+                drop(b.waiting);
+            } else {
+                drop(b.waiting);
+                thread::sleep(Duration::from_millis(20));
+                assert_waited(&busy, Some(&a), &case);
+                drop(a.waiting);
+            }
+            assert_waited(&busy, None, &case);
+            // A wait that begins later counts from its own start.
+            let c = begin(&busy, second);
+            assert_waited(&busy, Some(&c), &case);
+            drop(c.waiting);
+            assert_waited(&busy, None, &case);
+        }
+    }
+}
+
+/// The background thread's synchronization doesn't keep the log locked, so a write can begin to wait for the disk while
+/// it waits. If the synchronization ends first and the write hangs, the write's wait still counts.
+#[test]
+fn a_write_that_hangs_after_a_synchronization_ended_still_shows() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let syncing = Arc::new(AtomicBool::new(false));
+    let appending = Arc::new(AtomicBool::new(false));
+    let (is_syncing, is_appending) = (Arc::clone(&syncing), Arc::clone(&appending));
+    let hanging = hook(move |stage| {
+        match stage {
+            // The synchronization ends once the write has begun to wait.
+            Stage::LogSync if is_background() => {
+                is_syncing.store(true, SeqCst);
+                let started = Instant::now();
+                while !is_appending.load(SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Stage::Append if is_syncing.load(SeqCst) => {
+                is_appending.store(true, SeqCst);
+                let _ = held.lock().unwrap().recv();
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    let options = options(Durability::Fast, 100, Duration::from_millis(200));
+    let engine = Arc::new(Engine::open_with_hook(directory.path(), options, hanging).unwrap());
+    write(&engine, 0).unwrap();
+    wait_until("the synchronization", || syncing.load(SeqCst));
+    let writer = Arc::clone(&engine);
+    let writing = thread::spawn(move || write(&writer, 1));
+    wait_until("the write", || appending.load(SeqCst));
+    wait_until("the wait of the write", || {
+        engine.disk_waited() >= Duration::from_millis(50)
+    });
+    drop(release);
+    writing.join().unwrap().unwrap();
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
+    assert_eq!(timestamps(&engine), [0, 1]);
 }
