@@ -66,7 +66,7 @@ use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
-use durability::{Busy, Unsynced};
+use durability::{Busy, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
@@ -2128,7 +2128,7 @@ impl Shared {
                 log.wal.append_frames(frames)
             }
         };
-        let waiting = self.busy.wait();
+        let waiting = self.busy.wait(Waiter::Log);
         let result = append();
         drop(waiting);
         let metrics = &self.metrics;
